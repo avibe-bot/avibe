@@ -27,7 +27,7 @@ import {
   resetClock,
   shownBalances,
 } from './balanceProjection';
-import { formatNameList } from './format';
+import { formatNameList, formatSentences } from './format';
 import type { BalanceAccount, BalanceLimit, BalanceSource, Source, UsageReport } from './types';
 import type { BalanceRead } from './useBalance';
 import { useMonthCost } from './useMonthCost';
@@ -187,7 +187,7 @@ const Head: React.FC<{ tile: React.ReactNode; title: string; small?: string; hea
     <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-edge bg-field text-foreground">{tile}</span>
     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
       <div className="flex min-w-0 items-baseline gap-1.5">
-        <h1 ref={headingRef} tabIndex={-1} className={cn('text-lg font-bold text-foreground outline-none', small ? 'shrink-0' : 'min-w-0 truncate')}>{title}</h1>
+        <h1 ref={headingRef} tabIndex={-1} className={cn('text-lg font-bold text-foreground outline-none', small ? 'shrink-0' : 'min-w-0 truncate')} title={title}>{title}</h1>
         {small && <span className="min-w-0 truncate text-xs text-muted" title={small}>{small}</span>}
       </div>
       <p className="text-xs leading-snug text-muted">{children}</p>
@@ -301,18 +301,20 @@ export const DirectBalance: React.FC<{
   const ticking = useVisibleNow();
   const now = fixedNow ?? ticking;
   const text = useBalanceText(now);
-  const { t, money, state } = text;
+  const { t, i18n, money, state } = text;
   const source = account.sources[0];
   const [first, ...others] = shownBalances(account);
-  const only = first !== undefined && others.length === 0 ? first : null;
+  // As drawn: the sentence speaks of the first balance; another currency is a row of its own.
+  const main = { ...account, balances: first === undefined ? [] : [first] };
   return (
     <div className="flex min-w-0 flex-col gap-5" data-balance-account={account.id}>
       <Head headingRef={headingRef} tile={<VendorGlyph vendor={source.vendor} className="size-5" />} title={account.display_name ?? source.display_name}>
-        {(account.state === 'error' || first !== undefined) && <>
-          {state(account)}
-          {only?.daily_fall != null && account.state === 'ok'
-            && t(coversAWeek(only) ? 'settings.models.balance.dailyFallWeek' : 'settings.models.balance.dailyFall', { amount: money(only.daily_fall, only.currency) })}
-        </>}
+        {(account.state === 'error' || first !== undefined) && formatSentences([
+          state(main),
+          ...(first !== undefined && first.daily_fall !== null && account.state === 'ok'
+            ? [t(coversAWeek(first) ? 'settings.models.balance.dailyFallWeek' : 'settings.models.balance.dailyFall', { amount: money(first.daily_fall, first.currency) }) as string]
+            : []),
+        ], i18n.language)}
       </Head>
       {account.state === 'stale' && account.sources.some(keyRefused) && <p className="model-hub-accent-ink--gold text-xs">{t('models.balance.error.refused')}</p>}
       {first !== undefined && (
@@ -325,7 +327,7 @@ export const DirectBalance: React.FC<{
       )}
       {account.sources.map((item) => <KeyFacts key={item.source_id} source={item} title={t('settings.models.balance.thisKey') as string} now={now} text={text} dated />)}
       <MonthUse sourceId={source.source_id} readMonth={readMonth} onOpen={onOpenUsage} text={text} />
-      <Asked account={account} balance={balance} text={text} />
+      <Asked account={main} balance={balance} text={text} />
     </div>
   );
 };

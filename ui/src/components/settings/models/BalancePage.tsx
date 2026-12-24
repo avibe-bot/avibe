@@ -7,6 +7,7 @@ import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { DirectBalance, NoBalance, RelayBalance } from './Balance';
+import { createSourceCollectionReadAuthority } from './collectionReadAuthority';
 import { MODEL_HUB_USAGE_PATH, modelHubSourcePath } from './modelHubRoutes';
 import { modelsApi } from './modelsApi';
 import type { Source } from './types';
@@ -24,22 +25,36 @@ const Balance: React.FC<{ id: string }> = ({ id }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const balance = useBalance(true, id);
+  const read = useBalance(true, id);
   const [sources, setSources] = React.useState<Source[] | null>(null);
+  const [sourcesFailed, setSourcesFailed] = React.useState(false);
+  const [sourceReads] = React.useState(createSourceCollectionReadAuthority);
   const headingRef = React.useRef<HTMLHeadingElement>(null);
-  React.useEffect(() => {
-    let current = true;
-    // Without the Sources the page still stands; only the names of their models are missing.
-    modelsApi.listSources().then((list) => { if (current) setSources(list); }).catch(() => { if (current) setSources(NO_SOURCES); });
-    return () => { current = false; };
-  }, []);
+  // Without the Sources an account still stands, only the names of their models are missing;
+  // a provider that tells no balance is known by them alone.
+  const readSources = React.useCallback(() => sourceReads.read().then(
+    (result) => { if (result.kind === 'current') setSources(result.value); },
+    () => setSourcesFailed(true),
+  ), [sourceReads]);
+  React.useEffect(() => { void readSources(); }, [readSources]);
+  const { refresh } = read;
+  const balance = React.useMemo(() => ({
+    ...read,
+    refresh: async () => { await Promise.all([refresh(), sources === null ? readSources() : undefined]); },
+  }), [read, readSources, refresh, sources]);
 
   const account = balance.summary?.accounts.find((item) => item.id === id) ?? null;
-  const silent = balance.summary?.unsupported.includes(id) ? sources?.find((source) => source.id === id) ?? null : null;
+  // A plan that ends takes its account with it; the Source it was of then stands here without a balance.
+  const [lastSourceId, setLastSourceId] = React.useState(id);
+  const shownSourceId = account?.kind === 'direct' ? account.sources[0].source_id : lastSourceId;
+  if (shownSourceId !== lastSourceId) setLastSourceId(shownSourceId);
+  const silent = account === null && balance.summary?.unsupported.includes(lastSourceId)
+    ? sources?.find((source) => source.id === lastSourceId) ?? null
+    : null;
   const shown = account !== null || silent !== null;
   React.useEffect(() => { if (shown) headingRef.current?.focus(); }, [shown]);
   // Only a read made for this address can say that it names nothing.
-  const nothing = !shown && sources !== null && balance.answered === id && !balance.summary?.pending?.includes(id);
+  const nothing = !shown && (sources !== null || sourcesFailed) && balance.answered === id && !balance.summary?.pending?.includes(id);
 
   const open = (to: string) => { void navigate(to, { state: settingsOverlayContinuationState(location) }); };
   const back = () => {
@@ -56,6 +71,7 @@ const Balance: React.FC<{ id: string }> = ({ id }) => {
       {account !== null && (account.kind === 'relay'
         ? <RelayBalance account={account} balance={balance} sources={sources ?? NO_SOURCES} onOpenSource={(sourceId) => open(modelHubSourcePath(sourceId))} headingRef={headingRef} />
         : <DirectBalance account={account} balance={balance} readMonth={readMonth} onOpenUsage={() => open(MODEL_HUB_USAGE_PATH)} headingRef={headingRef} />)}
+      {!shown && !nothing && <p className="text-sm text-muted" role="status">{t('common.loading')}</p>}
       {silent !== null && <NoBalance source={silent} readMonth={readMonth} headingRef={headingRef} />}
       {nothing && (
         <div className="flex items-center justify-between gap-3 text-sm">

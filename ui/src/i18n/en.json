@@ -2420,7 +2420,7 @@
         "today": "today {{amount}}",
         "month": "30 days {{amount}}",
         "unsupported": "Avibe can't check this provider's balance.",
-        "untold": "This provider does not offer a balance check.",
+        "untold": "This provider does not report a balance.",
         "dailyFall": "It has been falling {{amount}} a day on average.",
         "dailyFallWeek": "It fell {{amount}} a day on average over the last 7 days.",
         "monthUsed": "Used in 30 days",
@@ -2428,9 +2428,9 @@
         "partlyUnpriced": "Some usage has no price yet",
         "state": {
           "amount": "{{amount}} left.",
-          "amountDays_one": "{{amount}} left, enough for about {{count}} day.",
-          "amountDays_other": "{{amount}} left, enough for about {{count}} days.",
-          "amountUnderADay": "{{amount}} left, enough for less than a day.",
+          "amountDays_one": "{{amount}} left, about {{count}} day.",
+          "amountDays_other": "{{amount}} left, about {{count}} days.",
+          "amountUnderADay": "{{amount}} left, less than a day.",
           "stale": "The balance could not be read. These figures are from {{ago}}.",
           "limitsOnly": "The relay reports the limits of these keys, not a balance.",
           "limitsOnlyOne": "The relay reports the limits of this key, not a balance.",
@@ -2453,7 +2453,7 @@
           "unlimited": "Unlimited, {{used}} used",
           "back": "back {{time}}",
           "resets": "resets {{time}}",
-          "tomorrow": "Tomorrow {{time}}"
+          "tomorrow": "tomorrow {{time}}"
         },
         "expiry": {
           "label": "Expires",
@@ -2465,7 +2465,7 @@
         "asked": {
           "at": "Read {{ago}}",
           "missed": "Could not be read; still the figures from {{ago}}",
-          "again": "Check again"
+          "again": "Ask again"
         }
       },
       "quota": {

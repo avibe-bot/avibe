@@ -207,11 +207,11 @@ describe('a balance on its own page', () => {
 
   it('MH-BALANCE-008: a provider names its parts in its own currency, one row each, and its list-price use', async () => {
     const { openUsage } = showDirect(direct({ balances: [
-      wallet({ currency: 'CNY', amount: 86.4, topped_up: 80, granted: 6.4, days_left: null, daily_fall: null }),
+      wallet({ currency: 'CNY', amount: 86.4, topped_up: 80, granted: 6.4, days_left: 2.2, daily_fall: 38.4 }),
       wallet({ currency: 'USD', amount: 12, topped_up: 12, granted: 0, days_left: null, daily_fall: null }),
     ] }), [{ source_id: 'src_a', api_cost_usd: 118.2, excluded_tokens: 0 }]);
     expect(screen.getByRole('heading', { name: 'DeepSeek' })).toBeTruthy();
-    expect(screen.getByText('余额 ¥86.40、$12.00。')).toBeTruthy();
+    expect(screen.getByText('余额 ¥86.40，约够 2 天。近 7 天平均每天掉 ¥38.40。')).toBeTruthy();
     expect([row('总余额'), row('充值的'), row('赠送的'), row('另一个币种的余额')]).toEqual([
       '总余额¥86.40', '充值的¥80.00', '赠送的¥6.40', '另一个币种的余额$12.00',
     ]);
@@ -225,6 +225,14 @@ describe('a balance on its own page', () => {
     const { container } = showDirect(direct({ balances: [wallet({ currency: 'CNY', amount: 86.4, daily_fall: 38.4, days_left: 2.2, pace_days: days })] }));
     expect(container.textContent).toContain(`余额 ¥86.40，约够 2 天。${text}`);
     await screen.findByText('近 30 天用了');
+  });
+
+  it('in English the two sentences keep a space between them', async () => {
+    await i18n.changeLanguage('en');
+    showDirect(direct());
+    expect(screen.getByText('¥86.40 left, about 2 days. It fell ¥38.40 a day on average over the last 7 days.')).toBeTruthy();
+    await screen.findByText('Used in 30 days');
+    await i18n.changeLanguage('zh');
   });
 
   it('a plan that tells only shares shows them without amounts, and no word of a balance or a relay', async () => {
@@ -309,6 +317,30 @@ describe('a balance on its own page', () => {
     expect(screen.getByText('用这个中转站的来源')).toBeTruthy();
     await userEvent.click(await screen.findByRole('button', { name: /Key A/ }));
     expect(screen.getByTestId('where').textContent).toBe('/settings/models?source=src_a');
+  });
+
+  it('a provider without a balance is found again after its first read failed', async () => {
+    vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({ ...summaryOf(relay()), unsupported: ['src_x'] });
+    vi.spyOn(modelsApi, 'refreshBalance').mockResolvedValue({ ...summaryOf(relay()), unsupported: ['src_x'] });
+    vi.spyOn(modelsApi, 'getUsageSummary').mockResolvedValue({ sources: [] } as unknown as UsageReport);
+    vi.spyOn(modelsApi, 'listSources').mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue([{ id: 'src_x', display_name: 'xAI', vendor: 'xai', base_url: null, models: [] }] as unknown as Source[]);
+    openPage('src_x');
+    await userEvent.click(await screen.findByRole('button', { name: '重新查询' }));
+    expect(await screen.findByRole('heading', { name: 'xAI' })).toBeTruthy();
+    expect(screen.getByText('这个供应商不提供余额查询。')).toBeTruthy();
+  });
+
+  it('a plan that ends while its page is open leaves the provider without a balance', async () => {
+    const plan = direct({ balances: [], sources: [key({ source_id: 'src_x', basis: 'plan', limits: [{ period: '5h', limit: null, used: null, remaining: null, used_pct: 38, resets_at: null }] })] });
+    vi.spyOn(modelsApi, 'getBalance').mockResolvedValue(summaryOf(plan));
+    vi.spyOn(modelsApi, 'refreshBalance').mockResolvedValue({ refresh_interval_seconds: 300, accounts: [], unsupported: ['src_x'] });
+    vi.spyOn(modelsApi, 'getUsageSummary').mockResolvedValue({ sources: [] } as unknown as UsageReport);
+    vi.spyOn(modelsApi, 'listSources').mockResolvedValue([{ id: 'src_x', display_name: 'Zhipu', vendor: 'zhipuai', base_url: null, models: [] }] as unknown as Source[]);
+    openPage(plan.id);
+    expect(screen.getByText('加载中...')).toBeTruthy();
+    await userEvent.click(await screen.findByRole('button', { name: '重新查询' }));
+    expect(await screen.findByText('Avibe 查不到这个供应商的余额。')).toBeTruthy();
   });
 
   it('an address that names nothing says so only after a read of its own, and offers another', async () => {

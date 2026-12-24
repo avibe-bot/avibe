@@ -56,6 +56,8 @@ const direct: BalanceAccount = {
   ...wallet, id: 'bal_0000000000000002', kind: 'direct', host: 'api.deepseek.com', display_name: 'DeepSeek',
   balances: [{
     currency: 'CNY', amount: 86.4, topped_up: 80, granted: 6.4, daily_fall: 38.4, days_left: 2.2, pace_days: 7, state: 'ok', fetched_at: at(-5), source_ids: ['src_deepseek'],
+  }, {
+    currency: 'USD', amount: 12, topped_up: 12, granted: 0, daily_fall: null, days_left: null, state: 'ok', fetched_at: at(-5), source_ids: ['src_deepseek'],
   }],
   sources: [key({ source_id: 'src_deepseek', display_name: 'DeepSeek', vendor: 'deepseek', currency: null, today_spend: null, month_spend: null })],
 };
