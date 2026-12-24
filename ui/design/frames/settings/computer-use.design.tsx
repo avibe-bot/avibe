@@ -21,7 +21,7 @@ const windowsShell = (value: Record<string, unknown>, actions: 'on' | 'on-off' =
 const proposedCopy = {
   'settings.computerUse.desktopControl.availability.computerUseStateUnverified': {
     en: 'Avibe could not verify the Computer Use state on this computer.',
-    zh: 'Avibe 无法验证这台电脑上的电脑操作状态。',
+    zh: 'Avibe 无法确认这台电脑上的电脑操作状态。',
   },
 };
 /** A Windows host with the Owner's full-desktop setting (`GET /api/settings/computer-use/full-desktop`),
