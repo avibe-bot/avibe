@@ -150,11 +150,13 @@ export function createHarnessApi(transport: ApiTransport) {
       if (params?.page) search.set('page', String(params.page));
       if (params?.limit) search.set('limit', String(params.limit));
       const qs = search.toString();
-      return getCachedJson<HarnessWaitsResult>(
-        qs ? `/api/harness/waits?${qs}` : '/api/harness/waits',
-        undefined,
-        opts,
-      );
+      const path = qs ? `/api/harness/waits?${qs}` : '/api/harness/waits';
+      // When handleError is false, still reject non-2xx silently (instead of
+      // resolving an error payload as an empty list) so callers retain prior rows.
+      if (opts?.handleError === false) {
+        return readHarnessDefinitionJson<HarnessWaitsResult>(path, { handleError: false });
+      }
+      return getCachedJson<HarnessWaitsResult>(path, undefined, opts);
     },
     runHarnessTaskNow: (taskId: string): Promise<HarnessTaskRunNowResult> =>
       postJson<HarnessTaskRunNowResult>(

@@ -39,6 +39,8 @@ def report(stage: str, **fields: object) -> None:
 class ApiClient:
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
+        parsed = urllib.parse.urlsplit(self.base_url)
+        self.origin = f"{parsed.scheme}://{parsed.netloc}"
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
         self.csrf_token = self._fetch_csrf()
@@ -59,7 +61,8 @@ class ApiClient:
         headers = {"Accept": "application/json"}
         data: bytes | None = None
         if method in ("POST", "PATCH", "PUT", "DELETE"):
-            headers["X-CSRF-Token"] = self.csrf_token
+            headers["Origin"] = self.origin
+            headers["X-Vibe-CSRF-Token"] = self.csrf_token
             if payload is not None:
                 headers["Content-Type"] = "application/json"
                 data = json.dumps(payload).encode("utf-8")

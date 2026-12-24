@@ -6966,6 +6966,8 @@
     "createDialog": {
       "kindLabel": "What to create"
     },
+    "backToContacts": "Contacts",
+    "loadErrorInitial": "Couldn't load the list.",
     "loadError": "Couldn't refresh the list; showing the last loaded items.",
     "open": {
       "loadError": "Couldn't load this item.",

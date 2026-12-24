@@ -6966,6 +6966,8 @@
     "createDialog": {
       "kindLabel": "创建哪一种"
     },
+    "backToContacts": "通讯录",
+    "loadErrorInitial": "暂时读不到列表。",
     "loadError": "暂时读不到列表，先显示上次读到的内容。",
     "open": {
       "loadError": "暂时读不到这一件的详情。",
