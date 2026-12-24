@@ -163,7 +163,7 @@ def _person_row(author, name, metadata):
 # A tuple comparison on this expression index can start at the beginning
 # of the Session or timestamp. Seek the two disjoint ranges instead. One
 # LIMIT covers both, before even the branch and transcript filters.
-_LATER = '''SELECT m.type, m.author, m.author_name, m.metadata_json, m.context_seq, e.event_id
+_LATER = '''SELECT m.type, m.author, m.author_name, m.metadata_json, m.context_seq, e.event_id, m.id
     FROM messages m INDEXED BY ix_messages_session_transcript_id
     LEFT JOIN context_message_epochs e ON e.message_id=m.id
     WHERE m.session_id=? AND coalesce(m.delivered_at,m.created_at)'''
@@ -174,12 +174,15 @@ _WALK = f'''SELECT * FROM ({_LATER}=? AND m.id>? ORDER BY m.id)
 
 def unanswered(conn: Connection, sid: str, target, cut) -> bool:
     """Inspect at most 500 raw rows. Row 501 only signals overflow."""
+    from storage.message_deliveries import TOPIC_INPUT
     from storage.messages_service import TRANSCRIPT_TYPES
 
     with conn.exec_driver_sql(_WALK, (sid, target.displayed_at, target.id, sid, target.displayed_at)) as rows:
-        for n, (kind, author, name, metadata, seq, epoch) in enumerate(rows):
+        for n, (kind, author, name, metadata, seq, epoch, mid) in enumerate(rows):
             if n == 500:
                 return False
+            if mid.startswith(TOPIC_INPUT):
+                continue
             if cut and (seq or 0) <= cut.seq and epoch != cut.event_id:
                 continue
             if kind in TRANSCRIPT_TYPES and _person_row(author, name, metadata):

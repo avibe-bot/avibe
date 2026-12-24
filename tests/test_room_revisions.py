@@ -221,7 +221,7 @@ async def test_person_input_suppresses_the_offer_even_when_the_head_is_live(live
     assert (await _manager()._steer_input_metadata(claimed)).room_ref is None
 
 
-@pytest.mark.parametrize('kind', ['queued', 'member', 'im', 'merged_im', 'topic', 'comment', 'button', 'harness'])
+@pytest.mark.parametrize('kind', ['queued', 'member', 'im', 'merged_im', 'topic', 'partner_topic', 'comment', 'button', 'harness'])
 async def test_next_task_after_silent_turn_respects_people_below_the_result(live, bot, queue, kind):
     """A new Turn has no person or IM route of its own. Acceptance order, not submission, settles the display."""
     from core.im_input import admit_room_input
@@ -243,12 +243,20 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
             deliveries.insert_delivery(conn, delivery_id='first', session_id=SID, state='queued', priority='p1',
                                        snapshot=snapshot, dispatch_text='first')
             ids.append('first')
+        if kind == 'partner_topic':
+            from core.topics import admit_owner_input
+            ids.append(admit_owner_input(conn, SID, 'top23456789ab', 'avibe::channel::top23456789ab',
+                                         'private', 'external', 'words')['id'])
         if kind in ('im', 'merged_im', 'topic'):
             topic = kind == 'topic'
             origin = {'platform': 'avibe' if topic else 'slack', 'sender_id': 'owner' if topic else 'member',
                       'room': 'channel', 'message_id': 'external', 'role': 'admin', 'is_reply': False, 'body_chars': 5}
             ids.append(admit_room_input(conn, SID, origin, 'external', 'words', 'room', owner_topic=topic).delivery['id'])
         turn = _accept(conn, ids)
+        if kind == 'partner_topic':
+            from storage import message_revisions
+            assert not message_revisions.web_only(conn, SID, turn, require_input=True)
+            assert not message_revisions.offer(conn, SID, turn)
         assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
                                            evidence_kind='terminal_result')['changed']
     assert _head(engine)['message_id'] == mid and not _head(engine)['freeze_delivery_id']
@@ -256,7 +264,7 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
     ref = f'{mid}@1'
     offer = (await _start_facts(engine, task)).room_ref
     result = _call(engine, ref, 'new')
-    if kind == 'harness':
+    if kind in ('harness', 'partner_topic'):
         assert offer == ref and result['changed']
     else:
         assert (offer, result.get('code')) == (None, 'superseded')
