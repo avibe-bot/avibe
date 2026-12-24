@@ -78,6 +78,9 @@ export type AgentBotSummary = {
 /** An emoji avatar as the API accepts it (`PATCH`/`POST` `avatar`). */
 export type BotEmojiAvatarInput = { emoji: string; hue: number };
 
+/** What stops when a Bot is removed; `stoppedCommands` are among the `waits`. */
+export type BotRemovalCounts = { waits: number; stoppedCommands: number; groups: number; direct: number };
+
 /** Generated Session ids are `ses` plus characters without `_`, so `ses_` is the
  *  Bots' namespace alone (D2). Whether a Bot still owns the id is the list's call. */
 export const BOT_SESSION_ID_PREFIX = 'ses_';

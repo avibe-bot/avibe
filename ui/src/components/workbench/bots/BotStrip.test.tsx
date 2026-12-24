@@ -31,6 +31,7 @@ vi.mock('../../ui/bot-avatar', async (importOriginal) => {
 
 const api = vi.hoisted(() => ({
   removeBot: vi.fn(),
+  getBotRemovalCounts: vi.fn(async () => ({ waits: 0, stoppedCommands: 0, groups: 0, direct: 0 })),
   listInbox: vi.fn(),
   listSessionMessages: vi.fn(),
   sendSessionMessage: vi.fn(),

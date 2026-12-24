@@ -38,6 +38,7 @@ type FakeApi = {
   connectWorkbenchEvents: ReturnType<typeof vi.fn>;
   readModelHubAgentCatalogForModelPicker: ReturnType<typeof vi.fn>;
   removeBot: ReturnType<typeof vi.fn>;
+  getBotRemovalCounts: ReturnType<typeof vi.fn>;
 };
 
 const apiRef = vi.hoisted(() => ({ current: null as FakeApi | null }));
@@ -192,6 +193,7 @@ function makeApi(
     // No Model Hub record: the model field offers no Add model exit.
     readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(null),
     removeBot: vi.fn().mockResolvedValue(undefined),
+    getBotRemovalCounts: vi.fn().mockResolvedValue({ waits: 0, stoppedCommands: 0, groups: 0, direct: 0 }),
   };
 }
 

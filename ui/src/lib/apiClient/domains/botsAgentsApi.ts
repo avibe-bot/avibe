@@ -6,6 +6,7 @@ import {
   parseBot,
   type Bot,
   type BotEmojiAvatarInput,
+  type BotRemovalCounts,
 } from '../../bots';
 import type { CustomAssistant, TrialProgressEvent, TrialResult } from '../../customAssistants';
 import { mcpPath } from '../../mcpPath';
@@ -99,6 +100,17 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     })),
+    /** What stops with the Bot. An older server or a failed read throws: nothing is known then. */
+    getBotRemovalCounts: async (handle: string): Promise<BotRemovalCounts> => {
+      const { counts } = await botRequest(`/api/bots/${encodeURIComponent(handle)}/remove-preview`, { cache: 'no-store' }) as { counts?: Record<string, unknown> };
+      const read = (key: string) => (typeof counts?.[key] === 'number' ? counts[key] : 0);
+      return {
+        waits: read('tasks') + read('watches'),
+        stoppedCommands: read('stopped_commands'),
+        groups: read('groups'),
+        direct: read('direct'),
+      };
+    },
     removeBot: async (handle: string): Promise<void> => {
       await botRequest(`/api/bots/${encodeURIComponent(handle)}`, { method: 'DELETE' });
     },
