@@ -12,9 +12,12 @@ use tauri::{AppHandle, Manager, Webview};
 
 // Native store erasure (WKWebsiteDataStore.removeDataOfTypes / WebView2
 // ClearBrowsingDataAll) coordinates across out-of-process browser storage
-// daemons and gets its own 30 s budget; destruction and UI barriers stay at 10 s.
+// daemons and gets its own 30 s budget; destruction, cookie readback,
+// directory removal retry and UI barriers stay at 10 s.
 const ERASE_TIMEOUT: Duration = Duration::from_secs(30);
 const DESTROY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DIRECTORY_REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
+const DIRECTORY_REMOVE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Project and verify the native cookie tuple before the destination can load.
 /// Wry's macOS adapter writes the string "FALSE" for Some(false); Foundation
@@ -81,14 +84,22 @@ fn erase_completed(window: &Webview) -> Result<(), String> {
     receiver
         .recv_timeout(ERASE_TIMEOUT)
         .map_err(|_| "instance store erasure timed out")??;
-    if !window
-        .cookies()
-        .map_err(|_| "instance cookie readback failed")?
-        .is_empty()
-    {
+    if !cookies_empty_within(window, DESTROY_TIMEOUT)? {
         return Err("instance cookies remain after native erasure completion".into());
     }
     Ok(())
+}
+
+fn cookies_empty_within(window: &Webview, timeout: Duration) -> Result<bool, String> {
+    let view = window.clone();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(view.cookies().map(|cookies| cookies.is_empty()));
+    });
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|_| "instance cookie readback timed out".to_owned())?
+        .map_err(|_| "instance cookie readback failed".to_owned())
 }
 
 pub fn destroy_completed(window: &Webview) -> Result<(), String> {
@@ -147,19 +158,32 @@ fn main_thread_barrier(app: &AppHandle, timeout_error: &'static str) -> Result<(
         .map_err(|_| timeout_error.to_owned())
 }
 
-/// Remove a disposable store's on-disk directory if present; fail closed on any
-/// error other than `NotFound` so retries never settle while files stay behind.
-pub(crate) fn remove_store_directory(directory: &mut Option<tempfile::TempDir>) -> Result<(), String> {
-    let Some(dir) = directory.as_ref() else {
-        return Ok(());
-    };
-    match std::fs::remove_dir_all(dir.path()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
-    }
+/// Remove a disposable store's on-disk directory, retrying up to `timeout`
+/// off the async worker while failing closed on any error other than `NotFound`.
+pub(crate) fn remove_store_directory_within(
+    directory: &mut Option<tempfile::TempDir>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let Some(dir) = directory.as_ref() else { return Ok(()) };
+    remove_path_within(dir.path(), timeout)?;
     directory.take();
     Ok(())
+}
+
+pub(crate) fn remove_path_within(path: &std::path::Path, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => {
+                    std::thread::sleep(DIRECTORY_REMOVE_INTERVAL.min(remaining));
+                }
+                _ => return Err(error.to_string()),
+            },
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

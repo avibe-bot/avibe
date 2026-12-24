@@ -405,6 +405,7 @@ impl Cleanup {
 fn retire_window_step<V, W>(
     observed: &AtomicBool,
     directory: &Mutex<Option<tempfile::TempDir>>,
+    remove_timeout: std::time::Duration,
     find_webview: impl Fn() -> Option<V>,
     find_window: impl Fn() -> Option<W>,
     retire_webview: impl FnOnce(V) -> Result<(), String>,
@@ -422,7 +423,7 @@ fn retire_window_step<V, W>(
         find_window().map_or(Ok(()), destroy_window)
     };
     let removed = if find_webview().is_none() && find_window().is_none() {
-        crate::instance_store::remove_store_directory(&mut directory.lock().expect("directory"))
+        crate::instance_store::remove_store_directory_within(&mut directory.lock().expect("directory"), remove_timeout)
     } else {
         Err("app_window_still_registered".to_owned())
     };
@@ -1504,6 +1505,7 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
                 retire_window_step(
                     &owned.observed,
                     &owned.directory,
+                    crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,
                     || {
                         app_owned
                             .get_webview_window(&label_owned)
@@ -2109,6 +2111,7 @@ mod tests {
                 retire_window_step(
                     &obs,
                     &dir,
+                    std::time::Duration::ZERO,
                     || Option::<()>::None,
                     || Option::<()>::None,
                     |_| Ok(()),
@@ -2151,6 +2154,7 @@ mod tests {
                 retire_window_step(
                     &observed,
                     &directory,
+                    std::time::Duration::ZERO,
                     || present.load(Ordering::SeqCst).then_some(()),
                     || present.load(Ordering::SeqCst).then_some(()),
                     |()| Err("instance store erasure timed out".into()),
@@ -2174,6 +2178,7 @@ mod tests {
                 retire_window_step(
                     &observed,
                     &directory,
+                    std::time::Duration::ZERO,
                     || present.load(Ordering::SeqCst).then_some(()),
                     || present.load(Ordering::SeqCst).then_some(()),
                     |()| panic!("webview is already gone"),
@@ -2200,6 +2205,7 @@ mod tests {
                 retire_window_step(
                     &obs,
                     &dir,
+                    std::time::Duration::ZERO,
                     || Some(()),
                     || Some(()),
                     |()| Err("instance store erasure timed out".into()),
@@ -2234,6 +2240,7 @@ mod tests {
                 retire_window_step(
                     &obs,
                     &dir,
+                    std::time::Duration::ZERO,
                     || v_alive.load(Ordering::SeqCst).then_some(()),
                     || p_alive.load(Ordering::SeqCst).then_some(()),
                     |()| {
@@ -2266,6 +2273,7 @@ mod tests {
                 retire_window_step(
                     &obs,
                     &dir,
+                    std::time::Duration::ZERO,
                     || v_alive.load(Ordering::SeqCst).then_some(()),
                     || p_alive.load(Ordering::SeqCst).then_some(()),
                     |()| panic!("webview is already gone"),
@@ -2317,17 +2325,22 @@ mod tests {
             let pres = locked_present.clone();
             let dir = locked_directory.clone();
             let res = begin_synthetic(&locked_records, "locked", &locked_entry, async move {
-                retire_window_step(
-                    &obs,
-                    &dir,
-                    || pres.load(Ordering::SeqCst).then_some(()),
-                    || pres.load(Ordering::SeqCst).then_some(()),
-                    |()| Err("instance store erasure timed out".into()),
-                    |()| {
-                        pres.store(false, Ordering::SeqCst);
-                        Ok(())
-                    },
-                )
+                tokio::task::spawn_blocking(move || {
+                    retire_window_step(
+                        &obs,
+                        &dir,
+                        std::time::Duration::from_millis(80),
+                        || pres.load(Ordering::SeqCst).then_some(()),
+                        || pres.load(Ordering::SeqCst).then_some(()),
+                        |()| Err("instance store erasure timed out".into()),
+                        |()| {
+                            pres.store(false, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                })
+                .await
+                .unwrap()
             })
             .await;
             assert!(res.is_err(), "attempt {attempt} must fail while directory is locked");
@@ -2335,24 +2348,39 @@ mod tests {
             assert_eq!(locked_records.lock().unwrap().snapshot().len(), 1);
         }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&unlock_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        #[cfg(windows)]
-        drop(windows_lock);
+        // Release the lock briefly after the retry starts to prove the
+        // blocking retry loop clears transient locks (e.g. msedgewebview2.exe)
+        // on the same attempt without reporting failure.
+        let path_to_unlock = locked_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&unlock_parent, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(&path_to_unlock, std::fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(windows)]
+            {
+                let _ = path_to_unlock;
+                drop(windows_lock);
+            }
+        });
 
         let final_res = begin_synthetic(&locked_records, "locked", &locked_entry, async move {
-            retire_window_step(
-                &locked_observed,
-                &locked_directory,
-                || locked_present.load(Ordering::SeqCst).then_some(()),
-                || locked_present.load(Ordering::SeqCst).then_some(()),
-                |()| panic!("webview is already gone"),
-                |()| panic!("window is already gone"),
-            )
+            tokio::task::spawn_blocking(move || {
+                retire_window_step(
+                    &locked_observed,
+                    &locked_directory,
+                    std::time::Duration::from_secs(2),
+                    || locked_present.load(Ordering::SeqCst).then_some(()),
+                    || locked_present.load(Ordering::SeqCst).then_some(()),
+                    |()| panic!("webview is already gone"),
+                    |()| panic!("window is already gone"),
+                )
+            })
+            .await
+            .unwrap()
         })
         .await;
         assert_eq!(final_res, Ok(()));
