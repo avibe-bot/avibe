@@ -10,6 +10,7 @@
 //!   an exact match for the current executable without `--login` is upgraded
 //!   once in place without touching `StartupApproved\Run`.
 
+#[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 
 use crate::updater;
@@ -355,9 +356,9 @@ mod win_registry {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
-    pub(super) type HKEY = isize;
-    pub(super) const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as i32 as isize;
-    pub(super) const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002u32 as i32 as isize;
+    pub(super) type Hkey = isize;
+    pub(super) const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
+    pub(super) const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002u32 as i32 as isize;
 
     const ERROR_SUCCESS: u32 = 0;
     const KEY_READ: u32 = 0x0002_0019;
@@ -367,14 +368,14 @@ mod win_registry {
     #[link(name = "advapi32")]
     extern "system" {
         fn RegOpenKeyExW(
-            hkey: HKEY,
+            hkey: Hkey,
             lp_sub_key: *const u16,
             ul_options: u32,
             sam_desired: u32,
-            phk_result: *mut HKEY,
+            phk_result: *mut Hkey,
         ) -> u32;
         fn RegQueryValueExW(
-            hkey: HKEY,
+            hkey: Hkey,
             lp_value_name: *const u16,
             lp_reserved: *mut u32,
             lp_type: *mut u32,
@@ -382,31 +383,31 @@ mod win_registry {
             lpcb_data: *mut u32,
         ) -> u32;
         fn RegSetValueExW(
-            hkey: HKEY,
+            hkey: Hkey,
             lp_value_name: *const u16,
             reserved: u32,
             dw_type: u32,
             lp_data: *const u8,
             cb_data: u32,
         ) -> u32;
-        fn RegCloseKey(hkey: HKEY) -> u32;
+        fn RegCloseKey(hkey: Hkey) -> u32;
         #[cfg(test)]
         pub(super) fn RegCreateKeyExW(
-            hkey: HKEY,
+            hkey: Hkey,
             lp_sub_key: *const u16,
             reserved: u32,
             lp_class: *const u16,
             dw_options: u32,
             sam_desired: u32,
             lp_security_attributes: *const core::ffi::c_void,
-            phk_result: *mut HKEY,
+            phk_result: *mut Hkey,
             lpdw_disposition: *mut u32,
         ) -> u32;
         #[cfg(test)]
-        pub(super) fn RegDeleteKeyW(hkey: HKEY, lp_sub_key: *const u16) -> u32;
+        pub(super) fn RegDeleteKeyW(hkey: Hkey, lp_sub_key: *const u16) -> u32;
     }
 
-    pub(super) struct RegKeyGuard(pub(super) HKEY);
+    pub(super) struct RegKeyGuard(pub(super) Hkey);
     impl Drop for RegKeyGuard {
         fn drop(&mut self) {
             unsafe {
@@ -419,10 +420,10 @@ mod win_registry {
         OsStr::new(value).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    pub(super) fn read_reg_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    pub(super) fn read_reg_sz(root: Hkey, subkey: &str, name: &str) -> Option<String> {
         let subkey_w = wide(subkey);
         let name_w = wide(name);
-        let mut handle: HKEY = 0;
+        let mut handle: Hkey = 0;
         if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut handle) } != ERROR_SUCCESS {
             return None;
         }
@@ -460,8 +461,11 @@ mod win_registry {
             return None;
         }
         let mut units: Vec<u16> = bytes[..byte_len as usize]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         while units.last() == Some(&0) {
             units.pop();
@@ -469,11 +473,11 @@ mod win_registry {
         String::from_utf16(&units).ok()
     }
 
-    pub(super) fn write_reg_sz(root: HKEY, subkey: &str, name: &str, value: &str) -> bool {
+    pub(super) fn write_reg_sz(root: Hkey, subkey: &str, name: &str, value: &str) -> bool {
         let subkey_w = wide(subkey);
         let name_w = wide(name);
         let value_w = wide(value);
-        let mut handle: HKEY = 0;
+        let mut handle: Hkey = 0;
         if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_SET_VALUE, &mut handle) } != ERROR_SUCCESS {
             return false;
         }
@@ -494,7 +498,7 @@ mod win_registry {
     /// Reads `name` under `root\subkey`; only when present and an exact match
     /// for `current_exe` without `--login`, rewrites it in place to add `--login`.
     /// Never creates missing keys/values and never touches `StartupApproved\Run`.
-    pub(super) fn upgrade_run_value_in_key(root: HKEY, subkey: &str, name: &str, current_exe: &str) -> bool {
+    pub(super) fn upgrade_run_value_in_key(root: Hkey, subkey: &str, name: &str, current_exe: &str) -> bool {
         let Some(existing) = read_reg_sz(root, subkey, name) else {
             return false;
         };
