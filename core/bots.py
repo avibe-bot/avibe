@@ -48,7 +48,7 @@ from core.vibe_agents import (
     is_main_bot_agent,
     normalize_agent_name,
 )
-from core.inbox_events import publish_bots_changed, publish_mailboxes_updated
+from core.inbox_events import publish_bots_changed, publish_definitions_updated, publish_mailboxes_updated
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
     SYSTEM_BOT_HANDLES,
@@ -252,6 +252,7 @@ class Bot:
     hide_details: bool = True
     #: When the user last sent this Bot a message (D13), read only for the display order (``list_bots_by_recent_use``).
     last_user_message_at: Optional[str] = None
+    removal_counts: Optional[dict[str, int]] = None
 
     @property
     def builtin(self) -> bool:
@@ -857,12 +858,20 @@ class BotService:
                 record["hide_details"] = previous["hide_details"]
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
-            from storage.workbench_sessions_service import sync_bot_route
+            from storage.bot_removal import resume_removed_work
+            from storage.workbench_sessions_service import ensure_bot_session, sync_bot_route
 
+            if previous.get("pause_id"):
+                # Repair visibility before testing whether another removed Bot blocks the return.
+                ensure_bot_session(conn, session_id=bot_session_id(handle), agent={"id": agent.id, "name": agent.name},
+                                   workdir=str(bot_directory(handle)), title=name, authorization_context=context)
             sync_bot_route(conn, bot_session_id(handle), agent_id=agent.id)
+            changed = resume_removed_work(conn, agent.id, previous)
             # A Bot set again reconnects its conversation, and with it when the user last wrote there.
             bot = self._require_bot(conn, handle)
         self.ensure_home(bot, authorization_context=context)
+        for kind in changed:
+            publish_definitions_updated(definition_type=kind)
         publish_bots_changed(bot.handle)
         return bot
 
@@ -908,16 +917,34 @@ class BotService:
         publish_bots_changed(handle)
         return updated
 
+    def _removable(self, conn, handle, context):
+        bot = self._require_bot(conn, handle)
+        if bot.builtin:
+            raise BotError("bot_main_not_removable", "The main Bot cannot be removed", status=409)
+        VibeAgentStore._require_manageable_agent(conn, bot.agent, user_context=context)
+        return bot
+
+    def removal_preview(self, handle: str, *, authorization_context: Any = None) -> dict[str, int]:
+        from storage.bot_removal import removal_counts
+
+        context = require_instance_role(authorization_context, "owner")
+        with self.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            return removal_counts(conn, self._removable(conn, handle, context))
+
     def remove_bot(self, handle: str, *, authorization_context: Any = None) -> Bot:
         """Drop the Bot role, keeping the Agent, the Session, and the directory (D4 ``remove``)."""
+        from uuid import uuid4
+        from storage.background_turn_runs import run_update_event_transaction
+        from storage.bot_removal import removal_counts
+
         context = require_instance_role(authorization_context, "owner")
-        with self.engine.begin() as conn:
+        with run_update_event_transaction(self.engine) as conn:
             reserve_write_lock(conn)
-            bot = self._require_bot(conn, handle)
-            if bot.builtin:
-                raise BotError("bot_main_not_removable", "The main Bot cannot be removed", status=409)
-            VibeAgentStore._require_manageable_agent(conn, bot.agent, user_context=context)
+            bot = self._removable(conn, handle, context)
             record = dict(agent_bot_record(bot.agent) or {})
+            record["pause_id"] = f"{bot.agent.id}:{uuid4().hex}"
+            counts = removal_counts(conn, bot, pause_id=record["pause_id"])
             from core import mail_names
 
             now = datetime.now(timezone.utc)
@@ -926,8 +953,11 @@ class BotService:
             closed = mail_names.close_mailbox(conn, handle, now)
         if closed:
             publish_mailboxes_updated()
+        for kind, key in (("scheduled", "tasks"), ("watch", "watches")):
+            if counts[key]:
+                publish_definitions_updated(definition_type=kind)
         publish_bots_changed(handle)
-        return bot
+        return replace(bot, removal_counts=counts)
 
     def set_avatar_image(self, handle: str, data: bytes, *, authorization_context: Any = None) -> Bot:
         """Store an uploaded avatar as ``avatar.png`` in the Bot's directory, scaled to 256px (D5)."""
