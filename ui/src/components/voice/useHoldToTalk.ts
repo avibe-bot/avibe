@@ -809,11 +809,29 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (take.current?.adopt && !take.current.started) void nativeVoiceHoldReject(take.current.adopt);
     if (take.current?.desktopAdopt && !take.current.started) void desktopVoiceStop(take.current.desktopAdopt);
     // Nothing of the take is kept: its stored copy goes too (a no-op once it was discarded).
+    // Ruling 7: on any non-cancel ending (no-sound, too-short, mic failure, interruption), a
+    // failed earlier recording from Cancel + Undo is detached to pending voice items so it can
+    // still be retried; only the user's own Cancel or App Lock (`how` is null or 'cancelled')
+    // deletes it.
     pendingPriorRef.current = null;
     restoredSettleRef.current = null;
     detachedSendMetadataRef.current = null;
-    abortDetachedPriors();
-    take.current?.priorTakes?.forEach((prior) => prior.dictation.abort());
+    const preserveFailedPrior = how !== null && how !== 'cancelled';
+    if (preserveFailedPrior) {
+      const priors = detachedPriorsRef.current;
+      detachedPriorsRef.current = [];
+      for (const prior of priors) {
+        if (prior.priorFailed) prior.dictation.detach();
+        else prior.dictation.abort();
+      }
+      take.current?.priorTakes?.forEach((prior) => {
+        if (prior.priorFailed) prior.dictation.detach();
+        else prior.dictation.abort();
+      });
+    } else {
+      abortDetachedPriors();
+      take.current?.priorTakes?.forEach((prior) => prior.dictation.abort());
+    }
     take.current?.dictation.abort();
     take.current = null;
     retryingKeptTake.current = false;
@@ -1007,14 +1025,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         return;
       }
       // Finding 1 / Ruling 3 / Ruling 7: if still awaiting real audio and no words reached the
-      // card, keep any failed prior recording as interrupted (never delete it), otherwise report
-      // `mic-interrupted` and show `noSound` instead of blaming the user for silence.
-      const hasFailedPrior = Boolean(current.priorTakes?.some((prior) => prior.priorFailed));
+      // card, report `mic-interrupted` and show `noSound` instead of blaming the user for silence
+      // (`end()` detaches any failed prior recording to pending voice items).
       if (current.awaitingLive && !trimmed) {
-        if (hasFailedPrior) {
-          interrupt('system', '');
-          return;
-        }
         end('no-sound', { outcome: 'interrupted', interruptReason: 'mic-interrupted' });
         return;
       }
@@ -1034,7 +1047,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       }
       const reason = failureReason(current, error);
       if (reason === 'mic-interrupted') {
-        if (trimmed || hasFailedPrior) {
+        if (trimmed) {
           interrupt('system', trimmed);
           return;
         }
@@ -1247,13 +1260,25 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         if (hasEarlier) {
           current.ending = 'system';
           current.dictation.abort();
+          // Clear starting state as soon as the timer closes the microphone, even while waiting
+          // for a pending earlier transcription.
+          current.awaitingLive = false;
+          current.startingShown = false;
+          if (mounted.current) {
+            setMicStarting(false);
+            setAwaitingLiveState(false);
+          }
           if (current.priorPromise) {
             void resolveCombinedWords(current, '').then((combined) => {
               if (take.current !== current) return;
-              interrupt('system', combined.trim());
+              const trimmed = combined.trim();
+              if (trimmed) interrupt('system', trimmed);
+              else end('no-sound');
             });
-          } else {
+          } else if (current.prefixText.trim()) {
             interrupt('system', current.prefixText.trim());
+          } else {
+            end('no-sound');
           }
           return;
         }

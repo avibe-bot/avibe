@@ -3072,27 +3072,141 @@ describe('a hold the iOS App recognises', () => {
       cleanup();
       await elapse(20);
 
-      // 3) Prior failed offline, resumed take ended by the App before audio (both voiceHold 4 and 3):
-      //    keeps interrupted state and never aborts the failed prior recording.
-      for (const live4 of [true, false]) {
-        pipeline.takes = [];
-        await lockLive('');
-        native.holdLive.mockReturnValue(live4);
-        act(() => hold.cancelLocked());
-        await elapse(500);
-        act(() => hold.undoCancel());
-        await elapse(400);
-        await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('connection')));
-        await flush();
-        pipeline.takes[1].captureClass.mockReturnValue('no_frames');
-        await act(async () => pipeline.takes[1].reject(nativeCaptureEndedError('interrupted')));
-        await flush();
-        expect(hold.phase, `live4=${live4}`).toBe('interrupted');
-        expect(hold.interruptReason, `live4=${live4}`).toBe('system');
-        expect(pipeline.takes[0].abort, `live4=${live4}`).not.toHaveBeenCalled();
+      // 3) Prior failed offline (cases a to d + pre-audio App end + timer), on BOTH voiceHold 4 and 3:
+      //    detaches the failed prior take to pending voice items (never aborts it) and shows the ordinary note,
+      //    while own Cancel (5 s) and App Lock still abort (delete) it.
+      const setupFailedPrior = async (live4: boolean, startMs = 0, failCode: string | null = 'connection') => {
         cleanup();
         await elapse(20);
+        pipeline.takes = [];
+        pipeline.startMs = 0;
+        native.holdLive.mockReturnValue(live4);
+        const el = await mountFollowed({ onSystemInterrupt: 'interrupt' });
+        down(el);
+        await elapse(200);
+        await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+        await elapse(50);
+        if (live4) await say({ phase: 'live', take: 'n1', surface: surfaceId() });
+        const l = hold.geo!.t.lock;
+        move(el, hold.geo!.rootBottom - l.b, hold.geo!.rootLeft + l.x);
+        up(el, hold.geo!.rootBottom - l.b, hold.geo!.rootLeft + l.x);
+        await elapse(4_000);
+        act(() => hold.cancelLocked());
+        await elapse(300);
+        pipeline.startMs = startMs;
+        act(() => hold.undoCancel());
+        await elapse(50);
+        await flush();
+        if (failCode) {
+          await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError(failCode)));
+          await flush();
+        }
+        pipeline.takes[1].canRetry.mockReturnValue(false);
+        pipeline.takes[1].captureClass.mockReturnValue('no_frames');
+        return pipeline.takes[1];
+      };
+
+      for (const live4 of [true, false]) {
+        const tag = live4 ? 'v4' : 'v3';
+        // a) Undo, then Send / Edit / blur before start answered -> detached, not aborted.
+        for (const action of ['send', 'edit', 'blur'] as const) {
+          await setupFailedPrior(live4, 2_000);
+          if (action === 'send') act(() => hold.sendLocked());
+          else if (action === 'edit') act(() => hold.editLocked());
+          else act(() => { window.dispatchEvent(new Event('blur')); });
+          await flush();
+          expect(hold.phase, `${tag} a-${action}`).toBe('idle');
+          expect(pipeline.takes[0].detach, `${tag} a-${action}`).toHaveBeenCalledTimes(1);
+          expect(pipeline.takes[0].abort, `${tag} a-${action}`).not.toHaveBeenCalled();
+        }
+        // b) Undo, then mic refused/busy or App ends before start answered -> detached, not aborted.
+        let resumed = await setupFailedPrior(live4, 2_000);
+        await act(async () => resumed.reject(Object.assign(new Error('busy'), { name: 'NotReadableError' })));
+        await flush();
+        expect(hold.outcome, `${tag} b-busy`).toBe('mic-busy');
+        expect(pipeline.takes[0].detach, `${tag} b-busy`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} b-busy`).not.toHaveBeenCalled();
+
+        resumed = await setupFailedPrior(live4, 2_000);
+        await act(async () => resumed.reject(nativeCaptureEndedError('interrupted')));
+        await flush();
+        expect(hold.phase, `${tag} b-app-end`).toBe('idle');
+        expect(pipeline.takes[0].detach, `${tag} b-app-end`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} b-app-end`).not.toHaveBeenCalled();
+
+        // c) Undo, no audio, then Send / Edit / blur -> detached, not aborted.
+        for (const action of ['send', 'edit', 'blur'] as const) {
+          resumed = await setupFailedPrior(live4);
+          if (action === 'send') act(() => hold.sendLocked());
+          else if (action === 'edit') act(() => hold.editLocked());
+          else act(() => { window.dispatchEvent(new Event('blur')); });
+          await flush();
+          await act(async () => resumed.reject(new VoiceTranscriptionError('empty')));
+          await flush();
+          expect(hold.phase, `${tag} c-${action}`).toBe('idle');
+          expect(pipeline.takes[0].detach, `${tag} c-${action}`).toHaveBeenCalledTimes(1);
+          expect(pipeline.takes[0].abort, `${tag} c-${action}`).not.toHaveBeenCalled();
+        }
+        // d) Undo, mic live, silent, tap Send -> detached, not aborted.
+        resumed = await setupFailedPrior(live4);
+        resumed.captureClass.mockReturnValue('silence');
+        act(() => resumed.input.onAudio?.());
+        act(() => hold.sendLocked());
+        await act(async () => resumed.reject(new VoiceTranscriptionError('empty')));
+        await flush();
+        expect(hold.outcome, `${tag} d-silent`).toBe('too-short');
+        expect(pipeline.takes[0].detach, `${tag} d-silent`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} d-silent`).not.toHaveBeenCalled();
+
+        // Started resumed take ended by App before audio -> no-sound note, prior detached, not aborted.
+        resumed = await setupFailedPrior(live4);
+        await act(async () => resumed.reject(nativeCaptureEndedError('interrupted')));
+        await flush();
+        expect(hold.phase, `${tag} app-end-started`).toBe('idle');
+        expect(hold.outcome, `${tag} app-end-started`).toBe('no-sound');
+        expect(pipeline.takes[0].detach, `${tag} app-end-started`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} app-end-started`).not.toHaveBeenCalled();
+
+        // Own Cancel (+ 5 s) still aborts (deletes) the failed prior recording.
+        await setupFailedPrior(live4);
+        act(() => hold.cancelLocked());
+        await elapse(5_100);
+        expect(pipeline.takes[0].abort, `${tag} own-cancel`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].detach, `${tag} own-cancel`).not.toHaveBeenCalled();
       }
+
+      // 10 s timer while prior transcription is still pending: closes mic and clears starting
+      // immediately (P3 #2), then detaches failed prior on rejection and ends with no-sound.
+      const pendingResumed = await setupFailedPrior(true, 0, null);
+      await elapse(10_100);
+      await flush();
+      expect(pendingResumed.abort).toHaveBeenCalled();
+      expect(hold.micStarting).toBe(false);
+      expect(hold.awaitingLive).toBe(false);
+      await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('connection')));
+      await flush();
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('no-sound');
+      expect(pipeline.takes[0].detach).toHaveBeenCalledTimes(1);
+      expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
+
+      // App Lock still deletes (aborts) the prior take on a running undo-resumed take.
+      await setupFailedPrior(true, 0, 'connection');
+      act(() => {
+        Object.assign(window, { __AVIBE_VOICE_LOCK__: { revision: 20, locked: true } });
+        window.dispatchEvent(new Event('avibe:voice-lock'));
+      });
+      await flush();
+      expect(hold.phase).toBe('idle');
+      expect(pipeline.takes[0].abort).toHaveBeenCalledTimes(1);
+      expect(pipeline.takes[0].detach).not.toHaveBeenCalled();
+      act(() => {
+        Object.assign(window, { __AVIBE_VOICE_LOCK__: { revision: 21, locked: false } });
+        window.dispatchEvent(new Event('avibe:voice-lock'));
+      });
+      pipeline.startMs = 0;
+      cleanup();
+      await elapse(20);
 
       // 4) Undo-resume on voiceHold 4 with audio arriving vibrates ONCE at first non-zero audio.
       pipeline.takes = [];
