@@ -222,6 +222,11 @@ class PeerMailStore:
             return Decision("refused", "unreadable")
         if friend.state == "asked":
             mail_friends.promote(conn, self.binding, peer.instance_id, display_name=value.subject if confirmation else None)
+        elif confirmation and value.subject and friend.request == value.request and friend.display_name is None:
+            # A real letter may have established the friendship before its yes.
+            conn.execute(friends.update().filter_by(**asdict(self.binding), instance_id=peer.instance_id)
+                         .values(display_name=value.subject, entry_id=str(uuid4())))
+            mail_friends.changed(conn)
         if confirmation:
             return Decision("discarded", receipt=value.receipt)
         return self._store(conn, peer, value, bot, now)

@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from config.v2_config import V2Config
-from core import mail_names
+from core import mail_lines, mail_names
 from core.bots import BotError, BotService, bot_directory
 from storage import migrations, models
 from storage.db import create_sqlite_engine, get_cached_sqlite_engine
@@ -54,7 +54,7 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
         assert db.execute("SELECT receipt, request FROM mail_outbox").fetchone() == (None, None)
         later = {models.mail_friends: {"entry_id", "name", "since", "added_by", "note", "key_changed", "same_owner",
-                                        "nickname", "display_name", "remark", "asked_us"}}
+                                        "nickname", "display_name", "remark", "asked_us", "proposal_bot"}}
         for table in (models.mail_names, models.mail_friends, models.mail_decisions, models.mail_outbox):
             assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - later.get(table, set())
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
@@ -126,7 +126,10 @@ def test_handle_stays_reserved_when_only_a_closed_mailbox_remains(management_htt
         gone = bots.create_bot(display_name="Gone")
         with bots.engine.begin() as conn:
             mail_names.edit(conn, "open", {"bot": gone.handle, "name": "desk", "note": "old"})
+            mail_lines.enqueue(conn, gone.handle, mail_lines.FRIEND.format(to="desk@site"))
         bots.remove_bot(gone.handle)
+        with bots.engine.connect() as conn:
+            assert not conn.scalar(mail_lines.pending(gone.handle))
         assert bots.store.remove(gone.agent.name)
         with bots.engine.begin() as conn:
             conn.execute(models.agent_sessions.delete().filter_by(id=gone.session_id))
@@ -265,7 +268,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     for entry in again["names"]:
         entry["used"] = 0
     assert call("GET", ROOT).get_json()["bots"] == [again]
-    from core import mail, mail_lines
+    from core import mail
     import json
 
     label = mail.instance_label(config)
@@ -273,9 +276,8 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
         work = mail_lines.work
         lines = [json.loads(raw) for raw in conn.scalars(select(work.c.payload_json).filter_by(
             backend_origin="", local_instance_id="main", kind="notice").order_by(work.c.due_at))]
-    assert lines == [f"You have a mailbox now: desk@{label}.", f"Your address second@{label} was removed.",
-                     f"Your address desk@{label} was removed.", "Your mailbox is closed. You can still read your letters.",
-                     f"You have a mailbox now: second-2@{label}."]
+    assert lines == [f"You have a mailbox now: second-2@{label}.",
+                     f'You have another address now: desk@{label} (note: "first").']
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403
@@ -343,3 +345,28 @@ def test_settings_require_a_readable_config(management_http, monkeypatch, failur
     assert mailboxes.request_mailbox(get_cached_sqlite_engine, owner, "list", {}) == (
         {"available": False, "reason": code, "avibe": None, "bots": []}, 200)
     assert mailboxes.request_mailbox(get_cached_sqlite_engine, owner, "open", {}) == ({"error": code}, status)
+
+
+def test_newer_address_facts_replace_only_superseded_mailbox_lines(management_http):
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        with bots.engine.begin() as conn:
+            def edit(verb, **options):
+                mail_names.edit(conn, verb, {"bot": "main", **options}, label="home")
+
+            edit("open", name="desk")
+            edit("add", name="other")
+            edit("add", name="notes", note="old")
+            edit("change", name="notes", note='a"b\u202e')
+            edit("close", name="notes")
+            edit("add", name="notes")
+            assert mail_lines.take(conn, "main") == "You have a mailbox now: desk@home."
+            assert mail_lines.take(conn, "main") == "You have another address now: other@home."
+            assert mail_lines.take(conn, "main") == r'You have another address now: notes@home (note: "a\"b\u202e").'
+            assert not mail_lines.take(conn, "main")
+            edit("close", name="other")
+            mail_lines.enqueue(conn, "main", "fact")
+            edit("close")
+            assert mail_lines.take(conn, "main") == "fact"
+            assert mail_lines.take(conn, "main") == mail_lines.CLOSED
+            assert not mail_lines.take(conn, "main")

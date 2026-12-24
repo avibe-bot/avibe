@@ -268,16 +268,16 @@ class RelayStop(threading.Event):
             abort()
 
 
-def _connect(origin: str, deadline: float, handoff: Future) -> None:
+def _connect(origin: str, deadline: float, handoff: Future, slots) -> None:
     # getaddrinfo and a proxy's CONNECT header loop have no total timeout.
-    # Bound even a stuck resolver to one worker. It never receives the device
+    # Bound even stuck resolvers to their own slots. They never receive the device
     # secret, a request, or a callback that could dispatch after cancellation.
     try:
         conn, host = _dial(origin, deadline, handoff)
     except Exception:
         conn = None
     finally:
-        _CONNECTING.release()
+        slots.release()
     try:
         if conn is None:
             handoff.set_exception(RelayError(Failure.NETWORK))
@@ -308,15 +308,15 @@ def _dial(origin: str, deadline: float, handoff: Future):
     raise RelayError(Failure.NETWORK)
 
 
-def _connection(origin: str, deadline: float, stop: RelayStop):
-    if not _CONNECTING.acquire(blocking=False):
+def _connection(origin: str, deadline: float, stop: RelayStop, *, slots=_CONNECTING):
+    if not slots.acquire(blocking=False):
         raise RelayError(Failure.NETWORK)
     handoff = Future()
     stop.on_stop(handoff.cancel)
     try:
-        threading.Thread(target=_connect, args=(origin, deadline, handoff), daemon=True).start()
+        threading.Thread(target=_connect, args=(origin, deadline, handoff, slots), daemon=True).start()
     except RuntimeError:
-        _CONNECTING.release()
+        slots.release()
         raise RelayError(Failure.NETWORK) from None
     try:
         return handoff.result(timeout=max(0, deadline - time.monotonic()))
@@ -365,9 +365,11 @@ def sign_in_keys(origin: str, stop: RelayStop, check: Callable[[], bool]) -> lis
 class Relay:
     """One admitted service step. Fence again after DNS/TLS and before sending any credential."""
 
-    def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None], *, limits=None, stop=None):
+    def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None], *, limits=None, stop=None,
+                 dial_slots=_CONNECTING):
         origin, instance, secret = credentials
         self.origin = custody.validate_backend_origin(origin)
+        self.dial_slots = dial_slots
         self.instance_id = custody.validate_instance_id(instance)
         self.prefix = f"/api/v1/instances/{self.instance_id}/mail/"
         _require(re.fullmatch(r"[\x21-\x2b\x2d-\x7e]{1,512}", secret))
@@ -407,7 +409,7 @@ class Relay:
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
         self.check()
-        conn, host = _connection(self.origin, deadline, self.stop)
+        conn, host = _connection(self.origin, deadline, self.stop, slots=self.dial_slots)
         try:
             # Keep the socket even after getresponse() detaches it from conn.
             self.stop.on_stop(lambda sock=conn.sock: _interrupt(sock))

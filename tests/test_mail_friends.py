@@ -162,7 +162,12 @@ def test_no_mailbox_does_not_turn_a_yes_into_a_request(homes):
 
 
 def test_a_real_first_letter_can_arrive_before_confirmation(homes):
+    from storage.models import agents
+
     one, two, entry = _ask(homes)
+    with two.store.engine.begin() as conn:
+        conn.execute(agents.update().where(agents.c.metadata_json.contains('"handle": "bob"')).values(
+            metadata_json=json.dumps({"bot": {"handle": "bob", "display_name": "Desk"}})))
     two.answer(entry, "agree")
     homes.relay.losses["send"] = "before"
     _next(homes, "Two")
@@ -172,7 +177,24 @@ def test_a_real_first_letter_can_arrive_before_confirmation(homes):
     _next(homes, "One")
     assert _only(one).state == "friend"
     letter, = one.store.read_unread("alice", 1, "ses_alice")
-    assert letter.body == "letter"
+    assert letter.body == "letter" and _only(one).display_name is None
+    _next(homes, "Two")
+    _next(homes, "One")
+    assert not _rows(two, "yes") and _only(one).display_name == "Desk"
+    assert not one.store.read_unread("alice", 1, "ses_alice")
+
+
+def test_late_confirmation_must_match_and_cannot_change_an_existing_name(client):
+    from tests.test_mail_peer import HEADER, REQUEST, _frame, _friend
+
+    with client.store.engine.begin() as conn:
+        _friend(conn, BOB, client.binding)
+    for request, subject, expected in ((str(uuid4()), "Wrong", None), (REQUEST, "Desk", "Desk"),
+                                       (REQUEST, "Changed", "Desk")):
+        result = _receive(client, content=_frame(dict(HEADER, request=request, subject=subject), b""))
+        assert result.action == "discarded" and result.receipt == HEADER["receipt"]
+        with client.store.engine.connect() as conn:
+            assert conn.scalar(select(friends.c.display_name)) == expected
 
 
 def test_rename_between_request_and_yes_uses_the_same_number(homes):

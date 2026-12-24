@@ -356,6 +356,7 @@ mail_friends = Table(
     Column("display_name", String),
     Column("remark", String),
     Column("asked_us", Boolean),
+    Column("proposal_bot", String),
     Column("request", String, nullable=False),
     Column("state", String, nullable=False),
     Column("name", String),

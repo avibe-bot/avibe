@@ -170,14 +170,20 @@ def _schedule(conn, scope, peer, request, to, now, *, proposer=None, note="", ad
     return bot
 
 
+def _tell_proposer(conn, bot, template, address):
+    # An owner may decide on a proposal after its author lost the role.
+    if bot and mail._recipient_enabled(conn, bot):
+        mail_lines.enqueue(conn, bot, template.format(to=address))
+
+
 def promote(conn, binding, instance, *, sender=None, display_name=None):
     scope = asdict(binding)
     row = conn.execute(friends.update().filter_by(**scope, instance_id=instance, state="asked").values(
-        state="friend", display_name=display_name or None, entry_id=str(uuid4())).returning(friends.c.added_by, friends.c.name, friends.c.label)).first()
+        state="friend", display_name=display_name or None, entry_id=str(uuid4())).returning(
+            friends.c.added_by, friends.c.proposal_bot, friends.c.name, friends.c.label)).first()
     if row:
         changed(conn)
-        if row.added_by:
-            mail_lines.enqueue(conn, row.added_by, mail_lines.FRIEND.format(to=f"{sender or row.name}@{row.label}"))
+        _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.ACCEPTED, f"{sender or row.name}@{row.label}")
     conn.execute(work.delete().filter_by(**scope, kind="request", slot=instance))
 
 
@@ -226,9 +232,18 @@ class Friends:
         request = incoming["request"] if incoming else str(uuid4())
         peer = follow(conn, self.binding, self.label, peer, now, claim=claim)
         conn.execute(work.delete().filter_by(**self.scope, slot=peer.instance_id).where(work.c.kind.in_(("blocked", "incoming"))))
+        # An independent owner add or agreement also settles the local proposal.
+        # Keep its recipient separate: it is not the author of the owner's add.
+        proposal_bot = None
+        if claim or incoming:
+            proposal = conn.scalar(work.delete().filter_by(**self.scope, kind="proposal", slot=peer.label)
+                                   .where(work.c.due_at > now.isoformat()).returning(work.c.payload_json))
+            if proposal:
+                proposal_bot = json.loads(proposal)["bot"]
         keep = existing and (existing.state == "no_answer" or (existing.state == "ended" and not expired(existing, now)))
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend" if incoming else "asked",
                       since=now.isoformat(), added_by=proposer, name=name, note=note,
+                      proposal_bot=proposal_bot if not incoming else None,
                       nickname=nickname if nickname is not None else existing.nickname if keep else None,
                       remark=existing.remark if keep else None, asked_us=bool(incoming),
                       display_name=(incoming["subject"] or None) if incoming else None,
@@ -238,6 +253,7 @@ class Friends:
                         addressed=incoming and incoming["to"])
         if incoming:
             mail_lines.enqueue(conn, bot, mail_lines.FRIEND.format(to=f"{name}@{peer.label}"))
+            _tell_proposer(conn, proposal_bot, mail_lines.ACCEPTED, f"{name}@{peer.label}")
         _invalidate(conn, self.binding, now)
         return request
 
@@ -281,7 +297,8 @@ class Friends:
             # pair, a request or an address. Only local annotations survive.
             conn.execute(friends.update().filter_by(**key).values(
                 state="ended", since=now.isoformat(), label="", name=None, request="", key_id="", seal_key="", sign_key="",
-                display_name=None, asked_us=None, entry_id=None, added_by=None, note=None, same_owner=None, key_changed=None))
+                display_name=None, asked_us=None, entry_id=None, added_by=None, proposal_bot=None, note=None,
+                same_owner=None, key_changed=None))
         else:
             conn.execute(friends.delete().filter_by(**key))
         _invalidate(conn, self.binding, now)
@@ -415,7 +432,7 @@ class Friends:
 
 
 def decline(conn, data):
-    mail_lines.enqueue(conn, data["bot"], mail_lines.DECLINED.format(to=data["address"]))
+    _tell_proposer(conn, data["bot"], mail_lines.DECLINED, data["address"])
 
 
 def expire_local(conn, scope, now):
@@ -432,8 +449,7 @@ def expire_local(conn, scope, now):
     ids = []
     for row in conn.execute(due).all():
         ids.append(row.instance_id)
-        if row.added_by:
-            mail_lines.enqueue(conn, row.added_by, mail_lines.UNANSWERED.format(to=f"{row.name}@{row.label}"))
+        _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.UNANSWERED, f"{row.name}@{row.label}")
         conn.execute(friends.update().filter_by(**scope, instance_id=row.instance_id).values(
             state="no_answer", entry_id=str(uuid4())))
     if ids:

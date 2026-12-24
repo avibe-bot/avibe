@@ -602,7 +602,7 @@ async def test_private_lines_survive_restart_and_last_close_but_never_revive_unr
     with store.engine.begin() as conn:
         conn.execute(state_meta.update().filter_by(key="letters.preview").values(value_json="true"))
     for index, expected in enumerate(("Your address desk@home was removed.",
-                                      "Your mailbox is closed. You can still read your letters.")):
+                                      "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters.")):
         handler = MailNoticeHandler(managers[1 - index])
         turn = await _accept_notice(store, handler)
         assert [r["dispatch_text"] for r in _rows(store.engine) if r["turn_id"] == turn] == [expected]

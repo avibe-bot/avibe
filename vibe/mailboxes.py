@@ -59,18 +59,20 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
     require_room_owner(context)
 
     def attempt():
-        with config_file_lock(), get_engine().begin() as conn:
-            config = owner_config(conn, context)
-            if action == "list":
+        engine = get_engine()
+        if action in ("list", "suggest"):
+            with engine.connect() as conn:
+                with config_file_lock():
+                    config = owner_config(conn, context)
+                if action == "suggest":
+                    return {"name": mail_names.suggest(conn, data["bot"])}
                 bots = mail_names.list_mailboxes(conn)
                 label = instance_label(config)
                 return dict(available=True, avibe=label, bots=bots,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
-            if action == "suggest":
-                return {"name": mail_names.suggest(conn, data["bot"])}
+        with config_file_lock(), engine.begin() as conn:
             reserve_write_lock(conn)
-            if not letters_released(conn):
-                raise mail_names.Refused("not_offered")
+            config = owner_config(conn, context)
             return mail_names.edit(conn, action, data, label=instance_label(config))
 
     def unavailable(reason):

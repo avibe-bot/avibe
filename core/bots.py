@@ -875,7 +875,7 @@ class BotService:
             now = datetime.now(timezone.utc)
             record["removed_at"] = now.isoformat()
             self._write_record(conn, bot.agent, record)
-            closed = mail_names.close_mailbox(conn, handle, now)
+            closed = mail_names.close_mailbox(conn, handle, now, removed=True)
         if closed:
             publish_mailboxes_updated()
         publish_bots_changed(handle)

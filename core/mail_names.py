@@ -155,7 +155,7 @@ def _withdraw(conn: Connection, bot: str, name: str | None = None) -> None:
     outbox_end(conn, c.state.in_(("waiting", "held")) & source.exists(), "withdrawn")
 
 
-def close_mailbox(conn: Connection, bot: str | None, now: datetime) -> bool:
+def close_mailbox(conn: Connection, bot: str | None, now: datetime, *, removed=False) -> bool:
     # Individually removed names must not come back on a whole-mailbox reopen.
     active = names.update().filter_by(closed_at=None)
     if bot is not None:  # Pairing reset closes all mailboxes in one transaction.
@@ -163,11 +163,14 @@ def close_mailbox(conn: Connection, bot: str | None, now: datetime) -> bool:
     changed = bool(conn.execute(active.values(closed_at=now.isoformat())).rowcount)
     if changed and bot is not None:  # Reset ends all outstanding letters as pairing_reset itself.
         _withdraw(conn, bot)
-        mail_lines.enqueue(conn, bot, mail_lines.CLOSED)
+        if not removed:
+            mail_lines.mailbox(conn, bot, mail_lines.CLOSED)
+    if removed and bot is not None:
+        mail_lines.clear(conn, bot)
     return changed
 
 
-def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from: bool, now: datetime) -> None:
+def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from: bool, now: datetime) -> str:
     check_name(name)
     found = conn.execute(select(names).filter_by(name=name)).first()
     if found:
@@ -185,6 +188,7 @@ def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from:
         conn.execute(names.update().filter_by(name=name).values(**values))
     else:
         conn.execute(names.insert().values(name=name, **values))
+    return values["note"]
 
 
 def edit(conn: Connection, action: str, data: dict, *, label: str = "local") -> dict:
@@ -222,12 +226,13 @@ def edit(conn: Connection, action: str, data: dict, *, label: str = "local") -> 
             raise Refused("changed")
         else:
             _claim(conn, bot, name, note, True, now)
-        mail_lines.enqueue(conn, bot, mail_lines.OPENED.format(address=f"{prior or name}@{label}"))
+        mail_lines.mailbox(conn, bot, mail_lines.OPENED, f"{prior or name}@{label}")
     elif not current:
         raise Refused("changed")
     elif action == "add":
         primary = data.get("writes_from", False)
-        _claim(conn, bot, name, note, primary, now)
+        note = _claim(conn, bot, name, note, primary, now)
+        mail_lines.mailbox(conn, bot, mail_lines.ADDED, f"{name}@{label}", note)
         if primary:
             conn.execute(active.where(names.c.name == current).values(writes_from=False))
     elif action == "close" and name is None:
@@ -246,9 +251,13 @@ def edit(conn: Connection, action: str, data: dict, *, label: str = "local") -> 
             note = data.get("note", row.note)
             if "new_name" not in data:
                 conn.execute(active.where(names.c.name == name).values(note=note, writes_from=primary))
+                if note != row.note:
+                    mail_lines.mailbox(conn, bot, mail_lines.ADDED, f"{name}@{label}", note, refresh=True)
                 return mailbox(conn, bot)
-            _claim(conn, bot, data["new_name"], note, primary, now)
+            new_name = data["new_name"]
+            _claim(conn, bot, new_name, note, primary, now)
+            mail_lines.mailbox(conn, bot, mail_lines.ADDED, f"{new_name}@{label}", note)
         conn.execute(active.where(names.c.name == name).values(closed_at=now.isoformat(), removed=True, writes_from=False))
         _withdraw(conn, bot, name)
-        mail_lines.enqueue(conn, bot, mail_lines.REMOVED.format(address=f"{name}@{label}"))
+        mail_lines.mailbox(conn, bot, mail_lines.REMOVED, f"{name}@{label}")
     return mailbox(conn, bot)

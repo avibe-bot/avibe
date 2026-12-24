@@ -685,11 +685,19 @@ class RuntimeWorkSupervisor:
         try:
             if RuntimeWorkLane.MAIL_NOTICES in lanes:
                 # A previously blocked Bot can precede the last scan cursor.
+                if event_type == MAIL_FRIENDS_UPDATED_EVENT:
+                    loop.call_soon_threadsafe(self._hint_mail_exchange)
                 loop.call_soon_threadsafe(self._notify_on_loop, lanes, True)
             else:
                 loop.call_soon_threadsafe(self._notify_on_loop, lanes)
         except RuntimeError:
             pass
+
+    def _hint_mail_exchange(self) -> None:
+        # A scan alone does not bypass ExchangeWork's next-pull deadline.
+        registration = self._registrations.get(RuntimeWorkLane.MAIL_EXCHANGE)
+        if registration and registration.live and (hint := getattr(registration.handler, "hint", None)):
+            hint()
 
     def _notify_on_loop(
         self,

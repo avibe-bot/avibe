@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from math import ceil
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from time import monotonic
 from weakref import WeakKeyDictionary
 
@@ -28,6 +28,10 @@ from vibe.remote_access import device_binding
 # exchange quotas, or hold this small lock during a directory request.
 _previews = WeakKeyDictionary()
 _preview_lock = Lock()
+# HTTP waits end at the deadline. A stuck DNS call can outlive the request,
+# so cap those separately and never occupy the ring resolver's slot.
+_lookups = BoundedSemaphore(2)
+_dials = BoundedSemaphore(2)
 
 
 def _directory(engine, identity, action, target, credentials, fence):
@@ -48,10 +52,17 @@ def _directory(engine, identity, action, target, credentials, fence):
             if len(calls) >= 20:
                 raise MailError("limit", retry_after=ceil(calls[0] + 60 - now))
             calls.append(now)
-    directory = Relay(credentials, fence)
-    if target.instance:
-        return directory.lookup_entry(instance_id=target.instance)
-    result = directory.lookup_entry(label=target.label)
+    if not _lookups.acquire(blocking=False):
+        raise MailError("later")
+    try:
+        directory = Relay(credentials, fence, dial_slots=_dials)
+        if action == "find":
+            directory.deadline = monotonic() + 5
+        if target.instance:
+            return directory.lookup_entry(instance_id=target.instance)
+        result = directory.lookup_entry(label=target.label)
+    finally:
+        _lookups.release()
     if action == "find":
         fence()
         with _preview_lock:
@@ -75,7 +86,10 @@ def propose(store: MailStore, session_id: str, args) -> dict:
     if (vars(args).keys() != {"mail_command", "address", "note"} or not isinstance(args.address, str)
             or not isinstance(args.note, str)):
         raise MailError("invalid_arguments")
-    with config_file_lock(), store._connection(write=True) as conn:
+    with mail.transaction(store.engine, outer=config_file_lock()) as conn:
+        reserve_write_lock(conn)
+        if not mail_names.letters_released(conn):
+            raise MailError("mailbox_disabled")
         try:
             config = V2Config.load(recover=False, persist_migrations=False)
         except (OSError, ValueError):
@@ -92,17 +106,16 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
     @contextmanager
     def admitted(*, write=False, expected=None):
         engine = get_engine()
-        with mail.transaction(engine) as conn, config_file_lock():
-            config = owner_config(conn, context)
+        with mail.transaction(engine, outer=config_file_lock() if write else None) as conn:
             if write:
                 reserve_write_lock(conn)
-                if not mail_names.letters_released(conn):
-                    raise MailError("not_offered")
-            book = _book(conn, MailStore(engine, config), config)
-            cloud = config.remote_access.vibe_cloud
-            scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
-            if expected is not None and expected != scope:
-                raise MailError("changed")
+            with nullcontext() if write else config_file_lock():
+                config = owner_config(conn, context)
+                book = _book(conn, MailStore(engine, config), config)
+                cloud = config.remote_access.vibe_cloud
+                scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
+                if expected is not None and expected != scope:
+                    raise MailError("changed")
             yield conn, book, scope
 
     def run():
@@ -157,7 +170,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
     except MailError as exc:
         if action == "find" and exc.code == "self":
             return {"result": "self"}, 200
-        if exc.code in ("directory_unusable", "retired_key"):
+        if exc.code in ("directory_unusable", "retired_key", "later"):
             return refused("later", 503)
         if exc.code in ("bare_avibe", "invalid_address", "invalid_request"):
             return refused("invalid_request" if exc.code == "invalid_request" else "invalid_address", 422)

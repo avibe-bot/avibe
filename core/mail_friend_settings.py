@@ -127,7 +127,8 @@ def _incoming(conn, book, row, data, names):
         warning = dict(kind="other_avibe", friend=f"{known.name}@{known.label}")
     pin = mail_pins._pin(conn, book.binding, row.slot)
     return dict(id=row.id, avibe=peer.label, address=f"{data['from']}@{peer.label}", name=data["subject"] or None,
-                wants=_bot(names, data["bot"]), note=data["note"], at=row.created_at, same_owner_claim=data["same_owner"],
+                wants=_bot(names, data.get("bot") or mail_names.recipient(conn, data["to"])),
+                note=data["note"], at=row.created_at, same_owner_claim=data["same_owner"],
                 warning=warning, key_changed_on=row.created_at[:10] if pin and pin.keys() != peer.keys() else None)
 
 
@@ -155,7 +156,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         elif row.kind == "proposal":
             result["proposals"].append(dict(id=row.id, at=row.created_at, name=names.get(data["bot"]) or data["bot"], **data))
         else:
-            result["blocked"].append(dict(id=row.id, at=row.created_at, avibe=data["label"], name=data["name"],
+            result["blocked"].append(dict(id=row.id, at=row.created_at, avibe=data["label"], name=data["name"] or None,
                                           address=f"{data['address']}@{data['label']}"))
     return result
 
@@ -214,7 +215,8 @@ def find(conn, book, label, instance=None):
         else:
             field = "$.peer.label" if kind == "incoming" else "$.label"
             pending = conn.execute(select(work).filter_by(**book.scope, kind=kind).where(
-                func.json_extract(work.c.payload_json, field) == label).limit(1)).first()
+                func.json_extract(work.c.payload_json, field) == label,
+                work.c.due_at.is_(None) | (work.c.due_at > mail._now().isoformat())).limit(1)).first()
         if pending and (not pending.due_at or pending.due_at > mail._now().isoformat()):
             data = json.loads(pending.payload_json)
             return dict(result="known", kind="request" if kind == "incoming" else kind, id=pending.id,
@@ -251,10 +253,9 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         if not peer or target(conn, book, action, data) != expected:
             raise MailError("changed")
         book._grant(conn, peer, expected.name, now, note=expected.note, proposer=expected.proposer,
-                    confirmed=data.get("confirmed", False), claim=action == "add", nickname=data.get("name") or None,
+                    confirmed=data.get("confirmed", False), claim=action in ("add", "answer"),
+                    nickname=data.get("name") or None,
                     same_owner=same_owner)
-        if action == "answer":
-            conn.execute(work.delete().filter_by(**book.scope, kind="proposal", id=uid))
         return _one(conn, book, peer.instance_id)
     if action == "answer":
         row = _work(conn, book, uid)

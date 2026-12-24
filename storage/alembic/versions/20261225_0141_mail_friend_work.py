@@ -33,6 +33,8 @@ def upgrade() -> None:
         op.add_column("mail_friends", sa.Column("remark", sa.String()))
     if "asked_us" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_friends")}:
         op.add_column("mail_friends", sa.Column("asked_us", sa.Boolean()))
+    if "proposal_bot" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_friends")}:
+        op.add_column("mail_friends", sa.Column("proposal_bot", sa.String()))
     if "key_since" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_pins")}:
         op.add_column("mail_pins", sa.Column("key_since", sa.String()))
     op.create_index("ix_mail_friends_entry", "mail_friends", ["backend_origin", "local_instance_id", "entry_id"],

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
@@ -292,9 +292,9 @@ def _sender(conn: Connection, session_id: str) -> str:
 
 
 @contextmanager
-def transaction(engine: Engine) -> Iterator[Connection]:
+def transaction(engine: Engine, *, outer=None) -> Iterator[Connection]:
     """Coalesce change hints per transaction and never publish one on rollback."""
-    with engine.begin() as conn:
+    with outer or nullcontext(), engine.begin() as conn:
         yield conn
         options = conn.get_execution_options()
         wake = options.get("mail_notice_wake") and mailbox_enabled(conn)
