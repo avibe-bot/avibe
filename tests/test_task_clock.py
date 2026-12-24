@@ -49,7 +49,7 @@ def armed(tmp_path, sqlite_db_factory, monkeypatch):
 @pytest.mark.no_sqlite_template
 def test_empty_additive_clock_survives_predecessor_writes_and_downgrade(tmp_path):
     path = tmp_path / "clock.sqlite"
-    previous, revision = "20261224_0139", "20261225_0141"
+    previous, revision = "20261224_0139", "20261225_0140"
     migrations.run_migrations(path, revision=previous)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("INSERT INTO run_definitions(id,definition_type,enabled,created_at,updated_at,metadata_json) "
