@@ -140,6 +140,16 @@ def record_bot_reply(conn: Connection, topic_id: str, receipt: dict, *, receipt_
                    bot=json.loads(topic.bot_handles_json)[0], receipt_key=receipt_key, reply_to=reply_to)
 
 
+def admit_owner_input(conn, sid, topic_id, room, title, message_id, text):
+    m = messages.c
+    floor = conn.scalar(select(func.max(m.context_seq)).where(m.session_id == sid, m.context_seq.is_not(None)))
+    origin = {"platform": "avibe", "room": room, "channel_id": topic_id, "message_id": message_id,
+              "topic": im_name(title) or "New topic", "context_floor": floor or 0,
+              "sender_id": "owner", "sender_name": "Owner", "role": "admin", "is_reply": False, "body_chars": len(text)}
+    native_id = deliveries.native_dedupe_key("avibe", message_id, scope_id=room)
+    return admit_room_input(conn, sid, origin, native_id, text, deliveries.new_delivery_id(), owner_topic=True).delivery
+
+
 def _post(conn: Connection, topic, text: str, now: str) -> dict:
     if topic.state != "open":
         raise Refused("topic_archived")
@@ -159,13 +169,7 @@ def _post(conn: Connection, topic, text: str, now: str) -> dict:
           or room_handles(room, json.loads(binding.settings_json)) != [handle]):
         raise Refused("not_bound")
     message_id = room_message_id()
-    m = messages.c
-    floor = conn.scalar(select(func.max(m.context_seq)).where(m.session_id == sid, m.context_seq.is_not(None)))
-    origin = {"platform": "avibe", "room": room, "channel_id": topic.id, "message_id": message_id,
-              "topic": im_name(topic.title) or "New topic", "context_floor": floor or 0,
-              "sender_id": "owner", "sender_name": "Owner", "role": "admin", "is_reply": False, "body_chars": len(text)}
-    native_id = deliveries.native_dedupe_key("avibe", message_id, scope_id=room)
-    delivery = admit_room_input(conn, sid, origin, native_id, text, deliveries.new_delivery_id(), owner_topic=True).delivery
+    delivery = admit_owner_input(conn, sid, topic.id, room, topic.title, message_id, text)
     item = _append(conn, topic, message_id, text, now, delivery_id=delivery["id"])
     return {"message": item, "dispatch": {"session_id": sid, "user_message_id": delivery["id"]}}
 

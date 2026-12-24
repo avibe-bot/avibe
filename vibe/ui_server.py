@@ -3511,8 +3511,10 @@ def enforce_project_role_capabilities():
         with _projects_engine().connect() as conn:
             if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
                 return jsonify({"ok": False, "error": "not_found"}), 404
-        # No controller, Agent, upload or draft writes on this history surface.
+        # Only the partner receives the input; the topic itself never runs.
         suffix = request.path.split("/", 4)
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
+            return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
         })) or (len(suffix) == 4 and request.method in {"PATCH", "DELETE"}):
@@ -12631,6 +12633,19 @@ def sessions_create():
     agent_backend = (payload.get("agent_backend") or "").strip()
     agent_id = payload.get("agent_id")
     agent_name = payload.get("agent_name")
+    if 'partner' in payload:
+        from core import partner_topics
+        from storage.topic_list import ListError
+        from core.im_reply import Refused
+        try:
+            with _projects_engine().begin() as conn:
+                session = partner_topics.create(conn, _request_authorization_context(), payload['partner'], project_id or None)
+        except ListError as exc:
+            return jsonify({'code': exc.code}), exc.status
+        except (Refused, LookupError) as exc:
+            return jsonify({'code': str(exc)}), 409
+        broker.publish('session.activity', {'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'created'})
+        return jsonify(session), 201
     root = "project_id" in payload and payload["project_id"] is None
     if not project_id and not root:
         return jsonify({"error": "project_id is required"}), 400
@@ -15111,6 +15126,30 @@ async def sessions_messages_create(session_id: str):
     from core import message_answers
 
     payload = request.json or {}
+    if is_partner_topic(session_id):
+        from core import partner_topics
+        from storage.topic_list import ListError
+        from core.im_reply import Refused
+        from vibe.sse_broker import broker
+
+        def commit_topic():
+            return partner_topics.send(_projects_engine(), session_id, _request_authorization_context(), payload,
+                                       _web_push_user_key(), _workbench_author_id(), _request_ui_language())
+        try:
+            row, delivery = await asyncio.to_thread(commit_topic)
+        except ListError as exc:
+            return jsonify({'code': exc.code}), exc.status
+        except (Refused, LookupError) as exc:
+            return jsonify({'code': str(exc)}), 409
+        if not row.get('duplicate'):
+            broker.publish('message.new', row)
+            broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
+            broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            try:
+                await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
+            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+                return jsonify({**row, 'dispatch_error': 'dispatch_pending'}), 503
+        return jsonify({**row, 'delivery_id': delivery['id'], 'delivery_state': 'accepted'}), 200
     retry_for = payload.get("retry_for")
     # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
@@ -16348,7 +16387,8 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
     if is_partner_topic(session_id):
-        return event_type == "session.activity" and _partner_topic_event_allowed(context)
+        return event_type in {'session.activity', 'session.status', 'message.new', 'inbox.session.updated',
+                              'inbox.unread.changed'} and _partner_topic_event_allowed(context)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 
@@ -16977,13 +17017,15 @@ def inbox_list():
         context = getattr(g, "authorization_context", None)
         hidden_session_ids = _hidden_bot_session_ids(conn, context)
         include_visible_bots = context is None or context.can_read_instance
+        from storage.project_access_service import can_read_partner_topic
+        topics = can_read_partner_topic(conn, context)
         per_session = messages_service.unread_counts_by_session(
-            conn, platform=scope_filter, scope_ids=accessible_scope_ids,
+            conn, topics=topics, platform=scope_filter, scope_ids=accessible_scope_ids,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
         result = messages_service.list_inbox_sessions(
             conn,
-            unread_by_session=per_session,
+            unread_by_session=per_session, topics=topics,
             platform=scope_filter,
             unread_only=unread_only,
             limit=limit,

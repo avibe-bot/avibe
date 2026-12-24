@@ -435,6 +435,8 @@ def can_chat_session(
     if not context.can_chat:
         return False
     role = get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation)
+    if is_partner_topic(session_id):
+        return role is not None
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
         return role is not None
     return role_allows(role, "editor")

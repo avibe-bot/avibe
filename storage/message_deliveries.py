@@ -3173,6 +3173,10 @@ def carry_accepted_inputs(
     to write in the same transaction (``SessionTurnManager._record_turn_carry_notices``).
     """
     turn_id = str(turn["id"])
+    # Both the terminal writer and a steer receipt arriving after it meet here.
+    if any(':avibe::channel::top' in (row.get('dedupe_key') or '') for row in rows):
+        from core import partner_topics
+        partner_topics.settle(conn, turn, rows)
     reason = _carry_reason(turn)
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
