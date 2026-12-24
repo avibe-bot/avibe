@@ -890,8 +890,9 @@ def _delivery_payload_from_snapshot(
 
 def delivery_payload(row: dict[str, Any]) -> dict[str, Any]:
     snapshot = _json_object(row.get("snapshot_json"))
-    if continues_context(row):
+    if snapshot and continues_context(row):
         snapshot = _continuation_snapshot(snapshot)
+        row = {**row, 'dispatch_text': snapshot['content_text']}
     return _delivery_payload_from_snapshot(row, snapshot)
 
 
@@ -2712,7 +2713,7 @@ TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
 
 
 def _batch_member(row: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
-    if len(rows) > 1:
+    if len(rows) > 1 and not continues_context(row):
         payload = delivery_payload(row)
         if payload['source'] == 'harness':
             from storage.carry_members import member_record

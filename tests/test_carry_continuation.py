@@ -87,6 +87,43 @@ def test_context_carries_park_after_three_and_never_replay_the_fact(callers):
         assert len(parked) == 2
         assert {p['id'] for p in parked} == {'msg_' + r.id + '~carry' * 4 for r in requests}
         assert all(p['dispatch_text'] == 'Please work on this' for p in parked)
+        store.release_parked_inputs(conn, 'sesB', turn_id='external')
+        replay = claim(h, conn)
+    [letter] = accept(h, replay)
+    asyncio.run(transcript.consume_input('sesB', letter['message_id'], _user('Please work on this')))
+    view = asyncio.run(transcript.load_for_run('sesB'))
+    assert len([r for r in view.entries if r.kind == 'input']) == 2
+
+
+def test_a_failed_fact_cannot_restore_a_canceled_members_original_text(callers):
+    from storage.models import agent_runs
+
+    h = callers
+    first, second = failed_pair(h)
+    with h.engine.begin() as conn:
+        turn = claim(h, conn)
+    group = accept(h, turn)
+    transcript = SQLiteTranscriptStore(h.engine)
+    asyncio.run(transcript.consume_input('sesB', group[0]['message_id'], _user(FACT)))
+    with h.engine.begin() as conn:
+        conn.execute(agent_runs.update().where(agent_runs.c.id == second.id).values(cancel_requested=1))
+    fail(h, turn)
+    visible = asyncio.run(transcript.load_for_run('sesB')).entries
+    assert [r.row_id for r in visible if r.kind == 'input'] == ['msg_' + first.id, 'msg_' + second.id]
+    with h.engine.begin() as conn:
+        assert [r['id'] for r in store.list_queued(conn, 'sesB')] == ['msg_' + first.id + '~carry~carry']
+
+
+def test_an_unresolvable_member_cannot_join_a_claim_from_another_sender(callers, monkeypatch):
+    h = callers
+    failed_pair(h)
+    with h.engine.begin() as conn:
+        first, second = store.list_queued(conn, 'sesB')
+        check = h.gate._has_resolvable_delivery_input
+        monkeypatch.setattr(h.gate, '_has_resolvable_delivery_input', lambda c, r: r['id'] != second['id'] and check(c, r))
+        turn = claim(h, conn)
+        assert [r['id'] for r in store.initial_deliveries_for_turn(conn, turn)] == [first['id']]
+        assert store.get_delivery(conn, second['id'])['state'] == 'queued'
 
 
 @pytest.mark.parametrize('cancel', [0, 1])
