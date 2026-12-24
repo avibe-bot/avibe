@@ -312,7 +312,7 @@ def list_sessions(
         if like:
             query = query.where(agent_sessions.c.title.ilike(f"%{like}%", escape="\\"))
     order_by_pinned = scope_id is not None
-    if before_id is not None:
+    if before_id is not None and not is_partner_topic(before_id):
         cursor_row = conn.execute(
             select(
                 agent_sessions.c.pinned,

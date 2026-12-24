@@ -1646,6 +1646,7 @@ class SQLiteSessionsService:
         id preserves its transcript, deliveries, definitions, and Workbench URL.
         """
 
+        require_runnable_session(session_id)
         expected = encode_session_value(expected_native_session_id)
         replacement = encode_session_value(replacement_native_session_id)
         if not expected or not replacement:
