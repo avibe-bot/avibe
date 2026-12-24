@@ -3422,7 +3422,7 @@ class ClaudeAgent(BaseAgent):
                                 context,
                                 "notify",
                                 error_notify,
-                                metadata=notification.metadata,
+                                metadata={**notification.provenance(context), "claude_process_exited": True},
                                 native_message_id=notification.idempotency_key,
                             )
                         except Exception:
@@ -3602,6 +3602,7 @@ class ClaudeAgent(BaseAgent):
             # handler, so a replacement registering in between cannot make the
             # two disagree about which generation actually failed.
             errored_client = expected_client or self.claude_sessions.get(composite_key)
+            process_exited = get_claude_client_returncode(errored_client) is not None
             diagnostic = self._claude_error_diagnostic(
                 composite_key,
                 error,
@@ -3703,7 +3704,10 @@ class ClaudeAgent(BaseAgent):
                             context,
                             "notify",
                             error_notify,
-                            metadata=notification.metadata,
+                            metadata=(
+                                {**notification.provenance(context), "claude_process_exited": True}
+                                if process_exited else notification.metadata
+                            ),
                             native_message_id=notification.idempotency_key,
                         )
                     except Exception:

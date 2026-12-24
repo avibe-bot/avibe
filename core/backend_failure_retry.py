@@ -285,9 +285,14 @@ def _retry_inputs(conn: Connection, session_id: str, turn_id: str) -> tuple[list
 
 
 def _continuation_input(
-    envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any], language: str,
+    conn: Connection, envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any], language: str,
 ) -> InputEnvelope:
-    if turn["backend"] != "vibey":
+    if turn["backend"] == "claude" and turn["terminal_outcome"] == "failed":
+        # The exit fact is private. Read it only after validating the press on this notice.
+        raw = conn.execute(select(messages.c.metadata_json).where(messages.c.id == notice["id"])).scalar_one()
+        if json.loads(raw).get("claude_process_exited") is not True:
+            return replace(envelope, dispatch_text="continue")
+    elif turn["backend"] != "vibey":
         return replace(envelope, dispatch_text="continue")
     terminal_at = turn.get("terminal_at") or notice["created_at"]
     failed_at = format_harness_time(datetime.fromisoformat(terminal_at.replace("Z", "+00:00")).astimezone())
@@ -300,6 +305,8 @@ def _continuation_input(
         model_text=f"Your previous Turn failed at {failed_at}: {reason}. Retry was requested at {retry_at}.",
         display_key="harness.retried",
     )
+    if turn["backend"] == "claude":
+        return replace(envelope, dispatch_text=fact.model_text)
     return replace(
         envelope, sender=InputSender("harness", name=RETRY_HARNESS_SOURCE), kind="harness", message_kind="system",
         provenance=replace(envelope.provenance, origin="harness"),
@@ -369,7 +376,7 @@ def reserve_retry(
             if saved is None:
                 raise RuntimeError("retry retained input claim lost")
     else:
-        retry_input = _continuation_input(envelope, turn, notice, language)
+        retry_input = _continuation_input(conn, envelope, turn, notice, language)
         admit_input(conn, retry_input, delivery_id=delivery_id, history=binding)
     content = dict(notice["content"])
     # ``failure_source`` is read, never stored (``messages_service._row_to_payload``).
