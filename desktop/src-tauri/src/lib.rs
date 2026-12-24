@@ -130,6 +130,7 @@ const ACTIVITY_IDLE: u8 = 0;
 const ACTIVITY_BOOTSTRAP: u8 = 1;
 const ACTIVITY_MONITOR: u8 = 2;
 const ACTIVITY_STOP: u8 = 4;
+const ACTIVITY_ROLLBACK_WAIT: u8 = 5;
 
 const TRAY_ID: &str = "avibe-runtime";
 const OPEN_MENU_ID: &str = "open-avibe";
@@ -1067,10 +1068,14 @@ fn show_lifecycle_busy(app: &AppHandle) {
         .show(|_| {});
 }
 
-fn claim_runtime_stop(activity: &AtomicU8) -> bool {
+fn lifecycle_allows(activity: u8, quit: bool) -> bool {
+    matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR) || (quit && activity == ACTIVITY_ROLLBACK_WAIT)
+}
+
+fn claim_lifecycle_stop(activity: &AtomicU8, quit: bool) -> bool {
     loop {
         let current = activity.load(Ordering::SeqCst);
-        if !matches!(current, ACTIVITY_IDLE | ACTIVITY_MONITOR) {
+        if !lifecycle_allows(current, quit) {
             return false;
         }
         if activity
@@ -1080,6 +1085,10 @@ fn claim_runtime_stop(activity: &AtomicU8) -> bool {
             return true;
         }
     }
+}
+
+fn claim_runtime_stop(activity: &AtomicU8) -> bool {
+    claim_lifecycle_stop(activity, false)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1145,12 +1154,12 @@ fn claim_exit_cleanup_flag(started: &AtomicBool) -> bool {
     !started.swap(true, Ordering::SeqCst)
 }
 
-/// Everything the shell does before it ends, however the end is carried out.
 pub(crate) fn is_exiting(app: &AppHandle) -> bool {
     app.try_state::<Shell>()
         .is_some_and(|s| s.exit_authorized.load(Ordering::SeqCst) || s.exit_cleanup_started.load(Ordering::SeqCst))
 }
 
+/// Everything the shell does before it ends, however the end is carried out.
 fn authorize_exit(app: &AppHandle) {
     instance_client::retire_claim_presentation(app);
     notifications::stop(app);
@@ -1201,7 +1210,7 @@ fn stop_for_session_end(app: &AppHandle) -> Option<impl std::future::Future<Outp
     let takeover_in_progress = app
         .try_state::<migration::MigrationController>()
         .is_some_and(|controller| controller.is_in_progress());
-    let stop = shell.host.has_owned_runtime() && claim_runtime_stop(&shell.activity);
+    let stop = shell.host.has_owned_runtime() && claim_lifecycle_stop(&shell.activity, true);
     let host = shell.host.clone();
     let cleanup = claim_exit_cleanup(app);
     let app = app.clone();
@@ -1225,7 +1234,7 @@ fn stop_for_session_end(app: &AppHandle) -> Option<impl std::future::Future<Outp
             if stop
                 || (takeover_in_progress
                     && host.has_owned_runtime()
-                    && claim_runtime_stop(&app.state::<Shell>().activity))
+                    && claim_lifecycle_stop(&app.state::<Shell>().activity, true))
             {
                 let _ = host.stop_owned_runtime().await;
             }
@@ -1259,7 +1268,7 @@ fn carry_out_quit(app: &AppHandle, choice: QuitChoice) {
     match choice {
         QuitChoice::Stop => stop_runtime(app.clone(), true),
         QuitChoice::Keep => {
-            if claim_runtime_stop(&app.state::<Shell>().activity) {
+            if claim_lifecycle_stop(&app.state::<Shell>().activity, true) {
                 exit_shell(app);
             } else {
                 show_lifecycle_busy(app);
@@ -1271,7 +1280,7 @@ fn carry_out_quit(app: &AppHandle, choice: QuitChoice) {
 
 fn request_runtime_lifecycle(app: AppHandle, quit: bool) {
     let shell = app.state::<Shell>();
-    if !matches!(shell.activity.load(Ordering::SeqCst), ACTIVITY_IDLE | ACTIVITY_MONITOR) {
+    if !lifecycle_allows(shell.activity.load(Ordering::SeqCst), quit) {
         show_lifecycle_busy(&app);
         return;
     }
@@ -1298,13 +1307,13 @@ fn request_runtime_lifecycle(app: AppHandle, quit: bool) {
 /// App window page state may be discarded.
 fn continue_runtime_lifecycle(app: AppHandle, quit: bool) {
     let shell = app.state::<Shell>();
-    if !matches!(shell.activity.load(Ordering::SeqCst), ACTIVITY_IDLE | ACTIVITY_MONITOR) {
+    if !lifecycle_allows(shell.activity.load(Ordering::SeqCst), quit) {
         shell.dialog_pending.store(false, Ordering::SeqCst);
         show_lifecycle_busy(&app);
         return;
     }
     if quit && !shell.host.has_owned_runtime() {
-        if claim_runtime_stop(&shell.activity) {
+        if claim_lifecycle_stop(&shell.activity, true) {
             exit_shell(&app);
         } else {
             shell.dialog_pending.store(false, Ordering::SeqCst);
@@ -1379,7 +1388,7 @@ fn stop_runtime(app: AppHandle, quit: bool) {
             shell.latest.lock().ok().and_then(|latest| latest.clone()),
         )
     };
-    if !claim_runtime_stop(&activity) {
+    if !claim_lifecycle_stop(&activity, quit) {
         show_lifecycle_busy(&app);
         return;
     }
@@ -1411,6 +1420,7 @@ fn stop_runtime(app: AppHandle, quit: bool) {
         if let Some(previous) = previous_status {
             status.origin = previous.origin;
         }
+        updater::on_bootstrap_failed(&app);
         activity.store(ACTIVITY_IDLE, Ordering::SeqCst);
         WindowSink {
             app: app.clone(),
@@ -1913,6 +1923,70 @@ fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate
     phase == BootstrapPhase::Failed && gate.is_background_startup()
 }
 
+/// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
+/// rounds so Quit (and session-end stop) can interrupt the wait without letting
+/// a second bootstrap, Stop Runtime, or uninstall steal ownership.
+#[cfg(target_os = "macos")]
+async fn pause_between_rollback_rounds(app: &AppHandle, activity: &AtomicU8, wait: Duration) -> bool {
+    if is_exiting(app) {
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        return false;
+    }
+    if activity
+        .compare_exchange(
+            ACTIVITY_BOOTSTRAP,
+            ACTIVITY_ROLLBACK_WAIT,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if is_exiting(app) || activity.load(Ordering::SeqCst) != ACTIVITY_ROLLBACK_WAIT {
+            let _ = activity.compare_exchange(
+                ACTIVITY_ROLLBACK_WAIT,
+                ACTIVITY_IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            return false;
+        }
+        if std::time::Instant::now() >= deadline && !app.state::<Shell>().dialog_pending.load(Ordering::SeqCst) {
+            if activity
+                .compare_exchange(
+                    ACTIVITY_ROLLBACK_WAIT,
+                    ACTIVITY_BOOTSTRAP,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if app.state::<Shell>().dialog_pending.load(Ordering::SeqCst) {
+                let _ = activity.compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_ROLLBACK_WAIT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if is_exiting(app) {
+        let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
 /// Runs bootstrap after the caller has atomically acquired bootstrap activity.
 ///
 /// Only the app-launch run and the user's Try again may hand over from a
@@ -1938,7 +2012,7 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         let status = {
             use avibe_runtime_host::update_rollback::RollbackDecision as D;
             let (mut collected_pending, mut retried) = (false, false);
-            'boot: loop {
+            loop {
                 let status = host.bootstrap(&sink, trigger).await;
                 if status.phase == BootstrapPhase::Ready {
                     break status;
@@ -1946,7 +2020,12 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                 match updater::handle_launch_failure(&app, &host, trigger, &status).await {
                     D::RolledBack => return,
                     D::NewRuntimeReady => break host.bootstrap(&sink, BootstrapTrigger::Recovery).await,
-                    D::WaitPendingLaunch if !collected_pending => collected_pending = true,
+                    D::WaitPendingLaunch if !collected_pending => {
+                        collected_pending = true;
+                        if !pause_between_rollback_rounds(&app, &activity, Duration::ZERO).await {
+                            return;
+                        }
+                    }
                     D::RetryBeforeRollback if !retried => {
                         retried = true;
                         collected_pending = false;
@@ -1954,11 +2033,8 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                             |_| BootstrapStatus::preparing(),
                             |o| BootstrapStatus::starting(&o, status.attempt),
                         ));
-                        for _ in 0..30 {
-                            if is_exiting(&app) {
-                                break 'boot status;
-                            }
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        if !pause_between_rollback_rounds(&app, &activity, Duration::from_secs(30)).await {
+                            return;
                         }
                     }
                     _ => break status,
@@ -3940,6 +4016,34 @@ mod tests {
             assert!(!claim_runtime_stop(&state));
             assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(ACTIVITY_STOP)));
         }
+    }
+
+    #[test]
+    fn quit_is_allowed_during_rollback_wait_while_stop_bootstrap_and_uninstall_stay_blocked() {
+        for activity in 0..=u8::MAX {
+            let allow_quit = matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR | ACTIVITY_ROLLBACK_WAIT);
+            assert_eq!(lifecycle_allows(activity, true), allow_quit);
+            assert_eq!(
+                lifecycle_allows(activity, false),
+                matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR)
+            );
+            let state = AtomicU8::new(activity);
+            assert_eq!(claim_lifecycle_stop(&state, true), allow_quit);
+            assert_eq!(
+                state.load(Ordering::SeqCst),
+                if allow_quit { ACTIVITY_STOP } else { activity }
+            );
+        }
+        assert!(!stop_is_available(true, ACTIVITY_ROLLBACK_WAIT));
+        assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(
+            ACTIVITY_ROLLBACK_WAIT
+        )));
+        #[cfg(feature = "bundled-runtime")]
+        assert!(!claim_runtime_removal(&AtomicU8::new(ACTIVITY_ROLLBACK_WAIT)));
+        assert_eq!(
+            next_tray_state(Some(TrayRuntimeState::Starting), None, ACTIVITY_ROLLBACK_WAIT),
+            Some(TrayRuntimeState::Starting)
+        );
     }
 
     #[test]
