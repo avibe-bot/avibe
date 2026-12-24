@@ -2911,6 +2911,99 @@ describe('a hold the iOS App recognises', () => {
       expect(pipeline.takes.at(-1)!.finish).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps the clock and 5:00 cap running after NATIVE_HOLD_GONE past 5 s while locked, and handles 5 s over Cancel and back', async () => {
+      native.holdLive.mockReturnValue(true);
+      const el = await mountFollowed();
+
+      // 1) Locked take hits 5 s (no_sound) before `start()` answers, then `start()` rejects with `gone`:
+      //    replacement take inherits `alreadyNoSound`, replaces the stale clock interval, warns at 4:30, and closes at 5:00.
+      try {
+        pipeline.startMs = 5_500;
+        pipeline.startError = Object.assign(new Error('gone'), { name: NATIVE_HOLD_GONE });
+        down(el);
+        await elapse(200);
+        await say({ phase: 'recognised', take: 'n-gone-5s', surface: surfaceId() });
+        await elapse(300);
+        const lockTarget = hold.geo!.t.lock;
+        const lockY = hold.geo!.rootBottom - lockTarget.b;
+        const lockX = hold.geo!.rootLeft + lockTarget.x;
+        move(el, lockY, lockX);
+        up(el, lockY, lockX);
+        expect(hold.phase).toBe('locked');
+        expect(hold.micStarting).toBe(true);
+
+        // At 5.0 s from `recognised`, 5 s timer switches to drawing 4e and starts the clock.
+        await elapse(4_700);
+        expect(hold.phase).toBe('locked');
+        expect(hold.micStarting).toBe(false);
+        expect(hold.captureState).toBe('no_sound');
+        expect(hold.seconds).toBe(5);
+
+        // At 5.5 s, adoption fails with `gone`; page starts replacement take already in `no_sound`.
+        pipeline.startError = null;
+        pipeline.startMs = 200;
+        await elapse(500);
+        await flush();
+        expect(pipeline.takes).toHaveLength(2);
+        expect(hold.phase).toBe('locked');
+        expect(hold.captureState).toBe('no_sound');
+        expect(hold.seconds).toBe(5);
+
+        await elapse(200);
+        await flush();
+        // 4:30 warning (270 s from original `recognised`: 5.7 s elapsed + 264.5 s = 270.2 s).
+        await elapse(264_500);
+        expect(hold.phase).toBe('locked');
+        expect(hold.seconds).toBe(270);
+        // 5:00 cap (300 s from original `recognised`) closes the replacement microphone.
+        await elapse(30_000);
+        expect(hold.phase).toBe('idle');
+        expect(hold.outcome).toBe('no-sound');
+        expect(pipeline.takes[1].abort).toHaveBeenCalled();
+      } finally {
+        pipeline.startMs = 0;
+        pipeline.startError = null;
+      }
+
+      // 2) Finger held over Cancel past 5 s, then slid back home: stays `armed` over Cancel,
+      //    returns to `listening` (drawing 4e, NOT `starting`) with silent slide (Ruling 9), and gives `no-sound` on release.
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n-cancel-5s', surface: surfaceId() });
+      await elapse(0);
+      await flush();
+      await elapse(300);
+      expect(hold.phase).toBe('starting');
+
+      const cancelTarget = hold.geo!.t.cancel;
+      const cancelY = hold.geo!.rootBottom - cancelTarget.b;
+      const cancelX = hold.geo!.rootLeft + cancelTarget.x;
+      native.impact.mockClear();
+      move(el, cancelY, cancelX);
+      expect(hold.phase).toBe('armed');
+      expect(hold.micStarting).toBe(true);
+      expect(native.impact).not.toHaveBeenCalled();
+
+      await elapse(4_700);
+      expect(hold.phase).toBe('armed');
+      expect(hold.micStarting).toBe(false);
+      expect(hold.captureState).toBe('no_sound');
+      expect(hold.seconds).toBe(5);
+
+      move(el, 500, 150);
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+      expect(hold.captureState).toBe('no_sound');
+      expect(native.impact).not.toHaveBeenCalled();
+
+      await elapse(1_000);
+      expect(hold.seconds).toBe(6);
+      up(el);
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('no-sound');
+      expect(pipeline.takes.at(-1)!.abort).toHaveBeenCalled();
+    });
+
     it('counts the 500 ms minimum from recognised and never drops words on the card as too-short or no-sound (Ruling 3)', async () => {
       native.holdLive.mockReturnValue(true);
       const el = await mountFollowed();

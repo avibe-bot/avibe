@@ -733,7 +733,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, []);
 
   const startClockFor = useCallback((current: Take) => {
-    if (clock.current) return;
+    stopClock();
     clock.current = setInterval(() => {
       if (!mounted.current || take.current !== current) return;
       if (current.awaitingLive && !current.noSoundShown) return;
@@ -746,7 +746,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       }
       updateSeconds(elapsed);
     }, 250);
-  }, [updateSeconds]);
+  }, [stopClock, updateSeconds]);
 
   const clearLiveTimers = useCallback(() => {
     if (startingTimer.current) clearTimeout(startingTimer.current);
@@ -1271,6 +1271,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     };
     take.current = current;
     detachedSendMetadataRef.current = null;
+    stopClock();
     clearLiveTimers();
     if (mounted.current) {
       setMicStarting(alreadyPastGrace);
@@ -1280,7 +1281,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // The last take's words (kept for its toast) are not this one's (except when undo-resuming).
     updateText(prefixText);
     updateStash('');
-    updateSeconds(offsetSeconds);
+    const initialSeconds = alreadyNoSound
+      ? offsetSeconds + Math.floor(elapsedSinceRecognised / 1000)
+      : offsetSeconds;
+    updateSeconds(initialSeconds);
     // The card appears at once at `recognised` (or page take start on `voiceHold` 4+). On
     // `voiceHold` 4+, if real audio (`live`) has not arrived after `NATIVE_LIVE_GRACE_MS`, the
     // card says the microphone is still starting; a `live` within that grace never shows those
@@ -1321,6 +1325,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         updateSeconds(elapsed);
         startClockFor(current);
       }, NATIVE_NO_SOUND_MS - elapsedSinceRecognised);
+    } else if (alreadyNoSound) {
+      startClockFor(current);
     }
     void dictation.done.then((words) => settle(current, words), (error: unknown) => fail(current, error));
     void dictation.start().then(() => {
@@ -1370,7 +1376,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       fail(current, error);
       dictation.abort();
     });
-  }, [clearLiveTimers, fail, level, markTakeLive, settle, startClockFor, toPhase, updateSeconds, updateStash, updateText]);
+  }, [clearLiveTimers, fail, level, markTakeLive, settle, startClockFor, stopClock, toPhase, updateSeconds, updateStash, updateText]);
   const startTake = useCallback((granted: boolean, pressedAt: number, adopt?: string, extra: StartTakeExtra = {}) => {
     const loaded = getLoadedVoiceRuntime();
     if (loaded) {
