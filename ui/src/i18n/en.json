@@ -3860,19 +3860,13 @@
       },
       "topicList": {
         "title": "Topics",
-        "summary": "Experimental: sessions and projects in one list.",
+        "summary": "Experimental: sessions and projects in one list. Until you reply, a Bot can rewrite its last message instead of sending another.",
         "use": "Use Topics",
         "description": "Turning it off brings back the previous interface. Everything is kept.",
         "badgeOn": "On",
         "badgeOff": "Off",
         "loadFailed": "Couldn't load the Topics setting.",
         "saveFailed": "Couldn't save the Topics setting. Try again."
-      },
-      "reviseLatest": {
-        "title": "Rewrite the last message",
-        "description": "Experimental: until you reply, a Bot can rewrite its last message instead of sending another.",
-        "loadFailed": "Couldn't load the setting for Rewrite the last message. Try again.",
-        "saveFailed": "Couldn't save the setting for Rewrite the last message. Try again."
       },
       "contextRewrite": {
         "title": "Context rewrite",
