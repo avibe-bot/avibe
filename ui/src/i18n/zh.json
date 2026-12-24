@@ -2410,6 +2410,62 @@
         "needs_action": "需要处理",
         "error": "需要处理"
       },
+      "balance": {
+        "title": "余额",
+        "relay": "中转站",
+        "describe": "这个中转站还剩多少、哪些供应商在用",
+        "thisKey": "这把密钥",
+        "relaySources": "用这个中转站的供应商",
+        "models_one": "{{model}}",
+        "models_other": "{{model}} 等 {{count}} 个",
+        "today": "今天 {{amount}}",
+        "month": "近 30 天 {{amount}}",
+        "unsupported": "Avibe 查不到这个供应商的余额。",
+        "dailyFall": "最近平均每天掉 {{amount}}。",
+        "monthAtList": "近 30 天用了约 {{amount}}（按标价估，不是账单）",
+        "monthAtLeast": "近 30 天至少用了 {{amount}}（按标价估，不是账单）",
+        "monthNoPrice": "近 30 天的用量暂无价格。",
+        "partlyUnpriced": "部分用量暂无价格。",
+        "state": {
+          "amount": "余额 {{amount}}。",
+          "amountDays_one": "余额 {{amount}}，约够 {{count}} 天。",
+          "amountDays_other": "余额 {{amount}}，约够 {{count}} 天。",
+          "amountUnderADay": "余额 {{amount}}，不够一天。",
+          "stale": "没查到余额，下面是 {{ago}}的数字。",
+          "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。",
+          "limitsOnlyOne": "中转站只报了这把密钥的限额，没有报余额。",
+          "nothing": "中转站没有报余额。"
+        },
+        "part": {
+          "total": "总余额",
+          "toppedUp": "充值的",
+          "granted": "赠送的"
+        },
+        "limit": {
+          "5h": "5 小时限额",
+          "1d": "每天限额",
+          "7d": "每周限额",
+          "30d": "每月限额",
+          "total": "总限额",
+          "left": "{{pct}}% 剩余",
+          "spent": "已用完",
+          "of": "已用 {{used}}，共 {{limit}}",
+          "unlimited": "不限，已用 {{used}}",
+          "back": "{{duration}}后恢复"
+        },
+        "expiry": {
+          "label": "到期",
+          "never": "不过期",
+          "past": "已到期",
+          "soon_one": "还有 {{count}} 天到期",
+          "soon_other": "还有 {{count}} 天到期"
+        },
+        "asked": {
+          "at": "{{ago}}读的",
+          "missed": "没查到，还是 {{ago}}的数字",
+          "again": "重新查询"
+        }
+      },
       "quota": {
         "title": "订阅额度",
         "header_one": "{{count}} 个已登录的订阅账号",

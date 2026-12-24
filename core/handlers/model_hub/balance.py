@@ -124,6 +124,9 @@ def balance_target(base_url: Optional[str], official_hosts: frozenset[str]) -> O
     scheme = parts.scheme.lower()
     if scheme not in {"http", "https"} or not host or port == 0 or _UNCLEAR_AUTHORITY.search(parts.netloc):
         return None
+    if host.endswith("."):
+        # Two dots name no host; dropping one of them would name another.
+        return None
     if not host.isascii():
         # Libraries disagree on which domain such a name is, and a key must not follow
         # a guess to another one. Its xn-- spelling is one name everywhere.
