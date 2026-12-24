@@ -107,7 +107,7 @@ describe('NewTopicPage with real Composer', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     setLocalSnapshotPrincipal('reader-real');
-    clearNewTopicDraft();
+    clearNewTopicDraft(null);
     mocks.projects = [
       {
         id: 'proj_real',
@@ -142,7 +142,7 @@ describe('NewTopicPage with real Composer', () => {
 
   afterEach(() => {
     cleanup();
-    clearNewTopicDraft();
+    clearNewTopicDraft(null);
   });
 
   it('clears the real Composer on a reopened visit once an earlier background send succeeds so Send sends nothing', async () => {
@@ -202,7 +202,7 @@ describe('NewTopicPage with real Composer', () => {
       expect(box.disabled).toBe(false);
       expect(box.value).toBe('');
     });
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
     expect(document.querySelector('[data-new-topic-sending]')).toBeNull();
 
     // Clicking Send on the now-empty real Composer sends nothing.

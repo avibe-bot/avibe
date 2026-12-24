@@ -10459,16 +10459,14 @@
     },
     "plus": {
       "label": "New",
-      "newTopic": "New topic",
       "newProject": "New project"
     },
     "new": {
       "title": "New topic",
-      "whoLabel": "Choose agent",
-      "removeProject": "Keep it out of {{name}}",
-      "withWhom": "With",
-      "fresh": "Start fresh",
-      "noFilesYet": "Files cannot go into a topic with a Bot yet. Take them out, or choose Start fresh."
+      "withWhom": "Who with?",
+      "inProject": "New in {{name}}",
+      "temporary": "Temporary Agent",
+      "partnerGone": "This Bot is no longer here. Go back and choose again."
     }
   },
   "letters": {

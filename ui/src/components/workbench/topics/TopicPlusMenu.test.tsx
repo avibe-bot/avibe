@@ -1,167 +1,206 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import '@/i18n';
 import i18n from '@/i18n';
 import type { WorkbenchProject } from '@/context/ApiContext';
-import { NewSessionSheetContext } from '@/context/NewSessionSheetContext';
+import type { Bot } from '@/lib/bots';
+import { useRef } from 'react';
+import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
 
 const mocks = vi.hoisted(() => ({
-  topicList: false,
-  capabilities: {
-    can_chat: true,
-    can_manage_projects: true,
-    can_use_files: true,
-    can_manage_instance: true,
-    can_manage_workspace: true,
-  },
+  capabilities: { can_chat: true, can_manage_projects: true, can_use_files: true },
+  bots: [] as Bot[],
+  loaded: true,
+  owner: true,
+  mainBotUnavailable: null as string | null,
+  authorize: vi.fn(() => ({ runNavigation: (go: () => void) => go() }) as { runNavigation: (go: () => void) => void } | null),
+  carry: vi.fn(),
 }));
 
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({
-    capabilities: mocks.capabilities,
-    topicList: mocks.topicList,
+  useInstanceAuthorization: () => ({ capabilities: mocks.capabilities }),
+}));
+vi.mock('@/context/BotsContext', () => ({
+  useBots: () => ({
+    bots: mocks.bots,
+    loaded: mocks.loaded,
+    canManage: mocks.owner,
+    mainBotUnavailable: mocks.mainBotUnavailable,
+    displayName: (bot: Bot) => bot.display_name,
   }),
 }));
-
-vi.mock('@/lib/routeSurfaceActivity', () => ({
-  useRouteSurfaceActive: () => true,
+vi.mock('@/context/useUnsavedChangesActionGuard', () => ({ useUnsavedChangesActionGuard: () => mocks.authorize }));
+vi.mock('@/lib/routeSurfaceActivity', () => ({ useRouteSurfaceActive: () => true }));
+vi.mock('@/lib/softKeyboard', async (original) => ({
+  ...await original<typeof import('@/lib/softKeyboard')>(),
+  carrySoftKeyboard: () => mocks.carry(document.querySelector('[data-new-topic-picker][data-state="open"]') !== null),
 }));
-
 vi.mock('../LazyNewProjectDialog', () => {
-  const Dialog = ({
-    onClose,
-    onCreated,
-  }: {
-    onClose: () => void;
-    onCreated: (project: WorkbenchProject) => void;
-  }) => (
+  const Dialog = ({ onCreated }: { onCreated: (project: WorkbenchProject) => void }) => (
     <div role="dialog" aria-label="mock-new-project">
-      <button
-        type="button"
-        onClick={() =>
-          onCreated({
-            id: 'proj_created',
-            scope_id: 'avibe::project::proj_created',
-            display_name: 'Created Project',
-            folder_path: '/tmp/created',
-            created_at: '2026-12-23T00:00:00Z',
-            last_active_at: null,
-            archived: false,
-            capabilities: { can_chat: true, has_folder: true },
-          })
-        }
-      >
-        Confirm create
-      </button>
-      <button type="button" onClick={onClose}>
-        Dismiss
-      </button>
+      <button type="button" onClick={() => onCreated({ id: 'proj_created' } as WorkbenchProject)}>Confirm create</button>
     </div>
   );
-  return {
-    LazyNewProjectDialog: Object.assign(Dialog, { preload: vi.fn(async () => undefined) }),
-  };
+  return { LazyNewProjectDialog: Object.assign(Dialog, { preload: vi.fn(async () => undefined) }) };
 });
 
-describe('TopicPlusMenu', () => {
+const bot = (handle: string, name: string) =>
+  ({ handle, display_name: name, avatar: null, builtin: handle === 'main', session_id: `ses_${handle}` } as Bot);
+
+function Where() {
+  const location = useLocation();
+  return <output data-testid="where">{location.pathname + location.search}</output>;
+}
+
+const show = (plus: React.ReactNode) =>
+  render(
+    <MemoryRouter initialEntries={['/projects']}>
+      <Where />
+      <Routes>
+        <Route path="/projects" element={plus} />
+        <Route path="/topics/new" element={null} />
+      </Routes>
+    </MemoryRouter>,
+  );
+
+const where = () => screen.getByTestId('where').textContent;
+const faces = () => [...document.querySelectorAll('[data-new-topic-with]')].map((face) => face.textContent);
+const face = (handle: string) => document.querySelector(`[data-new-topic-with="${handle}"]`)!;
+const pressPlus = () => fireEvent.click(document.querySelector('[data-topics-plus]')!);
+
+function ProjectPlus() {
+  const picker = useRef<NewTopicPickerHandle>(null);
+  return (
+    <>
+      <button type="button" onClick={(event) => picker.current?.open({ project: { id: 'proj_a', display_name: 'Avibe' }, anchor: event.currentTarget })}>
+        project plus
+      </button>
+      <NewTopicPicker ref={picker} presentation="popover" />
+    </>
+  );
+}
+
+describe('the plus of the one list', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    mocks.topicList = false;
-    mocks.capabilities = {
-      can_chat: true,
-      can_manage_projects: true,
-      can_use_files: true,
-      can_manage_instance: true,
-      can_manage_workspace: true,
-    };
-    await i18n.changeLanguage('en');
+    mocks.capabilities = { can_chat: true, can_manage_projects: true, can_use_files: true };
+    mocks.bots = [bot('main', 'Main'), bot('product', 'Product'), bot('cso', 'Security')];
+    mocks.loaded = true;
+    mocks.owner = true;
+    mocks.mainBotUnavailable = null;
+    await i18n.changeLanguage('zh');
+  });
+  afterEach(cleanup);
+
+  it.each(['phone', 'sidebar'] as const)('asks with whom, and one tap on a face leads to the topic (%s)', (variant) => {
+    show(<TopicPlusMenu variant={variant} />);
+    pressPlus();
+    expect(screen.getByRole('dialog', { name: '和谁聊' })).toBeTruthy();
+    expect(faces()).toEqual([expect.stringContaining('Main'), expect.stringContaining('Security'), expect.stringContaining('Product'), '临时 Agent']);
+
+    fireEvent.click(face('product'));
+    expect(where()).toBe('/topics/new?with=product');
   });
 
-  afterEach(() => {
-    cleanup();
+  it('keeps every face at its place, whoever he spoke with last', () => {
+    show(<TopicPlusMenu />);
+    pressPlus();
+    const before = faces();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    mocks.bots = [bot('main', 'Main'), bot('cso', 'Security'), bot('product', 'Product')];
+    pressPlus();
+    expect(faces()).toEqual(before);
   });
 
-  it('offers New topic and New project in order and opens shipped NewProjectDialog', () => {
-    const onNewTopic = vi.fn();
-    const onProjectCreated = vi.fn();
+  it('raises the keyboard within the tap, once the sheet has let go of focus; the desktop raises none', () => {
+    const phone = show(<TopicPlusMenu variant="phone" />);
+    pressPlus();
+    fireEvent.click(face('main'));
+    expect(mocks.carry.mock.calls).toEqual([[false]]);
+    phone.unmount();
 
-    render(
-      <MemoryRouter>
-        <TopicPlusMenu variant="phone" onNewTopic={onNewTopic} onProjectCreated={onProjectCreated} />
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
-    const items = screen
-      .getAllByRole('button')
-      .filter((el) => el.hasAttribute('data-topics-plus-item'));
-    expect(items.map((el) => el.getAttribute('data-topics-plus-item'))).toEqual(['topic', 'project']);
-    expect(items[0].textContent).toBe('New topic');
-    expect(items[1].textContent).toBe('New project');
-
-    fireEvent.click(items[0]);
-    expect(onNewTopic).toHaveBeenCalledTimes(1);
-
-    // Reopen and choose New project -> opens shipped NewProjectDialog.
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
-    fireEvent.click(screen.getByRole('button', { name: 'New project' }));
-    expect(screen.getByRole('dialog', { name: 'mock-new-project' })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm create' }));
-    expect(onProjectCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'proj_created' }));
+    show(<TopicPlusMenu variant="sidebar" />);
+    pressPlus();
+    fireEvent.click(face('main'));
+    expect(mocks.carry).toHaveBeenCalledTimes(1);
   });
 
-  it('navigates to /topics/new when the switch is on, and falls back to the shipped sheet when off', () => {
-    const openSheet = vi.fn();
-    mocks.topicList = false;
-    const { unmount } = render(
-      <MemoryRouter initialEntries={['/projects']}>
-        <NewSessionSheetContext.Provider value={openSheet}>
-          <TopicPlusMenu variant="sidebar" />
-        </NewSessionSheetContext.Provider>
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
-    fireEvent.click(screen.getByRole('button', { name: 'New topic' }));
-    expect(openSheet).toHaveBeenCalledTimes(1);
-    unmount();
-
-    mocks.topicList = true;
-    render(
-      <MemoryRouter initialEntries={['/projects']}>
-        <NewSessionSheetContext.Provider value={openSheet}>
-          <Routes>
-            <Route path="/projects" element={<TopicPlusMenu variant="sidebar" />} />
-            <Route path="/topics/new" element={<div data-testid="new-topic-route" />} />
-          </Routes>
-        </NewSessionSheetContext.Provider>
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
-    fireEvent.click(screen.getByRole('button', { name: 'New topic' }));
-    expect(screen.getByTestId('new-topic-route')).toBeTruthy();
-    expect(openSheet).toHaveBeenCalledTimes(1);
+  it('leads to a temporary Agent, with nobody in the address', () => {
+    show(<TopicPlusMenu />);
+    pressPlus();
+    fireEvent.click(face(''));
+    expect(where()).toBe('/topics/new');
   });
 
-  it('renders nothing when the user can neither chat nor create projects', () => {
-    mocks.capabilities = {
-      can_chat: false,
-      can_manage_projects: false,
-      can_use_files: false,
-      can_manage_instance: false,
-      can_manage_workspace: false,
-    };
-    const { container } = render(
-      <MemoryRouter>
-        <TopicPlusMenu onNewTopic={vi.fn()} />
-      </MemoryRouter>,
-    );
-    expect(container.firstChild).toBeNull();
+  it('beside a Project says so, puts the topic there, and offers no new Project', () => {
+    show(<ProjectPlus />);
+    fireEvent.click(screen.getByText('project plus'));
+    expect(screen.getByRole('dialog', { name: '在 Avibe 里新开' })).toBeTruthy();
+    expect(screen.queryByText('新项目')).toBeNull();
+    fireEvent.click(face('cso'));
+    expect(where()).toBe('/topics/new?with=cso&project=proj_a');
+  });
+
+  it('closes with a second press of the same plus', () => {
+    show(<ProjectPlus />);
+    fireEvent.click(screen.getByText('project plus'));
+    expect(faces()).toHaveLength(4);
+    fireEvent.click(screen.getByText('project plus'));
+    expect(document.querySelector('[data-new-topic-picker][data-state="open"]')).toBeNull();
+    expect(where()).toBe('/projects');
+  });
+
+  it('opens the new-Project dialog from the row below the faces', () => {
+    const created = vi.fn();
+    show(<TopicPlusMenu onProjectCreated={created} />);
+    pressPlus();
+    fireEvent.click(screen.getByText('新项目'));
+    fireEvent.click(screen.getByText('Confirm create'));
+    expect(created).toHaveBeenCalledWith(expect.objectContaining({ id: 'proj_created' }));
+    expect(where()).toBe('/projects');
+  });
+
+  it('goes straight to the page where there is nobody to choose from', () => {
+    mocks.owner = false;
+    mocks.capabilities = { can_chat: true, can_manage_projects: false, can_use_files: false };
+    show(<TopicPlusMenu />);
+    pressPlus();
+    expect(where()).toBe('/topics/new');
+  });
+
+  it('keeps places while the partners are not read yet, and offers no main partner that cannot answer', async () => {
+    mocks.loaded = false;
+    const view = show(<TopicPlusMenu />);
+    pressPlus();
+    expect(document.querySelectorAll('[data-new-topic-face-pending]').length).toBeGreaterThan(0);
+    expect(faces()).toEqual([]);
+    view.unmount();
+
+    mocks.loaded = true;
+    mocks.mainBotUnavailable = 'builtin_agent_unavailable';
+    show(<TopicPlusMenu />);
+    pressPlus();
+    expect(document.querySelector('[data-new-topic-with="main"]')).toBeNull();
+    await act(async () => undefined);
+  });
+
+  it('stays where it is when he would rather keep his unsaved changes', async () => {
+    mocks.authorize.mockReturnValueOnce(null);
+    show(<TopicPlusMenu />);
+    pressPlus();
+    fireEvent.click(face('main'));
+    expect(where()).toBe('/projects');
+    expect(faces()).toHaveLength(4);
+    await waitFor(() => expect(mocks.carry).not.toHaveBeenCalled());
+  });
+
+  it('is not there for a reader who cannot chat', () => {
+    mocks.capabilities = { can_chat: false, can_manage_projects: false, can_use_files: false };
+    show(<TopicPlusMenu />);
+    expect(document.querySelector('[data-topics-plus]')).toBeNull();
   });
 });

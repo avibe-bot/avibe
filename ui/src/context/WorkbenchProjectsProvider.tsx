@@ -1842,8 +1842,11 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       if (projectId === null) {
         // In no Project: no bucket of this tree to place it in. The one list has a
         // place for it, its root.
+        const write = readOwnershipRef.current.beginRead('projects-authorization');
         try {
           const session = await api.createSession({ ...overrides, project_id: null });
+          // Another reader's list by now: the topic exists, and is not painted into it.
+          if (!readOwnershipRef.current.isMutationCurrent(write, 'projects-authorization')) return session;
           acceptSessionMutation(null, session.id);
           if (isTopicListOn()) topics.created(session);
           return session;

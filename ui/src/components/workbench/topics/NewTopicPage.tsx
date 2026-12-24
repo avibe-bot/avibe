@@ -1,19 +1,20 @@
 import * as React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, Loader2, MessageSquare, X } from 'lucide-react';
+import { ArrowLeft, Folder, Loader2, MessageSquare, X } from 'lucide-react';
 import clsx from 'clsx';
 
+import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
-import type { VibeAgentBrief } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
-import { isSelectableAgent, lastSpokenBot, liveBotAgentNames, type Bot } from '@/lib/bots';
+import { isSelectableAgent, liveBotAgentNames } from '@/lib/bots';
 import { desktopDragRegion } from '@/lib/desktopShell';
 import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
+import { isTouchCapableDevice, takeCarriedKeyboard } from '@/lib/softKeyboard';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import type { UnsavedChangesActionAuthorization } from '@/lib/unsavedChangesRegistry';
 import { useIsDesktop } from '@/lib/useIsDesktop';
@@ -21,8 +22,7 @@ import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { useNewSession } from '@/lib/useNewSession';
 import { AgentRoutePicker } from '../AgentRoutePicker';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
-import { NewTopicChips } from './NewTopicChips';
-import { NewTopicWho, type NewTopicWith } from './NewTopicWho';
+import { NeutralAgentFace } from './NeutralAgentFace';
 import {
   beginNewTopicSend,
   clearNewTopicDraft,
@@ -38,9 +38,9 @@ import {
   writeNewTopicFailedError,
   writeNewTopicUncertain,
 } from './newTopicDraft';
+import { readNewTopicAddress } from './newTopicPath';
 
 const NEW_TOPIC_POST_TIMEOUT_MS = 60_000;
-const NO_BOTS: readonly Bot[] = [];
 
 interface PendingNavigation {
   sessionId: string;
@@ -48,34 +48,39 @@ interface PendingNavigation {
 }
 
 /**
- * Full-page new-topic surface (ui/design: topics/one-list/phone-new-topic).
+ * A topic not yet begun (ui/design: topics/one-list/phone-new-topic). With whom, and in which
+ * Project, was said by the ＋ that led here and stands in the address (`newTopicPath`): this
+ * page asks for nothing but the words.
  *
- * The chat is created ONLY on the first explicit Send through the shared `useNewSession`
- * hook — never on opening the page. No Project is asked for: the topic stands at the top
- * of the list, in none. Only a Project's own ＋ (`?project=`) puts it into that Project,
- * named above the input by a mark that can be taken off. Once begun, a send finishes even if the user
- * leaves the page (clearing the draft on success, keeping words on failure, or recording
- * the uncertain chat link). After sending, replaces this history entry with `/chat/:id`
- * so Back returns to the list.
+ * The chat is created ONLY on the first explicit Send through the shared `useNewSession` hook,
+ * never on opening the page. Without a Project the topic stands at the top of the list, in none.
+ * Once begun, a send finishes even if the user leaves the page (clearing the draft on success,
+ * keeping words on failure, or recording the uncertain chat link). After sending, replaces this
+ * history entry with `/chat/:id` so Back returns to the list.
  */
 export const NewTopicPage: React.FC = () => {
   const topicListEnabled = useTopicListEnabled();
   const { capabilities } = useInstanceAuthorization();
+  const [searchParams] = useSearchParams();
   if (!topicListEnabled || !capabilities.can_chat) {
     return <Navigate to="/" replace />;
   }
-  return <NewTopicPageInner />;
+  const { partner, projectId } = readNewTopicAddress(searchParams);
+  // Another face, or another Project's ＋, is another topic: nothing of this one carries over.
+  return <NewTopicPageInner key={JSON.stringify([partner, projectId])} partnerHandle={partner} initialProjectId={projectId} />;
 };
 
-const NewTopicPageInner: React.FC = () => {
+const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProjectId: string | null }> = ({
+  partnerHandle: who,
+  initialProjectId,
+}) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const initialProjectId = searchParams.get('project');
+  const location = useLocation();
   const isDesktop = useIsDesktop();
   const surfaceActive = useRouteSurfaceActive();
   const { capabilities } = useInstanceAuthorization();
-  const { bots, listed: botsListed, loaded: botsLoaded, canManage: canTalkInTopics, displayName, botForHandle } = useBots();
+  const { bots, listed: botsListed, canManage: canTalkInTopics, displayName, botForHandle } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
@@ -83,53 +88,45 @@ const NewTopicPageInner: React.FC = () => {
 
   const sendInFlight = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    isNewTopicSendInFlight,
+    () => isNewTopicSendInFlight(who),
     () => false,
   );
   const storedUncertain = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    readNewTopicUncertain,
+    () => readNewTopicUncertain(who),
     () => null,
   );
   const storedFailedError = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    readNewTopicFailedError,
+    () => readNewTopicFailedError(who),
     () => null,
   );
   const draftResetVersion = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    readNewTopicDraftResetVersion,
+    () => readNewTopicDraftResetVersion(who),
     () => 0,
   );
 
   const handleUncertain = useCallback((sessionId: string, errorMessage: string) => {
-    writeNewTopicFailedError(null);
-    writeNewTopicUncertain({ sessionId, error: errorMessage });
-  }, []);
+    writeNewTopicFailedError(who, null);
+    writeNewTopicUncertain(who, { sessionId, error: errorMessage });
+  }, [who]);
 
   const handleFailed = useCallback((errorMessage: string) => {
-    writeNewTopicFailedError(errorMessage);
-  }, []);
+    writeNewTopicFailedError(who, errorMessage);
+  }, [who]);
 
-  // With whom: his pick, else the partner he wrote to last as the list first said it, so
-  // that another partner's movement never changes it under his words. Only the owner
-  // opens topics with partners; for others, and without any, it is a fresh Agent.
-  const [picked, setPicked] = useState<NewTopicWith | null>(null);
-  const partners = canTalkInTopics ? bots : NO_BOTS;
-  if (picked === null && canTalkInTopics && botsListed) {
-    const last = lastSpokenBot(bots);
-    setPicked(last ? { kind: 'partner', handle: last.handle } : { kind: 'fresh' });
-  }
-  const partner = picked?.kind === 'partner' && canTalkInTopics ? botForHandle(picked.handle) ?? null : null;
-  // A partner removed meanwhile is nobody to write to: his words wait for a new pick.
-  const partnerGone = picked?.kind === 'partner' && botsListed && partner === null;
-  const whoKnown = !canTalkInTopics || picked !== null || botsLoaded;
+  // Only the owner opens topics with partners, and one removed meanwhile is nobody to write
+  // to. While the partners are not read yet he can write and send: the server knows them.
+  const partner = canTalkInTopics ? botForHandle(who) ?? null : null;
+  const partnerName = who === null ? null : partner ? displayName(partner) : who;
+  const partnerGone = who !== null && partner === null && (!canTalkInTopics || botsListed);
 
   const ns = useNewSession({
     active: capabilities.can_chat,
     initialProjectId,
     allowNoProject: true,
-    partner: partner?.handle ?? null,
+    partner: who,
     continueAfterUnmount: true,
     createTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
     postTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
@@ -140,9 +137,9 @@ const NewTopicPageInner: React.FC = () => {
     onFailed: handleFailed,
   });
 
-  // Only the Project whose ＋ opened this page, until its mark is taken off. One that
-  // is gone (archived, or no longer his) is no place either: the topic then stands in
-  // no Project, where fewer people can read it, never in another one.
+  // Only the Project whose ＋ opened this page. One that is gone (archived, or no longer
+  // his) is no place: the topic then stands in no Project, where fewer people can read
+  // it, never in another one.
   const activeProject = ns.target;
   const projectGone = ns.selectedId !== null && ns.loaded && activeProject === null;
   const { setSelected } = ns;
@@ -152,10 +149,10 @@ const NewTopicPageInner: React.FC = () => {
 
   const [draftSeed, setDraftSeed] = useState<{ version: number; text: string }>(() => ({
     version: draftResetVersion,
-    text: readNewTopicDraft(),
+    text: readNewTopicDraft(who),
   }));
   if (draftSeed.version !== draftResetVersion) {
-    setDraftSeed({ version: draftResetVersion, text: readNewTopicDraft() });
+    setDraftSeed({ version: draftResetVersion, text: readNewTopicDraft(who) });
   }
   const initialDraft = draftSeed.text;
   const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation | null>(null);
@@ -192,9 +189,9 @@ const NewTopicPageInner: React.FC = () => {
     [ns.agents, botAgentNames],
   );
 
-  // Derive chip and create payload from ONE route. If the inherited route points
-  // to a non-selectable (Bot-owned) Agent or is unset, explicitly pin the shown
-  // selectable Agent on `ns` so the chip, model picker, and create POST agree.
+  // Which Agent is the Project's default, else the instance's, and never asked. If that
+  // is a Bot's Agent or unset, explicitly pin the one shown on `ns`, so the model picker
+  // and the create POST agree.
   const routeAgent = useMemo(
     () =>
       ns.agentRoute.agent_name
@@ -224,26 +221,10 @@ const NewTopicPageInner: React.FC = () => {
 
   const selectedAgent = routeAgent ?? fallbackSelectableAgent;
 
-  // The composer's route picker is locked to the Agent chosen in Chip 1, so it
-  // displays and switches ONLY the model, effort, and speed (never repeating the
-  // Agent's name).
+  // The composer's route picker switches only the model, effort and speed.
   const lockedAgents = useMemo(
     () => (selectedAgent ? [selectedAgent] : selectableAgents),
     [selectedAgent, selectableAgents],
-  );
-
-  const handleSelectAgent = useCallback(
-    (agent: VibeAgentBrief) => {
-      ns.setAgentRoute({
-        agent_name: agent.name,
-        agent_id: agent.id,
-        agent_backend: agent.backend,
-        agent_variant: agent.backend,
-        model: agent.model,
-        reasoning_effort: agent.reasoning_effort,
-      });
-    },
-    [ns],
   );
 
   const handleBack = useCallback(() => {
@@ -259,11 +240,11 @@ const NewTopicPageInner: React.FC = () => {
   }, [isDesktop, navigate]);
 
   const handleDraftChange = useCallback((text: string) => {
-    if (text !== readNewTopicDraft()) {
-      writeNewTopicFailedError(null);
+    if (text !== readNewTopicDraft(who)) {
+      writeNewTopicFailedError(who, null);
     }
-    writeNewTopicDraft(text);
-  }, []);
+    writeNewTopicDraft(who, text);
+  }, [who]);
 
   const activeUncertain = useMemo(
     () =>
@@ -272,7 +253,10 @@ const NewTopicPageInner: React.FC = () => {
         : storedUncertain,
     [ns.error, ns.uncertainSessionId, storedUncertain, t],
   );
-  const visibleError = activeUncertain?.error ?? ns.error ?? storedFailedError;
+  const visibleError = activeUncertain?.error
+    ?? (partnerGone ? t('topics.new.partnerGone') : null)
+    ?? ns.error
+    ?? storedFailedError;
   const busySending = ns.sending || sendInFlight || pendingNavigation !== null;
 
   const handleSend = useCallback(
@@ -285,7 +269,7 @@ const NewTopicPageInner: React.FC = () => {
       if (
         !currentRef.current.surfaceActive
         || sendingGuardRef.current
-        || isNewTopicSendInFlight()
+        || isNewTopicSendInFlight(who)
         || pendingNavigation !== null
         || activeUncertain !== null
       ) {
@@ -294,25 +278,21 @@ const NewTopicPageInner: React.FC = () => {
       const trimmed = text.trim();
       const hasPayload = trimmed.length > 0 || attachments.length > 0;
       if (!hasPayload) return false;
-      if (partner && attachments.length > 0) {
-        writeNewTopicFailedError(t('topics.new.noFilesYet'));
-        return false;
-      }
 
       // Keep the draft in storage in case send fails, even after leaving.
-      writeNewTopicDraft(text);
+      writeNewTopicDraft(who, text);
 
-      if (!ns.loaded || !whoKnown || partnerGone || projectGone || ns.sending) return false;
+      if (!ns.loaded || partnerGone || projectGone || ns.sending) return false;
 
       const authorization = authorizeRouteAction();
       if (authorization === null) return false;
 
       sendingGuardRef.current = true;
-      writeNewTopicFailedError(null);
+      writeNewTopicFailedError(who, null);
       const startSignOut = readNewTopicSignOutVersion();
       const startPrincipal = getLocalSnapshotPrincipal();
       const sameReader = () => isSameNewTopicReader(startPrincipal, startSignOut);
-      const endSend = beginNewTopicSend();
+      const endSend = beginNewTopicSend(who);
       try {
         const result = await ns.send(text, attachments, metadata);
         // Never mutate draft/uncertain storage after sign-out or an account switch;
@@ -322,7 +302,7 @@ const NewTopicPageInner: React.FC = () => {
         if (result) {
           // Clear draft unconditionally on success — even if the user left this
           // page while the send was in flight — so reopening never offers a duplicate.
-          clearNewTopicDraft();
+          clearNewTopicDraft(who);
           if (currentRef.current.mounted) {
             setPendingNavigation({ sessionId: result.sessionId, authorization });
           }
@@ -330,7 +310,7 @@ const NewTopicPageInner: React.FC = () => {
         }
         // Failed (or uncertain): ensure the words remain in the draft even if the
         // user left the page while the request was in flight.
-        writeNewTopicDraft(text);
+        writeNewTopicDraft(who, text);
         return false;
       } finally {
         sendingGuardRef.current = false;
@@ -342,21 +322,23 @@ const NewTopicPageInner: React.FC = () => {
       authorizeRouteAction,
       ns,
       pendingNavigation,
-      partner,
       partnerGone,
       projectGone,
-      t,
-      whoKnown,
+      who,
     ],
   );
 
   const handleDismissUncertain = useCallback(() => {
-    writeNewTopicUncertain(null);
+    writeNewTopicUncertain(who, null);
     ns.clearUncertain();
-  }, [ns]);
+  }, [ns, who]);
 
-  const fallbackAgentLabel =
-    ns.effectiveDefaultAgentName || t('newSession.defaultAgent');
+  // Ready to write at once, also when the same face is tapped again. On a phone only while
+  // the keyboard that tap raised is held: a page opened by its address raises none.
+  useEffect(() => {
+    const focus = () => composerRef.current?.focusInput();
+    if (!takeCarriedKeyboard(focus) && !isTouchCapableDevice()) focus();
+  }, [location.key]);
 
   return (
     <div
@@ -364,7 +346,7 @@ const NewTopicPageInner: React.FC = () => {
       data-new-topic-page=""
       className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent"
     >
-      {/* Header: Back and 「新话题」 only — nothing to visualize, rename, or archive yet. */}
+      {/* Header: Back, and whom it is with. Nothing to visualize, rename, or archive yet. */}
       <div
         data-chat-header=""
         data-tauri-drag-region={desktopDragRegion()}
@@ -387,21 +369,20 @@ const NewTopicPageInner: React.FC = () => {
           >
             <ArrowLeft className="size-3.5" />
           </Button>
-          <h1 className="min-w-0 truncate text-[15px] font-semibold text-foreground">
-            {t('topics.new.title')}
+          {partnerName !== null
+            ? <BotAvatar avatar={partner?.avatar ?? null} name={partnerName} size={24} inList />
+            : <NeutralAgentFace backend={selectedAgent?.backend} size={24} />}
+          <h1 className="-ml-1 min-w-0 truncate text-[15px] font-semibold text-foreground">
+            {partnerName ?? t('topics.new.title')}
           </h1>
+          {activeProject ? (
+            <span data-new-topic-project={activeProject.id} className="ml-auto flex min-w-0 items-center gap-1 text-xs text-muted">
+              <Folder className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">{activeProject.display_name}</span>
+            </span>
+          ) : null}
         </div>
       </div>
-
-      {partners.length > 0 && picked ? (
-        <NewTopicWho
-          bots={partners}
-          displayName={displayName}
-          value={picked}
-          onChange={setPicked}
-          disabled={busySending}
-        />
-      ) : null}
 
       {/* Empty transcript area (matches P10); overflow-hidden keeps landscape/keyboard tight viewports clean. */}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 overflow-hidden px-6 text-center">
@@ -409,7 +390,6 @@ const NewTopicPageInner: React.FC = () => {
         <p className="text-[13px] text-muted">{t('chat.transcriptEmpty')}</p>
       </div>
 
-      {/* Compose dock with the two chips right above the input. */}
       <div
         className="shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-8 md:pb-4"
         style={{ background: 'linear-gradient(to top, var(--background) 65%, transparent)' }}
@@ -459,32 +439,21 @@ const NewTopicPageInner: React.FC = () => {
             </div>
           ) : null}
 
-          <NewTopicChips
-            agents={partner ? null : selectableAgents}
-            selectedAgent={selectedAgent}
-            fallbackAgentLabel={fallbackAgentLabel}
-            fallbackBackend={ns.agentRoute.agent_backend}
-            onSelectAgent={handleSelectAgent}
-            project={activeProject}
-            onRemoveProject={() => setSelected(null)}
-            disabled={busySending}
-          />
-
           <Composer
             key={draftResetVersion}
             ref={composerRef}
             stageMedia
             layout="stacked"
             // A partner answers as itself, and takes no files here yet.
-            attachable={!partner}
-            actions={partner ? null : (
+            attachable={who === null}
+            actions={who !== null ? null : (
               <AgentRoutePicker
                 presentation="compact"
                 agentLocked
                 value={ns.agentRoute}
                 agents={lockedAgents}
                 onChange={ns.setAgentRoute}
-                disabled={busySending}
+                disabled={busySending || !ns.loaded}
                 align="end"
                 triggerClassName="max-w-[min(60vw,360px)]"
                 speed={ns.speed}
@@ -496,19 +465,19 @@ const NewTopicPageInner: React.FC = () => {
             onSend={handleSend}
             onDraftChange={handleDraftChange}
             initialDraft={initialDraft}
-            placeholder={partner ? t('bots.conversation.placeholder', { name: displayName(partner) }) : t('newSession.placeholder')}
-            holdPlaceholder={partner
-              ? t('voice.composer.botPlaceholder', { name: displayName(partner) })
+            placeholder={partnerName !== null ? t('bots.conversation.placeholder', { name: partnerName }) : t('newSession.placeholder')}
+            holdPlaceholder={partnerName !== null
+              ? t('voice.composer.botPlaceholder', { name: partnerName })
               : t('voice.composer.homePlaceholder')}
-            voiceTarget={partner ? { name: displayName(partner), avatar: partner.avatar } : {
+            voiceTarget={partnerName !== null ? { name: partnerName, avatar: partner?.avatar ?? null } : {
               name: activeProject?.display_name ?? '',
               title: activeProject
                 ? t('voice.composer.toNewSession', { project: activeProject.display_name })
                 : t('voice.composer.toHere'),
             }}
-            disabled={busySending || !ns.loaded || !whoKnown}
-            sendDisabled={Boolean(activeUncertain) || partnerGone || projectGone}
-            autoFocus
+            // What is still being read holds back only the send, never his writing.
+            disabled={busySending}
+            sendDisabled={!ns.loaded || Boolean(activeUncertain) || partnerGone || projectGone}
           />
         </div>
       </div>

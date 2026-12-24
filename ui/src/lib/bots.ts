@@ -270,10 +270,9 @@ function parseBotAvatar(value: unknown): BotAvatar | null {
   return null;
 }
 
-/** The partner the user wrote to last: the one a new topic is with unless he says otherwise. */
-export function lastSpokenBot(bots: readonly Bot[]): Bot | null {
-  return bots.reduce<Bot | null>(
-    (last, bot) => (!last || (bot.last_user_message_at ?? '') > (last.last_user_message_at ?? '') ? bot : last),
-    null,
-  );
+/** The Bots at places that never move, for a pick the hand learns: the main one first, then by
+ *  handle. Lists that show who is talking keep the server's order instead (`BotsState.bots`). */
+export function botsInFixedOrder(bots: readonly Bot[]): Bot[] {
+  return [...bots].sort((a, b) =>
+    a.builtin === b.builtin ? (a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0) : a.builtin ? -1 : 1);
 }

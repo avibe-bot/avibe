@@ -87,6 +87,7 @@ import {
   LazyWorkbenchSidebar,
   prefetchRoutePages,
 } from '../routePages';
+import { NewTopicPicker, type NewTopicPickerHandle } from './workbench/topics/NewTopicPicker';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
@@ -505,6 +506,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
   const topicListEnabled = useTopicListEnabled();
+  const newTopicPickerRef = useRef<NewTopicPickerHandle>(null);
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -1110,10 +1112,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           barHidden={!bottomNavVisible}
           onNewSession={
             capabilities.can_chat
-              ? () => (topicListEnabled ? navigate('/topics/new') : openNewSessionSheet())
+              ? () => (topicListEnabled ? newTopicPickerRef.current?.open({ project: null }) : openNewSessionSheet())
               : undefined
           }
         />
+      )}
+
+      {/* The bar's ＋ is the list's own ＋: with whom, then the topic. */}
+      {showBottomNav && topicListEnabled && capabilities.can_chat && (
+        <NewTopicPicker ref={newTopicPickerRef} presentation="sheet" offerNewProject />
       )}
 
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only

@@ -294,7 +294,7 @@ describe('NewTopicPage', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     setLocalSnapshotPrincipal('reader-a');
-    clearNewTopicDraft();
+    clearNewTopicDraft(null);
     mocks.topicList = true;
     mocks.canChat = true;
     mocks.composerAttachments = [];
@@ -331,7 +331,7 @@ describe('NewTopicPage', () => {
 
   afterEach(() => {
     cleanup();
-    clearNewTopicDraft();
+    clearNewTopicDraft(null);
   });
 
   it('switch off or without can_chat: redirects away from /topics/new and creates nothing', () => {
@@ -366,10 +366,8 @@ describe('NewTopicPage', () => {
     expect(document.querySelector('[data-new-topic-page]')!.textContent).not.toContain('Studio');
     expect(document.querySelector('[data-new-topic-project]')).toBeNull();
 
-    fireEvent.click(document.querySelector('[data-new-topic-agent-chip]')!);
-    expect(document.querySelector('[data-new-topic-agent-option="vibey"]')).toBeTruthy();
-    expect(document.querySelector('[data-new-topic-agent-option="codex"]')).toBeTruthy();
-    expect(document.querySelector('[data-new-topic-agent-option="bot_helper"]')).toBeNull();
+    // Nor an Agent: the model is where every chat has it, and that is all.
+    expect(document.querySelector('[data-new-topic-page]')!.textContent).not.toContain('codex');
   });
 
   it('asks for no Project: the topic is created in none, without pinning the default Agent', async () => {
@@ -382,7 +380,7 @@ describe('NewTopicPage', () => {
     await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
     expect(mocks.createSessionForProject.mock.calls).toEqual([[null, {}]]);
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
   });
 
   it('works without any Project', async () => {
@@ -413,18 +411,13 @@ describe('NewTopicPage', () => {
     expect(mocks.createSessionForProject).toHaveBeenCalledWith('proj_older', expect.any(Object));
   });
 
-  it('takes the mark off: the topic then stands in no Project, and the words stay', async () => {
-    renderNewTopic(['/projects', '/topics/new?project=proj_older']);
-    await waitFor(() => expect(document.querySelector('[data-new-topic-project]')).toBeTruthy());
-
-    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Not for the project' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Keep it out of Older Studio' }));
-    expect(document.querySelector('[data-new-topic-project]')).toBeNull();
-    expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Not for the project');
-
+  it('takes an empty Project in the address for none', async () => {
+    renderNewTopic(['/projects', '/topics/new?project=']);
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Nowhere in particular' } });
+    await waitFor(() => expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByTestId('send-btn'));
-    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
-    expect(mocks.createSessionForProject.mock.calls).toEqual([[null, {}]]);
+    await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1));
+    expect(mocks.createSessionForProject.mock.calls[0][0]).toBeNull();
   });
 
   it('finishes an already-begun send after leaving the page (clearing draft on success, keeping words on failure)', async () => {
@@ -455,7 +448,7 @@ describe('NewTopicPage', () => {
 
     await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(1));
     expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
     // The reopened composer clears its text once the background send succeeds so it cannot resend.
     await waitFor(() =>
       expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe(''),
@@ -480,7 +473,7 @@ describe('NewTopicPage', () => {
       resolveFailPost({ ok: false, status: 400, json: async () => ({ error: 'rejected' }) });
     });
 
-    expect(readNewTopicDraft()).toBe('Fail after leave');
+    expect(readNewTopicDraft(null)).toBe('Fail after leave');
     await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
     viewSecondVisit.unmount();
   });
@@ -495,7 +488,7 @@ describe('NewTopicPage', () => {
 
     await waitFor(() => expect(screen.getByRole('link')).toBeTruthy());
     expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
-    expect(readNewTopicUncertain()?.sessionId).toBe('ses_created_1');
+    expect(readNewTopicUncertain(null)?.sessionId).toBe('ses_created_1');
 
     // Leave and come back: warning, inspect link, words, and disabled Send remain.
     view.unmount();
@@ -508,7 +501,7 @@ describe('NewTopicPage', () => {
     // Explicitly dismissing the warning clears uncertain state and re-enables Send without auto-resubmitting.
     fireEvent.click(document.querySelector('[data-dismiss-uncertain]')!);
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(readNewTopicUncertain()).toBeNull();
+    expect(readNewTopicUncertain(null)).toBeNull();
     expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false);
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
   });
@@ -536,7 +529,7 @@ describe('NewTopicPage', () => {
     });
 
     // Reader B's draft must remain completely untouched.
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
   });
 
   it('completes normally on a same-reader authorization refresh during send', async () => {
@@ -562,7 +555,7 @@ describe('NewTopicPage', () => {
 
     await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
   });
 
   it('aborts a hung message POST after 60 s and transitions to the uncertain warning with inspect link', async () => {
@@ -595,7 +588,7 @@ describe('NewTopicPage', () => {
       });
 
       expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
-      expect(readNewTopicUncertain()?.sessionId).toBe('ses_created_1');
+      expect(readNewTopicUncertain(null)?.sessionId).toBe('ses_created_1');
     } finally {
       vi.useRealTimers();
     }
@@ -625,7 +618,7 @@ describe('NewTopicPage', () => {
       });
 
       expect(screen.getByRole('alert')).toBeTruthy();
-      expect(readNewTopicUncertain()).toBeNull();
+      expect(readNewTopicUncertain(null)).toBeNull();
       expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Hung create');
       expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false);
     } finally {
@@ -666,7 +659,7 @@ describe('NewTopicPage', () => {
     expect(mocks.createSessionForProject.mock.calls[0][0]).toBeNull();
   });
 
-  it('keeps chip and create payload aligned when a Project default is a Bot Agent or global default is unset', async () => {
+  it('pins a selectable Agent when a Project default is a Bot Agent or global default is unset', async () => {
     mocks.defaultAgentName = null;
     mocks.projects = [
       makeProject('proj_bot_def', 'Bot Default Project', '2026-12-23T12:00:00Z', {
@@ -681,7 +674,6 @@ describe('NewTopicPage', () => {
 
     renderNewTopic(['/projects', '/topics/new?project=proj_bot_def']);
     await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
-    expect(document.querySelector('[data-new-topic-agent-chip]')?.textContent).toContain('vibey');
 
     fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Check agent' } });
     fireEvent.click(screen.getByTestId('send-btn'));
@@ -694,22 +686,22 @@ describe('NewTopicPage', () => {
   });
 
   it('keeps draft across transient null principal and clears on real sign-out or another reader', () => {
-    writeNewTopicDraft('Keep across outage');
+    writeNewTopicDraft(null, 'Keep across outage');
     setLocalSnapshotPrincipal(null);
-    expect(readNewTopicDraft()).toBe('Keep across outage');
+    expect(readNewTopicDraft(null)).toBe('Keep across outage');
 
     setLocalSnapshotPrincipal('reader-b');
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
 
-    writeNewTopicDraft('Reader B draft');
+    writeNewTopicDraft(null, 'Reader B draft');
     forgetLocalSnapshots();
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
   });
 
   it('reseeds the stored draft on cold reload once the first reader principal becomes known', async () => {
     // Seed reader-cold's draft in sessionStorage, then simulate cold boot with null principal.
     setLocalSnapshotPrincipal('reader-cold');
-    writeNewTopicDraft('Saved before reload');
+    writeNewTopicDraft(null, 'Saved before reload');
     forgetLocalSnapshots();
     window.sessionStorage.setItem('avibe:new-topic-draft:v1:reader-cold', 'Saved before reload');
     setLocalSnapshotPrincipal(null);
@@ -755,7 +747,7 @@ describe('NewTopicPage', () => {
     view.unmount();
 
     // Double tap during in-flight create spawns only one chat.
-    clearNewTopicDraft();
+    clearNewTopicDraft(null);
     mocks.composerAttachments = [];
     let resolveCreate!: (session: WorkbenchSession) => void;
     mocks.createSessionForProject.mockClear();
@@ -789,8 +781,6 @@ describe('NewTopicPage', () => {
       fireEvent.change(screen.getByLabelText('message-input'), { target: { value: text } });
       fireEvent.click(screen.getByTestId('send-btn'));
     };
-    const chosen = () => document.querySelector('[role="radio"][aria-checked="true"]')?.getAttribute('data-new-topic-choice');
-
     beforeEach(() => {
       mocks.partners = [
         partner('main', 'Vibey', '2026-12-24T10:00:00Z'),
@@ -799,14 +789,12 @@ describe('NewTopicPage', () => {
       ];
     });
 
-    it('starts with the partner he wrote to last, and sends nothing but the partner', async () => {
-      renderNewTopic();
-      await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
-      expect(chosen()).toBe('product');
-      expect(screen.getAllByRole('radio').map((face) => face.textContent)).toEqual(
-        expect.arrayContaining([expect.stringContaining('Vibey'), expect.stringContaining('Security'), 'Start fresh']),
-      );
-      expect(document.querySelector('[data-new-topic-agent-chip]')).toBeNull();
+    const input = () => screen.getByLabelText('message-input') as HTMLTextAreaElement;
+
+    it('stands there with the partner of the address, asks for nothing, and sends nothing but the partner', async () => {
+      renderNewTopic(['/projects', '/topics/new?with=product']);
+      expect(screen.getByRole('heading', { name: 'Product' })).toBeTruthy();
+      expect(document.querySelectorAll('[data-new-topic-page] button')).toHaveLength(2); // Back and Send
       expect(screen.queryByTestId('mock-route-picker')).toBeNull();
 
       write('A thought');
@@ -814,72 +802,60 @@ describe('NewTopicPage', () => {
       expect(mocks.createSessionForProject.mock.calls).toEqual([[null, { partner: 'product' }]]);
     });
 
-    it('keeps the choice and the words while the partners change their order', async () => {
-      const view = renderNewTopic();
-      await waitFor(() => expect(chosen()).toBe('product'));
-      fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Half a sentence' } });
-
-      mocks.partners = [partner('main', 'Vibey', '2026-12-25T10:00:00Z'), partner('product', 'Product', '2026-12-24T12:00:00Z')];
-      view.rerender(
-        <MemoryRouter initialEntries={['/projects', '/topics/new']} initialIndex={1}>
-          <Routes><Route path="/topics/new" element={<NewTopicPage />} /></Routes>
-        </MemoryRouter>,
-      );
-      expect(chosen()).toBe('product');
-      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Half a sentence');
+    it('lets him write and send before the Agents are read: the partner needs none', async () => {
+      stableApi.listVibeAgents.mockImplementationOnce(() => new Promise(() => {}));
+      renderNewTopic(['/projects', '/topics/new?with=cso']);
+      expect(input().disabled).toBe(false);
+      write('Right away');
+      await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledWith(null, { partner: 'cso' }));
     });
 
-    it('goes to another partner, into the Project of the plus', async () => {
-      renderNewTopic(['/projects', '/topics/new?project=proj_older']);
-      await waitFor(() => expect(document.querySelector('[data-new-topic-project]')).toBeTruthy());
-      fireEvent.click(document.querySelector('[data-new-topic-choice="cso"]')!);
+    it('goes into the Project of the plus', async () => {
+      renderNewTopic(['/projects', '/topics/new?with=cso&project=proj_older']);
+      expect(document.querySelector('[data-new-topic-project]')?.textContent).toBe('Older Studio');
       write('Look at this');
       await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1));
       expect(mocks.createSessionForProject.mock.calls).toEqual([['proj_older', { partner: 'cso' }]]);
     });
 
-    it('a fresh one brings back which Agent answers', async () => {
-      renderNewTopic();
-      await waitFor(() => expect(chosen()).toBe('product'));
-      fireEvent.click(document.querySelector('[data-new-topic-choice="fresh"]')!);
-      expect(document.querySelector('[data-new-topic-agent-chip]')).toBeTruthy();
-      expect(screen.getByTestId('mock-route-picker')).toBeTruthy();
-      write('A fresh start');
+    it('keeps the words begun for one partner out of the page of another', async () => {
+      const first = renderNewTopic(['/projects', '/topics/new?with=product']);
+      fireEvent.change(input(), { target: { value: 'Only for Product' } });
+      first.unmount();
+
+      const second = renderNewTopic(['/projects', '/topics/new?with=cso']);
+      expect(input().value).toBe('');
+      second.unmount();
+      const third = renderNewTopic(['/projects', '/topics/new']);
+      expect(input().value).toBe('');
+      third.unmount();
+
+      renderNewTopic(['/projects', '/topics/new?with=product']);
+      expect(input().value).toBe('Only for Product');
+      act(() => { forgetLocalSnapshots(); });
+      expect(input().value).toBe('');
+      expect(readNewTopicDraft('product')).toBe('');
+    });
+
+    it('does not lock the page of one partner while a send to another is under way', async () => {
+      mocks.createSessionForProject.mockImplementationOnce(() => new Promise(() => {}));
+      const first = renderNewTopic(['/projects', '/topics/new?with=product']);
+      write('Slow one');
       await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1));
-      expect(mocks.createSessionForProject.mock.calls).toEqual([[null, {}]]);
+      first.unmount();
+
+      renderNewTopic(['/projects', '/topics/new?with=cso']);
+      expect(document.querySelector('[data-new-topic-sending]')).toBeNull();
+      write('Meanwhile');
+      await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
     });
 
-    it('creates another topic, not the first one again, when he changes his mind after a refused send', async () => {
-      mocks.apiFetch.mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ error: 'refused' }) });
-      renderNewTopic();
-      await waitFor(() => expect(chosen()).toBe('product'));
-      write('To whom');
-      await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
-      fireEvent.click(document.querySelector('[data-new-topic-choice="cso"]')!);
-      write('To whom');
-      await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(2));
-      expect(mocks.createSessionForProject.mock.calls[1]).toEqual([null, { partner: 'cso' }]);
-    });
-
-    it('says that files cannot go to a partner yet, and sends nothing', async () => {
-      mocks.composerAttachments = [{
-        localId: 'att_1', name: 'notes.txt', mime: 'text/plain', size: 12, status: 'ready',
-        file: new File(['hello'], 'notes.txt', { type: 'text/plain' }),
-      } as ComposerAttachment];
-      renderNewTopic();
-      await waitFor(() => expect(chosen()).toBe('product'));
-      write('With a file');
-      await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Files cannot go into a topic with a Bot yet'));
+    it('says that a partner is gone and sends nothing, keeping the words', async () => {
+      renderNewTopic(['/projects', '/topics/new?with=removed']);
+      expect(screen.getByRole('alert').textContent).toContain('no longer here');
+      write('To nobody');
+      expect(input().value).toBe('To nobody');
       expect(mocks.createSessionForProject).not.toHaveBeenCalled();
-      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('With a file');
-    });
-
-    it('moves the choice with the arrow keys', async () => {
-      renderNewTopic();
-      await waitFor(() => expect(chosen()).toBe('product'));
-      fireEvent.keyDown(document.querySelector('[data-new-topic-choice="product"]')!, { key: 'ArrowRight' });
-      expect(chosen()).toBe('cso');
-      expect(document.activeElement?.getAttribute('data-new-topic-choice')).toBe('cso');
     });
   });
 });

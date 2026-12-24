@@ -27,7 +27,6 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { useSkeletonHandover } from '@/components/ui/skeleton-handover';
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useSidebarSectionOpen } from '@/lib/sidebarSectionsMemory';
@@ -49,6 +48,7 @@ import { SortableProjectList, type ProjectDragHandle } from '../SortableProjectL
 import { SidebarProjectRowsSkeleton, SkeletonHandoverRows } from '../listSkeletons';
 import { SidebarTopicRow, SidebarTopicRowsSkeleton } from './SidebarTopicRow';
 import { TopicCount } from './TopicCount';
+import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
@@ -77,6 +77,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   onToggle,
   onReload,
   onNewTopic,
+  newTopicOpen,
   onNavigate,
   onTopicMenu,
   activeMenuSessionId,
@@ -99,7 +100,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   canOpenInEditor: boolean;
   onToggle: (projectId: string) => void;
   onReload: (projectId: string) => void;
-  onNewTopic: (projectId: string) => void;
+  onNewTopic: (projectId: string, anchor: HTMLElement) => void;
+  /** Its ＋ is open, so it stays in sight without the pointer. */
+  newTopicOpen: boolean;
   onNavigate: (path: string) => void;
   onTopicMenu?: TopicMenuHandler;
   activeMenuSessionId?: string | null;
@@ -311,8 +314,13 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
                 type="button"
                 data-settings-interaction-owner="true"
                 aria-label={t('workbench.addSession')}
-                onClick={() => onNewTopic(project.id)}
-                className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition hover:bg-wash hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                aria-haspopup="dialog"
+                aria-expanded={newTopicOpen}
+                onClick={(event) => onNewTopic(project.id, event.currentTarget)}
+                className={clsx(
+                  'flex size-5 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition hover:bg-wash hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100',
+                  newTopicOpen && 'opacity-100',
+                )}
               >
                 <Plus className="size-3" />
               </button>
@@ -434,7 +442,6 @@ export function SidebarTopics({
     ? decodeURIComponent(location.pathname.slice('/chat/'.length))
     : null;
   const surfaceActive = useRouteSurfaceActive();
-  const authorizeRouteAction = useUnsavedChangesActionGuard();
   const { capabilities } = useInstanceAuthorization();
   const canChat = capabilities.can_chat;
   const canUseApps = capabilities.can_chat;
@@ -497,19 +504,19 @@ export function SidebarTopics({
     [hold, reorderProjects],
   );
 
+  const pickerRef = useRef<NewTopicPickerHandle>(null);
+  const [newTopicPlace, setNewTopicPlace] = useState<string | null | undefined>(undefined);
+  const projectsRef = useLatestRef(topicList.projects);
   const handleNewTopicInProject = useCallback(
-    (projectId: string) => {
+    (projectId: string, anchor: HTMLElement) => {
       if (onNewTopicInProject) {
         onNewTopicInProject(projectId);
         return;
       }
-      const authorization = authorizeRouteAction();
-      if (!authorization) return;
-      authorization.runNavigation(() =>
-        navigateRef.current(`/topics/new?project=${encodeURIComponent(projectId)}`),
-      );
+      const project = projectsRef.current?.find((entry) => entry.id === projectId);
+      if (project) pickerRef.current?.open({ project, anchor });
     },
-    [authorizeRouteAction, navigateRef, onNewTopicInProject],
+    [onNewTopicInProject, projectsRef],
   );
 
   const handleOpenSession = useCallback(
@@ -762,6 +769,7 @@ export function SidebarTopics({
                             onToggle={handleToggleProject}
                             onReload={topicList.reload}
                             onNewTopic={handleNewTopicInProject}
+                            newTopicOpen={newTopicPlace === project.id}
                             onNavigate={stableNavigate}
                             onTopicMenu={effectiveOnTopicMenu}
                             activeMenuSessionId={effectiveActiveMenuSessionId}
@@ -788,6 +796,8 @@ export function SidebarTopics({
             </>
           )}
         </div>
+
+        <NewTopicPicker ref={pickerRef} presentation="popover" onOpenChange={setNewTopicPlace} />
 
         <TopicRowMenu
           topic={menuState?.topic ?? null}

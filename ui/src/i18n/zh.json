@@ -10459,16 +10459,14 @@
     },
     "plus": {
       "label": "新建",
-      "newTopic": "新话题",
       "newProject": "新项目"
     },
     "new": {
       "title": "新话题",
-      "whoLabel": "选择回答的 Agent",
-      "removeProject": "不放进「{{name}}」",
       "withWhom": "和谁聊",
-      "fresh": "新开一个",
-      "noFilesYet": "文件还发不进伙伴的话题。先拿掉文件，或者选「新开一个」。"
+      "inProject": "在 {{name}} 里新开",
+      "temporary": "临时 Agent",
+      "partnerGone": "这位伙伴已经不在了。返回，重新选一位。"
     }
   },
   "letters": {

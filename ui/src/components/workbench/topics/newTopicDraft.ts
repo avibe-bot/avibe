@@ -12,12 +12,17 @@ export interface NewTopicUncertainState {
   error: string;
 }
 
+/** Whom the words are for: a partner's handle, or `null` for a temporary Agent. Everything
+ *  below is kept per addressee, so words begun for one never stand in another's page. */
+export type NewTopicAddressee = string | null;
+
 const memoryDrafts = new Map<string, string>();
 const memoryUncertain = new Map<string, NewTopicUncertainState>();
 const memoryFailedError = new Map<string, string>();
 let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
-let inFlightSends = 0;
+const inFlightSends = new Map<string, number>();
 let draftResetVersion = 0;
+const draftResetVersions = new Map<string, number>();
 let signOutVersion = 0;
 const stateListeners = new Set<() => void>();
 
@@ -25,9 +30,17 @@ function notify(): void {
   for (const listener of stateListeners) listener();
 }
 
-function scopeKey(): string {
+function readerScope(): string {
   return getLocalSnapshotPrincipal() ?? lastKnownPrincipal ?? '__anon__';
 }
+
+const ADDRESSEE_MARK = '::with:';
+
+function scopeKey(who: NewTopicAddressee): string {
+  return who === null ? readerScope() : `${readerScope()}${ADDRESSEE_MARK}${who}`;
+}
+
+const belongsTo = (scope: string, reader: string) => scope === reader || scope.startsWith(`${reader}${ADDRESSEE_MARK}`);
 
 function draftStorageKey(scope: string): string {
   return `${STORAGE_KEY_PREFIX}${scope}`;
@@ -55,13 +68,34 @@ function clearScope(scope: string): void {
   removeStorageItem(uncertainStorageKey(scope));
 }
 
+function storedScopes(): string[] {
+  const scopes: string[] = [];
+  try {
+    const storage = typeof window === 'undefined' ? null : window.sessionStorage;
+    for (let index = 0; storage && index < storage.length; index += 1) {
+      const key = storage.key(index) ?? '';
+      for (const prefix of [STORAGE_KEY_PREFIX, UNCERTAIN_KEY_PREFIX]) {
+        if (key.startsWith(prefix)) scopes.push(key.slice(prefix.length));
+      }
+    }
+  } catch {
+    // Restricted storage environments keep nothing to clear.
+  }
+  return scopes;
+}
+
+const knownScopes = () =>
+  new Set([...memoryDrafts.keys(), ...memoryUncertain.keys(), ...memoryFailedError.keys(), ...storedScopes()]);
+
+/** Everything one reader began, for every addressee. */
+function clearReader(reader: string): void {
+  for (const scope of knownScopes()) {
+    if (belongsTo(scope, reader)) clearScope(scope);
+  }
+}
+
 function clearAllScopes(): void {
-  for (const scope of new Set([...memoryDrafts.keys(), ...memoryUncertain.keys(), ...memoryFailedError.keys(), scopeKey()])) {
-    clearScope(scope);
-  }
-  if (lastKnownPrincipal) {
-    clearScope(lastKnownPrincipal);
-  }
+  for (const scope of knownScopes()) clearScope(scope);
   draftResetVersion += 1;
   notify();
 }
@@ -75,14 +109,14 @@ subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
   if (lastKnownPrincipal === null) {
     lastKnownPrincipal = next;
-    if (!memoryDrafts.has('__anon__')) {
+    if (![...memoryDrafts.keys()].some((scope) => belongsTo(scope, '__anon__'))) {
       draftResetVersion += 1;
       notify();
     }
     return;
   }
   if (next !== lastKnownPrincipal) {
-    clearScope(lastKnownPrincipal);
+    clearReader(lastKnownPrincipal);
     draftResetVersion += 1;
     notify();
   }
@@ -102,12 +136,12 @@ export function subscribeNewTopicDraftState(listener: () => void): () => void {
   };
 }
 
-export function isNewTopicSendInFlight(): boolean {
-  return inFlightSends > 0;
+export function isNewTopicSendInFlight(who: NewTopicAddressee): boolean {
+  return (inFlightSends.get(who ?? '') ?? 0) > 0;
 }
 
-export function readNewTopicDraftResetVersion(): number {
-  return draftResetVersion;
+export function readNewTopicDraftResetVersion(who: NewTopicAddressee): number {
+  return draftResetVersion + (draftResetVersions.get(who ?? '') ?? 0);
 }
 
 export function readNewTopicSignOutVersion(): number {
@@ -130,20 +164,21 @@ export function isSameNewTopicReader(
   return true;
 }
 
-export function beginNewTopicSend(): () => void {
-  inFlightSends += 1;
+export function beginNewTopicSend(who: NewTopicAddressee): () => void {
+  const key = who ?? '';
+  inFlightSends.set(key, (inFlightSends.get(key) ?? 0) + 1);
   notify();
   let ended = false;
   return () => {
     if (ended) return;
     ended = true;
-    inFlightSends = Math.max(0, inFlightSends - 1);
+    inFlightSends.set(key, Math.max(0, (inFlightSends.get(key) ?? 0) - 1));
     notify();
   };
 }
 
-export function readNewTopicDraft(): string {
-  const scope = scopeKey();
+export function readNewTopicDraft(who: NewTopicAddressee): string {
+  const scope = scopeKey(who);
   const inMemory = memoryDrafts.get(scope);
   if (inMemory !== undefined) return inMemory;
   try {
@@ -160,8 +195,8 @@ export function readNewTopicDraft(): string {
   return '';
 }
 
-export function writeNewTopicDraft(text: string): void {
-  const scope = scopeKey();
+export function writeNewTopicDraft(who: NewTopicAddressee, text: string): void {
+  const scope = scopeKey(who);
   if (!text) {
     memoryDrafts.delete(scope);
     removeStorageItem(draftStorageKey(scope));
@@ -179,8 +214,8 @@ export function writeNewTopicDraft(text: string): void {
   notify();
 }
 
-export function readNewTopicUncertain(): NewTopicUncertainState | null {
-  const scope = scopeKey();
+export function readNewTopicUncertain(who: NewTopicAddressee): NewTopicUncertainState | null {
+  const scope = scopeKey(who);
   const inMemory = memoryUncertain.get(scope);
   if (inMemory !== undefined) return inMemory;
   try {
@@ -201,8 +236,8 @@ export function readNewTopicUncertain(): NewTopicUncertainState | null {
   return null;
 }
 
-export function writeNewTopicUncertain(state: NewTopicUncertainState | null): void {
-  const scope = scopeKey();
+export function writeNewTopicUncertain(who: NewTopicAddressee, state: NewTopicUncertainState | null): void {
+  const scope = scopeKey(who);
   if (!state) {
     memoryUncertain.delete(scope);
     removeStorageItem(uncertainStorageKey(scope));
@@ -220,12 +255,12 @@ export function writeNewTopicUncertain(state: NewTopicUncertainState | null): vo
   notify();
 }
 
-export function readNewTopicFailedError(): string | null {
-  return memoryFailedError.get(scopeKey()) ?? null;
+export function readNewTopicFailedError(who: NewTopicAddressee): string | null {
+  return memoryFailedError.get(scopeKey(who)) ?? null;
 }
 
-export function writeNewTopicFailedError(message: string | null): void {
-  const scope = scopeKey();
+export function writeNewTopicFailedError(who: NewTopicAddressee, message: string | null): void {
+  const scope = scopeKey(who);
   if (!message) {
     if (!memoryFailedError.has(scope)) return;
     memoryFailedError.delete(scope);
@@ -236,9 +271,10 @@ export function writeNewTopicFailedError(message: string | null): void {
   notify();
 }
 
-export function clearNewTopicDraft(): void {
-  const scope = scopeKey();
+export function clearNewTopicDraft(who: NewTopicAddressee): void {
+  const scope = scopeKey(who);
   clearScope(scope);
-  draftResetVersion += 1;
+  const key = who ?? '';
+  draftResetVersions.set(key, (draftResetVersions.get(key) ?? 0) + 1);
   notify();
 }

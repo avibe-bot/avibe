@@ -258,7 +258,8 @@ export function useNewSession({
   // its project and pins that project's default route, so it waits for the server.
   // A chat in no Project needs no list of Projects.
   const inNoProject = allowNoProject && selectedId === null;
-  const loaded = agentProjectionLoaded && (projectsLoaded || inNoProject);
+  // One with a partner needs no Agent either: the partner answers as itself.
+  const loaded = (agentProjectionLoaded || partner !== null) && (projectsLoaded || inNoProject);
 
   // Keep the authorized Agent projection live. Authorization changes clear the
   // API cache before this handler runs, so the refresh cannot retain a revoked
