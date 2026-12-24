@@ -7876,6 +7876,68 @@ def test_recovery_binds_scheduled_head_from_delivery_provenance(managers) -> Non
     assert binding == ("agent-scheduled", "scheduled", "claude")
 
 
+@pytest.mark.parametrize("backend", ["vibey", "codex"])
+def test_run_route_follows_the_accepted_turn_including_a_later_steer(managers, backend):
+    from sqlalchemy import event
+
+    manager, _, engine, _, starts = managers
+    now = "2026-08-01T00:00:01Z"
+    plans = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def explain(_conn, cursor, statement, params, *_):
+        if statement.startswith("UPDATE agent_runs SET model="):
+            plans.extend(r[3] for r in cursor.execute("EXPLAIN QUERY PLAN " + statement, params))
+
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).values(agent_backend=backend, agent_variant=backend))
+    for rid in ("first", "second", "later"):
+        _insert_queued_delivery_with_run(engine, delivery_id=delivery_store.new_delivery_id(), text=rid,
+                                         now=now, run_id=rid, trigger="agent_run")
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).values(model="old", reasoning_effort="high"))
+    assert asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+    turn_id = starts[0][0]
+    context = _context()
+    effort = "medium" if backend == "vibey" else None
+    route = {"model": "chosen", "reasoning_effort": effort}
+    context.platform_specific["turn_token"] = turn_id
+    context.platform_specific["vibey_execution" if backend == "vibey" else "run_route"] = route
+    plans.clear()
+    manager.on_native_start(context, backend=backend, runtime_key="key", runtime_turn_id="runtime")
+    assert any("SEARCH agent_runs USING INDEX uq_agent_runs_delivery" in plan for plan in plans), plans
+    with engine.begin() as conn:
+        assert conn.execute(select(agent_runs.c.model, agent_runs.c.reasoning_effort)).all() == [("chosen", effort)] * 3
+        conn.execute(update(agent_sessions).values(model="next", reasoning_effort="medium"))
+    did = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(engine, delivery_id=did, text="steer", now=now, run_id="steer", trigger="agent_run")
+    with engine.begin() as conn:
+        row = delivery_store.get_delivery(conn, did)
+        delivery_store.open_steer_attempt_batch(conn, deliveries=[row], turn_id=turn_id,
+                                                expected_native_turn_id="native", attempt_id="steer-attempt")
+        assert delivery_store.materialize_steer_acceptance(conn, leader_delivery_id=did,
+            expected_attempt_id="steer-attempt", turn_id=turn_id, evidence={})
+        assert conn.execute(select(agent_runs.c.model, agent_runs.c.reasoning_effort).where(
+            agent_runs.c.id == "steer")).one() == ("chosen", effort)
+
+
+def test_optional_run_route_write_cannot_lose_a_task_input(managers):
+    manager, _, engine, _, starts = managers
+    did = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(engine, delivery_id=did, text="task", now="2026-08-01T00:00:01Z",
+                                     run_id="task", trigger="scheduled")
+    assert asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER no_stamp BEFORE UPDATE OF model ON agent_runs "
+                             "BEGIN SELECT RAISE(ABORT, 'failed attribution'); END")
+    context = _context()
+    context.platform_specific.update(turn_token=starts[0][0], run_route={"model": "chosen"})
+    manager.on_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+    assert _row(engine, did)["state"] == "accepted"
+    with engine.connect() as conn:
+        assert conn.scalar(select(messages.c.content_text).where(messages.c.id == did)) == "task"
+
+
 def test_fifo_claim_starts_head_whose_agent_run_is_still_queued(
     managers,
 ) -> None:

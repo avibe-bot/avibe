@@ -557,6 +557,12 @@ class AgentService:
                     request.subagent_model = selected_model
                 else:
                     request.vibe_agent_model = selected_model
+                if agent.name != "vibey":  # Vibey records its full request at native start.
+                    request.context.platform_specific["run_route"] = {
+                        "model": selected_model,
+                        "reasoning_effort": getattr(request, "subagent_reasoning_effort", None)
+                        or getattr(request, "vibe_agent_reasoning_effort", None),
+                    }
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
             await agent.handle_message(request)

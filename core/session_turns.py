@@ -11039,8 +11039,8 @@ class SessionTurnManager:
         existing = pending_map.get(logical_turn_id)
         if existing is not None and not existing.task.done():
             return existing.task
-        execution_raw = payload.get("vibey_execution")
-        execution = dict(execution_raw) if backend == "vibey" and isinstance(execution_raw, dict) else None
+        execution_raw = payload.get("vibey_execution" if backend == "vibey" else "run_route")
+        execution = dict(execution_raw) if isinstance(execution_raw, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
         try:
             identity = self._active_identity(backend, session_id, logical_turn_id)
@@ -11139,8 +11139,8 @@ class SessionTurnManager:
         session_id = self.controller._session_id_from_context(context) if self.controller else None
         if not logical_turn_id or not session_id:
             return None
-        execution = payload.get("vibey_execution")
-        execution = execution if backend == "vibey" and isinstance(execution, dict) else None
+        execution = payload.get("vibey_execution" if backend == "vibey" else "run_route")
+        execution = execution if isinstance(execution, dict) else None
         handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
         try:
             identity = self._active_identity(backend, session_id, logical_turn_id)

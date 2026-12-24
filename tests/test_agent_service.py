@@ -365,12 +365,17 @@ def test_model_selection_is_required_before_any_backend_dispatch(backend, model,
         service.register(agent)
         request = _request("hello")
         setattr(request, selection_field, model)
+        request.vibe_agent_reasoning_effort = "medium"
         request.failure_handler = AsyncMock(return_value=True)
         selected = request.subagent_model if request.subagent_model is not None else request.vibe_agent_model
         if selected and selected.strip() and not (backend == "claude" and selected == "default"):
             await service.handle_message(backend, request)
             assert agent.started == ["hello"]
             assert (request.subagent_model or request.vibe_agent_model) == selected.strip()
+            if backend != "vibey":
+                assert request.context.platform_specific["run_route"] == {
+                    "model": selected.strip(), "reasoning_effort": "medium",
+                }
             service.release_runtime_turn(request.context)
         else:
             with pytest.raises(ValueError, match="Select a model"):

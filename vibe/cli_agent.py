@@ -1288,9 +1288,9 @@ def _enqueue_agent_run(
             agent_name=agent.name if agent else None,
             agent_id=agent.id if agent else None,
             agent_backend=agent.backend if agent else None,
-            # An existing Session's run never carries an override (``_validate_run_session_policy``).
-            model=effective_model,
-            reasoning_effort=effective_effort,
+            # A queued message has not picked a Turn yet. Keep only a requested or forked route.
+            model=effective_model if fork_result or model_override or effort_override else None,
+            reasoning_effort=effective_effort if fork_result or model_override or effort_override else None,
             session_policy=session_policy,
             session_key=session_key,
             session_id=session_id,
