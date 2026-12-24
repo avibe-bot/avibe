@@ -20,6 +20,7 @@ const api = {
   listProjects: vi.fn(),
   connectWorkbenchEvents: vi.fn(),
   endRunningAgent: vi.fn(),
+  setSessionVisibility: vi.fn(),
 };
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => api }));
@@ -52,20 +53,26 @@ const EXPECTED = {
     waiting: 'Disconnected. It continues by itself when the quota returns.',
     stopUnconfirmed: "Couldn't confirm that it stopped. You can press again.",
     endFailed: "It didn't stop. Try again.",
+    visibilityFailed: "That didn't change. Try again.",
     disconnect: 'Disconnect',
     stop: 'Stop',
     kill: 'Kill process',
     confirm: 'Confirm',
+    toForeground: 'Move to foreground',
+    toBackground: 'Hide',
   },
   zh: {
     plain: '已结束',
     waiting: '已断开。额度恢复后会自动继续。',
     stopUnconfirmed: '没能确认它已停下，可以再点一次。',
     endFailed: '没有停下，再试一次。',
+    visibilityFailed: '没有改成，再试一次。',
     disconnect: '断开',
     stop: '停止',
     kill: '杀进程',
     confirm: '确认',
+    toForeground: '移到前台',
+    toBackground: '隐藏',
   },
 } as const;
 
@@ -93,7 +100,7 @@ const makeNode = (over: Partial<AgentGraphNode> = {}): AgentGraphNode => ({
   ...over,
 });
 
-describe('Workbench agent graph end/disconnect/stop toasts', () => {
+describe('Workbench agent graph end/disconnect/stop/visibility toasts', () => {
   const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
   const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
   let warnSpy: ReturnType<typeof vi.spyOn>;
@@ -163,6 +170,7 @@ describe('Workbench agent graph end/disconnect/stop toasts', () => {
 
       fireEvent.click(screen.getByRole('button', { name: EXPECTED[lng].disconnect }));
       await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].waiting, 'success'));
+      expect(api.getRunningAgents).toHaveBeenCalledWith({ handleError: false });
 
       showToast.mockClear();
       api.endRunningAgent.mockResolvedValueOnce({ ok: true, action: 'ended' });
@@ -242,7 +250,7 @@ describe('Workbench agent graph end/disconnect/stop toasts', () => {
       view.unmount();
     });
 
-    it('maps stop_failed, unknown error codes, unreachable snapshots, and network errors without showing raw codes in AgentGraphDetail', async () => {
+    it('uses stopUnconfirmedToast for every failure once endRunningAgent was sent, and endFailedToast only when getRunningAgents failed before sending', async () => {
       const node = makeNode({ status: 'active' });
       const activeSnap = {
         ok: true as const,
@@ -277,55 +285,63 @@ describe('Workbench agent graph end/disconnect/stop toasts', () => {
         fireEvent.click(screen.getByRole('button', { name: EXPECTED[lng].confirm }));
       };
 
-      // 1. stop_failed -> specific unconfirmed message; code goes to console only.
-      api.endRunningAgent.mockResolvedValueOnce({ ok: false, error: 'stop_failed' });
+      // After endRunningAgent is sent: every non-ok code says stopUnconfirmedToast.
+      for (const [payload, expectedLogged] of [
+        [{ ok: false, error: 'stop_failed' }, 'stop_failed'],
+        [{ ok: false, error: 'stop_failed', process_killed: true }, 'stop_failed'],
+        [{ ok: false, error: 'process_not_alive' }, 'process_not_alive'],
+        [{ ok: false, error: 'session_not_live' }, 'session_not_live'],
+        [{ ok: false, error: 'mystery_backend_error_42' }, 'mystery_backend_error_42'],
+        [{ ok: false, unreachable: true }, 'unreachable'],
+      ] as const) {
+        showToast.mockClear();
+        warnSpy.mockClear();
+        api.endRunningAgent.mockResolvedValueOnce(payload);
+        triggerStop();
+        await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].stopUnconfirmed, 'error'));
+        expect(showToast).toHaveBeenCalledTimes(1);
+        expect(showToast.mock.calls[0][0]).not.toContain(expectedLogged);
+        expect(warnSpy).toHaveBeenCalledWith(expect.any(String), expectedLogged);
+      }
+
+      // Broken / timed-out endRunningAgent request -> also stopUnconfirmedToast.
+      showToast.mockClear();
+      warnSpy.mockClear();
+      const timeoutError = new Error('Failed to fetch: ETIMEDOUT');
+      api.endRunningAgent.mockRejectedValueOnce(timeoutError);
       triggerStop();
       await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].stopUnconfirmed, 'error'));
-      expect(showToast.mock.calls[0][0]).not.toContain('stop_failed');
-      expect(warnSpy).toHaveBeenCalledWith(expect.any(String), 'stop_failed');
-
-      // 2. unknown code -> generic failure message; raw code goes to console only.
-      showToast.mockClear();
-      warnSpy.mockClear();
-      api.endRunningAgent.mockResolvedValueOnce({ ok: false, error: 'mystery_backend_error_42' });
-      triggerStop();
-      await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].endFailed, 'error'));
-      expect(showToast.mock.calls[0][0]).not.toContain('mystery_backend_error_42');
-      expect(warnSpy).toHaveBeenCalledWith(expect.any(String), 'mystery_backend_error_42');
-
-      // 3. network failure on endRunningAgent -> generic failure message; raw error goes to console only.
-      showToast.mockClear();
-      warnSpy.mockClear();
-      const networkError = new Error('Failed to fetch: ECONNREFUSED');
-      api.endRunningAgent.mockRejectedValueOnce(networkError);
-      triggerStop();
-      await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].endFailed, 'error'));
+      expect(showToast).toHaveBeenCalledTimes(1);
       expect(showToast.mock.calls[0][0]).not.toContain('Failed to fetch');
-      expect(showToast.mock.calls[0][0]).not.toContain('ECONNREFUSED');
-      expect(warnSpy).toHaveBeenCalledWith(expect.any(String), networkError);
+      expect(showToast.mock.calls[0][0]).not.toContain('ETIMEDOUT');
+      expect(warnSpy).toHaveBeenCalledWith(expect.any(String), timeoutError);
 
-      // 4. controller unreachable on snapshot lookup -> generic failure message (not "already ended").
+      // Failure BEFORE sending (getRunningAgents unreachable / rejected) -> endFailedToast.
       showToast.mockClear();
       warnSpy.mockClear();
+      api.endRunningAgent.mockClear();
       api.getRunningAgents.mockResolvedValueOnce({ ok: false, unreachable: true, agents: [], counts: {} });
       triggerStop();
       await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].endFailed, 'error'));
+      expect(showToast).toHaveBeenCalledTimes(1);
+      expect(api.endRunningAgent).not.toHaveBeenCalled();
       expect(warnSpy).toHaveBeenCalledWith(expect.any(String), 'unreachable');
 
-      // 5. network failure on snapshot lookup -> generic failure message; raw error goes to console only.
       showToast.mockClear();
       warnSpy.mockClear();
       const snapErr = new Error('Network down');
       api.getRunningAgents.mockRejectedValueOnce(snapErr);
       triggerStop();
       await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].endFailed, 'error'));
+      expect(showToast).toHaveBeenCalledTimes(1);
       expect(showToast.mock.calls[0][0]).not.toContain('Network down');
+      expect(api.endRunningAgent).not.toHaveBeenCalled();
       expect(warnSpy).toHaveBeenCalledWith(expect.any(String), snapErr);
 
       view.unmount();
     });
 
-    it('maps stop_failed, unknown error codes, and network errors without showing raw codes in AgentGraphTab orphan strip', async () => {
+    it('uses stopUnconfirmedToast for every orphan-strip endRunningAgent failure in AgentGraphTab', async () => {
       api.getRunningAgents.mockResolvedValue({
         ok: true,
         agents: [
@@ -351,31 +367,62 @@ describe('Workbench agent graph end/disconnect/stop toasts', () => {
         fireEvent.click(screen.getByRole('button', { name: EXPECTED[lng].confirm }));
       };
 
-      // 1. stop_failed
-      api.endRunningAgent.mockResolvedValueOnce({ ok: false, error: 'stop_failed' });
-      triggerKill();
-      await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].stopUnconfirmed, 'error'));
-      expect(showToast.mock.calls[0][0]).not.toContain('stop_failed');
-      expect(warnSpy).toHaveBeenCalledWith(expect.any(String), 'stop_failed');
+      for (const [payload, expectedLogged] of [
+        [{ ok: false, error: 'stop_failed' }, 'stop_failed'],
+        [{ ok: false, error: 'process_not_alive' }, 'process_not_alive'],
+        [{ ok: false, error: 'not_an_owned_process' }, 'not_an_owned_process'],
+      ] as const) {
+        showToast.mockClear();
+        warnSpy.mockClear();
+        api.endRunningAgent.mockResolvedValueOnce(payload);
+        triggerKill();
+        await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].stopUnconfirmed, 'error'));
+        expect(showToast).toHaveBeenCalledTimes(1);
+        expect(showToast.mock.calls[0][0]).not.toContain(expectedLogged);
+        expect(warnSpy).toHaveBeenCalledWith(expect.any(String), expectedLogged);
+      }
 
-      // 2. unknown error code
-      showToast.mockClear();
-      warnSpy.mockClear();
-      api.endRunningAgent.mockResolvedValueOnce({ ok: false, error: 'not_an_owned_process' });
-      triggerKill();
-      await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].endFailed, 'error'));
-      expect(showToast.mock.calls[0][0]).not.toContain('not_an_owned_process');
-      expect(warnSpy).toHaveBeenCalledWith(expect.any(String), 'not_an_owned_process');
-
-      // 3. network failure
       showToast.mockClear();
       warnSpy.mockClear();
       const networkError = new Error('socket hang up');
       api.endRunningAgent.mockRejectedValueOnce(networkError);
       triggerKill();
-      await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].endFailed, 'error'));
+      await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].stopUnconfirmed, 'error'));
+      expect(showToast).toHaveBeenCalledTimes(1);
       expect(showToast.mock.calls[0][0]).not.toContain('socket hang up');
       expect(warnSpy).toHaveBeenCalledWith(expect.any(String), networkError);
+
+      view.unmount();
+    });
+
+    it.each([
+      ['background', 'foreground', 'toForeground'],
+      ['foreground', 'background', 'toBackground'],
+    ] as const)('shows visibilityChangeFailed and logs raw error when switching %s -> %s fails', async (current, next, labelKey) => {
+      const node = makeNode({ status: 'idle', visibility: current });
+      const rawErr = new Error('Request failed: /api/sessions/seswait01 (500)');
+      api.setSessionVisibility.mockRejectedValueOnce(rawErr);
+
+      const view = renderWithLocale(
+        lng,
+        <AgentGraphDetail
+          node={node}
+          nodesById={new Map([[node.session_id, node]])}
+          edges={[]}
+          triggersById={new Map()}
+          onClose={vi.fn()}
+          onSelectNode={vi.fn()}
+          onRefresh={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: EXPECTED[lng][labelKey] }));
+      await waitFor(() => expect(showToast).toHaveBeenCalledWith(EXPECTED[lng].visibilityFailed, 'error'));
+      expect(showToast).toHaveBeenCalledTimes(1);
+      expect(api.setSessionVisibility).toHaveBeenCalledWith(node.session_id, next, { handleError: false });
+      expect(showToast.mock.calls[0][0]).not.toContain('Request failed');
+      expect(showToast.mock.calls[0][0]).not.toContain('500');
+      expect(warnSpy).toHaveBeenCalledWith(expect.any(String), rawErr);
 
       view.unmount();
     });

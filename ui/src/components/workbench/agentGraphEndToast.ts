@@ -5,9 +5,13 @@ export function endRunningAgentSuccessToastKey(result: { quota_wait_remains?: bo
   return result.quota_wait_remains ? 'agents.running.endedQuotaWaitToast' : 'agents.running.endedToast';
 }
 
-/** Translation key for a failed `/api/running-agents/end` attempt; never surfaces raw codes. */
-export function endRunningAgentFailureToastKey(code?: string | null): TranslationKey {
-  return code === 'stop_failed'
+/**
+ * Translation key for a failed Stop / Disconnect / Kill attempt.
+ * Once the end request was sent, the outcome cannot be confirmed; only a failure
+ * before sending (reading the running-agents list) can truthfully say it didn't stop.
+ */
+export function endRunningAgentFailureToastKey(requestSent: boolean): TranslationKey {
+  return requestSent
     ? 'agents.running.stopUnconfirmedToast'
     : 'agents.running.endFailedToast';
 }

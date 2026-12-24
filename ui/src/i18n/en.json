@@ -6275,6 +6275,7 @@
         "cancelRun": "Cancel run",
         "movedForeground": "Moved to foreground",
         "movedBackground": "Moved to background",
+        "visibilityChangeFailed": "That didn't change. Try again.",
         "endGone": "This session is no longer live."
       }
     },

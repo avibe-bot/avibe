@@ -418,11 +418,11 @@ export const AgentGraphTab: React.FC = () => {
         } else {
           const code = result.error || (result.unreachable ? 'unreachable' : 'failed');
           console.warn('[AgentGraph] endRunningAgent failed:', code);
-          showToast(t(endRunningAgentFailureToastKey(result.error)), 'error');
+          showToast(t(endRunningAgentFailureToastKey(true)), 'error');
         }
       } catch (err) {
         console.warn('[AgentGraph] endRunningAgent request failed:', err);
-        showToast(t(endRunningAgentFailureToastKey()), 'error');
+        showToast(t(endRunningAgentFailureToastKey(true)), 'error');
       }
     },
     [api, showToast, t, fetchGraphRef],
