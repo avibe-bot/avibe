@@ -530,6 +530,8 @@ export interface ComposerProps {
   /** Caller-owned controls for the stacked action row, placed just before Voice
    *  (the chat's Agent/model picker). Ignored by the inline layout. */
   actions?: React.ReactNode;
+  /** Whether files can go with a message; dictation and hold-to-talk stay either way. Default true. */
+  attachable?: boolean;
   /** Upload + retained voice scope for an existing chat session. */
   sessionId?: string;
   /** Home drafts stage local files and transcribe voice without a server session. */
@@ -645,6 +647,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   actions,
   sessionId,
   stageMedia = false,
+  attachable = true,
   autoFocus = false,
   onSearchAgents,
   onSearchSessions,
@@ -753,6 +756,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const disabledRef = useRef(disabled);
 
   const mediaEnabled = Boolean(sessionId) || stageMedia;
+  const filesEnabled = mediaEnabled && attachable;
   const voiceDraftReadOnly = recordingStarting || recording || restoringRecording || transcribing;
 
   useLayoutEffect(() => {
@@ -997,7 +1001,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // update so the user sees the full batch at once, then upload with bounded
   // concurrency so a big drop of large files doesn't flood memory / the endpoint.
   const uploadFiles = async (files: File[]) => {
-    if (!mediaEnabled || disabledRef.current || pendingRef.current || voiceDraftLocked()) return;
+    if (!filesEnabled || disabledRef.current || pendingRef.current || voiceDraftLocked()) return;
     if (stageMedia && !sessionId) {
       const staged: ComposerAttachment[] = [];
       for (const file of files) {
@@ -2196,6 +2200,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ChatPage owns the window listener because the shortcut applies across that
   // page, while the composer remains the sole owner of voice state and actions.
   // No deps array keeps every exposed operation on the latest render state.
+  const appendPlain = (text: string, separator: string) => {
+    const next = valueRef.current ? `${valueRef.current}${separator}${text}` : text;
+    draftEditedRef.current = true;
+    valueRef.current = next;
+    setHasText(next.trim().length > 0);
+    setValue(next);
+    onDraftChange?.(next);
+    seedFocusRef.current = true;
+  };
   const appendDraftLine = (text: string, surface?: 'ask_vibey') => {
     setInputSurface(surface ?? inputSurfaceRef.current);
     draftEditedRef.current = true;
@@ -2204,18 +2217,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       mentionRef.current?.focus();
       return;
     }
-    const next = valueRef.current ? `${valueRef.current}\n${text}` : text;
-    valueRef.current = next;
-    setHasText(next.trim().length > 0);
-    setValue(next);
-    onDraftChange?.(next);
-    seedFocusRef.current = true;
+    appendPlain(text, '\n');
   };
 
   useImperativeHandle(ref, () => ({
     addFiles: (files: File[]) => void uploadFiles(files),
     stageFiles: (files: File[], surface?: 'ask_vibey') => {
-      if (!mediaEnabled || disabledRef.current || pendingRef.current || voiceDraftLocked()) return false;
+      if (!filesEnabled || disabledRef.current || pendingRef.current || voiceDraftLocked()) return false;
       void uploadFiles(files);
       setInputSurface(surface ?? inputSurfaceRef.current);
       return true;
@@ -2227,7 +2235,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       mentionRef.current?.insertMention('#', title?.trim() || refSessionId, { sessionId: refSessionId });
     },
     appendText: (text: string) => {
-      if (!voiceDraftLocked()) mentionRef.current?.append(text);
+      if (voiceDraftLocked()) return;
+      if (useMentions) mentionRef.current?.append(text);
+      else appendPlain(text, ' ');
     },
     appendLine: (text: string, surface?: 'ask_vibey') => {
       if (voiceDraftLocked()) return false;
@@ -2440,7 +2450,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // Attach and Voice together on the left; the stacked box splits them — Attach
   // bottom-left, Voice beside Send.
   const stacked = layout === 'stacked';
-  const attachControl = (
+  const attachControl = !attachable ? null : (
     <>
       <input
         ref={fileInputRef}
@@ -2638,7 +2648,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     },
     [uploadFilesRef],
   );
-  const canPasteMentionFiles = mediaEnabled && !disabled && !voiceDraftReadOnly;
+  const canPasteMentionFiles = filesEnabled && !disabled && !voiceDraftReadOnly;
   const editorPlaceholder = busyControls ? busyPlaceholder ?? t('chat.compose.placeholderBusy') : idlePlaceholder;
   const inputControl = (
     <>
@@ -2688,7 +2698,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             onChange={(e) => update(e.target.value)}
             onPaste={(event) => {
               const files = Array.from(event.clipboardData.files);
-              if (mediaEnabled && files.length && !disabled && !voiceDraftReadOnly) {
+              if (filesEnabled && files.length && !disabled && !voiceDraftReadOnly) {
                 event.preventDefault();
                 void uploadFiles(files);
               }
