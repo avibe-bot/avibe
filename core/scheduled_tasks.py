@@ -1464,6 +1464,13 @@ class ScheduledTaskService:
         ):
             raise ValueError(f"unsupported task platform: {platform}")
 
+    async def prepare_cron_clocks(self) -> None:
+        from storage.task_clock import seed_cron_clocks
+
+        backend = self.store.sqlite_backend
+        if backend is not None:
+            await self._run_runtime_sync(seed_cron_clocks, backend.engine)
+
     def start(self) -> None:
         if self._running:
             return

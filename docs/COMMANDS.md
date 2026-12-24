@@ -623,7 +623,7 @@ to the calling shell. See
 | `vibe upgrade` | Upgrade to latest version |
 | `vibe agent ...` | Manage Avibe Agents and run them directly |
 | `vibe runs ...` | Inspect and cancel Agent Run records |
-| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | What waits on you, what you dispatched, what you wait on (`--all` adds the Bots and everyone else live or active in the last 24 h; `--session-id` shows one Session in full, with its digest when the `session-whiteboard` switch is on). `vibe who set '<line>' \| --clear` writes this Session's own line. |
+| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | What waits on you, what you dispatched, what you wait on (`--all` adds the Bots and everyone else live or active in the last 24 h; `--session-id` shows one Session in full). `vibe who set '<line>' \| --clear` writes this Session's own line. |
 | `vibe task ...` | Manage scheduled tasks |
 
 ### `vibe`

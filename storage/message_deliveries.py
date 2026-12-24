@@ -844,6 +844,9 @@ def _delivery_payload_from_snapshot(
     snapshot: dict[str, Any],
 ) -> dict[str, Any]:
     content = _json_object(snapshot.get("content_json"))
+    if snapshot.get("content_text") is not None:
+        # An accepted Delivery reads its Message instead of the original snapshot.
+        content.setdefault("text", snapshot["content_text"])
     metadata = _json_object(snapshot.get("metadata_json"))
     retry_receipt = explicit_start_retry_receipt(row) if row.get("state") == "queued" else None
     return {
@@ -1099,6 +1102,9 @@ def insert_turn(
     dispatch_text: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    from storage.agent_session_rows import require_runnable_session
+
+    require_runnable_session(session_id)
     timestamp = now or turn_now_iso()
     has_started = state in {"starting", "active"}
     resolved_attempt_id = start_attempt_id or new_attempt_id() if has_started else None
@@ -1168,6 +1174,9 @@ def insert_delivery(
 ) -> dict[str, Any]:
     from core import device_channel_release
 
+    from storage.agent_session_rows import require_runnable_session
+
+    require_runnable_session(session_id)
     # Waiting custody needs subsecond order even if the browser routes did
     # not start. Keep the released timestamp shape for unrelated submissions.
     from storage.browser_handover_receipts import parked_wait_exists
@@ -1900,7 +1909,7 @@ def _insert_message(
     accepted_at: str,
 ) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
-    from storage.messages_service import canonical_message_timestamp
+    from storage.messages_service import canonical_message_timestamp, stored_content
 
     existing = conn.execute(select(messages).where(messages.c.id == message_id)).mappings().first()
     normalized_accepted_at = canonical_message_timestamp(accepted_at)
@@ -1952,6 +1961,14 @@ def _insert_message(
 
         values.update(type="agent_initiated", content_text=None, created_at=normalized_accepted_at,
                       delivered_at=quota_episode.trial_order(conn, snapshot["session_id"]) or normalized_accepted_at)
+    # Keep the hashed snapshot and dispatch payload intact, and compact against
+    # the final content_text column (hidden ~quota_ continuations set it to
+    # None and keep their display label in content_json["text"] for promotion).
+    # On retry a released writer may already have stored uncompacted JSON.
+    if existing is None or existing["content_json"] != values["content_json"]:
+        content = _json_object(values["content_json"])
+        if "text" in content:
+            values["content_json"] = _canonical_json(stored_content(content, values["content_text"]))
     if existing is None:
         conn.execute(messages.insert().values(**values))
         stamp_message(conn, snapshot["session_id"], message_id)

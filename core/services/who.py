@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from heapq import nlargest
 import os
@@ -15,14 +14,12 @@ from pathlib import Path
 
 from sqlalchemy.engine import Connection
 
-from core.agent_input import format_harness_time
 from core.read_attribution import track_read_op
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage import quota_waits
-from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id
+from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id, is_partner_topic
 from storage.messages_service import normalize_transcript_text
-from core.services import who_digest
 
 ROW_LIMIT = 12
 ALL_LIMIT = 100
@@ -71,26 +68,6 @@ def _single(text: str) -> str:
     if not cleaned.isprintable():
         cleaned = "".join(c if c.isprintable() else " " for c in cleaned)
     return " ".join(cleaned.split())
-
-
-def _open_envelope(item: dict, now: datetime) -> dict:
-    sent = _instant(item.get('created_at'))
-    return {
-        'message_id': item['message_id'],
-        'subject': item['subject'],
-        'expects': item['expects'],
-        'when': item['when'],
-        'sent_time': format_harness_time(sent.astimezone(), compact=True) if sent else None,
-        'age_seconds': max(0, int((now - sent).total_seconds())) if sent else 0,
-        'answered': item.get('answered_at') is not None,
-    }
-
-
-def _envelope_subject(value, limit=60):
-    text = _single(str(value or "")).replace('"', "'")
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1].rstrip() + "…"
 
 
 def _cut(text: str, size: int = 100) -> str:
@@ -165,6 +142,8 @@ class WhoNotFound(ValueError):
 
 
 def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+    if is_partner_topic(session_id):
+        raise WhoNotFound(session_id)
     if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, can_read=True):
         raise WhoNotFound(f"No Session {session_id}.")
     if line is not None:
@@ -217,27 +196,6 @@ _PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(
 _LATEST_INPUT_SPECS = (("user", "user"), ("harness", "annotation"))
 
 
-@dataclass(frozen=True)
-class Pending:
-    """A Session's wait facts, retaining answered rows only for display."""
-
-    watches: tuple[str, ...]
-    tasks: tuple[str, ...]
-    children: tuple[str, ...]
-    more_children: bool
-    queued: bool
-    envelopes: tuple[dict, ...]
-    overflow: tuple[int, bool] | None = None
-
-    @property
-    def asks_open(self) -> int:
-        return self.overflow[0] if self.overflow else len(self.unanswered)
-
-    @property
-    def unanswered(self) -> tuple[dict, ...]:
-        return tuple(row for row in self.envelopes if row['expects'] == 'reply' and row['answered_at'] is None)
-
-
 class _DetailBatch:
     """Per-operation prefetched rows for a batch of Sessions; never retained across calls."""
 
@@ -254,16 +212,11 @@ class _DetailBatch:
         self.watches: dict[str, list[tuple[str, str]]] = {}
         self.tasks: dict[str, list[str]] = {}
         self.children: dict[str, tuple[list[str], bool]] = {}
-        self.digests: dict[str, dict | None] = {}
-        self.pending: dict[str, Pending] = {}
-        self.queued_counts: dict[str, int] = {}
 
 
 class Roster:
-    def __init__(self, conn: Connection, caller: str | None, now: datetime, digests=None):
+    def __init__(self, conn: Connection, caller: str | None, now: datetime):
         self.conn, self.caller, self.now = conn, caller, now
-        # Where digests come from: anything with ``enabled()`` and ``read_many(ids)``.
-        self.digest_source = digests if digests is not None else who_digest.StoreDigests(conn)
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
         self._shared_snapshot = False
@@ -272,6 +225,11 @@ class Roster:
         self._hidden_bots = None
 
     def hidden(self, sid):
+        if is_partner_topic(sid):
+            from storage.project_access_service import can_read_partner_topic
+            from vibe.authorization import default_authorization_context
+
+            return not can_read_partner_topic(self.conn, default_authorization_context())
         # A retained Bot conversation is hidden, not an ordinary background lane.
         # Only Bot-namespace candidates outside the current catalog need this lookup.
         if not is_bot_session_id(sid) or sid in self.bots:
@@ -765,76 +723,12 @@ class Roster:
             ids = ids_by_sid[sid]
             batch.children[sid] = ([c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW)
 
-    def pending_for_sessions(self, sids, *, context, _batch: _DetailBatch | None = None) -> dict[str, Pending]:
-        """For already readable Sessions. A trusted local roster may pass context=None."""
-        from storage import envelopes, message_deliveries
-
-        ids = [sid for sid in dict.fromkeys(sids) if sid]
-        batch = _batch or _DetailBatch()
-        self._prefetch_watches(ids, batch)
-        self._prefetch_tasks(ids, batch)
-        self._prefetch_children(ids, batch)
-        overflow = {}
-        opened = envelopes.open_for_sessions(self.conn, ids, context=context, overflow_totals=overflow)
-        queued = set()
-        for chunk in _chunks(ids, _IN_BATCH_SIZE):
-            if context is None:
-                counts = self.conn.exec_driver_sql(
-                    "SELECT session_id, count(*) FROM message_deliveries WHERE state='queued' "
-                    f'AND session_id IN ({_placeholders(len(chunk))}) GROUP BY session_id', tuple(chunk),
-                )
-                for sid, count in counts:
-                    batch.queued_counts[sid] = count
-                    queued.add(sid)
-            else:
-                queued.update(self.conn.exec_driver_sql(
-                    "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued' "
-                    f'AND session_id IN ({_placeholders(len(chunk))})', tuple(chunk),
-                ).scalars())
-        if context is not None and not context.is_instance_owner:
-            # Like the Web queue, never surface another user's Bot inputs.
-            for sid in queued.intersection(self.bots):
-                rows = self.query("SELECT * FROM message_deliveries WHERE session_id=? AND state='queued' LIMIT ?",
-                                  sid, COUNT_WINDOW)
-                if not context.subject or not any(
-                    (message_deliveries.web_bot_conversation_identity(row) or {}).get('sub') == context.subject
-                    for row in rows
-                ):
-                    queued.remove(sid)
-        return {
-            sid: Pending(tuple(name for _, name in batch.watches[sid]), tuple(batch.tasks[sid]),
-                         tuple(batch.children[sid][0]), batch.children[sid][1], sid in queued,
-                         tuple(opened.get(sid, ())), overflow.get(sid))
-            for sid in ids
-        }
-
-    def _prefetch_digests(self, sids, batch: _DetailBatch) -> None:
-        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.digests]
-        for sid in wanted:
-            # None says nothing about digests (switch off, or not a Vibey Session);
-            # {} is a Vibey Session nobody has tried to digest.
-            batch.digests[sid] = None
-        # Only for a Session that is active and Vibey: an archived Session's digest is never read.
-        vibey = [
-            sid
-            for sid in wanted
-            if (self._sessions.get(sid) or {}).get("backend") == "vibey"
-            and (self._sessions.get(sid) or {}).get("status") == "active"
-        ]
-        if not vibey or not self.digest_source.enabled():
-            return
-        for chunk in _chunks(vibey, _IN_BATCH_SIZE):
-            found = self.digest_source.read_many(chunk)
-            for sid in chunk:
-                batch.digests[sid] = found.get(sid) or {}
-
     def _prefetch_details(self, sids, batch: _DetailBatch, *, ask_ids=()) -> None:
         self._prefetch_sessions(sids)
         valid = [sid for sid in dict.fromkeys(sids) if not self.hidden(sid) and self._sessions.get(sid)]
         if not valid:
             return
         self._prefetch_states(valid, batch)
-        self._prefetch_digests(valid, batch)
         self._prefetch_own([self._sessions[sid] for sid in valid], batch)
         fresh_sids = set()
         for sid in valid:
@@ -848,12 +742,9 @@ class Roster:
                 bodies.add(result["id"])
         self._hydrate(bodies, provenance)
         self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
-        if self.digest_source.enabled():
-            batch.pending.update(self.pending_for_sessions(valid, context=None, _batch=batch))
-        else:
-            self._prefetch_watches(valid, batch)
-            self._prefetch_tasks(valid, batch)
-            self._prefetch_children(valid, batch)
+        self._prefetch_watches(valid, batch)
+        self._prefetch_tasks(valid, batch)
+        self._prefetch_children(valid, batch)
 
     def _prefetch_inputs(self, valid, batch: _DetailBatch, *, fresh_sids=(), include_results=False):
         self._prefetch_messages(valid, INPUT_TURN_AUTHOR_TYPES, first=True, batch=batch)
@@ -1079,7 +970,6 @@ class Roster:
         last = _snippet(self._bodies[reply["id"]] if reply else None, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
         goal = goal or title
-        pending = _batch.pending.get(sid)
         defs = list(_batch.watches[sid]) if sid in _batch.watches else [
             ("Watch", _single(r["name"] or r["id"]))
             for r in self.query(
@@ -1107,15 +997,6 @@ class Roster:
             waits.append(
                 f"+{n}{'+' if more_children else ''} more {'Session' if n == 1 and not more_children else 'Sessions'}"
             )
-        if pending and pending.queued:
-            queued = _batch.queued_counts[sid]
-            waits.append(f"queued input ({queued})")
-        if pending:
-            shown = pending.unanswered[:3]
-            waits.extend(f'open envelope "{_envelope_subject(row["subject"])}"' for row in shown)
-            remaining = pending.asks_open - len(shown)
-            if remaining > 0:
-                waits.append(f"+{remaining} more")
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
         )
@@ -1129,19 +1010,8 @@ class Roster:
             more_definitions_is_lower_bound=len(defs) > COUNT_WINDOW,
             more_sessions_is_lower_bound=more_children,
         )
-        if pending:
-            waits_detail.update(
-                queued_inputs=_batch.queued_counts.get(sid, 0),
-                reply_envelopes=[item['message_id'] for item in pending.unanswered],
-            )
         if sid in self.bots or self.hidden(parent):
             parent = from_label = None
-        record = _batch.digests.get(sid)
-        digest = (
-            None
-            if record is None
-            else who_digest.view(record, now=self.now, session_state=state, state_since=since)
-        )
         return dict(
             session_id=sid,
             ref=self.ref(sid),
@@ -1162,10 +1032,7 @@ class Roster:
             started_at=row["created_at"],
             last_active_at=row["last_active_at"] or row["created_at"],
             backend=row["backend"],
-            digest=digest,
-            **({
-                "open_envelopes": [_open_envelope(item, self.now) for item in pending.envelopes]
-            } if pending and pending.envelopes else {}),
+            digest=None,
         )
 
     def dispatch_peers(self, sender, *, active_since=None):
@@ -1244,7 +1111,7 @@ class Roster:
         activity = {
             r["id"]: r["last_active_at"]
             for r in self.query(
-                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND last_active_at>=? "
+                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
                 "ORDER BY last_active_at DESC LIMIT ?",
                 cutoff,
                 COUNT_WINDOW + 1,
@@ -1292,6 +1159,14 @@ class Roster:
 
     def _snapshot(self, *, session_id, handle, all_rows):
         if session_id is not None:
+            if is_partner_topic(session_id):
+                from storage.workbench_sessions_service import get_active_session
+
+                try:
+                    topic = get_active_session(self.conn, session_id)
+                except (LookupError, PermissionError):
+                    raise WhoNotFound(session_id) from None
+                return {"session": dict(self.detail(session_id), partner=topic["partner"])}
             return {"session": self.detail(session_id)}
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
@@ -1448,7 +1323,7 @@ class Roster:
         if self.caller and caller:
             if caller["project_id"]:
                 for r in self.query(
-                    "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' "
+                    "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' AND visibility!='topic' "
                     "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
                     caller["project_id"],
                     _stamp(self.now - timedelta(hours=1)),

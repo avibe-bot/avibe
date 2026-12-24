@@ -267,8 +267,8 @@ def test_prefixless_historical_metrics_are_identical():
 
 
 async def test_reader_bridge_keeps_response_and_both_audit_write_bytes_unchanged(backend):
-    # Explicit pre-bridge wire shape; do not derive expected payloads from the
-    # serializer under test. Prefixes and snapshots must still be written in full.
+    # Pin the inline cache wire shape independently of the serializer. Prefixes
+    # and snapshots stay in full; display text lives in content_text.
     cache = {
         "version": 1, "provider": "anthropic", "model": "claude-test", "route": "route",
         "started_at": 100, "context_seq": 0, "prefix": [["hash", 100, 0]], "input_tokens": 100,
@@ -285,17 +285,18 @@ async def test_reader_bridge_keeps_response_and_both_audit_write_bytes_unchanged
             "origin": {"provider": "anthropic", "api": "anthropic", "model": "claude-test"},
             "stop_reason": "stop",
         }, "cache": cache,
-    }, "text": "done"})
+    }})
+    message_rows = text("SELECT id, content_text, content_json FROM messages ORDER BY id")
     with backend.engine.connect() as conn:
-        before = list(conn.execute(text("SELECT id, content_json FROM messages ORDER BY id")))
+        before = list(conn.execute(message_rows))
         before_audits = list(conn.execute(text("SELECT id, content_json FROM agent_events ORDER BY id")))
-        assert dict(before)[response.row_id] == expected
+        assert (response.row_id, "done", expected) in before
         assert dict(before_audits)[attempt_id] == json.dumps(audit)
         assert dict(before_audits)[side_id] == json.dumps(side)
         assert conn.execute(text("SELECT count(*) FROM session_cache_state")).scalar() == 0
     await _restore(backend)
     with backend.engine.connect() as conn:
-        assert list(conn.execute(text("SELECT id, content_json FROM messages ORDER BY id"))) == before
+        assert list(conn.execute(message_rows)) == before
         assert list(conn.execute(text("SELECT id, content_json FROM agent_events ORDER BY id"))) == before_audits
         assert conn.execute(text("SELECT count(*) FROM session_cache_state")).scalar() == 0
 
