@@ -213,16 +213,20 @@ def test_member_send_masks_unknown_private_and_view_only_destinations(home, monk
 
 @pytest.mark.parametrize('suffix', ['', '/17'])
 def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
+    from core.bots import BotService
     from core.control_requests import new_request
-    from storage.agent_session_rows import create_agent_session_row, is_partner_topic
+    from storage import topic_list_setting, workbench_sessions_service
     from vibe.internal_client import control_request_sync
 
-    topic = 'top23456789ab'
-    assert is_partner_topic(topic)
     store = scheduled_tasks.TaskExecutionStore()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bot = bots.create_bot(display_name='Research', handle='research')
     with store.sqlite_backend.engine.begin() as conn:
-        create_agent_session_row(conn, session_id=topic, session_anchor=topic, agent_backend='vibey',
-                                 scope_id=None, workdir=str(home))
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        topic = workbench_sessions_service.create_partner_topic(
+            conn, agent_id=bot.agent.id, title='Research', project_id=None, opened_from=None,
+        )
     request = new_request('message.send', dict(address=topic + suffix, message='hello', queue=False, no_reply=False))
     assert control_request_sync(request.to_payload())['payload']['code'] == 'unknown_address'
     with store.sqlite_backend.engine.connect() as conn:
