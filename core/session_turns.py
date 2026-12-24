@@ -6603,7 +6603,6 @@ class SessionTurnManager:
             conversation_reset=request.conversation_reset,
             person_stop=request.person_stop,
             unknown=request.early_stop_unknown,
-            message_waiting=bool(delivery_id),
         )
         return DeliveryResult(
             delivery_id,
@@ -6742,7 +6741,6 @@ class SessionTurnManager:
 
     async def _signal_interrupt(
         self, session_id: str, runtime_turn: Turn | None, stop_context: MessageContext, *, caller_answers: bool = True,
-        message_waiting: bool = False,
     ) -> tuple[bool, bool]:
         if stop_context.platform_specific is None:
             stop_context.platform_specific = {}
@@ -6754,13 +6752,11 @@ class SessionTurnManager:
             runtime_turn.cancel_settled_by = SETTLED_BY_STOPPED
         stop_error = False
         try:
-            stop_context.platform_specific["interrupt_message_waiting"] = message_waiting
             stopped = bool(await self.controller.command_handler.handle_stop(stop_context))
         except Exception:
             logger.exception("durable P0 interrupt failed for Session=%s", session_id)
             stopped, stop_error = False, True
         finally:
-            stop_context.platform_specific.pop("interrupt_message_waiting", None)
             stop_context.platform_specific.pop("report_interrupt_failure", None)
         if not stopped and runtime_turn is not None:
             runtime_turn.cancel_settled_by = None
@@ -6774,7 +6770,6 @@ class SessionTurnManager:
     async def _interrupt_durable_turn(
         self, session_id: str, logical_turn_id: str | None, *,
         conversation_reset: bool = False, person_stop: bool = False, unknown: str | None = None,
-        message_waiting: bool = False,
     ) -> dict[str, Any]:
         early = logical_turn_id in self._early_stops
         runtime_turn, stop_context, unavailable_reason = self._interrupt_target(session_id, logical_turn_id)
@@ -6809,7 +6804,6 @@ class SessionTurnManager:
         else:
             stopped, stop_error = await self._signal_interrupt(
                 session_id, runtime_turn, stop_context, caller_answers=person_stop or conversation_reset,
-                message_waiting=message_waiting,
             )
         if stopped and logical_turn_id:
             self._unknown_interrupts.discard(logical_turn_id)
@@ -10665,9 +10659,7 @@ class SessionTurnManager:
                 values={"control_state": "interrupting"},
             )
         if claimed is not None:
-            await self._interrupt_durable_turn(
-                session_id, logical_turn_id, message_waiting=bool(claimed.get("control_successor_delivery_id")),
-            )
+            await self._interrupt_durable_turn(session_id, logical_turn_id)
             return True
         return False
 

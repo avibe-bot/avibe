@@ -95,9 +95,6 @@ ALLOWED: dict[str, str] = {
     "vibe/i18n/zh.json:error.claudeInterruptFailed": (
         "refers to Claude continuing earlier user work after interrupt failed, not unfinished product state"
     ),
-    "vibe/i18n/zh.json:error.claudeInterruptFailedMessageWaiting": (
-        "refers to Claude continuing earlier user work after interrupt failed, not unfinished product state"
-    ),
 }
 
 

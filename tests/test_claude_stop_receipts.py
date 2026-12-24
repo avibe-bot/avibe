@@ -26,10 +26,7 @@ async def test_interrupt_failure_has_one_reporter(managers, monkeypatch, path):
     key = f'{SID}:/tmp'
     agent.claude_sessions[key] = SimpleNamespace(interrupt=interrupt)
 
-    signals = []
-
     async def stop(ctx, *args):
-        signals.append((ctx, ctx.platform_specific.get('interrupt_message_waiting')))
         request = AgentRequest(context=ctx, message='', user_message='', working_path='/tmp',
                                base_session_id=SID, composite_session_id=key, session_key=SID)
         ok = await agent.handle_stop(request)
@@ -72,10 +69,21 @@ async def test_interrupt_failure_has_one_reporter(managers, monkeypatch, path):
             else:
                 assert result.state == 'reconciling'
     interrupt.assert_awaited_once()
-    (stop_context, saved), = signals
-    assert (saved is True) == (path in ('replace', 'pending'))
-    assert 'interrupt_message_waiting' not in stop_context.platform_specific
     assert agent.controller.emit_agent_message.await_count == int(path in ('replace', 'pending'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unsupported', [False, True])
+async def test_dead_process_does_not_report_still_working(unsupported):
+    agent = _build_agent([])
+    client = SimpleNamespace(_transport=SimpleNamespace(_process=SimpleNamespace(returncode=0)))
+    if not unsupported:
+        client.interrupt = AsyncMock(side_effect=BrokenPipeError())
+    agent.claude_sessions['key'] = client
+    request = AgentRequest(context=_context(), message='', user_message='', working_path='/tmp',
+                           base_session_id=SID, composite_session_id='key', session_key=SID)
+    assert not await agent.handle_stop(request)
+    agent.controller.emit_agent_message.assert_not_awaited()
 
 
 @pytest.mark.asyncio

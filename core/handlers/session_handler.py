@@ -3000,7 +3000,12 @@ class SessionHandler(BaseHandler):
                 expected_client=client,
                 reason="process_terminated",
             )
-            message = self._t("error.claudeProcessTerminated", reason=reason)
+            key = (
+                "error.claudeProcessTerminatedResumable"
+                if getattr(client, "_vibe_claude_resumable", None) is True
+                else "error.claudeProcessTerminatedUnproved"
+            )
+            message = self._t(key, reason=reason)
             resource_failure = getattr(client, "_vibe_resource_failure", None)
             if resource_failure is not None:
                 if resource_failure.kind == "pids":

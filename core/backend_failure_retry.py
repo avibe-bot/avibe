@@ -131,6 +131,14 @@ def _validate_boundary(
         or (turn["backend"] != session["agent_backend"] and turn["terminal_outcome"] != "not_written")
     ):
         raise RetryUnavailable("retry_not_available")
+    if turn["backend"] == "claude" and turn["terminal_outcome"] == "failed" and notice.get("id"):
+        # The private receiver fact must still match at the press AND queue admission.
+        raw = conn.execute(select(messages.c.metadata_json).where(messages.c.id == notice["id"])).scalar_one()
+        exit_fact = json.loads(raw).get("claude_process_exited")
+        if isinstance(exit_fact, dict):
+            if not exit_fact.get("native") or exit_fact["native"] != session["native_session_id"]:
+                raise RetryUnavailable("retry_stale")
+            turn["claude_exit_code"] = exit_fact.get("code")
     # Stale once anything newer than this failure ran or runs: a live Turn, or a
     # Turn that took an input no failed or stopped Turn carried, or one whose
     # inputs left it (a Turn stopped before its write). Turns of carried inputs
@@ -285,22 +293,22 @@ def _retry_inputs(conn: Connection, session_id: str, turn_id: str) -> tuple[list
 
 
 def _continuation_input(
-    conn: Connection, envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any], language: str,
+    envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any], language: str,
 ) -> InputEnvelope:
-    if turn["backend"] == "claude" and turn["terminal_outcome"] == "failed":
-        # The exit fact is private. Read it only after validating the press on this notice.
-        raw = conn.execute(select(messages.c.metadata_json).where(messages.c.id == notice["id"])).scalar_one()
-        if json.loads(raw).get("claude_process_exited") is not True:
-            return replace(envelope, dispatch_text="continue")
-    elif turn["backend"] != "vibey":
+    code = turn.get("claude_exit_code")
+    if turn["backend"] == "claude" and type(code) is int:
+        cause = f"signal {-code}" if code < 0 else f"exit code {code}"
+        reason = f"the Claude Code process ended ({cause})"
+    elif turn["backend"] == "vibey":
+        # Only Vibey uses the public notice. Claude's line includes advice for the person.
+        reason = " ".join(notice["text"].split()).rstrip(".。 ")
+        if len(reason) > 300:
+            reason = reason[:299] + "…"
+    else:
         return replace(envelope, dispatch_text="continue")
     terminal_at = turn.get("terminal_at") or notice["created_at"]
     failed_at = format_harness_time(datetime.fromisoformat(terminal_at.replace("Z", "+00:00")).astimezone())
     retry_at = format_harness_time(datetime.now().astimezone())
-    # The public notice, never local error detail, provider diagnostics or the POST body.
-    reason = " ".join(notice["text"].split()).rstrip(".。 ")
-    if len(reason) > 300:
-        reason = reason[:299] + "…"
     fact = HarnessFact(
         model_text=f"Your previous Turn failed at {failed_at}: {reason}. Retry was requested at {retry_at}.",
         display_key="harness.retried",
@@ -376,7 +384,7 @@ def reserve_retry(
             if saved is None:
                 raise RuntimeError("retry retained input claim lost")
     else:
-        retry_input = _continuation_input(conn, envelope, turn, notice, language)
+        retry_input = _continuation_input(envelope, turn, notice, language)
         admit_input(conn, retry_input, delivery_id=delivery_id, history=binding)
     content = dict(notice["content"])
     # ``failure_source`` is read, never stored (``messages_service._row_to_payload``).
