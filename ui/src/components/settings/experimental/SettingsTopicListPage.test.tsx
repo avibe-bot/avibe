@@ -684,4 +684,39 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
       changed.stop();
     }
   });
+
+  it('keeps the switch as the only in-flow child while the busy sign hangs beside it', async () => {
+    const server = createTopicSettingServer(false);
+    const put = deferred<Response>();
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return put.promise;
+    });
+    server.install();
+
+    await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+
+    const wrapper = toggle.parentElement!;
+    expect(wrapper.className.split(/\s+/)).toContain('relative');
+    expect(Array.from(wrapper.children)).toEqual([toggle]);
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-busy')).toBe('true');
+
+    const children = Array.from(wrapper.children);
+    const inFlowChildren = children.filter((child) => !child.className.split(/\s+/).includes('absolute'));
+    const outOfFlowChildren = children.filter((child) => child.className.split(/\s+/).includes('absolute'));
+    expect(inFlowChildren).toEqual([toggle]);
+    expect(outOfFlowChildren).toHaveLength(1);
+    expect(outOfFlowChildren[0].className.split(/\s+/)).toContain('pointer-events-none');
+    expect(outOfFlowChildren[0].querySelector('svg')).not.toBeNull();
+
+    await act(async () => {
+      put.resolve(answer({ enabled: true }));
+    });
+    await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
+    expect(Array.from(wrapper.children)).toEqual([toggle]);
+  });
 });

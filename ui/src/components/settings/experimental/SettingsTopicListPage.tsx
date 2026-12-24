@@ -324,13 +324,10 @@ const TopicListOwnerPage: React.FC = () => {
           title={t('settings.experimental.topicList.title')}
           description={t('settings.experimental.topicList.description')}
           actions={(
-            <span className="inline-flex items-center gap-2">
-              {saving && (
-                <LoaderCircle
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 animate-spin text-muted"
-                />
-              )}
+            // The busy sign stands beside the switch and takes no room, so the switch never moves under
+            // the finger: after it where the switch sits under its line (a phone), before it where the
+            // switch closes the row. It waits as a skeleton does, so a quick answer shows none.
+            <span className="relative inline-flex items-center">
               <Switch
                 size="md"
                 checked={displayedEnabled}
@@ -339,6 +336,11 @@ const TopicListOwnerPage: React.FC = () => {
                 aria-busy={saving || undefined}
                 label={t('settings.experimental.topicList.title')}
               />
+              {saving && (
+                <span className="pointer-events-none absolute inset-y-0 left-full ml-2 flex animate-skeleton-reveal items-center motion-reduce:animate-none sm:left-auto sm:right-full sm:ml-0 sm:mr-2">
+                  <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin text-muted" />
+                </span>
+              )}
             </span>
           )}
         />
