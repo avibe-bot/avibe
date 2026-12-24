@@ -505,7 +505,9 @@ async def test_slim_loop_skips_startup_and_busy_ticks_then_catches_up_and_backs_
             return {"status": "busy"}
         return {"status": "ok", "modified_rows": 0, "truncated": now == 300}
 
-    ticks = iter((1, 60, 120, 180, 240, 241, 299, 300, 360, 420, 3600, 86760))
+    # Probe hourly once caught up; the persisted UTC marker (not the awake
+    # clock, which can stop during suspend) enforces the full 24-hour gap.
+    ticks = iter((1, 60, 120, 180, 240, 241, 299, 300, 360, 420, 3959, 3960, 4020))
 
     async def advance(seconds):
         nonlocal now
@@ -524,8 +526,8 @@ async def test_slim_loop_skips_startup_and_busy_ticks_then_catches_up_and_backs_
     monkeypatch.setattr("storage.sqlite_slimming.run_scheduled_online_slim", slim)
     with pytest.raises(asyncio.CancelledError):
         await controller._storage_maintenance_worker(None)
-    assert probes == [60, 240, 300, 360, 86760]
-    assert [a[0] for a in attempts] == [240, 300, 360, 86760]
+    assert probes == [60, 240, 300, 360, 3960]
+    assert [a[0] for a in attempts] == [240, 300, 360, 3960]
     for _, thread, policy, cancel_event, idle in attempts:
         assert idle and thread != loop_thread and set(worker_threads) == {thread}
         assert policy == real_module.RetentionPolicy(enabled=True, days=45, recovered=False)

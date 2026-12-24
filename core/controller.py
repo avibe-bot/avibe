@@ -3213,7 +3213,9 @@ class Controller:
                         result["modified_rows"], result["saved_bytes"], result["truncated"],
                     )
                 if not result["truncated"]:
-                    return sqlite_slimming.MIN_RUN_INTERVAL_SECONDS
+                    # The persisted UTC marker owns the daily interval. The
+                    # controller's monotonic clock may pause during sleep.
+                    return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
             elif result["status"] == "throttled" and not (result.get("last_run") or {}).get("truncated"):
                 return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
             return retry

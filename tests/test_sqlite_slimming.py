@@ -1741,6 +1741,42 @@ def test_idle_slices_advance_inside_a_session_and_preserve_context(slim_db, monk
                 assert raw == body
 
 
+@pytest.mark.parametrize("slow_step", ["_fetch_thinking_chunk", "_advance_resumable_fork_watch"])
+def test_slow_pass_a_read_still_advances_and_scan_only_finish_keeps_totals(slim_db, monkeypatch, slow_step) -> None:
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    with engine.begin() as conn:
+        _insert_session(conn, "a", status="archived")
+        for i in range(16):
+            _insert_message(conn, f"m{i:02}", "a", context_seq=i + 1, content_json=_response_content_json())
+
+    clock = 0.0
+    read = getattr(sqlite_slimming, slow_step)
+
+    def slow_read(*args, **kwargs):
+        nonlocal clock
+        page = read(*args, **kwargs)
+        clock += 4  # longer than the entire scheduled slice
+        return page
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite_slimming, "time", SimpleNamespace(monotonic=lambda: clock))
+        patch.setattr(sqlite_slimming, slow_step, slow_read)
+        first = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert first["truncated"] and first["modified_rows"] == 16 and first["saved_bytes"] > 0
+    with engine.connect() as conn:
+        assert sqlite_slimming._load_cursor(conn)["pass_a"]["msg_last_id"] == "m15"
+
+    later = _NOW + timedelta(minutes=2)
+    last = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=later)
+    assert not last["truncated"] and last["modified_rows"] == last["saved_bytes"] == 0
+    with engine.connect() as conn:
+        marker = sqlite_slimming.get_last_run(conn)
+        assert marker["modified_rows"] == 16 and marker["saved_bytes"] == first["saved_bytes"]
+    next_day = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=later + timedelta(hours=25))
+    assert next_day["last_run"]["modified_rows"] == next_day["last_run"]["saved_bytes"] == 0
+
+
 def test_slow_scheduled_transaction_reduces_next_batch_and_keeps_cursor(slim_db, monkeypatch) -> None:
     """A slow write should shrink subsequent transactions, not lose a page."""
     engine, _ = slim_db
@@ -1786,7 +1822,7 @@ def test_slow_scheduled_transaction_reduces_next_batch_and_keeps_cursor(slim_db,
 
 
 @pytest.mark.parametrize("interrupt", ["admission", "cancel", "between_batches"])
-def test_idle_slim_yields_to_work_without_a_completion_marker(slim_db, interrupt) -> None:
+def test_idle_slim_yields_to_work_without_a_completion_marker(slim_db, monkeypatch, interrupt) -> None:
     engine, _ = slim_db
     policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
     with engine.begin() as conn:
@@ -1812,12 +1848,18 @@ def test_idle_slim_yields_to_work_without_a_completion_marker(slim_db, interrupt
             elif interrupt == "admission":
                 active.set()
 
-    def on_commit(conn):
-        if interrupt == "between_batches" and writes:
-            active.set()
+    def on_finish(conn):
+        if writes:
+            if interrupt == "between_batches":
+                active.set()
+            # The activity signal is now set. Even a one-step progress handler
+            # must no longer interrupt SQLite during commit or rollback.
+            conn.connection.driver_connection.execute("SELECT 1").fetchone()
 
+    monkeypatch.setattr(sqlite_slimming, "_PROGRESS_HANDLER_VM_STEPS", 1)
     event.listen(engine, "after_cursor_execute", on_write)
-    event.listen(engine, "commit", on_commit)
+    event.listen(engine, "commit", on_finish)
+    event.listen(engine, "rollback", on_finish)
     try:
         active.set()
         assert run()["status"] == "cancelled"
@@ -1826,7 +1868,8 @@ def test_idle_slim_yields_to_work_without_a_completion_marker(slim_db, interrupt
         assert run()["status"] == "cancelled"
     finally:
         event.remove(engine, "after_cursor_execute", on_write)
-        event.remove(engine, "commit", on_commit)
+        event.remove(engine, "commit", on_finish)
+        event.remove(engine, "rollback", on_finish)
     assert len(writes) == (16 if interrupt == "between_batches" else 1)
     with engine.connect() as conn:
         assert sqlite_slimming.get_last_run(conn) is None
@@ -1865,6 +1908,26 @@ def test_idle_slim_busy_writer_yields_once_and_restores_pool_timeout(slim_db) ->
         assert returned and set(returned) == {db.SQLITE_BUSY_TIMEOUT_MS}
         assert sqlite_slimming.get_last_run(writer) is None
     assert sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)["status"] == "ok"
+
+
+def test_idle_slim_busy_after_first_batch_keeps_committed_rows(slim_db, monkeypatch) -> None:
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    with engine.begin() as conn:
+        _insert_session(conn, "a", status="archived")
+        for i in range(17):
+            _insert_message(conn, f"m{i:02}", "a", context_seq=i + 1, content_json=_response_content_json())
+
+    # Take the actual writer slot in the unlocked pause before the second batch.
+    with engine.connect() as writer:
+        monkeypatch.setattr(sqlite_slimming, "time", SimpleNamespace(
+            monotonic=sqlite_slimming.time.monotonic, sleep=lambda _: writer.exec_driver_sql("BEGIN IMMEDIATE"),
+        ))
+        result = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+        assert result["status"] == "busy"
+        assert sqlite_slimming.get_last_run(writer) is None
+        remaining = writer.execute(select(messages.c.id).where(messages.c.content_json.contains("signature"))).scalars().all()
+        assert remaining == ["m16"]
 
 
 def test_scheduled_online_slim_bounds_read_scans_and_resumes_across_days(slim_db, monkeypatch) -> None:

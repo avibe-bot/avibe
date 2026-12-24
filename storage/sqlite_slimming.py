@@ -45,7 +45,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1903,16 +1903,18 @@ class _RunState:
             raise _SlimDeferred("cancelled")
 
     @contextmanager
-    def connection(self, engine: Engine, *, cleanup: bool = False):
+    def connection(self, engine: Engine, *, write: bool = False, cleanup: bool = False):
         """Never inherit the foreground busy wait, or leak this policy to the pool."""
         if not cleanup:
             self.check_idle()
         with engine.connect() as conn:
-            if not self.scheduled:
-                yield conn
-                return
-            with _capped_busy_timeout(conn, 0):
-                if cleanup:
+            # Install the handler *inside* the transaction so the finally below
+            # disarms it before SQLite runs COMMIT or ROLLBACK, even on Stop.
+            with (
+                _capped_busy_timeout(conn, 0) if self.scheduled else nullcontext(),
+                conn.begin() if write else nullcontext(),
+            ):
+                if not self.scheduled or cleanup:
                     yield conn
                     return
                 raw = conn.connection.driver_connection
@@ -1927,7 +1929,7 @@ class _RunState:
     def transaction(self, engine: Engine, *, batch: bool = False, cleanup: bool = False):
         if self.scheduled and batch and self.batches:
             time.sleep(_SCHEDULED_YIELD_SECONDS)  # worker only, no connection held
-        with self.connection(engine, cleanup=cleanup) as conn, conn.begin():
+        with self.connection(engine, write=True, cleanup=cleanup) as conn:
             if batch or (self.scheduled and not cleanup):
                 reserve_write_lock(conn)
             if self.scheduled and not cleanup:
@@ -1987,28 +1989,18 @@ class _RunState:
         except Exception:
             logger.debug("Ignoring storage slimming progress callback error", exc_info=True)
 
-    def stop_requested(self) -> bool:
-        if self.lease_lost or self.cancelled or self.budget_reached:
-            return True
-        if self.interrupted():
-            return True
-        if self.max_batches is not None and self.batches >= self.max_batches:
-            self.budget_reached = True
+    def stop_requested(self, *, check_deadline: bool = True) -> bool:
+        if self.budget_reached or self.write_stop_requested(check_deadline=check_deadline):
             return True
         if self.max_scan_chunks is not None and self.scan_chunks >= self.max_scan_chunks:
             self.budget_reached = True
             return True
-        if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
-            self.budget_reached = True
-            return True
         return False
 
-    def write_stop_requested(self) -> bool:
-        """Stop check while draining an already-fetched read chunk.
-
-        Allows flushing rows from a chunk whose fetch just reached
-        ``max_scan_chunks`` while still enforcing cancellation, lease loss,
-        ``max_batches``, and wall-clock deadline.
+    def write_stop_requested(self, *, check_deadline: bool = True) -> bool:
+        """Allow draining a chunk at the scan limit, never past cancellation
+        or the batch cap. Pass A may defer the soft deadline until its first
+        cursor advance when rebuilding the fork witness is itself expensive.
         """
         if self.lease_lost or self.cancelled:
             return True
@@ -2017,7 +2009,7 @@ class _RunState:
         if self.max_batches is not None and self.batches >= self.max_batches:
             self.budget_reached = True
             return True
-        if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
+        if check_deadline and self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
             self.budget_reached = True
             return True
         return False
@@ -3524,7 +3516,9 @@ def _run_pass_a_resumable(
         fork_compaction_floors: dict[str, Optional[int]] = {}
         witness_invalidated = False
 
-        while not state.stop_requested() and not witness_invalidated:
+        # The witness is rebuilt each slice. If that consumed the deadline,
+        # allow one Session (at most one message page) to move the cursor.
+        while not state.stop_requested(check_deadline=made_progress) and not witness_invalidated:
             if not _maybe_renew_lease_during_scan(engine, state):
                 break
             with state.connection(engine) as read_conn:
@@ -3543,7 +3537,7 @@ def _run_pass_a_resumable(
                 sid = str(row["id"])
                 if pa["msg_session_id"] and pa["msg_session_id"] != sid:
                     _clear_pass_a_msg_cursor(pa)
-                if state.write_stop_requested():
+                if state.write_stop_requested(check_deadline=made_progress):
                     page_finished = False
                     break
 
@@ -3594,13 +3588,13 @@ def _run_pass_a_resumable(
 
                 session_done = False
                 while True:
-                    if state.write_stop_requested():
+                    if state.write_stop_requested(check_deadline=made_progress):
                         break
                     if (
                         made_progress
                         or state.max_scan_chunks is None
                         or state.max_scan_chunks > 1
-                    ) and state.stop_requested():
+                    ) and state.stop_requested(check_deadline=made_progress):
                         break
                     if not _maybe_renew_lease_during_scan(engine, state):
                         break
@@ -3617,7 +3611,7 @@ def _run_pass_a_resumable(
                     chunk_finished = True
                     pending: list[tuple[str, str, bool, Optional[int]]] = []
                     for row_id, content_json in chunk:
-                        if state.write_stop_requested() or witness_invalidated:
+                        if state.lease_lost or state.interrupted() or witness_invalidated:
                             chunk_finished = False
                             break
                         if _strip_thinking_signatures_from_json(content_json) is None:
@@ -3627,7 +3621,7 @@ def _run_pass_a_resumable(
                     # batch: a redacted block can keep a rewritten row matching
                     # the LIKE filter, so restarting a page can starve the tail.
                     if chunk_finished and pending:
-                        if state.write_stop_requested() or witness_invalidated:
+                        if state.lease_lost or state.interrupted() or witness_invalidated:
                             chunk_finished = False
                         else:
                             m, s, witness_invalidated = _flush_thinking_batch(
@@ -3982,7 +3976,17 @@ def run_slim(
                 state.lease_lost = True
             else:
                 state.last_lease_renew = time.monotonic()
+                marker_rows, marker_bytes = total_modified, total_saved
                 if resumable and cursor is not None:
+                    # Status reports the whole drain even when a final empty
+                    # scan closes it. Per-call results still describe one slice.
+                    previous = _read_meta(conn, SLIM_MARKER_KEY) or {}
+                    if previous.get("truncated") is True:
+                        rows, saved = previous.get("modified_rows"), previous.get("saved_bytes")
+                        if type(rows) is int and rows > 0:
+                            marker_rows += rows
+                        if type(saved) is int and saved > 0:
+                            marker_bytes += saved
                     _write_meta(conn, SLIM_CURSOR_KEY, cursor, now=finished)
                 _write_meta(
                     conn,
@@ -3991,8 +3995,8 @@ def run_slim(
                         "status": "ok",
                         "finished_at": _iso(finished),
                         "inactive_background_days": days,
-                        "modified_rows": total_modified,
-                        "saved_bytes": total_saved,
+                        "modified_rows": marker_rows,
+                        "saved_bytes": marker_bytes,
                         "batches": state.batches,
                         "scan_chunks": state.scan_chunks,
                         "truncated": state.budget_reached,
