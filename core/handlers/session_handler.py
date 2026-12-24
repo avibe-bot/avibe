@@ -2309,8 +2309,7 @@ class SessionHandler(BaseHandler):
         receiver_task = self.receiver_tasks.pop(composite_key, None)
         client = self.claude_sessions.pop(composite_key, None)
         if client is not None:
-            # The receiver no longer owns the activation. Retire its write fence
-            # here, before either disconnect or a successor can run.
+            # The receiver lost ownership; retire its fence before disconnect can yield.
             setattr(client, "_vibe_runtime_activation_retired", True)
             retire = getattr(client, "_vibe_retire_steering", None)
             if callable(retire):

@@ -1400,7 +1400,9 @@ class ClaudeAgent(BaseAgent):
             return
         cleanup_client = expected_client or current_client
         cleanup_lock = self._steering_lock(composite_key)
-        await self._prepare_steering_cleanup(composite_key)
+        # A late End must not fence a vacant key while the next client is connecting.
+        if expected_client is None or current_client is expected_client:
+            await self._prepare_steering_cleanup(composite_key)
         try:
             await self._cleanup_runtime_session_state(
                 composite_key,
@@ -1595,6 +1597,10 @@ class ClaudeAgent(BaseAgent):
             self._retire_steering_state(composite_key, expected_lock=lock)
 
         def detach() -> None:
+            # Drop unfinished words and tools before a successor can register.
+            self._clear_result_phase_state(composite_key)
+            self._suppressed_synthetic_results.discard(composite_key)
+            self._suppressed_synthetic_error_text.pop(composite_key, None)
             if lock.locked():
                 lock.retire_on_release = retire
             else:
@@ -2808,6 +2814,11 @@ class ClaudeAgent(BaseAgent):
                         superseded_request = None
                         failure_disposition = None
                         async with self._steering_lock(composite_key):
+                            # Replay can outlive teardown; only an ambiguous primary retired itself.
+                            if not settling_ambiguous_primary and not self._receiver_generation_current(
+                                composite_key, client, receiver_activation_identity,
+                            ):
+                                return
                             self._pending_assistant_message.pop(composite_key, None)
                             if self._consume_suppressed_synthetic_result(
                                 composite_key,

@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from claude_agent_sdk import AssistantMessage
+
 from core.backend_failure_retry import _continuation_input
 from core.handlers.session_handler import SessionHandler
 from core.input_admission import InputEnvelope, InputProvenance, InputSender
@@ -131,6 +133,72 @@ async def test_receiver_retirement_allows_the_next_native_writes(runtime, ending
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('before,with_text', [('text', True), ('text', False), ('text-tool', False), ('tool', False)])
+async def test_crash_does_not_preface_replace_or_silence_the_next_answer(runtime, before, with_text):
+    c, _, key, send = runtime
+    old = await send('first')
+    if 'text' in before:
+        old.frames.put_nowait(AssistantMessage(content=[sdk.TextBlock(text='unfinished')], model='test'))
+    if 'tool' in before:
+        tool = sdk.ToolUseBlock(id='t1', name='Read', input={'file_path': 'example.txt'})
+        old.frames.put_nowait(AssistantMessage(content=[tool], model='test'))
+    old._transport._process.returncode = -9
+    old.frames.put_nowait(RuntimeError('process exited'))
+    await asyncio.wait_for(c.receiver_tasks[key], 3)
+    c.emit_agent_message.reset_mock()
+    new = await send('second')
+    assert new is not old and new.writes == ['second']
+    if with_text:
+        new.frames.put_nowait(AssistantMessage(content=[sdk.TextBlock(text='new answer')], model='test'))
+    new.frames.put_nowait(ResultMessage('new answer'))
+    assert await asyncio.wait_for(c.answers.get(), 3) == 'new answer'
+    assert [call.args[1:3] for call in c.emit_agent_message.await_args_list] == [('result', 'new answer')]
+
+
+@pytest.mark.asyncio
+async def test_late_graph_end_cannot_close_a_vacant_key_during_replacement(runtime):
+    c, _, key, send = runtime
+    old = await send('first')
+    old.frames.put_nowait(ResultMessage())
+    await asyncio.wait_for(c.answers.get(), 3)
+    interrupting, interrupted = asyncio.Event(), asyncio.Event()
+    detached, disconnected = asyncio.Event(), asyncio.Event()
+
+    async def interrupt():
+        interrupting.set()
+        await interrupted.wait()
+        raise RuntimeError('closed')
+
+    async def disconnect():
+        detached.set()
+        await disconnected.wait()
+        old.frames.put_nowait(None)
+
+    old.interrupt, old.disconnect = interrupt, disconnect
+    end = asyncio.create_task(_end_claude(c, key, None))
+    await asyncio.wait_for(interrupting.wait(), 3)
+    close = asyncio.create_task(c.session_handler.cleanup_session(key, expected_client=old))
+    try:
+        await asyncio.wait_for(detached.wait(), 3)
+        # Queue creation before End resumes, both behind the disconnect's generation lock.
+        second = asyncio.create_task(send('second'))
+        interrupted.set()
+        await asyncio.sleep(0)
+        assert key not in c.claude_sessions and not second.done()
+    finally:
+        interrupted.set()
+        disconnected.set()
+    new, _, _ = await asyncio.wait_for(asyncio.gather(second, close, end), 3)
+    assert new is not old and new.writes == ['second']
+    for text in ('third', 'fourth'):
+        new.frames.put_nowait(ResultMessage())
+        assert await asyncio.wait_for(send(text), 3) is new
+    assert new.writes == ['second', 'third', 'fourth']
+    new.frames.put_nowait(ResultMessage())
+    assert [await asyncio.wait_for(c.answers.get(), 3) for _ in range(3)] == ['ok'] * 3
+
+
+@pytest.mark.asyncio
 async def test_crash_retry_then_an_ordinary_message_are_answered_once(runtime):
     """MESSAGE-DELIVERY-026: follow the continuation past admission to the SDK."""
     c, _, key, send = runtime
@@ -206,3 +274,32 @@ async def test_detach_during_admission_drains_old_lock_before_replacement(runtim
     assert await asyncio.wait_for(waiting, 3) is new
     assert agent._steering_lock(key) is not lock and new.writes == ['replacement']
     assert [r.text for r in agent._native_input_receipts[key]] == ['replacement']
+
+
+@pytest.mark.asyncio
+async def test_a_result_in_replay_is_not_answered_once_its_client_is_gone(runtime):
+    """Stop and End drop the closing mark before the disconnect, so the mark no longer holds this Result."""
+    c, agent, key, send = runtime
+    old = await send('first')
+    inside, go = asyncio.Event(), asyncio.Event()
+
+    receiver = c.receiver_tasks[key]
+    flush = agent._flush_buffered_assistant_messages
+
+    async def replay(*args, **kwargs):
+        inside.set()
+        await go.wait()
+        return await flush(*args, **kwargs)
+
+    async def slow_disconnect():
+        old.frames.put_nowait(None)
+        go.set()
+        await asyncio.wait_for(asyncio.shield(receiver), 3)
+
+    agent._flush_buffered_assistant_messages = replay
+    old.disconnect = slow_disconnect
+    old.frames.put_nowait(ResultMessage('too late'))
+    await asyncio.wait_for(inside.wait(), 3)
+    assert (await asyncio.wait_for(_end_claude(c, key, None), 5))['ok']
+    assert receiver.done() and not receiver.cancelled()
+    assert c.answers.empty()
