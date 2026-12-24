@@ -104,7 +104,7 @@ def private_topic_file(conn, path, session_id):
     private = None
     for row in conn.execute(select(c.session_id, c.file_name, c.revoked_at).where(
         c.local_path == path, c.source.in_(('user_upload', AGENT_CONTEXT_SOURCE))
-    )):
+    )).all():
         if is_partner_topic(row.session_id):
             if row.session_id == session_id and not row.revoked_at:
                 return None
