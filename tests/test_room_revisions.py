@@ -525,9 +525,10 @@ async def test_reply_setting_at_command_time_controls_button_parsing(live):
         payload = new_request('room.rewrite', args).to_payload()
         payload['caller_env'] = {'AVIBE_SESSION_ID': SID}
         assert (await handle_control_request(controller, payload))['payload']['changed']
-        content = _row(engine, mid)['content']
-        assert content['text'] == ('question' if enabled else text)
-        assert content.get('quick_replies') == (['yes'] if enabled else None)
+        row = _row(engine, mid)
+        assert row['content_text'] == ('question' if enabled else text)
+        assert 'text' not in row['content']
+        assert row['content'].get('quick_replies') == (['yes'] if enabled else None)
 
 
 @pytest.mark.parametrize('text', ['\t\x00\x01\x7f\u200b\u200e\u2066 ', '<silent>hidden</silent>\n---\n[yes]'])
