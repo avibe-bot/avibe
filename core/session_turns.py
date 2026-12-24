@@ -78,7 +78,10 @@ from storage import quota_continuations as quota
 from storage import quota_notices
 from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
-from storage.agent_session_rows import accept_backend_handoff, TOPIC_NOT_RUNNABLE, is_partner_topic, decode_session_value, require_runnable_session, reserve_write_lock
+from storage.agent_session_rows import (
+    TOPIC_NOT_RUNNABLE, accept_backend_handoff, decode_session_value, is_partner_topic,
+    require_runnable_session, reserve_write_lock,
+)
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
 from storage.background import (
@@ -2189,6 +2192,7 @@ class SessionTurnManager:
         binding: dict[str, Any] | None,
     ) -> Iterator[_RuntimeStartOwner]:
         """Hold the exact runtime generation through the owning SQLite commit."""
+        require_runnable_session(session_id)
         durable_backend = str((binding or {}).get("agent_backend") or "").strip()
         requested_backend = str(backend or "").strip()
         session_anchor = str((binding or {}).get("session_anchor") or "").strip()

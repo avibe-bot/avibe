@@ -1047,6 +1047,7 @@ class SQLiteSessionsService:
         vibe_agent_name: str | None = None,
     ) -> str | None:
         """Ensure a Vibe-owned agent-session row exists before native binding."""
+        require_runnable_session(session_anchor)
         now = _utc_now_iso()
         with self.engine.begin() as conn:
             scope_id = resolve_scope_from_legacy_key(conn, str(scope_key), now=now)

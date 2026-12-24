@@ -475,6 +475,7 @@ def attach_agent_run_delivery_in_connection(
     normalized_run_id = str(run_id or "").strip()
     normalized_session_id = str(session_id or "").strip()
     normalized_delivery_id = str(delivery_id or "").strip()
+    require_runnable_session(normalized_session_id)
     if not normalized_run_id or not normalized_session_id or not normalized_delivery_id:
         return False
     row = conn.execute(

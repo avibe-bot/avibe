@@ -172,6 +172,18 @@ def test_definitions_cannot_pin_topic_even_for_a_callback(topic, kind):
                                                                       expect=None, definition_type=kind)
 
 
+def test_title_and_events_follow_the_bound_agent_not_a_reused_name(topic, partner, management_http):
+    sid, _ = topic
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql("UPDATE agents SET metadata_json=json_set(metadata_json,'$.bot.handle','renamed') WHERE id=?",
+                             (partner[0].agent.id,))
+    owner = management_http("owner")
+    assert owner("GET", f"/api/topic-list/row/{sid}").get_json()["row"]["partner"] == "renamed"
+    assert _event(sid, event="updated")["partner"] == "renamed"
+    with get_cached_sqlite_engine().connect() as conn:
+        assert who.Roster(conn, None, datetime.now(timezone.utc)).snapshot(session_id=sid)["session"]["partner"] == "renamed"
+
+
 def test_old_cli_still_cannot_select_an_agent(topic, monkeypatch):
     """Simulate the old resolver accepting all active non-system rows, before enqueue."""
     from core import scheduled_tasks

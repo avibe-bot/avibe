@@ -157,10 +157,10 @@ def _session_payloads(conn, rows, *, include_local_details, context):
     names = assistant_history.binding_names(conn, rows)
     payloads = [_row_to_payload(row, names=names, include_local_details=include_local_details) for row in rows]
     topics = [p for p in payloads if p["visibility"] == "topic"]
-    handles = partner_handles(conn, {p["metadata"]["partner_agent_id"] for p in topics})
+    handles = partner_handles(conn, {p["metadata"].get("partner_agent_id") for p in topics})
     for topic in topics:
         metadata = topic["metadata"]
-        topic["partner"] = metadata["partner"] = handles.get(metadata["partner_agent_id"]) or metadata["partner"]
+        topic["partner"] = metadata["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):

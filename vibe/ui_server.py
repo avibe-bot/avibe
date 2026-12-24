@@ -158,6 +158,7 @@ from vibe import (
     ui_asset_archive,
     ui_static_compression,
 )
+from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 
 if TYPE_CHECKING:
@@ -3460,9 +3461,6 @@ async def current_instance_permissions_resource_access_put(
             return _permissions_error_response(error)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
 
 
 _PROJECT_RESOURCE_PATHS = (
