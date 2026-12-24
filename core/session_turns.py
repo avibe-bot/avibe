@@ -15370,14 +15370,16 @@ class SessionTurnManager:
         def read():
             c = session_turn_rows.c
             with self._sqlite_engine().connect() as conn:
-                return conn.execute(select(c.control_state, c.control_receipt_outcome).where(
+                return conn.execute(select(c.control_state, c.control_receipt_outcome, c.state).where(
                     c.id == joined.turn_id, c.control_attempt_id == joined.joined_attempt_id,
                 )).first()
 
         async def poll():
             while row := await asyncio.to_thread(read):
+                if row.state == "terminal" or row.control_receipt_outcome == "accepted":
+                    return True
                 if row.control_state not in ("pending", "interrupting"):
-                    return row.control_receipt_outcome == "accepted"
+                    return False
                 await asyncio.sleep(_RUN_CANCEL_JOIN_POLL_SECONDS)
             return False
 

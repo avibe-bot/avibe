@@ -223,7 +223,7 @@ async def test_only_person_joining_an_unconfirmed_interrupt_gets_the_join_flag(m
     signal.assert_awaited_once()
 
 
-@pytest.mark.parametrize("outcome", ["accepted", "refused", "timeout", "fault", "replaced"])
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "timeout", "fault", "replaced", "terminal"])
 async def test_room_waits_for_only_the_joined_interrupt(managers, monkeypatch, outcome):
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
@@ -269,6 +269,11 @@ async def test_room_waits_for_only_the_joined_interrupt(managers, monkeypatch, o
         if outcome in ("accepted", "refused"):
             assert not followers.done()
             release.set()
+        elif outcome == "terminal":
+            # The work can finish before its interrupt has any receipt.
+            with engine.begin() as conn:
+                store.terminalize_turn(conn, tid, outcome="completed", settled_by="terminal_result",
+                                       evidence_kind="terminal_result")
         elif outcome == "replaced":
             with engine.begin() as conn:
                 conn.execute(session_turns.update().where(session_turns.c.id == tid).values(
@@ -280,7 +285,8 @@ async def test_room_waits_for_only_the_joined_interrupt(managers, monkeypatch, o
             event.remove(engine, "before_cursor_execute", fail_read)
         initial = await first
     ordinary = {"ok": True, "session_id": "ses_fsm", "status": "cancel_requested"}
-    expected = ordinary if outcome == "accepted" else {**ordinary, "joined_existing_interrupt": True, "backend": "codex"}
+    expected = ordinary if outcome in ("accepted", "terminal") else {
+        **ordinary, "joined_existing_interrupt": True, "backend": "codex"}
     assert results == [expected, expected]
     if outcome == "refused":
         assert not initial["ok"] and initial["backend"] == "codex"
