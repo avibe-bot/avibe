@@ -323,6 +323,7 @@ pub(crate) fn now() -> String {
 /// Error codes the bridge may carry. Anything else the instance answers becomes
 /// `request_failed`; its own text never crosses.
 const CODES: &[&str] = &[
+    "activation_superseded",
     "check_failed",
     "confirmation_required",
     "desktop_managed_runtime",
@@ -330,6 +331,7 @@ const CODES: &[&str] = &[
     "download_failed",
     "expired",
     "install_failed",
+    "install_locked",
     "instance_unauthorized",
     "instance_unreachable",
     "interrupted",
@@ -338,6 +340,7 @@ const CODES: &[&str] = &[
     "not_desktop_managed",
     "request_failed",
     "requires_host",
+    "restart_pending",
     "target_mismatch",
     "update_check_failed",
     "update_held_by_cutover",
