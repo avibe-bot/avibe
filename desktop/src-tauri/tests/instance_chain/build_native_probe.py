@@ -747,13 +747,20 @@ def adapt_shell(args, source):
         assert notification_source.count(needle) == 1
         notification_source = notification_source.replace(needle, '''            println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));''')
     else:
-        needle = "native::show(&sink.app, &receipt, copy, sink.registry.clone(), wanted)"
+        needle = """                native::show(
+                    &sink.app,
+                    &receipt,
+                    copy,
+                    sink.registry.clone(),
+                    sink.decision_log.clone(),
+                    wanted,
+                )"""
         assert notification_source.count(needle) == 2
-        notification_source = notification_source.replace(needle, '''{
-            let _ = wanted;
-            println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));
-            Ok::<native::Posted, String>(native::Posted::Now)
-        }''')
+        notification_source = notification_source.replace(needle, '''                {
+                    let _ = wanted;
+                    println!("{}", serde_json::json!({"event":"notification_output","title":copy.title,"body":copy.body}));
+                    Ok::<native::Posted, String>(native::Posted::Now)
+                }''')
     needle = "let _ = window.set_badge_count(badge_count(total));"
     assert notification_source.count(needle) == 1
     notification_source = notification_source.replace(needle, '''let _ = window;\n        println!("{}", serde_json::json!({"event":"badge_output","count":badge_count(total)}));''')
@@ -888,10 +895,10 @@ def adapt_app_windows(source):
 ''')
     # Observe the actual reveal destination without opening Finder. The original
     # arguments, installer, receipt lookup and result handling remain in place.
-    needle = '            let status = Command::new("/usr/bin/open")\n'
+    needle = '            let status = std::process::Command::new("/usr/bin/open")\n'
     assert entry_text.count(needle) == 1
-    entry_text = entry_text.replace(needle, '''            println!("{}",serde_json::json!({"event":"show_entry_reveal","application":application}));
-            let status = Command::new("/usr/bin/true")
+    entry_text = entry_text.replace(needle, '''            println!("{}",serde_json::json!({"event":"show_entry_reveal","application":installed.application}));
+            let status = std::process::Command::new("/usr/bin/true")
 ''')
     start = entry_text.index("fn fail(app:")
     end = entry_text.index("\n/// Event-driven continuation", start)
