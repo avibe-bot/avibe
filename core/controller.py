@@ -3324,15 +3324,15 @@ class Controller:
         if not hasattr(self, "_next_tool_result_check"):
             self._next_tool_result_check = now + 60
         elif now >= self._next_tool_result_check and cancel_event is not None and not cancel_event.is_set():
-            from storage import tool_result_compaction
-
+            delay = 6 * 3600
             try:
+                from storage import tool_result_compaction
+
                 delay = tool_result_compaction.run_pass(
                     get_cached_sqlite_engine(), cancel_event=cancel_event,
                     idle=lambda: not self._shutdown_requested and not self.session_turns.in_flight,
                 )
             except Exception as exc:
-                delay = tool_result_compaction.RESCAN_SECONDS
                 original = getattr(exc, "orig", exc)
                 code = getattr(original, "sqlite_errorcode", None)
                 logger.warning(

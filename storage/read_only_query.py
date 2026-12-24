@@ -198,7 +198,7 @@ _FUNCTION_HINTS = {
     "excerpt": "Call excerpt(text, 'term') or excerpt(text, 'term', width).",
     "regexp": "REGEXP takes a Python regular expression; add (?i) to ignore case.",
     "skill_catalog_content": "Query skill_events for hydrated Skill observations; a missing or damaged snapshot requires forward repair.",
-    "tool_result_payload": "Query tool_results for hydrated tool_result payloads (or tool_calls for formatted calls); a missing or damaged payload blob requires forward repair.",
+    "tool_result_payload": "A stored tool result is missing or damaged. Narrow the tool_results query, for example by session_id or id, to read the others.",
     "cache_observation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
     "cache_valuation": "The cache diagnostic views own this function; query cache_requests rather than calling it directly.",
 }
