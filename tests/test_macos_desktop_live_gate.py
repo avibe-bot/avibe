@@ -272,12 +272,22 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
     monkeypatch.setattr(sys, "argv", ["prog", "--case", "rollback", "--evidence-dir", str(ev_dir)])
 
     with (
+        mock.patch.object(gate, "ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK", False),
         mock.patch.object(gate, "_write_verdict", side_effect=spy_write),
         mock.patch.object(gate, "_extract_signed_app", return_value=ref),
-        mock.patch.object(gate, "_run_rollback_way_back_row", side_effect=[gate.GateError("row1_boom", "product_failure"), {"row": "row2_ok"}]),
-        mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"row": "row3_ok"}),
-        mock.patch.object(gate, "_run_rollback_refused_occupied_row", side_effect=RuntimeError("row4_boom")),
-        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", return_value={"row": "row5_ok"}),
+        mock.patch.object(
+            gate,
+            "_run_rollback_way_back_row",
+            side_effect=[
+                {"row": "none_ok"},
+                {"row": "approved_ok"},
+                gate.GateError("row3_boom", "product_failure"),
+                {"row": "row4_ok"},
+            ],
+        ),
+        mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"row": "row5_ok"}),
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row", side_effect=RuntimeError("row6_boom")),
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", return_value={"row": "row7_ok"}),
     ):
         assert gate.main() == 1
 
@@ -287,22 +297,111 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
         ("in_progress", 3),
         ("in_progress", 4),
         ("in_progress", 5),
-        ("fail", 5),
+        ("in_progress", 6),
+        ("in_progress", 7),
+        ("fail", 7),
     ]
     verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
     assert verdict["status"] == "fail"
     assert verdict["error_code"] == "rollback_rows_failed"
-    assert verdict["error_detail"] == {"failed_rows": ["way_back_complete", "refused_port_occupied"]}
+    assert verdict["error_detail"] == {"failed_rows": ["way_back_complete_unapproved", "refused_port_occupied"]}
     assert sorted(verdict["result"]["rows"].keys()) == [
         "quit_during_30s_wait",
         "refused_database_incompatible",
         "refused_port_occupied",
-        "way_back_complete",
+        "way_back_complete_approved",
+        "way_back_complete_no_quarantine",
+        "way_back_complete_unapproved",
         "way_back_launched_service_stopped",
     ]
-    assert verdict["result"]["rows"]["way_back_complete"]["error_code"] == "row1_boom"
+    assert verdict["result"]["rows"]["way_back_complete_unapproved"]["error_code"] == "row3_boom"
     assert verdict["result"]["rows"]["refused_port_occupied"]["error_code"] == "RuntimeError"
     assert verdict["result"]["rows"]["quit_during_30s_wait"]["status"] == "pass"
+
+
+def test_run_rollback_diagnostic_subset_orders_quarantine_controls_and_records_omissions(tmp_path: Path) -> None:
+    ref = {"dmg_sha256": "deadbeef", "manifest": {"runtime_version": "3.2.15rc19"}}
+    seen: list[tuple[str, bool, str]] = []
+
+    def fake_way_back(
+        row_name: str,
+        _plan: dict[str, object],
+        _ref: dict[str, object],
+        _sub_root: Path,
+        _dl_dir: Path,
+        *,
+        token: str | None,
+        kill_target_service: bool,
+        quarantine_mode: str = "unapproved",
+    ) -> dict[str, object]:
+        seen.append((row_name, kill_target_service, quarantine_mode))
+        return {"row": row_name, "quarantine_mode": quarantine_mode}
+
+    with (
+        mock.patch.object(gate, "ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK", True),
+        mock.patch.object(gate, "_extract_signed_app", return_value=ref),
+        mock.patch.object(gate, "_run_rollback_way_back_row", side_effect=fake_way_back),
+        mock.patch.object(gate, "_run_rollback_refused_db_row") as db_row,
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row") as occ_row,
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row") as quit_row,
+    ):
+        summary = gate.run_rollback("gh-v3.2.15rc17", "gh-v3.2.15rc19", tmp_path / "case", tmp_path / "dl", token=None)
+
+    assert seen == [
+        ("way_back_complete_no_quarantine", False, "none"),
+        ("way_back_complete_approved", False, "approved"),
+        ("way_back_complete_unapproved", False, "unapproved"),
+        ("way_back_launched_service_stopped", True, "unapproved"),
+    ]
+    assert summary["diagnostic_only_way_back"] is True
+    assert summary["omitted_rows"] == ["refused_database_incompatible", "refused_port_occupied", "quit_during_30s_wait"]
+    assert db_row.call_count == occ_row.call_count == quit_row.call_count == 0
+
+
+def test_extract_signed_app_supports_none_approved_and_unapproved_quarantine_modes(tmp_path: Path) -> None:
+    spec = gate.parse_release_tag("gh-v3.2.15rc17")
+    dmg = tmp_path / "Avibe.dmg"
+    dmg.write_bytes(b"dmg")
+    manifest = {"runtime_version": "3.2.15rc17", "archive_sha256": "a" * 64}
+    seen_attrs: list[str] = []
+
+    def fake_verify(_dmg: Path, _ver: str, attr: str, root: Path, _ev: object) -> tuple[Path, Path, dict[str, str]]:
+        seen_attrs.append(attr)
+        app = root / "Avibe.app"
+        binary = app / "Contents/MacOS/avibe-desktop"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"bin")
+        return app, binary, manifest
+
+    def fake_clean_extract(_dmg: Path, root: Path) -> Path:
+        app = root / "Avibe.app"
+        binary = app / "Contents/MacOS/avibe-desktop"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"bin")
+        return app
+
+    with (
+        mock.patch.object(gate.base, "signed_digest_for_tag", return_value="d" * 64),
+        mock.patch.object(gate.intel_smoke, "verified_dmg", return_value=dmg),
+        mock.patch.object(gate.base, "_verify_extracted_app", side_effect=fake_verify),
+        mock.patch.object(gate, "_extract_unquarantined_app_from_verified_dmg", side_effect=fake_clean_extract),
+        mock.patch.object(gate, "_read_quarantine_xattr", side_effect=["0081;1;Safari;", "00c1;1;Safari;", None]),
+    ):
+        unapp = gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "u", token=None, quarantine_mode="unapproved")
+        app_ok = gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "a", token=None, quarantine_mode="approved")
+        clean = gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "n", token=None, quarantine_mode="none")
+
+    assert seen_attrs[0].startswith("0081;")
+    assert seen_attrs[1].startswith("00c1;")
+    assert seen_attrs[2].startswith("0081;")
+    assert unapp["quarantine_mode"] == "unapproved" and unapp["initial_app_quarantine"] == "0081;1;Safari;"
+    assert app_ok["quarantine_mode"] == "approved" and app_ok["initial_app_quarantine"] == "00c1;1;Safari;"
+    assert clean["quarantine_mode"] == "none" and clean["initial_app_quarantine"] is None
+    assert not (tmp_path / ".verify-n").exists()
+
+    with pytest.raises(gate.GateError) as bad_mode:
+        gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "bad", token=None, quarantine_mode="bogus")
+    assert bad_mode.value.code == "invalid_quarantine_mode"
 
 
 def test_rollback_timeout_diagnostics_parse_ps_log_tail_and_quarantine(tmp_path: Path) -> None:

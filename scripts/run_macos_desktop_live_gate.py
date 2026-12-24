@@ -33,6 +33,13 @@ UPDATE_SKIPPED_REL = case_d.APP_SUPPORT_REL / "update-skipped.json"
 BOOTSTRAP_LOG_REL = case_d.APP_SUPPORT_REL / "bootstrap.log"
 RUNTIME_TREES_REL = case_d.APP_SUPPORT_REL / "runtime" / "trees.noindex"
 ROLLBACK_BACKUP_NAME = ".avibe-rollback-previous.app"
+# Diagnostic control subset for investigating macOS rollback non-restart: runs the three
+# quarantine variants of way_back_complete (none, approved 00c1, unapproved 0081) plus
+# way_back_launched_service_stopped (with manual recovery probe) inside the 35-minute job
+# budget, omitting the two already-passed refusal rows and quit_during_30s_wait until the
+# product fix lands.
+ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK = True
+POST_ROLLED_BACK_HANG_SECONDS = 90.0
 SENTINEL_FILE_REL = Path("state/macgate-sentinel.json")
 _COMP = r"(?:0|[1-9][0-9]{0,3})"
 STABLE_TAG_RE = re.compile(rf"\Av({_COMP}\.{_COMP}\.{_COMP})\Z")
@@ -381,16 +388,73 @@ def _prepare_env(case_root: Path) -> tuple[Path, Path, dict[str, str]]:
     return home, avibe_home, desktop_env
 
 
-def _extract_signed_app(spec: ReleaseSpec, dl_dir: Path, extract_root: Path, *, token: str | None) -> dict[str, Any]:
+def _extract_unquarantined_app_from_verified_dmg(dmg: Path, extract_root: Path) -> Path:
+    mount = extract_root / "mount"
+    mount.mkdir(parents=True, exist_ok=True)
+    app = extract_root / "Avibe.app"
+    intel_smoke.command(
+        "/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount, dmg
+    )
+    try:
+        intel_smoke.command("/usr/bin/ditto", mount / "Avibe.app", app, timeout=90)
+    finally:
+        base._detach_dmg(mount)
+        shutil.rmtree(mount, ignore_errors=True)
+    intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", app, timeout=90)
+    if _read_quarantine_xattr(app) is not None:
+        raise GateError("unquarantined_extract_unexpectedly_quarantined", "product_failure")
+    return app
+
+
+def _extract_signed_app(
+    spec: ReleaseSpec,
+    dl_dir: Path,
+    extract_root: Path,
+    *,
+    token: str | None,
+    quarantine_mode: str = "unapproved",
+) -> dict[str, Any]:
+    if quarantine_mode not in {"none", "approved", "unapproved"}:
+        raise GateError("invalid_quarantine_mode", "input_error", {"quarantine_mode": quarantine_mode})
     tag_dir = dl_dir / f"verify-{spec.tag}"
     tag_dir.mkdir(parents=True, exist_ok=True)
     digest = base.signed_digest_for_tag(spec.tag, intel_smoke.ARM, tag_dir, token=token)
     dmg = intel_smoke.verified_dmg(spec.tag, intel_smoke.ARM, digest, tag_dir)
     shutil.rmtree(extract_root, ignore_errors=True)
     extract_root.mkdir(parents=True)
-    app, binary, manifest = base._verify_extracted_app(dmg, spec.desktop_version, f"0081;{int(time.time()):x};Safari;", extract_root, None)
+    ts_hex = f"{int(time.time()):x}"
+    if quarantine_mode == "none":
+        verify_root = extract_root.parent / f".verify-{extract_root.name}"
+        shutil.rmtree(verify_root, ignore_errors=True)
+        verify_root.mkdir(parents=True)
+        try:
+            _, verified_binary, manifest = base._verify_extracted_app(dmg, spec.desktop_version, f"0081;{ts_hex};Safari;", verify_root, None)
+            verified_sha = base.sha256_file(verified_binary)
+            rel_binary = verified_binary.relative_to(verify_root / "Avibe.app")
+        finally:
+            shutil.rmtree(verify_root, ignore_errors=True)
+        app = _extract_unquarantined_app_from_verified_dmg(dmg, extract_root)
+        binary = app / rel_binary
+        binary_sha = base.sha256_file(binary)
+        if binary_sha != verified_sha:
+            raise GateError("unquarantined_extract_binary_sha256_mismatch", "product_failure")
+    else:
+        flag = "00c1" if quarantine_mode == "approved" else "0081"
+        app, binary, manifest = base._verify_extracted_app(dmg, spec.desktop_version, f"{flag};{ts_hex};Safari;", extract_root, None)
+        binary_sha = base.sha256_file(binary)
     rid = str(manifest["archive_sha256"])
-    return {"spec": spec, "dmg_sha256": digest, "app": app, "binary": binary, "binary_sha256": base.sha256_file(binary), "manifest": manifest, "runtime_id": rid, "slot_prefix": f"{manifest['runtime_version']}/{rid[:16]}"}
+    return {
+        "spec": spec,
+        "dmg_sha256": digest,
+        "app": app,
+        "binary": binary,
+        "binary_sha256": binary_sha,
+        "manifest": manifest,
+        "runtime_id": rid,
+        "slot_prefix": f"{manifest['runtime_version']}/{rid[:16]}",
+        "quarantine_mode": quarantine_mode,
+        "initial_app_quarantine": _read_quarantine_xattr(app),
+    }
 
 
 def _launch_and_hydrate(bundle: dict[str, Any], env: dict[str, str], case_root: Path, owned_pids: set[int], suffix: str = "") -> subprocess.Popen[bytes]:
@@ -887,10 +951,11 @@ def _run_rollback_way_back_row(
     *,
     token: str | None,
     kill_target_service: bool,
+    quarantine_mode: str = "unapproved",
 ) -> dict[str, Any]:
     prev_spec, target_spec = plan["previous"], plan["target"]
     home, avibe_home, desktop_env = _prepare_env(sub_root)
-    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
+    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token, quarantine_mode=quarantine_mode)
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     killed_target_services: set[int] = set()
     target_app_pids: set[int] = set()
@@ -903,7 +968,7 @@ def _run_rollback_way_back_row(
         if not kill_target_service:
             obstacle_path = str(plant_runtime_tree_obstacle(home, str(ref["manifest"]["runtime_version"])))
         click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
-        deadline, restored_pid, saw_target_bundle = time.monotonic() + 360.0, None, False
+        deadline, restored_pid, saw_target_bundle, rolled_back_seen_at = time.monotonic() + 360.0, None, False, None
         while time.monotonic() < deadline:
             rows = _ps_case(sub_root)
             for row in rows:
@@ -918,27 +983,32 @@ def _run_rollback_way_back_row(
                 target_app_pids.update(r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] != ps_before["app"])
             rec = _read_json(home / UPDATE_ROLLBACK_REL)
             candidate_pid = _select_restored_app_pid(rows, ps_before["app"], target_app_pids)
-            if (
+            rolled_back_on_disk = (
                 isinstance(rec, dict)
                 and rec.get("state") == "rolled_back"
                 and rec.get("from_version") == prev_spec.desktop_version
                 and rec.get("to_version") == target_spec.desktop_version
                 and rec.get("failed_starts") == 1
                 and ver_now == prev_spec.desktop_version
-                and (not _is_pid_running(ps_before["app"], proc))
-                and candidate_pid is not None
-            ):
+            )
+            if rolled_back_on_disk and rolled_back_seen_at is None:
+                rolled_back_seen_at = time.monotonic()
+            if rolled_back_on_disk and (not _is_pid_running(ps_before["app"], proc)) and candidate_pid is not None:
                 code, ready = rc8._probe_ready_status(timeout=2.0)
                 ver = intel_smoke.local_json("/api/version")
                 if code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == orig["runtime_id"] and intel_smoke.local_json("/health").get("status") == "ok" and ver.get("managed_by") == "desktop" and ver.get("current") == prev_spec.package_version:
                     restored_pid = candidate_pid
                     break
+            if rolled_back_seen_at is not None and candidate_pid is None and (time.monotonic() - rolled_back_seen_at) >= POST_ROLLED_BACK_HANG_SECONDS:
+                break
             time.sleep(0.15 if kill_target_service else 1.5)
-        else:
+        if restored_pid is None:
             bundle_ver_fail = _bundle_short_version(app_dest)
             rec_fail = _read_json(home / UPDATE_ROLLBACK_REL)
             diag = _rollback_timeout_diag(sub_root, app_dest, home)
             detail: dict[str, Any] = {
+                "quarantine_mode": quarantine_mode,
+                "initial_app_quarantine": orig["initial_app_quarantine"],
                 "bundle_version": bundle_ver_fail,
                 "record": rec_fail,
                 "target_app_pids": sorted(target_app_pids),
@@ -973,6 +1043,8 @@ def _run_rollback_way_back_row(
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
         return {
             "row": row_name,
+            "quarantine_mode": quarantine_mode,
+            "initial_app_quarantine": orig["initial_app_quarantine"],
             "saw_target_bundle": saw_target_bundle,
             "target_app_pids": sorted(target_app_pids),
             "restored_app_pid": restored_pid,
@@ -1258,12 +1330,20 @@ def run_rollback(
         "rows": rows,
     }
     row_specs: list[tuple[str, Callable[[], dict[str, Any]]]] = [
-        ("way_back_complete", lambda: _run_rollback_way_back_row("way_back_complete", plan, ref, case_root / "row-way-back", dl_dir, token=token, kill_target_service=False)),
-        ("way_back_launched_service_stopped", lambda: _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True)),
-        ("refused_database_incompatible", lambda: _run_rollback_refused_db_row(plan, ref, case_root / "row-refused-db", dl_dir, token=token)),
-        ("refused_port_occupied", lambda: _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token)),
-        ("quit_during_30s_wait", lambda: _run_rollback_quit_during_wait_row(plan, ref, case_root / "row-quit-wait", dl_dir, token=token)),
+        ("way_back_complete_no_quarantine", lambda: _run_rollback_way_back_row("way_back_complete_no_quarantine", plan, ref, case_root / "row-way-back-none", dl_dir, token=token, kill_target_service=False, quarantine_mode="none")),
+        ("way_back_complete_approved", lambda: _run_rollback_way_back_row("way_back_complete_approved", plan, ref, case_root / "row-way-back-approved", dl_dir, token=token, kill_target_service=False, quarantine_mode="approved")),
+        ("way_back_complete_unapproved", lambda: _run_rollback_way_back_row("way_back_complete_unapproved", plan, ref, case_root / "row-way-back-unapproved", dl_dir, token=token, kill_target_service=False, quarantine_mode="unapproved")),
+        ("way_back_launched_service_stopped", lambda: _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True, quarantine_mode="unapproved")),
     ]
+    if ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK:
+        summary["diagnostic_only_way_back"] = True
+        summary["omitted_rows"] = ["refused_database_incompatible", "refused_port_occupied", "quit_during_30s_wait"]
+    else:
+        row_specs.extend([
+            ("refused_database_incompatible", lambda: _run_rollback_refused_db_row(plan, ref, case_root / "row-refused-db", dl_dir, token=token)),
+            ("refused_port_occupied", lambda: _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token)),
+            ("quit_during_30s_wait", lambda: _run_rollback_quit_during_wait_row(plan, ref, case_root / "row-quit-wait", dl_dir, token=token)),
+        ])
     failed_rows: list[str] = []
     for name, fn in row_specs:
         row_started = time.monotonic()
