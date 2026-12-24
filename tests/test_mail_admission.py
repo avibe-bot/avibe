@@ -217,6 +217,45 @@ def test_closing_the_mailbox_ends_only_outstanding_letters_from_its_writer(clien
     assert client.status(accepted).state == "accepted" and client.status(other).state == "waiting"
 
 
+def test_sent_open_counts_only_live_acceptances_across_writers_in_one_seek(client, monkeypatch):
+    from tests.test_mail import _at
+
+    def send(session="ses_alice"):
+        key = client.queue(session, BOB, "bob", "", "").letter_id
+        client.finish(key)
+        return key
+
+    send()  # Still marked accepted when the relay window ends while offline.
+    _at(monkeypatch, days=14)
+    send()
+    send()
+    send("ses_carol")
+    client.queue("ses_carol", BOB, "bob", "", "not sent")
+    refused, taken, retired = send(), send(), send()
+    client.finish(refused, reason="refused")
+    binding = client.binding
+    with client.store.engine.begin() as conn:
+        value = conn.scalar(select(mail_outbox.c.receipt).filter_by(letter_id=taken))
+        conn.execute(mail_outbox.update().filter_by(letter_id=retired).values(local_instance_id="previous"))
+    client.confirm(taken, value)
+    plans = []
+
+    def inspect(conn, cursor, sql, params, *args):
+        if "mail_outbox" in sql:
+            assert "sealed" not in sql
+            plans.append([r[3] for r in cursor.connection.execute("EXPLAIN QUERY PLAN " + sql, params)])
+
+    with client.store.engine.begin() as conn:
+        mail_names.edit(conn, "close", {"bot": "alice"})
+        event.listen(conn, "before_cursor_execute", inspect)
+        boxes = mail_names.list_mailboxes(conn, binding.backend_origin, binding.local_instance_id)
+    counts = {box["bot"]: box["sent_open"] for box in boxes}
+    assert counts["alice"] == 2 and counts["carol"] == 1
+    plan, = plans
+    assert any("SEARCH mail_outbox" in step and "ix_mail_outbox_accepted" in step for step in plan), plan
+    assert not any("SCAN mail_" in step for step in plan), plan
+
+
 def test_certain_refusal_after_a_close_is_not_an_owner_block(client):
     key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
     assert client.save_seal(key, BOB, b"sealed")

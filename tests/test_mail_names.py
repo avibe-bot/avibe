@@ -30,7 +30,7 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
     path = tmp_path / "letters.sqlite"
     parent, revision = "20261223_0138", "20261224_0139"
     versions = Path(__file__).parents[1] / "storage/alembic/versions"
-    for name in ("20261224_0139_mail_names.py", "20261224_0140_mail_retry.py"):
+    for name in ("20261224_0139_mail_names.py", "20261225_0141_mail_retry.py"):
         source = (versions / name).read_text()
         assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     migrations.run_migrations(path, revision=parent)
@@ -51,7 +51,7 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
         conn.exec_driver_sql("INSERT INTO mail_outbox (letter_id,row_id,queued_at,waiting_since,state) "
                              "VALUES ('id','row','t','t','waiting')")
     engine.dispose()
-    migrations.run_migrations(path, revision="20261224_0140")
+    migrations.run_migrations(path, revision="20261225_0141")
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT sealed, sealed_at, sealed_for FROM mail_outbox").fetchone() == (None, None, None)
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
@@ -202,7 +202,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     assert call("POST", ROOT + "/open", payload={"bot": "main", "name": "desk"}).status_code == 409
     monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     assert call("GET", "/api/session").get_json()["letters"]
-    assert call("GET", ROOT).get_json()["bots"] == [{"bot": "main", "open": False, "names": []}]
+    assert call("GET", ROOT).get_json()["bots"] == [{"bot": "main", "open": False, "names": [], "sent_open": 0}]
     assert call("GET", ROOT + "/suggest?bot=main").get_json()["name"] != "main"
     events = []
     from core.runtime_work import RuntimeWorkLane, _EVENT_LANES
@@ -243,7 +243,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     again = post("add", name="desk")
     assert [n["name"] for n in again["names"] if n["writes_from"]] == ["second-2"]
     assert next(n for n in again["names"] if n["name"] == "desk")["note"] == "first"
-    assert call("GET", ROOT).get_json()["bots"] == [again]
+    assert call("GET", ROOT).get_json()["bots"] == [{**again, "sent_open": 0}]
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403

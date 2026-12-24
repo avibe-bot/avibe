@@ -57,7 +57,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
             if error := availability(context, config):
                 raise mail_names.Refused(error)
             if action == "list":
-                bots = mail_names.list_mailboxes(conn)
+                credentials = config.remote_access.vibe_cloud.runtime_credentials()
+                if not credentials:
+                    raise mail_names.Refused("not_paired")
+                bots = mail_names.list_mailboxes(conn, *credentials[:2])
                 label = instance_label(config)
                 return dict(available=True, avibe=label, bots=bots,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
