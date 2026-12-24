@@ -70,6 +70,7 @@ const designFrames = frames([
   frame('confirm-phone', '确认框 · 在这台电脑上按 · 390 宽', PHONE, { unbindConfirm: confirm(false) }),
   frame('confirm-remote', '确认框 · 从远程设备上按：电脑一律叫它的名字；多一句，这台设备会马上断开，要回到那台电脑上开启', WIDE, { ...away, unbindConfirm: confirm(true) }),
   frame('confirm-remote-phone', '确认框 · 从远程设备（iPhone App）上按 · 390 宽', PHONE, { ...away, unbindConfirm: confirm(true) }, { app: true }),
+  frame('confirm-remote-letters-phone', '确认框 · 从远程设备（iPhone App）上按、有开着的邮箱 · 390 宽', PHONE, { ...away, unbindConfirm: confirm(true, { hasOpenMailbox: true }) }, { app: true, themes: ['light', 'dark'] }),
   frame('confirm-remote-no-name', '确认框 · 从远程按、没拿到电脑的名字：说「运行 Avibe 的那台电脑」，不说「这台电脑」', WIDE, { ...away, unbindConfirm: confirm(true, { computer: undefined }) }),
   frame('confirm-no-health', '确认框 · 没有同步过健康数据：少一条', WIDE, { unbindConfirm: confirm(false, { healthConnected: false }) }),
   frame('confirm-no-date', '确认框 · 实例没给日子：说保留天数，不编日期', WIDE, { unbindConfirm: confirm(false, { releaseAt: undefined }) }),

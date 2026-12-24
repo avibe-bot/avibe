@@ -846,7 +846,9 @@ describe('useFriends', () => {
       wrapper: ({ children }: { children: ReactNode }) => (
         <InstanceAuthorizationContext.Provider
           value={{
-            authorizationState: 'current',
+            remote: false,
+            instanceKind: 'personal',
+            instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
             letters: lettersFlag,
           }}
@@ -867,7 +869,7 @@ describe('useFriends', () => {
     const heldOld = server.pauseNext('answer');
     let oldPromise!: ReturnType<typeof result.current.answerRequest>;
     act(() => {
-      oldPromise = result.current.answerRequest({ id: 'req_1', answer: 'accept' });
+      oldPromise = result.current.answerRequest({ id: 'req_1', answer: 'agree' });
     });
     await heldOld.entered;
     expect(result.current.isPending('req_1')).toBe(true);
@@ -888,7 +890,7 @@ describe('useFriends', () => {
     const heldNew = server.pauseNext('answer');
     let newPromise!: ReturnType<typeof result.current.answerRequest>;
     act(() => {
-      newPromise = result.current.answerRequest({ id: 'req_1', answer: 'decline' });
+      newPromise = result.current.answerRequest({ id: 'req_1', answer: 'dismiss' });
     });
     await heldNew.entered;
     expect(result.current.isPending('req_1')).toBe(true);
