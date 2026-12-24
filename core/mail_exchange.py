@@ -26,7 +26,7 @@ from core.inbox_events import publish_mailboxes_updated
 from core.mail_exchange_work import binding_tag, read_marker
 from core.mail_peer import Opened, PeerMailStore, Sealed, Wait
 from core.mail_pins import Binding, Peer
-from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Row
+from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from storage.agent_session_rows import reserve_write_lock
@@ -55,6 +55,7 @@ class State(str, Enum):
 
 class Outcome(str, Enum):
     ACCEPTED = "accepted"
+    TAKEN = "taken"
     REFUSED = "refused"
     NO_SUCH_BOT = "no_such_bot"
     UNREADABLE = "unreadable"
@@ -120,7 +121,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
         outcome = Outcome(status.reason if status.state == "failed" else status.state)
     except ValueError:
         outcome = Outcome.FAILED
-    if status.state == "failed" and outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED):
+    if status.state == "failed" and outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED, Outcome.TAKEN):
         outcome = Outcome.FAILED
     return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at)
 
@@ -500,7 +501,7 @@ class _Round:
                 if self.store.open_budget():
                     return  # Local capacity, keep the original lease for refill.
             else:
-                pending.rows[row.id] = Receipt(row.id, row.lease_token, result.reason)
+                pending.rows[row.id] = Receipt(row.id, row.lease_token, result.reason, result.receipt)
                 if result.arrival:
                     mail_notice.notify_arrival(self.engine, result.arrival.to_bot)
             del pending.sealed[row.id]
@@ -544,7 +545,10 @@ class _Round:
                 break
 
     def _record_note(self, note) -> None:
-        self.commit(self.store.finish, note.letter_id, reason=note.reason)
+        if isinstance(note, Returned):
+            self.commit(self.store.confirm, note.letter_id, note.receipt)
+        else:
+            self.commit(self.store.finish, note.letter_id, reason=note.reason)
 
     def _recipient(self, peer: Peer) -> custody.MailRecipient:
         return custody.MailRecipient(peer.instance_id, *peer.keys())
@@ -732,6 +736,7 @@ class _Round:
             self.commit(self.store.finish, letter_id, reason=Outcome.GIVEN_UP.value)
 
     def expire(self) -> None:
+        self.commit(self.store.expire_acceptances)
         for letter_id, _ in self.store.pending(limit=20):
             self.work("expire", self.expire_one, letter_id, item=letter_id)
         if not _future(self.exchange.cleanup_at):

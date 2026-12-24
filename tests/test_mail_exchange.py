@@ -136,6 +136,7 @@ def _round_trip(homes):
     original, = store.list_for("alice", sent=True)
     reply, = store.read_unread("alice", 1, "ses_alice")
     assert reply.body == "acknowledged" and reply.in_reply_to == original.message_id
+    assert original.outgoing.state == "taken"
     assert not homes.relay.rows and not homes.relay.notes
 
 
@@ -273,9 +274,9 @@ def test_lost_answers_and_restarts(homes, side):
     server.losses.update(notes=side, kept=side)
     for _ in range(3):
         homes.tick("One", restart=True)
-    assert homes.outcome("One", good.letter_id) == Outcome.ACCEPTED
+    assert homes.outcome("One", good.letter_id) == Outcome.TAKEN
     assert homes.outcome("One", refused.letter_id) == Outcome.REFUSED
-    assert not server.notes
+    assert not server.notes and not server.receipts
     homes.switch_off("One")
     server.losses["delete"] = side
     assert homes.tick("One") == State.RETRY
@@ -796,6 +797,8 @@ def test_no_sender_lookup_on_pull_and_first_note_wins(homes):
     homes.send()
     homes.tick("Two")
     assert server.calls["lookup"] == lookups + 2
+    # Discard this letter's positive evidence to test the order of negative notes alone.
+    server.receipts = {k: v for k, v in server.receipts.items() if v[1]["letter_id"] != sent.letter_id}
     for reason in ("expired", "key_replaced"):
         key = uid()
         server.notes[key] = ("One", dict(id=key, letter_id=sent.letter_id, reason=reason))
@@ -1444,7 +1447,7 @@ def test_off_after_pairing_change_retires_old_obligation_without_relay_call(home
     assert homes.relay.calls == calls
 
 
-def test_lost_send_then_full_then_off_is_not_a_definite_failure(homes):
+def test_lost_send_then_full_then_off_still_collects_proof(homes):
     homes.start()
     relay = homes.relay
     relay.losses["send"] = "after"
@@ -1458,7 +1461,56 @@ def test_lost_send_then_full_then_off_is_not_a_definite_failure(homes):
     homes.tick("Two")
     relay.advance()
     homes.tick("One")
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+
+
+@pytest.mark.parametrize("lost_send", [True, False])
+def test_late_receipt_clears_uncertainty_and_failure_notice_after_outage(homes, lost_send):
+    homes.start()
+    server = homes.relay
+    if lost_send:
+        server.losses["send"] = "after"
+    sent = homes.send()
+    homes.tick("Two")
+    assert len(server.receipts) == 1 and len(homes.received()) == 1
+    server.advance(14 * 86400)
+    server.losses["get"] = "before"
+    assert homes.tick("One", restart=True) == State.RETRY
+    server.advance(31)
+    server.losses["get"] = "before"
+    assert homes.tick("One") == State.RETRY
     assert homes.outcome("One", sent.letter_id) == Outcome.NOT_CONFIRMED
+    store = homes.store("One").store
+    with store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+    server.advance(6 * 86400)
+    assert store.purge(1) == 0
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN and not server.receipts
+    with store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+    assert store.purge(1) == 1
+
+
+def test_receipt_must_fit_one_letter_and_cannot_be_replayed_for_another(homes):
+    homes.start()
+    first, second = homes.send(), homes.send()
+    homes.tick("Two")
+    relay = homes.relay
+    answers = {item["letter_id"]: item for _, item, _ in relay.receipts.values()}
+    left, right = answers[first.letter_id], answers[second.letter_id]
+    assert left["receipt"] != right["receipt"]
+    left["receipt"] = right["receipt"]
+    homes.tick("One")
+    assert not relay.receipts
+    assert homes.outcome("One", first.letter_id) == Outcome.ACCEPTED
+    assert homes.outcome("One", second.letter_id) == Outcome.TAKEN
+    with homes.use("One").engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+    relay.advance(14 * 86400)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", first.letter_id) == Outcome.NOT_CONFIRMED
+    assert homes.outcome("One", second.letter_id) == Outcome.TAKEN
 
 
 def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes):

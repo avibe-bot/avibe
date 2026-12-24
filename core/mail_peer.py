@@ -47,7 +47,7 @@ class Opened:
 
 @dataclass(frozen=True)
 class Decision:
-    """Only reason crosses the service boundary. Both stored and held mean ACK."""
+    """Only the refusal or receipt crosses the relay boundary. Held means ACK with null."""
 
     action: Literal["stored", "held", "dropped", "discarded", "refused"]
     reason: Literal["unreadable", "refused"] | None = None
@@ -601,6 +601,53 @@ class PeerMailStore:
                 conn.execute(outbox.update().filter_by(**scope, letter_id=letter_id, attempted_at=dispatch.stamp).values(
                     attempted_at=None, reason=case((outbox.c.reason == "not_confirmed", mail_holds.BLOCKED),
                                                    else_=outbox.c.reason)))
+
+    def expire_acceptances(self) -> None:
+        """An empty relay queue does not establish delivery. Leave a week for late news."""
+        c = outbox.c
+        scope = asdict(self.binding)
+        now = mail._now()
+        due = select(c.letter_id, c.accepted_at).filter_by(**scope, state="accepted").where(
+            c.accepted_at <= (now - timedelta(days=14)).isoformat()).order_by(c.accepted_at).limit(64)
+        with self.store._connection() as conn:
+            if not conn.execute(due.limit(1)).first():
+                return
+        with self.store._connection(write=True) as conn:
+            rows = conn.execute(due).all()
+            if not rows:
+                return
+            for row in rows:
+                until = datetime.fromisoformat(row.accepted_at) + timedelta(days=21)
+                if until > now:
+                    conn.execute(insert(limits).values(**scope, kind="note", entry_id=row.letter_id,
+                                 expires_at=until.isoformat()).on_conflict_do_nothing())
+            mail.outbox_end(conn, c.letter_id.in_([r.letter_id for r in rows]), "not_confirmed")
+
+    def confirm(self, letter_id: str, receipt: str) -> None:
+        """Only the exact return value of a departed letter can settle it positively."""
+        if len(receipt) != 43 or not receipt.isascii():
+            return
+        with self.store._connection(write=True, durable=True) as conn:
+            scope = asdict(self.binding)
+            c = outbox.c
+            row = conn.execute(select(c.receipt, c.state, c.accepted_at, c.attempted_at).filter_by(
+                **scope, letter_id=letter_id)).first()
+            if not row or row.state == "taken" or not row.receipt or not secrets.compare_digest(row.receipt, receipt):
+                return
+            note = dict(**scope, kind="note", entry_id=letter_id)
+            if row.accepted_at:
+                until = datetime.fromisoformat(row.accepted_at) + timedelta(days=21)
+            elif row.attempted_at:
+                expiry = conn.scalar(select(limits.c.expires_at).filter_by(**note))
+                if not expiry:
+                    return
+                until = datetime.fromisoformat(expiry)
+            else:
+                return
+            if mail._now() >= until:
+                return
+            conn.execute(limits.delete().filter_by(**note))
+            mail.outbox_end(conn, c.letter_id == letter_id, None, taken=True, attempted_at=None)
 
     def finish(self, letter_id: str, *, reason: str | None = None) -> None:
         """Relay acceptance, or a terminal failure (including a later failure note)."""
