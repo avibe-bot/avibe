@@ -73,6 +73,8 @@ runtime open. Once models are configured it participates in the runtime Stop gua
 | POST `/api/models/sources/<source_id>/reset-cards/use` | `{kind, count}` → `{quota: QuotaSummary, use: {kind, outcome, reason, cleared}}` | Uses one reset card of `kind` on the Source's account (see Reset card use). Needs the Owner role: a signed-in Owner, or a caller the instance treats as its Owner by where the request comes from. The body is exactly `{kind, count}`, where `count` is the positive number of cards of that kind the page was showing; no card identifier is accepted or returned. `400 invalid_parameter` for any other body. Three refusals answer `409` with `quota`, the latest summary the server has, so the page can redraw: `reset_card_locked` while the account has a use being handled or an unknown outcome, `reset_card_count_changed` when the account now holds another number of cards of that kind than `count`, `reset_card_unavailable` when no card of that kind can be used now or its count cannot be read. No refusal uses a card. Not offered by the `vibe` CLI, an RPC operation, or any Agent or MCP tool. |
 | GET `/api/models/quota` | → `{quota: QuotaSummary}` | Rate-limit windows of every hub-held subscription Source, from the vendor's own usage report, plus each Source's API-price `value` (see Subscription quota). Served from the server cache; a Source older than five minutes is re-read before answering, bounded by a short deadline, and a Source still being read is listed in `pending`. Never starts the engine. |
 | POST `/api/models/quota/refresh` | → `{quota: QuotaSummary}` | Forced re-read. Rate-limited per Source to one vendor call every 30 seconds and suppressed while a Source cools down after a vendor 429; a suppressed Source returns its cached snapshot. The forced read also resumes each Source paused for quota or rate (`cooldown` with `quota_exhausted` or `rate_limited`, or its live deadline) unless its fresh report shows an account-wide window (5-hour, weekly, or monthly) used up; an unreadable report lifts the pause so the next request asks the vendor, while `auth_expired` and a Source still `pending` are left as they are. Clients read Sources again afterwards. |
+| GET `/api/models/balance` | → `{balance: BalanceSummary}` | What is left on each API-key Source whose host tells an ordinary key (see API-key balance). Served from the server's file; an account older than five minutes is re-read first, bounded by a short deadline, and one still being read is listed in `pending`. |
+| POST `/api/models/balance/refresh` | → `{balance: BalanceSummary}` | Forced re-read, at most one per account every 30 seconds and none while a host cools down after a 429. It lifts no pause and changes no Source. |
 | GET `/api/models/hosted-tools` | → `{hosted_tools: HostedToolsStatus}` | Models → Tools (`hosted-tools-status.schema.json`): every catalog tool with its switch (absent setting = on), its passive status from real use (`latest_ok`, current `refused[]`, per-pair `verified[]`), for a search tool the saved and effective executor order with every eligible executor candidate and its unit rates, and for `image_generate` the saved and effective default and the available image models. Memory only; nothing is probed. |
 | POST `/api/models/hosted-tools/web_fetch/services/<source_id>/retry` | `{}` → `{}` | Clears the same Source/service cooldown and generation as search for Exa (`src_exakeyless`, `exa/mcp`), or Jina's own. Member management role; no fetch is sent. Local has no whole-executor retry and returns `404 source_not_found`. |
 | POST `/api/models/hosted-tools/web_search/services/<source_id>/retry` | `{}` → `{}` | Clears the controller's `(Source, service)` cooldown, advances its generation, and leaves Source health unchanged. The Tools read is the follow-up source of truth. Member management role. |
@@ -1730,6 +1732,53 @@ when emitted.
 `to_source: null`, and reason `upstream_tiers` or `catalog_tiers`. It records that a
 successful refresh replaced a non-empty user declaration; it contains neither the old
 tiers, new tiers, nor credential material.
+
+## API-key balance
+
+A report beside the quota summary, not part of it: a forced quota read resumes paused
+Sources, and a balance never may. It covers `kind: api_key`, `supply_channel: hub` Sources.
+
+The Source's effective address decides where to ask. An official vendor host is asked only
+if its API tells an ordinary key something:
+
+| Host | Address | What it tells |
+| --- | --- | --- |
+| `api.deepseek.com` | `GET /user/balance` | The account's balance per currency |
+| `api.moonshot.cn`, `api.moonshot.ai` | `GET /v1/users/me/balance` | The account's balance, in CNY and USD |
+| `open.bigmodel.cn`, `api.z.ai` | `GET /api/monitor/usage/quota/limit` (key without `Bearer`) | A coding plan's used shares, no amounts |
+| `api.minimax.cn`, `api.minimaxi.com`, `api.minimax.io` | `GET /backend/account/token_plan/remains_percent` | A plan's used shares, no amounts |
+| `openrouter.ai` | `GET /api/v1/key` | This key's own cap and spend, not the account's credits |
+
+The two plan addresses refuse a pay-as-you-go key whose model calls work, so a refusal there
+means "tells this key nothing". Such Sources, and those of other vendors, are listed in
+`unsupported`. Any other host is asked once, without the key, what it is: sub2api refuses a
+keyless `GET /v1/usage` with 401 and the code `API_KEY_REQUIRED`; new-api and one-api state a
+`quota_per_unit` in `GET /api/status`. A host that is no known relay is asked again after
+seven days, or once Avibe knows another relay. An address whose host name is not
+ASCII is never asked: libraries disagree on the domain it names.
+
+The adapter reads the key and sends it only to the host in the credential's own stored
+address, follows no redirect, and returns parsed figures. No key, address or upstream text
+is in an error, a log line or an answer. A relay's keys are read one after another; a 429,
+a 5xx or a lost connection ends the round for that host.
+
+On new-api the key's own quota comes from `GET /api/usage/token/`, with the user's wallet when
+the key may see it. That address shares its rate limit with sign-ins (20 in 20 minutes), so a round reads at most
+ten keys, the ones asked longest ago first, and is followed by a rest of two minutes per read and ten at
+least. No forced read, new key or restart shortens the rest; until it is over, a new key reads as not
+available. one-api and older
+new-api answer the billing pair `/v1/dashboard/billing/subscription` and `/usage` instead. It
+is reported as the key's cap; where an administrator made it speak of the account, nothing in
+the answer says so.
+
+Keys on one relay that report the same balance are one entry with several `source_ids`. A
+relay names no account, so this rests on the amounts alone: when they differ, the first key
+is read once more, and every amount between its two answers counts as the same, falling,
+balance. Two wallets that hold the same sum are therefore shown once; amounts are never added.
+
+The controller reads every account once an hour while Model Hub is enabled and keeps seven
+days of amounts in `model_hub_balances.json` beside the other Model Hub state.
+`daily_fall` adds up the falls between them and leaves out rises (top-ups).
 
 ## Subscription quota
 

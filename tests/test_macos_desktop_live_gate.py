@@ -65,9 +65,13 @@ def test_workflow_security_boundaries() -> None:
     doc = yaml.safe_load(raw)
     on_block = doc.get("on", doc.get(True))
     assert set(on_block.keys()) == {"workflow_dispatch"}
-    assert set(on_block["workflow_dispatch"]["inputs"].keys()) == {"previous_tag", "target_tag"}
+    inputs = on_block["workflow_dispatch"]["inputs"]
+    assert set(inputs.keys()) == {"previous_tag", "target_tag", "run_rollback"}
+    assert inputs["run_rollback"]["type"] == "boolean"
+    assert inputs["run_rollback"]["default"] is False
     assert doc["permissions"] == {"contents": "read"}
-    assert set(doc["jobs"].keys()) == {"relaunch", "self-update"}
+    assert set(doc["jobs"].keys()) == {"relaunch", "self-update", "rollback"}
+    assert "inputs.run_rollback == true" in doc["jobs"]["rollback"]["if"]
     assert not re.search(r"\bsecrets\.[A-Za-z0-9_]", raw)
     for job in doc["jobs"].values():
         assert job["runs-on"] == "macos-26"
@@ -116,3 +120,186 @@ def test_main_persists_error_detail_on_gate_error_and_timeout(tmp_path: Path, mo
         assert gate.main() == 1
     v2 = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
     assert v2["error_detail"] == {"type": "TimeoutError", "message": "port busy"}
+
+
+def test_rollback_helpers_plant_obstacle_cleanup_stamp_and_log_match(tmp_path: Path) -> None:
+    import sqlite3
+
+    home = tmp_path / "home"
+    apps = tmp_path / "Applications"
+    app_dest = apps / "Avibe.app"
+    app_dest.mkdir(parents=True)
+
+    # Obstacle planting creates a 0-byte file at trees.noindex/<target_runtime_version> and rejects traversal.
+    obs = gate.plant_runtime_tree_obstacle(home, "3.2.15rc18")
+    assert obs.is_file() and obs.read_bytes() == b""
+    assert obs == home / gate.RUNTIME_TREES_REL / "3.2.15rc18"
+    with pytest.raises(gate.GateError) as bad_obs:
+        gate.plant_runtime_tree_obstacle(home, "../escape")
+    assert bad_obs.value.code == "invalid_runtime_version_obstacle"
+
+    # Cleanup check catches leftover backup / staging / record and passes once cleaned.
+    backup = apps / gate.ROLLBACK_BACKUP_NAME
+    backup.mkdir()
+    with pytest.raises(gate.GateError) as leftover_err:
+        gate.assert_rollback_cleanup(app_dest, home, expect_rolled_back=False, timeout=0.05)
+    assert leftover_err.value.code == "rollback_leftovers_not_cleaned"
+    backup.rmdir()
+    clean = gate.assert_rollback_cleanup(app_dest, home, expect_rolled_back=False, timeout=0.1)
+    assert clean == {"backup_exists": False, "staging_dirs": [], "record_exists": False, "record": None}
+
+    rec_path = home / gate.UPDATE_ROLLBACK_REL
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    rec_path.write_text(json.dumps({"state": "rolled_back", "from_version": "3.2.15-rc.17", "to_version": "3.2.15-rc.18"}), encoding="utf-8")
+    rolled = gate.assert_rollback_cleanup(app_dest, home, expect_rolled_back=True, timeout=0.1)
+    assert rolled["record"]["state"] == "rolled_back"
+
+    # DB incompatible stamping bumps compatibility_epoch + alembic_version on a real WAL DB
+    # and keeps vibe.sqlite byte-identical under read-only migration preflight.
+    from storage import migrations
+
+    avibe_home = tmp_path / "avibe"
+    db = avibe_home / "state/vibe.sqlite"
+    db.parent.mkdir(parents=True)
+    migrations.run_migrations(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        before_epoch = int(json.loads(conn.execute("SELECT value_json FROM state_meta WHERE key = 'compatibility_epoch'").fetchone()[0]))
+    sha = gate.stamp_incompatible_database(avibe_home)
+    assert len(sha) == 64
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("20990101_0002",)
+        assert conn.execute("SELECT value_json FROM state_meta WHERE key = 'compatibility_epoch'").fetchone() == (str(before_epoch + 10),)
+    with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
+        migrations.preflight_database(db, read_only=True)
+    assert gate.base.sha256_file(db) == sha
+    gate._assert_wal_missing_or_empty(avibe_home)
+    wal = avibe_home / "state/vibe.sqlite-wal"
+    wal.write_bytes(b"")
+    gate._assert_wal_missing_or_empty(avibe_home)
+    wal.write_bytes(b"dirty")
+    with pytest.raises(gate.GateError) as wal_err:
+        gate._assert_wal_missing_or_empty(avibe_home)
+    assert wal_err.value.code == "refused_db_nonempty_wal_after_read_only_check"
+
+    # Config port override + bootstrap log decision matching + dummy server.
+    cfg = avibe_home / "config/config.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"ui": {"setup_port": 5123}}), encoding="utf-8")
+    with gate._DummyNonAvibeServer() as dummy:
+        gate.set_config_setup_port(avibe_home, dummy.port)
+        assert json.loads(cfg.read_text(encoding="utf-8"))["ui"]["setup_port"] == dummy.port
+        conn_http = gate.HTTPConnection("127.0.0.1", dummy.port, timeout=3.0)
+        try:
+            conn_http.request("GET", "/ready")
+            resp = conn_http.getresponse()
+            assert resp.status == 200
+            assert resp.read() == b"not-avibe\n"
+        finally:
+            conn_http.close()
+
+    log_path = home / gate.BOOTSTRAP_LOG_REL
+    log_path.write_text('2026-12-24T13:00:00Z update.rollback app="3.2.15-rc.18" decision="RefusedOccupied"\n', encoding="utf-8")
+    assert gate.bootstrap_log_has_rollback_decision(home, "RefusedOccupied") is True
+    assert gate.bootstrap_log_has_rollback_decision(home, "RolledBack") is False
+
+
+def test_main_dispatches_rollback_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ev_dir = tmp_path / "ev"
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "GITHUB_REPOSITORY": gate.intel_smoke.REPO,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/master",
+        "RUNNER_TEMP": str(tmp_path),
+        "MACOS_GATE_PREVIOUS_TAG": "gh-v3.2.15rc17",
+        "MACOS_GATE_TARGET_TAG": "gh-v3.2.15rc18",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(gate.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(gate.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(sys, "argv", ["prog", "--case", "rollback", "--evidence-dir", str(ev_dir)])
+    with mock.patch.object(gate, "run_rollback", return_value={"case": "c_rollback", "rows": {}}) as run_rb:
+        assert gate.main() == 0
+    assert run_rb.call_count == 1
+    verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
+    assert verdict["status"] == "pass"
+    assert verdict["result"]["case"] == "c_rollback"
+
+
+def test_select_restored_app_pid_never_mistakes_quitting_target_app() -> None:
+    rows_quitting_target = [{"pid": 200, "role": "desktop_app", "runtime_slot": None}]
+    assert gate._select_restored_app_pid(rows_quitting_target, 100, {200}, is_pid_running=lambda pid: pid == 200) is None
+    rows_both = [
+        {"pid": 200, "role": "desktop_app", "runtime_slot": None},
+        {"pid": 300, "role": "desktop_app", "runtime_slot": None},
+    ]
+    assert gate._select_restored_app_pid(rows_both, 100, {200}, is_pid_running=lambda pid: pid == 200) is None
+    rows_restored = [{"pid": 300, "role": "desktop_app", "runtime_slot": None}]
+    assert gate._select_restored_app_pid(rows_restored, 100, {200}, is_pid_running=lambda _: False) == 300
+
+
+def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ev_dir = tmp_path / "ev"
+    ref = {"dmg_sha256": "deadbeef", "manifest": {"runtime_version": "3.2.15rc18"}}
+    flushed_snapshots: list[tuple[str, int]] = []
+    real_write = gate._write_verdict
+
+    def spy_write(evidence_dir: Path, verdict: dict[str, object]) -> str:
+        res = verdict.get("result")
+        rows = res["rows"] if isinstance(res, dict) and isinstance(res.get("rows"), dict) else {}
+        flushed_snapshots.append((str(verdict.get("status")), len(rows)))
+        return real_write(evidence_dir, verdict)
+
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "GITHUB_REPOSITORY": gate.intel_smoke.REPO,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/master",
+        "RUNNER_TEMP": str(tmp_path),
+        "MACOS_GATE_PREVIOUS_TAG": "gh-v3.2.15rc17",
+        "MACOS_GATE_TARGET_TAG": "gh-v3.2.15rc18",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(gate.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(gate.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(sys, "argv", ["prog", "--case", "rollback", "--evidence-dir", str(ev_dir)])
+
+    with (
+        mock.patch.object(gate, "_write_verdict", side_effect=spy_write),
+        mock.patch.object(gate, "_extract_signed_app", return_value=ref),
+        mock.patch.object(gate, "_run_rollback_way_back_row", side_effect=[gate.GateError("row1_boom", "product_failure"), {"row": "row2_ok"}]),
+        mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"row": "row3_ok"}),
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row", side_effect=RuntimeError("row4_boom")),
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", return_value={"row": "row5_ok"}),
+    ):
+        assert gate.main() == 1
+
+    assert flushed_snapshots == [
+        ("in_progress", 1),
+        ("in_progress", 2),
+        ("in_progress", 3),
+        ("in_progress", 4),
+        ("in_progress", 5),
+        ("fail", 5),
+    ]
+    verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
+    assert verdict["status"] == "fail"
+    assert verdict["error_code"] == "rollback_rows_failed"
+    assert verdict["error_detail"] == {"failed_rows": ["way_back_complete", "refused_port_occupied"]}
+    assert sorted(verdict["result"]["rows"].keys()) == [
+        "quit_during_30s_wait",
+        "refused_database_incompatible",
+        "refused_port_occupied",
+        "way_back_complete",
+        "way_back_launched_service_stopped",
+    ]
+    assert verdict["result"]["rows"]["way_back_complete"]["error_code"] == "row1_boom"
+    assert verdict["result"]["rows"]["refused_port_occupied"]["error_code"] == "RuntimeError"
+    assert verdict["result"]["rows"]["quit_during_30s_wait"]["status"] == "pass"

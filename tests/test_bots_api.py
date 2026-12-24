@@ -31,6 +31,7 @@ def test_only_roster_and_avatar_reads_are_open_to_instance_readers():
     from vibe.authorization import http_authorization_policy
 
     assert http_authorization_policy("GET", "/api/bots").minimum_role == "viewer"
+    assert http_authorization_policy("GET", "/api/bots/cso/card").minimum_role == "viewer"
     assert http_authorization_policy("GET", "/api/bots/cso/avatar").minimum_role == "viewer"
     assert http_authorization_policy("GET", "/api/sessions/main").minimum_role == "owner"
     for method, path in (
@@ -177,6 +178,40 @@ def test_bot_event_bridge_derives_exactly_one_real_chat_update(client, monkeypat
     ]
 
 
+def test_card_joins_dispatches_not_callbacks_and_uses_the_owned_wait_page(client, tmp_path, monkeypatch):
+    """An idle child, duplicate spawn or a callback must not inflate the current count."""
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.models import agent_runs
+    from tests.test_who import session, run
+    from vibe import internal_client
+
+    async def agents():
+        return {"body": {"agents": [{"session_id": k, "state": s} for k, s in (
+            ("one", "active"), ("one", "idle"), ("two", "idle"), ("three", "active"))]}}
+
+    monkeypatch.setattr(internal_client, "list_running_agents", agents)
+    response = client.post("/api/bots", json={"display_name": "Set", "handle": "set"}, headers=csrf_headers(client))
+    sid = response.get_json()["bot"]["session_id"]
+    store = SQLiteBackgroundTaskStore()
+    try:
+        with store.engine.begin() as conn:
+            for child in ("one", "two", "three"):
+                session(conn, child)
+            for i, target in enumerate(("one", "two", "one", "three")):
+                run(conn, f"run{i}", target, "agent", "completed", sid)
+            conn.execute(agent_runs.update().where(agent_runs.c.id == "run3").values(source_kind="callback"))
+        for i in range(5):
+            store.upsert_watch(dict(id=f"w{i}", enabled=True, mode="forever", session_id=sid if i < 4 else "one",
+                                    created_at="2026-01-01", updated_at="2026-01-02"))
+    finally:
+        store.close()
+    card = client.get("/api/bots/set/card").get_json()["card"]
+    assert card["directory"] == str(tmp_path / "bots" / "set")
+    assert card["when"] is None and card["running_count"] == 1
+    assert card["wait_count"] == 4
+    assert [w["id"] for w in card["waits"]] == ["w0", "w1", "w2"]
+
+
 def test_the_bot_lifecycle_over_http(client, tmp_path):
     listed = client.get("/api/bots")
     assert listed.status_code == 200, listed.get_json()
@@ -192,6 +227,8 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
         "agent_name": "main",
         "hide_details": True,
         "last_user_message_at": None,
+        "line": None, "line_set_at": None, "last_turn_failed": False, "last_turn_error": None,
+        "rooms": {"groups": 0, "direct": 0},
     }
     assert main == expected_main
     assert listed.content == json.dumps(

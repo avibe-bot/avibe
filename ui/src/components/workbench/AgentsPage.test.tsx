@@ -12,13 +12,18 @@ import type { VibeAgentBrief, WorkbenchEventHandlers, WorkbenchProject } from '.
 import type { InstanceCapabilities, InstanceRole } from '../../lib/sessionInfo';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
+import { invalidateEffortMenus } from '../../lib/modelLabelMemory';
 import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { modelsApi } from '../settings/models/modelsApi';
 import type { AgentSupply } from '../settings/models/types';
 import { AgentsPage } from './AgentsPage';
 
 // The Add model dialog loads on demand (lib/useAddModelDialog); have its code here before a case opens it.
-beforeAll(async () => { await import('../settings/models/AddModelsDialog'); });
+// cmdk scrolls its highlighted row into view; jsdom implements no scrolling.
+beforeAll(async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  await import('../settings/models/AddModelsDialog');
+});
 
 type FakeApi = {
   listVibeAgents: ReturnType<typeof vi.fn>;
@@ -139,6 +144,19 @@ function shown(text: string): HTMLElement {
 
 const findShown = (text: string) => waitFor(() => shown(text));
 
+// AgentDetailPanel loads its backend model catalog in a passive useEffect;
+// until that read settles, `[data-effort-field]` renders the disabled fallback
+// ladder and `modelCatalogReads` is still 0. Wait for the read and its commit
+// before asserting catalog-derived effort/model UI or counting subsequent reads.
+const waitForModelCatalogReady = () => waitFor(() => {
+  expect(modelCatalogReads).toBeGreaterThan(0);
+  const effortField = document.querySelector('[data-effort-field]');
+  if (effortField) {
+    const buttons = within(effortField as HTMLElement).queryAllByRole('button') as HTMLButtonElement[];
+    expect(buttons.every((button) => !button.disabled)).toBe(true);
+  }
+});
+
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -232,6 +250,7 @@ afterEach(() => {
   handlers = null;
   showToast.mockReset();
   modelCatalog = { models: [] };
+  invalidateEffortMenus();
   modelCatalogReads = 0;
   deferModelReads = false;
   pendingModelReads.length = 0;
@@ -1634,6 +1653,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).toContain('bg-mint-soft');
 
     fireEvent.click(screen.getByRole('combobox'));
@@ -1677,6 +1697,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     const view = render(page(true));
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     const reads = modelCatalogReads;
 
     // Settings covers the page and uncovers it: the Model Hub may have edited the
@@ -1686,8 +1707,6 @@ describe('AgentsPage reconnect reconciliation', () => {
     view.rerender(page(true));
     expect(modelCatalogReads).toBe(reads + 1);
 
-    // cmdk scrolls its highlighted row into view; jsdom implements no scrolling.
-    Element.prototype.scrollIntoView = vi.fn();
     // Neither a model nor an effort read before the visit can be picked meanwhile.
     expect((screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole('combobox'));
@@ -1728,6 +1747,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.queryByText('agents.detail.effort')).toBeNull();
 
     fireEvent.click(screen.getByRole('combobox'));
@@ -1754,6 +1774,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     // Named as the page names it anywhere else, not as the raw token.
     expect(screen.getByText('chat.picker.effortOptions.none').getAttribute('title')).toBe('chat.picker.effortRefused');
     expect(screen.queryByText('none', { exact: true })).toBeNull();
@@ -1776,6 +1797,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     fireEvent.click(screen.getByRole('combobox'));
     fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: 'reasoning-model' } });
     fireEvent.click(screen.getByText('Use "reasoning-model"'));
@@ -1804,6 +1826,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('initial note')).toBeTruthy());
+    await waitForModelCatalogReady();
     // Both detail segmented control and list row summary display canonical `high`; no duplicate or refusal.
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }).className).toContain('bg-mint-soft');
     expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
@@ -1835,6 +1858,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('refused note')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.getByText('gemini-4-carbon · xhigh')).toBeTruthy();
     expect(screen.getByText('chat.picker.effortOptions.xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
     expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
@@ -1878,6 +1902,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('round-trip note')).toBeTruthy());
+    await waitForModelCatalogReady();
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }).className).toContain('bg-mint-soft');
     expect(screen.getByText('gpt-6-astra · xhigh')).toBeTruthy();
 
@@ -1918,6 +1943,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
 
     // Another session's turn records that every hop refuses `xhigh`.
     modelCatalog = {
@@ -1948,6 +1974,7 @@ describe('AgentsPage reconnect reconciliation', () => {
       );
       renderPage(api, { canManageAgents: true });
       const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+      await waitForModelCatalogReady();
       const reads = modelCatalogReads;
       deferModelReads = true;
 
@@ -1990,6 +2017,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     deferModelReads = true;
     await user.click(high);
     await user.click(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }));
@@ -2013,6 +2041,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
 
     // Another session's turn records that every hop refuses `xhigh`; the re-read is still out.
     modelCatalog = {
@@ -2047,6 +2076,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), vi.fn().mockResolvedValue(fullAgent(initial, 'prompt')));
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
     const field = () => document.querySelector('[data-effort-field]') as HTMLElement;
 
     // A refresh whose Hub read failed answers with the native ladder, which offers `xhigh`.
@@ -2086,6 +2116,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     const field = document.querySelector('[data-effort-field]') as HTMLElement;
     deferModelReads = true;
     modelCatalog = {
@@ -2134,6 +2165,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     // The native fallback does not know about high, but an unread Hub cannot
     // revoke what its last accepted answer offered.
     modelCatalog = {
@@ -2162,6 +2194,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), vi.fn().mockResolvedValue(fullAgent(initial, 'prompt')));
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
     const field = document.querySelector('[data-effort-field]') as HTMLElement;
     const medium = screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true });
     const high = screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
@@ -2193,6 +2226,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     deferModelReads = true;
     fireEvent.pointerEnter(high);
     fireEvent.click(high);
@@ -2231,6 +2265,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     const high = await screen.findByRole('button', { name: 'chat.picker.effortOptions.high', exact: true });
+    await waitForModelCatalogReady();
     deferModelReads = true;
     fireEvent.pointerEnter(high);
     fireEvent.click(high);
@@ -2262,6 +2297,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     const view = render(page(true));
     await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeTruthy());
+    await waitForModelCatalogReady();
 
     // A refresh goes out with the old menu, then Settings covers the page while a
     // turn elsewhere records that every hop refuses `xhigh`.
@@ -2312,6 +2348,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     );
     renderPage(api, { canManageAgents: true });
     await waitFor(() => expect(screen.getByRole('combobox').textContent).toContain('gemini-3.8-flash-high'));
+    await waitForModelCatalogReady();
 
     // The engine drops gemini-3.8-flash-high (routeable=false) while the page stays open.
     modelCatalog = {
@@ -2348,6 +2385,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     fireEvent.click(screen.getByRole('combobox'));
     fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: 'reasoning-model' } });
     fireEvent.click(screen.getByText('Use "reasoning-model"'));
@@ -2374,6 +2412,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     ), { canManageAgents: true });
 
     const description = await findShown('description');
+    await waitForModelCatalogReady();
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.none' }).className).toContain('bg-mint-soft');
     expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).not.toContain('bg-mint-soft');
     expect(updateVibeAgent).not.toHaveBeenCalled();
@@ -2401,6 +2440,7 @@ describe('AgentsPage reconnect reconciliation', () => {
     renderPage(api, { canManageAgents: true });
 
     await waitFor(() => expect(shown('description')).toBeTruthy());
+    await waitForModelCatalogReady();
     if (field === 'model') {
       fireEvent.click(screen.getByRole('combobox'));
       fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: 'new-model' } });

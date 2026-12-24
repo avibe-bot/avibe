@@ -22,6 +22,7 @@ from config.v2_config import (
     DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
     DEFAULT_AGENT_PROGRESS_STYLE,
     MODEL_HUB_NATIVE_BACKENDS,
+    enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
 from modules.im.multi import MultiIMClient
@@ -620,15 +621,8 @@ class Controller:
         return platforms
 
     def _enabled_agent_backends(self) -> list[str]:
-        result: list[str] = []
-        agent_config = getattr(self.config, "agents", None)
-        if agent_config is None:
-            return [key for key in getattr(self.agent_service, "agents", {}) if not configured_id(key)] or [DEFAULT_AGENT_BACKEND]
-        for backend in AGENT_BACKENDS:
-            cfg = getattr(agent_config, backend, None)
-            if bool(getattr(cfg, "enabled", False)):
-                result.append(backend)
-        return result
+        # Claude stays registered even when its saved switch is off.
+        return enabled_agent_backends(self.config)
 
     def _builtin_agent_models(self) -> list[tuple[str, str]]:
         """The models the built-in native Agents run, by backend name: claude, codex, opencode."""
@@ -1685,6 +1679,12 @@ class Controller:
                 e,
                 exc_info=True,
             )
+        try:
+            start_balances = getattr(getattr(self, "model_hub_service", None), "start_balance_readings", None)
+            if callable(start_balances):
+                start_balances()
+        except Exception as e:
+            logger.error("Failed to start Model Hub balance readings: %s", e, exc_info=True)
 
         try:
             # Off the readiness path: on a first start the seed may wait for a

@@ -306,6 +306,7 @@ const holdFaceClass = (held: HeldBot) => {
   switch (held.phase) {
     case 'pressing':
       return held.pointer === 'touch' && held.progress > 0 ? 'scale-95' : undefined;
+    case 'starting':
     case 'listening':
     case 'recording':
       return held.over && held.over !== 'home' ? 'opacity-70 ring-2 ring-border-strong' : 'shadow-glow-md-mint ring-2 ring-mint';

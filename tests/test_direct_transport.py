@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from tests.process_helpers import process_exited
 from vibe import direct_transport
 from vibe.direct_ingress import DirectIngress
 from vibe.direct_rendezvous import DirectEndpoint, DirectRendezvous
@@ -877,15 +878,38 @@ asyncio.run(main())
         child = psutil.Process(next(item["pid"] for item in _events(events) if item["kind"] == "start"))
         parent.kill()
         await asyncio.wait_for(parent.wait(), 3)
-        await _wait_until(lambda: not child.is_running() or child.status() == psutil.STATUS_ZOMBIE)
+        await _wait_until(lambda: process_exited(child))
     finally:
         if parent.returncode is None:
             parent.kill()
             await parent.wait()
         if child is not None:
             with contextlib.suppress(psutil.NoSuchProcess):
-                if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                if not process_exited(child):
                     child.kill()  # Only this test's captured PID/creation identity.
+
+
+def test_process_exited_handles_no_such_process_between_is_running_and_status():
+    """Exiting between is_running() and status() means the process is already gone."""
+
+    class FakeProcess:
+        def __init__(self, *, running: bool, status: str | Exception) -> None:
+            self._running = running
+            self._status = status
+
+        def is_running(self) -> bool:
+            return self._running
+
+        def status(self) -> str:
+            if isinstance(self._status, Exception):
+                raise self._status
+            return self._status
+
+    assert process_exited(FakeProcess(running=True, status=psutil.NoSuchProcess(pid=424242))) is True
+    assert process_exited(FakeProcess(running=True, status=psutil.STATUS_ZOMBIE)) is True
+    assert process_exited(FakeProcess(running=True, status=psutil.STATUS_DEAD)) is True
+    assert process_exited(FakeProcess(running=False, status=psutil.STATUS_RUNNING)) is True
+    assert process_exited(FakeProcess(running=True, status=psutil.STATUS_RUNNING)) is False
 
 
 def _process_gone(pid: int) -> bool:

@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from config.v2_config import V2Config
-from core import mail, mail_exchange, mail_peer, mail_relay
+from core import mail, mail_exchange, mail_exchange_work, mail_failures, mail_peer, mail_relay
 from core.mail import Address, MailStore
 from core.mail_exchange import MailExchange, Outcome, State
 from core.mail_exchange_work import ExchangeWork
@@ -47,6 +47,8 @@ class Homes:
         else:
             monkeypatch.setattr(custody, "_call", self.pipes)
         monkeypatch.setattr(mail, "_now", lambda: self.relay.now)
+        self.elapsed = 0
+        monkeypatch.setattr(mail_exchange, "suspend_elapsed", lambda: self.elapsed)
         self.services = {}
         for name in ("One", "Two"):
             self.use(name)
@@ -81,6 +83,7 @@ class Homes:
         service = self.use(name)
         if restart:
             service = self.services[name] = MailExchange(service.engine)
+        self.elapsed += 5  # Each explicit exchange turn is a separate poll window.
         service.tick(wake=True)
         return service.state
 
@@ -520,8 +523,28 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
     assert sent.outcome == (Outcome.GIVEN_UP if failure == "deadline" else Outcome.WAITING)
     assert server.calls["send"] == int(failure in ("key_changed", "unavailable", "broken"))
     possible = failure in ("broken", "unavailable")
-    assert bool(store.status(sent.letter_id).attempted_at) == possible
+    assert bool(sent.attempted_at) == possible
+    assert sent.attempted_at == store.status(sent.letter_id).attempted_at
     assert bool(store.last_note_source()) == possible
+
+
+@pytest.mark.parametrize("reply", [False, True])
+def test_waiting_command_result_carries_the_same_uncertainty_as_the_receipt(homes, reply):
+    from core.handlers.mail import _deliver_remote
+
+    homes.start()
+    if reply:
+        homes.send()
+        homes.tick("Two")
+        parent, = homes.received()
+        name, session, target, previous = "Two", "ses_bob", None, parent.id
+    else:
+        name, session, target, previous = "One", "ses_alice", Address("bob", "two"), None
+    homes.relay.losses["send"] = "after"
+    answer = _deliver_remote(homes.use(name), session, target, "", "subject", "body", previous, "reply" if reply else "send")
+    assert answer["outcome"] == "waiting" and answer["attempted_at"] == homes.relay.now.isoformat()
+    letter, = homes.store(name).store.list_for(session.removeprefix("ses_"), sent=True)
+    assert letter.id == answer["id"] and letter.outgoing.attempted_at == answer["attempted_at"]
 
 
 def test_refusal_after_rate_limit_is_definitive(homes):
@@ -618,8 +641,38 @@ def test_terminal_send_reasons(homes, code, outcome):
     homes.relay.override["send"] = (404 if code == "no_mailbox" else 409), {"error": code}
     result = homes.send()
     assert result.outcome == outcome and result.letter_id
+    with homes.use("One").engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 0  # The send result already told this Bot.
     homes.tick("One")
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
+@pytest.mark.parametrize("change, status, error", [("stop", 429, "rate_limited"), ("off", 429, "rate_limited"),
+                                                   ("stop", 404, "not_found")])
+def test_refusal_rolls_back_reservation_even_after_admission_closes(homes, monkeypatch, change, status, error):
+    homes.start()
+    server = homes.relay
+    server.override["send"] = status, {"error": error}
+    dispatch = server.dispatch
+
+    def close_after_reply(caller, action, body):
+        answer = dispatch(caller, action, body)
+        if action == "send":
+            if change == "stop":
+                homes.services["One"].stop.set()
+            else:
+                homes.switch_off("One")
+        return answer
+
+    monkeypatch.setattr(server, "dispatch", close_after_reply)
+    sent = homes.send()
+    assert sent.outcome == Outcome.WAITING and sent.letter_id and server.calls["send"] == 1
+    assert sent.attempted_at is None
+    with homes.services["One"].engine.connect() as conn:
+        box, limits = models.mail_outbox, models.mail_open_limits
+        row = conn.execute(box.select().filter_by(letter_id=sent.letter_id)).one()
+        assert row.attempted_at is None
+        assert not conn.execute(limits.select().filter_by(kind="note", entry_id=sent.letter_id)).first()
 
 
 def test_retry_by_identity_not_reallocated_name(homes):
@@ -711,7 +764,8 @@ def test_stop_interrupts_a_one_byte_per_second_pull_and_replays(homes, monkeypat
     service = homes.use("Two")
     work = ExchangeWork(service.engine, None)
     work.service = service
-    homes.relay.advance(33)  # Beyond even the longest jittered poll.
+    homes.relay.advance(33)
+    homes.elapsed += 33
     started, done = threading.Event(), threading.Event()
     reader, writer = socket.socketpair()
     original = Connection.request
@@ -809,6 +863,215 @@ def test_submission_can_run_between_two_opens(homes):
     assert homes.pipes.calls["open"] == 2
 
 
+@pytest.mark.parametrize("remote,advertised,period", [(False, 300, 30), (True, 30, 30), (True, 300, 300)])
+def test_poll_clock_and_remote_access_stop(homes, remote, advertised, period):
+    from vibe import remote_access
+
+    homes.relay.poll_after_seconds = advertised
+    path = remote_access._connector_requested_path()
+    if remote:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    service = homes.use("Two")
+    service.tick()
+    for seconds, pulls in [(period - 1, 1), (1, 2)]:
+        homes.elapsed += seconds
+        homes.relay.advance(seconds)
+        service.tick()
+        assert homes.relay.calls["pull"] == pulls
+    path.unlink(missing_ok=True)
+    homes.elapsed += 30
+    homes.relay.advance(30)
+    service.tick()
+    assert homes.relay.calls["pull"] == 3
+
+
+def test_remote_poll_drains_pages_without_another_ring(homes, monkeypatch):
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    homes.relay.poll_after_seconds = 300
+    homes.relay.pull_cap = 1
+    homes.start()
+    for _ in range(3):
+        assert homes.send().outcome == Outcome.ACCEPTED
+    service = homes.use("Two")
+    homes.relay.calls.clear()
+    for elapsed, pulls in [(5, 1), (4, 1), (1, 2), (5, 3), (5, 4), (299, 4), (1, 5)]:
+        homes.relay.advance(elapsed)
+        homes.elapsed += elapsed
+        service.tick(wake=not homes.relay.calls["pull"])
+        assert homes.relay.calls["pull"] == pulls
+        assert len(homes.received()) == min(3, pulls)
+    assert not homes.relay.rows
+
+
+def test_late_worker_samples_are_not_resume_events(homes, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    homes.relay.poll_after_seconds = 300
+    monkeypatch.setattr(mail_exchange_work, "time", SimpleNamespace(monotonic=lambda: homes.elapsed))
+    monkeypatch.setattr(mail_exchange_work, "_links", lambda: None)
+    work = ExchangeWork(homes.use("One").engine, None)
+    work._tick()
+    for _ in range(7):
+        homes.elapsed += 9  # A three-second sample, six seconds late.
+        homes.relay.advance(9)
+        work._tick()
+    assert homes.relay.calls["pull"] == 1
+    homes.elapsed += 30  # Both clocks run during a container pause.
+    homes.relay.advance(30)
+    work._tick()
+    assert homes.relay.calls["pull"] == 2
+
+
+def test_link_return_ignores_loopback_and_link_local(monkeypatch):
+    from types import SimpleNamespace
+    import psutil
+
+    def addr(value):
+        return SimpleNamespace(family=socket.AF_INET6 if ":" in value else socket.AF_INET, address=value)
+
+    stats = {"up": SimpleNamespace(isup=True), "down": SimpleNamespace(isup=False)}
+    links = {"up": [addr(a) for a in ("127.0.0.2", "::1", "169.254.5.6", "fe80::2%up", "192.0.2.1", "2001:db8::1")],
+             "down": [addr("192.0.2.2")]}
+    monkeypatch.setattr(psutil, "net_if_stats", lambda: stats)
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: links)
+    assert mail_exchange_work._links() == {("up", "192.0.2.1"), ("up", "2001:db8::1")}
+
+
+def test_ring_during_pull_and_busy_lane_keeps_one_trailing_poll(homes, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    work = ExchangeWork(homes.use("One").engine, Mock())
+    monkeypatch.setattr(mail_exchange_work, "time", SimpleNamespace(monotonic=lambda: homes.elapsed))
+    monkeypatch.setattr(mail_exchange_work, "_links", lambda: None)
+    homes.relay.after["pull"] = work.wake
+    work._tick()
+    work.supervisor.notify.assert_called_once_with(RuntimeWorkLane.MAIL_EXCHANGE)
+    homes.elapsed = 1
+    with monkeypatch.context() as locked:
+        locked.setattr(mail_exchange, "MigrationFileLock", Mock(side_effect=mail_exchange.MigrationLockTimeout()))
+        work._tick()
+    homes.elapsed = 2
+    work._tick()
+    homes.elapsed = 5
+    work._tick()
+    assert homes.relay.calls["pull"] == 2
+    for i in range(1, 6):
+        homes.elapsed += 1
+        work.wake()
+        work._tick()
+        assert homes.relay.calls["pull"] == 2 + (i == 5)
+    work.stop()
+    work.wake()
+    assert work._tick() is None
+    assert homes.relay.calls["pull"] == 3
+
+
+def test_sleep_and_link_return_prompt_poll_without_resetting_pauses(homes, monkeypatch):
+    from types import SimpleNamespace
+
+    awake = 0
+    links = frozenset({"a"})
+    monkeypatch.setattr(mail_exchange_work, "time", SimpleNamespace(monotonic=lambda: awake))
+    monkeypatch.setattr(mail_exchange_work, "_links", lambda: links)
+    work = ExchangeWork(homes.use("One").engine, None)
+    work._tick()
+    for i in range(2):
+        homes.elapsed += 3
+        awake += 3
+        work._tick()
+    assert homes.relay.calls["pull"] == 1
+    homes.elapsed += 2  # macOS: the loop clock did not advance during sleep.
+    work._tick()
+    assert homes.relay.calls["pull"] == 2
+    for links in (frozenset(), frozenset({"a"})):
+        homes.elapsed += 3
+        awake += 3
+        work._tick()
+        assert homes.relay.calls["pull"] == 2 + bool(links)
+    service = work.service
+    until = mail_exchange._now() + 900
+    service._pause(State.REBIND)
+    service.delays["pull", ""] = mail_exchange._Delay(until, 4)
+    service.delays["notes", ""] = mail_exchange._Delay(until, 1, network=True)
+    service.limits["notes"] = until
+    homes.elapsed += 10
+    service.tick(wake=True)
+    assert (service.retry_at, service.failures, service.state) == (until, 1, State.REBIND)
+    assert ("notes", "") in service.delays
+    links = frozenset({"b"})
+    work._tick()
+    assert (service.retry_at, service.failures, service.state) == (until, 1, State.REBIND)
+    assert service.delays == {("pull", ""): mail_exchange._Delay(until, 4)} and service.limits["notes"] == until
+    assert homes.relay.calls["pull"] == 3
+
+
+def test_resume_before_wifi_waits_for_news_then_link_return_polls_immediately(homes, monkeypatch):
+    from unittest.mock import Mock
+
+    links = frozenset({"a"})
+    monkeypatch.setattr(mail_exchange_work, "_links", lambda: links)
+    work = ExchangeWork(homes.use("One").engine, Mock())
+    work._tick()
+    server = homes.relay
+    order = []
+    server.after.update(self=lambda: order.append("news"), pull=lambda: order.append("pull"))
+    monkeypatch.setattr(PeerMailStore, "expire_holds", lambda store: order.append("expiry"))
+    links = frozenset()
+    homes.elapsed += 3601
+    server.advance(3601)
+    server.losses["self"] = "before"
+    work._tick()
+    assert not order and work.service.retry_at > mail_exchange._now()
+    work.wake()  # A ring cannot lift even a network-only pause.
+    work._tick()
+    assert not order and server.calls["self"] == 2
+    links = frozenset({"a"})
+    homes.elapsed += 2
+    server.advance(2)
+    work._tick()
+    assert order == ["news", "pull", "expiry"]
+    work._tick()
+    assert server.calls["pull"] == 2 and work.service.state == State.READY
+
+
+def test_expiry_cannot_shadow_absent_or_pass_a_submit_yield(homes, monkeypatch):
+    from unittest.mock import Mock
+
+    expired = Mock(side_effect=mail_exchange._Pause(State.RETRY))
+    monkeypatch.setattr(mail_exchange._Round, "expire", expired)
+    homes.relay.override["get"] = 404, b"not deployed"
+    assert homes.tick("One") == State.ABSENT
+    expired.assert_called_once()
+    homes.relay.override.clear()
+    assert homes.tick("One", restart=True) == State.ABSENT
+    assert homes.relay.calls["get"] == 1
+    expired.reset_mock()
+    homes.use("Two").submitting.set()
+    assert homes.tick("Two") == State.READY
+    expired.assert_not_called()
+
+
+def test_resume_reconciles_and_collects_before_expiry(homes, monkeypatch):
+    homes.start()
+    homes.send()
+    homes.relay.advance(3601)
+    order = []
+    for action in ("self", "notes", "pull"):
+        homes.relay.after[action] = lambda name=action: order.append(name)
+    expire = PeerMailStore.expire_holds
+
+    def observe(store):
+        order.append("expiry")
+        return expire(store)
+
+    monkeypatch.setattr(PeerMailStore, "expire_holds", observe)
+    assert homes.tick("One") == State.READY
+    assert order == ["self", "notes", "pull", "expiry"]
+
+
 def test_idle_and_note_poll_intervals(homes):
     homes.start()
     server = homes.relay
@@ -822,13 +1085,13 @@ def test_idle_and_note_poll_intervals(homes):
     assert server.calls["notes"] == 2
     server.advance(600)
     homes.tick("One")
-    assert server.calls["notes"] == 2
+    assert server.calls["notes"] == 3
     server.advance(300)
     homes.tick("One")
-    assert server.calls["notes"] == 3
+    assert server.calls["notes"] == 4
     server.advance(21 * 86400)
     homes.tick("One")
-    assert server.calls["notes"] == 3
+    assert server.calls["notes"] == 4
 
 
 def test_validation_precedes_even_first_registration_and_helper(homes, monkeypatch):
@@ -1023,19 +1286,29 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
     server.advance(86401)
     server.losses["get"] = "before"
     assert homes.tick("One", restart=True) == State.RETRY
+    assert homes.outcome("One", pending.letter_id) == Outcome.WAITING
+    server.advance(30)
+    server.losses["get"] = "before"
+    assert homes.tick("One") == State.RETRY
     service = homes.use("One")
     assert homes.outcome("One", pending.letter_id) == Outcome.NOT_CONFIRMED
+    with service.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
     homes.tick("Two")
     assert server.notes
     assert MailStore(service.engine).purge(1) == 0
     homes.tick("One", restart=True)
     service = homes.use("One")
     assert not server.notes and homes.outcome("One", pending.letter_id) == Outcome.NO_SUCH_BOT
+    with service.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
     polls = server.calls["notes"]
     server.advance(901)
     homes.tick("One")
     assert server.calls["notes"] == polls
     assert MailStore(service.engine).purge(1) == 1
+    with service.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
 
 
 def test_approved_outbox_gets_full_deadline(homes):

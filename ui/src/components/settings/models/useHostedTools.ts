@@ -7,6 +7,8 @@ import { apiFailure, modelsApi } from './modelsApi';
 import { beginRegionRead, foldRegionRead, loadingRegion, readRegion, readyRegion, settleRegionRead, type RegionRead } from './regionRead';
 import type { HostedToolClear, HostedToolName, HostedToolPut, HostedToolsStatus } from './types';
 
+const LOADING_HOSTED_TOOLS = loadingRegion<HostedToolsStatus>();
+
 /**
  * The hosted-tools read, shared by Tools, Sources activation, and Source detail.
  *
@@ -41,7 +43,10 @@ export function useHostedTools(active: boolean, revision: string | null = null, 
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
-  const [read, setRead] = React.useState<RegionRead<HostedToolsStatus>>(loadingRegion);
+  const [readState, setReadState] = React.useState<{
+    revision: string | null;
+    read: RegionRead<HostedToolsStatus>;
+  }>(() => ({ revision, read: LOADING_HOSTED_TOOLS }));
   const [pending, setPending] = React.useState<ReadonlySet<HostedToolName>>(() => new Set());
   const order = React.useRef({ reads: 0, writes: 0, rereadAfterWrites: false });
   const writeQueue = React.useRef<Promise<void>>(Promise.resolve());
@@ -65,26 +70,42 @@ export function useHostedTools(active: boolean, revision: string | null = null, 
     publish();
   }, [publish]);
 
+  // `revision` is the open Source's identity. Evidence follows it, so a new one
+  // never shows the old one's records — neither on the render `revision` flips
+  // (before effects run, when synchronous portals mount) nor if its read fails.
+  const shownRevision = React.useRef(revision);
+
   /** Read the status. `forget` drops what is shown first: it belonged to another Source identity. */
   const refresh = React.useCallback(async ({ forget = false }: { forget?: boolean } = {}) => {
     const clock = order.current;
-    if (forget) setRead(loadingRegion);
+    const targetRevision = shownRevision.current;
+    if (forget) setReadState({ revision: targetRevision, read: LOADING_HOSTED_TOOLS });
     if (queuedWrites() > 0) {
       clock.rereadAfterWrites = true;
       return;
     }
     const readId = ++clock.reads;
     const writesAtStart = clock.writes;
-    if (!forget) setRead(beginRegionRead);
+    if (!forget) {
+      setReadState((previous) => ({
+        revision: targetRevision,
+        read: previous.revision === targetRevision ? beginRegionRead(previous.read) : LOADING_HOSTED_TOOLS,
+      }));
+    }
     const incoming = await readRegion(() => modelsApi.getHostedTools());
-    if (!alive.current || readId !== clock.reads || writesAtStart !== clock.writes) return;
-    setRead((previous) => settleRegionRead(previous, incoming));
+    if (
+      !alive.current
+      || readId !== clock.reads
+      || writesAtStart !== clock.writes
+      || shownRevision.current !== targetRevision
+    ) return;
+    setReadState((previous) => ({
+      revision: targetRevision,
+      read: previous.revision === targetRevision ? settleRegionRead(previous.read, incoming) : incoming,
+    }));
     if (incoming.kind === 'ready') covered();
   }, [covered]);
 
-  // `revision` is the open Source's identity. Evidence follows it, so a new one
-  // never shows the old one's records, even if its own read fails.
-  const shownRevision = React.useRef(revision);
   React.useEffect(() => {
     if (!active) return;
     const forget = shownRevision.current !== revision;
@@ -108,7 +129,7 @@ export function useHostedTools(active: boolean, revision: string | null = null, 
         const status = await send();
         if (!alive.current) return;
         if (shownRevision.current === revisionAtStart) {
-          setRead(readyRegion(status));
+          setReadState({ revision: revisionAtStart, read: readyRegion(status) });
           covered();
         } else {
           clock.rereadAfterWrites = true;
@@ -158,6 +179,7 @@ export function useHostedTools(active: boolean, revision: string | null = null, 
     [write],
   );
 
+  const read = active && readState.revision !== revision ? LOADING_HOSTED_TOOLS : readState.read;
   const held = React.useMemo<ReadonlySet<HostedToolName>>(() => foldRegionRead(read, {
     loading: () => pending,
     ready: () => pending,
