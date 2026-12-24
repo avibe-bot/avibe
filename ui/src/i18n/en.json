@@ -1184,6 +1184,8 @@
     "browserExtensionDecisionChanged": "The browser access setting changed. Refresh this page, then try again.",
     "browserExtensionSettingUnavailable": "The browser access setting is temporarily unavailable. Try again.",
     "browserExtensionPairingChanged": "Browser access is paused because the pairing changed. Turn it off before enabling it for the new pairing.",
+    "browserExtensionPublicationPairingRequired": "Avibe can’t update this instance’s browser connection addresses. Pair this instance again under Remote access to resume updates.",
+    "browserExtensionPublicationPairingVerifying": "Avibe is checking the new pairing before updating browser connection addresses.",
     "browserExtensionPaused": "Browser access is paused while Remote access is unavailable.",
     "browserExtensionUnpaired": "Pair this instance to use browser access. You can turn off the saved setting now.",
     "browserExtensionPairingUnavailable": "Browser access needs an active pairing. Check Remote access, then try again.",
@@ -3799,6 +3801,16 @@
         "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",
         "loadFailed": "Could not load restore points setting. Try again.",
         "saveFailed": "Couldn't save restore points setting. Try again."
+      },
+      "topicList": {
+        "title": "Topics",
+        "summary": "Experimental: sessions and projects in one list.",
+        "use": "Use Topics",
+        "description": "Turning it off brings back the previous interface. Everything is kept.",
+        "badgeOn": "On",
+        "badgeOff": "Off",
+        "loadFailed": "Couldn't load the Topics setting.",
+        "saveFailed": "Couldn't save the Topics setting. Try again."
       },
       "reviseLatest": {
         "title": "Rewrite the last message",
@@ -9251,6 +9263,7 @@
   },
   "voice": {
     "to": "To {{name}}",
+    "starting": "Starting the microphone…",
     "cutOff": "Cut off",
     "lockedChip": "Locked",
     "tidying": "Tidying…",
@@ -10370,6 +10383,30 @@
       "group-emptied": "There are no tabs left with the Agent.",
       "instance-ended": "The instance ended this handover.",
       "connection-lost": "The connection ended this handover."
+    }
+  },
+  "topics": {
+    "title": "Topics",
+    "all": "All {{count}}",
+    "unreadCount": "{{count}} unread",
+    "menu": {
+      "move": "Move to…",
+      "moveTitle": "Move to…",
+      "noProject": "No project",
+      "sharedTitle": "Move to {{name}}?",
+      "sharedDescription": "Other members of this project will be able to see this topic, including earlier messages.",
+      "sharedConfirm": "Move",
+      "sharedCancel": "Cancel"
+    },
+    "plus": {
+      "label": "New",
+      "newTopic": "New topic",
+      "newProject": "New project"
+    },
+    "new": {
+      "title": "New topic",
+      "whoLabel": "Choose agent",
+      "projectLabel": "Choose project"
     }
   }
 }

@@ -73,6 +73,7 @@ export function SortableProjectList({ projects, disabled, mobile = false, onReor
       collisionDetection={closestCenter}
       modifiers={[verticalOnly]}
       accessibility={{
+        container: typeof document !== 'undefined' ? document.body : undefined,
         screenReaderInstructions: { draggable: t('projects.reorderInstructions') },
         announcements: {
           onDragStart: ({ active }) => t('projects.reorderPickedUp', { name: name(active.id) }),

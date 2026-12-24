@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
+from storage.browser_channel_lifecycle import ControllerLifetime
 
 
 class ProtectedOutput:
@@ -34,6 +35,7 @@ class ProtectedOutput:
 
 
 ACCOUNT_PROJECTION = "avibe.browser_account_projection"
+RELAY_CONNECTION_PATH = "/api/device/v1/browser/connection"
 _REPLACED_REPRESENTATION_HEADERS = {
     b"content-type", b"content-length", b"content-encoding", b"content-range",
     b"etag", b"trailer", b"transfer-encoding",
@@ -44,7 +46,7 @@ _REPLACED_REPRESENTATION_HEADERS = {
 class AccountProjection:
     """One request's authorization evidence and explicitly public refusal."""
 
-    generation: str | bool | None
+    generation: str | bool | ControllerLifetime | None
     audience: tuple[str | None, str | None] | None = None
     refusal: tuple[int, dict[str, str | bool]] | None = None
 
@@ -61,36 +63,48 @@ class AccountProjection:
 class AccountOutput:
     """Keep the final ASGI send bound to the admitted browser decision."""
 
-    def __init__(self, app, *, path, path_filter=None, refusal_code=None):
+    def __init__(self, app, *, path, path_filter=None, refusal_code=None, generation=None, relay=False):
         self.app, self.path = app, path
         self.path_filter = path_filter
         self.refusal_code = refusal_code
+        self.generation = generation
+        self.relay = relay
 
     async def __call__(self, scope, receive, send):
         if (scope["type"] != "http" or not scope["path"].startswith(self.path)
                 or (self.path_filter is not None and not self.path_filter(scope["path"]))):
             return await self.app(scope, receive, send)
-        generation = device_channel_release.browser_account_loaded_generation()
-        projection = AccountProjection(generation) if self.refusal_code is not None else None
+        generation = self.generation if self.generation is not None else device_channel_release.browser_account_loaded_generation()
+        if self.relay or self.refusal_code is not None:
+            projection = AccountProjection(None if self.relay else generation)
+        else:
+            projection = None
         if projection is not None:
             # Copying the ASGI scope for a trusted proxy must keep this single
             # slot shared by the inner route and the outer response fence.
             scope = {**scope, ACCOUNT_PROJECTION: projection}
-        fenced = isinstance(generation, str)
+        fenced = isinstance(device_channel_release.decision_id(generation), str)
         if not fenced and projection is None:
             return await self.app(scope, receive, send)
         from starlette.responses import JSONResponse
 
         output = ProtectedOutput(send, generation=generation)
         refusal_sent = False
+        passthrough = False
 
         async def checked_send(message):
-            nonlocal refusal_sent
+            nonlocal refusal_sent, passthrough
             if refusal_sent:
                 return
+            if passthrough:
+                return await send(message)
             if message["type"] == "http.response.start":
                 status = message["status"]
                 if not 200 <= status < 300:
+                    if self.relay:
+                        # Relay refusals are already empty and include CORS.
+                        passthrough = True
+                        return await send(message)
                     # Earlier authentication and role refusals never become
                     # availability failures, even after an access generation ends.
                     refusal_sent = True
@@ -107,13 +121,11 @@ class AccountOutput:
                     output.started = True
                     await send({"type": "http.response.body", "body": safe.body if permits_body else b""})
                     return
-            if not fenced:
-                await send(message)
-            else:
-                await output.send(message)
+            output.generation = projection.generation
+            if isinstance(device_channel_release.decision_id(output.generation), str):
+                return await output.send(message)
+            await send(message)
 
-        if not fenced:
-            return await self.app(scope, receive, checked_send)
         try:
             if projection is None:
                 await asyncio.to_thread(device_channel_release.require_browser_account_channel, generation=output.generation)

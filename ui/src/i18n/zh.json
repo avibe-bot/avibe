@@ -1184,6 +1184,8 @@
     "browserExtensionDecisionChanged": "浏览器访问设置已变化。请刷新此页后重试。",
     "browserExtensionSettingUnavailable": "暂时无法读取或保存浏览器访问设置，请重试。",
     "browserExtensionPairingChanged": "配对已变更，浏览器访问已暂停。请先关闭，再为新的配对开启。",
+    "browserExtensionPublicationPairingRequired": "Avibe 暂时无法更新这台实例的浏览器连接地址。请在「远程访问」中重新配对此实例，以恢复更新。",
+    "browserExtensionPublicationPairingVerifying": "Avibe 正在确认新配对。确认后将更新浏览器连接地址。",
     "browserExtensionPaused": "远程访问不可用时，浏览器访问已暂停。",
     "browserExtensionUnpaired": "配对后才能使用浏览器访问。你现在仍可关闭已保存的设置。",
     "browserExtensionPairingUnavailable": "开启浏览器访问需要有效配对。请检查远程访问后重试。",
@@ -3799,6 +3801,16 @@
         "description": "实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。回到过存档点的对话在旧版 Avibe 里不能继续，升级后恢复，内容不丢。",
         "loadFailed": "读取存档点设置失败，请重试。",
         "saveFailed": "没能保存存档点设置，请重试。"
+      },
+      "topicList": {
+        "title": "话题",
+        "summary": "实验中：会话和项目合成一个列表。",
+        "use": "启用话题",
+        "description": "关掉后回到原来的界面，内容都保留。",
+        "badgeOn": "已开启",
+        "badgeOff": "关闭",
+        "loadFailed": "没能读取话题设置。",
+        "saveFailed": "没能保存话题设置，请重试。"
       },
       "reviseLatest": {
         "title": "改写上一条消息",
@@ -9251,6 +9263,7 @@
   },
   "voice": {
     "to": "说给{{name}}",
+    "starting": "正在开麦…",
     "cutOff": "已中断",
     "lockedChip": "锁定中",
     "tidying": "整理中…",
@@ -10370,6 +10383,30 @@
       "group-emptied": "没有标签页留在 Agent 那里。",
       "instance-ended": "实例结束了这次交接。",
       "connection-lost": "连接断开，交接已结束。"
+    }
+  },
+  "topics": {
+    "title": "话题",
+    "all": "全部 {{count}} 个",
+    "unreadCount": "{{count}} 条未读",
+    "menu": {
+      "move": "移到…",
+      "moveTitle": "移到…",
+      "noProject": "不放进项目",
+      "sharedTitle": "移到「{{name}}」？",
+      "sharedDescription": "这个项目的其他成员能看到这个话题，包括以前的内容。",
+      "sharedConfirm": "移过去",
+      "sharedCancel": "取消"
+    },
+    "plus": {
+      "label": "新建",
+      "newTopic": "新话题",
+      "newProject": "新项目"
+    },
+    "new": {
+      "title": "新话题",
+      "whoLabel": "选择回答的 Agent",
+      "projectLabel": "选择项目"
     }
   }
 }

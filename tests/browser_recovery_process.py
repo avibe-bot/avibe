@@ -96,11 +96,11 @@ class RestartableBrowserController:
                     yield json.loads(line)
 
     def _browser_headers(self, generation):
-        if self.instance_setting:
-            from vibe.browser_channel_setting import read_choice
+        return internal_client._browser_generation_headers({}, generation)
 
-            return {"X-Avibe-Browser-Generation": generation or read_choice().transition.id}
-        return {}
+    async def health(self):
+        async with self._client() as client:
+            return (await client.get("/fixture/browser-health")).raise_for_status().json()
 
     def _client(self):
         return httpx.AsyncClient(
@@ -114,10 +114,15 @@ def child(path, session_id, test_root, claims):
     assert state_root == Path(test_root).resolve() and state_root != Path.home().resolve()
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
     if claims["instance_setting"]:
+        from vibe.runtime import acquire_service_instance_lock
+
+        acquire_service_instance_lock()
         device_channel_release.configure_browser_channel_at_startup()
-        assert device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
+        generation = device_channel_release.start_browser_controller()
+        assert generation is not None
     else:
         device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
+        generation = True
     browser_channel_identity._KEY_VERSION = claims["key_version"]
     cloud = V2Config.load().remote_access.vibe_cloud
     assert cloud.instance_id == claims["instance_id"] and cloud.backend_url == "https://backend.test"
@@ -198,7 +203,16 @@ def child(path, session_id, test_root, claims):
         yield
 
     app = FastAPI(lifespan=lifespan)
-    register_browser_channel_ipc(app, manager, _bounded_json_object)
+    register_browser_channel_ipc(app, manager, _bounded_json_object, generation=generation)
+
+    @app.get("/fixture/browser-health")
+    async def browser_health():
+        return {
+            "browser_account_loaded_generation": device_channel_release.decision_id(generation),
+            "browser_account_controller_generation": device_channel_release.controller_number(generation),
+            "browser_account_controller_id": device_channel_release.controller_incarnation(generation),
+            "browser_account_channel_active": device_channel_release.browser_account_channel_available(generation=generation),
+        }
 
     @app.post("/fixture")
     async def inspect(data: dict):

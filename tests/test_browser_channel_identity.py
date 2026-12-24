@@ -171,7 +171,7 @@ def test_registration_discards_a_reply_for_a_previous_pairing(paired_config, mon
 
 
 @pytest.mark.parametrize("outcome", ["success", "conflict"])
-@pytest.mark.parametrize("transition", ["close", "retire"])
+@pytest.mark.parametrize("transition", ["close", "retire", "replace"])
 def test_late_registration_cannot_write_or_clear_an_old_receipt(paired_config, monkeypatch, outcome, transition):
     from vibe import browser_channel_setting as setting
 
@@ -180,8 +180,9 @@ def test_late_registration_cannot_write_or_clear_an_old_receipt(paired_config, m
     monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
     setting.save_choice(True, owner)
     device_channel_release.configure_browser_channel_at_startup()
+    lifetime = device_channel_release.start_browser_controller()
     monkeypatch.setattr(remote_access, "_device_json_request", lambda *a, **k: {"binding_id": "before", "key_version": 1})
-    identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
+    identity.register_browser_identity(generation=lifetime, publish_sequence=1)
     saved = identity._key_path().read_bytes()
     started, release = threading.Event(), threading.Event()
     calls = []
@@ -191,32 +192,34 @@ def test_late_registration_cannot_write_or_clear_an_old_receipt(paired_config, m
         started.set()
         assert release.wait(5)
         if outcome == "conflict":
-            raise remote_access.BackendRequestError(409, {})
+            raise remote_access.BackendRequestError(409, {"error": "pairing_changed"})
         return {"binding_id": "late", "key_version": 1}
 
     monkeypatch.setattr(remote_access, "_device_json_request", stalled)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        work = pool.submit(
-            identity.register_browser_identity, generation=device_channel_release.browser_account_loaded_generation(),
-        )
+        work = pool.submit(identity.register_browser_identity, generation=lifetime, publish_sequence=2)
         try:
             assert started.wait(5)
             if transition == "close":
                 assert setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id).transition.phase == "off"
-            else:
+            elif transition == "retire":
                 device_registry.retire_binding(remote_access.device_binding(paired_config),
                                                epoch=identity.pairing_epoch(paired_config), now=1)
+            else:
+                successor = device_channel_release.start_browser_controller()
+                assert successor.id == lifetime.id and successor.number > lifetime.number
         finally:
             release.set()
         with pytest.raises(MobileError):
             work.result(timeout=5)
     with pytest.raises(MobileError):
-        identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
+        identity.register_browser_identity(generation=lifetime, publish_sequence=3)
     assert calls == ["browser-channel-key"]
     assert identity._key_path().read_bytes() == saved
 
 
-def test_registration_final_check_does_not_read_a_reopened_generation(paired_config, monkeypatch):
+@pytest.mark.parametrize("change_decision", [False, True])
+def test_registration_final_check_keeps_the_original_incarnation(paired_config, monkeypatch, change_decision):
     from vibe import browser_channel_setting as setting
 
     owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
@@ -224,6 +227,7 @@ def test_registration_final_check_does_not_read_a_reopened_generation(paired_con
     monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
     opened = setting.save_choice(True, owner).transition
     device_channel_release.configure_browser_channel_at_startup()
+    lifetime = device_channel_release.start_browser_controller()
     puts = []
 
     def register(_config, method, path, *args, **kwargs):
@@ -231,35 +235,38 @@ def test_registration_final_check_does_not_read_a_reopened_generation(paired_con
         return {"binding_id": "original-registration", "key_version": 1}
 
     monkeypatch.setattr(remote_access, "_device_json_request", register)
-    identity.register_browser_identity(generation=opened.id)
+    identity.register_browser_identity(generation=lifetime, publish_sequence=1)
     puts.clear()
     saved = identity._key_path().read_bytes()
     checked_memory, resume_read = threading.Event(), threading.Event()
-    read_choice = setting.read_choice
+    original_request = device_channel_release._read_live_decision
     worker, reads = None, 0
 
-    def read_after_memory_check(*, db=None):
+    def read_after_memory_check(generation, *, db=None):
         nonlocal reads
         if threading.get_ident() == worker and db is None:
             reads += 1
             if reads == 2:  # After capture, the last check before the PUT.
                 checked_memory.set()
                 assert resume_read.wait(5)
-        return read_choice(db=db)
+        return original_request(generation, db=db)
 
     def old_publication():
         nonlocal worker
         worker = threading.get_ident()
-        return identity.register_browser_identity(generation=opened.id, loopback_port=17654)
+        return identity.register_browser_identity(generation=lifetime, publish_sequence=2, loopback_port=17654)
 
-    monkeypatch.setattr(setting, "read_choice", read_after_memory_check)
+    monkeypatch.setattr(device_channel_release, "_read_live_decision", read_after_memory_check)
     with ThreadPoolExecutor(max_workers=1) as executor:
         publication = executor.submit(old_publication)
         try:
             assert checked_memory.wait(3)
-            assert setting.save_choice(False, owner, expected_decision=opened.id).closed
-            assert setting.save_choice(True, owner).transition.id != opened.id
-            device_channel_release.configure_browser_channel_at_startup()
+            if change_decision:
+                assert setting.save_choice(False, owner, expected_decision=opened.id).closed
+                assert setting.save_choice(True, owner).transition.id != opened.id
+                device_channel_release.configure_browser_channel_at_startup()
+            newer = device_channel_release.start_browser_controller()
+            assert newer.number == lifetime.number + 1
         finally:
             resume_read.set()
         with pytest.raises(MobileError, match="authorization_unavailable"):
@@ -268,7 +275,7 @@ def test_registration_final_check_does_not_read_a_reopened_generation(paired_con
 
 
 
-def test_queued_heartbeat_cannot_publish_for_a_reopened_decision(paired_config, monkeypatch):
+def test_ui_heartbeat_never_publishes_a_browser_endpoint(paired_config, monkeypatch):
     from vibe import browser_channel_setting as setting
 
     owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
@@ -302,8 +309,410 @@ def test_queued_heartbeat_cannot_publish_for_a_reopened_decision(paired_config, 
 
     remote_access._report_runtime_status_async(event="heartbeat")
     remote_access.drain_runtime_status_reports(timeout_seconds=5)
-    assert registrations == [("PUT", "browser-channel-key")]
-    assert identity.load_registered_browser_identity().binding_id == "heartbeat-binding"
+    assert not registrations and not identity._key_path().exists()
+
+
+@pytest.mark.parametrize("bind_fails", [False, True])
+def test_controller_registers_https_identity_without_a_local_endpoint(paired_config, monkeypatch, bind_fails):
+    from vibe import browser_channel_setting as setting
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    device_channel_release.configure_browser_channel_at_startup()
+    lifetime = device_channel_release.start_browser_controller()
+    if bind_fails:
+        monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, _ORIGIN)
+        monkeypatch.setattr(browser_loopback, "_bind", AsyncMock(return_value=None))
+    else:
+        monkeypatch.delenv(account_channel.EXTENSION_ORIGINS_ENV, raising=False)
+    calls = Queue()
+
+    def post(config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        calls.put(body)
+        return {"binding_id": "https-only", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", post)
+    with browser_loopback.serving_browser_loopback(controller=lifetime):
+        sent = calls.get(timeout=4)
+    assert sent == {"public_key": identity.load_registered_browser_identity().public_key, "key_version": 1,
+                    "controller_generation": lifetime.number, "publish_sequence": 1}
+
+
+@pytest.mark.parametrize("reply", ["stale_publication", "publication_conflict", "publication_sequence_required"])
+def test_ordered_publication_retries_same_payload_and_preserves_receipt(paired_config, monkeypatch, reply):
+    from vibe import browser_channel_setting as setting
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    device_channel_release.configure_browser_channel_at_startup()
+    lifetime = device_channel_release.start_browser_controller()
+    calls = []
+
+    def post(config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        calls.append(deepcopy(body))
+        if len(calls) == 2:
+            raise RuntimeError("resource_acl_device_unavailable")
+        if len(calls) == 3:
+            raise remote_access.BackendRequestError(409, {"error": reply})
+        return {"binding_id": "publication-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", post)
+    identity.register_browser_identity(generation=lifetime, publish_sequence=1, loopback_port=19111)
+    receipt = identity._key_path().read_bytes()
+    with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+        identity.register_browser_identity(generation=lifetime, publish_sequence=2, loopback_port=19112)
+    assert calls[1:] == [{**calls[0], "publish_sequence": 2, "loopback_port": 19112}] * 2
+    assert identity._key_path().read_bytes() == receipt
+
+
+@pytest.mark.parametrize("rebind_on_server", [False, True])
+def test_blocked_publication_resumes_only_after_server_confirms_a_new_pairing(paired_config, monkeypatch, rebind_on_server):
+    from vibe import browser_channel_setting as setting
+
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    opened = setting.save_choice(True, owner).transition
+    device_channel_release.configure_browser_channel_at_startup()
+    calls = []
+    binding = "original-server-binding"
+    reject = False
+
+    def put(config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        calls.append((config.remote_access.vibe_cloud.instance_secret, body))
+        if reject:
+            raise remote_access.BackendRequestError(409, {"error": "stale_publication"})
+        return {"binding_id": binding, "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", put)
+    initial = device_channel_release.start_browser_controller()
+    identity.register_browser_identity(generation=initial, publish_sequence=1)
+    receipt = identity._key_path().read_bytes()
+    reject = True
+    with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+        identity.register_browser_identity(generation=initial, publish_sequence=2)
+    assert setting.read_settings().blocked == "publication_pairing_required"
+    assert identity._key_path().read_bytes() == receipt
+    reject = False  # A later high number would get 200 if the runtime sent it.
+    calls.clear()
+    for _ in range(3):
+        current = device_channel_release.start_browser_controller()
+        with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+            identity.register_browser_identity(generation=current, publish_sequence=200)
+    assert setting.save_choice(False, owner, expected_decision=opened.id).closed
+    reopened = setting.save_choice(True, owner)
+    assert reopened.blocked == "publication_pairing_required"
+    device_channel_release.configure_browser_channel_at_startup()
+    with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+        identity.register_browser_identity(generation=device_channel_release.start_browser_controller(), publish_sequence=1)
+    assert not calls and identity._key_path().read_bytes() == receipt
+
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_secret = "new-fixture-device-secret"
+    config.remote_access.vibe_cloud.session_secret = "new-fixture-session-secret"
+    device_registry.retire_binding(opened.scope[1], epoch=opened.scope[2], now=1)
+    config.save()
+    assert setting.save_choice(True, owner).transition.scope != opened.scope
+    device_channel_release.configure_browser_channel_at_startup()
+    current = device_channel_release.start_browser_controller()
+    assert setting.read_settings().blocked == "publication_pairing_verifying"
+    if rebind_on_server:
+        binding = "new-server-binding"
+        assert identity.register_browser_identity(generation=current, publish_sequence=1, loopback_port=19111).binding_id == binding
+        assert setting.read_settings().blocked is None
+        identity.register_browser_identity(generation=current, publish_sequence=2, loopback_port=19111, lan_candidates=[])
+        assert len(calls) == 2
+        assert calls[1][1]["loopback_port"] == 19111 and calls[1][1]["lan_candidates"] == []
+    else:
+        with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+            identity.register_browser_identity(generation=current, publish_sequence=1, loopback_port=19111)
+        with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+            identity.register_browser_identity(generation=current, publish_sequence=2)
+        assert setting.read_settings().blocked == "publication_pairing_required"
+        assert len(calls) == 1
+    assert all(secret == "new-fixture-device-secret" for secret, _ in calls)
+    assert "loopback_port" not in calls[0][1] and "lan_candidates" not in calls[0][1]
+
+
+@pytest.mark.parametrize("failure", [None, "checkpoint_write", "config_lock", "both"])
+def test_late_ordering_refusal_blocks_a_successor_on_the_same_binding(paired_config, monkeypatch, failure):
+    from storage import browser_publication
+    from storage.lock import MigrationLockTimeout
+    from vibe import browser_channel_setting as setting
+
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    setting.save_choice(True, owner)
+    device_channel_release.configure_browser_channel_at_startup()
+    first = device_channel_release.start_browser_controller()
+    requests = []
+    waiting, reply = threading.Event(), threading.Event()
+
+    def put(config, method, suffix, body, *, timeout):
+        requests.append(body)
+        if len(requests) == 2:
+            waiting.set()
+            assert reply.wait(5)
+            raise remote_access.BackendRequestError(409, {"error": "stale_publication"})
+        binding = "new-server-binding" if len(requests) == 3 else "same-server-binding"
+        return {"binding_id": binding, "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", put)
+    identity.register_browser_identity(generation=first, publish_sequence=1)
+    receipt = identity._key_path().read_bytes()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(identity.register_browser_identity, generation=first, publish_sequence=2)
+        with monkeypatch.context() as faults:
+            try:
+                assert waiting.wait(5)
+                next_lifetime = device_channel_release.start_browser_controller()
+                assert setting.read_settings().blocked is None  # A is still awaiting the reply.
+                if failure == "checkpoint_write":
+                    write = browser_publication._write
+
+                    def persist(checkpoint):
+                        if checkpoint.phase == "blocked":
+                            raise OSError("synthetic sidecar write failure")
+                        write(checkpoint)
+
+                    faults.setattr(browser_publication, "_write", persist)
+                if failure in {"config_lock", "both"}:
+                    @contextmanager
+                    def configuration_busy():
+                        raise MigrationLockTimeout("synthetic config lock timeout")
+                        yield
+
+                    faults.setattr(identity, "config_file_lock", configuration_busy)
+                if failure == "both":
+                    def sqlite_busy(db, scope):
+                        raise OperationalError("synthetic refusal write failure")
+
+                    faults.setattr(browser_publication, "_record_checkpoint_failure", sqlite_busy)
+            finally:
+                reply.set()
+            code = "instance_eligibility_unavailable" if failure == "both" else "browser_publication_pairing_required"
+            with pytest.raises(MobileError, match=code):
+                delayed.result(timeout=5)
+    if failure in {"checkpoint_write", "config_lock"}:
+        with settings_writer() as db:
+            assert browser_publication._checkpoint_failed(db, first.scope)
+    with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+        identity.register_browser_identity(generation=next_lifetime, publish_sequence=1)
+    assert setting.read_settings().blocked == "publication_pairing_required"
+    assert len(requests) == 2 and identity._key_path().read_bytes() == receipt
+
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_secret = "successor-fixture-device-secret"
+    config.remote_access.vibe_cloud.session_secret = "successor-fixture-session-secret"
+    device_registry.retire_binding(first.scope[1], epoch=first.scope[2], now=1)
+    config.save()
+    assert setting.save_choice(True, owner).transition.scope != first.scope
+    device_channel_release.configure_browser_channel_at_startup()
+    replacement = device_channel_release.start_browser_controller()
+    registered = identity.register_browser_identity(generation=replacement, publish_sequence=1)
+    assert len(requests) == 3 and registered.binding_id == "new-server-binding"
+    assert setting.read_settings().blocked is None
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_database_restore_blocks_even_an_idempotent_first_put(paired_config, monkeypatch, tmp_path, advance):
+    import sqlite3
+    from contextlib import closing
+
+    from config.paths import get_sqlite_state_path
+    from storage import browser_publication
+    from storage.db import dispose_cached_sqlite_engines
+    from vibe import browser_channel_setting as setting
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    device_channel_release.configure_browser_channel_at_startup()
+    puts = []
+
+    def put(config, method, suffix, body, *, timeout):
+        puts.append(body)
+        return {"binding_id": "original-server-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", put)
+    first = device_channel_release.start_browser_controller()
+    identity.register_browser_identity(generation=first, publish_sequence=1, loopback_port=17171)
+    database = get_sqlite_state_path()
+    snapshot = tmp_path / "browser-rollback.sqlite"
+    with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(snapshot)) as saved:
+        source.backup(saved)
+    predecessor = first
+    if advance:
+        predecessor = device_channel_release.start_browser_controller()
+        identity.register_browser_identity(generation=predecessor, publish_sequence=1, loopback_port=17171)
+    receipt = identity._key_path().read_bytes()
+    puts.clear()
+    # The product's rollback command only accepts pre-device-cut backups.
+    # Exercise image replacement in this disposable database, with the same
+    # marker for a known restore and no marker for an out-of-band older copy.
+    if not advance:
+        browser_publication.note_restore(database)
+    dispose_cached_sqlite_engines(database)
+    with closing(sqlite3.connect(snapshot)) as source, closing(sqlite3.connect(database)) as target:
+        source.backup(target)
+    assert setting.read_settings().blocked == "publication_pairing_required"
+    successor = device_channel_release.start_browser_controller()
+    assert successor.incarnation != predecessor.incarnation
+    if advance:
+        assert successor.id == predecessor.id and successor.number == predecessor.number
+        assert not device_channel_release.browser_account_channel_available(generation=predecessor)
+    for sequence in range(1, 4):
+        with pytest.raises(MobileError, match="browser_publication_pairing_required"):
+            identity.register_browser_identity(generation=successor, publish_sequence=sequence, loopback_port=17171)
+    assert not puts and identity._key_path().read_bytes() == receipt
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_running_old_local_listener_does_not_admit_new_requests(paired_config, monkeypatch, reopen):
+    from vibe import browser_channel_setting as setting
+
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    opened = setting.save_choice(True, owner).transition
+    monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, _ORIGIN)
+    device_channel_release.configure_browser_channel_at_startup()
+    old = device_channel_release.start_browser_controller()
+    published = Queue()
+
+    def publish(config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        published.put(body)
+        return {"binding_id": "publication-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", publish)
+    headers = {"Origin": _ORIGIN, "Access-Control-Request-Method": "POST"}
+    with browser_loopback.serving_browser_loopback(controller=old), httpx.Client(timeout=3, trust_env=False) as http:
+        first = published.get(timeout=4)
+        old_url = f"http://127.0.0.1:{first['loopback_port']}{_PATH}"
+        assert http.options(old_url, headers=headers).status_code == 204
+        if reopen:
+            setting.save_choice(False, owner, expected_decision=opened.id)
+            setting.save_choice(True, owner)
+            device_channel_release.configure_browser_channel_at_startup()
+        new = device_channel_release.start_browser_controller()
+        with browser_loopback.serving_browser_loopback(controller=new):
+            second = published.get(timeout=4)
+            assert (first["controller_generation"], second["controller_generation"]) == (old.number, new.number)
+            assert first["publish_sequence"] == second["publish_sequence"] == 1
+            new_url = f"http://127.0.0.1:{second['loopback_port']}{_PATH}"
+            assert old_url != new_url
+            assert http.options(old_url, headers=headers).status_code == 404
+            assert http.options(new_url, headers=headers).status_code == 204
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The isolated UI processes use Unix signals")
+def test_overlapping_web_ui_processes_keep_one_controller_advertisement(paired_config, monkeypatch, tmp_path):
+    import subprocess
+    import sys
+
+    from vibe import browser_channel_setting as setting, runtime
+
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, _ORIGIN)
+    setting.save_choice(True, owner)
+    device_channel_release.configure_browser_channel_at_startup()
+    calls = Queue()
+
+    def publication(config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        calls.put(body)
+        return {"binding_id": "publication-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", publication)
+    stub_ui = """
+import os, sys
+from pathlib import Path
+from config import paths
+from vibe import browser_loopback, remote_access, runtime, ui_server
+
+port, trace = map(Path, sys.argv[1:3])
+assert Path(os.environ["AVIBE_HOME"]) == trace.parent
+original_sockets = ui_server._bind_ui_sockets
+original_browser_bind = browser_loopback._bind
+
+def web_sockets(*args, **kwargs):
+    sockets = original_sockets(*args, **kwargs)
+    temporary = port.with_suffix(".new")
+    temporary.write_text(str(sockets[0].getsockname()[1]))
+    temporary.replace(port)
+    return sockets
+
+def unexpected_registration(*args, **kwargs):
+    trace.write_text("UI attempted browser registration")
+    raise RuntimeError("No account service is reachable from this fixture")
+
+async def trace_browser_bind(*args, **kwargs):
+    trace.write_text("UI attempted its own browser listener")
+    return await original_browser_bind(*args, **kwargs)
+
+ui_server._bind_ui_sockets = web_sockets
+browser_loopback._bind = trace_browser_bind
+remote_access._device_json_request = unexpected_registration
+remote_access.report_runtime_status = lambda *a, **kw: None
+ui_server._start_remote_monitors = lambda *a, **kw: remote_access._report_runtime_status_async(event="heartbeat")
+ui_server._reconcile_remote_access_for_ui_start = lambda *a: None
+ui_server._start_instance_address = lambda: None
+# Reload's launcher hands the UI PID record to its successor before startup.
+runtime._write_runtime_pid(paths.get_runtime_ui_pid_path(), os.getpid())
+ui_server.run_ui_server("127.0.0.1", 0)
+"""
+    children = []
+    runtime.acquire_service_instance_lock()
+    try:
+        lifetime = device_channel_release.start_browser_controller()
+        with browser_loopback.serving_browser_loopback(controller=lifetime), httpx.Client(timeout=1, trust_env=False) as http:
+            advertised = calls.get(timeout=5)
+            urls = []
+            for index in range(2):
+                port, trace = (tmp_path / f"ui-{index}.{suffix}" for suffix in ("port", "trace"))
+                proc = subprocess.Popen([sys.executable, "-c", stub_ui, str(port), str(trace)])
+                children.append((proc, trace))
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    assert proc.poll() is None
+                    if port.exists():
+                        url = f"http://127.0.0.1:{int(port.read_text())}/api/csrf-token"
+                        try:
+                            if http.get(url).status_code == 200:
+                                urls.append(url)
+                                break
+                        except httpx.TransportError:
+                            pass
+                    time.sleep(.025)
+                else:
+                    pytest.fail("The isolated Web UI did not become ready")
+            assert [http.get(url).status_code for url in urls] == [200, 200]
+            for child, trace in children:
+                child.terminate()
+                child.wait(timeout=8)
+                assert not trace.exists()
+            endpoint = f"http://127.0.0.1:{advertised['loopback_port']}{_PATH}"
+            # Cookies are host-scoped, not port-scoped. The browser extension
+            # deliberately sends none when calling the dedicated listener.
+            http.cookies.clear()
+            assert http.options(endpoint, headers={"Origin": _ORIGIN,
+                                "Access-Control-Request-Method": "GET"}).status_code == 204
+            assert calls.empty()
+    finally:
+        for child, _ in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        runtime.release_service_instance_lock()
 
 
 
@@ -727,6 +1136,18 @@ def account_socket(link_assertion, monkeypatch):
     state.request = request
     state.ipc_request = ipc_request
     state.ipc_events = ipc_events
+    state.ui_decision = device_channel_release.browser_account_loaded_generation()
+
+    async def health():
+        generation = state.service.generation
+        return {
+            "browser_account_loaded_generation": device_channel_release.decision_id(generation),
+            "browser_account_controller_generation": device_channel_release.controller_number(generation),
+            "browser_account_controller_id": device_channel_release.controller_incarnation(generation),
+            "browser_account_channel_active": device_channel_release.browser_account_channel_available(generation=generation),
+        }
+
+    monkeypatch.setattr(internal_client, "health_identity", health)
     with TestClient(ui_server.app, base_url="https://127.0.0.1", client=("127.0.0.1", 55123)) as client:
         state.client = client
         yield state
@@ -785,6 +1206,14 @@ class _Downlink:
 
 @contextmanager
 def _connect_http(state):
+    loaded = device_channel_release.browser_account_loaded_generation()
+    if state.ui_decision != loaded:
+        # Explicitly mount the new UI adapter in tests that model a restart.
+        # The previous adapter and any attached stream retain their own stamp.
+        routes = ui_server.app.router.routes
+        account_channel.register_browser_account_channel(ui_server.app)
+        routes.insert(0, routes.pop())
+        state.ui_decision = loaded
     stream = _Downlink(state.client)
     task = state.client.portal.start_task_soon(stream.serve)
     try:
@@ -899,7 +1328,8 @@ def test_loopback_listener_advertises_its_bound_port_and_serves_only_the_channel
         assert ready.wait(5)
         [registration] = advertised
         port = registration["loopback_port"]
-        assert registration == {"public_key": _encoded(account_socket.key), "key_version": 1, "loopback_port": port}
+        assert registration == {"public_key": _encoded(account_socket.key), "key_version": 1,
+                                "loopback_port": port, "lan_candidates": []}
         assert 1024 <= port <= 65535
         with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=3, trust_env=False) as http:
             assert http.get("/api/session").status_code == 404
@@ -917,6 +1347,14 @@ def test_lan_listener_withdraws_and_closes_only_its_own_stream(account_socket, m
 
     registrations = Queue()
     enabled = threading.Event()
+    closing, allow_close = threading.Event(), threading.Event()
+    close_listener = browser_loopback._Listener.close
+
+    async def delayed_close(listener):
+        if listener.network is not None:
+            closing.set()
+            assert await asyncio.to_thread(allow_close.wait, 5)
+        await close_listener(listener)
 
     def register(config, method, suffix, body, *, timeout):
         assert (method, suffix) == ("PUT", "browser-channel-key")
@@ -925,6 +1363,7 @@ def test_lan_listener_withdraws_and_closes_only_its_own_stream(account_socket, m
 
     monkeypatch.setattr(remote_access, "_device_json_request", register)
     monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.03)
+    monkeypatch.setattr(browser_loopback._Listener, "close", delayed_close)
     # Exercise actual TCP sockets, but never listen on the test machine's LAN.
     monkeypatch.setattr(browser_loopback, "_configured_interfaces",
                         lambda: [IPv4Interface("127.0.0.1/8")] if enabled.is_set() else [])
@@ -935,7 +1374,7 @@ def test_lan_listener_withdraws_and_closes_only_its_own_stream(account_socket, m
     with browser_loopback.serving_browser_loopback(), httpx.Client(timeout=3, trust_env=False) as http:
         initial = registrations.get(timeout=5)
         local = f"http://127.0.0.1:{initial['loopback_port']}"
-        assert "lan_candidates" not in initial
+        assert initial["lan_candidates"] == []
         enabled.set()
         candidates = registrations.get(timeout=5)["lan_candidates"]
         [candidate] = candidates
@@ -951,7 +1390,11 @@ def test_lan_listener_withdraws_and_closes_only_its_own_stream(account_socket, m
             headers = {**origin, "X-Avibe-Stream": stream.headers["X-Avibe-Stream"]}
             assert http.post(local + _PATH, headers=headers, content=b"test").status_code == 404
             enabled.clear()
-            assert registrations.get(timeout=5)["lan_candidates"] == []
+            try:
+                assert closing.wait(4)
+                assert registrations.get(timeout=4)["lan_candidates"] == []
+            finally:
+                allow_close.set()
             with pytest.raises(httpx.RemoteProtocolError):
                 next(raw)
         with pytest.raises(httpx.ConnectError):
@@ -1413,7 +1856,7 @@ def test_controller_route_missing_pauses_browser_until_fresh_authorization(accou
         _, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
     # The UI stays enabled while an independently booted Controller has no route.
     with monkeypatch.context() as boot:
-        boot.setattr(device_channel_release, "browser_channel_enabled", lambda: False)
+        boot.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
         off_app = create_controller_app(Mock())
 
     with (
@@ -2172,7 +2615,7 @@ def test_accepted_offline_receipt_moves_custody_without_the_live_switch(account_
     assert updated["wait_started_at"] is None and updated["ended_reason"] is None
 
 
-def _production_decision_for_ipc(monkeypatch, service):
+def _production_decision_for_ipc(monkeypatch, state):
     from vibe import browser_channel_setting as setting
 
     owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
@@ -2181,10 +2624,21 @@ def _production_decision_for_ipc(monkeypatch, service):
     generation = setting.save_choice(True, owner).transition.id
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
     device_channel_release.configure_browser_channel_at_startup()
-    # Most tests use the forced-on bootstrap fixture before exercising the
-    # production decision. Set the test Controller's startup choice explicitly.
-    monkeypatch.setattr(service, "generation", generation)
+    # Install the real production stamp at the private ASGI boundary as a
+    # fresh Controller would. The fixture keeps its manager and synthetic peer.
+    _replace_ipc_lifetime(monkeypatch, state)
     return owner, generation
+
+
+def _replace_ipc_lifetime(monkeypatch, state):
+    from core.browser_channel_runtime import AccountOutput
+
+    lifetime = device_channel_release.start_browser_controller()
+    monkeypatch.setattr(state.service, "generation", lifetime)
+    middleware, = [item for item in state.private.user_middleware if item.cls is AccountOutput]
+    monkeypatch.setitem(middleware.kwargs, "generation", lifetime)
+    monkeypatch.setattr(state.private, "middleware_stack", None)
+    return lifetime
 
 
 def test_snapshot_body_is_fenced_when_owner_closes_after_headers(account_socket, monkeypatch):
@@ -2201,7 +2655,7 @@ def test_snapshot_body_is_fenced_when_owner_closes_after_headers(account_socket,
         return payload
 
     monkeypatch.setattr(state.service, "snapshot", browser_round_trip)
-    owner, _ = _production_decision_for_ipc(monkeypatch, account_socket.service)
+    owner, _ = _production_decision_for_ipc(monkeypatch, state)
     body = json.dumps({"verb": "snapshot", "target": "fixture-hold", "caller_env": caller.to_env()}).encode()
     started, release_body = asyncio.Event(), asyncio.Event()
     sent = []
@@ -2237,7 +2691,8 @@ def test_snapshot_body_is_fenced_when_owner_closes_after_headers(account_socket,
     assert sent[1:] == [{"type": "http.response.body", "body": b"", "more_body": False}]
 
 
-def test_closed_decision_fences_late_account_ticket_writer_after_waiter_cancellation(account_socket, monkeypatch):
+@pytest.mark.parametrize("change_decision", [False, True])
+def test_replacement_fences_late_account_ticket_writer_after_waiter_cancellation(account_socket, monkeypatch, change_decision):
     from core.browser_credential_ipc import seal_credential
     from vibe import browser_channel_setting as setting
 
@@ -2248,7 +2703,8 @@ def test_closed_decision_fences_late_account_ticket_writer_after_waiter_cancella
         _, hold_id = _activate_snapshot_hold(state, peer)
     browser_link = browser_channel._read_grant(hold_id=hold_id)["link_epoch"]
     registration = identity.load_registered_browser_identity()
-    owner, generation = _production_decision_for_ipc(monkeypatch, account_socket.service)
+    owner, generation = _production_decision_for_ipc(monkeypatch, state)
+    old_lifetime = state.service.generation
     pending, release_auth, returned = threading.Event(), threading.Event(), threading.Event()
     authority = remote_access._device_json_request
 
@@ -2262,7 +2718,7 @@ def test_closed_decision_fences_late_account_ticket_writer_after_waiter_cancella
     async def post(operation, data):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(state.private), base_url="http://controller") as client:
             return await client.post("/internal/browser-channel/" + operation, json=data,
-                                     headers={"X-Avibe-Browser-Generation": generation})
+                                     headers=internal_client._browser_generation_headers({}, old_lifetime))
 
     revoke = browser_account_channel.revoke_browser_link
 
@@ -2284,21 +2740,25 @@ def test_closed_decision_fences_late_account_ticket_writer_after_waiter_cancella
         try:
             assert pending.wait(3)
             admission.cancel()
-            closed = setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id).transition
-            assert closed.phase == "off" and not returned.is_set()
+            if change_decision:
+                assert setting.save_choice(False, owner, expected_decision=generation).closed
+                assert setting.save_choice(True, owner).transition.id != generation
+                device_channel_release.configure_browser_channel_at_startup()
+            newer = _replace_ipc_lifetime(monkeypatch, state)
+            assert newer.number > old_lifetime.number and not returned.is_set()
             assert state.client.portal.call(post, "account-recipient", {}).status_code == 503
-            setting.save_choice(True, owner)
-            device_channel_release.configure_browser_channel_at_startup()
         finally:
             release_auth.set()
         assert returned.wait(5)
     assert remote_access._device_json_request is authority
-    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
-    monkeypatch.setattr(state.service, "generation", True)
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)
         peer.send({"type": "authenticate", "credential": credential})
         assert peer.receive() == {"type": "ready"}
+        if not change_decision:
+            assert _recover(peer, hold_id=hold_id)["code"] == "attached"
+            assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+            return
         caller = _account_caller(state)
         _start_snapshot_turn(state, caller)
         offer = _request_handover(state, caller)
@@ -2308,8 +2768,8 @@ def test_closed_decision_fences_late_account_ticket_writer_after_waiter_cancella
         assert fresh != hold_id and browser_channel._read_grant(hold_id=fresh)["link_epoch"] == browser_link
 
 
-def test_old_attach_cleanup_cannot_delete_an_offer_from_a_reopened_controller(account_socket, monkeypatch):
-    from vibe import browser_channel_setting as setting
+def test_replacement_expires_orphan_offer_without_touching_its_successor(account_socket, monkeypatch):
+    from storage import browser_handover
 
     state = account_socket
     credential = _encoded(bytes(range(32)))
@@ -2321,64 +2781,49 @@ def test_old_attach_cleanup_cannot_delete_an_offer_from_a_reopened_controller(ac
         connection, = state.service._by_device.values()
         admission = connection.admission
 
-    owner, generation = _production_decision_for_ipc(monkeypatch, state.service)
+    _production_decision_for_ipc(monkeypatch, state)
+    old_lifetime = state.service.generation
     portal = state.client.portal
-    old = portal.call(browser_channel.BrowserChannel, state.manager.browser_receiving_turn_live)
-    before_writer, release_old, old_done = (threading.Event() for _ in range(3))
-    old_errors = []
-    discard = browser_channel._discard_interrupted_requests
+    caller = _account_caller(state)
+    with settings_writer() as db:
+        _create_session(db, caller.session_id)
+    old_ticket = portal.call(state.service.issue_admission_ticket, admission)
+    old = portal.call(state.service.attach, old_ticket)
+    prior = portal.call(state.service.create, caller, admission.link.device_id)["request_id"]
+    assert portal.call(state.service.status, caller, prior)["code"] == "pending"
 
-    def hold_first_cleanup(*args, **kwargs):
-        if before_writer.is_set():
-            return discard(*args, **kwargs)
-        before_writer.set()
-        assert release_old.wait(8)
-        try:
-            return discard(*args, **kwargs)
-        except MobileError as error:
-            old_errors.append(error.code)
-            raise
-        finally:
-            old_done.set()
+    # No detach on the old connection: simulate a crash after offering it.
+    current_lifetime = device_channel_release.start_browser_controller()
+    assert current_lifetime.id == old_lifetime.id and current_lifetime.number > old_lifetime.number
+    current = portal.call(partial(browser_channel.BrowserChannel, state.manager.browser_receiving_turn_live,
+                                  generation=current_lifetime))
+    assert portal.call(current.status, caller, prior)["code"] == "request_expired"
+    with pytest.raises(MobileError, match="request_expired"):
+        portal.call(current.cancel, caller, prior)
+    assert browser_channel._read_request(prior)["state"] == "pending"
 
-    monkeypatch.setattr(browser_channel, "_discard_interrupted_requests", hold_first_cleanup)
-    ticket = portal.call(old.issue_admission_ticket, admission)
-    old_attach = portal.start_task_soon(old.attach, ticket)
-    try:
-        assert before_writer.wait(3)
-        old_attach.cancel()
-        assert not old_done.is_set()
-        assert setting.save_choice(False, owner, expected_decision=generation).closed
-        reopened = setting.save_choice(True, owner).transition
-        assert reopened.id != generation
-        device_channel_release.configure_browser_channel_at_startup()
-        current = portal.call(browser_channel.BrowserChannel, state.manager.browser_receiving_turn_live)
-        new_ticket = portal.call(current.issue_admission_ticket, admission)
-        new_connection = portal.call(current.attach, new_ticket)
-        caller = _account_caller(state)
-        with settings_writer() as db:
-            _create_session(db, caller.session_id)
-        offer = portal.call(current.create, caller, admission.link.device_id)
-        request_id = offer["request_id"]
-        assert browser_channel._read_request(request_id)["connection_id"] == new_connection.id
-    finally:
-        release_old.set()
-    assert old_done.wait(5) and old_errors == ["authorization_unavailable"]
-    request = browser_channel._read_request(request_id)
-    assert request["state"] == "pending" and request["connection_id"] == new_connection.id
+    ticket = portal.call(current.issue_admission_ticket, admission)
+    fresh = portal.call(current.attach, ticket)
+    successor = portal.call(current.create, caller, admission.link.device_id)["request_id"]
+    row = browser_channel._read_request(successor)
+    assert row["state"] == "pending" and row["connection_id"] == fresh.id
+    assert browser_channel._read_request(prior)["connection_id"] == old.id
+    with settings_writer() as db:
+        db.execute(browser_handover.requests.update().where(browser_handover.requests.c.id == prior).values(expires_at=1))
+    from storage.db import get_cached_sqlite_engine
 
+    browser_handover.prune_expired(get_cached_sqlite_engine(), int(time.time()))
+    assert browser_channel._read_request(prior) is None
+    assert browser_channel._read_request(successor) == row
+    portal.call(state.service.detach, old)
+    assert browser_channel._read_request(successor) == row
 
 
 def test_outer_ui_can_deliver_one_admitted_frame_but_close_fences_next_operation(account_socket, monkeypatch):
     from vibe import browser_channel_setting as setting
 
     state = account_socket
-    owner, generation = _production_decision_for_ipc(monkeypatch, account_socket.service)
-
-    async def health():
-        return {"browser_account_loaded_generation": device_channel_release.browser_account_loaded_generation()}
-
-    monkeypatch.setattr(internal_client, "health_identity", health)
+    owner, generation = _production_decision_for_ipc(monkeypatch, state)
     admitted, deliver = asyncio.Event(), asyncio.Event()
 
     async def trap_first_body(message):
@@ -2422,7 +2867,7 @@ def test_outer_ui_can_deliver_one_admitted_frame_but_close_fences_next_operation
             reopened = setting.save_choice(True, owner).transition
             assert reopened.id != generation and not device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
             device_channel_release.configure_browser_channel_at_startup()
-            monkeypatch.setattr(state.service, "generation", reopened.id)
+            _replace_ipc_lifetime(monkeypatch, state)
             with _connect_http(state) as new:
                 fresh = _NoiseClient(new, state.key)
                 fresh.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
@@ -2819,9 +3264,7 @@ def test_handover_survives_replacement_of_the_controller_process(account_socket,
     # Link through the bootstrap fixture, then use the real saved generation
     # at the UI ingress and at each independent Controller startup.
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
-    monkeypatch.setattr(internal_client, "health_identity", AsyncMock(return_value={
-        "browser_account_loaded_generation": opened.id,
-    }))
+    assert opened.id == device_channel_release.browser_account_loaded_generation()
     accept_instance_account(state.claims["instance_id"], state.claims["sub"], "member", kind="organization")
     with settings_writer() as db:
         project = projects_service.create_project(db, os.environ["AVIBE_HOME"])
@@ -2829,6 +3272,7 @@ def test_handover_survives_replacement_of_the_controller_process(account_socket,
         backend = "vibey" if mode == "rerun" else "codex"
         db.execute(agent_sessions.update().where(agent_sessions.c.id == caller.session_id).values(agent_backend=backend))
     child = RestartableBrowserController(caller.session_id, state.claims, tmp_path, instance_setting=True)
+    monkeypatch.setattr(internal_client, "health_identity", child.health)
     invoke = state.client.portal.call
 
     def action(**data):
@@ -3019,7 +3463,7 @@ def test_chat_only_reports_definitive_off_for_an_authorized_projection(account_s
 
     monkeypatch.setattr(ui_server, "_request_authorization_context", authenticated)
     monkeypatch.setattr(ui_server, "_session_can_chat", lambda db, actor, session: session == caller.session_id)
-    owner, generation = _production_decision_for_ipc(monkeypatch, account_socket.service)
+    owner, generation = _production_decision_for_ipc(monkeypatch, state)
     base = f"/api/sessions/{caller.session_id}/browser-handovers"
     response = state.client.get(base)
     assert response.status_code == 200, response.text
@@ -3062,7 +3506,7 @@ def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_bindin
     subject, instance = state.claims["sub"], state.claims["instance_id"]
     accept_instance_account(instance, subject, "member")
     cookie = remote_session_cookie(paired_config, "linked@example.test", subject, role="member", access_source="email")
-    owner, generation = _production_decision_for_ipc(monkeypatch, account_socket.service)
+    owner, generation = _production_decision_for_ipc(monkeypatch, state)
     monkeypatch.setattr(ui_server, "_session_can_chat", lambda db, actor, session: session == caller.session_id)
     authority = ui_server._request_authorization_context
     forwarded = []
@@ -3089,7 +3533,9 @@ def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_bindin
 
     async def close_during_output(operation, payload, *, generation):
         response = await request_ipc(operation, payload, generation=generation)
-        choice = await asyncio.to_thread(setting.save_choice, False, owner, expected_decision=generation)
+        choice = await asyncio.to_thread(
+            setting.save_choice, False, owner, expected_decision=device_channel_release.decision_id(generation),
+        )
         assert choice.closed
         return response
 
@@ -3143,7 +3589,7 @@ def test_open_chat_clears_after_owner_closes_with_unavailable_scope(account_sock
     })
     with _connect_http(state) as stream:
         caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
-    _, generation = _production_decision_for_ipc(monkeypatch, state.service)
+    _, generation = _production_decision_for_ipc(monkeypatch, state)
     path = f"/api/sessions/{caller.session_id}/browser-handovers"
     assert state.client.get(path).json()["handovers"][0]["hold_id"] == hold_id
 
@@ -3181,7 +3627,7 @@ def test_closed_chat_preserves_unmarked_status_but_discards_unmarked_stream(acco
 
     from vibe import browser_channel_setting as setting
 
-    owner, generation = _production_decision_for_ipc(monkeypatch, account_socket.service)
+    owner, generation = _production_decision_for_ipc(monkeypatch, account_socket)
     assert setting.save_choice(False, owner, expected_decision=generation).closed
     base = "/api/sessions/synthetic-chat/browser-handovers"
 
@@ -3211,7 +3657,7 @@ def test_take_back_preserves_csrf_refresh_contract_at_the_fenced_route(account_s
     )
     monkeypatch.setattr(ui_server, "_request_authorization_context", lambda: principal)
     monkeypatch.setattr(ui_server, "_session_can_chat", lambda db, actor, session: session == caller.session_id)
-    _production_decision_for_ipc(monkeypatch, account_socket.service)
+    _production_decision_for_ipc(monkeypatch, state)
     path = f"/api/sessions/{caller.session_id}/browser-handovers/{hold_id}/take-back"
     headers = {"Origin": "https://127.0.0.1", "X-Vibe-CSRF-Token": "stale-token"}
     stale = state.client.post(path, headers=headers)

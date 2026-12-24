@@ -5,7 +5,18 @@ import type { DefaultNamespace, Namespace, TOptions } from 'i18next';
 import 'i18next';
 
 type MergedResources = typeof en & typeof accountEn;
-export type TranslationTextKey = ResourceTextPaths<typeof en> | ResourceTextPaths<typeof accountEn>;
+// Switch-on-only keys live in ./topicList/{en,zh}.json (kept out of this
+// ambient file's import graph so desktop bootstrap builds stay untouched;
+// translationContract.test.ts pins this union against TOPIC_LIST_ONLY_KEYS).
+export type TopicListOnlyKey =
+  | 'errors.not_in_list'
+  | 'errors.move_project_archived'
+  | 'errors.move_failed'
+  | 'errors.move_refused';
+export type TranslationTextKey =
+  | ResourceTextPaths<typeof en>
+  | ResourceTextPaths<typeof accountEn>
+  | TopicListOnlyKey;
 type AnyResourceKey = ResourcePaths<typeof en> | ResourcePaths<typeof accountEn>;
 type PluralSuffix = 'zero' | 'one' | 'two' | 'few' | 'many' | 'other';
 type PluralBase<K extends string> = K extends `${string}_${string}`

@@ -41,7 +41,7 @@ export function HeldBot({
     dismiss: noop,
     cancelSettling: noop,
     ...hold,
-    level: hold.level ?? meterFor(hold.phase ?? 'idle'),
+    level: hold.level ?? meterFor(hold.micStarting ? 'starting' : (hold.phase ?? 'idle')),
   };
   const held = view.phase === 'idle' ? null : { handle, phase: view.phase, progress: hold.progress ?? 0, pointer };
   const face = bot ? { name: displayName(bot), avatar: bot.avatar } : null;

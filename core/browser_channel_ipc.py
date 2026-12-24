@@ -89,8 +89,11 @@ def _agent_caller(manager, env):
     return replace(caller, turn_id=entry.logical_turn_id)
 
 
-def register_browser_channel_ipc(app, manager, read_body):
-    service = manager.browser_channel = BrowserChannel(manager.browser_receiving_turn_live)
+def register_browser_channel_ipc(app, manager, read_body, *, generation=None):
+    service = manager.browser_channel = BrowserChannel(
+        manager.browser_receiving_turn_live,
+        generation=device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL if generation is None else generation,
+    )
     envelopes = CredentialEnvelopes()
 
     async def dispatch(request: Request, operation: str, *, account: bool):
@@ -182,8 +185,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 if verb == "request":
                     return await service.create(caller, target)
                 if verb == "cancel":
-                    await service.cancel(caller, target)
-                    return {"request_id": target, "code": "request_cancelled"}
+                    return await service.cancel(caller, target)
                 if verb == "wait-for-user":
                     await service.wait_for_user(caller, target)
                     return {"hold_id": target, "code": "waiting_for_user"}
@@ -208,7 +210,13 @@ def register_browser_channel_ipc(app, manager, read_body):
         try:
             if generation:
                 if (operation != "agent" and generation is not True
-                        and request.headers.getlist("X-Avibe-Browser-Generation") != [generation]):
+                        and request.headers.getlist("X-Avibe-Browser-Generation") != [device_channel_release.decision_id(generation)]):
+                    raise MobileError("authorization_unavailable", 503)
+                number = device_channel_release.controller_number(generation)
+                if (operation != "agent" and number is not None
+                        and (request.headers.getlist("X-Avibe-Browser-Controller-Generation") != [str(number)]
+                             or request.headers.getlist("X-Avibe-Browser-Controller-Id")
+                             != [device_channel_release.controller_incarnation(generation)])):
                     raise MobileError("authorization_unavailable", 503)
                 await asyncio.to_thread(device_channel_release.require_browser_account_channel, generation=generation)
             response = await dispatch(request, operation, account=bool(generation))
@@ -218,7 +226,7 @@ def register_browser_channel_ipc(app, manager, read_body):
         except MobileError as error:
             return JSONResponse({"code": error.code}, status_code=error.status)
 
-    app.add_middleware(browser_channel_runtime.AccountOutput, path="/internal/browser-channel/")
+    app.add_middleware(browser_channel_runtime.AccountOutput, path="/internal/browser-channel/", generation=service.generation)
     app.add_api_route("/internal/browser-channel/{operation}", account_fenced_dispatch, methods=["POST"])
 
 
