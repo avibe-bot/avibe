@@ -306,6 +306,8 @@ class SessionHandler(BaseHandler):
         that as a session error makes a deliberate teardown look like a backend
         crash.
         """
+        if getattr(client, "_vibe_intentional_teardown", None) == "stopped":
+            return True
         if not getattr(client, "_vibe_intentional_teardown", False):
             started_at = self.claude_intentional_teardowns.get(composite_key)
             if started_at is None:

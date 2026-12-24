@@ -30,7 +30,8 @@ from tests.test_workbench_stop_wait import SID, _active, _press, _row
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX subprocess exit codes')
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', [
-    'term', 'caught', 'kill', 'chat', 'late', 'missed', 'survived', 'cancel', 'crash', 'refresh',
+    'term', 'caught', 'code0', 'code1', 'code15', 'stall', 'kill', 'chat', 'late',
+    'missed', 'survived', 'cancel', 'crash', 'refresh',
 ])
 async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monkeypatch, tmp_path, case):
     engine, pushes = episode
@@ -89,8 +90,8 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
         sys.executable, '-I', '-S', '-c',
         'import signal, sys, time\n'
         'if sys.argv[1] == "kill": signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
-        'elif sys.argv[1] != "term": signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n'
-        'print("ready", flush=True)\ntime.sleep(20)', case,
+        'elif sys.argv[1] != "term": signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[2])))\n'
+        'print("ready", flush=True)\ntime.sleep(20)', case, case[4:] if case.startswith('code') else '143',
         cwd=tmp_path, env={'HOME': str(tmp_path)}, stdout=asyncio.subprocess.PIPE,
     )
 
@@ -122,6 +123,18 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
     receiver = agent.receiver_tasks[key] = asyncio.create_task(
         agent._receive_messages(client, base, str(tmp_path), context, composite_key=key))
     tasks = [receiver]
+    if case == 'stall':
+        import time
+        from modules.agents import claude_process_reaper as reaper
+
+        real_signal = reaper._signal_pid
+
+        def then_block(pid, sig, logger):
+            ok = real_signal(pid, sig, logger)
+            asyncio.get_running_loop().call_soon(time.sleep, 1.2)
+            return ok
+
+        monkeypatch.setattr(reaper, '_signal_pid', then_block)
     try:
         assert await asyncio.wait_for(child.stdout.readline(), 5) == b'ready\n'
         if case in ('crash', 'refresh'):
@@ -158,7 +171,9 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
                 else:
                     assert result['ok'] and result['process_killed'], result
         await asyncio.wait_for(asyncio.gather(*tasks), 5)
-        assert child.returncode == {'term': -signal.SIGTERM, 'kill': -signal.SIGKILL}.get(case, 143)
+        assert child.returncode == {
+            'term': -signal.SIGTERM, 'kill': -signal.SIGKILL, 'code0': 0, 'code1': 1, 'code15': 15,
+        }.get(case, 143)
         with engine.connect() as conn:
             turn = store.get_turn(conn, tid)
             notices = [messages_service.get_message(conn, mid) for mid in conn.scalars(select(messages.c.id).where(
