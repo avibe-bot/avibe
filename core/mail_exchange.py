@@ -447,6 +447,7 @@ class _Round:
 
     def pull(self) -> None:
         service = self.exchange
+        service.polled_at = None
         if wait := self.store.open_budget():
             service.next_pull = wait.retry_at.timestamp()
             return
@@ -762,7 +763,7 @@ class _Round:
         self.work("holds", self.release_holds)
         if service.submitting.is_set():
             return None
-        if service.next_pull > service.polled_at + 30 and not connector_requested():
+        if service.polled_at is not None and not connector_requested():
             service.next_pull = min(service.next_pull, service.polled_at + 30)
         if not _future(service.next_pull) and suspend_elapsed() >= service.quiet_until:
             try:
@@ -796,7 +797,8 @@ class MailExchange:
         self.delays: dict[tuple, tuple[float, int]] = {}
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
-        self.cleanup_at = self.polled_at = self.quiet_until = 0.0
+        self.cleanup_at = self.quiet_until = 0.0
+        self.polled_at: float | None = None
         self.lane_busy = False
         self._scope = None
 
@@ -813,12 +815,13 @@ class MailExchange:
         if self._scope != scope:
             self._scope = scope
             self.active = self.label = None
+            self.polled_at = None
             self.next_pull = self.retry_at = self.address_until = self.cleanup_at = 0
             self.failures = 0
             self.delays.clear()
             self.limits.clear()
             self.misses.clear()
-        if wake:
+        if wake and self.polled_at is not None:
             self.next_pull = 0  # Only the ordinary poll. Leave every failure and rate deadline intact.
         if _future(self.retry_at):
             return None

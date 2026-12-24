@@ -886,9 +886,11 @@ def test_poll_clock_and_remote_access_stop(homes, monkeypatch, remote, period):
 
 
 def test_ring_during_pull_and_busy_lane_keeps_one_trailing_poll(homes, monkeypatch):
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
     work = ExchangeWork(homes.use("One").engine, Mock())
+    monkeypatch.setattr(mail_exchange_work, "time", SimpleNamespace(monotonic=lambda: homes.elapsed))
     monkeypatch.setattr(mail_exchange_work, "_links", lambda: None)
     homes.relay.after["pull"] = work.wake
     work._tick()

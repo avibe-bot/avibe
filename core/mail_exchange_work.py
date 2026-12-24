@@ -14,6 +14,10 @@ from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane, RuntimeWorkSuper
 from storage.models import state_meta
 from storage.state_switches import _enabled
 
+if TYPE_CHECKING:
+    from core.mail_exchange import MailExchange
+    from sqlalchemy.engine import Engine
+
 _SAMPLE = 3.0
 
 
@@ -27,10 +31,6 @@ def _links() -> frozenset | None:
                          if name in up for addr in addresses if addr.family in (socket.AF_INET, socket.AF_INET6))
     except (OSError, RuntimeError, psutil.Error):
         return None
-
-if TYPE_CHECKING:
-    from core.mail_exchange import MailExchange
-    from sqlalchemy.engine import Engine
 
 
 def read_marker(raw: str | None) -> dict:
@@ -56,6 +56,7 @@ class ExchangeWork:
         self._hint = self._handled = None
         self._due = 0.0
         self._resume_pending = False
+        self._last_idle = 0.0
         self._sample: tuple[float, float] | None = None
         self._links: frozenset | None = None
 
@@ -75,7 +76,8 @@ class ExchangeWork:
         resumed = False
         if previous:
             gap = elapsed - previous[0]
-            resumed = gap - (now - previous[1]) > .5 or gap > _SAMPLE + 1
+            resumed = gap - (now - previous[1]) > .5 or elapsed - self._last_idle > _SAMPLE + 1
+        self._last_idle = elapsed
         links = _links()
         if links is not None:
             resumed |= self._links is not None and bool(links - self._links)
@@ -116,8 +118,9 @@ class ExchangeWork:
         if not wake and elapsed < self._due:
             return min(_SAMPLE, self._due - elapsed)
         delay = self.service.tick(wake=wake)
-        # Time spent doing work is not a missed sample.
-        self._sample = suspend_elapsed(), time.monotonic()
+        # Time spent doing work is not an idle gap. Keep the clock sample
+        # across the tick, though: the machine can sleep during a pull too.
+        self._last_idle = suspend_elapsed()
         if self.service.lane_busy:
             self._due = 0
             return delay
