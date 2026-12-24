@@ -843,6 +843,8 @@ export type NativeVoiceCaptureStarted = {
   firstBufferMs?: number;
   bufferedBytes?: number;
   deviceFallback?: boolean;
+  /** Whether haptics during recording were in force once the input started (`allowed`, `failed`, `refused`). */
+  haptics?: string;
 };
 
 /** What a take's App capture says: a chunk of PCM (base64, Int16 little-endian), or its end. */

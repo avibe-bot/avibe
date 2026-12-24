@@ -265,9 +265,14 @@ describe('NativePcmCapture', () => {
         phase: 'timings',
         take: 'n0123456789abcdef',
         timings: {
-          variant: 'early', restarts: 1,
+          variant: 'early', restarts: 1, cfgAt: 612,
           cfgFrom: 'MicrophoneBuiltIn', cfgFromHz: 48_000, cfgFromCh: 1,
           cfgTo: 'AirPodsMicrophone', cfgToHz: 24_000, cfgToCh: 1,
+          cueMs: 245,
+          interruptReason: 'route_disconnected',
+          interruptRestart: 'helped',
+          haptics: 'refused',
+          cuePeakDbfs: -18,
         },
       });
     }
@@ -275,10 +280,53 @@ describe('NativePcmCapture', () => {
     const attempt = trace.toEvent('sent').attempts[0];
     expect(attempt).toMatchObject({
       holdRestarts: 1,
+      holdCfgMs: 612,
       holdCfgFrom: 'MicrophoneBuiltIn', holdCfgFromHz: 48_000, holdCfgFromCh: 1,
       // A port the trace does not name is `other`.
       holdCfgTo: 'other', holdCfgToHz: 24_000, holdCfgToCh: 1,
+      cueMs: 245,
+      holdInterruptReason: 'route_disconnected',
+      holdInterruptRestart: 'helped',
+      holdHaptics: 'refused',
+      holdCuePeakDbfs: -18,
     });
+  });
+
+  it('drops out-of-range or unknown interruption, haptics, and post-cue peak fields and passes start haptics', async () => {
+    const on = handlers();
+    const trace = new VoiceCaptureTrace('hold', 'dictation-closed');
+    adoptAnswer = async () => ({
+      sampleRate: 16_000,
+      timings: {
+        variant: 'late',
+        cueMs: -1,
+        cfgAt: 12.5,
+        interruptReason: 'free text from phone',
+        interruptRestart: 'maybe',
+        haptics: 'muted_by_user',
+        cuePeakDbfs: 1,
+      },
+    });
+    const capture = adoptedCaptureFactory('n0123456789abcdef')(emptyVoiceStream(), 16_000, 0, on, 5_000, trace) as NativePcmCapture;
+    await capture.start();
+    const attempt = trace.toEvent('sent').attempts[0];
+    expect(attempt.cueMs).toBeUndefined();
+    expect(attempt.holdCfgMs).toBeUndefined();
+    expect(attempt.holdInterruptReason).toBeUndefined();
+    expect(attempt.holdInterruptRestart).toBeUndefined();
+    expect(attempt.holdHaptics).toBeUndefined();
+    expect(attempt.holdCuePeakDbfs).toBeUndefined();
+    capture.stop();
+    for (const listener of [...listeners]) listener({ take: 'n0123456789abcdef', ended: true });
+
+    // Second start path (`voice.captureStart`) also forwards `haptics`.
+    const startTrace = new VoiceCaptureTrace('hold', 'dictation-start-haptics');
+    startAnswer = async () => ({ sampleRate: 16_000, activateMs: 20, engineMs: 15, haptics: 'failed' });
+    const startCapture = new NativePcmCapture(handlers(), 5_000, startTrace);
+    await startCapture.start();
+    expect(startTrace.toEvent('sent').attempts[0]).toMatchObject({ holdHaptics: 'failed' });
+    startCapture.stop();
+    emit({ ended: true });
   });
 
   it('keeps none of the counts of taps of unknown length when the App\'s line is not what it writes', async () => {

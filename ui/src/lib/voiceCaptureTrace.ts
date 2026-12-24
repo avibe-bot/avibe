@@ -207,16 +207,41 @@ export type VoiceCaptureAttempt = {
   holdTapsC100?: number;
   holdTapsC120?: number;
   /** The App's engine had its configuration changed under the take (a headset came or went, or
-   *  the hardware's format settled): how often it started again, and the last change's input
-   *  port, rate and channels before and after (`none`: no input). */
+   *  the hardware's format settled): how often it started again, when it changed (ms from
+   *  touch-down), and the last change's input port, rate and channels before and after (`none`:
+   *  no input). */
   holdRestarts?: number;
+  holdCfgMs?: number;
   holdCfgFrom?: VoiceInputPort;
   holdCfgFromHz?: number;
   holdCfgFromCh?: number;
   holdCfgTo?: VoiceInputPort;
   holdCfgToHz?: number;
   holdCfgToCh?: number;
+  /** Milliseconds from touch-down to the vibration (`voiceHold` 4: when first real audio arrived). */
+  cueMs?: number;
+  /** Audio-session interruption reason code during the take, and whether the single pre-audio
+   *  interruption restart happened and helped. */
+  holdInterruptReason?: VoiceHoldInterruptReason;
+  holdInterruptRestart?: VoiceHoldInterruptRestart;
+  /** Whether `allowHapticsAndSystemSoundsDuringRecording` was in force when the vibration fired
+   *  (or when the input started on the page-started path). */
+  holdHaptics?: VoiceHoldHaptics;
+  /** Peak level in dBFS of the 150 ms of captured audio after the vibration. */
+  holdCuePeakDbfs?: number;
 };
+
+export type VoiceHoldInterruptReason =
+  | 'default'
+  | 'app_suspended'
+  | 'mic_muted'
+  | 'route_disconnected'
+  | 'none'
+  | 'other';
+
+export type VoiceHoldInterruptRestart = 'helped' | 'no_audio' | 'failed';
+
+export type VoiceHoldHaptics = 'allowed' | 'failed' | 'refused';
 
 export type VoiceHoldWhy = 'other' | 'bluetooth' | 'unknown';
 

@@ -392,7 +392,9 @@ final class NativeHoldCaptureTests: XCTestCase {
         // 2: a tap is never taken for a hold. The page names surfaces from 2 on, so the one
         // build that announced 1 (TestFlight 50.1) follows nothing. 3: a surface may name when
         // its input starts (`startAfterMs`) and whether anything is prepared before (`prepare`).
-        XCTAssertEqual(NativeShellMetadata.capabilities["voiceHold"], 3)
+        // 4: the vibration and `{phase: "live"}` wait for the first real audio at or after
+        // recognition, never earlier.
+        XCTAssertEqual(NativeShellMetadata.capabilities["voiceHold"], 4)
         XCTAssertEqual(
             NativeBridgeMethod.allCases.map(\.rawValue).filter { $0.hasPrefix("voice.hold") },
             ["voice.holdSurfaces", "voice.holdAdopt", "voice.holdReject"]
@@ -423,9 +425,9 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertTrue(notes.isEmpty)
     }
 
-    /// The cue (the haptic here, the preview from the page's event) comes
-    /// when the hold is recognised, while the microphone has answered
-    /// neither its preparing nor its start.
+    /// `recognised` goes to the page at the hold threshold so its card appears
+    /// while the microphone is still starting; the vibration and `live` wait
+    /// until the first real audio arrives.
     func testTheCueComesAtRecognitionWhateverTheMicrophoneIsDoing() throws {
         let audio = FakeAudio()
         audio.holdsAnswers = true
@@ -435,7 +437,7 @@ final class NativeHoldCaptureTests: XCTestCase {
         clock = 200
         XCTAssertTrue(fire(NativeHoldCapture.defaultHoldSeconds))
 
-        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(haptics, ["prepare"])
         XCTAssertEqual(holdEvents.count, 1)
         XCTAssertEqual(holdEvents.first?["phase"] as? String, "recognised")
         XCTAssertEqual(holdEvents.first?["surface"] as? String, "composer")
@@ -447,8 +449,13 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(audio.pendingAnswers, 2)
 
         audio.answer()
-        XCTAssertEqual(haptics, ["prepare", "fire"])
+        // Engine started, still no real audio: still no vibration or `live`.
+        XCTAssertEqual(haptics, ["prepare"])
         XCTAssertEqual(holdEvents.count, 1)
+
+        audio.onPCM?(Data([1, 0]))
+        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
     }
 
     func testAHoldsAudioWaitsInMemoryUntilItsPageTakesIt() throws {
@@ -468,9 +475,10 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(heard, [.pcm(Data([1, 0, 2, 0]))])
         XCTAssertEqual(timings["variant"] as? String, "quiet")
         XCTAssertEqual(timings["recognisedAt"] as? Int, 200)
-        XCTAssertEqual(timings["hapticAt"] as? Int, 200)
+        XCTAssertEqual(timings["hapticAt"] as? Int, 240)
+        XCTAssertEqual(timings["cueMs"] as? Int, 240)
         XCTAssertEqual(timings["liveAt"] as? Int, 200)
-        XCTAssertEqual(timings["cueToLive"] as? Int, 0)
+        XCTAssertEqual(timings["cueToLive"] as? Int, -40)
         XCTAssertEqual(timings["firstBufferAt"] as? Int, 240)
         XCTAssertEqual(timings["firstBufferBytes"] as? Int, 2)
         XCTAssertEqual(timings["adoptedAt"] as? Int, 250)
@@ -499,19 +507,19 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertFalse(capture.followsPress)
         XCTAssertEqual(holdEvents.last?["phase"] as? String, "timings")
         XCTAssertEqual((holdEvents.last?["timings"] as? [String: Any])?["releasedAt"] as? Int, 900)
-        XCTAssertTrue(try XCTUnwrap(notes.last).contains(" rec=200 hap=200 start=5 live=200 gap=0 e=27 q=200 "), notes.last ?? "")
+        XCTAssertTrue(try XCTUnwrap(notes.last).contains(" rec=200 hap=240 start=5 live=200 gap=-40 e=27 q=200 "), notes.last ?? "")
         XCTAssertTrue(try XCTUnwrap(notes.last).hasSuffix("end=stopped"), notes.last ?? "")
     }
 
     /// A surface that moved under the finger: the App recognises a hold the
-    /// page does not. The haptic was the cost; nothing recorded is kept or
-    /// reaches the page.
+    /// page does not. Nothing recorded is kept or reaches the page.
     func testAHoldThePageRefusesIsDroppedWithNothingDelivered() throws {
         let audio = FakeAudio()
         let (capture, webView) = makeHoldCapture(audio)
         let take = try hold(capture, in: webView)
-        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(haptics, ["prepare"])
         audio.onPCM?(Data([1, 0]))
+        XCTAssertEqual(haptics, ["prepare", "fire"])
 
         capture.reject(take: "other", webView: webView)
         XCTAssertEqual(capture.currentTake, take)
@@ -522,7 +530,7 @@ final class NativeHoldCaptureTests: XCTestCase {
         audio.onPCM?(Data([2, 0]))
         drain()
         XCTAssertTrue(heard.isEmpty)
-        XCTAssertEqual(holdEvents.count, 1)
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
         XCTAssertTrue(try XCTUnwrap(notes.last).hasSuffix("end=rejected"), notes.last ?? "")
         assertGone(capture.adopt(take: take, webView: webView))
     }
@@ -669,15 +677,20 @@ final class NativeHoldCaptureTests: XCTestCase {
             XCTAssertEqual(audio.calls, [], why)
 
             let take = try hold(capture, in: webView)
-            XCTAssertEqual(haptics, ["prepare", "prepare", "fire"], why)
+            XCTAssertEqual(haptics, ["prepare", "prepare"], why)
             XCTAssertEqual(audio.calls, ["begin"], why)
             clock += 150
             audio.answer()
+            XCTAssertEqual(haptics, ["prepare", "prepare"], why)
+            clock += 50
+            audio.onPCM?(Data([1, 0]))
+            XCTAssertEqual(haptics, ["prepare", "prepare", "fire"], why)
             let timings = try capture.adopt(take: take, webView: webView).get()
             XCTAssertEqual(timings["variant"] as? String, "late", why)
             XCTAssertEqual(timings["why"] as? String, why)
-            // The cue came before the microphone was live, by this much.
-            XCTAssertEqual(timings["cueToLive"] as? Int, 150, why)
+            // The vibration came when real audio arrived, 50 ms after engine.start() returned.
+            XCTAssertEqual(timings["cueMs"] as? Int, 400, why)
+            XCTAssertEqual(timings["cueToLive"] as? Int, -50, why)
             XCTAssertEqual(timings["liveEarly"] as? Int, 27, why)
             XCTAssertEqual(timings["liveQuiet"] as? Int, 205, why)
             capture.stop(take: take)
@@ -1178,13 +1191,14 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(heard.last, .ended(reason: nil))
         var timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
         XCTAssertEqual(timings["restarts"] as? Int, 1)
+        XCTAssertEqual(timings["cfgAt"] as? Int, 200)
         XCTAssertEqual(timings["cfgFrom"] as? String, "MicrophoneBuiltIn")
         XCTAssertEqual(timings["cfgFromHz"] as? Int, 48_000)
         XCTAssertEqual(timings["cfgTo"] as? String, "MicrophoneBuiltIn")
         XCTAssertEqual(timings["cfgToHz"] as? Int, 24_000)
         XCTAssertEqual(timings["cfgToCh"] as? Int, 1)
         XCTAssertTrue(
-            try XCTUnwrap(notes.last).hasSuffix(" end=stopped rs=1 cfg=BuiltIn:48000/1>BuiltIn:24000/1"),
+            try XCTUnwrap(notes.last).hasSuffix(" end=stopped rs=1 cfg=BuiltIn:48000/1>BuiltIn:24000/1 cfgt=200"),
             notes.last ?? ""
         )
         // A hold's full line, every time and this change named, keeps its
@@ -1194,8 +1208,10 @@ final class NativeHoldCaptureTests: XCTestCase {
         (full.startAfterMs, full.deliveryMs, full.categoryMs, full.activateMs, full.prepareMs) = (50, 29, 26, 54, 19)
         (full.armedAt, full.beginAt, full.recognisedAt, full.hapticAt, full.startMs) = (107, 107, 217, 217, 658)
         (full.liveAt, full.firstBufferAt, full.firstBufferBytes, full.adoptedAt, full.releasedAt) = (767, 858, 2720, 227, 1219)
+        full.cuePeakDbfs = -14
         full.end = "stopped"
         full.restarts = 1
+        full.cfgAt = 600
         full.change = NativeHoldInputChange(from: builtIn, to: settled, restarted: true)
         XCTAssertTrue(full.line.prefix(NativeHoldTimings.maximumLength).contains(" end=stopped"), full.line)
 
@@ -1212,7 +1228,7 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(timings["cfgFrom"] as? String, "MicrophoneBuiltIn")
         XCTAssertEqual(timings["cfgTo"] as? String, "none")
         XCTAssertNil(timings["cfgToHz"])
-        XCTAssertTrue(try XCTUnwrap(notes.last).hasSuffix(" end=route cfg=BuiltIn:48000/1>none!"), notes.last ?? "")
+        XCTAssertTrue(try XCTUnwrap(notes.last).hasSuffix(" end=route cfg=BuiltIn:48000/1>none! cfgt=200"), notes.last ?? "")
     }
 
     /// A take the page started keeps the change on the phone's line.
@@ -1244,9 +1260,9 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(notes.last).contains(" dly=18 "), notes.last ?? "")
     }
 
-    /// Started before recognition too, the cue does not wait for the
-    /// microphone: preparing that has not answered keeps the start waiting,
-    /// and recognition starts it with the cue.
+    /// Started before recognition too, `recognised` goes at the threshold
+    /// while preparing has not answered, and recognition starts the input;
+    /// vibration and `live` wait until real audio arrives.
     func testTheCueComesAtRecognitionWhileAStartBeforeItHasNotAnswered() {
         startsAtTouchDown = true
         let audio = FakeAudio()
@@ -1261,13 +1277,17 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(audio.calls, ["arm"])
         clock = 200
         XCTAssertTrue(fire(NativeHoldCapture.defaultHoldSeconds))
-        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(haptics, ["prepare"])
         XCTAssertEqual(holdEvents.first?["phase"] as? String, "recognised")
         XCTAssertEqual(audio.calls, ["arm", "begin"])
         XCTAssertEqual(audio.pendingAnswers, 2)
-        // Preparing answers later: nothing more is started.
+        // Preparing answers later: nothing more is started, still no vibration before audio.
         audio.answer()
         XCTAssertEqual(audio.calls, ["arm", "begin"])
+        XCTAssertEqual(haptics, ["prepare"])
+        audio.onPCM?(Data([1, 0]))
+        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
     }
 
     /// A recognised hold whose page never took it ends however it ends
@@ -2019,11 +2039,14 @@ final class NativeHoldCaptureTests: XCTestCase {
         // A move that had been waiting, within the slop: still a press.
         capture.touchMoved(to: CGPoint(x: 100, y: 724), in: webView)
         hearTouches()
-        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(haptics, ["prepare"])
         let take = try XCTUnwrap(holdEvents.last?["take"] as? String)
         XCTAssertEqual(holdEvents.last?["phase"] as? String, "recognised")
-        // When the cue was given, by the App's clock: the main thread's lateness shows.
+        // When the hold was recognised, by the App's clock: the main thread's lateness shows.
         XCTAssertEqual(try capture.adopt(take: take, webView: webView).get()["recognisedAt"] as? Int, 450)
+        audio.onPCM?(Data([1, 0]))
+        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
         // Asked once: catching up again gives nothing more.
         hearTouches()
         XCTAssertEqual(haptics, ["prepare", "fire"])
@@ -2628,6 +2651,343 @@ final class NativeHoldCaptureTests: XCTestCase {
         XCTAssertEqual(result as? String, #"["invalid_argument","invalid_argument","invalid_argument","invalid_argument"]"#)
         XCTAssertEqual(idleTimerValues, [true, false])
     }
+
+    // MARK: No HFP detour, pre-audio interruption restart, live cue & trace
+
+    /// Output on the speaker (even with a Bluetooth headset connected) omits
+    /// `.allowBluetooth` so the session takes the built-in microphone directly;
+    /// output on a Bluetooth headset keeps `.allowBluetooth`; a route change
+    /// between touch-down and recognition uses the live route at `begin`.
+    func testNonBluetoothOutputOmitsAllowBluetoothAndTracksRouteChanges() throws {
+        // Category options directly enforce the HFP boundary.
+        let speakerOptions = SystemNativeHoldCaptureAudio.categoryOptions(allowBluetooth: false)
+        XCTAssertTrue(speakerOptions.contains(.defaultToSpeaker))
+        XCTAssertFalse(speakerOptions.contains(.allowBluetooth))
+        let headsetOptions = SystemNativeHoldCaptureAudio.categoryOptions(allowBluetooth: true)
+        XCTAssertTrue(headsetOptions.contains(.defaultToSpeaker))
+        XCTAssertTrue(headsetOptions.contains(.allowBluetooth))
+
+        // 1. Speaker output (e.g. headset connected in pocket): arm, begin, and start omit Bluetooth.
+        let audio = FakeAudio()
+        audio.route = "Speaker"
+        audio.routeIsBluetooth = false
+        let (capture, webView) = makeHoldCapture(audio)
+        let speakerTake = try hold(capture, in: webView)
+        XCTAssertEqual(audio.armAllowBluetooth, [false])
+        XCTAssertEqual(audio.beginAllowBluetooth, [false])
+        capture.stop(take: speakerTake)
+        drain()
+
+        // Second start path (`voice.captureStart`) follows the same rule.
+        _ = try capture.start(take: "page-speaker", webView: webView) { _ in }.get()
+        XCTAssertEqual(audio.startAllowBluetooth, [false])
+        capture.stop(take: "page-speaker")
+        drain()
+
+        // 2. Output on the headset: keeps `.allowBluetooth` on both hold and start paths.
+        audio.route = "BluetoothA2DPOutput"
+        audio.routeIsBluetooth = true
+        let headsetTake = try hold(capture, in: webView)
+        XCTAssertEqual(audio.armAllowBluetooth, [false]) // late: not armed at touch-down
+        XCTAssertEqual(audio.beginAllowBluetooth, [false, true])
+        capture.stop(take: headsetTake)
+        drain()
+
+        _ = try capture.start(take: "page-headset", webView: webView) { _ in }.get()
+        XCTAssertEqual(audio.startAllowBluetooth, [false, true])
+        capture.stop(take: "page-headset")
+        drain()
+
+        // 3. Route changes between touch-down and recognition: live route at `begin` governs.
+        // Headset at touch-down -> Speaker by recognition => no Bluetooth HFP.
+        audio.route = "BluetoothA2DPOutput"
+        audio.routeIsBluetooth = true
+        capture.touchDown(at: Self.onComposer, in: webView)
+        audio.route = "Speaker"
+        audio.routeIsBluetooth = false
+        clock += 200
+        XCTAssertTrue(fire(NativeHoldCapture.defaultHoldSeconds))
+        let switchedToSpeaker = try XCTUnwrap(holdEvents.last?["take"] as? String)
+        XCTAssertEqual(audio.beginAllowBluetooth.last, false)
+        capture.stop(take: switchedToSpeaker)
+        drain()
+
+        // Other audio on Speaker at touch-down -> Headset by recognition => allows Bluetooth.
+        audio.otherAudioPlaying = true
+        audio.route = "Speaker"
+        audio.routeIsBluetooth = false
+        capture.touchDown(at: Self.onComposer, in: webView)
+        audio.route = "BluetoothA2DPOutput"
+        audio.routeIsBluetooth = true
+        clock += 200
+        XCTAssertTrue(fire(NativeHoldCapture.defaultHoldSeconds))
+        let switchedToHeadset = try XCTUnwrap(holdEvents.last?["take"] as? String)
+        XCTAssertEqual(audio.beginAllowBluetooth.last, true)
+        capture.stop(take: switchedToHeadset)
+        drain()
+    }
+
+    /// An interruption before the first real audio while the finger is still
+    /// down restarts the input once, keeps the take alive, suppresses vibration
+    /// and `live` during the restart, and marks the restart as `helped` once
+    /// post-restart audio arrives.
+    func testAnInterruptionBeforeFirstAudioWithFingerDownRestartsOnceAndRecordsOutcome() throws {
+        let audio = FakeAudio()
+        audio.holdsAnswers = true
+        let (capture, webView) = makeHoldCapture(audio)
+        let take = try hold(capture, in: webView)
+        _ = try capture.adopt(take: take, webView: webView).get()
+        audio.answer() // arm + begin complete
+        XCTAssertEqual(haptics, ["prepare"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised"])
+
+        // Interruption before first buffer, with finger still down.
+        let staleOnPCM = audio.onPCM
+        clock += 100
+        audio.onInterruption?(.routeDisconnected)
+        XCTAssertEqual(audio.calls, ["arm", "begin", "restart"])
+        XCTAssertEqual(audio.restartAllowBluetooth, [false])
+        XCTAssertEqual(capture.currentTake, take)
+        XCTAssertFalse(heard.contains { if case .ended = $0 { true } else { false } })
+
+        // Stale PCM from the interrupted engine is ignored; no vibration during restart.
+        staleOnPCM?(Data([9, 0]))
+        XCTAssertEqual(haptics, ["prepare"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised"])
+
+        // Restart completes; still no audio, so still no vibration or `live`.
+        clock += 80
+        audio.answer()
+        XCTAssertEqual(haptics, ["prepare"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised"])
+
+        // First real audio arrives after restart: vibration + `live`, and `interruptRestart` is `helped`.
+        clock += 60
+        audio.onPCM?(Data([5, 0]))
+        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
+        XCTAssertEqual(heard, [.pcm(Data([5, 0]))])
+
+        capture.stop(take: take)
+        drain()
+        let timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["interruptReason"] as? String, "route_disconnected")
+        XCTAssertEqual(timings["interruptRestart"] as? String, "helped")
+        XCTAssertEqual(timings["cueMs"] as? Int, 440)
+        XCTAssertTrue(try XCTUnwrap(notes.last).contains(" ir=route_disconnected irs=helped"), notes.last ?? "")
+    }
+
+    /// An interruption before the first audio ends as today if the finger is
+    /// already up, or if the single restart fails (e.g. a real call refuses activation).
+    func testAnInterruptionBeforeFirstAudioWithFingerUpOrRefusedActivationEndsAsToday() throws {
+        // 1. Finger already up when interruption arrives: never restarts.
+        let audio = FakeAudio()
+        let (capture, webView) = makeHoldCapture(audio)
+        let upTake = try hold(capture, in: webView)
+        _ = try capture.adopt(take: upTake, webView: webView).get()
+        capture.touchEnded(in: webView)
+        audio.onInterruption?(.default)
+        drain()
+        XCTAssertEqual(audio.calls, ["arm", "begin", "stop"])
+        XCTAssertEqual(heard, [.ended(reason: "interrupted")])
+        XCTAssertEqual(haptics, ["prepare"])
+        var timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["interruptReason"] as? String, "default")
+        XCTAssertNil(timings["interruptRestart"])
+
+        // 2. Finger still down, but activation is refused (real call): fails once and ends.
+        heard = []
+        holdEvents = []
+        haptics = []
+        audio.calls = []
+        audio.restartFailure = .failed("activate:561017449")
+        let callTake = try hold(capture, in: webView)
+        _ = try capture.adopt(take: callTake, webView: webView).get()
+        audio.onInterruption?(.default)
+        drain()
+        XCTAssertEqual(audio.calls, ["arm", "begin", "restart", "stop"])
+        XCTAssertEqual(heard, [.ended(reason: "interrupted")])
+        XCTAssertEqual(haptics, ["prepare"])
+        timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["interruptReason"] as? String, "default")
+        XCTAssertEqual(timings["interruptRestart"] as? String, "failed")
+        XCTAssertTrue(try XCTUnwrap(notes.last).contains(" ir=default irs=failed"), notes.last ?? "")
+    }
+
+    /// Never restarts a second time, and never restarts after real audio has arrived.
+    func testASecondInterruptionOrOneAfterAudioNeverRestarts() throws {
+        // 1. Second interruption before audio: ends without a second restart (`no_audio`).
+        let audio = FakeAudio()
+        let (capture, webView) = makeHoldCapture(audio)
+        let take = try hold(capture, in: webView)
+        _ = try capture.adopt(take: take, webView: webView).get()
+        audio.onInterruption?(.default)
+        XCTAssertEqual(audio.calls, ["arm", "begin", "restart"])
+        audio.onInterruption?(.micMuted)
+        drain()
+        XCTAssertEqual(audio.calls, ["arm", "begin", "restart", "stop"])
+        XCTAssertEqual(heard, [.ended(reason: "interrupted")])
+        var timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["interruptReason"] as? String, "mic_muted")
+        XCTAssertEqual(timings["interruptRestart"] as? String, "no_audio")
+
+        // 2. Interruption after real audio has arrived: ends immediately, no restart.
+        heard = []
+        holdEvents = []
+        audio.calls = []
+        let afterAudioTake = try hold(capture, in: webView)
+        _ = try capture.adopt(take: afterAudioTake, webView: webView).get()
+        audio.onPCM?(Data([4, 0]))
+        audio.onInterruption?(.default)
+        drain()
+        XCTAssertEqual(audio.calls, ["arm", "begin", "stop"])
+        XCTAssertEqual(heard, [.pcm(Data([4, 0])), .ended(reason: "interrupted")])
+        timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["interruptReason"] as? String, "default")
+        XCTAssertNil(timings["interruptRestart"])
+    }
+
+    /// Vibration and `live` never fire before real audio, ignore all-zero
+    /// buffers, ignore pre-restart buffers if nothing came after the restart,
+    /// fire at most once (never before `recognised`), and never fire when the
+    /// finger lifted before audio arrived.
+    func testVibrationAndLiveWaitForFirstRealAudioAndFireOnce() throws {
+        // 1. Zero buffer does not trigger vibration or `live`; real buffer triggers both once.
+        let audio = FakeAudio()
+        let (capture, webView) = makeHoldCapture(audio)
+        let take = try hold(capture, in: webView)
+        _ = try capture.adopt(take: take, webView: webView).get()
+        clock += 30
+        audio.onPCM?(Data(count: 64)) // all zeros
+        XCTAssertEqual(haptics, ["prepare"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised"])
+
+        clock += 40
+        audio.onPCM?(Data([7, 0])) // real audio
+        audio.onPCM?(Data([8, 0])) // second buffer must not fire again
+        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
+        XCTAssertEqual(holdEvents.last?["take"] as? String, take)
+        XCTAssertEqual(holdEvents.last?["surface"] as? String, "composer")
+        capture.stop(take: take)
+        drain()
+
+        // 2. Early audio before recognition: never `live` before `recognised`;
+        //    both fire at recognition in order (`recognised`, then `live`).
+        startsAtTouchDown = true
+        haptics = []
+        holdEvents = []
+        clock = 1_000
+        capture.touchDown(at: Self.onComposer, in: webView)
+        clock = 1_050
+        XCTAssertTrue(startEarly())
+        clock = 1_100
+        audio.onPCM?(Data([3, 0]))
+        XCTAssertEqual(haptics, ["prepare"])
+        XCTAssertTrue(holdEvents.isEmpty)
+        clock = 1_200
+        XCTAssertTrue(fire(NativeHoldCapture.defaultHoldSeconds))
+        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
+        let earlyTake = try XCTUnwrap(holdEvents.first?["take"] as? String)
+        capture.stop(take: earlyTake)
+        drain()
+
+        // 3. Buffer before a configuration-change restart does not count if nothing came after.
+        haptics = []
+        holdEvents = []
+        clock = 2_000
+        capture.touchDown(at: Self.onComposer, in: webView)
+        clock = 2_050
+        XCTAssertTrue(startEarly())
+        audio.onPCM?(Data([3, 0]))
+        let builtIn = NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 48_000, channels: 1)
+        let settled = NativeHoldInputState(port: "MicrophoneBuiltIn", rate: 24_000, channels: 1)
+        clock = 2_120
+        audio.onChange?(NativeHoldInputChange(from: builtIn, to: settled, restarted: true))
+        clock = 2_200
+        XCTAssertTrue(fire(NativeHoldCapture.defaultHoldSeconds))
+        XCTAssertEqual(haptics, ["prepare"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised"])
+        clock = 2_280
+        audio.onPCM?(Data([4, 0]))
+        XCTAssertEqual(haptics, ["prepare", "fire"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised", "live"])
+        let restartedTake = try XCTUnwrap(holdEvents.first?["take"] as? String)
+        capture.stop(take: restartedTake)
+        drain()
+
+        // 4. Finger lifts before any audio arrives: no vibration and no `live`.
+        startsAtTouchDown = false
+        haptics = []
+        holdEvents = []
+        clock = 3_000
+        let liftedTake = try hold(capture, in: webView)
+        _ = try capture.adopt(take: liftedTake, webView: webView).get()
+        clock = 3_250
+        capture.touchEnded(in: webView)
+        clock = 3_270
+        audio.onPCM?(Data([5, 0]))
+        XCTAssertEqual(haptics, ["prepare"])
+        XCTAssertEqual(holdEvents.map { $0["phase"] as? String }, ["recognised"])
+        capture.stop(take: liftedTake)
+        drain()
+    }
+
+    /// Trace carries closed interruption reason codes, configuration-change
+    /// timestamp, haptics allowance failures on both start paths, and peak dBFS
+    /// of the 150 ms of audio strictly after the vibration.
+    func testTraceCarriesTimingHapticsAllowanceAndPostCuePeakDbfs() throws {
+        // Closed interruption reason code mapping.
+        XCTAssertEqual(NativeHoldInterruptionReason.from(rawValue: 0), .default)
+        XCTAssertEqual(NativeHoldInterruptionReason.from(rawValue: 1), .appSuspended)
+        XCTAssertEqual(NativeHoldInterruptionReason.from(rawValue: 2), .micMuted)
+        XCTAssertEqual(NativeHoldInterruptionReason.from(rawValue: 4), .routeDisconnected)
+        XCTAssertEqual(NativeHoldInterruptionReason.from(rawValue: nil), .none)
+        XCTAssertEqual(NativeHoldInterruptionReason.from(rawValue: 99), .other)
+
+        func pcmSamples(_ values: [Int16]) -> Data {
+            var data = Data(capacity: values.count * 2)
+            for value in values {
+                let le = value.littleEndian
+                withUnsafeBytes(of: le) { data.append(contentsOf: $0) }
+            }
+            return data
+        }
+
+        let audio = FakeAudio()
+        audio.hapticsAllowance = .refused
+        let (capture, webView) = makeHoldCapture(audio)
+        let take = try hold(capture, in: webView)
+        _ = try capture.adopt(take: take, webView: webView).get()
+
+        // Triggering buffer (loud: full scale) must NOT be counted in post-cue window.
+        clock = 240
+        audio.onPCM?(pcmSamples([Int16.max, Int16.max]))
+        // First 150 ms after vibration (2,400 samples at 16 kHz): peak = 16,384 (-6 dBFS).
+        var window = [Int16](repeating: 0, count: NativeHoldCapture.postCueWindowSamples)
+        window[100] = 16_384
+        audio.onPCM?(pcmSamples(window))
+        // Audio AFTER the 150 ms window (full scale) must NOT overwrite `cuePeakDbfs`.
+        audio.onPCM?(pcmSamples([Int16.min]))
+
+        capture.stop(take: take)
+        drain()
+        let timings = try XCTUnwrap(holdEvents.last { $0["phase"] as? String == "timings" }?["timings"] as? [String: Any])
+        XCTAssertEqual(timings["cueMs"] as? Int, 240)
+        XCTAssertEqual(timings["haptics"] as? String, "refused")
+        XCTAssertEqual(timings["cuePeakDbfs"] as? Int, -6)
+        XCTAssertTrue(try XCTUnwrap(notes.last).contains(" cueDb=-6 "), notes.last ?? "")
+        XCTAssertTrue(try XCTUnwrap(notes.last).contains(" hapAllow=refused"), notes.last ?? "")
+
+        // Second start path (`voice.captureStart`) also surfaces haptics allowance failure.
+        audio.startHapticsAllowance = .failed
+        let startTimings = try capture.start(take: "page-haptics", webView: webView) { _ in }.get()
+        XCTAssertEqual(startTimings.haptics, .failed)
+        XCTAssertTrue(try XCTUnwrap(notes.last).contains(" hapAllow=failed"), notes.last ?? "")
+        capture.stop(take: "page-haptics")
+        drain()
+    }
 }
 
 @MainActor
@@ -2637,16 +2997,25 @@ private final class FakeAudio: NativeHoldCaptureAudio {
     var calls: [String] = []
     var onPCM: (@MainActor (Data) -> Void)?
     var onEnd: (@MainActor (String) -> Void)?
+    var onInterruption: (@MainActor (NativeHoldInterruptionReason) -> Void)?
     var onChange: (@MainActor (NativeHoldInputChange) -> Void)?
     var otherAudioPlaying = false
     var route = "Speaker"
     var routeIsBluetooth = false
+    var hapticsAllowance: NativeHoldHapticAllowance = .allowed
+    var startHapticsAllowance: NativeHoldHapticAllowance = .allowed
+    var armAllowBluetooth: [Bool] = []
+    var beginAllowBluetooth: [Bool] = []
+    var startAllowBluetooth: [Bool] = []
+    var restartAllowBluetooth: [Bool] = []
     /// The input's start fails with this.
     var beginFailure: NativeHoldCapture.StartError?
+    /// The interruption restart fails with this.
+    var restartFailure: NativeHoldCapture.StartError?
     private(set) var settles = 0
     /// Also lists `settle` in `calls`, for the tests of its order.
     var listsSettle = false
-    /// Answers to `arm` and `begin` wait for `answer()`.
+    /// Answers to `arm`, `begin`, and `restart` wait for `answer()`.
     var holdsAnswers = false
     private var answers: [() -> Void] = []
     var pendingAnswers: Int { answers.count }
@@ -2662,21 +3031,33 @@ private final class FakeAudio: NativeHoldCaptureAudio {
         if holdsAnswers { answers.append(work) } else { work() }
     }
 
-    func arm(completion: @escaping @MainActor (Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError>) -> Void) {
+    func ensureHapticsAllowed() -> NativeHoldHapticAllowance {
+        hapticsAllowance
+    }
+
+    func arm(
+        allowBluetooth: Bool,
+        completion: @escaping @MainActor (Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError>) -> Void
+    ) {
         calls.append("arm")
+        armAllowBluetooth.append(allowBluetooth)
         respond { completion(.success(.init(categoryMs: 7, activateMs: 12, prepareMs: 3))) }
     }
 
     func begin(
+        allowBluetooth: Bool,
         onPCM: @escaping @MainActor (Data) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     ) {
         let armed = calls.last == "arm"
         calls.append("begin")
+        beginAllowBluetooth.append(allowBluetooth)
         self.onPCM = onPCM
         self.onEnd = onEnd
+        self.onInterruption = onInterruption
         self.onChange = onChange
         let failure = beginFailure
         respond {
@@ -2686,6 +3067,32 @@ private final class FakeAudio: NativeHoldCaptureAudio {
             }
             completion(.success(.init(
                 armed: armed ? nil : .init(categoryMs: 7, activateMs: 12, prepareMs: 3), startMs: 5
+            )))
+        }
+    }
+
+    func restartAfterInterruption(
+        allowBluetooth: Bool,
+        onPCM: @escaping @MainActor (Data) -> Void,
+        onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
+        completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
+    ) {
+        calls.append("restart")
+        restartAllowBluetooth.append(allowBluetooth)
+        self.onPCM = onPCM
+        self.onEnd = onEnd
+        self.onInterruption = onInterruption
+        self.onChange = onChange
+        let failure = restartFailure
+        respond {
+            if let failure {
+                completion(.failure(failure))
+                return
+            }
+            completion(.success(.init(
+                armed: .init(categoryMs: 7, activateMs: 12, prepareMs: 3), startMs: 5
             )))
         }
     }
@@ -2711,16 +3118,20 @@ private final class FakeAudio: NativeHoldCaptureAudio {
     }
 
     func start(
+        allowBluetooth: Bool,
         onPCM: @escaping @MainActor (Data) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void
     ) throws -> NativeHoldCapture.Timings {
         if let failure { throw failure }
         calls.append("start")
+        startAllowBluetooth.append(allowBluetooth)
         self.onPCM = onPCM
         self.onEnd = onEnd
+        self.onInterruption = onInterruption
         self.onChange = onChange
-        return .init(activateMs: 12, engineMs: 34, categoryMs: 7)
+        return .init(activateMs: 12, engineMs: 34, categoryMs: 7, haptics: startHapticsAllowance)
     }
 
     /// The input says it has stopped only when `finishStop()` is called.

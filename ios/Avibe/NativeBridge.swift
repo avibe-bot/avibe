@@ -84,7 +84,9 @@ struct NativeShellMetadata: Equatable {
         // that the finger lifted. The page names surfaces only from 2 on;
         // the one build that announced 1 (TestFlight 50.1) could give a tap
         // on the composer the hold's cue.
-        "voiceHold": 3,
+        // 4: the vibration and `{phase: "live"}` wait for the first real
+        // captured audio at or after recognition, never earlier.
+        "voiceHold": 4,
     ]
 
     let shellVersion: String
@@ -2134,6 +2136,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                         "sampleRate": 16_000,
                         "activateMs": timings.activateMs,
                         "engineMs": timings.engineMs,
+                        "haptics": timings.haptics.rawValue,
                     ])
                 case .failure(.permission):
                     self.reply(replyHandler, error: .failed("permission"))
