@@ -68,6 +68,9 @@ def lark_temp_ws_stop():
 # --- ASR (Voice Transcription, Telemetry, Status, Consent) ---
 
 
+_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+
+
 async def asr_transcribe():
     """Transcribe recorded audio (base64 JSON) via the avibe.bot ASR client and
     return the text for the composer to fill in. Reuses ``AudioAsrService`` — the
@@ -88,8 +91,14 @@ async def asr_transcribe():
     from modules.im.base import FileAttachment
 
     ui_server = _ui_server()
-    payload = request.json or {}
-    finalize_only = payload.get("finalize_only") is True
+    payload = request.json
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("finalize_only", False), bool)
+        or any(not isinstance(payload.get(key, ""), str) for key in ("name", "mime", "dictation_id"))
+    ):
+        return jsonify({"error": "invalid_dictation"}), 422
+    finalize_only = payload.get("finalize_only", False)
     data_b64 = payload.get("data") or ""
     raw = b""
     if not finalize_only:
@@ -97,13 +106,17 @@ async def asr_transcribe():
             return jsonify({"error": "data is required"}), 400
         if data_b64.startswith("data:") and "," in data_b64:
             data_b64 = data_b64.split(",", 1)[1]
+        # Each complete quartet yields three bytes minus the final padding.
+        padding = int(data_b64.endswith("=")) + int(data_b64.endswith("=="))
+        if len(data_b64) // 4 * 3 - padding > _MAX_AUDIO_BYTES:
+            return jsonify({"error": "file_too_large"}), 413
         try:
-            raw = base64.b64decode(data_b64)
+            raw = await asyncio.to_thread(base64.b64decode, data_b64, validate=True)
         except Exception:
             return jsonify({"error": "invalid base64"}), 400
         if not raw:
             return jsonify({"error": "empty audio"}), 400
-        if len(raw) > 25 * 1024 * 1024:
+        if len(raw) > _MAX_AUDIO_BYTES:
             return jsonify({"error": "file_too_large"}), 413
 
     name = (payload.get("name") or "voice.webm").strip() or "voice.webm"
@@ -156,14 +169,15 @@ async def asr_transcribe():
     ):
         return jsonify({"error": "invalid_dictation"}), 422
 
-    tmp_path = None
+    tmp_dir = None
     attachment = None
-    if raw:
-        suffix = Path(name).suffix or ".webm"
-        tmp_path = Path(tempfile.gettempdir()) / f"vibe_asr_{uuid.uuid4().hex[:8]}{suffix}"
-        tmp_path.write_bytes(raw)
-        attachment = FileAttachment(name=name, mimetype=mime, local_path=str(tmp_path), size=len(raw))
     try:
+        if raw:
+            # A cancelled request can remove the directory before a queued write starts.
+            tmp_dir = tempfile.TemporaryDirectory(prefix="vibe_asr_")
+            tmp_path = Path(tmp_dir.name) / ("voice" + (Path(name).suffix or ".webm"))
+            await asyncio.to_thread(tmp_path.write_bytes, raw)
+            attachment = FileAttachment(name=name, mimetype=mime, local_path=str(tmp_path), size=len(raw))
         try:
             result = await service.transcribe_voice_segment(
                 attachment,
@@ -191,9 +205,9 @@ async def asr_transcribe():
         except AudioAsrProtocolError:
             return jsonify({"error": "transcription_failed"}), 502
     finally:
-        if tmp_path is not None:
+        if tmp_dir is not None:
             try:
-                tmp_path.unlink()
+                await asyncio.to_thread(tmp_dir.cleanup)
             except OSError:
                 pass
     return jsonify(result)
@@ -243,6 +257,18 @@ _VOICE_INPUT_PORTS = {
     "none",
     "other",
 }
+_VOICE_HOLD_INTERRUPT_REASONS = {
+    "default",
+    "app_suspended",
+    "mic_muted",
+    "route_disconnected",
+    "none",
+    "other",
+}
+_VOICE_HOLD_INTERRUPT_RESTARTS = {"helped", "no_audio", "failed"}
+_VOICE_HOLD_HAPTICS = {"allowed", "failed", "refused"}
+_VOICE_HOLD_INPUT_PORTS = {"built_in", "bluetooth", "wired", "other"}
+_VOICE_HOLD_CUE_SOURCES = {"audio", "bluetooth_zeros"}
 _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # "microphone": a fresh microphone, which earlier releases tried; "native": the iOS App
     # recorded the take itself (ui/src/lib/nativeVoiceCapture.ts).
@@ -263,9 +289,15 @@ _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # Why the App deferred a hold's microphone until recognition, and the output port when it began.
     "holdWhy": _VOICE_HOLD_WHY,
     "holdRoute": _VOICE_HOLD_ROUTES,
-    # The App's input before and after its engine's configuration changed under the take.
+    # The App's closed input port for every take, and raw input before/after a config change.
+    "holdInput": _VOICE_HOLD_INPUT_PORTS,
     "holdCfgFrom": _VOICE_INPUT_PORTS,
     "holdCfgTo": _VOICE_INPUT_PORTS,
+    # What triggered the live cue, interruption reason/restart outcome, and haptics allowance.
+    "holdCueSource": _VOICE_HOLD_CUE_SOURCES,
+    "holdInterruptReason": _VOICE_HOLD_INTERRUPT_REASONS,
+    "holdInterruptRestart": _VOICE_HOLD_INTERRUPT_RESTARTS,
+    "holdHaptics": _VOICE_HOLD_HAPTICS,
 }
 _VOICE_CAPTURE_ATTEMPT_INTS = {
     "atMs",
@@ -318,12 +350,15 @@ _VOICE_CAPTURE_ATTEMPT_INTS = {
     "holdTapsC100",
     "holdTapsC120",
     # How often the App's engine started again after its configuration changed under the take,
-    # and the last change's input rate and channels before and after.
+    # when it changed, and the last change's input rate and channels before and after.
     "holdRestarts",
+    "holdCfgMs",
     "holdCfgFromHz",
     "holdCfgFromCh",
     "holdCfgToHz",
     "holdCfgToCh",
+    # Milliseconds from touch-down to the vibration (`voiceHold` 4).
+    "cueMs",
 }
 _VOICE_RECORDER_TYPES = {"audio/mp4", "audio/webm", "audio/ogg"}
 _VOICE_HOLD_SURFACES = {"composer", "bot_avatar", "main_bot_tab"}
@@ -381,6 +416,15 @@ def _sanitize_voice_capture_lists(payload: dict[str, Any]) -> tuple[dict[str, An
                 if not _voice_count(attempt[key]):
                     return {}, "attempts"
                 entry[key] = attempt[key]
+            if "holdCuePeakDbfs" in attempt:
+                cue_peak = attempt["holdCuePeakDbfs"]
+                if (
+                    not isinstance(cue_peak, int)
+                    or isinstance(cue_peak, bool)
+                    or not -200 <= cue_peak <= 0
+                ):
+                    return {}, "attempts"
+                entry["holdCuePeakDbfs"] = cue_peak
             kept.append(entry)
         sanitized["attempts"] = kept
     if "trackEvents" in payload:
@@ -488,7 +532,7 @@ def asr_telemetry():
         "browserFamily": {"chrome", "firefox", "edge", "safari", "other", "unknown"},
         "entry": {"tap", "hold", "show_page"},
         "captureClass": {"no_microphone", "no_frames", "muted", "silence", "sound", "recorded"},
-        "interruptReason": {"dropped", "failed", "system", "send-failed"},
+        "interruptReason": {"dropped", "failed", "system", "send-failed", "mic-interrupted"},
         "surface": {"app_shell", "standalone", "mobile_browser", "desktop_browser"},
         "origin": {"loopback", "https", "http", "other"},
         "stop": {"finish", "hidden", "abort", "error"},

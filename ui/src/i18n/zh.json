@@ -1174,6 +1174,22 @@
     "startRefused": "未启动：无法确认此处运行的 Avibe 属于这个桌面应用，它仍在运行。",
     "configRestartRefused": "已保存，但未重启服务：无法确认此处运行的 Avibe 属于这个桌面应用。",
     "consoleServerTitle": "控制台服务",
+    "browserExtensionTitle": "允许浏览器插件连接这台实例",
+    "browserExtensionHint": "只有实例所有者能更改此设置。获准访问的成员和观察者可以连接各自已登录的 Avibe 浏览器插件；观察者不能把标签页交给 Agent 操作。",
+    "browserExtensionApplied": "保存的设置已生效。",
+    "browserExtensionRestart": "已保存。请到「运行控制」点「重启」使设置生效。",
+    "browserExtensionStatusUnknown": "无法确认保存的设置是否已生效。请在 Avibe 运行后刷新此页。",
+    "browserExtensionRepairConfig": "请先修复 Avibe 配置，再开启浏览器插件连接。这次没有更改设置。",
+    "browserExtensionReadConfigFailed": "Avibe 暂时无法确认浏览器访问是否生效，你仍可将它关闭。再次开启前请先修复配置。",
+    "browserExtensionDecisionChanged": "浏览器访问设置已变化。请刷新此页后重试。",
+    "browserExtensionSettingUnavailable": "暂时无法读取或保存浏览器访问设置，请重试。",
+    "browserExtensionPairingChanged": "配对已变更，浏览器访问已暂停。请先关闭，再为新的配对开启。",
+    "browserExtensionPublicationPairingRequired": "Avibe 暂时无法更新这台实例的浏览器连接地址。请在「远程访问」中重新配对此实例，以恢复更新。",
+    "browserExtensionPublicationPairingVerifying": "Avibe 正在确认新配对。确认后将更新浏览器连接地址。",
+    "browserExtensionPaused": "远程访问不可用时，浏览器访问已暂停。",
+    "browserExtensionUnpaired": "配对后才能使用浏览器访问。你现在仍可关闭已保存的设置。",
+    "browserExtensionPairingUnavailable": "开启浏览器访问需要有效配对。请检查远程访问后重试。",
+    "browserExtensionClosed": "已关闭浏览器访问。关闭前已获准的操作可能稍后才送达。重新开启后，如需让 Agent 使用标签页，请重新交出。",
     "browserLanTitle": "允许浏览器插件通过同一 Wi-Fi 直连",
     "browserLanDisclosure": "Avibe 账号服务会短暂保存这台实例的局域网 IP 和端口，方便已登录的插件找到它。macOS 可能会询问是否允许传入连接。",
     "consoleServerHint": "保存这些值只会重启 Web UI 服务，不会重启主服务。",
@@ -3785,6 +3801,16 @@
         "description": "实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。回到过存档点的对话在旧版 Avibe 里不能继续，升级后恢复，内容不丢。",
         "loadFailed": "读取存档点设置失败，请重试。",
         "saveFailed": "没能保存存档点设置，请重试。"
+      },
+      "topicList": {
+        "title": "话题",
+        "summary": "实验中：会话和项目合成一个列表。",
+        "use": "启用话题",
+        "description": "关掉后回到原来的界面，内容都保留。",
+        "badgeOn": "已开启",
+        "badgeOff": "关闭",
+        "loadFailed": "没能读取话题设置。",
+        "saveFailed": "没能保存话题设置，请重试。"
       },
       "contextRewrite": {
         "title": "上下文改写",
@@ -6726,6 +6752,8 @@
       "notifyOnFailure": "失败时通知",
       "effort": "推理 {{value}}",
       "waitingSince": "开始等待",
+      "finished": "已结束",
+      "endedByWaiter": "此 Watch 已自行结束。",
       "onFailure": "失败处理",
       "timeout": "超时",
       "timeoutSeconds": "{{seconds}} 秒",
@@ -7068,7 +7096,7 @@
         "busy": "这个会话正在运行或正在处理其他操作。等当前这一轮或操作结束后再试。",
         "stale_head": "会话刚刚有了新变化。请刷新列表后再试。",
         "unavailable": "存档点暂时不可用。请稍后重试；如果一直失败，请重启 Avibe。",
-        "archived": "已归档的会话为只读，不能保存、修改或回到存档点。可以从归档里恢复它，或新建一个会话。",
+        "archived": "已归档的会话为只读，不能保存、修改或回到存档点。请新建一个会话。",
         "not_found": "找不到这个存档点，可能已被删除。请刷新列表。",
         "not_vibey": "存档点目前仅支持 Vibey 会话。请换用 Vibey 会话。",
         "not_owner": "只有实例所有者可以使用存档点。请用所有者身份登录，或联系所有者。",
@@ -7102,7 +7130,7 @@
       "attempting": "正在重试…"
     },
     "notifyLabel": "通知",
-    "retryRequested": "已请求重试",
+    "retryRequested": "已重试",
     "workspaceNotice": {
       "openSession": "打开会话"
     },
@@ -9229,6 +9257,7 @@
   },
   "voice": {
     "to": "说给{{name}}",
+    "starting": "正在开麦…",
     "cutOff": "已中断",
     "lockedChip": "锁定中",
     "tidying": "整理中…",
@@ -9519,6 +9548,7 @@
       "downloading": "正在下载更新…",
       "downloadingProgress": "正在下载更新 {{progress}}%",
       "installing": "正在安装更新…",
+      "installingSlow": "比平时久一些，可能是网络慢或不通。Avibe 会继续尝试，当前版本照常可用。",
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
@@ -10320,7 +10350,7 @@
     "handoverWaiting": "正在等你在聊天里回复。",
     "handoverConfirming": "正在确认交出。",
     "browserConsentLost": "Chrome 中的交出记录已丢失。请重新交出标签页以继续。",
-    "browserExtensionUpdated": "扩展已更新，Chrome 清除了交出记录。请重新交出标签页以继续。",
+    "browserExtensionUpdated": "插件已更新，Chrome 清除了交出记录。请重新交出标签页以继续。",
     "takeBack": "收回",
     "disconnectHelp": "断开会同时收回浏览器。",
     "disconnectTakeBack": "断开并收回",
@@ -10347,6 +10377,30 @@
       "group-emptied": "没有标签页留在 Agent 那里。",
       "instance-ended": "实例结束了这次交接。",
       "connection-lost": "连接断开，交接已结束。"
+    }
+  },
+  "topics": {
+    "title": "话题",
+    "all": "全部 {{count}} 个",
+    "unreadCount": "{{count}} 条未读",
+    "menu": {
+      "move": "移到…",
+      "moveTitle": "移到…",
+      "noProject": "不放进项目",
+      "sharedTitle": "移到「{{name}}」？",
+      "sharedDescription": "这个项目的其他成员能看到这个话题，包括以前的内容。",
+      "sharedConfirm": "移过去",
+      "sharedCancel": "取消"
+    },
+    "plus": {
+      "label": "新建",
+      "newTopic": "新话题",
+      "newProject": "新项目"
+    },
+    "new": {
+      "title": "新话题",
+      "whoLabel": "选择回答的 Agent",
+      "projectLabel": "选择项目"
     }
   }
 }

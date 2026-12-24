@@ -341,81 +341,19 @@ final class DeviceLinkTests: XCTestCase {
         XCTAssertTrue(DeviceChannelV1Marks(defaults: defaults).contains(accountID: "account-1", instanceID: "first"))
     }
 
-    func testNativeClientRejectsRoutesThatCanReachThePublicOrigin() async throws {
-        let client = DeviceChannelClient(protocolClasses: [DeviceLinkStubProtocol.self])
-        for route in [DeviceChannelRoute.normal, .listener(port: 4711, allowsFailover: false), .unavailable] {
-            do {
-                _ = try await client.send(origin: origin, route: route, bearer: oldBearer,
-                    method: "PUT", path: .manifest, body: ["contract": 1], timeout: 1)
-                XCTFail("The request must wait for the device-only listener")
-            } catch let error as HealthSyncError {
-                XCTAssertEqual(error.code, "secure_connection_required")
-            }
-        }
-        let secure = DeviceChannelRoute.secureListener(DeviceSecureProxyRoute(port: 4711) { true })
-        let config = try DeviceChannelClient.configuration(proxy: XCTUnwrap(secure.secureProxy), timeout: 1)
-        XCTAssertEqual(config.proxyConfigurations.count, 1)
-        XCTAssertFalse(try XCTUnwrap(config.proxyConfigurations.first).allowFailover)
-    }
-
-    func testCredentialWrittenBeforeSecureTransportRotatesOnTheSameShellVersion() async throws {
-        var record = linkedRecord(shellVersion: shellVersion)
-        let saved = try XCTUnwrap(record.current)
-        let encoded = try JSONEncoder().encode(saved)
-        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        legacy.removeValue(forKey: "secureTransport")
-        record.current = try JSONDecoder().decode(DeviceLinkCredential.self, from: JSONSerialization.data(withJSONObject: legacy))
-        store.records = [record]
-        server.active = [oldBearer]
-        let secure = DeviceChannelRoute.secureListener(DeviceSecureProxyRoute(port: 4711) { true })
-        route = secure
-        let coordinator = makeCoordinator()
-        let challenge = try answer(await coordinator.challenge(context(), isCurrent: isLive))
-        XCTAssertEqual(challenge["mode"] as? String, "rotate")
-        let attempt = try XCTUnwrap(challenge["attempt"] as? String)
-        _ = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
-        let current = try XCTUnwrap(store.records.first?.current)
-        XCTAssertTrue(current.secureTransport)
-        XCTAssertEqual(current.deviceID, saved.deviceID)
-        XCTAssertEqual(current.linkEpoch, saved.linkEpoch)
-        XCTAssertNotEqual(current.bearer, oldBearer)
-        XCTAssertEqual(server.active, [current.bearer])
-        XCTAssertTrue(channel.requests.allSatisfy { $0.route == secure })
-    }
-
-    func testAnOldAdmissionRecoveredAfterUpgradeStillRotates() async throws {
-        var record = sentCandidateRecord()
-        record.candidate?.secureTransport = nil
-        store.records = [record]
-        server.active = [sentBearer]
-        let coordinator = makeCoordinator()
-        route = .unavailable
-        let waiting = try answer(await coordinator.challenge(context(), isCurrent: isLive))
-        XCTAssertEqual(waiting["reason"] as? String, "secure_connection_required")
-        XCTAssertTrue(channel.requests.isEmpty)
-        let secure = DeviceChannelRoute.secureListener(DeviceSecureProxyRoute(port: 4711) { true })
-        route = secure
-        let recovered = try answer(await coordinator.challenge(context(), isCurrent: isLive))
-        XCTAssertEqual(recovered["mode"] as? String, "rotate")
-        XCTAssertFalse(try XCTUnwrap(store.records.first?.current).secureTransport)
-        XCTAssertEqual(channel.requests.first?.bearer, sentBearer)
-        XCTAssertTrue(channel.requests.allSatisfy { $0.route == secure })
-    }
-
     func testAnOversizedAnswerIsNoAnswer() async throws {
         DeviceLinkStubProtocol.body = Data(repeating: 0x20, count: DeviceChannelClient.maxBodyBytes + 1)
         let client = DeviceChannelClient(protocolClasses: [DeviceLinkStubProtocol.self])
-        let secure = DeviceChannelRoute.secureListener(DeviceSecureProxyRoute(port: 4711) { true })
         do {
             _ = try await client.send(
-                origin: origin, route: secure, bearer: nil, method: "POST", path: .redeem,
+                origin: origin, route: .normal, bearer: nil, method: "POST", path: .redeem,
                 body: ["code": code], timeout: 5
             )
             XCTFail("an answer over the limit must not be read as one")
         } catch {}
         DeviceLinkStubProtocol.body = Data(#"{"ok":true}"#.utf8)
         let small = try await client.send(
-            origin: origin, route: secure, bearer: nil, method: "POST", path: .redeem,
+            origin: origin, route: .normal, bearer: nil, method: "POST", path: .redeem,
             body: ["code": code], timeout: 5
         )
         XCTAssertEqual(small.body?["ok"] as? Bool, true)
@@ -679,7 +617,7 @@ final class DeviceLinkTests: XCTestCase {
         let (attempt, _) = try await challenge(coordinator, context())
         route = .unavailable
         let body = try answer(await coordinator.redeem(context(), attempt: attempt, code: code, isCurrent: isLive))
-        XCTAssertEqual(body["reason"] as? String, "secure_connection_required")
+        XCTAssertEqual(body["reason"] as? String, "unavailable")
         XCTAssertTrue(channel.requests.isEmpty)
         XCTAssertEqual(store.records.first?.candidate?.sent, false)
 
@@ -1462,7 +1400,7 @@ final class DeviceLinkTests: XCTestCase {
             accountID: "account-1", instanceID: "instance-1", origin: origin,
             installationID: "5eeb24aca55730b9f93cc16472af8b16", current: nil,
             candidate: DeviceLinkCandidate(
-                bearer: sentBearer, attempt: "x", sent: true, issuedAt: Date(timeIntervalSince1970: 0), code: sentCode, secureTransport: true
+                bearer: sentBearer, attempt: "x", sent: true, issuedAt: Date(timeIntervalSince1970: 0), code: sentCode
             )
         )
     }

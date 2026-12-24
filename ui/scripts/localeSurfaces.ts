@@ -79,7 +79,10 @@ export const SURFACES: Record<string, string[]> = {
   update: ['src/components/update/UpdatePanel.tsx'],
   pet: ['src/pet/PetPage.tsx'],
   inbox: ['src/components/workbench/InboxPage.tsx'],
-  projects: ['src/components/workbench/ProjectsPage.tsx'],
+  projects: [
+    'src/components/workbench/ProjectsPage.tsx',
+    'src/components/workbench/topics/TopicsPlacePage.tsx',
+  ],
   sidebar: ['src/components/workbench/WorkbenchSidebar.tsx'],
 };
 /**

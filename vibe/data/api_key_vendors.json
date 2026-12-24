@@ -12,17 +12,17 @@
     "protocol": "anthropic"
   },
   {
-    "id": "xai",
-    "label": "xAI",
-    "official_base_url": "https://api.x.ai/v1",
-    "protocol": "openai_responses"
-  },
-  {
     "id": "gemini",
     "label": "Gemini",
     "official_base_url": "https://generativelanguage.googleapis.com",
     "protocol": "google",
     "models_dev_provider": "google"
+  },
+  {
+    "id": "xai",
+    "label": "xAI",
+    "official_base_url": "https://api.x.ai/v1",
+    "protocol": "openai_responses"
   },
   {
     "id": "deepseek",

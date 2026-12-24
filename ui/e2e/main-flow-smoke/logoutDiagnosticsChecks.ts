@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 
 import {
   classifyReferencedRoute,
+  evaluatePostLogoutBrowserWsOutcome,
   isHttpRedirectStatus,
   LogoutSubresourceDiagnostics,
+  sanitizeNetError,
   sanitizePathnameTemplate,
 } from './logoutDiagnostics.ts';
 
@@ -847,6 +849,72 @@ export function checkPagehideCommitOrderUnknownAndSanitization(): void {
   );
 }
 
+export function checkPostLogoutBrowserWsOutcomeAndNetError(): void {
+  // Red case: a socket still open while the page remains on our own origin must fail.
+  assert.equal(
+    evaluatePostLogoutBrowserWsOutcome({
+      sockets: [{ closed: false }],
+      pageUrl: `${INSTANCE_ORIGIN}/chat/ses_1`,
+      idpOrigin: IDP_ORIGIN,
+    }),
+    'failed',
+  );
+  // Opaque/error document or unparseable URL with an open socket must also fail.
+  assert.equal(
+    evaluatePostLogoutBrowserWsOutcome({
+      sockets: [{ closed: false }],
+      pageUrl: 'chrome-error://chromewebdata/',
+      idpOrigin: IDP_ORIGIN,
+    }),
+    'failed',
+  );
+  assert.equal(
+    evaluatePostLogoutBrowserWsOutcome({
+      sockets: [{ closed: false }],
+      pageUrl: 'not-a-url',
+      idpOrigin: IDP_ORIGIN,
+    }),
+    'failed',
+  );
+  // Cross-origin IdP document committed before CDP delivered webSocketClosed.
+  assert.equal(
+    evaluatePostLogoutBrowserWsOutcome({
+      sockets: [{ closed: false }],
+      pageUrl: `${IDP_ORIGIN}/oauth/authorize?state=abc`,
+      idpOrigin: IDP_ORIGIN,
+    }),
+    'passed_document_replaced',
+  );
+  // Every socket seen closed stays 'passed' even if already on IdP origin.
+  assert.equal(
+    evaluatePostLogoutBrowserWsOutcome({
+      sockets: [{ closed: true }],
+      pageUrl: `${IDP_ORIGIN}/oauth/authorize`,
+      idpOrigin: IDP_ORIGIN,
+    }),
+    'passed',
+  );
+  assert.equal(
+    evaluatePostLogoutBrowserWsOutcome({
+      sockets: [{ closed: true }],
+      pageUrl: `${INSTANCE_ORIGIN}/chat/ses_1`,
+      idpOrigin: IDP_ORIGIN,
+    }),
+    'passed',
+  );
+
+  assert.equal(sanitizeNetError('net::ERR_CONNECTION_RESET'), 'net::ERR_CONNECTION_RESET');
+  assert.equal(
+    sanitizeNetError(`Failed loading ${IDP_ORIGIN}/oauth/authorize?code=secret_code: net::ERR_ABORTED`),
+    'net::ERR_ABORTED',
+  );
+  assert.equal(
+    sanitizeNetError(`Load failed for ${INSTANCE_ORIGIN}/auth/callback?code=secret_code`),
+    'network_or_connection',
+  );
+  assert.equal(sanitizeNetError(undefined), 'unknown');
+}
+
 export function runAllLogoutDiagnosticsChecks(): void {
   check500vs501BoundaryAndFreeze();
   checkOutOfOrderNewCommitBeforeOldPageErrorAndFailed();
@@ -854,4 +922,5 @@ export function runAllLogoutDiagnosticsChecks(): void {
   checkPreviousDocLateCandidatesAfterConfirmation();
   checkHeaders304AndRedirects();
   checkPagehideCommitOrderUnknownAndSanitization();
+  checkPostLogoutBrowserWsOutcomeAndNetError();
 }

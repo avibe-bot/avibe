@@ -474,9 +474,10 @@ Session reports it complete only after all of these hold:
   (Stage 2) have published from the same stable tag. The mirror index lists
   the release with all its assets, and the `latest/` installer links point at it.
 - **The iPhone App ships in the same step.** The iOS coordinator moves the
-  latest TestFlight build from the internal group to the public group when
-  the stable is published. The public group follows the internal group's
-  latest build, with no waiting day.
+  latest TestFlight build to the public group when the stable is published,
+  with no waiting day. Only a build that Product has held back by its number is
+  left out; the public group then gets the newest build that is not held. The
+  stable does not wait for either.
 
 ## Workflow ownership and artifacts
 

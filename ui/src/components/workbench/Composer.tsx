@@ -2821,14 +2821,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // While the microphone is open, locked, interrupted, or settling, the box stays above the shield
   // and halo so the live recorder bar and its Send button remain bright and interactive.
   const holdRaised = (
-    hold.phase === 'listening'
+    hold.phase === 'starting'
+    || hold.phase === 'listening'
     || hold.phase === 'recording'
     || hold.phase === 'armed'
     || hold.phase === 'locked'
     || hold.phase === 'interrupted'
     || hold.phase === 'settling'
   );
-  const holdLiveScale = hold.phase === 'listening' || hold.phase === 'recording' || hold.phase === 'armed' || hold.phase === 'locked';
+  const holdLiveScale = hold.phase === 'starting' || hold.phase === 'listening' || hold.phase === 'recording' || hold.phase === 'armed' || hold.phase === 'locked';
   const holdLayer = mediaEnabled && (
     <ComposerHoldCard
       hold={hold}
@@ -2854,6 +2855,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       over={hold.over}
       seconds={hold.seconds}
       level={hold.level}
+      starting={hold.micStarting}
       canSend={Boolean(hold.text.trim())}
       onSendLocked={hold.sendLocked ?? hold.sendInterrupted}
       onOverlayError={hold.discard}

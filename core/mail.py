@@ -14,12 +14,15 @@ from urllib.parse import urlsplit
 from sqlalchemy import and_, case, func, select, union_all
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import OperationalError
 
 from config.v2_config import V2Config
+from core import mail_failures
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from core.ulid import ulid
 from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
+from storage.db import _is_sqlite_busy
 from storage.models import mail_letters as letters, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
 from storage.state_switches import enabled_switches
 
@@ -131,17 +134,19 @@ class Letter(Envelope):
 RELAY_NOTES = frozenset({"no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
-def outbox_end(reason: str | None) -> dict:
-    """End one or many rows without claiming a possibly accepted send never happened.
-
-    Only an acceptance, a failure note or a definitive rejection of the first
-    dispatch answers for the letter. Evaluate local ends per row under the writer.
-    """
-    if reason is None:
-        return dict(state="accepted", reason=None)
-    if reason not in RELAY_NOTES:
-        reason = case((mail_outbox.c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
-    return dict(state="failed", reason=reason)
+def outbox_end(conn: Connection, where, reason: str | None, **values) -> None:
+    """End one or many receipts and change the sender's unseen set under the same writer."""
+    c = mail_outbox.c
+    # Only crossing the failed boundary changes membership. In particular, a
+    # late note refining not_confirmed cannot re-arm an already listed failure.
+    crossing = c.state == "failed" if reason is None else c.state != "failed"
+    affected = select(letters.c.from_bot, letters.c.id, letters.c.date).join(mail_outbox, c.row_id == letters.c.id).where(
+        where, crossing, letters.c.route == "outgoing")
+    mail_failures.reconcile(conn, affected, failed_at=_now().isoformat() if reason is not None else None)
+    state = "accepted" if reason is None else "failed"
+    if reason is not None and reason not in RELAY_NOTES:
+        reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
+    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, **values))
 
 
 @dataclass(frozen=True)
@@ -284,6 +289,17 @@ def _sender(conn: Connection, session_id: str) -> str:
     return handle
 
 
+@contextmanager
+def transaction(engine: Engine) -> Iterator[Connection]:
+    """Coalesce failure hints per transaction and never publish one on rollback."""
+    with engine.begin() as conn:
+        yield conn
+        wake = conn.get_execution_options().get("mail_notice_wake") and mailbox_enabled(conn)
+    if wake:
+        from core.mail_notice import wake_lane
+        wake_lane()
+
+
 class MailStore:
     """Use the shared engine and current configuration, never a supplied sender address."""
 
@@ -293,7 +309,7 @@ class MailStore:
 
     @contextmanager
     def _connection(self, *, write: bool = False) -> Iterator[Connection]:
-        with self.engine.begin() as conn:
+        with transaction(self.engine) as conn:
             if not mailbox_enabled(conn):
                 raise MailError("mailbox_disabled")
             if write:
@@ -404,15 +420,45 @@ class MailStore:
 
     def list_for(
         self, bot: str, *, unread: bool = False, sent: bool = False, limit: int = 50, letter_id: str | None = None,
+        session_id: str | None = None,
     ) -> list[Envelope]:
+        acknowledge = sent and session_id is not None
         with self._connection() as conn:
+            if acknowledge and _sender(conn, session_id) != bot:
+                raise MailError("not_a_bot")
             query = _envelopes().where(_sent(bot) if sent else _inbox(bot))
             if letter_id is not None:
                 query = query.where(letters.c.id == letter_id)
             if unread:
                 query = query.where(letters.c.read_at.is_(None))
-            query = query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(max(0, limit))
-            return _history(conn, query)
+            # The notice points to these results, including failures that took
+            # longer to arrive than the newest page took to fill.
+            priority, stale = mail_failures.pending(conn, bot, limit) if acknowledge else ([], [])
+            first = {}
+            for start in range(0, len(priority), 500):
+                page = _history(conn, query.where(letters.c.id.in_(priority[start:start + 500])))
+                first.update((row.id, row) for row in page if isinstance(row, OutgoingEnvelope)
+                             and row.outgoing.state == "failed")
+            rows = [first[uid] for uid in priority if uid in first]
+            if len(rows) < limit:
+                recent = query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(limit)
+                rows.extend(row for row in _history(conn, recent) if row.id not in first)
+                rows = rows[:limit]
+        if first or stale:
+            self.acknowledge_failures(bot, session_id, list(first), listed=True, stale=stale)
+        return rows
+
+    def acknowledge_failures(self, bot: str, session_id: str, ids: list[str], *, listed: bool, stale=()) -> None:
+        # A writer is needed only for these specific results. Never hide the
+        # answer behind a busy writer or clear a different, later failure.
+        try:
+            with self._connection(write=True) as conn:
+                if _sender(conn, session_id) != bot:
+                    raise MailError("not_a_bot")
+                mail_failures.forget(conn, bot, ids, listed=listed, stale=stale)
+        except OperationalError as exc:
+            if not _is_sqlite_busy(exc) and str(exc.orig) != "attempt to write a readonly database":
+                raise
 
     def log(self, *, bot: str | None = None, limit: int = 50, full: bool = False) -> list[Envelope]:
         with self._connection() as conn:
@@ -447,6 +493,8 @@ class MailStore:
                                                  c.state.in_(("waiting", "held")) | recent | uncertain).exists()
                 expired &= ~pending
                 deletable = peers.where(~pending)
+                mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(
+                    expired, letters.c.route == "outgoing"))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

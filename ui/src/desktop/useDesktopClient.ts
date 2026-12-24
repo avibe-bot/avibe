@@ -1,9 +1,10 @@
 import i18n from 'i18next';
-import { createElement, useCallback, useEffect, useState } from 'react';
+import { createElement, useCallback, useEffect, useRef, useState } from 'react';
 import { useUnsavedChangesActionGuard } from '../context/useUnsavedChangesActionGuard';
 import {
   DESKTOP_CLIENT_STATE_EVENT, DESKTOP_PRESENT_EVENT, hasDesktopClient, isClientProjection,
   isDesktopClientView, isNewerClientState, presentDesktopClient, withLocalIdentity, desktopLocale,
+  workbenchPresentationReady,
   type DesktopClientProjection, type DesktopClientView,
 } from './bridge';
 
@@ -41,6 +42,7 @@ export function usePresentDesktopClient() {
 
 function CompatibleDesktopClientPresentation() {
   const present = usePresentDesktopClient();
+  const presentationReadyReported = useRef(false);
   useEffect(() => {
     if (!hasDesktopClient()) return;
     const handle = (event: Event) => {
@@ -53,6 +55,10 @@ function CompatibleDesktopClientPresentation() {
       present(view, typeof token === 'string' ? token : undefined);
     };
     window.addEventListener(DESKTOP_PRESENT_EVENT, handle);
+    if (!presentationReadyReported.current) {
+      presentationReadyReported.current = true;
+      workbenchPresentationReady();
+    }
     return () => window.removeEventListener(DESKTOP_PRESENT_EVENT, handle);
   }, [present]);
   return null;

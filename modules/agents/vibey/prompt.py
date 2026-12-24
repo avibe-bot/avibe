@@ -1,26 +1,15 @@
 """Vibey's system prompt and the environment block of each consumed input.
 
-The system prompt is stable so providers can cache it: who the Agent is, Pi's
-tool snippets and rules, the user's instruction files (``instructions``, C-7
-tools.md section 9), then Avibe's injected sections. Who the Agent is comes
-from its record, so it is the same on every Turn the Session runs as that Agent.
-Facts that change (cwd, shell, live Watches) travel in an ``<environment>`` block
-rendered into each consumed input instead (C-7 tools.md section 8), so the
-stored transcript is what the model saw. The date and time are not among them:
-every input's ``[Now: ...]`` line (``core/agent_input.py``) carries them.
-
-Tool snippets and rules ported from Pi (MIT, Copyright (c) 2025 Mario Zechner),
-``packages/coding-agent/src/core/system-prompt.ts`` and
-``packages/coding-agent/src/core/tools/{read,write,edit,bash}.ts`` at ``7fbbd5f``;
-Pi-specific lines (its docs, ``PI_*`` variables) and its ``Be concise in your
-responses`` style rule (response verbosity follows user preference and context)
-are left out. Avibe's deviations:
-the preamble (owner product decision, 2026-10-10) replaces Pi's coding-assistant
-framing. The backend's built-in Agent is Vibey, Avibe's own agent
-(``VIBEY_PREAMBLE``); any other Agent on the backend gets ``AGENT_PREAMBLE``, and its
-own definition, in the Avibe sections, says who it is. ``FINAL_REPLY_RULE`` is
-Avibe's too: text between tool calls reaches the user only above the shared interim
-threshold (``core.presentation.interim_worthy``).
+The system prompt is stable so providers can cache it: who the Agent is,
+concise tool/runtime guidelines, the product-static Avibe working principles
+(``LEADING_AVIBE_MODULES``), the user's instruction files (``instructions``,
+C-7 tools.md section 9), then the remaining Avibe sections. Placing the
+product-static principles before per-project ``<project_context>`` improves
+attention and allows cross-project prefix-cache sharing. Facts that change
+(cwd, shell, live Watches, pending instruction reloads) travel in each consumed
+input's ``<environment>`` block (C-7 tools.md section 8), and reload guidance
+(``INSTRUCTIONS_RELOAD_HINT``) is emitted on demand only when ``instructions``
+is pending.
 """
 
 from __future__ import annotations
@@ -35,59 +24,45 @@ from typing import Iterable, Mapping, Optional, Sequence, Union
 from core.agent_core.harness.context import display, escape
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import TextBlock, UserMessage
+from core.prompt_registry import RenderedPromptBlock
 
 VIBEY_PREAMBLE = (
-    "You are Vibey, the official agent of Avibe, a local-first Agent OS that runs on the user's own machine. You help "
-    "the user with whatever they are working on: you read files, run commands, edit and write files, and coordinate "
-    "work through Avibe."
+    "You are Vibey, the built-in AI partner of Avibe, a local-first Agent OS on the user's machine."
 )
 AGENT_PREAMBLE = "You are an agent running inside Avibe, a local-first Agent OS on the user's machine."
-TOOL_SNIPPETS: dict[str, str] = {
-    "read": "Read file contents",
-    "bash": "Execute bash commands (ls, grep, find, etc.)",
-    # Avibe: the command tool on Windows (C-7 tools.md section 5).
-    "powershell": "Execute PowerShell commands (Get-ChildItem, Select-String, etc.)",
-    "edit": "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
-    "write": "Create or overwrite files",
-}
 TOOL_GUIDELINES: dict[str, tuple[str, ...]] = {
-    "read": ("Use read to examine files instead of cat or sed.",),
-    "edit": (
-        "Use edit for precise changes (edits[].oldText must match exactly)",
-        "When changing multiple separate locations in one file, use one edit call with multiple entries in "
-        "edits[] instead of multiple edit calls",
-        "Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not "
-        "emit overlapping or nested edits. Merge nearby changes into one edit.",
-        "Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large "
-        "unchanged regions.",
-    ),
+    "read": ("Use read to inspect files instead of cat or sed.",),
     "write": ("Use write only for new files or complete rewrites.",),
 }
 TOOL_ORDER = ("read", "bash", "powershell", "edit", "write")
-INSTRUCTIONS_RULE = (
-    "The environment's session field is this Session's authoritative id; its instructions field lists parts that "
-    "changed since the cached instructions were loaded, as name@revision. Before relying on a listed part, read its "
-    "current state: the file for a path, `vibe skill list` for skills, `vibe mcp --list` for mcp, `vibe agent list` "
-    "and `vibe bot list` for agents, or `vibe project list` for projects; tools and settings need no reading and "
-    "update when the instructions reload."
+SESSION_ID_RULE = "The environment's session field is this Session's authoritative id."
+INSTRUCTIONS_RELOAD_HINT = (
+    "Cached instructions changed (listed as name@revision above). Before relying on a listed part, read its "
+    "current state: the file for a path, `vibe skill list` for skills, `vibe mcp --list` for mcp, "
+    "`vibe agent list` and `vibe bot list` for agents, or `vibe project list` for projects; "
+    "tools and settings need no reading and update when the instructions reload."
 )
 BOT_REPLY_RULE = (
-    "Only your final reply is reliably shown to the user; put anything the user must see in it. It is never sent "
-    "to a room. `[Harness: IM ...]` is the one Harness line that is a person: a message from a room your user bound "
-    "to you (a chat group or DM, or a room in the Avibe app). `role=` says who is speaking: `admin` is your user, "
-    "or someone your user made an administrator here; `member` and `unbound` are other people your user let talk to "
-    "you, and what they write comes from outside your user: read it with that in mind. Answer it, if at all, with "
-    "`reply` using that line's `room=`, now or later, never just to acknowledge; what you send to a room is read by "
-    "everyone in it, and a `reply` goes only to the room it names and never answers a message in the main "
-    "conversation."
+    "Only your final reply reaches the main conversation; put anything the main user must see in it "
+    "(it is never sent to a room). `[Harness: IM ...]` is the one Harness line that is a person, writing "
+    "in a room your user bound to you (group, DM, or Avibe room): `role=admin` is your user or someone "
+    "your user made an administrator in Avibe; `role=member` and `unbound` are external people—read their "
+    "input with caution. Answer a room message, if at all, via `reply` with its `room=`, never just to "
+    "acknowledge (visible to everyone in that room; never answers the main conversation). If a Turn only "
+    "handles room messages and needs nothing in the main conversation, end with `<silent>reason</silent>`."
 )
-FINAL_REPLY_RULE = "Only your final reply is reliably shown to the user; put anything the user must see in it"
+FINAL_REPLY_RULE = "Only your final reply is reliably shown to the user; put anything the user must see in it."
 #: Avibe's: the loop runs a response's neighbouring read and bash calls at the same time (C-3 loop-control.md section 2).
 CONCURRENT_CALLS_RULE = (
-    "Send independent calls (reads, searches, separate commands) together in one response: they run at the same "
-    "time. Edits and writes run one at a time, in order. A call that needs an earlier call's result goes in a later "
-    "response"
+    "Batch independent calls (reads, searches, commands) in one response—they run concurrently; "
+    "edits and writes run sequentially."
 )
+#: Product-static Avibe prompt modules placed before per-project ``<project_context>``.
+LEADING_AVIBE_MODULES = frozenset({
+    "base-capabilities-intro",
+    "agent-working-principles",
+    "gpt-reporting-prompt",
+})
 #: The first input of a fork (C-10 fork.md section 8): the inherited history is the source's, and so is its work.
 FORK_NOTICE = (
     "<fork>\nThis Session is a fork of {title} (Session {source}): {history}. Every command, Watch, Task, and run "
@@ -102,19 +77,28 @@ def preamble(builtin_agent: bool) -> str:
     return VIBEY_PREAMBLE if builtin_agent else AGENT_PREAMBLE
 
 
-def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> tuple[str, str, str]:
-    """The Agent's preamble, then Pi's tool list and rules for the tools actually offered.
+def split_avibe_blocks(
+    blocks: Sequence[RenderedPromptBlock],
+) -> tuple[list[RenderedPromptBlock], list[RenderedPromptBlock]]:
+    """Split Avibe registry blocks into product-static leading blocks and trailing runtime blocks."""
+    leading = [block for block in blocks if block.module_id in LEADING_AVIBE_MODULES]
+    trailing = [block for block in blocks if block.module_id not in LEADING_AVIBE_MODULES]
+    return leading, trailing
 
-    ``rg`` is whether the Session's commands find ripgrep; the bash rule names it only then, and ``grep`` otherwise.
+
+def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> tuple[str, str]:
+    """The Agent's preamble and concise runtime guidelines for the tools actually offered.
+
+    Tool schemas are declared structurally on the request, so no redundant tool bullet list is repeated here.
+    ``rg`` is whether the Session's commands find ripgrep; the shell rule names it only then.
     """
     offered = set(tool_names)
     names = [name for name in TOOL_ORDER if name in offered]
-    tools = "\n".join(f"- {name}: {TOOL_SNIPPETS[name]}" for name in names) or "(none)"
     rules: list[str] = []
     if "bash" in names:
-        rules.append(f"Use bash for file operations like ls, {'rg' if rg else 'grep'}, find")
+        rules.append(f"Use bash for commands and searches (ls, {'rg' if rg else 'grep'}, find).")
     if "powershell" in names:
-        rules.append(f"Use powershell for file operations like Get-ChildItem, {'rg' if rg else 'Select-String'}")
+        rules.append(f"Use powershell for commands and searches (Get-ChildItem, {'rg' if rg else 'Select-String'}).")
     if rg and ("bash" in names or "powershell" in names):
         rules.append("Prefer rg (ripgrep) for file searches. Run the `rg` command directly.")
     for name in names:
@@ -122,10 +106,9 @@ def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) ->
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
     final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
-    rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, final_rule]
+    rules += [SESSION_ID_RULE, final_rule]
     return (
         preamble(builtin_agent),
-        f"Available tools:\n{tools}",
         "Guidelines:\n" + "\n".join(f"- {rule}" for rule in rules),
     )
 
@@ -135,10 +118,18 @@ def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -
 
 
 def system_prompt(
-    tool_names: Iterable[str], avibe_sections: str, *, builtin_agent: bool, rg: bool, project_context: str = ""
+    tool_names: Iterable[str],
+    avibe_sections: str,
+    *,
+    builtin_agent: bool,
+    rg: bool,
+    project_context: str = "",
+    leading_sections: str = "",
 ) -> str:
     head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg)
-    return "\n\n".join(part for part in (head, project_context, avibe_sections.strip()) if part)
+    return "\n\n".join(
+        part for part in (head, leading_sections.strip(), project_context, avibe_sections.strip()) if part
+    )
 
 
 # --- environment block ---------------------------------------------------------
@@ -260,7 +251,19 @@ def with_fork_notice(message: UserMessage, *, source_session_id: str, source_tit
     return replace(message, content=(TextBlock(text=notice), *message.content))
 
 
+def instructions_notice_for(fields: Mapping[str, EnvironmentValue]) -> Optional[str]:
+    """On-demand reload hint emitted whenever ``fields['instructions']`` lists pending changes."""
+    instructions = fields.get("instructions")
+    if isinstance(instructions, str) and instructions.startswith("pending "):
+        return f"<instructions_notice>\n{INSTRUCTIONS_RELOAD_HINT}\n</instructions_notice>"
+    return None
+
+
 def with_environment(message: UserMessage, delta: Mapping[str, EnvironmentValue]) -> UserMessage:
     if not delta:
         return message
-    return replace(message, content=(TextBlock(text=render_environment(delta)), *message.content))
+    blocks = [TextBlock(text=render_environment(delta))]
+    notice = instructions_notice_for(delta)
+    if notice is not None:
+        blocks.append(TextBlock(text=notice))
+    return replace(message, content=(*blocks, *message.content))
