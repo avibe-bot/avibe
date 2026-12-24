@@ -59,6 +59,39 @@ def send(owner, sid, text='A question', key='one'):
     return row
 
 
+def test_removed_partner_keeps_topic_history_and_restores_only_its_wakes(talk, partner, management_http):
+    from storage.models import run_definitions as d
+
+    engine, owner, wakes = talk
+    bot, bots = partner
+    sid = create(owner)
+    first = send(owner, sid)
+    url = f'/api/sessions/{sid}/messages'
+    metadata = {'created_by': {'caller': {'session_id': bot.session_id}}, 'wake_topic_id': sid}
+    with engine.begin() as conn:
+        for kind in ('scheduled', 'watch'):
+            conn.execute(d.insert().values(id=kind, definition_type=kind, session_policy='create_per_run',
+                                           enabled=1, created_at='2025-01-01', updated_at='2025-01-01',
+                                           metadata_json=json.dumps(metadata)))
+    preview = '/api/bots/research/remove-preview'
+    assert management_http('member')('GET', preview).status_code == 403
+    counts = owner('GET', preview).get_json()['counts']
+    assert counts['tasks'] == counts['watches'] == 1
+    assert bots.remove_bot(bot.handle).removal_counts == counts
+    with engine.connect() as conn:
+        assert conn.scalars(select(d.c.enabled)).all() == [0, 0]
+    assert owner('GET', url).get_json()['messages'][0]['id'] == first['id']
+    refused = owner('POST', url, payload={'text': 'not sent'})
+    assert refused.get_json()['code'] == 'bot_unavailable'
+    assert len(wakes) == 1
+    bots.set_bot(bot.agent.name, display_name='Again')
+    with engine.connect() as conn:
+        assert [(row.enabled, json.loads(row.metadata_json)['wake_topic_id']) for row in conn.execute(select(d))] == [
+            (1, sid), (1, sid)]
+    send(owner, sid, text='back', key='two')
+    assert [row['session_id'] for row in wakes] == [bot.session_id, bot.session_id]
+
+
 def status(owner, sid):
     return owner('GET', f'/api/sessions/{sid}').get_json()['agent_status']
 

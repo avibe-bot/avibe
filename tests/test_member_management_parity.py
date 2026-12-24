@@ -223,6 +223,7 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/bots/set"),
     ("POST", "/api/bots/handle-suggestion"),
     ("PATCH", "/api/bots/{handle}"),
+    ("GET", "/api/bots/{handle}/remove-preview"),
     ("DELETE", "/api/bots/{handle}"),
     ("PUT", "/api/bots/{handle}/avatar"),
     # Browser policy stays Owner-only. Exact device routes use the independent
@@ -516,8 +517,9 @@ def test_complete_registered_api_management_inventory():
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
     # + 6 direct Owner mailbox methods.
     # + 1 Member read of model supply for visible Bots.
+    # + 1 Owner-only Bot removal preview.
     # + 1 Viewer archived chat list.
-    assert len(endpoints) == 513
+    assert len(endpoints) == 514
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints

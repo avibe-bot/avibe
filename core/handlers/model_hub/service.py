@@ -9196,7 +9196,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         if (
             cancelled is None and not (recovery_request and recovery_request.resending)
-            and not getattr(request, "single_attempt", False)
             and _fast_tier_refused(outcome)
             and _asks_fast_tier(fast_catalog, source, model_id, request)
         ):
@@ -9693,7 +9692,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     attempt_observer=attempt_observer,
                 )
                 raise cancelled
-            if (exact_replay is not None or getattr(request, "single_attempt", False)) and decision.action in {"refresh", "fallback"}:
+            if exact_replay is not None and decision.action in {"refresh", "fallback"}:
                 # A replacement that fails before its first byte is final too.
                 decision = replace(decision, action="surface", error_code=decision.error_code or "stream_interrupted")
             if decision.action == "refresh":
@@ -9833,7 +9832,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 # A final replacement has no resend budget, but a real 429,
                 # credential refusal, etc. still settles the Source normally.
                 settle_source = (outcome.stream_started or exact_replay is not None) and decision.reason is not None
-                source_transition_persisted = False if settle_source else None
+                # Plain recovery ends here without a Source transition; report that fact even before byte one.
+                source_transition_persisted = False if settle_source or getattr(request, "plain_thread_recovery", False) else None
                 if settle_source and not thread_attempt:
                     _reason, source_transition_persisted = await self._settle_fallback_source(
                         source,
