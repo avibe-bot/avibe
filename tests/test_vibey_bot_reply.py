@@ -405,9 +405,9 @@ async def test_im_call_does_not_pay_web_debt(engine, bot, tmp_path, published, c
     room = "discord::channel::C"
     bind(engine, room)
     call = ToolCallBlock("call1", "reply", {"room": room, "text": "room answer"})
+    # Explicit <silent> is honored without forced retry on both IM and Web turns,
+    # while turn_last_reply remains empty because the IM reply tool does not count as a Web reply.
     scripts = [[Done(assistant("", calls=(call,)))], [Done(assistant("<silent>done</silent>"))]]
-    if web:
-        scripts.append([Done(assistant("Web answer"))])
     h = _Harness(engine, tmp_path, "avibe", scripts, session_id=research.session_id)
     h.controller.vibe_agent_store = store
     send = AsyncMock(return_value="out")
@@ -418,11 +418,37 @@ async def test_im_call_does_not_pay_web_debt(engine, bot, tmp_path, published, c
     request.working_path = str(research.directory)
     await h.agent.handle_message(request)
     send.assert_awaited_once()
-    assert [r["content_text"] for r in h.rows("result")] == (["Web answer"] if web else [])
-    assert len(h.provider.requests) == (3 if web else 2)
+    assert [r["content_text"] for r in h.rows("result")] == []
+    assert len(h.provider.requests) == 2
     assert not h.controller.terminals[-1]["is_error"]
     with engine.connect() as conn:
         assert not message_deliveries.turn_last_reply(conn, _turn(request.context))
+
+
+async def test_im_call_followed_by_blank_stop_still_recovers_web_answer(engine, bot, tmp_path, published, continuation_policy):
+    research, store = bot
+    continuation_policy(initial_delay_s=0)
+    room = "discord::channel::C"
+    bind(engine, room)
+    call = ToolCallBlock("call1", "reply", {"room": room, "text": "room answer"})
+    scripts = [
+        [Done(assistant("", calls=(call,)))],
+        [Done(assistant(""))],
+        [Done(assistant("Web answer"))],
+    ]
+    h = _Harness(engine, tmp_path, "avibe", scripts, session_id=research.session_id)
+    h.controller.vibe_agent_store = store
+    send = AsyncMock(return_value="out")
+    h.controller.im_clients = {"avibe": h.controller.im_client, "discord": SimpleNamespace(send_message=send)}
+    h.controller.is_im_transport_ready = lambda _: True
+    request = h.request("please answer")
+    _as_agent(request, research.agent)
+    request.working_path = str(research.directory)
+    await h.agent.handle_message(request)
+    send.assert_awaited_once()
+    assert [r["content_text"] for r in h.rows("result")] == ["Web answer"]
+    assert len(h.provider.requests) == 3
+    assert not h.controller.terminals[-1]["is_error"]
 
 
 def test_reply_offer_checks_the_live_bot_and_only_its_enabled_settings(engine, bot):
@@ -439,9 +465,20 @@ def test_reply_offer_checks_the_live_bot_and_only_its_enabled_settings(engine, b
     bind(engine, "wechat::user::B", chat=None)
     BotService(store).update_bot("research", display_name="Renamed")
     assert has_bound_room(engine, sid)
+    from core.im_reply import bound_room_counts
+
+    bind(engine, "telegram::channel::G")
+    bind(engine, "telegram::thread::G/3")
+    def counts():
+        with engine.connect() as conn:
+            return bound_room_counts(conn, ["research"])["research"]
+
+    # Only an explicit enabled topic counts separately from its group.
+    assert counts() == {"groups": 2, "direct": 1}
     with engine.begin() as conn:
         conn.execute(agents.update().where(agents.c.id == research.agent.id).values(archived_at="today"))
     assert not has_bound_room(engine, sid)
+    assert counts() == {"groups": 2, "direct": 1}
 
 
 def test_reply_offer_searches_settings_by_room_key(engine, bot):

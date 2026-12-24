@@ -192,6 +192,8 @@ export function DesignShell({
       instanceRole: fixtures.instanceRole === undefined ? ('owner' as const) : fixtures.instanceRole,
       capabilities: fixtures.capabilities ?? owner,
       readerPrincipal: fixtures.readerPrincipal,
+      topicList: fixtures.topicList === true,
+      letters: fixtures.letters === true,
     }),
     [fixtures],
   );

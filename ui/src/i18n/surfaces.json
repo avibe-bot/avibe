@@ -1379,6 +1379,7 @@
     "update.status.downloading",
     "update.status.downloadingProgress",
     "update.status.installing",
+    "update.status.installingSlow",
     "update.status.restarting",
     "update.status.restartingHost",
     "update.status.restartBlocked",
@@ -1455,9 +1456,7 @@
     "projects.title",
     "projects.empty",
     "projects.newSessionIn",
-    "projects.noSessions",
-    "projects.loadFailed",
-    "workbench.sessionPinned"
+    "projects.noSessions"
   ],
   "sidebar": [
     "workbench.projectsLabel",
@@ -1468,7 +1467,6 @@
     "workbench.projectsLoadError",
     "workbench.sessionsEmpty",
     "workbench.sessionsLoadMore",
-    "workbench.sessionStatus",
     "workbench.nav",
     "workbench.search.entry",
     "workbench.inbox.navUnread",
@@ -1978,6 +1976,8 @@
     "workbench.projectArchiveConfirm",
     "workbench.projectRenamePlaceholder",
     "workbench.sessionRenamePlaceholder",
+    "workbench.sessionPinned",
+    "workbench.sessionStatus",
     "bots.slotLabelUnread",
     "bots.shortcutTooltip",
     "bots.running",

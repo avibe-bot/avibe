@@ -293,6 +293,7 @@ vibe restart --allow-downgrade
 - With `--delay-seconds N`, schedules the restart `N` seconds in the future so an active conversation can receive its reply before the restart lands. Prefer this form when an agent is triggering the restart from inside Slack, Discord, Telegram, Lark/Feishu, or WeChat.
 - Refuses, like `vibe start`, to restart onto an install older than the last activated one unless you pass `--allow-downgrade`
 - Run from inside a desktop app's Runtime, restarts only that Runtime; otherwise it stops nothing, explains why, and exits with status 3. A restart from the Web UI shows the same refusal instead of restarting.
+- When an installed Avibe Desktop manages the running Avibe, refuses to restart from an older `vibe` installation: restarts nothing, names the command to use instead, and exits with status 3. The restart job checks again before it stops anything; if it refuses then, the command has already exited, and `vibe status` shows the reason.
 - On macOS, Avibe runs in the login session of whatever started it, and only your desktop session reaches the Keychain. A restart requested from outside that session, for example over SSH, is therefore carried out by the running Avibe when it is inside the desktop session: the command prints the job ID and says that the running Avibe performs the restart, and Avibe comes back in the desktop session with the environment it already had. The running Avibe restarts with its own launcher: the caller names no path, and its environment is not applied; to change either, restart from a terminal on the Mac's desktop.
 - When no Avibe inside the desktop session can do that (none is running, the running one is itself outside the desktop session, it predates this behavior, or the caller's `vibe` is not the install it restarts with, such as a virtualenv or a source checkout), the restart still runs from the caller, and a warning says that Avibe will run outside the desktop session: credentials kept in the Keychain (GitHub CLI, Vault) are unavailable until you run `vibe restart` from a terminal on the Mac's desktop. `vibe start` prints the same warning when it starts Avibe from outside the desktop session. A Runtime managed by the desktop app is not affected.
 
@@ -961,7 +962,7 @@ and engine status, plus `image` to generate and edit images. Everything except
 | `vibe models sources` | Sources, their health, and per-model issues |
 | `vibe models routes` | A backend's source order and routing chains |
 | `vibe models tools` | `web_search`, `x_search`, `web_fetch` and `image_generate` (the setting behind `vibe models image`) settings and status |
-| `vibe models quota` | Subscription quota windows |
+| `vibe models quota` | Subscription quota windows, and what is left on API-key sources |
 | `vibe models usage` | Token usage and API-equivalent USD cost |
 | `vibe models status` | Engine and runtime status, and recent events |
 
@@ -1044,7 +1045,7 @@ vibe models sources                    # every source: state, retry_at, model_co
 vibe models sources --source <id>
 vibe models routes                     # the vibey backend (or --backend codex, --agent my-agent, --model <id>)
 vibe models tools --tool image_generate
-vibe models quota                      # cached subscription quota (--source <id> prints one source)
+vibe models quota                      # cached subscription quota, and balances (--source <id> prints one source)
 vibe models quota --refresh            # refresh every subscription first, then print
 vibe models usage --window 7d          # 24h, 7d, 30d or 60d; or --days N; neither: the last 30 days
 vibe models status --events-limit 50   # default 20, at most 100
@@ -1070,7 +1071,12 @@ model, and `status` (`latest_ok`, `refused`, `verified`). `--tool` keeps one.
 `quota` prints per-source plan and `windows` (`used_pct`, `window_seconds`,
 `resets_at`). `--refresh` is the same live refresh the Web quota panel runs and
 covers all subscriptions; `--source` only filters what is printed. `pending`
-names sources whose reading is still being fetched.
+names sources whose reading is still being fetched. `balances` lists what is left
+on API-key sources whose provider or relay tells it, one entry per account:
+`balances` (`amount`, `currency`, and `days_left` once a day of readings shows a
+fall) or per-source `limits`. Amounts in different entries may be one wallet's; do
+not add them up. `--refresh` does not re-read balances. `null` means Model Hub
+could not report them.
 
 `usage` prints `totals`, `sources` (with per-model rows) and `services`:
 requests, input, cached-input and output tokens, and `api_cost_usd` (what the

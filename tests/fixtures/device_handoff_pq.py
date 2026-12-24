@@ -19,6 +19,7 @@ import psutil
 
 from tests.fixtures.control_files import complete, publish
 from tests.fixtures.device_test_helpers import reap_child, reap_psutil_process
+from tests.process_helpers import process_exited
 from tests.fixtures.device_storage.released_health_days import seed_day
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
 
@@ -297,7 +298,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
         with httpx.Client(base_url=f'http://127.0.0.1:{second}', trust_env=False, timeout=3) as client:
             until(lambda: request_ready(client), 'released Q serving')
         reap_psutil_process(q, allow_zombie=True)  # only the verified child execution of this test's P; P is held alive so Q may remain zombie until P finishes
-        until(lambda: not q.is_running() or q.status() == psutil.STATUS_ZOMBIE, 'exact Q exit')
+        until(lambda: process_exited(q), 'exact Q exit')
         for endpoint in (first,second):
             with socket.socket() as sock:
                 assert sock.connect_ex(('127.0.0.1', endpoint)) != 0

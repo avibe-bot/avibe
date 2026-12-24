@@ -1048,6 +1048,39 @@ pub fn trampoline_backup_exists(backup_dir: &Path) -> bool {
     read_backup_metadata(backup_dir).is_some()
 }
 
+/// Resolves the original script launcher recorded in `backup_dir/backup.json`
+/// (POSIX symlink target, absolute Windows/Unix generation path, or bare name).
+pub fn read_backup_generation_launcher(
+    backup_dir: &Path,
+    generations_root: &Path,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let meta = read_backup_metadata(backup_dir)?;
+    match meta.kind {
+        BackupLauncherKind::Symlink { target } if target.is_absolute() => Some(target),
+        BackupLauncherKind::Symlink { target } => meta.original_path.parent().map(|p| p.join(target)),
+        BackupLauncherKind::File { .. } => {
+            let raw = meta
+                .generation_marker_content
+                .as_deref()?
+                .trim_start_matches('\u{feff}')
+                .trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let exe = if is_windows { "vibe.exe" } else { "vibe" };
+            let p = Path::new(raw);
+            let win_abs =
+                is_windows && raw.len() >= 3 && raw.as_bytes()[1] == b':' && matches!(raw.as_bytes()[2], b'\\' | b'/');
+            if p.is_absolute() || win_abs {
+                return Some(p.join("bin").join(exe));
+            }
+            (!raw.contains(['/', '\\']) && raw != "." && raw != "..")
+                .then(|| generations_root.join(raw).join("bin").join(exe))
+        }
+    }
+}
+
 /// Backs up the verified original script launcher under `backup_root` BEFORE
 /// atomically replacing `launcher` with the POSIX `/bin/sh` trampoline (`0o755`).
 ///
@@ -1690,7 +1723,7 @@ fn restore_symlink_atomic(_dest: &Path, _target: &Path) -> bool {
     false
 }
 
-fn atomic_write_bytes(
+pub fn atomic_write_bytes(
     dest: &Path,
     bytes: &[u8],
     append_newline: bool,

@@ -1012,7 +1012,7 @@ _LIST_EPILOG = _text(
 )
 
 
-def add_device_parser(subparsers) -> None:
+def add_device_parser(subparsers, *, account_browser: bool = False) -> None:
     root = subparsers.add_parser(
         "device",
         help="Linked devices: alarm, reminder, health (voicebox: optional voice hardware)",
@@ -1023,8 +1023,10 @@ def add_device_parser(subparsers) -> None:
     )
     from core import device_channel_release
 
+    account_browser = account_browser or device_channel_release.browser_account_channel_enabled()
+    browser = device_channel_release.SHIPS_BROWSER_CONNECTION or account_browser
     names = ("list", *(capability.name for capability in CAPABILITIES), "request")
-    if device_channel_release.browser_channel_enabled():
+    if browser:
         names += ("tab",)
     commands = root.add_subparsers(dest="device_command", metavar="{" + ",".join(names) + "}")
     commands.required = True
@@ -1052,7 +1054,7 @@ def add_device_parser(subparsers) -> None:
         verbs.required = True
         capability.add_verbs(verbs)
 
-    if device_channel_release.browser_channel_enabled():
+    if browser:
         tab = commands.add_parser("tab", help="Request or manage a browser tab handover")
         actions = tab.add_subparsers(dest="device_verb", required=True)
         for verb, target, help_text in (
@@ -1062,7 +1064,7 @@ def add_device_parser(subparsers) -> None:
             ("wait-for-user", "HOLD_ID", "Keep the handover while waiting for a chat reply"),
         ):
             actions.add_parser(verb, help=help_text).add_argument("target", metavar=target)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if account_browser:
             actions.add_parser("snapshot", help="Read the handed-over tab as text").add_argument(
                 "target", metavar="HOLD_ID",
             )
@@ -1354,10 +1356,10 @@ def present_devices(body: dict) -> dict:
 
 
 def leaf_paths(parser_class) -> list[tuple[str, ...]]:
-    """Every ``vibe device`` command path, for the CLI's role-floor table."""
+    """Every ``vibe device`` command path, including those hidden until opt-in."""
 
     root = parser_class(add_help=False)
-    add_device_parser(root.add_subparsers())
+    add_device_parser(root.add_subparsers(), account_browser=True)
     paths = []
 
     def walk(parser, path):
@@ -1395,10 +1397,11 @@ def route(argv: list[str]) -> str:
 
 
 def print_device_help() -> None:
+    from core.device_channel_release import configured_browser_account_channel
     from vibe.cli import VibeArgumentParser
 
     root = VibeArgumentParser(prog="vibe")
     subparsers = root.add_subparsers(dest="command")
-    add_device_parser(subparsers)
+    add_device_parser(subparsers, account_browser=configured_browser_account_channel())
     subparsers.choices["device"].print_help()
     print("\n" + VOICE_LINE)

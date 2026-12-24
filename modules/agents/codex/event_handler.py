@@ -44,7 +44,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _GENERATED_IMAGE_EXTENSIONS = {".jpeg", ".jpg", ".png", ".webp"}
-_ATTACHMENT_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(attachment://[^)\s]+\)")
+_ATTACHMENT_IMAGE_RE = re.compile(
+    r"!\[([^\]]*)\]\((?:attachment://|sandbox:/|file:///mnt/data/|/mnt/data/)[^)\s]+\)"
+)
 _ImageSnapshot = dict[Path, tuple[int, int]]
 # Bounds for the citation source cache. Generous enough that an ordinary
 # multi-search conversation always resolves, small enough that a long-lived

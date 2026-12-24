@@ -284,6 +284,19 @@ describe('the hold surfaces the iOS App follows', () => {
     expect(call.mock.calls.some(([method]) => method === 'voice.holdReject')).toBe(false);
   });
 
+  it('forwards live events to the surface that owns the box (including part boxes)', async () => {
+    const button = box(150, 780, 90, 60);
+    const face = document.createElement('span');
+    face.getBoundingClientRect = () => new DOMRect(168, 760, 54, 54);
+    button.append(face);
+    const micLive = vi.fn();
+    registerHoldSurface('bot', surface(button, { micLive }));
+    await settle();
+
+    emit({ phase: 'live', take: 'n1', surface: 'bot_1' });
+    expect(micLive).toHaveBeenCalledWith('n1');
+  });
+
   // A scrolling input clips its text: a paragraph taller than the box reaches, unseen, over
   // the buttons below it, and a touch there is theirs.
   it('names only the box of a surface that clips what leaves it', async () => {

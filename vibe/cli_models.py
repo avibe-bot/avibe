@@ -8,7 +8,7 @@ import json
 import os
 from argparse import Namespace
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 _LIST_HELP = "vibe models list --help"
 _IMAGE_HELP = "vibe models image --help"
@@ -513,7 +513,38 @@ def _quota(service, args: Namespace) -> dict:
     if "pending" in summary:
         pending = set(summary["pending"])
         quota["pending"] = [source["source_id"] for source in sources if source["source_id"] in pending]
-    return {"quota": quota}
+    return {"quota": quota, "balances": _balances(service, args)}
+
+
+def _balances(service, args: Namespace) -> Optional[list]:
+    """Each account's balance or limits; None when Model Hub cannot tell. Never asks a provider early."""
+
+    try:
+        accounts = asyncio.run(service.balance_summary())["accounts"]
+    except Exception:  # noqa: BLE001 - the quota above still stands
+        return None
+    rows = []
+    for account in accounts:
+        sources = [
+            {**_fields(source, "source_id", "vendor", "display_name", "state", "fetched_at", "basis", "expires_at",
+                       "currency", "today_spend", "month_spend"),
+             "limits": [_fields(limit, "period", "limit", "used", "remaining", "used_pct", "resets_at")
+                        for limit in source["limits"]]}
+            for source in account["sources"]
+        ]
+        if args.source is not None and all(source["source_id"] != args.source for source in sources):
+            continue
+        rows.append({
+            **_fields(account, "id", "kind", "state", "fetched_at"),
+            "balances": [
+                {**_fields(balance, "currency", "amount", "topped_up", "granted", "daily_fall", "days_left", "state",
+                           "fetched_at"),
+                 "source_ids": [str(source_id) for source_id in balance["source_ids"]]}
+                for balance in account["balances"]
+            ],
+            "sources": sources,
+        })
+    return rows
 
 
 _COUNTERS = (

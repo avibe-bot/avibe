@@ -78,6 +78,79 @@ async def test_send_disconnect_does_not_close_an_already_disconnected_socket():
     assert released == [True]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["before", "during", "together", "transport-first", "send-error", "reader-error", "cancel"])
+async def test_event_socket_close_race_releases_subscription_and_joins_workers(order):
+    from vibe.sse_broker import SSEBroker
+
+    broker = SSEBroker()
+    incoming = asyncio.Queue()
+    incoming.put_nowait({"type": "websocket.connect"})
+    started = asyncio.Event()
+    sent = []
+    failure = RuntimeError("unrelated failure")
+
+    async def receive():
+        message = await incoming.get()
+        if order == "reader-error" and message["type"] == "websocket.disconnect":
+            raise failure
+        return message
+
+    async def disconnect():
+        incoming.put_nowait({"type": "websocket.disconnect"})
+        # Complete this frame even if the reader cancels the writer.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.Future()
+
+    async def send(message):
+        sent.append(message["type"])
+        if message["type"] != "websocket.send":
+            return
+        if order == "transport-first":
+            raise RuntimeError("Unexpected ASGI message 'websocket.send', after sending 'websocket.close'.")
+        if order == "cancel":
+            started.set()
+            await asyncio.Future()
+        await disconnect()
+        if order == "during":
+            raise RuntimeError("Unexpected ASGI message 'websocket.send', after sending 'websocket.close' "
+                               "or response already completed.")
+        if order == "send-error":
+            raise failure
+
+    async def frames():
+        sub_id, _ = broker.subscribe()
+        try:
+            if order == "before":
+                await disconnect()
+            yield ": connected\n\n"
+        finally:
+            broker.unsubscribe(sub_id)
+
+    async def response():
+        return StreamingResponse(frames(), media_type="text/event-stream")
+
+    socket = WebSocket({"type": "websocket", "path": "/events"}, receive, send)
+    baseline = asyncio.all_tasks()
+    connection = asyncio.create_task(stream_event_response(socket, response))
+    try:
+        if order == "cancel":
+            await asyncio.wait_for(started.wait(), 2)
+            connection.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connection
+        elif order in ("send-error", "reader-error"):
+            with pytest.raises(Exception) as caught:
+                await asyncio.wait_for(connection, 2)
+            assert caught.value.exceptions == (failure,)
+        else:
+            await asyncio.wait_for(connection, 2)
+    finally:
+        assert broker.subscriber_count() == 0
+        assert not asyncio.all_tasks() - baseline
+    assert sent == (["websocket.accept"] if order == "before" else ["websocket.accept", "websocket.send"])
+
+
 def test_socket_delivers_same_generator_frames_and_releases_it_on_close():
     app = FastAPI()
     released = []

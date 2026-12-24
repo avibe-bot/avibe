@@ -62,6 +62,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "missing_receipt": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
     "missing_letter": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
 }
+WAITING_UNCONFIRMED = "Not confirmed yet. Avibe keeps trying by itself for 24 hours."
 _ERRORS = {
     "mailbox_disabled": "Mailbox is disabled on this instance.",
     "not_a_bot": "Only a Bot's Session has a mailbox.",
@@ -171,9 +172,13 @@ def _quote_subject(subject: str) -> str:
     return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
 
 
-def outcome_sentence(outcome: str, to_addr: str) -> str:
-    """Return the factual sentence for one cross-instance outcome."""
-    template = OUTCOME_SENTENCES.get(outcome)
+def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = None) -> str:
+    """Return the factual sentence for one cross-instance outcome.
+
+    ``attempted_at`` is set while an earlier try may have arrived. "Not sent
+    yet" would then claim too much.
+    """
+    template = WAITING_UNCONFIRMED if outcome == "waiting" and attempted_at else OUTCOME_SENTENCES.get(outcome)
     if template is None:
         return "The mailbox request failed."
     return template.format(to_addr=_safe_addr(to_addr))
@@ -283,17 +288,21 @@ def render_response(args: Any, payload: dict) -> bool:
         letters = []
         for letter in payload.get("letters", ()):
             if letter.get("route") == "outgoing":
-                code = outgoing_outcome(letter.get("outgoing"))
+                outgoing = letter.get("outgoing")
+                code = outgoing_outcome(outgoing)
+                attempted_at = outgoing.get("attempted_at") if isinstance(outgoing, dict) else None
                 letters.append({
                     **letter,
                     "outcome": code,
-                    "status": outcome_sentence(code, letter.get("to_addr", "")),
+                    "status": outcome_sentence(code, letter.get("to_addr", ""), attempted_at=attempted_at),
                 })
             else:
                 letters.append(letter)
         payload["letters"] = letters
     elif verb in _SEND_VERBS and payload.get("ok") and isinstance(payload.get("outcome"), str) and payload["outcome"]:
-        payload["message"] = outcome_sentence(payload["outcome"], payload.get("to_addr", ""))
+        payload["message"] = outcome_sentence(
+            payload["outcome"], payload.get("to_addr", ""), attempted_at=payload.get("attempted_at"),
+        )
     if not payload.get("ok"):
         if isinstance(payload.get("outcome"), str) and payload["outcome"]:
             code = payload["outcome"]

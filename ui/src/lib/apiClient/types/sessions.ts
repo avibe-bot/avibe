@@ -1,4 +1,5 @@
 import type { InboxCategory } from '../../notificationPreferences';
+import type { TopicSentence } from '../../topicList/types';
 import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
 import type { VibeAgentBrief } from './botsAgents';
 import type { HarnessRunStatus } from './harness';
@@ -191,6 +192,11 @@ export type WorkbenchEventHandlers = {
     // Client-synthesized marker (never on a real backend event): a foreground
     // restore, so the projects tree grows its window to bring the row back.
     restored?: boolean;
+    // With the topic list on, for a chat of that list: its Project, null for none.
+    // ``moved``: a Project this reader may not read is left out.
+    project_id?: string | null;
+    previous_project_id?: string | null;
+    sorted_at?: string;
   }) => void;
   onInboxUnreadChanged?: (data: {
     session_id?: string;
@@ -198,11 +204,15 @@ export type WorkbenchEventHandlers = {
     delta?: number;
     unread_counts: Record<string, number>;
     unread_by_session?: Record<string, number>;
+    /** With the topic list on: the place of every unread chat of that list. */
+    unread_projects?: Record<string, string | null>;
   }) => void;
   // A session's inbox card changed — new agent reply, or the user replied.
   // Carries the recomputed per-session row so consumers upsert + re-sort in
   // place without a refetch (the realtime "bump to top" signal).
-  onInboxSessionUpdated?: (data: InboxSession) => void;
+  // With the topic list on, a chat of that list also brings its row's words and
+  // time: ``sentence`` null means there is none now, absent means unchanged.
+  onInboxSessionUpdated?: (data: InboxSession & { sentence?: TopicSentence | null; sorted_at?: string }) => void;
   // Session-level turn lifecycle (the controller is the authority): a turn for
   // this session started / settled. Drives the Chat working indicator + Stop
   // button without the browser having to infer turn end from message rows.
@@ -237,6 +247,8 @@ export type WorkbenchEventHandlers = {
     secret_name?: string;
   }) => void;
   onDeviceRequestsUpdated?: (data: Record<string, unknown>) => void;
+  /** Partner mailboxes changed on this device or another: refetch `GET /api/mail/mailboxes`. */
+  onMailboxesUpdated?: () => void;
   onRemoteAccessQuality?: (data: TunnelQualitySnapshot) => void;
   onAny?: (event: WorkbenchEventEnvelope) => void;
   onError?: (err: Event) => void;

@@ -1,5 +1,6 @@
 import type { InboxSession, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { WorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
+import { ROOT } from '../../lib/topicList/state';
 
 // What the lists a chat is opened from already say about it, so a chat with no
 // cached copy opens on what is known instead of a loading state
@@ -18,14 +19,15 @@ export type ChatListSeed = {
  *  live window, which brings the real one, always replaces it. */
 export const SEEDED_LATEST_ID_PREFIX = 'seed-latest:';
 
-/** The Session's row as a loaded Projects list holds it. */
+/** The Session's row as a loaded Projects list holds it: in its project, or, with the
+ *  topic list on, among the ones in none. */
 export function listedSession(
   tree: WorkbenchProjectsTree | null,
   sessionId: string,
   projectId: string | null,
 ): WorkbenchSession | null {
   if (!tree) return null;
-  const projectIds = projectId ? [projectId] : (tree.projects ?? []).map((project) => project.id);
+  const projectIds = projectId ? [projectId] : [ROOT, ...(tree.projects ?? []).map((project) => project.id)];
   for (const id of projectIds) {
     const row = tree.sessionsOf(id).sessions?.find((session) => session.id === sessionId);
     if (row) return row;

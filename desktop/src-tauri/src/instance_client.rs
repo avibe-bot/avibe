@@ -23,6 +23,7 @@ use url::Url;
 use crate::{Shell, MAIN_WINDOW};
 const EVENT: &str = "avibe:desktop-client-state";
 const PRESENTATION_READY_URL: &str = "avibe://desktop/presentation-ready";
+const WORKBENCH_PRESENTATION_READY_URL: &str = "avibe://desktop/workbench-presentation-ready";
 
 pub(crate) struct Client {
     pub coordinator: Arc<Coordinator>,
@@ -66,6 +67,8 @@ struct PresentationQueue {
     account_ready: Option<PresentationSource>,
     show_undelivered: Option<GuardAttempt>,
     show_resent: Option<u64>,
+    workbench_ready: Option<PresentationSource>,
+    workbench_undelivered: Option<GuardAttempt>,
     window: u64,
     document: u64,
     source: Option<PresentationSource>,
@@ -104,6 +107,7 @@ impl PresentationQueue {
         self.approval = None;
         self.show_undelivered = None;
         self.show_resent = None;
+        self.workbench_undelivered = None;
         self.pending = Some(PresentationIntent {
             id: self.sequence,
             view,
@@ -139,6 +143,8 @@ impl PresentationQueue {
         self.account_ready = None;
         self.show_undelivered = None;
         self.show_resent = None;
+        self.workbench_ready = None;
+        self.workbench_undelivered = None;
         // Equal URLs do not make a reloaded document the receiver that was
         // asked to approve. A late callback cannot re-create this authority.
         if let Some(attempt) = self.guard.take() {
@@ -175,6 +181,7 @@ impl PresentationQueue {
             self.pending = None;
             self.guard = None;
             self.show_undelivered = None;
+            self.workbench_undelivered = None;
         }
         if self
             .approval
@@ -190,6 +197,21 @@ impl PresentationQueue {
             self.pending = None;
             self.guard = None;
             self.show_undelivered = None;
+            self.workbench_undelivered = None;
+        }
+    }
+    /// Drops a held `File > avibe.bot` (`account`) click when the user closes
+    /// the main window before delivery, so the next "Open Avibe" lands on the
+    /// Workbench rather than a stale Account page.
+    fn retire_pending_account(&mut self) {
+        if let Some(intent) = self.pending.filter(|intent| {
+            intent.view == "account"
+                && intent.guarded
+                && intent.show_entry.is_none()
+                && !self.link.as_ref().is_some_and(|(id, _)| *id == intent.id)
+                && self.approval.as_ref().is_none_or(|a| a.intent != *intent)
+        }) {
+            self.complete(intent.id);
         }
     }
     fn begin_guard(&mut self, intent: PresentationIntent, receiver: String, account: bool) -> Option<GuardAttempt> {
@@ -236,19 +258,31 @@ impl PresentationQueue {
             {
                 self.show_undelivered = Some(attempt.clone());
             }
+            Ok("unconsumed") if !attempt.account && attempt.intent.view == "account" => {
+                self.workbench_undelivered = Some(attempt.clone());
+            }
             Ok("not_dispatched") => {
                 self.show_undelivered = None;
+                self.workbench_undelivered = None;
                 self.guard = None;
             }
             // Missing/malformed/unknown callbacks may follow a shown guard.
             // Never automatically repeat a possible unsaved-work prompt.
-            _ => self.show_undelivered = None,
+            _ => {
+                self.show_undelivered = None;
+                self.workbench_undelivered = None;
+            }
         }
         false
     }
     fn account_listener_ready(&mut self, source: PresentationSource) {
         if source.window == self.window && source.document == self.document {
             self.account_ready = Some(source);
+        }
+    }
+    fn workbench_listener_ready(&mut self, source: PresentationSource) {
+        if source.window == self.window && source.document == self.document {
+            self.workbench_ready = Some(source);
         }
     }
     /// Ready and a definite non-delivery can arrive in either order. Neither
@@ -270,6 +304,33 @@ impl PresentationQueue {
         }
         self.show_resent = Some(attempt.intent.id);
         self.show_undelivered = None;
+        self.guard = None;
+        true
+    }
+    /// Reconcile a held `File > avibe.bot` (`account`) click once the Workbench
+    /// attaches its listener (including same-origin SPA routes like `/` -> `/setup`).
+    /// Consuming `workbench_ready` bounds each ready report to a single resend while
+    /// allowing a later remount (e.g. startup skeleton -> AppShell) to deliver.
+    fn resume_ready_workbench(&mut self) -> bool {
+        let (Some(attempt), Some(ready)) = (&self.workbench_undelivered, &self.workbench_ready) else {
+            return false;
+        };
+        let same_origin = Url::parse(&ready.url)
+            .ok()
+            .zip(Url::parse(&attempt.receiver).ok())
+            .is_some_and(|(a, b)| a.origin() == b.origin());
+        if attempt.account
+            || attempt.intent.view != "account"
+            || self.pending != Some(attempt.intent)
+            || self.guard.as_ref() != Some(attempt)
+            || ready.window != attempt.window
+            || ready.document != attempt.document
+            || !same_origin
+        {
+            return false;
+        }
+        self.workbench_ready = None;
+        self.workbench_undelivered = None;
         self.guard = None;
         true
     }
@@ -341,6 +402,8 @@ impl PresentationQueue {
         self.approval = None;
         self.show_undelivered = None;
         self.show_resent = None;
+        self.workbench_ready = None;
+        self.workbench_undelivered = None;
         self.source = None;
         self.logout = None;
     }
@@ -369,6 +432,10 @@ struct NativeView {
     local_origin: Arc<Mutex<Option<LoopbackOrigin>>>,
     presentation: Mutex<Presentation>,
     windows: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes draining/retrying `views.retired` so a concurrent settler
+    /// cannot observe an empty vector while a retry is in flight.
+    /// Lock order: `windows` -> `retire_settle` -> `views`.
+    retire_settle: tokio::sync::Mutex<()>,
     navigation: Mutex<Option<Navigation>>,
     views: Arc<Mutex<Views>>,
 }
@@ -391,6 +458,19 @@ impl Views {
             && runtime.window == window
             && runtime.label == label)
             .then(|| (runtime.label.clone(), runtime.document))
+    }
+    /// True once the active Runtime role has actually started loading a document
+    /// at `receiver`'s origin. Prevents macOS's early pending `url()` from
+    /// dispatching a guard on the outgoing bootstrap document before commit.
+    fn runtime_started_at(&self, label: &str, receiver: &Url) -> bool {
+        self.account.is_none()
+            && self.runtime.as_ref().is_some_and(|runtime| {
+                runtime.label == label
+                    && runtime
+                        .started_url
+                        .as_ref()
+                        .is_some_and(|started| started.origin() == receiver.origin())
+            })
     }
     fn return_matches(&self, account: &AccountDocument) -> bool {
         self.runtime.as_ref().is_some_and(|runtime| {
@@ -451,6 +531,7 @@ struct RuntimeDocument {
     directory: Option<tempfile::TempDir>,
     owner: u64,
     document: u64,
+    started_url: Option<Url>,
 }
 impl RuntimeDocument {
     fn allows_navigation(&self, destination: &Url, bundle: &Url) -> bool {
@@ -749,6 +830,7 @@ pub fn attach(
             locale: None,
         }),
         windows: Arc::new(tokio::sync::Mutex::new(())),
+        retire_settle: tokio::sync::Mutex::new(()),
         navigation: Mutex::new(None),
         views: Arc::new(Mutex::new(Views::default())),
     });
@@ -847,7 +929,11 @@ pub(crate) fn updated(app: &AppHandle, update: serde_json::Value) {
 }
 pub fn initial_script(app: &AppHandle) -> Option<String> {
     let client = app.try_state::<Client>()?;
-    Some(client.view.script(true, None))
+    Some(format!(
+        "{} if (window.self === window.top) Object.defineProperty(window, '__AVIBE_WORKBENCH_PRESENTATION_READY__', {{value:()=>window.location.assign('{}')}});",
+        client.view.script(true, None),
+        WORKBENCH_PRESENTATION_READY_URL
+    ))
 }
 pub(crate) fn native_copy(key: &str) -> Option<String> {
     let chinese = sys_locale::get_locales()
@@ -871,6 +957,9 @@ pub(crate) fn native_copy(key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 pub(crate) fn menu_present(app: &AppHandle, view: &'static str) {
+    if let Some(gate) = app.try_state::<crate::native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
+    }
     let _ = present_guarded(app, view);
 }
 
@@ -999,6 +1088,7 @@ pub fn window_created(app: &AppHandle) -> Option<u64> {
         directory: None,
         owner: client.coordinator.presentation_owner(),
         document: 0,
+        started_url: None,
     });
     drop(views);
     Some(window)
@@ -1038,10 +1128,7 @@ pub(crate) fn window_destroyed(app: &AppHandle) {
         // Existing escape/storage ownership persists the safe-local fallback.
         let _ = coordinator.return_local_if_current(owner, owner).await;
         let _windows = view.windows.lock().await;
-        let retired = std::mem::take(&mut view.views.lock().expect("views").retired);
-        for role in retired {
-            let _ = view.retire_runtime(role).await;
-        }
+        let _ = settle_retired_roles(&view.views, &view.retire_settle, view.as_ref()).await;
     });
 }
 pub fn document_started(app: &AppHandle, window: u64, url: &Url) {
@@ -1072,6 +1159,7 @@ pub(crate) fn runtime_document_started(app: &AppHandle, label: &str, url: &Url) 
         let mut views = client.view.views.lock().expect("views");
         if let Some(runtime) = views.runtime.as_mut().filter(|runtime| runtime.label == label) {
             runtime.document += 1;
+            runtime.started_url = Some(url.clone());
             if let Some(sheet) = views
                 .account
                 .as_mut()
@@ -1084,6 +1172,7 @@ pub(crate) fn runtime_document_started(app: &AppHandle, label: &str, url: &Url) 
         }
         if let Some(candidate) = views.candidate.as_mut().filter(|candidate| candidate.label == label) {
             candidate.document += 1;
+            candidate.started_url = Some(url.clone());
         }
         views.account.is_none() && views.runtime.as_ref().is_some_and(|runtime| runtime.label == label)
     };
@@ -1093,6 +1182,9 @@ pub(crate) fn runtime_document_started(app: &AppHandle, label: &str, url: &Url) 
         queue.document_started(window, url);
     }
     retire_stale_link(app);
+    if current {
+        schedule_presentation(app);
+    }
 }
 pub fn page_loaded(app: &AppHandle) {
     if let Some(client) = app.try_state::<Client>() {
@@ -1701,6 +1793,16 @@ pub(crate) fn retire_claim_presentation(app: &AppHandle) {
     }
 }
 
+pub(crate) fn retire_pending_account_presentation(app: &AppHandle) {
+    if let Some(client) = app.try_state::<Client>() {
+        client
+            .presentations
+            .lock()
+            .expect("presentation intent")
+            .retire_pending_account();
+    }
+}
+
 #[tauri::command]
 pub async fn desktop_client_request(
     window: Webview,
@@ -2060,6 +2162,75 @@ fn account_presentation_ready(app: &AppHandle, label: &str, receiver: Option<Url
     }
 }
 
+fn reconcile_workbench_readiness(client: &Client, queue: &mut PresentationQueue) -> bool {
+    let Some(source) = queue.workbench_ready.as_ref() else {
+        return false;
+    };
+    let same_runtime = Url::parse(&source.url).ok().is_some_and(|url| {
+        client
+            .view
+            .views
+            .lock()
+            .expect("views")
+            .runtime_started_at(&source.label, &url)
+    });
+    if !same_runtime {
+        return false;
+    }
+    queue.resume_ready_workbench()
+}
+
+fn workbench_presentation_ready(app: &AppHandle, label: &str, receiver: Option<Url>) {
+    let Some(client) = app.try_state::<Client>() else {
+        return;
+    };
+    let Some(receiver) = receiver else { return };
+    if active_webview(app).is_none_or(|view| view.label() != label) {
+        return;
+    }
+    if !client
+        .view
+        .views
+        .lock()
+        .expect("views")
+        .runtime_started_at(label, &receiver)
+    {
+        return;
+    }
+    let committed_receipt = client.coordinator.committed_view_generation();
+    let allowed = {
+        let state = client.view.presentation.lock().expect("presentation");
+        let local = client.view.local_origin.lock().expect("local origin");
+        !state.account
+            && presentation_source_allowed(
+                &state,
+                &client.view.bundle,
+                local.as_ref(),
+                committed_receipt,
+                MAIN_WINDOW,
+                &receiver,
+            )
+    };
+    if !allowed {
+        return;
+    }
+    let resend = {
+        let mut queue = client.presentations.lock().expect("presentation intent");
+        let source = PresentationSource {
+            window: queue.window,
+            document: queue.document,
+            label: label.into(),
+            url: receiver.to_string(),
+        };
+        queue.workbench_listener_ready(source);
+        reconcile_workbench_readiness(&client, &mut queue)
+            || (queue.pending.is_some_and(|intent| intent.view == "account") && queue.guard.is_none())
+    };
+    if resend {
+        schedule_presentation(app);
+    }
+}
+
 pub fn presentation_request(
     app: &AppHandle,
     label: &str,
@@ -2071,6 +2242,12 @@ pub fn presentation_request(
         // new ordinary deep link or cancel another Show delivery.
         if enabled(app) {
             account_presentation_ready(app, label, current());
+        }
+        return true;
+    }
+    if destination.as_str() == WORKBENCH_PRESENTATION_READY_URL {
+        if enabled(app) {
+            workbench_presentation_ready(app, label, current());
         }
         return true;
     }
@@ -2433,6 +2610,16 @@ fn apply_presentation(app: &AppHandle) {
         if !allowed {
             return;
         }
+        if !account_receiver
+            && intent.view == "account"
+            && !native
+                .views
+                .lock()
+                .expect("views")
+                .runtime_started_at(window.label(), &receiver)
+        {
+            return;
+        }
         if account_receiver {
             // This exact admitted receiver owns any transient recovery material.
             // Bring it forward before asking; refusal has no separate wire result.
@@ -2473,6 +2660,7 @@ fn apply_presentation(app: &AppHandle) {
                     queue.current(client.coordinator.presentation_owner());
                     let refused = queue.guard_result(&callback_attempt, &result);
                     reconcile_show_readiness(&client, &mut queue);
+                    reconcile_workbench_readiness(&client, &mut queue);
                     refused
                 } else {
                     false
@@ -2760,6 +2948,90 @@ pub fn navigation(app: &AppHandle, label: &str, destination: &Url) -> Option<boo
     None
 }
 
+/// Returns a retired role to `views.retired` on error, drop, or panic unless disarmed.
+struct RetiredRoleGuard<'a> {
+    views: &'a Mutex<Views>,
+    role: Option<RuntimeDocument>,
+}
+impl Drop for RetiredRoleGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(role) = self.role.take() {
+            self.views.lock().unwrap_or_else(|e| e.into_inner()).retired.push(role);
+        }
+    }
+}
+
+trait RetireRole {
+    fn retire<'a>(
+        &'a mut self,
+        role: &'a mut RuntimeDocument,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), ClientError>>;
+}
+impl RetireRole for &NativeView {
+    fn retire<'a>(
+        &'a mut self,
+        role: &'a mut RuntimeDocument,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), ClientError>> {
+        Box::pin(self.retire_runtime_in_place(role))
+    }
+}
+
+async fn retire_document_step(
+    role: &mut RuntimeDocument,
+    retire_view: impl std::future::Future<Output = Result<(), ClientError>>,
+    view_gone: impl FnOnce() -> bool,
+    remove_timeout: std::time::Duration,
+) -> Result<(), ClientError> {
+    let retired = retire_view.await;
+    let removed = if view_gone() {
+        match role.directory.as_ref().map(|dir| dir.path().to_owned()) {
+            Some(path) => {
+                let removed = tokio::task::spawn_blocking(move || {
+                    crate::instance_store::remove_path_within(&path, remove_timeout)
+                })
+                .await
+                .map_err(failure)
+                .and_then(|result| result.map_err(failure));
+                if removed.is_ok() {
+                    role.directory.take();
+                }
+                removed
+            }
+            None => Ok(()),
+        }
+    } else {
+        Err(failure("retired view still registered"))
+    };
+    retired.and(removed)
+}
+
+async fn settle_retired_roles<R: RetireRole>(
+    views: &Mutex<Views>,
+    retire_settle: &tokio::sync::Mutex<()>,
+    mut retire_role: R,
+) -> Result<(), ClientError> {
+    let _settling = retire_settle.lock().await;
+    let count = views.lock().expect("views").retired.len();
+    let mut failed = Ok(());
+    for _ in 0..count {
+        let Some(role) = ({
+            let mut locked = views.lock().expect("views");
+            (!locked.retired.is_empty()).then(|| locked.retired.remove(0))
+        }) else {
+            break;
+        };
+        let mut guard = RetiredRoleGuard {
+            views,
+            role: Some(role),
+        };
+        match retire_role.retire(guard.role.as_mut().expect("retired role")).await {
+            Ok(()) => guard.role = None,
+            Err(error) => failed = Err(error),
+        }
+    }
+    failed
+}
+
 impl NativeView {
     /// The update popup's state: the bundled page in its own window, guarded to that document.
     fn popover_script(&self, receiver: &Url) -> String {
@@ -2800,6 +3072,7 @@ impl NativeView {
                 directory: None,
                 owner: account.owner,
                 document: account.document,
+                started_url: None,
             });
         }
         result
@@ -3088,12 +3361,24 @@ impl NativeView {
             && epoch.check().is_err()
             && self.presentation_epoch(owner).is_ok()
     }
-    async fn retire_runtime(&self, mut role: RuntimeDocument) -> Result<(), ClientError> {
-        crate::desktop_voice::stop_for_webview(&self.app, &role.label, "background");
-        if let Err(error) = crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window).await {
-            self.views.lock().expect("views").retired.push(role);
-            return Err(failure(error));
+    async fn retire_runtime(&self, role: RuntimeDocument) -> Result<(), ClientError> {
+        let mut guard = RetiredRoleGuard {
+            views: &self.views,
+            role: Some(role),
+        };
+        let result = self
+            .retire_runtime_in_place(guard.role.as_mut().expect("retired role"))
+            .await;
+        if result.is_ok() {
+            guard.role = None;
         }
+        result
+    }
+    async fn retire_runtime_in_place(&self, role: &mut RuntimeDocument) -> Result<(), ClientError> {
+        crate::desktop_voice::stop_for_webview(&self.app, &role.label, "background");
+        crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window)
+            .await
+            .map_err(failure)?;
         let app = self.app.clone();
         let label = role.label.clone();
         let disposable = role.disposable;
@@ -3105,43 +3390,32 @@ impl NativeView {
             .expect("presentation intent")
             .window;
         let destroyed = role.window != physical;
-        let retired = tokio::task::spawn_blocking(move || {
-            if destroyed {
-                return Ok(());
-            }
-            if let Some(view) = app.get_webview(&label) {
-                if disposable {
-                    crate::instance_store::retire(&view)
-                } else {
-                    crate::instance_store::destroy_completed(&view)
-                }
-            } else {
-                Ok(())
-            }
-        })
+        let check_label = role.label.clone();
+        retire_document_step(
+            role,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    if destroyed {
+                        return Ok(());
+                    }
+                    if let Some(view) = app.get_webview(&label) {
+                        if disposable {
+                            crate::instance_store::retire(&view)
+                        } else {
+                            crate::instance_store::destroy_completed(&view)
+                        }
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(failure)
+                .and_then(|result| result.map_err(failure))
+            },
+            || destroyed || self.app.get_webview(&check_label).is_none(),
+            crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,
+        )
         .await
-        .map_err(failure)
-        .and_then(|result| result.map_err(failure));
-        let removed = if destroyed || self.app.get_webview(&role.label).is_none() {
-            let removed = role.directory.as_ref().map_or(Ok(()), |directory| {
-                if directory.path().exists() {
-                    std::fs::remove_dir_all(directory.path()).map_err(failure)
-                } else {
-                    Ok(())
-                }
-            });
-            if removed.is_ok() {
-                role.directory.take();
-            }
-            removed
-        } else {
-            Err(failure("retired view still registered"))
-        };
-        let result = retired.and(removed);
-        if result.is_err() {
-            self.views.lock().expect("views").retired.push(role);
-        }
-        result
     }
     async fn discard_candidate(&self) -> Result<(), ClientError> {
         let role = self.views.lock().expect("views").candidate.take();
@@ -3188,7 +3462,7 @@ impl NativeView {
                 .path()
                 .app_local_data_dir()
                 .map_err(failure)?
-                .join("instance-stores");
+                .join(crate::instance_store::INSTANCE_STORES_DIR);
             std::fs::create_dir_all(&root).map_err(failure)?;
             Some(tempfile::tempdir_in(root).map_err(failure)?)
         } else {
@@ -3214,6 +3488,7 @@ impl NativeView {
                 directory,
                 owner: self.app.state::<Client>().coordinator.presentation_owner(),
                 document: 0,
+                started_url: None,
             });
             label
         };
@@ -3401,9 +3676,9 @@ impl ClientView for NativeView {
         crate::show_entry::wake(&self.app);
     }
     async fn settle_retired(&self) -> Result<(), ClientError> {
-        if !self.views.lock().expect("views").retired.is_empty() {
-            return Err(ClientError::new("entry_retirement_failed"));
-        }
+        settle_retired_roles(&self.views, &self.retire_settle, self)
+            .await
+            .map_err(|_| ClientError::new("entry_retirement_failed"))?;
         crate::app_windows::settle_retired(&self.app)
             .await
             .map_err(|_| ClientError::new("entry_retirement_failed"))
@@ -3618,9 +3893,9 @@ impl ClientView for NativeView {
         if current {
             self.discard_candidate().await?;
         }
-        if !self.views.lock().expect("views").retired.is_empty() {
-            return Err(failure("retirement incomplete"));
-        }
+        settle_retired_roles(&self.views, &self.retire_settle, self)
+            .await
+            .map_err(|_| failure("retirement incomplete"))?;
         Ok(())
     }
     fn invalidate(&self, _: u64) {
@@ -3716,24 +3991,19 @@ impl ClientView for NativeView {
         let owner = epoch.value;
         // A newer escape may already have replaced every old role. Never erase
         // that successor while completing the earlier cleanup obligation.
-        let roles = {
+        {
             let mut views = self.views.lock().expect("views");
-            let mut roles = std::mem::take(&mut views.retired);
             if views.runtime.as_ref().is_some_and(|view| view.owner <= owner) {
-                roles.extend(views.runtime.take());
+                let role = views.runtime.take();
+                views.retired.extend(role);
             }
             if views.candidate.as_ref().is_some_and(|view| view.owner <= owner) {
-                roles.extend(views.candidate.take());
+                let role = views.candidate.take();
+                views.retired.extend(role);
             }
             views.terminal = None;
-            roles
-        };
-        let mut retired = Ok(());
-        for role in roles {
-            if let Err(error) = self.retire_runtime(role).await {
-                retired = Err(error);
-            }
         }
+        let retired = settle_retired_roles(&self.views, &self.retire_settle, self).await;
         if self.presentation_epoch(owner).is_err() {
             return retired;
         }
@@ -3786,8 +4056,17 @@ fn reveal_view<R: tauri::Runtime>(
         return Err(ClientError::new("instance_navigation_mismatch"));
     }
     view.show().map_err(failure)?;
-    view.window().show().map_err(failure)?;
-    view.set_focus().map_err(failure)?;
+    // Keep the physical window hidden during background startup remote-instance
+    // restoration after an OS login launch, or after the user closed `main` to
+    // the tray while a restore/switch was in flight; the restored WebView is
+    // already active inside `main` when the user opens the window.
+    if !app
+        .try_state::<crate::native_frame::InitialMainWindowGate>()
+        .is_some_and(|gate| gate.should_stay_hidden())
+    {
+        view.window().show().map_err(failure)?;
+        view.set_focus().map_err(failure)?;
+    }
     epoch.check()
 }
 
@@ -3830,6 +4109,7 @@ mod tests {
                 directory: None,
                 owner: 1,
                 document: 4,
+                started_url: Some(current.clone()),
             }),
             account: Some(AccountDocument {
                 show_entry: None,
@@ -4086,6 +4366,7 @@ mod tests {
                 directory: None,
                 owner: 1,
                 document: 1,
+                started_url: Some(Url::parse("https://studio.avibe.bot/").unwrap()),
             }),
             account: account.map(|(loaded, shown)| AccountDocument {
                 show_entry: None,
@@ -4215,6 +4496,7 @@ mod tests {
             directory: None,
             owner: 1,
             document: 0,
+            started_url: None,
         };
         assert!(candidate.allows_navigation(&bundle, &bundle));
         assert!(candidate.allows_navigation(&"about:blank".parse().unwrap(), &bundle));
@@ -4512,6 +4794,251 @@ mod tests {
         assert!(!queue.resume_ready_show(Some(receipt)));
         assert!(queue.pending.is_none());
         assert!(queue.account_ready.is_none());
+    }
+
+    #[test]
+    fn workbench_account_click_survives_early_url_before_document_starts() {
+        let bootstrap: Url = "tauri://localhost/".parse().unwrap();
+        let workbench: Url = "http://127.0.0.1:5123/".parse().unwrap();
+        let mut queue = PresentationQueue::default();
+        let window = queue.window_created();
+        let mut views = Views {
+            runtime: Some(RuntimeDocument {
+                label: MAIN_WINDOW.into(),
+                window,
+                destination: bootstrap.clone(),
+                disposable: false,
+                directory: None,
+                owner: 4,
+                document: 1,
+                started_url: Some(bootstrap.clone()),
+            }),
+            ..Views::default()
+        };
+        queue.document_started(window, &bootstrap);
+        queue.enqueue("account", 4, true, None);
+        let intent = queue.current(4).unwrap();
+        // On macOS, webview.url() can switch to the Workbench URL before PageLoadEvent::Started.
+        // Because the Runtime document has not started at the Workbench origin yet, no guard starts.
+        assert!(!views.runtime_started_at(MAIN_WINDOW, &workbench));
+        assert!(queue.guard.is_none());
+        // When the Workbench document actually starts, the unguarded click stays pending and can now guard.
+        views.runtime.as_mut().unwrap().started_url = Some(workbench.clone());
+        queue.document_started(window, &workbench);
+        assert!(views.runtime_started_at(MAIN_WINDOW, &workbench));
+        assert_eq!(queue.current(4), Some(intent));
+        assert!(queue.begin_guard(intent, workbench.to_string(), false).is_some());
+    }
+
+    #[test]
+    fn workbench_ready_reconciles_by_consuming_mark_and_handles_remount() {
+        for ready_first in [false, true] {
+            let mut queue = PresentationQueue::default();
+            let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
+            let window = queue.window_created();
+            queue.document_started(window, &receiver);
+            queue.enqueue("account", 4, true, None);
+            let intent = queue.current(4).unwrap();
+            let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
+            let source = PresentationSource {
+                window,
+                document: queue.document,
+                label: MAIN_WINDOW.into(),
+                url: "http://127.0.0.1:5123/setup".into(),
+            };
+            if ready_first {
+                queue.workbench_listener_ready(source.clone());
+                assert!(!queue.resume_ready_workbench());
+            }
+            queue.guard_result(&attempt, "\"unconsumed\"");
+            if !ready_first {
+                assert!(!queue.resume_ready_workbench());
+                queue.workbench_listener_ready(source.clone());
+            }
+            // One ready mark grants one resend and is consumed immediately.
+            assert!(queue.resume_ready_workbench());
+            assert!(queue.workbench_ready.is_none());
+            let retry = queue.begin_guard(intent, source.url.clone(), false).unwrap();
+            assert_ne!(retry.token(), attempt.token());
+            assert!(queue
+                .guard_authority(&attempt.token(), "account", 4, &receiver)
+                .is_none());
+            // A stale callback for the old attempt cannot disturb the retry.
+            queue.guard_result(&attempt, "\"unconsumed\"");
+            assert_eq!(queue.guard.as_ref(), Some(&retry));
+            // If the shell unmounted to a startup skeleton, retry is also unconsumed and stays parked
+            // without looping until the shell remounts and sends a fresh ready mark.
+            queue.guard_result(&retry, "\"unconsumed\"");
+            assert!(!queue.resume_ready_workbench());
+            assert!(queue.begin_guard(intent, source.url.clone(), false).is_none());
+            // Shell remounts and reports ready again -> delivers the held click.
+            queue.workbench_listener_ready(source.clone());
+            assert!(queue.resume_ready_workbench());
+            assert!(queue.workbench_ready.is_none());
+            let remount_retry = queue.begin_guard(intent, source.url, false).unwrap();
+            assert_ne!(remount_retry.token(), retry.token());
+        }
+    }
+
+    #[test]
+    fn workbench_ready_holds_only_account_and_never_replays_sign_out_or_invalid_states() {
+        for view in ["sign-out", "instances", "updates"] {
+            let mut queue = PresentationQueue::default();
+            let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
+            let window = queue.window_created();
+            queue.document_started(window, &receiver);
+            queue.enqueue(view, 4, true, None);
+            let intent = queue.current(4).unwrap();
+            let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
+            queue.guard_result(&attempt, "\"unconsumed\"");
+            queue.workbench_listener_ready(PresentationSource {
+                window,
+                document: queue.document,
+                label: MAIN_WINDOW.into(),
+                url: receiver.to_string(),
+            });
+            assert!(!queue.resume_ready_workbench(), "{view}");
+            assert!(
+                queue.begin_guard(intent, receiver.to_string(), false).is_none(),
+                "{view}"
+            );
+        }
+        let make = || {
+            let mut queue = PresentationQueue::default();
+            let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
+            let window = queue.window_created();
+            queue.document_started(window, &receiver);
+            queue.enqueue("account", 4, true, None);
+            let intent = queue.current(4).unwrap();
+            let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
+            let source = PresentationSource {
+                window,
+                document: queue.document,
+                label: MAIN_WINDOW.into(),
+                url: "http://127.0.0.1:5123/".into(),
+            };
+            (queue, attempt, source)
+        };
+        for result in ["\"dispatched\"", "\"unknown\"", "null"] {
+            let (mut queue, attempt, source) = make();
+            queue.workbench_listener_ready(source);
+            queue.guard_result(&attempt, result);
+            assert!(!queue.resume_ready_workbench(), "{result}");
+        }
+        let (mut queue, attempt, source) = make();
+        queue.guard_result(&attempt, "\"unconsumed\"");
+        queue.workbench_listener_ready(PresentationSource {
+            url: "http://127.0.0.1:9999/".into(),
+            ..source.clone()
+        });
+        assert!(!queue.resume_ready_workbench());
+        let (mut queue, attempt, source) = make();
+        queue.guard_result(&attempt, "\"unconsumed\"");
+        queue.document_started(source.window, &source.url.parse().unwrap());
+        queue.workbench_listener_ready(source);
+        assert!(!queue.resume_ready_workbench());
+        assert!(queue.pending.is_none());
+        assert!(queue.workbench_ready.is_none());
+    }
+
+    #[test]
+    fn closing_main_window_drops_held_account_click_before_delivery() {
+        // Case 1: held on the bootstrap card (before any guard starts).
+        let mut queue = PresentationQueue::default();
+        queue.window_created();
+        queue.enqueue("account", 4, true, None);
+        queue.retire_pending_account();
+        assert!(queue.pending.is_none());
+
+        // Case 2: held after Workbench returned "unconsumed"; closing drops it so
+        // a later workbenchPresentationReady() does not open Account unseen.
+        let mut queue = PresentationQueue::default();
+        let window = queue.window_created();
+        let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
+        queue.document_started(window, &receiver);
+        queue.enqueue("account", 4, true, None);
+        let intent = queue.pending.unwrap();
+        let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
+        assert!(!queue.guard_result(&attempt, "\"unconsumed\""));
+        assert!(queue.workbench_undelivered.is_some());
+        queue.retire_pending_account();
+        assert!(queue.pending.is_none());
+        assert!(queue.guard.is_none());
+        assert!(queue.workbench_undelivered.is_none());
+        queue.workbench_listener_ready(PresentationSource {
+            window,
+            document: queue.document,
+            label: MAIN_WINDOW.into(),
+            url: receiver.to_string(),
+        });
+        assert!(!queue.resume_ready_workbench());
+
+        // Case 3: dispatched/approved account click and Show-entry intents are left intact.
+        let mut queue = PresentationQueue::default();
+        let window = queue.window_created();
+        let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
+        queue.document_started(window, &receiver);
+        queue.enqueue("account", 4, true, None);
+        let intent = queue.pending.unwrap();
+        let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
+        assert!(!queue.guard_result(&attempt, "\"dispatched\""));
+        queue.retire_pending_account();
+        assert_eq!(queue.approval.as_ref(), Some(&attempt));
+        assert!(queue.approve(&attempt, None, MAIN_WINDOW, &receiver));
+        let approved = queue.pending;
+        assert!(approved.is_some_and(|pending| !pending.guarded));
+        queue.retire_pending_account();
+        assert_eq!(queue.pending, approved);
+        let (mut show_queue, _, _, _) = show_guard_fixture();
+        let show_intent = show_queue.pending;
+        show_queue.retire_pending_account();
+        assert_eq!(show_queue.pending, show_intent);
+
+        // Case 4: a deep link's local-return intent (owned by `queue.link`) is not dropped on close.
+        let mut links = crate::DeepLinks::default();
+        links.receive_owned(["avibe://settings"], Some(4));
+        let ticket = links.claim_local_return(12, 4).unwrap();
+        let mut link_queue = PresentationQueue::default();
+        let window = link_queue.window_created();
+        let receiver: Url = "tauri://localhost/account/index.html?view=account".parse().unwrap();
+        link_queue.document_started(window, &receiver);
+        link_queue.enqueue("account", ticket.action_owner, true, None);
+        let link_intent = link_queue.pending.unwrap();
+        link_queue.link = Some((link_intent.id, ticket));
+        link_queue.retire_pending_account();
+        assert_eq!(link_queue.pending, Some(link_intent));
+        assert!(link_queue.link.as_ref().is_some_and(|(id, _)| *id == link_intent.id));
+    }
+
+    #[test]
+    fn reveal_view_keeps_closed_window_hidden_after_background_startup_was_revealed() {
+        // Hidden login startup: stays hidden.
+        let hidden_start = crate::native_frame::InitialMainWindowGate::new(true);
+        assert!(hidden_start.is_background_startup());
+        assert!(hidden_start.should_stay_hidden());
+
+        // User opens the window during remote restore, then closes it to the tray before restore
+        // finishes: background startup ended, but closed_to_tray keeps reveal_view from popping
+        // the closed window back on screen (while keeping is_background_startup() false).
+        hidden_start.mark_revealed();
+        assert!(!hidden_start.is_background_startup());
+        assert!(!hidden_start.should_stay_hidden());
+        hidden_start.mark_closed_to_tray();
+        assert!(!hidden_start.is_background_startup());
+        assert!(hidden_start.should_stay_hidden());
+
+        // Reopening later clears closed_to_tray so subsequent transitions show normally.
+        hidden_start.mark_revealed();
+        assert!(!hidden_start.should_stay_hidden());
+
+        // Manual launch closed to tray before restore/rebind finished stays hidden until reopened.
+        let manual = crate::native_frame::InitialMainWindowGate::new(false);
+        assert!(!manual.should_stay_hidden());
+        manual.mark_closed_to_tray();
+        assert!(!manual.is_background_startup());
+        assert!(manual.should_stay_hidden());
+        manual.mark_revealed();
+        assert!(!manual.should_stay_hidden());
     }
 
     #[test]
@@ -4933,6 +5460,7 @@ mod tests {
                 directory: None,
                 owner: 2,
                 document: 4,
+                started_url: Some(Url::parse("http://127.0.0.1:1984/").unwrap()),
             }),
             ..Views::default()
         };
@@ -4958,5 +5486,203 @@ mod tests {
         assert!(!compatible_asset(
             b"<meta name=\"avibe-desktop-client-version\" content=\"2\">"
         ));
+    }
+
+    fn disposable_role(label: &str, directory: Option<tempfile::TempDir>) -> RuntimeDocument {
+        RuntimeDocument {
+            label: label.into(),
+            window: 1,
+            destination: Url::parse("https://remote.example/").unwrap(),
+            disposable: true,
+            directory,
+            owner: 1,
+            document: 1,
+            started_url: None,
+        }
+    }
+
+    struct DirectoryLock {
+        #[cfg(unix)]
+        parent: std::path::PathBuf,
+        #[cfg(windows)]
+        _handle: std::fs::File,
+    }
+    impl DirectoryLock {
+        fn lock(parent: &std::path::Path, dir: &std::path::Path) -> Self {
+            std::fs::write(dir.join("profile.dat"), b"cookie").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+                Self {
+                    parent: parent.to_path_buf(),
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _ = parent;
+                let handle = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(dir.join("profile.dat"))
+                    .unwrap();
+                Self { _handle: handle }
+            }
+        }
+        fn unlock(self, dir: &std::path::Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.parent, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(windows)]
+            {
+                let _ = dir;
+                drop(self._handle);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_retired_roles_restores_roles_on_drop_and_retries_transient_directory_locks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BlockingRetirer {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl RetireRole for BlockingRetirer {
+            fn retire<'a>(
+                &'a mut self,
+                _role: &'a mut RuntimeDocument,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), ClientError>> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        // 1. Taking one role at a time with RetiredRoleGuard: aborting/dropping
+        // mid-settlement puts the in-flight role back and leaves remaining roles
+        // untouched in `views.retired`.
+        let views = Arc::new(Mutex::new(Views::default()));
+        let settle_lock = Arc::new(tokio::sync::Mutex::new(()));
+        views.lock().unwrap().retired.push(disposable_role("drop-a", None));
+        views.lock().unwrap().retired.push(disposable_role("drop-b", None));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let task = {
+            let views = views.clone();
+            let settle_lock = settle_lock.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                settle_retired_roles(&views, &settle_lock, BlockingRetirer { entered, release }).await
+            })
+        };
+        entered.notified().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let mut labels: Vec<String> = views.lock().unwrap().retired.iter().map(|r| r.label.clone()).collect();
+        labels.sort();
+        assert_eq!(labels, vec!["drop-a", "drop-b"]);
+        views.lock().unwrap().retired.clear();
+
+        struct StepRetirer {
+            view_gone: Arc<AtomicBool>,
+            remove_timeout: std::time::Duration,
+        }
+        impl RetireRole for StepRetirer {
+            fn retire<'a>(
+                &'a mut self,
+                role: &'a mut RuntimeDocument,
+            ) -> futures_util::future::BoxFuture<'a, Result<(), ClientError>> {
+                let view_gone = self.view_gone.clone();
+                let timeout = self.remove_timeout;
+                Box::pin(async move {
+                    retire_document_step(
+                        role,
+                        async { Ok(()) },
+                        move || view_gone.load(Ordering::SeqCst),
+                        timeout,
+                    )
+                    .await
+                })
+            }
+        }
+
+        // 2. While the view is still registered, RetiredRoleGuard puts the role
+        // back and never touches its directory.
+        let live_dir = tempfile::tempdir().unwrap();
+        let live_path = live_dir.path().to_path_buf();
+        views
+            .lock()
+            .unwrap()
+            .retired
+            .push(disposable_role("still-live", Some(live_dir)));
+        let live_res = settle_retired_roles(
+            &views,
+            &settle_lock,
+            StepRetirer {
+                view_gone: Arc::new(AtomicBool::new(false)),
+                remove_timeout: std::time::Duration::ZERO,
+            },
+        )
+        .await;
+        assert!(live_res.is_err());
+        assert_eq!(views.lock().unwrap().retired.len(), 1);
+        assert!(live_path.exists());
+        views.lock().unwrap().retired.clear();
+
+        // 3. A locked directory fails closed when the lock outlives the retry
+        // window, and settles on a single attempt when released within it.
+        let parent = tempfile::tempdir().unwrap();
+        let locked_dir = tempfile::tempdir_in(parent.path()).unwrap();
+        let locked_path = locked_dir.path().to_path_buf();
+        let lock = DirectoryLock::lock(parent.path(), &locked_path);
+        views
+            .lock()
+            .unwrap()
+            .retired
+            .push(disposable_role("locked-dir", Some(locked_dir)));
+
+        let failed_lock = settle_retired_roles(
+            &views,
+            &settle_lock,
+            StepRetirer {
+                view_gone: Arc::new(AtomicBool::new(true)),
+                remove_timeout: std::time::Duration::from_millis(80),
+            },
+        )
+        .await;
+        assert!(failed_lock.is_err());
+        assert_eq!(views.lock().unwrap().retired.len(), 1);
+        assert!(locked_path.exists());
+
+        let unlock_path = locked_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            lock.unlock(&unlock_path);
+        });
+        let cleared_lock = settle_retired_roles(
+            &views,
+            &settle_lock,
+            StepRetirer {
+                view_gone: Arc::new(AtomicBool::new(true)),
+                remove_timeout: std::time::Duration::from_secs(2),
+            },
+        )
+        .await;
+        assert!(cleared_lock.is_ok());
+        assert!(views.lock().unwrap().retired.is_empty());
+        assert!(!locked_path.exists());
     }
 }

@@ -220,6 +220,47 @@ Foreground delivery is the unpatched driver's own `delivery_mode:
 are forwarded unchanged since #3050; neither is an implicit fallback for this
 patch, whose raw selector stays background-only.
 
+## Windows desktop control foundation
+
+Patch: `patches/0007-windows-desktop-control.patch`, applied after `0001` and
+`0002` on Windows only. The Windows manifest and build provenance record all
+three patches and their digests in order (`0001` → `0002` → `0007`). The base
+Windows policy (`policy.yaml`) and 31-tool snapshot
+(`tools-windows-v0.31.0.json`) remain byte-identical; this patch does not expose
+either desktop tool in the default managed policy.
+
+Registration of `get_avibe_desktop_state` and `avibe_desktop_input` requires
+embedded mode (`CUA_DRIVER_EMBEDDED=1`), a managed ceiling listing both tools
+(`desktop-control/policy-windows.yaml`), and an absolute
+`AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY` path. All ordinary-user /
+Medium-integrity / UIPI guarantees from `0002` stay intact: elevated, UIAccess,
+above-Medium, or unreadable driver tokens refuse as
+`administrator_runtime_refused`; locked or unavailable desktops refuse as
+`desktop_unavailable`; and elevated or higher-integrity target windows refuse as
+`protected_window` (`reason: "administrator"` or `"higher_integrity"`).
+
+Observations enumerate active monitors (`EnumDisplayMonitors` /
+`GetMonitorInfoW`) and visible non-cloaked top-level windows in canonical Win32
+Z-order (`EnumWindows` / `DwmGetWindowAttribute(DWMWA_CLOAKED)`), map image
+pixels across negative origins and mixed DPI scales, and blank Avibe's own
+native windows (`avibe-desktop.exe`, `avibe.exe`, `avibe-vault.exe`, embedded
+host PID, driver PID) plus best-effort UIA-identified Avibe browser pages
+(`*.avibe.bot`, `*.avibe.tech`, loopback on `protected_local_ports`, and
+`protected_origins`) before PNG encoding. Input actions support `click`,
+`double_click`, `right_click`, `move`, `drag` (with an RAII `MouseButtonGuard`
+that guarantees button-up cleanup across normal exit, mid-drag policy
+revocation, input failure, and panic), `key`, `hotkey`, and `type`. Policy and
+adjacent `desktop-input-audit.jsonl` files are opened with
+`FILE_FLAG_OPEN_REPARSE_POINT` and verified for regular-file attributes,
+current-user SID ownership, and a non-null owner-only DACL.
+
+Hosted `windows-driver` CI compiles and runs all 13 existing ordinary-user
+security tests plus 13 Windows desktop-control native tests (26 total) under
+the disposable ordinary-user account and verifies the hosted `mcp-wire` exact
+tool contract against `desktop-control/tools-windows-v0.31.0.json`. Interactive
+multi-monitor capture, live browser UIA URL reading, and live drag delivery
+remain Phase 2 interactive GUI acceptance items.
+
 ## Windows security and literal-launch supplement (not yet packaged)
 
 Patch: `patches/0002-windows-security-boundary.patch`

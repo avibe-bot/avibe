@@ -638,6 +638,12 @@ final class DirectPathAppTests: XCTestCase {
         private var queue: [[String: Any]] = []
         private var epochValue = 3
         private var retired = false
+        private var confirming = true
+        /// Off: a manifest is refused for now, so the link stays unconfirmed.
+        var confirmsLinks: Bool {
+            get { lock.withLock { confirming } }
+            set { lock.withLock { confirming = newValue } }
+        }
         /// The row is over: the instance no longer knows this link, so the
         /// App's held poll drops it and ends.
         func retire() { lock.withLock { retired = true } }
@@ -652,6 +658,7 @@ final class DirectPathAppTests: XCTestCase {
             }
             switch request.path {
             case .manifest:
+                guard confirmsLinks else { return DeviceChannelResponse(status: 503, body: nil, retryAfter: 1) }
                 return DeviceChannelResponse(status: 200, body: [
                     "device_channel": 1, "device_id": "dev_1", "link_epoch": testEpoch(epoch),
                     "accepted_at": "2026-11-29T10:00:00Z",
@@ -1007,6 +1014,37 @@ final class DirectPathAppTests: XCTestCase {
         app.handleDeviceRequestTap(requestNotice(.alarmCreate, newer))
         try await eventually(timeout: .seconds(10)) { !self.exactClaims(channel, for: newer).isEmpty }
         XCTAssertTrue(exactClaims(channel, for: older).isEmpty, "the superseded tap claims nothing")
+    }
+
+    /// The instance can be open while its link is not confirmed yet (a cold
+    /// start): the tap waits for the link, then claims its request over it.
+    @MainActor
+    func testATapWaitsForItsLinkBeforeItClaims() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let platform = RuntimeSystemSchedulePlatform()
+        let (app, instance, store, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
+        page.close()
+        let other = try await showRuntimePage(app, try await select("instance-2", in: app))
+        defer { other.close() }
+        let bearer = "bearer-two-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        instance.confirmsLinks = false
+        instance.epoch = 4
+        store.records = [Self.linkRecord(bearer: bearer, epoch: 4)]
+
+        let id = "dreq_00000000000000000000000000000049"
+        app.handleDeviceRequestTap(requestNotice(.alarmCreate, id))
+        // The instance is open and has refused the link's manifest once.
+        try await eventually(timeout: .seconds(10)) {
+            guard case .browser(let runtime) = app.route, runtime.instance.id == "instance-1" else { return false }
+            return channel.requests.contains { $0.path == .manifest && $0.bearer == bearer }
+        }
+        // More than two of the tap's own 200 ms looks.
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(exactClaims(channel, for: id).isEmpty, "no claim over an unconfirmed link")
+
+        instance.confirmsLinks = true
+        try await eventually(timeout: .seconds(10)) { !self.exactClaims(channel, for: id).isEmpty }
+        XCTAssertEqual(exactClaims(channel, for: id).first?.bearer, bearer)
     }
 
     // MARK: The old bridge once the App announces the channel (#4510 D1)

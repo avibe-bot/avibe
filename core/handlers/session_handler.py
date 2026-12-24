@@ -1974,8 +1974,6 @@ class SessionHandler(BaseHandler):
             model=model or "",
         )
 
-        if base_prompt:
-            return system_prompt_injection
         return {
             "type": "preset",
             "preset": "claude_code",

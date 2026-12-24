@@ -101,6 +101,7 @@ export function SortableOrderList<Row>({
       collisionDetection={closestCenter}
       modifiers={[verticalOnly]}
       accessibility={{
+        container: typeof document !== 'undefined' ? document.body : undefined,
         screenReaderInstructions: { draggable: t('settings.models.tools.order.dragInstructions') },
         announcements: {
           onDragStart: ({ active }) => t('settings.models.tools.order.dragPickedUp', { source: name(active.id) }),
