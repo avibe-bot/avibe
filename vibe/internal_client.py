@@ -1191,6 +1191,18 @@ async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = 
     return await _context_request("/internal/restore-points", data, socket_path)
 
 
+def wake_mail_exchange() -> None:
+    """Best-effort prompt to poll. No mail or credentials from the caller."""
+    try:
+        endpoint = _resolve_endpoint(None)
+        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                          headers=endpoint.headers, timeout=.5) as client:
+            response = client.post("/internal/mail/wake")
+            _validate_response(response, endpoint)
+    except Exception:
+        pass  # Normal polling is independent of the hint.
+
+
 async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     return await _context_request('/internal/revise-latest/settings', data, socket_path)
 

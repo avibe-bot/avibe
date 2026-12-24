@@ -517,6 +517,14 @@ def is_official_api_key_endpoint(vendor: str, base_url: str) -> bool:
     return identity is not None and identity == _endpoint_identity(official, protocol)
 
 
+def official_api_key_hosts() -> frozenset[str]:
+    """The hosts of every vendor's own API, which no relay runs on."""
+
+    return frozenset(
+        host for url in official_api_key_base_urls().values() if (host := (urlsplit(url).hostname or "").lower())
+    )
+
+
 def official_api_key_base_urls() -> dict[str, str]:
     return {
         **{entry.id: entry.official_base_url for entry in api_key_vendor_catalog()},
