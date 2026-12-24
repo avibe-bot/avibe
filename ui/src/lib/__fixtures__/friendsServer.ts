@@ -2,6 +2,7 @@
 // built on the shared `createLettersFakeRuntime`. Supports every state/refusal,
 // multi-window concurrency, slow/held stale reads, broken 200s, and design-frame fixtures.
 import {
+  FRIEND_NOTE_MAX_LENGTH,
   FriendsApiError,
   type FriendProposalAnswer,
   type FriendRequestAnswer,
@@ -76,7 +77,19 @@ const toCountSnapshot = (s: FakeFriendsServerState): FriendsCountSnapshot =>
     : { available: false, ...(s.reason !== undefined ? { reason: s.reason } : {}), waiting: 0 };
 
 const statusForRefusal = (r: FriendsRefusal): number =>
-  r.error === 'forbidden' ? 403 : r.error === 'invalid_address' || r.error === 'self' ? 422 : r.error === 'later' ? 503 : 409;
+  r.error === 'forbidden'
+    ? 403
+    : r.error === 'invalid_address' || r.error === 'invalid_request' || r.error === 'self'
+      ? 422
+      : r.error === 'later'
+        ? 503
+        : 409;
+
+const hasControlChar = (text: string): boolean =>
+  Array.from(text).some((ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code <= 0x1f || code === 0x7f;
+  });
 
 const makeError = (status: number, refusal: FriendsRefusal) => new FriendsApiError(status, refusal);
 
@@ -137,6 +150,9 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     },
     addFriend: async ({ address, note, confirmed = false }) => {
       rt.checkRefusal('add', makeError);
+      if (note !== undefined && (Array.from(note).length > FRIEND_NOTE_MAX_LENGTH || hasControlChar(note))) {
+        throw makeError(422, { error: 'invalid_request' });
+      }
       const { avibe, normalizedAddress } = checkSendPreconditions(address, confirmed);
       const entry: LetterSentRequest = {
         id: `sent_${seq++}`, avibe, address: normalizedAddress, note: note ?? '',

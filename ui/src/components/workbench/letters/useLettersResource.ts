@@ -1,7 +1,8 @@
 // Shared resource hook for every letters read/write surface (partner mailboxes,
 // friends list, and waiting-requests count): `letters` + owner gate, stale-read
-// tickets, lifecycle aborts, 5s gathered SSE/reconnect/visibility reads, keeping
-// the last good snapshot across failures/`later`, and single-flight actions.
+// tickets, lifecycle aborts, 5s gathered SSE/reconnect/visibility reads, bounded
+// retry on failed/`later` reads, immediate cross-hook refresh after own actions,
+// single-flight dedupe by action+payload, and optional per-mark serial queuing.
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { ApiContext } from '@/context/apiContextInstance';
@@ -21,13 +22,21 @@ export type LettersActionResult<TData, TRefusal extends { error: string }> =
   | (TData extends void ? { ok: true } : { ok: true; data: TData })
   | { ok: false; refusal: TRefusal };
 
+export interface LettersActionSpec {
+  /** Single-flight dedupe key identifying the exact action + payload. */
+  dedupeKey: string;
+  /** Entity/surface mark tracked in `pendingMarks` (and serialized when `serialize` is true). */
+  mark: string;
+  /** Run distinct actions sharing the same `mark` strictly in tap order (never side by side). */
+  serialize?: boolean;
+}
+
 export interface UseLettersResourceOptions<
   TSnapshot extends LettersAvailabilityShape,
   TRefusal extends { error: string },
 > {
   read: (signal?: AbortSignal) => Promise<TSnapshot>;
   event: 'mailboxes' | 'friends';
-  empty: TSnapshot;
   shouldRefetchOnRefusal?: (refusal: TRefusal) => boolean;
 }
 
@@ -37,7 +46,17 @@ interface ReadTicket {
   lifecycle: number;
 }
 
-const EMPTY_PENDING_KEYS: ReadonlySet<string> = new Set();
+const MAX_FAILED_READ_RETRIES = 3;
+const EMPTY_MARKS: ReadonlySet<string> = new Set();
+
+const mountedRefreshers: Record<'mailboxes' | 'friends', Set<() => Promise<void>>> = {
+  mailboxes: new Set(),
+  friends: new Set(),
+};
+
+function notifyMountedHooks(event: 'mailboxes' | 'friends'): void {
+  for (const refreshFn of mountedRefreshers[event]) void refreshFn();
+}
 
 export function useMountedRef(): React.RefObject<boolean> {
   const ref = useRef(true);
@@ -53,7 +72,7 @@ export function useMountedRef(): React.RefObject<boolean> {
 export function useLettersResource<
   TSnapshot extends LettersAvailabilityShape,
   TRefusal extends { error: string },
->({ read, event, empty, shouldRefetchOnRefusal }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
+>({ read, event, shouldRefetchOnRefusal }: UseLettersResourceOptions<TSnapshot, TRefusal>) {
   const api = useContext(ApiContext);
   const { letters, capabilities } = useInstanceAuthorization();
   const routeSurfaceActive = useRouteSurfaceActive();
@@ -62,10 +81,9 @@ export function useLettersResource<
   const [rawSnapshot, setRawSnapshot] = useState<TSnapshot | null>(null);
   const [rawLoadError, setRawLoadError] = useState(false);
   const [rawForbidden, setRawForbidden] = useState(false);
-  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(EMPTY_PENDING_KEYS);
+  const [pendingMarks, setPendingMarks] = useState<ReadonlySet<string>>(EMPTY_MARKS);
 
   const readRef = useLatestRef(read);
-  const emptyRef = useLatestRef(empty);
   const shouldRefetchRef = useLatestRef(shouldRefetchOnRefusal);
   const lettersEnabledRef = useLatestRef(lettersEnabled);
   const routeSurfaceActiveRef = useLatestRef(routeSurfaceActive);
@@ -73,21 +91,26 @@ export function useLettersResource<
   const snapshotRef = useRef<TSnapshot | null>(null);
   const lifecycleRef = useRef(0);
   const generationRef = useRef(0);
+  const failedRetriesRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const gatherRef = useRef<LettersGatheredRefresh | null>(null);
   const inFlightRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const markQueuesRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const markCountsRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => () => {
     abortRef.current?.abort();
     abortRef.current = null;
     inFlightRef.current.clear();
+    markQueuesRef.current.clear();
+    markCountsRef.current.clear();
   }, []);
 
   const snapshot = lettersEnabled ? rawSnapshot : null;
   const loadError = lettersEnabled ? rawLoadError : false;
   const forbidden = lettersEnabled ? rawForbidden : false;
   const loading = lettersEnabled && snapshot === null && !loadError && !forbidden;
-  const activePendingKeys = lettersEnabled ? pendingKeys : EMPTY_PENDING_KEYS;
+  const activePendingMarks = lettersEnabled ? pendingMarks : EMPTY_MARKS;
 
   useEffect(() => {
     snapshotRef.current = snapshot;
@@ -110,18 +133,26 @@ export function useLettersResource<
     return { controller, gen: ++generationRef.current, lifecycle: lifecycleRef.current };
   }, [lettersEnabledRef, routeSurfaceActiveRef]);
 
+  const scheduleFailedRetry = useCallback(() => {
+    if (failedRetriesRef.current >= MAX_FAILED_READ_RETRIES) return;
+    failedRetriesRef.current += 1;
+    gatherRef.current?.request();
+  }, []);
+
   const handleSuccess = useCallback(
     (ticket: ReadTicket, next: TSnapshot) => {
       if (!isCurrent(ticket.lifecycle, ticket.gen)) return;
       if (isTransientUnavailable(next.available, next.reason)) {
         if (snapshotRef.current === null) setRawLoadError(true);
+        scheduleFailedRetry();
         return;
       }
+      failedRetriesRef.current = 0;
       setRawSnapshot(next);
       setRawLoadError(false);
       setRawForbidden(false);
     },
-    [isCurrent],
+    [isCurrent, scheduleFailedRetry],
   );
 
   const handleError = useCallback(
@@ -129,14 +160,16 @@ export function useLettersResource<
       if (!isCurrent(ticket.lifecycle, ticket.gen)) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (err instanceof LettersApiError && err.refusal.error === 'forbidden') {
+        failedRetriesRef.current = 0;
         setRawForbidden(true);
         setRawSnapshot(null);
         setRawLoadError(false);
         return;
       }
       if (snapshotRef.current === null) setRawLoadError(true);
+      scheduleFailedRetry();
     },
-    [isCurrent],
+    [isCurrent, scheduleFailedRetry],
   );
 
   const runRead = useCallback((): Promise<void> => {
@@ -150,6 +183,7 @@ export function useLettersResource<
 
   const refresh = useCallback((): Promise<void> => {
     if (!lettersEnabledRef.current) return Promise.resolve();
+    failedRetriesRef.current = 0;
     if (isDocumentHidden() || !routeSurfaceActiveRef.current) {
       gatherRef.current?.request();
       return Promise.resolve();
@@ -157,6 +191,16 @@ export function useLettersResource<
     gatherRef.current?.noteDirectRun();
     return runRead();
   }, [lettersEnabledRef, routeSurfaceActiveRef, runRead]);
+
+  // Register this hook's immediate `refresh` so own actions update sibling hooks at once.
+  useEffect(() => {
+    if (!lettersEnabled) return;
+    const set = mountedRefreshers[event];
+    set.add(refresh);
+    return () => {
+      set.delete(refresh);
+    };
+  }, [event, lettersEnabled, refresh]);
 
   useEffect(() => {
     if (!lettersEnabled) {
@@ -177,11 +221,15 @@ export function useLettersResource<
     if (!lettersEnabled) {
       lifecycleRef.current += 1;
       generationRef.current += 1;
+      failedRetriesRef.current = 0;
       abortRef.current?.abort();
       abortRef.current = null;
       inFlightRef.current.clear();
+      markQueuesRef.current.clear();
+      markCountsRef.current.clear();
       return;
     }
+    failedRetriesRef.current = 0;
     if (!routeSurfaceActive || isDocumentHidden()) {
       gatherRef.current?.request();
       return;
@@ -197,13 +245,19 @@ export function useLettersResource<
 
   useEffect(() => {
     if (!lettersEnabled) return;
-    const onEvent = () => gatherRef.current?.request();
+    const onEvent = () => {
+      failedRetriesRef.current = 0;
+      gatherRef.current?.request();
+    };
     const disconnect = api?.connectWorkbenchEvents({
       onConnected: onEvent,
       ...(event === 'mailboxes' ? { onMailboxesUpdated: onEvent } : { onFriendsUpdated: onEvent }),
     });
     const onVisibility = () => {
-      if (!isDocumentHidden()) gatherRef.current?.onVisible(true);
+      if (!isDocumentHidden()) {
+        failedRetriesRef.current = 0;
+        gatherRef.current?.onVisible(true);
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
@@ -212,61 +266,83 @@ export function useLettersResource<
     };
   }, [api, event, lettersEnabled]);
 
-  const setPendingFlag = useCallback((key: string, pending: boolean) => {
+  const adjustMarkCount = useCallback((mark: string, delta: 1 | -1) => {
+    const prevCount = markCountsRef.current.get(mark) ?? 0;
+    const nextCount = Math.max(0, prevCount + delta);
+    if (nextCount === 0) markCountsRef.current.delete(mark);
+    else markCountsRef.current.set(mark, nextCount);
     if (!mountedRef.current) return;
-    setPendingKeys((prev) => {
-      if (pending === prev.has(key)) return prev;
-      const next = new Set(prev);
-      if (pending) next.add(key);
-      else next.delete(key);
-      return next;
-    });
+    if ((prevCount === 0) !== (nextCount === 0)) {
+      setPendingMarks((prev) => {
+        const next = new Set(prev);
+        if (nextCount > 0) next.add(mark);
+        else next.delete(mark);
+        return next;
+      });
+    }
   }, [mountedRef]);
 
   const act = useCallback(
     <TData,>(
-      key: string,
+      spec: LettersActionSpec,
       task: () => Promise<TData>,
       apply?: (prev: TSnapshot, value: TData) => TSnapshot,
     ): Promise<LettersActionResult<TData, TRefusal>> => {
       if (!lettersEnabledRef.current) {
         return Promise.resolve({ ok: false, refusal: { error: 'later' } as TRefusal });
       }
-      const existing = inFlightRef.current.get(key) as Promise<LettersActionResult<TData, TRefusal>> | undefined;
+      const existing = inFlightRef.current.get(spec.dedupeKey) as Promise<LettersActionResult<TData, TRefusal>> | undefined;
       if (existing) return existing;
 
       const startLifecycle = lifecycleRef.current;
-      setPendingFlag(key, true);
-      let inFlightPromise: Promise<LettersActionResult<TData, TRefusal>> | null = null;
+      const predecessor = spec.serialize ? markQueuesRef.current.get(spec.mark) : undefined;
+      adjustMarkCount(spec.mark, 1);
 
+      let inFlightPromise: Promise<LettersActionResult<TData, TRefusal>> | null = null;
       const promise = (async (): Promise<LettersActionResult<TData, TRefusal>> => {
         try {
+          if (predecessor) {
+            await predecessor.catch(() => undefined);
+            if (!isCurrent(startLifecycle)) {
+              return { ok: false, refusal: { error: 'later' } as TRefusal };
+            }
+          }
           const value = await task();
           if (isCurrent(startLifecycle)) {
             generationRef.current += 1;
             abortRef.current?.abort();
             abortRef.current = null;
-            if (apply) setRawSnapshot((prev) => apply(prev ?? emptyRef.current, value));
-            setRawLoadError(false);
-            void refresh();
+            // Without a loaded snapshot, do not apply into an invented empty list — only re-read.
+            if (apply) {
+              setRawSnapshot((prev) => (prev !== null ? apply(prev, value) : null));
+            }
+            notifyMountedHooks(event);
           }
           return (value === undefined ? { ok: true } : { ok: true, data: value }) as LettersActionResult<TData, TRefusal>;
         } catch (err) {
           const refusal: TRefusal =
             err instanceof LettersApiError ? (err.refusal as TRefusal) : ({ error: 'later' } as TRefusal);
-          if (isCurrent(startLifecycle) && shouldRefetchRef.current?.(refusal)) void refresh();
+          if (isCurrent(startLifecycle) && shouldRefetchRef.current?.(refusal)) {
+            notifyMountedHooks(event);
+          }
           return { ok: false, refusal };
         } finally {
-          if (inFlightRef.current.get(key) === inFlightPromise) inFlightRef.current.delete(key);
-          setPendingFlag(key, false);
+          if (inFlightRef.current.get(spec.dedupeKey) === inFlightPromise) {
+            inFlightRef.current.delete(spec.dedupeKey);
+          }
+          if (spec.serialize && markQueuesRef.current.get(spec.mark) === inFlightPromise) {
+            markQueuesRef.current.delete(spec.mark);
+          }
+          adjustMarkCount(spec.mark, -1);
         }
       })();
 
       inFlightPromise = promise;
-      inFlightRef.current.set(key, promise);
+      inFlightRef.current.set(spec.dedupeKey, promise);
+      if (spec.serialize) markQueuesRef.current.set(spec.mark, promise);
       return promise;
     },
-    [emptyRef, isCurrent, lettersEnabledRef, refresh, setPendingFlag, shouldRefetchRef],
+    [adjustMarkCount, event, isCurrent, lettersEnabledRef, shouldRefetchRef],
   );
 
   const reason = useMemo<Exclude<LettersUnavailableReason, 'later'> | null>(() => {
@@ -285,7 +361,7 @@ export function useLettersResource<
     loaded: enabled && snapshot !== null,
     loading,
     loadError,
-    pendingKeys: activePendingKeys,
+    pendingMarks: activePendingMarks,
     refresh,
     act,
   };

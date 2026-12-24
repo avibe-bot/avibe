@@ -3,13 +3,10 @@
 import { defaultFriendsClient, type FriendsCountSnapshot, type FriendsRefusal } from './friendsApi';
 import { useLettersResource } from './useLettersResource';
 
-const EMPTY_COUNT: FriendsCountSnapshot = { available: true, waiting: 0 };
-
 export function useFriendsCount() {
   const resource = useLettersResource<FriendsCountSnapshot, FriendsRefusal>({
     read: defaultFriendsClient.getCount,
     event: 'friends',
-    empty: EMPTY_COUNT,
   });
   return {
     enabled: resource.enabled,

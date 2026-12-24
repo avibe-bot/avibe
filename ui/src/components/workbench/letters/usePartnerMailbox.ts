@@ -19,7 +19,6 @@ export type MailboxActionResult =
   | { ok: false; refusal: MailboxRefusal };
 
 const COPY_FEEDBACK_MS = 2000;
-const EMPTY_MAILBOXES: PartnerMailboxesSnapshot = { available: true, avibe: null, bots: [] };
 const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
   'name_taken', 'name_kept', 'last_name', 'writes_from', 'changed',
   'not_paired', 'pair_again', 'not_offered', 'forbidden', 'unknown',
@@ -72,14 +71,17 @@ export function usePartnerMailbox(bot: string) {
   const resource = useLettersResource<PartnerMailboxesSnapshot, MailboxRefusal>({
     read: defaultPartnerMailboxClient.listMailboxes,
     event: 'mailboxes',
-    empty: EMPTY_MAILBOXES,
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
   });
   const { act, enabled, snapshot } = resource;
 
   const runBotMutation = useCallback(
-    async (key: string, task: () => Promise<PartnerMailboxBot>): Promise<MailboxActionResult> => {
-      const res = await act(key, task, mergeBotEntry);
+    async (
+      dedupeKey: string,
+      mark: string,
+      task: () => Promise<PartnerMailboxBot>,
+    ): Promise<MailboxActionResult> => {
+      const res = await act({ dedupeKey, mark, serialize: true }, task, mergeBotEntry);
       return res.ok ? { ok: true, entry: res.data } : res;
     },
     [act],
@@ -98,33 +100,66 @@ export function usePartnerMailbox(bot: string) {
   );
 
   const openMailbox = useCallback(
-    (name: string) => runBotMutation(`open:${bot}`, () => defaultPartnerMailboxClient.openMailbox({ bot, name })),
+    (name: string) =>
+      runBotMutation(
+        `open:${JSON.stringify({ bot, name })}`,
+        `bot:${bot}`,
+        () => defaultPartnerMailboxClient.openMailbox({ bot, name }),
+      ),
     [bot, runBotMutation],
   );
   const reopenMailbox = useCallback(
-    () => runBotMutation(`reopen:${bot}`, () => defaultPartnerMailboxClient.openMailbox({ bot })),
+    () =>
+      runBotMutation(
+        `open:${JSON.stringify({ bot })}`,
+        `bot:${bot}`,
+        () => defaultPartnerMailboxClient.openMailbox({ bot }),
+      ),
     [bot, runBotMutation],
   );
   const addName = useCallback(
     (name: string, note: string) =>
-      runBotMutation(`add:${bot}:${name}`, () => defaultPartnerMailboxClient.addName({ bot, name, note })),
+      runBotMutation(
+        `add:${JSON.stringify({ bot, name, note })}`,
+        `name:${bot}:${name}`,
+        () => defaultPartnerMailboxClient.addName({ bot, name, note }),
+      ),
     [bot, runBotMutation],
   );
   const restoreName = useCallback(
-    (name: string) => runBotMutation(`restore:${bot}:${name}`, () => defaultPartnerMailboxClient.addName({ bot, name })),
+    (name: string) =>
+      runBotMutation(
+        `add:${JSON.stringify({ bot, name })}`,
+        `name:${bot}:${name}`,
+        () => defaultPartnerMailboxClient.addName({ bot, name }),
+      ),
     [bot, runBotMutation],
   );
   const changeName = useCallback(
     (input: { name: string; note?: string; writes_from?: boolean }) =>
-      runBotMutation(`change:${bot}:${input.name}`, () => defaultPartnerMailboxClient.changeName({ bot, ...input })),
+      runBotMutation(
+        `change:${JSON.stringify({ bot, ...input })}`,
+        `name:${bot}:${input.name}`,
+        () => defaultPartnerMailboxClient.changeName({ bot, ...input }),
+      ),
     [bot, runBotMutation],
   );
   const closeName = useCallback(
-    (name: string) => runBotMutation(`close:${bot}:${name}`, () => defaultPartnerMailboxClient.closeMailbox({ bot, name })),
+    (name: string) =>
+      runBotMutation(
+        `close:${JSON.stringify({ bot, name })}`,
+        `name:${bot}:${name}`,
+        () => defaultPartnerMailboxClient.closeMailbox({ bot, name }),
+      ),
     [bot, runBotMutation],
   );
   const closeMailbox = useCallback(
-    () => runBotMutation(`close:${bot}`, () => defaultPartnerMailboxClient.closeMailbox({ bot })),
+    () =>
+      runBotMutation(
+        `close:${JSON.stringify({ bot })}`,
+        `bot:${bot}`,
+        () => defaultPartnerMailboxClient.closeMailbox({ bot }),
+      ),
     [bot, runBotMutation],
   );
 

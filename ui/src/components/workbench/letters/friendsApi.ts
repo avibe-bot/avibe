@@ -18,6 +18,8 @@ import {
   type SimpleRefusal,
 } from './lettersWire';
 
+export const FRIEND_NOTE_MAX_LENGTH = 100;
+
 export type FriendState = 'friend' | 'stopped' | 'paused';
 export type SentFriendRequestState = 'waiting' | 'no_answer' | 'held_back';
 export type FriendActorKind = 'owner' | 'bot';
@@ -108,6 +110,7 @@ export type FriendsAnswerOutcome =
 const FRIENDS_SIMPLE_REFUSAL_CODES = [
   ...COMMON_REFUSAL_CODES,
   'invalid_address',
+  'invalid_request',
   'unknown_avibe',
   'self',
   'already_friend',
@@ -173,10 +176,15 @@ export function parseLetterIncomingRequest(raw: unknown): LetterIncomingRequest 
   const avibe = nonEmptyStr(raw.avibe);
   const address = nonEmptyStr(raw.address);
   if (!id || !avibe || !address) return null;
-  const warning =
-    isRecord(raw.warning) && raw.warning.kind === 'other_avibe' && nonEmptyStr(raw.warning.friend)
-      ? ({ kind: 'other_avibe', friend: nonEmptyStr(raw.warning.friend)! } as const)
-      : null;
+  // A warning of an unknown kind (or missing `friend`) leaves out the whole request,
+  // never stripping the warning to render a seemingly harmless request.
+  let warning: IncomingRequestWarning | null = null;
+  if (raw.warning !== null && raw.warning !== undefined) {
+    if (!isRecord(raw.warning) || raw.warning.kind !== 'other_avibe') return null;
+    const friend = nonEmptyStr(raw.warning.friend);
+    if (!friend) return null;
+    warning = { kind: 'other_avibe', friend };
+  }
   return {
     id,
     avibe,
@@ -279,7 +287,10 @@ export function parseFriendsRefusal(status: number, body: unknown): FriendsRefus
           ? Math.ceil(data.retry_after)
           : 0,
     }),
-    confirm: (data) => ({ error: 'confirm', key_changed_on: strOrEmpty(data.key_changed_on) }),
+    confirm: (data) => {
+      const date = nonEmptyStr(data.key_changed_on);
+      return date ? { error: 'confirm', key_changed_on: date } : { error: 'unknown' };
+    },
   });
 }
 

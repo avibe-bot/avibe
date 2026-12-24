@@ -848,6 +848,51 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     ).toBeTruthy();
   });
 
+  it('sends both POSTs in order when toggling writes_from and saving a note on the same name (P1)', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+    });
+    const changePayloads: Record<string, unknown>[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/mailboxes/change' && typeof init?.body === 'string') {
+        changePayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return (await server.handleRequest(path, init))!;
+    });
+
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('hiring@studio');
+
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    const dialog = await screen.findByRole('dialog');
+
+    // Hold the writes_from POST, then edit and save the note while writes_from is still in flight.
+    const heldSwitch = server.pauseNext('change');
+    fireEvent.click(within(dialog).getByRole('switch', { name: '写信用这个' }));
+    await heldSwitch.entered;
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /备注/ }));
+    const noteInput = within(dialog).getByLabelText('备注') as HTMLInputElement;
+    fireEvent.change(noteInput, { target: { value: '同时改的备注' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    // Release the first POST; the queued note save must run second and BOTH must hold!
+    await act(async () => {
+      heldSwitch.release();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(within(dialog).queryByRole('button', { name: '保存' })).toBeNull());
+    expect(changePayloads).toEqual([
+      { bot: 'product', name: 'hiring', writes_from: true },
+      { bot: 'product', name: 'hiring', note: '同时改的备注' },
+    ]);
+    const finalHiring = server.getSnapshot().bots.find((b) => b.bot === 'product')?.names.find((n) => n.name === 'hiring');
+    expect(finalHiring?.writes_from).toBe(true);
+    expect(finalHiring?.note).toBe('同时改的备注');
+  });
+
   it('focuses Keep on inline delete confirm, disables all Bring back buttons during restore, and omits note on restore', async () => {
     const server = createFakePartnerMailboxServer({
       avibe: 'studio',

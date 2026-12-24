@@ -339,9 +339,15 @@ describe('useFriends', () => {
       await flushMicrotasks();
     });
 
-    // 1. Add with refusal codes: invalid_address, self, unknown_avibe, limit {retry_after}, confirm -> confirmed: true.
+    // 1. Add with refusal codes: invalid_address, invalid_request (note >100 or newline), self, unknown_avibe, limit {retry_after}, confirm -> confirmed: true.
     let res = await act(() => result.current.addFriend({ address: 'not-an-address' }));
     expect(res).toEqual({ ok: false, refusal: { error: 'invalid_address' } });
+
+    res = await act(() => result.current.addFriend({ address: 'team@cedar', note: 'a'.repeat(101) }));
+    expect(res).toEqual({ ok: false, refusal: { error: 'invalid_request' } });
+
+    res = await act(() => result.current.addFriend({ address: 'team@cedar', note: 'line1\nline2' }));
+    expect(res).toEqual({ ok: false, refusal: { error: 'invalid_request' } });
 
     res = await act(() => result.current.addFriend({ address: 'helper@studio' }));
     expect(res).toEqual({ ok: false, refusal: { error: 'self' } });
@@ -544,7 +550,7 @@ describe('useFriends', () => {
     expect(listGets).toBe(1);
     expect(winA.result.current.requests).toHaveLength(2);
 
-    // 2. Mount Window B (big read) and a count row; Window B agrees to `req_1` -> Window A + count converge via gathered event.
+    // 2. Mount Window B (big read) and a count row; Window B agrees to `req_1` -> Window A + count converge IMMEDIATELY (P2-1, zero 5s lag).
     const winB = renderHook(() => useFriends(), { wrapper: createWrapper() });
     const countHook = renderHook(() => useFriendsCount(), { wrapper: createWrapper() });
     await act(async () => {
@@ -555,7 +561,6 @@ describe('useFriends', () => {
     await act(async () => {
       const agreed = await winB.result.current.answerRequest({ id: 'req_1', answer: 'agree' });
       expect(agreed.ok).toBe(true);
-      vi.advanceTimersByTime(5_000);
       await flushMicrotasks();
     });
     expect(winA.result.current.friends.some((f) => f.address === 'books@nimbus')).toBe(true);
@@ -577,5 +582,142 @@ describe('useFriends', () => {
     expect((designApi['/api/mail/friends'] as { friends: unknown[] }).friends.length).toBeGreaterThanOrEqual(2);
 
     unsubscribe();
+  });
+
+  it('sends distinct addresses separately, serializes distinct actions on one id in tap order (again before withdraw), and keeps marks pending across both (P1)', async () => {
+    const server = createFakeFriendsServer({
+      initial: FRIENDS_SCENE_FIXTURES.sentStates,
+    });
+    const order: string[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (init?.method === 'POST') order.push(`${path}:${String(init.body ?? '')}`);
+      return (await server.handleRequest(path, init))!;
+    });
+
+    const { result } = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. Two different addresses added back-to-back both send their own POSTs.
+    const heldFirstAdd = server.pauseNext('add');
+    let add1!: ReturnType<typeof result.current.addFriend>;
+    let add2!: ReturnType<typeof result.current.addFriend>;
+    act(() => {
+      add1 = result.current.addFriend({ address: 'one@oak' });
+      add2 = result.current.addFriend({ address: 'two@pine' });
+    });
+    await heldFirstAdd.entered;
+    expect(result.current.adding).toBe(true);
+
+    await act(async () => {
+      const r2 = await add2;
+      expect(r2.ok).toBe(true);
+      if (r2.ok) expect(r2.data.address).toBe('two@pine');
+      // Still adding while first add is held.
+      expect(result.current.adding).toBe(true);
+      heldFirstAdd.release();
+      const r1 = await add1;
+      expect(r1.ok).toBe(true);
+      if (r1.ok) expect(r1.data.address).toBe('one@oak');
+      await flushMicrotasks();
+    });
+    expect(result.current.adding).toBe(false);
+    expect(result.current.sent.some((s) => s.address === 'one@oak')).toBe(true);
+    expect(result.current.sent.some((s) => s.address === 'two@pine')).toBe(true);
+
+    // 2. `again` followed by `withdraw` on the same `id`: `withdraw` waits for `again`, never overtaking.
+    order.length = 0;
+    const heldAgain = server.pauseNext('again');
+    let againP!: ReturnType<typeof result.current.againSent>;
+    let withdrawP!: ReturnType<typeof result.current.withdrawSent>;
+    act(() => {
+      againP = result.current.againSent({ id: 'sent_no_answer' });
+      withdrawP = result.current.withdrawSent('sent_no_answer');
+    });
+    await heldAgain.entered;
+    await flushMicrotasks();
+    expect(result.current.isPending('sent_no_answer')).toBe(true);
+    // Withdraw MUST NOT have been dispatched yet while `again` is still in flight.
+    expect(order).toEqual(['/api/mail/friends/again:{"id":"sent_no_answer"}']);
+
+    await act(async () => {
+      heldAgain.release();
+      const [rAgain, rWithdraw] = await Promise.all([againP, withdrawP]);
+      expect(rAgain.ok).toBe(true);
+      expect(rWithdraw).toEqual({ ok: true });
+      await flushMicrotasks();
+    });
+    expect(order).toEqual([
+      '/api/mail/friends/again:{"id":"sent_no_answer"}',
+      '/api/mail/friends/withdraw:{"id":"sent_no_answer"}',
+    ]);
+    expect(result.current.isPending('sent_no_answer')).toBe(false);
+    expect(result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeUndefined();
+  });
+
+  it('does not invent an empty loaded list if an action runs before the first good read (P2-2) and retries failed/later reads at most 3 times (P2-3)', async () => {
+    vi.useFakeTimers();
+    const server = createFakeFriendsServer({
+      initial: FRIENDS_SCENE_FIXTURES.friendStates,
+    });
+    let getCount = 0;
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/friends') getCount += 1;
+      return (await server.handleRequest(path, init))!;
+    });
+
+    // 1. P2-2: Initial GET fails with `later`; addFriend succeeds; follow-up GET still fails with `later`.
+    server.setRefusal('list', { error: 'later' });
+    const { result } = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.loaded).toBe(false);
+    expect(result.current.loadError).toBe(true);
+
+    const added = await act(async () => {
+      const r = await result.current.addFriend({ address: 'new@cedar' });
+      await flushMicrotasks();
+      return r;
+    });
+    expect(added.ok).toBe(true);
+    // Still NOT falsely loaded with an invented empty `friends: []` list!
+    expect(result.current.loaded).toBe(false);
+    expect(result.current.loadError).toBe(true);
+
+    // 2. P2-3: After a failed/later read, retries up to 3 times (every 5s), then stops until next event.
+    // Recover initial load first so we test event-triggered `later` retries cleanly.
+    server.setRefusal('list', null);
+    await act(async () => {
+      await result.current.refresh();
+      await flushMicrotasks();
+    });
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.friends).toHaveLength(3);
+
+    server.setAvailable(false, 'later');
+    const baseGets = getCount;
+    await act(async () => {
+      activeEventHandlers[0].onFriendsUpdated?.();
+      // 1 event read + 3 retries = 4 reads over 20s; advancing 60s more must NOT read again.
+      for (let step = 0; step < 16; step += 1) {
+        vi.advanceTimersByTime(5_000);
+        await flushMicrotasks();
+      }
+    });
+    expect(getCount - baseGets).toBe(4);
+    expect(result.current.friends).toHaveLength(3);
+
+    // Next event resets retry budget and picks up recovered data.
+    server.setAvailable(true);
+    server.setState({ friends: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal.friends });
+    await act(async () => {
+      activeEventHandlers[0].onFriendsUpdated?.();
+      vi.advanceTimersByTime(5_000);
+      await flushMicrotasks();
+    });
+    expect(getCount - baseGets).toBe(5);
+    expect(result.current.friends).toHaveLength(1);
   });
 });

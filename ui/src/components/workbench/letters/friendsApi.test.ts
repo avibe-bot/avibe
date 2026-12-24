@@ -85,6 +85,18 @@ describe('friendsApi parsing and refusal codes', () => {
           warning: { kind: 'unrecognized_warning', friend: 'a@b' },
           key_changed_on: null,
         },
+        {
+          id: 'req_missing_warning_friend',
+          avibe: 'west',
+          address: 'desk@west',
+          name: null,
+          wants: null,
+          note: '',
+          at: '2026-12-24T11:05:00Z',
+          same_owner_claim: false,
+          warning: { kind: 'other_avibe', friend: '' },
+          key_changed_on: null,
+        },
       ],
       proposals: [
         {
@@ -148,18 +160,6 @@ describe('friendsApi parsing and refusal codes', () => {
           same_owner_claim: true,
           warning: { kind: 'other_avibe', friend: 'ops@harbor' },
           key_changed_on: '2026-12-23T12:00:00Z',
-        },
-        {
-          id: 'req_unknown_warning',
-          avibe: 'south',
-          address: 'desk@south',
-          name: null,
-          wants: null,
-          note: '',
-          at: '2026-12-24T11:00:00Z',
-          same_owner_claim: false,
-          warning: null,
-          key_changed_on: null,
         },
       ],
       proposals: [
@@ -239,6 +239,7 @@ describe('friendsApi parsing and refusal codes', () => {
   it('parses every refusal code from pages-api.md and answer outcomes including {} and unknown future states', () => {
     expect(parseFriendsRefusal(403, { error: 'later' })).toEqual({ error: 'forbidden' });
     expect(parseFriendsRefusal(422, { error: 'invalid_address' })).toEqual({ error: 'invalid_address' });
+    expect(parseFriendsRefusal(422, { error: 'invalid_request' })).toEqual({ error: 'invalid_request' });
     expect(parseFriendsRefusal(409, { error: 'unknown_avibe' })).toEqual({ error: 'unknown_avibe' });
     expect(parseFriendsRefusal(422, { error: 'self' })).toEqual({ error: 'self' });
     expect(parseFriendsRefusal(409, { error: 'already_friend' })).toEqual({ error: 'already_friend' });
@@ -249,6 +250,8 @@ describe('friendsApi parsing and refusal codes', () => {
       error: 'confirm',
       key_changed_on: '2026-12-23',
     });
+    expect(parseFriendsRefusal(409, { error: 'confirm' })).toEqual({ error: 'unknown' });
+    expect(parseFriendsRefusal(409, { error: 'confirm', key_changed_on: '   ' })).toEqual({ error: 'unknown' });
     expect(parseFriendsRefusal(409, { error: 'changed' })).toEqual({ error: 'changed' });
     expect(parseFriendsRefusal(409, { error: 'not_paired' })).toEqual({ error: 'not_paired' });
     expect(parseFriendsRefusal(409, { error: 'pair_again' })).toEqual({ error: 'pair_again' });
