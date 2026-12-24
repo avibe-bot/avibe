@@ -62,6 +62,40 @@ describe('UnbindConfirm', () => {
     expect(onCancel).not.toHaveBeenCalled();
     expect(screen.getByRole('dialog')).toBeTruthy();
   });
+
+  it('says mailboxes close and letters stay only when an open mailbox is present, naming the computer from afar', async () => {
+    // Omitted / false: nothing about mailboxes or friends.
+    const { unmount } = render(<UnbindConfirm host={host} confirm={{ ...base, remote: false }} />);
+    expect(screen.getByRole('dialog').textContent ?? '').not.toContain('邮箱');
+    unmount();
+
+    // At the computer (zh).
+    const atComputer = render(<UnbindConfirm host={host} confirm={{ ...base, remote: false, hasOpenMailbox: true }} />);
+    expect(screen.getByRole('dialog').textContent ?? '').toContain('邮箱会全部关掉，好友要重新加。信都留在这台电脑上。');
+    atComputer.unmount();
+
+    // From another device, named computer (zh).
+    const remoteNamed = render(<UnbindConfirm host={host} confirm={{ ...base, remote: true, hasOpenMailbox: true }} />);
+    const namedText = screen.getByRole('dialog').textContent ?? '';
+    expect(namedText).toContain('邮箱会全部关掉，好友要重新加。信都留在 Max 的 MacBook Pro 上。');
+    expect(namedText).not.toContain('信都留在这台电脑上');
+    remoteNamed.unmount();
+
+    // From another device, unnamed computer (zh — no stray spaces around Chinese fallback).
+    const remoteUnnamed = render(<UnbindConfirm host={host} confirm={{ ...base, remote: true, computer: undefined, hasOpenMailbox: true }} />);
+    expect(screen.getByRole('dialog').textContent ?? '').toContain('邮箱会全部关掉，好友要重新加。信都留在运行 Avibe 的那台电脑上。');
+    remoteUnnamed.unmount();
+
+    // English copy at the computer and from afar.
+    await i18n.changeLanguage('en');
+    const enLocal = render(<UnbindConfirm host={host} confirm={{ ...base, remote: false, hasOpenMailbox: true }} />);
+    expect(screen.getByRole('dialog').textContent ?? '').toContain('All mailboxes close, and friends have to be added again. The letters stay on this computer.');
+    enLocal.unmount();
+
+    const enRemote = render(<UnbindConfirm host={host} confirm={{ ...base, remote: true, computer: 'Studio Mac', hasOpenMailbox: true }} />);
+    expect(screen.getByRole('dialog').textContent ?? '').toContain('All mailboxes close, and friends have to be added again. The letters stay on Studio Mac.');
+    enRemote.unmount();
+  });
 });
 
 describe('RebindDialogs · binding as a new computer, once pressed', () => {
@@ -77,6 +111,27 @@ describe('RebindDialogs · binding as a new computer, once pressed', () => {
       expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true);
       fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
       expect(onRebindClose).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  it('shows the open-mailbox line on both asNewCloud and asNewLocal when hasOpenMailbox is true', async () => {
+    const { RebindDialogs } = await import('./RebindViews');
+    const state = { state: 'asNewOffered', reason: 'predecessor_unrecoverable' } as const;
+    for (const dialog of [
+      { kind: 'asNewCloud', healthConnected: false, hasOpenMailbox: true, holdDays: 30 } as const,
+      { kind: 'asNewLocal', healthConnected: false, hasOpenMailbox: true } as const,
+    ]) {
+      const { unmount } = render(<RebindDialogs dialog={dialog} state={state} host={host} actions={{}} />);
+      expect(screen.getByRole('dialog').textContent ?? '').toContain('邮箱会全部关掉，好友要重新加。信都留在这台电脑上。');
+      unmount();
+    }
+    for (const dialog of [
+      { kind: 'asNewCloud', healthConnected: false, hasOpenMailbox: false, holdDays: 30 } as const,
+      { kind: 'asNewLocal', healthConnected: false, hasOpenMailbox: false } as const,
+    ]) {
+      const { unmount } = render(<RebindDialogs dialog={dialog} state={state} host={host} actions={{}} />);
+      expect(screen.getByRole('dialog').textContent ?? '').not.toContain('邮箱');
       unmount();
     }
   });
