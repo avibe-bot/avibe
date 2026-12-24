@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Switch } from '@/components/ui/switch';
@@ -6,6 +6,7 @@ import { apiFetch } from '@/lib/apiFetch';
 import { SettingsRow } from './SettingsPrimitives';
 
 const route = '/api/settings/browser-extension';
+const readRetryDelays = [1_000, 2_000, 4_000];
 const activationText = {
   applied: 'settings.browserExtensionApplied',
   restart_required: 'settings.browserExtensionRestart',
@@ -50,22 +51,52 @@ async function readSetting(response: Response): Promise<BrowserExtensionSetting>
   };
 }
 
-export function BrowserExtensionSettingRow({ onAvailability }: { onAvailability?: (available: boolean) => void }) {
+export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: {
+  runtimeRevision: string;
+  onAvailability?: (available: boolean) => void;
+}) {
   const { t } = useTranslation();
   const description = useId();
   const [setting, setSetting] = useState<BrowserExtensionSetting | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<keyof typeof errorText | null>(null);
+  const readRevision = useRef<string | undefined>(undefined);
 
   useEffect(() => {
+    if (saving || readRevision.current === runtimeRevision) return;
     const controller = new AbortController();
-    void apiFetch(route, { signal: controller.signal }).then(readSetting).then((value) => {
-      if (!controller.signal.aborted) setSetting(value);
-    }).catch(() => {
-      if (!controller.signal.aborted) setError('unavailable');
-    });
-    return () => controller.abort();
-  }, []);
+    const revalidating = readRevision.current !== undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
+    async function load() {
+      let retry = true;
+      try {
+        const response = await apiFetch(route, { cache: 'no-store', signal: controller.signal });
+        retry = response.ok || response.status >= 500;
+        const value = await readSetting(response);
+        if (controller.signal.aborted) return;
+        readRevision.current = runtimeRevision;
+        setSetting(value);
+        setError((current) => current === 'unavailable' ? null : current);
+        retry = value.enabled && !value.blocked && (
+          value.activation === 'unknown' || (revalidating && value.activation === 'restart_required')
+        );
+      } catch {
+        if (controller.signal.aborted) return;
+        setError('unavailable');
+      }
+      if (retry && attempt < readRetryDelays.length) {
+        timer = setTimeout(() => void load(), readRetryDelays[attempt++]);
+      } else {
+        readRevision.current = runtimeRevision;
+      }
+    }
+    void load();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [runtimeRevision, saving]);
 
   useEffect(() => {
     onAvailability?.(setting?.enabled === true && !setting.blocked);
@@ -95,7 +126,9 @@ export function BrowserExtensionSettingRow({ onAvailability }: { onAvailability?
         }
         return;
       }
-      setSetting(await readSetting(response));
+      const value = await readSetting(response);
+      readRevision.current = runtimeRevision;
+      setSetting(value);
     } catch {
       setError('unavailable');
     } finally {

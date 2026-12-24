@@ -3034,14 +3034,16 @@ def test_chat_only_reports_definitive_off_for_an_authorized_projection(account_s
         assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
         assert setting.save_choice(False, owner, expected_decision=generation).closed
         assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "access_disabled"
-        assert state.client.get(base).json() == {"code": "authorization_unavailable"}
+        hidden = state.client.get(base)
+        assert hidden.status_code == 404 and hidden.json() == {"code": "not_found"}
     disabled = state.client.get(base)
     assert disabled.status_code == 503 and disabled.json() == {"code": "browser_access_disabled"}
     foreign = state.client.get("/api/sessions/another-session/browser-handovers")
     assert foreign.status_code == 404 and foreign.json() == {"code": "not_found"}
     with monkeypatch.context() as other:
         other.setattr(ui_server, "_request_authorization_context", lambda: replace(who, instance_id="another-instance"))
-        assert state.client.get(base).json() == {"code": "authorization_unavailable"}
+        hidden = state.client.get(base)
+        assert hidden.status_code == 404 and hidden.json() == {"code": "not_found"}
     device_channel_release.configure_browser_channel_at_startup()
     assert not device_channel_release.browser_account_channel_enabled()
     assert state.client.get(base).json() == {"code": "browser_access_disabled"}
@@ -3077,6 +3079,12 @@ def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_bindin
     assert opened.status_code == 200, opened.text
     assert opened.json()["handovers"][0]["hold_id"] == hold_id
     assert forwarded[-1] == "https"  # The real app rewrote a copied scope.
+    handled = len(forwarded)
+    signed_out = state.client.get(path, headers={"X-Forwarded-Proto": "https"})
+    assert signed_out.status_code == 401 and signed_out.json() == {
+        "ok": False, "error": "remote_access_login_required",
+    }
+    assert len(forwarded) == handled
     request_ipc = internal_client.browser_channel_request
 
     async def close_during_output(operation, payload, *, generation):
@@ -3102,7 +3110,7 @@ def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_bindin
     with monkeypatch.context() as retired:
         retired.setattr(ui_server, "_request_authorization_context", prior_binding)
         unknown = state.client.get(path, headers=headers)
-        assert unknown.status_code == 503 and unknown.json() == {"code": "authorization_unavailable"}
+        assert unknown.status_code == 404 and unknown.json() == {"code": "not_found"}
     with monkeypatch.context() as denied:
         denied.setattr(ui_server, "_request_authorization_context", lambda: None)
         forbidden = state.client.get(path, headers=headers)
@@ -3122,6 +3130,50 @@ def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_bindin
     revoked = state.client.get(path, headers=headers)
     assert revoked.status_code == 403 and revoked.json() == {"ok": False, "error": "remote_access_revoked"}
     assert len(forwarded) == handled  # The revoked cookie was rejected before the handler.
+
+
+@pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
+@pytest.mark.parametrize("blocked", ["config", "pairing_changed"])
+def test_open_chat_clears_after_owner_closes_with_unavailable_scope(account_socket, paired_config, monkeypatch, blocked):
+    from config import paths
+
+    state = account_socket
+    monkeypatch.setattr(devices, "live_owner", lambda _: {
+        "id": state.claims["instance_id"], "owner_subject": state.claims["sub"],
+    })
+    with _connect_http(state) as stream:
+        caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+    _, generation = _production_decision_for_ipc(monkeypatch, state.service)
+    path = f"/api/sessions/{caller.session_id}/browser-handovers"
+    assert state.client.get(path).json()["handovers"][0]["hold_id"] == hold_id
+
+    config_path = paths.get_config_path()
+    config = V2Config.load()
+    if blocked == "pairing_changed":
+        config.remote_access.vibe_cloud.session_secret = "synthetic-replacement"
+        config.save()
+    else:
+        damaged = json.loads(config_path.read_bytes())
+        damaged["runtime"]["skill_observability_enabled"] = "invalid"
+        config_path.write_text(json.dumps(damaged))
+    before = config_path.read_bytes()
+    unavailable = state.client.get(path)
+    assert unavailable.status_code == 503
+    assert unavailable.json()["code"] != "browser_access_disabled"
+
+    settings_route = "/api/settings/browser-extension"
+    view = state.client.get(settings_route)
+    assert view.json()["decision_id"] == generation and view.json()["blocked"] == blocked
+    headers = {
+        "Origin": "https://127.0.0.1",
+        "X-Vibe-CSRF-Token": state.client.get("/api/csrf-token").json()["csrf_token"],
+    }
+    closed = state.client.put(settings_route, json={"enabled": False, "decision_id": generation}, headers=headers)
+    assert closed.status_code == 200 and closed.json()["closure"] == "closed"
+    response = state.client.get(path)
+    assert response.status_code == 404 and response.json() == {"code": "not_found"}
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "access_disabled"
+    assert config_path.read_bytes() == before
 
 
 def test_closed_chat_preserves_unmarked_status_but_discards_unmarked_stream(account_socket, monkeypatch):

@@ -115,7 +115,7 @@ def read_settings() -> SavedChoice:
 
 
 def chat_access_refusal(instance_id: str | None, binding: str | None) -> str | None:
-    """Separate committed Off and never-enabled from a temporarily unavailable channel."""
+    """Classify the channel for a caller already authorized to read this chat."""
     try:
         with get_cached_sqlite_engine(read_only=True, binding_read=True).connect() as db:
             decision = lifecycle.read(db)
@@ -123,18 +123,21 @@ def chat_access_refusal(instance_id: str | None, binding: str | None) -> str | N
                 return "not_found"
             if decision.phase != "off":
                 return None
-            config = _trusted_config()
-            # The Controller only gives a local owner a Personal projection.
-            if instance_id is None:
-                if config.remote_access.vibe_cloud.instance_kind != "personal":
-                    return None
-            elif (instance_id, binding) != decision.scope[:2]:
-                return None
-            if _verified_scope(db, config, None) == decision.scope:
-                return "browser_access_disabled"
+            try:
+                config = _trusted_config()
+                same_audience = (
+                    config.remote_access.vibe_cloud.instance_kind == "personal" if instance_id is None
+                    else (instance_id, binding) == decision.scope[:2]
+                )
+                if same_audience and _verified_scope(db, config, None) == decision.scope:
+                    return "browser_access_disabled"
+            except STORAGE_ERRORS:
+                pass
+            # A committed Off leaves no account handover list to display. The
+            # generic missing response says nothing about the previous binding.
+            return "not_found"
     except STORAGE_ERRORS:
-        pass
-    return None
+        return None
 
 
 def _turn_off(db, previous, expected_decision):

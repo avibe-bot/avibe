@@ -3020,7 +3020,7 @@ def enforce_remote_access_cookie():
     if request.method == "GET" and "text/html" in request.headers.get("Accept", ""):
         target = request.full_path if request.query_string else request.path
         return redirect(f"/auth/login?{urlencode({'next': _safe_remote_redirect_target(target)})}")
-    return jsonify({"ok": False, "error": "remote_access_login_required"}), 401
+    return _browser_compatible_guard_refusal("error", "remote_access_login_required", status=401)
 
 
 def _request_authorization_context(context: Any = None):
@@ -3576,18 +3576,19 @@ async def resolve_public_show_server_api():
 
 
 _BROWSER_SAFE_GUARD_REFUSALS = {
-    ("error", "remote_access_revoked"),
-    ("message", "Forbidden: missing origin header"),
-    ("message", "Forbidden: invalid origin"),
-    ("message", "Forbidden: invalid csrf token"),
+    (401, "error", "remote_access_login_required"),
+    (403, "error", "remote_access_revoked"),
+    (403, "message", "Forbidden: missing origin header"),
+    (403, "message", "Forbidden: invalid origin"),
+    (403, "message", "Forbidden: invalid csrf token"),
 }
 
 
-def _browser_compatible_guard_refusal(field: str, code: str):
+def _browser_compatible_guard_refusal(field: str, code: str, *, status: int = 403):
     projection = request._request.scope.get(browser_channel_runtime.ACCOUNT_PROJECTION)
-    if projection is not None and (field, code) in _BROWSER_SAFE_GUARD_REFUSALS:
-        return projection.reject(code, 403, field=field)
-    return jsonify({"ok": False, field: code}), 403
+    if projection is not None and (status, field, code) in _BROWSER_SAFE_GUARD_REFUSALS:
+        return projection.reject(code, status, field=field)
+    return jsonify({"ok": False, field: code}), status
 
 
 @app.before_request
