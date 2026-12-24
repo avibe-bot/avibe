@@ -117,6 +117,7 @@ def _row_to_payload(
     include_local_error_detail: bool = False,
     conn: Connection | None = None,
     revisions: revision_display.Projection | None = None,
+    plain_quota: bool = True,
 ) -> dict[str, Any]:
     coordinates = {}
     try:
@@ -127,6 +128,7 @@ def _row_to_payload(
         # A transcript row's model payload (the Avibe Agent's context) is not display:
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
+        content.pop("retry_done", None)
         if row.get('type') in ('result', 'output'):
             coordinates = (revisions or revision_display.Projection(conn)).take(content, row.get('session_id'), row['type'])
         if isinstance(content.get("quick_replies"), list) and content["quick_replies"]:
@@ -145,7 +147,7 @@ def _row_to_payload(
         # Only project live ownership; stored content cannot advertise a wait.
         content.pop("quota_continuation", None)
         try:
-            text = quota_notices.project(conn, row, metadata, content) or text
+            text = quota_notices.project(conn, row, metadata, content, plain=plain_quota) or text
         except Exception:
             logger.warning("Could not project quota ending for Message=%s", row.get("id"))
     # A failure notice in the workspace Session reports on another Session: name it,
@@ -1085,11 +1087,12 @@ def find_in_session(
                 fallback = content.get("text") if isinstance(content.get("text"), str) else ""
                 text = row.get("content_text") or fallback or ""
                 if row["type"] == NOTIFY_TYPE and metadata.get("event") == "backend_failure":
-                    if projected is None:
-                        from storage import quota_notices
+                    from storage import quota_notices
 
-                        projected = quota_notices.text_by_id(conn, session_id)
-                    text = projected.get(row["id"], text)
+                    if projected is None:
+                        projected = quota_notices.display_wait(conn, session_id)
+                    if projected is not None:
+                        text = projected.get(row["id"]) or quota_notices.plain_text(conn, session_id, row["id"], metadata) or text
                 if not text:
                     continue
                 # Never trust persisted mention display names or openable flags before live
@@ -1258,6 +1261,7 @@ def get_message(
     *,
     session_id: Optional[str] = None,
     include_local_error_detail: bool = False,
+    plain_quota: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Load one message by id, optionally requiring its owning session."""
 
@@ -1269,7 +1273,7 @@ def get_message(
         return None
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
-    row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail)
+    row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -2617,7 +2621,8 @@ def list_inbox_sessions(
     # filter: even an arbitrarily long run of withdrawals costs at most 20 rows.
     older = messages.alias()
     stamp = transcript_order_value(older)
-    candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at')).where(
+    candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at'),
+                        older.c.metadata_json).where(
         older.c.session_id == page.session_id,
         older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
     ).correlate(limited_sessions)
@@ -2628,7 +2633,8 @@ def list_inbox_sessions(
     def withdrawn(body):
         return case((func.json_valid(body), func.json_extract(body, '$.withdrawn')))
 
-    predecessor = select(func.json_array(prior.c.id, prior.c.type, prior.c.content_text, prior.c.content_json, prior.c.at)
+    predecessor = select(func.json_array(prior.c.id, prior.c.type, prior.c.content_text, prior.c.content_json,
+                                         prior.c.at, prior.c.metadata_json)
                          ).where(withdrawn(prior.c.content_json).is_not(1)).limit(1).scalar_subquery()
     # Distinguish a skipped probe (NULL) from an exhausted window (empty array).
     fallback = case((preview_msg.c.content_text == '', case((withdrawn(preview_msg.c.content_json) == 1,
@@ -2646,6 +2652,7 @@ def list_inbox_sessions(
             preview_msg.c.type.label("preview_type"),
             preview_msg.c.content_text.label("preview_text"),
             preview_msg.c.content_json.label("preview_json"),
+            case((preview_msg.c.type == NOTIFY_TYPE, preview_msg.c.metadata_json)).label("preview_meta"),
         )
         .select_from(
             limited_sessions.join(preview_msg, preview_msg.c.id == page.preview_id)
@@ -2662,8 +2669,9 @@ def list_inbox_sessions(
     revisions = revision_display.Projection(conn, authorization_context)
     for row in rows[:effective_limit]:
         if row['previous_preview'] is not None:
-            previous = json.loads(row['previous_preview']) or [None] * 5
-            row = dict(row, **dict(zip(('preview_id', 'preview_type', 'preview_text', 'preview_json', 'preview_at'), previous)))
+            previous = json.loads(row['previous_preview']) or [None] * 6
+            fields = ('preview_id', 'preview_type', 'preview_text', 'preview_json', 'preview_at', 'preview_meta')
+            row = dict(row, **dict(zip(fields, previous)))
         preview = row["preview_text"]
         coordinates = {}
         if row['preview_type'] == 'result' and '"revision"' in (row['preview_json'] or ''):
@@ -2671,7 +2679,10 @@ def list_inbox_sessions(
         if row["preview_type"] == NOTIFY_TYPE:
             from storage import quota_notices
 
-            preview = quota_notices.text_by_id(conn, row["session_id"]).get(row["preview_id"], preview)
+            sid, mid = row["session_id"], row["preview_id"]
+            live = quota_notices.display_wait(conn, sid)
+            if live is not None:
+                preview = live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(row['preview_meta'])) or preview
         if not preview and row["preview_json"]:
             try:
                 preview = (json.loads(row["preview_json"]) or {}).get("text") or ""

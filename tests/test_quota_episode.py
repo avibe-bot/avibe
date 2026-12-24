@@ -138,6 +138,49 @@ async def test_five_trials_share_one_alert_and_show_only_real_progress(episode, 
     assert unread == ([1, 1] if sid == "ses_main" else [0, 0]) + [0] * 4
 
 
+@pytest.mark.parametrize("finish", ["completed", "stop", "ordinary"])
+async def test_mid_answer_plain_display_does_not_rewrite_the_model_input(episode, finish):
+    from tests.backend_failure_retry_helpers import reserve_failure_retry
+    from tests.test_quota_episode_recovery import _consume
+
+    engine, asks = episode
+    gate, sid = _manager(engine), "ses_project"
+    context, turn = await _accept(gate, sid, "original question")
+    transcript = await _consume(engine, sid, turn)
+    if finish == "ordinary":
+        await emit_backend_failure(gate.controller, context, "vibey", "ordinary failure")
+    else:
+        await _fail(gate, context, 0, wrote=True)
+    with engine.connect() as conn:
+        saved = conn.execute(select(messages.c.id, messages.c.content_text, messages.c.content_json,
+                                    messages.c.metadata_json).where(messages.c.session_id == sid,
+                                                                    messages.c.type == "notify")).one()
+    if finish == "completed":
+        _, trial = await _accept(gate, sid)
+        await _consume(engine, sid, trial)
+        assert gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result")["changed"]
+    elif finish == "stop":
+        assert (await gate.cancel(sid, person_stop=True))["ok"]
+    plain = "Fixture0 quota used up."
+    expected = saved.content_text if finish == "ordinary" else plain
+    assert saved.content_text != plain
+    with engine.connect() as conn:
+        row = messages_service.get_message(conn, saved.id, include_local_error_detail=True)
+        assert row["text"] == row["content"]["text"] == expected
+        assert "quota_continuation" not in row["content"]
+        assert messages_service.find_in_session(conn, session_id=sid, query=expected)["total"] == 1
+        assert messages_service.get_inbox_session(conn, sid)["preview_text"] == expected
+        assert conn.execute(select(messages.c.id, messages.c.content_text, messages.c.content_json,
+                                   messages.c.metadata_json).where(messages.c.id == saved.id)).one() == saved
+    assert [p["message_id"] for p in asks] == [saved.id]
+    inputs = [entry.message.content[0].text for entry in (await transcript.load_for_run(sid)).entries if entry.kind == "input"]
+    assert inputs[0] == "original question" and all(plain not in value and saved.content_text not in value for value in inputs)
+    if finish == "stop":
+        with engine.begin() as conn:
+            fact = reserve_failure_retry(conn, row)["dispatch_text"]
+            assert " ".join(saved.content_text.split()).rstrip(".。 ")[:100] in fact and plain not in fact
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop_wait", [False, True])
 async def test_person_gets_a_visible_answer_but_only_normal_completion_rearms(episode, stop_wait):
