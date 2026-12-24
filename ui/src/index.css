@@ -1422,6 +1422,14 @@ pre,
   inherits: false;
   initial-value: 0px;
 }
+/* Typed length custom property animated by src/lib/transcriptMotion.ts for live rewrite swaps
+   via `transform: translateY(var(--transcript-rewrite-y, 0px))`, keeping vertical travel on
+   the same main-thread frame clock as the travelling outline box's width/height. */
+@property --transcript-rewrite-y {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
 .motion-disclose-leaving { pointer-events: none; }
 .motion-disclose-chrome-out {
   pointer-events: none;
@@ -2294,6 +2302,19 @@ pre,
 .capability-tabs-fade-both {
   -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
   mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
+}
+/* Desktop sidebar topic row without resting right-edge marks: fade the title's right edge
+   behind the hover/focus/open ⋯ trigger instead of painting a backdrop over the row ground. */
+@media (hover: hover) and (pointer: fine) {
+  .group\/sess:hover .topic-row-title-hover-fade,
+  .group\/sess:focus-within .topic-row-title-hover-fade {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+    mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+  }
+}
+.topic-row-title-hover-fade[data-menu-open='true'] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+  mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
 }
 
 /* Loading without a spinner (ui/design: system/skeleton/*). A list that knows

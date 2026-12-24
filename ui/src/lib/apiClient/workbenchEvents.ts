@@ -2,6 +2,7 @@ import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '.
 import { rememberAddressReceipt, setAddressStreamProbe } from '../addressRetired';
 import { apiFetch, recoverRemoteAuthFromSessionProbe } from '../apiFetch';
 import { isAuthorizationSensitiveReadPath } from '../authorizationCache';
+import { announceExperimentsChanged, getShownExperiments } from '../experimentsChanged';
 import {
   refreshBrowserRestartHintFromVersion,
   shouldReprobeDeviceChannelOnStreamReconnect,
@@ -145,6 +146,19 @@ export function createWorkbenchEventsController(
       })
       : await transport.getJson('/api/session');
     const session = normalizeSessionInfo(payload);
+    if (quiet) {
+      const shown = getShownExperiments();
+      if (
+        shown
+        && (!session.remote || (session.authenticated && session.authorization_state === 'current'))
+        && (
+          (session.revise_latest === true) !== shown.revise_latest
+          || (session.topic_list === true) !== shown.topic_list
+        )
+      ) {
+        announceExperimentsChanged();
+      }
+    }
     if (session.remote && session.authenticated && session.authorization_state === 'revoked') {
       void forgetLocalSnapshots();
     }
@@ -160,7 +174,9 @@ export function createWorkbenchEventsController(
     if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
-    if (remoteReader) void readAuthSession({ quiet: true }).catch(() => undefined);
+    if (remoteReader || getShownExperiments() !== null) {
+      void readAuthSession({ quiet: true }).catch(() => undefined);
+    }
     void refreshVoiceConsent();
     if (shouldReprobeDeviceChannelOnStreamReconnect()) {
       void import('../deviceLink')

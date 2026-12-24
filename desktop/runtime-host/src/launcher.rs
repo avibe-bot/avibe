@@ -1179,13 +1179,78 @@ pub(crate) const READONLY_DB_PREFLIGHT_SCRIPT: &str = concat!(
     "    sys.exit(3)\n",
 );
 
+/// Read-only Alembic/SQLite preflight for Desktop update rollback using the
+/// previous bundle's own Python interpreter (`mode=ro`, zero writes).
+/// Allows same-epoch additive migrations (`compatible_open=True`); only
+/// `IncompatibleDatabaseRevisionError` exits 3 (`Ahead`), and any error maps
+/// to `Unavailable` (fail closed).
+pub const ROLLBACK_DB_PREFLIGHT_SCRIPT: &str = concat!(
+    "import sys\nfrom config import paths\n",
+    "from storage.migrations import preflight_database, IncompatibleDatabaseRevisionError\n",
+    "try:\n    preflight_database(paths.get_sqlite_state_path(), read_only=True)\n",
+    "except IncompatibleDatabaseRevisionError:\n    sys.exit(3)\n",
+);
+
+fn prepare_bundle_cmd(bundle_dir: &Path, install_root: &Path, backend_root: &Path) -> Option<RuntimeCommand> {
+    let rt = PrivateRuntimeBundle::new(bundle_dir.to_path_buf(), install_root.to_path_buf())
+        .prepare()
+        .ok()?;
+    Some(RuntimeCommand::private(
+        rt.root,
+        rt.python,
+        rt.node,
+        rt.npm_cli,
+        backend_root.to_path_buf(),
+        &rt.runtime_id,
+        Some(bundle_dir.to_path_buf()),
+    ))
+}
+
+pub fn check_bundle_database_compatibility_for_rollback(
+    bundle_dir: &Path,
+    install_root: &Path,
+    backend_root: &Path,
+    home: &Path,
+) -> crate::migration::DatabaseRevisionCheck {
+    let Some(cmd) = prepare_bundle_cmd(bundle_dir, install_root, backend_root) else {
+        return crate::migration::DatabaseRevisionCheck::Unavailable;
+    };
+    run_readonly_database_revision_check_with_script(&cmd, home, ROLLBACK_DB_PREFLIGHT_SCRIPT, Duration::from_secs(60))
+}
+
+pub fn stop_runtime_with_bundle(
+    bundle_dir: &Path,
+    install_root: &Path,
+    backend_root: &Path,
+    target_id: &str,
+) -> CliOutcome {
+    let Some(cmd) = prepare_bundle_cmd(bundle_dir, install_root, backend_root) else {
+        return CliOutcome::Unrunnable;
+    };
+    let (args, log) = (stop_arguments(target_id), BootstrapLog::disabled());
+    run_lifecycle_verb(&cmd, &args, None, true, &log, "runtime.rollback_stop")
+}
+
 fn run_readonly_database_revision_check(
     runtime: &RuntimeCommand,
     avibe_home: &Path,
 ) -> crate::migration::DatabaseRevisionCheck {
-    const SCRIPT: &str = READONLY_DB_PREFLIGHT_SCRIPT;
+    run_readonly_database_revision_check_with_script(
+        runtime,
+        avibe_home,
+        READONLY_DB_PREFLIGHT_SCRIPT,
+        Duration::from_secs(15),
+    )
+}
+
+fn run_readonly_database_revision_check_with_script(
+    runtime: &RuntimeCommand,
+    avibe_home: &Path,
+    script: &str,
+    timeout: Duration,
+) -> crate::migration::DatabaseRevisionCheck {
     let mut command = Command::new(&runtime.executable);
-    // Run `-I -B -c <SCRIPT>` directly on the bundled Python interpreter
+    // Run `-I -B -c <script>` directly on the bundled Python interpreter
     // (dropping `-m vibe` from prefix_args).
     let mut iter = runtime.prefix_args.iter();
     while let Some(arg) = iter.next() {
@@ -1198,7 +1263,7 @@ fn run_readonly_database_revision_check(
     runtime.apply_environment(&mut command, env::vars_os());
     command
         .env(AVIBE_HOME_ENV, avibe_home)
-        .args(["-c", SCRIPT])
+        .args(["-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1210,7 +1275,7 @@ fn run_readonly_database_revision_check(
     let Ok(mut child) = command.spawn() else {
         return crate::migration::DatabaseRevisionCheck::Unavailable;
     };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -4249,6 +4314,24 @@ mod tests {
         assert_eq!(run("incompat"), Some(3));
         let err_code = run("error");
         assert!(err_code != Some(0) && err_code != Some(3), "{err_code:?}");
+
+        // Rollback preflight allows same-epoch compatible_open=True, rejects only
+        // IncompatibleDatabaseRevisionError with exit 3, and fails closed on errors.
+        let run_rollback = |mode: &str| {
+            let mut cmd = Command::new(python);
+            cmd.env("PYTHONPATH", &root)
+                .env("TEST_PREFLIGHT_MODE", mode)
+                .args(["-c", ROLLBACK_DB_PREFLIGHT_SCRIPT])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.status().expect("run python").code()
+        };
+        assert!(ROLLBACK_DB_PREFLIGHT_SCRIPT.contains("read_only=True"));
+        assert_eq!(run_rollback("ok"), Some(0));
+        assert_eq!(run_rollback("future"), Some(0));
+        assert_eq!(run_rollback("incompat"), Some(3));
+        let rb_err = run_rollback("error");
+        assert!(rb_err != Some(0) && rb_err != Some(3), "{rb_err:?}");
         std::fs::remove_dir_all(root).ok();
     }
 

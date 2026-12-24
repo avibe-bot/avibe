@@ -94,12 +94,6 @@ from vibe.message_types import TRANSCRIPT_COPY_KEY
 
 logger = logging.getLogger(__name__)
 
-async def should_retry_silent_reply(context: MessageContext, engine: Engine, turn_id: str, text: str) -> bool:
-    """Apply the delivery rule before a backend with empty-response recovery commits its final."""
-    if strip_silent_blocks(text).strip():
-        return False
-    return await turn_owes_direct_reply(context, engine, turn_id)
-
 
 async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_id: str) -> bool:
     """Has this Turn accepted a direct human message without already replying?"""
@@ -4830,6 +4824,8 @@ class ConsolidatedMessageDispatcher:
                             raise RuntimeError("image upload returned no message id")
                     except DatabaseReadDenied:
                         continue  # Never retry a protected attachment as another type.
+                    except NotImplementedError:
+                        raise
                     except Exception as image_err:
                         logger.warning(
                             "Image upload failed for %s, fallback to file upload: %r",

@@ -40,6 +40,7 @@ from config.v2_config import (
     config_file_lock,
     AGENT_CREDENTIAL_SECTIONS,
     config_recovery_refusal,
+    enabled_agent_backends,
     hub_supply_block,
 )
 from config.v2_settings import (
@@ -303,14 +304,7 @@ def _enabled_agent_backends_from_config(config: Optional[V2Config] = None) -> li
         cfg = config or load_config()
     except FileNotFoundError:
         return [descriptor.id for descriptor in agent_backend_descriptors() if descriptor.default_enabled]
-    result: list[str] = []
-    agents = getattr(cfg, "agents", None)
-    if agents is not None:
-        for backend in AGENT_BACKENDS:
-            backend_cfg = getattr(agents, backend, None)
-            if backend_cfg is not None and bool(getattr(backend_cfg, "enabled", True)):
-                result.append(backend)
-    return result
+    return enabled_agent_backends(cfg)
 
 
 def _ensure_builtin_default_agents(config: Optional[V2Config] = None) -> None:
@@ -1673,10 +1667,12 @@ def config_to_payload(
             "agent_events_trace_retention_enabled": config.runtime.agent_events_trace_retention_enabled,
             "agent_events_trace_retention_days": config.runtime.agent_events_trace_retention_days,
             "skill_observability_enabled": config.runtime.skill_observability_enabled,
-            # Preserve the owner choice in the save merge base. Only the
-            # dedicated settings endpoint exposes it to browser clients.
+            # Preserve owner choices in the save merge base. Only their
+            # dedicated settings endpoints expose them to browser clients.
             **(
-                {"computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled}
+                {
+                    "computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled,
+                }
                 if include_internal else {}
             ),
         },

@@ -66,6 +66,7 @@ def _insert_msg(
     content: dict | None = None,
     metadata: dict | None = None,
     delivered_at: str | None = None,
+    author_name: str | None = None,
 ) -> str:
     mid = msg_id or f"msg_{uuid.uuid4().hex[:12]}"
     mtype = message_type or ("user" if author == "user" else "result")
@@ -78,6 +79,7 @@ def _insert_msg(
             author=author,
             type=mtype,
             source=source or author,
+            author_name=author_name,
             content_text=body,
             content_json=json.dumps(content or {}),
             metadata_json=json.dumps(metadata or {}),
@@ -237,6 +239,36 @@ def test_find_in_session_ordering_counts_filtering_and_light_normalization(isola
         raw_cur = conn.connection.driver_connection.execute(f"EXPLAIN QUERY PLAN {stmt_sql}", stmt_params)
         plan_text = " ".join(str(row) for row in raw_cur.fetchall())
         assert "ix_messages_session_transcript_id" in plan_text
+
+
+def test_a_retry_press_input_is_never_a_find_or_search_hit(isolated_state):
+    """The input a Retry press admits draws no row (its notice's button says Retried), so neither
+    in-chat Find nor global search lands on it; other Harness rows still match."""
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn, native_id="proj_retry_find")
+        _seed_session(conn, scope_id, "ses_retry")
+        watch = _insert_msg(
+            conn, scope_id, "ses_retry", "harness", "Watch retried the deploy", "2026-12-23T10:00:00Z",
+            message_type="harness", source="harness", author_name="watch",
+        )
+        unnamed = _insert_msg(
+            conn, scope_id, "ses_retry", "harness", "Callback: retried once", "2026-12-23T10:00:30Z",
+            message_type="harness", source="harness",
+        )
+        _insert_msg(
+            conn, scope_id, "ses_retry", "harness", "Retried", "2026-12-23T10:01:00Z",
+            message_type="harness", source="harness", author_name="retry",
+        )
+
+    with engine.connect() as conn:
+        assert messages_service.find_in_session(conn, session_id="ses_retry", query="retried") == {
+            "matches": [{"message_id": watch, "count": 1}, {"message_id": unnamed, "count": 1}],
+            "total": 2,
+        }
+        found = messages_service.search_messages(conn, query="retried")
+        assert sorted(m["id"] for s in found["sessions"] for m in s["matches"]) == sorted([watch, unnamed])
+        assert found["total"] == 2
 
 
 def test_find_mentions_are_caller_scoped_and_http_auth_matches_messages(isolated_state, monkeypatch):

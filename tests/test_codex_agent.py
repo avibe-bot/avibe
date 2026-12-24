@@ -2657,13 +2657,9 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
 
         transport.send_request.assert_not_awaited()
         self.assertIn("## Send files", developer_instructions)
-        self.assertIn("## Codex-generated images", developer_instructions)
-        self.assertIn("If you generate an image with Codex", developer_instructions)
+        self.assertNotIn("## Codex-generated images", developer_instructions)
+        self.assertNotIn("If you generate an image with Codex", developer_instructions)
         self.assertIn("Current session id: `sesk8m4q2p7x`", developer_instructions)
-        self.assertIn(
-            "file:///Users/test/.codex/generated_images/thread-id/image-file.png",
-            developer_instructions,
-        )
 
     async def test_start_thread_includes_show_pages_despite_legacy_opt_out(self):
         agent = init_generation_state(object.__new__(CodexAgent))

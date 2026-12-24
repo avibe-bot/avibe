@@ -1629,6 +1629,28 @@ def _installer_owner_gone(owner: str, runtime_id: str | None) -> bool | None:
     return None if is_ui is None else not is_ui
 
 
+_EXITING_PROCESS_CONFIRM_TIMEOUT_SECONDS = 0.5
+_EXITING_PROCESS_POLL_INTERVAL_SECONDS = 0.02
+
+
+def _process_stopped_after_access_denied(process: psutil.Process) -> bool:
+    """Confirm that an unreadable process (same pid + create_time) is exiting."""
+    deadline = time.monotonic() + _EXITING_PROCESS_CONFIRM_TIMEOUT_SECONDS
+    while True:
+        try:
+            # psutil.Process.is_running() verifies both pid and create_time.
+            if not process.is_running() or process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        except (psutil.Error, OSError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_EXITING_PROCESS_POLL_INTERVAL_SECONDS, remaining))
+
+
 def reap_abandoned_desktop_backend_installs(runtime_id: str | None = None) -> bool:
     """Stop every installer tree of a Runtime whose owner has exited.
 
@@ -1652,6 +1674,11 @@ def reap_abandoned_desktop_backend_installs(runtime_id: str | None = None) -> bo
             env = process.environ()
         except psutil.NoSuchProcess:
             continue
+        except psutil.AccessDenied:
+            if _process_stopped_after_access_denied(process):
+                continue
+            logger.error("Could not inspect the %s pid=%s", DESKTOP_BACKEND_INSTALL_LABEL, process.pid, exc_info=True)
+            return False
         except (psutil.Error, OSError):
             logger.error("Could not inspect the %s pid=%s", DESKTOP_BACKEND_INSTALL_LABEL, process.pid, exc_info=True)
             return False

@@ -292,10 +292,10 @@ def _repair_reason(config):
 
 
 def _advance(record, *, open_source=None):
-    from core import device_channel_release, mail
+    from core import device_channel_release, mail, mail_names
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
-                                mail_addresses, mail_changes, mail_decisions, mail_held, mail_open_limits, mail_outbox,
+                                mail_addresses, mail_changes, mail_decisions, mail_friends, mail_held, mail_open_limits, mail_outbox,
                                 mail_peer_refs, mail_pins, mail_retired_keys,
                                 remote_access_authorizations, remote_device_sessions, state_meta)
     from sqlalchemy import select
@@ -319,7 +319,7 @@ def _advance(record, *, open_source=None):
             raise ClaimError('reset_in_progress')  # transient failure; the same sealed phase can retry
         # Explicit reset detaches this entire data root, not just the instance ID
         # still readable in its config. In particular repair can start after clear.
-        with get_cached_sqlite_engine().begin() as conn:
+        with mail.transaction(get_cached_sqlite_engine()) as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
             conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
@@ -327,12 +327,12 @@ def _advance(record, *, open_source=None):
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,
             # key, binding or retry payload. A replay of reset is idempotent.
-            conn.execute(mail_outbox.update().where(mail_outbox.c.state.in_(("waiting", "held")))
-                         .values(mail.outbox_end("pairing_reset")))
+            mail_names.close_mailbox(conn, None, mail._now())
+            mail.outbox_end(conn, mail_outbox.c.state.in_(("waiting", "held")), "pairing_reset")
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
-                wire_parent=None, wire_thread=None))
-            for table in (mail_addresses, mail_changes, mail_held, mail_open_limits,
+                wire_parent=None, wire_thread=None, request=None, receipt=None))
+            for table in (mail_addresses, mail_changes, mail_friends, mail_held, mail_open_limits,
                           mail_peer_refs, mail_pins, mail_retired_keys):
                 conn.execute(table.delete())
         for generation in generations | {record['registry']}:
@@ -365,6 +365,8 @@ def _advance(record, *, open_source=None):
         from vibe.mail_identity import mail_key_path
 
         with config_file_lock():
+            cfg = local._config()
+            _verify_stage(record, cfg)
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
                          binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
                 path.unlink(missing_ok=True)

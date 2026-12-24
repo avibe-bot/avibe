@@ -12,13 +12,18 @@ import {
   type EvidenceRecord,
 } from './harnessClient';
 import {
+  classifyOriginClass,
   classifyPageErrorCategory,
   classifyReferencedRoute,
   classifyRequestFailure,
+  evaluatePostLogoutBrowserWsOutcome,
   LogoutSubresourceDiagnostics,
+  sanitizeNetError,
   sanitizeRouteTemplate,
+  type DiagOriginClass,
   type DiagPhase,
   type PageErrorCategory,
+  type PostLogoutBrowserWsOutcome,
   type ReferencedRouteTemplate,
   type RequestFailureCategory,
   type SanitizedRouteTemplate,
@@ -31,7 +36,7 @@ const sendButton = (page: Page) => chatComposerRoot(page).getByRole('button', { 
 const assistantRows = (page: Page) => page.locator('[data-message-id]:not([data-transcript-side="end"])');
 const userRows = (page: Page) => page.locator('[data-message-id][data-transcript-side="end"]');
 
-type AssertionOutcome = 'passed' | 'failed' | 'unreached';
+type AssertionOutcome = 'passed' | 'passed_document_replaced' | 'failed' | 'unreached';
 
 type Turn2SessionGetOutcome = {
   count: number;
@@ -943,6 +948,13 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     };
 
     const pageErrors: SanitizedPageError[] = [];
+    const failedMainDocNavigations: {
+      phase: DiagPhase;
+      rel_ms: number;
+      route_template: SanitizedRouteTemplate;
+      origin_class: DiagOriginClass;
+      net_error: string;
+    }[] = [];
     const sessionGetTimeline: SessionGetRecord[] = [];
     const sessionGetByRequest = new WeakMap<Request, SessionGetRecord>();
     const navTimeline: NavTimelineEntry[] = [];
@@ -1098,6 +1110,19 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
     });
     page.on('requestfailed', (req) => {
       logoutDiag.recordRequestFailed(req, req.failure()?.errorText);
+      try {
+        if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+          failedMainDocNavigations.push({
+            phase: diagPhase,
+            rel_ms: relMs(),
+            route_template: sanitizeRouteTemplate(req.url()),
+            origin_class: classifyOriginClass(req.url(), origin, harness.info.idp_origin),
+            net_error: sanitizeNetError(req.failure()?.errorText),
+          });
+        }
+      } catch {
+        // Ignore detached frame queries.
+      }
       const rec = sessionGetByRequest.get(req);
       if (!rec) return;
       rec.outcome = 'request_failed';
@@ -1540,13 +1565,23 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       // Collect all three post-logout observations (browser socket listener, proxy active/closed,
       // and existing open tab navigation) and always record sanitized evidence even if an earlier
       // assertion fails, without weakening or swallowing any assertion.
+      // Chromium can replace the workbench document on cross-origin IdP redirect before CDP
+      // delivers Network.webSocketClosed; record that separately while proxy_active_zero_and_closed proves teardown.
       const logoutFailures: Error[] = [];
       try {
+        let wsOutcome: PostLogoutBrowserWsOutcome = 'failed';
         await expect.poll(
-          () => currentDocPreLogoutSockets.every((s) => s.closed),
+          () => {
+            wsOutcome = evaluatePostLogoutBrowserWsOutcome({
+              sockets: currentDocPreLogoutSockets,
+              pageUrl: page.url(),
+              idpOrigin: harness.info.idp_origin,
+            });
+            return wsOutcome !== 'failed';
+          },
           { timeout: 15_000 },
         ).toBe(true);
-        assertionOutcomes.browser_current_doc_ws_closed = 'passed';
+        assertionOutcomes.browser_current_doc_ws_closed = wsOutcome;
       } catch (err) {
         assertionOutcomes.browser_current_doc_ws_closed = 'failed';
         logoutFailures.push(err instanceof Error ? err : new Error(String(err)));
@@ -1621,6 +1656,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
         post_reload_total_bootstrap_count: postReloadBootstrapBarrier.totalBootstrapCount,
         post_reload_bootstrap_http_status: postReloadBootstrapBarrier.httpStatus,
         post_reload_bootstrap_finished_before_logout: postReloadBootstrapBarrier.finishedBeforeLogout,
+        failed_main_doc_navigations: failedMainDocNavigations,
       };
 
       if (logoutFailures.length > 0) {

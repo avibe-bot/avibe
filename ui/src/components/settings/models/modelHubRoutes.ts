@@ -21,3 +21,9 @@ export const MODEL_HUB_SOURCE_PARAM = 'source';
 
 export const modelHubSourcePath = (sourceId: string): string =>
   `${MODEL_HUB_SETTINGS_PATH}?${MODEL_HUB_SOURCE_PARAM}=${encodeURIComponent(sourceId)}`;
+
+// Opens one relay's balance, by the account id the balance read gives it.
+export const MODEL_HUB_BALANCE_PARAM = 'balance';
+// Opens 订阅额度, at one signed-in account when `account` names its Source.
+export const MODEL_HUB_TAB_PARAM = 'tab';
+export const MODEL_HUB_ACCOUNT_PARAM = 'account';
