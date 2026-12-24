@@ -559,7 +559,9 @@ def test_unusable_directory_answer_retries_without_pin_or_disposition(client):
     assert client.status(msg.letter_id).state == "waiting" and not _owner(client).questions()
     with client.store.engine.connect() as conn:
         assert not conn.execute(select(models.mail_decisions)).first()
-    for subject, body in (("\n", ""), ("x" * 201, ""), ("", "x" * 32769)):
+    with pytest.raises(MailError, match="no_text"):
+        client.queue("ses_alice", BOB, "bob", "subject", "")
+    for subject, body in (("\n", "letter"), ("x" * 201, "letter"), ("", "x" * 32769)):
         with pytest.raises(MailError, match="too_large"):
             client.queue("ses_alice", BOB, "bob", subject, body)
 

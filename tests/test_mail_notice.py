@@ -314,7 +314,8 @@ async def test_unread_notice_after_close_still_has_readable_history(mailbox):
     assert not store.addresses("ses_bob")
     item, = _items(handler)
     await handler.process(item)
-    assert [row["dispatch_text"] for row in _rows(store.engine)] == [mail_notice_text(1)]
+    assert [row["dispatch_text"] for row in _rows(store.engine)] == [
+        "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters."]
     assert store.read_batch("bob", 1, "ses_bob")[0][0].id == old.id
 
 
@@ -568,10 +569,12 @@ async def test_retry_counter_survives_restart(mailbox, managers):
     assert _marker_payload(store)["renotice_count"] == 2
 
 
-async def _accept_notice(store, handler):
+async def _accept_notice(store, handler, *, expected=None):
     item, = _items(handler)
     await handler.process(item)
     claimed, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    if expected is not None:
+        assert claimed["dispatch_text"] == expected
     _accept(handler.manager, _context("ses_bob"), claimed["turn_id"])
     return claimed["turn_id"]
 
@@ -599,13 +602,19 @@ async def test_private_lines_survive_restart_and_last_close_but_never_revive_unr
         conn.execute(state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     await handler.process(item)
     assert not _items(handler) and not _rows(store.engine)
+    lines = ["Your address desk@home was removed.",
+             "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters."]
     with store.engine.begin() as conn:
+        queued = select(mail_lines.work.c.payload_json).filter_by(
+            backend_origin="", local_instance_id="bob", kind="notice").order_by(mail_lines.work.c.due_at)
+        assert [json.loads(raw) for raw in conn.scalars(queued)] == lines
         conn.execute(state_meta.update().filter_by(key="letters.preview").values(value_json="true"))
-    for index, expected in enumerate(("Your address desk@home was removed.",
-                                      "Your mailbox was closed. `vibe mail list` and `vibe mail read` still show your letters.")):
+    for index, expected in enumerate(lines):
         handler = MailNoticeHandler(managers[1 - index])
-        turn = await _accept_notice(store, handler)
-        assert [r["dispatch_text"] for r in _rows(store.engine) if r["turn_id"] == turn] == [expected]
+        turn = await _accept_notice(store, handler, expected=expected)
+        # Acceptance materializes the message and clears the dispatch snapshot.
+        accepted, = [row for row in _rows(store.engine) if row["turn_id"] == turn]
+        assert accepted["state"] == "accepted" and accepted["dispatch_text"] is None
         assert not _items(handler)
         await _stop_notice(handler, turn)
     assert not _items(handler)

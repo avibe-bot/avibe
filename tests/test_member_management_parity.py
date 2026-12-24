@@ -206,6 +206,16 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mail/mailboxes/add"),
     ("POST", "/api/mail/mailboxes/change"),
     ("POST", "/api/mail/mailboxes/close"),
+    ("GET", "/api/mail/friends"),
+    ("GET", "/api/mail/friends/count"),
+    ("POST", "/api/mail/friends/add"),
+    ("POST", "/api/mail/friends/answer"),
+    ("POST", "/api/mail/friends/withdraw"),
+    ("POST", "/api/mail/friends/again"),
+    ("POST", "/api/mail/friends/remove"),
+    ("POST", "/api/mail/friends/find"),
+    ("POST", "/api/mail/friends/edit"),
+    ("POST", "/api/mail/friends/unblock"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -515,7 +525,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
     # + 6 direct Owner mailbox methods.
     # + 1 Member read of model supply for visible Bots.
-    assert len(endpoints) == 511
+    # + 10 direct Owner friendship methods.
+    assert len(endpoints) == 521
     assert ("GET", "/api/bots/{handle}/card") in endpoints
     assert ("GET", "/api/models/bots") in endpoints
     assert http_authorization_policy("GET", "/api/models/bots").minimum_role == "member"
