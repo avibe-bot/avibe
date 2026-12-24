@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 from core.scheduled_restart import scheduled_restart_pending
 from storage.background import resolve_run_at
@@ -21,6 +22,8 @@ class TaskRecovery:
         self.previous = self.last = None
         self.baseline = datetime.min.replace(tzinfo=timezone.utc)
         self.seed_pending = False
+        self.pacing = asyncio.Lock()
+        self.recent = []
         self.activation = None
         self.confirmed = True  # Standalone schedulers have no install boundary.
 
@@ -123,7 +126,44 @@ class TaskRecovery:
             # Monotonic timers stop during suspend. Resample UTC after at most five awake seconds.
             await asyncio.sleep(5)
 
+    @staticmethod
+    def missed_report(request):
+        return request.request_type == 'task_escalation' and (request.metadata or {}).get('scheduled_recovery') is True
+
+    def _full(self):
+        self.recent = [t for t in self.recent if t > monotonic() - 5]
+        return len(self.recent) >= 2
+
+    async def claim_report(self, request, identity):
+        # A report can also come from a live command absorbing an older outage.
+        # Its durable queue entry costs no slot until we actually claim it.
+        service = self.service
+        async with self.pacing:
+            now = datetime.now(timezone.utc)
+            if self._full():
+                return None
+            sid = request.session_id
+            occupied, busy, holding = await service._run_runtime_sync(self._load, now, [sid])
+            if holding or len(occupied) >= 2 or (
+                sid in busy and now - datetime.fromisoformat(request.created_at) < timedelta(minutes=10)
+            ):
+                return None
+            if await service._run_runtime_sync(self._slot, sid, request.session_key, request.task_id) in occupied:
+                return None
+            if service._running is False or not service._owns_service_instance():
+                return None
+            claimed = await service._run_runtime_sync(service._commit_claim, request, identity)
+            if claimed:
+                self.recent.append(monotonic())
+            return claimed
+
     async def poll(self, now):
+        # One controller owns both admission paths. Serialize the load through
+        # its durable change so a report cannot slip past a cached poll budget.
+        async with self.pacing:
+            await self._poll(now)
+
+    async def _poll(self, now):
         service = self.service
         if not self.confirmed:
             return
@@ -161,7 +201,7 @@ class TaskRecovery:
                         continue
                 if key in self.pending:
                     occupied, busy, holding = await slots()
-                    if holding or len(occupied) >= 2:
+                    if holding or len(occupied) >= 2 or self._full():
                         continue
                     if task.session_id in busy and key in self.pending and now - self.pending[key] < timedelta(minutes=10):
                         self.due[key] = now + _RECHECK
@@ -178,7 +218,7 @@ class TaskRecovery:
                 if paced:
                     occupied, busy, holding = await slots()
                     since = self.pending.setdefault(key, now)
-                    if holding or len(occupied) >= 2:
+                    if holding or len(occupied) >= 2 or self._full():
                         continue
                     slot = await service._run_runtime_sync(self._slot, task.session_id, task.session_key, key)
                     if slot in occupied or (task.session_id in busy and now - since < timedelta(minutes=10)):
@@ -191,6 +231,7 @@ class TaskRecovery:
                 if self.definitions.get(key) is task:
                     self.due[key] = fire.next_due if queued and fire else now + _RECHECK
                 if queued and paced:
+                    self.recent.append(monotonic())
                     self.last = key
                     occupied.append(slot)
             except Exception:

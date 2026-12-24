@@ -737,6 +737,7 @@ async def test_hundred_overdue_crons_rotate_without_replanning_behind_full_slots
     monkeypatch.setattr(task_recovery, 'discover', due)
     monkeypatch.setattr(service, '_admit_recovered', admit)
     monkeypatch.setattr(recovery, '_load', lambda *_: (occupied.copy(), {'s0'}, False))
+    monkeypatch.setattr(task_recovery, 'monotonic', lambda: recovery.previous.timestamp())
     monkeypatch.setattr(service, '_canonical_session_lock', lambda sid, key: sid)
     await recovery.poll(LATE)
     assert admitted == ['2', '4']
@@ -757,6 +758,61 @@ async def test_hundred_overdue_crons_rotate_without_replanning_behind_full_slots
     assert len(admitted) == 99
     await recovery.poll(LATE + timedelta(minutes=11))
     assert len(set(admitted)) == 100
+
+
+@pytest.mark.asyncio
+async def test_night_off_reports_share_task_pacing_across_eight_sessions(service, monkeypatch):
+    backend = service.request_store.sqlite_backend
+    for i in range(8):
+        _add(service, session=f'owner{i}', policy='agent', cron='0 * * * *')
+    _add(service, session='owner0')
+    wall = FIRST + timedelta(hours=8, minutes=8, seconds=31)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wall.astimezone(tz)
+
+    monkeypatch.setattr(task_recovery, 'datetime', Clock)
+    monkeypatch.setattr(task_recovery, 'monotonic', lambda: wall.timestamp())
+    monkeypatch.setattr('core.task_execution_store._utc_now_iso', lambda: wall.isoformat())
+    await service._recovery.poll(wall)
+    initial = backend.list_runs()
+    assert sum(row['status'] == 'failed' and row['started_at'] is None for row in initial) == 8
+    assert sum(row['run_type'] == 'task_escalation' for row in initial) == 8
+    spawned = []
+
+    async def race(owner):
+        monkeypatch.setattr(owner, '_spawn_execution', lambda request, key: spawned.append(request))
+        monkeypatch.setattr(owner, '_claim_activation', lambda request: (True, None))
+        pending = [row for row in owner.request_store.list_pending() if row.request_type == 'task_escalation']
+        await asyncio.gather(*(owner._process_pending_request(row) for row in pending))
+        active = [row for row in backend.list_runs() if row['status'] in ('running', 'queued')
+                  and (row['run_type'] == 'scheduled' or row['status'] == 'running')]
+        assert len(active) <= 2 and len({row['session_id'] for row in active}) == len(active)
+
+    await race(service)
+    first, = spawned
+    assert first.session_id != 'owner0'
+    with backend.engine.begin() as conn:
+        conn.execute(agent_runs.update().where(agent_runs.c.id == first.id).values(status='succeeded'))
+    await race(service)
+    assert len(spawned) == 1  # A free slot alone does not lift the five-second bound.
+    wall += timedelta(seconds=5)
+    await race(service)
+    assert len(spawned) == 2
+    wall += timedelta(seconds=5)
+    owner = _restart(service)
+    await race(owner)
+    assert len(spawned) == 2  # One running report plus one unfinished Agent Task.
+    for expected in (4, 6, 8):
+        with backend.engine.begin() as conn:
+            conn.execute(agent_runs.update().where((agent_runs.c.status == 'running') |
+                         (agent_runs.c.run_type == 'scheduled')).values(status='succeeded'))
+        wall += timedelta(seconds=5)
+        await race(owner)
+        assert len(spawned) == expected
+    assert len({request.session_id for request in spawned}) == 8
 
 
 @pytest.mark.asyncio

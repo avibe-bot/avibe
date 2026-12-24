@@ -31,10 +31,14 @@ def recovery_load(engine: Engine, now: datetime, sessions: list[str]):
                 session_turns.c.session_id.in_(sessions[offset:offset + 200]), text("state in ('starting', 'active')"),
             )))
         r = agent_runs.c
-        rows = conn.execute(select(r.session_id, r.legacy_session_key, r.definition_id, r.metadata_json).where(
-            r.run_type == 'scheduled', r.status.in_(_status_query_values('queued') + _status_query_values('running')),
-            r.created_at > (now - timedelta(minutes=10)).isoformat(),
-        ))
+        slots = select(r.session_id, r.legacy_session_key, r.definition_id, r.metadata_json)
+        cutoff = (now - timedelta(minutes=10)).isoformat()
+        running = _status_query_values('running')
+        rows = conn.execute(slots.where(
+            r.run_type == 'scheduled', r.status.in_(_status_query_values('queued') + running), r.created_at > cutoff,
+        ).union_all(slots.where(
+            r.run_type == 'task_escalation', r.status.in_(running), r.started_at > cutoff,
+        )))
         owners = []
         for row in rows:
             meta = json_loads(row.metadata_json, {})

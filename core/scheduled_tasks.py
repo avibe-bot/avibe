@@ -2833,7 +2833,7 @@ class ScheduledTaskService:
                 session_key='', session_id=owner, agent_name=task.agent_name, session_policy='existing',
                 run_type='task_escalation', definition_id=task.id, source_kind='scheduler', parent_run_id=run_id,
                 prompt=self._escalation_prompt(task, run_id=run_id, error=error, exit_code=None, stdout=None, stderr=None),
-                metadata=dict(task.metadata or {}),
+                metadata={**(task.metadata or {}), 'scheduled_recovery': True},
             )
             miss['report'] = self.request_store.queued_run_payload(report)
         return miss
@@ -3128,7 +3128,13 @@ class ScheduledTaskService:
             claimable, identity = self._claim_activation(pending)
             if not claimable:
                 return True
-            request = await self._run_runtime_sync(self._commit_claim, pending, identity)
+            if self._recovery.missed_report(pending):
+                request = await self._recovery.claim_report(pending, identity)
+                if request is None:
+                    self._defer_failure_notice(pending.id)
+                    return True
+            else:
+                request = await self._run_runtime_sync(self._commit_claim, pending, identity)
             if request is None:
                 return True
             if registration is not None and (
@@ -3233,7 +3239,11 @@ class ScheduledTaskService:
                 continue
             if _clock_fire(pending) and await self._run_runtime_sync(self._hold_clock_fires, [pending]):
                 continue
-            request = self._claim_pending_request(pending)
+            if self._recovery.missed_report(pending):
+                claimable, identity = self._claim_activation(pending)
+                request = await self._recovery.claim_report(pending, identity) if claimable else None
+            else:
+                request = self._claim_pending_request(pending)
             if request is None:
                 continue
             self._spawn_execution(request, lock_key)
