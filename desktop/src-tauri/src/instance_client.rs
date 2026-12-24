@@ -432,6 +432,10 @@ struct NativeView {
     local_origin: Arc<Mutex<Option<LoopbackOrigin>>>,
     presentation: Mutex<Presentation>,
     windows: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes draining/retrying `views.retired` so a concurrent settler
+    /// cannot observe an empty vector while a retry is in flight.
+    /// Lock order: `windows` -> `retire_settle` -> `views`.
+    retire_settle: tokio::sync::Mutex<()>,
     navigation: Mutex<Option<Navigation>>,
     views: Arc<Mutex<Views>>,
 }
@@ -826,6 +830,7 @@ pub fn attach(
             locale: None,
         }),
         windows: Arc::new(tokio::sync::Mutex::new(())),
+        retire_settle: tokio::sync::Mutex::new(()),
         navigation: Mutex::new(None),
         views: Arc::new(Mutex::new(Views::default())),
     });
@@ -1123,10 +1128,7 @@ pub(crate) fn window_destroyed(app: &AppHandle) {
         // Existing escape/storage ownership persists the safe-local fallback.
         let _ = coordinator.return_local_if_current(owner, owner).await;
         let _windows = view.windows.lock().await;
-        let retired = std::mem::take(&mut view.views.lock().expect("views").retired);
-        for role in retired {
-            let _ = view.retire_runtime(role).await;
-        }
+        let _ = settle_retired_roles(&view.views, &view.retire_settle, |role| view.retire_runtime(role)).await;
     });
 }
 pub fn document_started(app: &AppHandle, window: u64, url: &Url) {
@@ -2946,6 +2948,43 @@ pub fn navigation(app: &AppHandle, label: &str, destination: &Url) -> Option<boo
     None
 }
 
+async fn retire_document_step(
+    role: &mut RuntimeDocument,
+    retire_view: impl std::future::Future<Output = Result<(), ClientError>>,
+    view_gone: impl FnOnce() -> bool,
+) -> Result<(), ClientError> {
+    let retired = retire_view.await;
+    let removed = if view_gone() {
+        crate::instance_store::remove_store_directory(&mut role.directory).map_err(failure)
+    } else {
+        Err(failure("retired view still registered"))
+    };
+    retired.and(removed)
+}
+
+async fn settle_retired_roles<F, Fut>(
+    views: &Mutex<Views>,
+    retire_settle: &tokio::sync::Mutex<()>,
+    mut retire_role: F,
+) -> Result<(), ClientError>
+where
+    F: FnMut(RuntimeDocument) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ClientError>>,
+{
+    let _settling = retire_settle.lock().await;
+    let roles = std::mem::take(&mut views.lock().expect("views").retired);
+    let mut failed = false;
+    for role in roles {
+        if retire_role(role).await.is_err() {
+            failed = true;
+        }
+    }
+    if failed {
+        return Err(ClientError::new("entry_retirement_failed"));
+    }
+    Ok(())
+}
+
 impl NativeView {
     /// The update popup's state: the bundled page in its own window, guarded to that document.
     fn popover_script(&self, receiver: &Url) -> String {
@@ -3292,39 +3331,31 @@ impl NativeView {
             .expect("presentation intent")
             .window;
         let destroyed = role.window != physical;
-        let retired = tokio::task::spawn_blocking(move || {
-            if destroyed {
-                return Ok(());
-            }
-            if let Some(view) = app.get_webview(&label) {
-                if disposable {
-                    crate::instance_store::retire(&view)
-                } else {
-                    crate::instance_store::destroy_completed(&view)
-                }
-            } else {
-                Ok(())
-            }
-        })
-        .await
-        .map_err(failure)
-        .and_then(|result| result.map_err(failure));
-        let removed = if destroyed || self.app.get_webview(&role.label).is_none() {
-            let removed = role.directory.as_ref().map_or(Ok(()), |directory| {
-                if directory.path().exists() {
-                    std::fs::remove_dir_all(directory.path()).map_err(failure)
-                } else {
-                    Ok(())
-                }
-            });
-            if removed.is_ok() {
-                role.directory.take();
-            }
-            removed
-        } else {
-            Err(failure("retired view still registered"))
-        };
-        let result = retired.and(removed);
+        let check_label = role.label.clone();
+        let result = retire_document_step(
+            &mut role,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    if destroyed {
+                        return Ok(());
+                    }
+                    if let Some(view) = app.get_webview(&label) {
+                        if disposable {
+                            crate::instance_store::retire(&view)
+                        } else {
+                            crate::instance_store::destroy_completed(&view)
+                        }
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(failure)
+                .and_then(|result| result.map_err(failure))
+            },
+            || destroyed || self.app.get_webview(&check_label).is_none(),
+        )
+        .await;
         if result.is_err() {
             self.views.lock().expect("views").retired.push(role);
         }
@@ -3589,9 +3620,7 @@ impl ClientView for NativeView {
         crate::show_entry::wake(&self.app);
     }
     async fn settle_retired(&self) -> Result<(), ClientError> {
-        if !self.views.lock().expect("views").retired.is_empty() {
-            return Err(ClientError::new("entry_retirement_failed"));
-        }
+        settle_retired_roles(&self.views, &self.retire_settle, |role| self.retire_runtime(role)).await?;
         crate::app_windows::settle_retired(&self.app)
             .await
             .map_err(|_| ClientError::new("entry_retirement_failed"))
@@ -3901,6 +3930,7 @@ impl ClientView for NativeView {
     }
     async fn signed_out(&self, epoch: Epoch, _: ClientTarget, cleanup_failed: bool) -> Result<(), ClientError> {
         let _windows = self.windows.lock().await;
+        let _settling = self.retire_settle.lock().await;
         let owner = epoch.value;
         // A newer escape may already have replaced every old role. Never erase
         // that successor while completing the earlier cleanup obligation.
@@ -5404,5 +5434,242 @@ mod tests {
         assert!(!compatible_asset(
             b"<meta name=\"avibe-desktop-client-version\" content=\"2\">"
         ));
+    }
+
+    fn disposable_role(label: &str, directory: Option<tempfile::TempDir>) -> RuntimeDocument {
+        RuntimeDocument {
+            label: label.into(),
+            window: 1,
+            destination: Url::parse("https://remote.example/").unwrap(),
+            disposable: true,
+            directory,
+            owner: 1,
+            document: 1,
+            started_url: None,
+        }
+    }
+
+    struct DirectoryLock {
+        #[cfg(unix)]
+        parent: std::path::PathBuf,
+        #[cfg(windows)]
+        _handle: std::fs::File,
+    }
+    impl DirectoryLock {
+        fn lock(parent: &std::path::Path, dir: &std::path::Path) -> Self {
+            std::fs::write(dir.join("profile.dat"), b"cookie").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+                Self {
+                    parent: parent.to_path_buf(),
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _ = parent;
+                let handle = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(dir.join("profile.dat"))
+                    .unwrap();
+                Self { _handle: handle }
+            }
+        }
+        fn unlock(self, dir: &std::path::Path) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.parent, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(windows)]
+            {
+                let _ = dir;
+                drop(self._handle);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_and_signout_retry_settle_after_erasure_timeout_and_fail_closed_while_view_or_dir_remains() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Instance switch: Attempt 1 times out during erasure, destroys the
+        // view, removes the directory, and pushes the role into `views.retired`.
+        // Attempt 2 via `settle_retired_roles` sees both gone and settles.
+        let switch_dir = tempfile::tempdir().unwrap();
+        let switch_path = switch_dir.path().to_path_buf();
+        let views = Mutex::new(Views::default());
+        let settle_lock = tokio::sync::Mutex::new(());
+        let view_present = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut role = disposable_role("switch-1", Some(switch_dir));
+        let first = retire_document_step(
+            &mut role,
+            async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                view_present.store(false, Ordering::SeqCst);
+                Err(failure("instance store erasure timed out"))
+            },
+            || !view_present.load(Ordering::SeqCst),
+        )
+        .await;
+        assert!(first.is_err());
+        assert!(!switch_path.exists());
+        assert!(role.directory.is_none());
+        views.lock().unwrap().retired.push(role);
+
+        let present_for_retry = view_present.clone();
+        let attempts_for_retry = attempts.clone();
+        let settled = settle_retired_roles(&views, &settle_lock, |mut role| {
+            let present = present_for_retry.clone();
+            let attempts = attempts_for_retry.clone();
+            let views_ref = &views;
+            async move {
+                let result = retire_document_step(
+                    &mut role,
+                    async {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        if present.load(Ordering::SeqCst) {
+                            Err(failure("instance store erasure timed out"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || !present.load(Ordering::SeqCst),
+                )
+                .await;
+                if result.is_err() {
+                    views_ref.lock().unwrap().retired.push(role);
+                }
+                result
+            }
+        })
+        .await;
+        assert!(settled.is_ok());
+        assert!(views.lock().unwrap().retired.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // 2. Sign-out retry: first erasure times out leaving the role in
+        // `views.retired`; a second Sign-out pass drains `views.retired` and
+        // settles once the view and directory are gone.
+        let signout_dir = tempfile::tempdir().unwrap();
+        let signout_path = signout_dir.path().to_path_buf();
+        let mut signout_role = disposable_role("signout-1", Some(signout_dir));
+        let signout_present = AtomicBool::new(true);
+        let first_signout = retire_document_step(
+            &mut signout_role,
+            async {
+                signout_present.store(false, Ordering::SeqCst);
+                Err(failure("instance store erasure timed out"))
+            },
+            || !signout_present.load(Ordering::SeqCst),
+        )
+        .await;
+        assert!(first_signout.is_err());
+        assert!(!signout_path.exists());
+        views.lock().unwrap().retired.push(signout_role);
+        let second_signout = settle_retired_roles(&views, &settle_lock, |mut role| {
+            let views_ref = &views;
+            async move {
+                let result = retire_document_step(&mut role, async { Ok(()) }, || true).await;
+                if result.is_err() {
+                    views_ref.lock().unwrap().retired.push(role);
+                }
+                result
+            }
+        })
+        .await;
+        assert!(second_signout.is_ok());
+        assert!(views.lock().unwrap().retired.is_empty());
+
+        // 3. Nothing is reported as erased while the view is still registered.
+        let live_dir = tempfile::tempdir().unwrap();
+        let live_path = live_dir.path().to_path_buf();
+        let mut live_role = disposable_role("still-live", Some(live_dir));
+        let still_live = retire_document_step(
+            &mut live_role,
+            async { Err(failure("instance store erasure timed out")) },
+            || false,
+        )
+        .await;
+        assert!(still_live.is_err());
+        assert!(live_path.exists());
+        assert!(live_role.directory.is_some());
+        views.lock().unwrap().retired.push(live_role);
+        let retry_still_live = settle_retired_roles(&views, &settle_lock, |mut role| {
+            let views_ref = &views;
+            async move {
+                let result = retire_document_step(
+                    &mut role,
+                    async { Err(failure("instance store erasure timed out")) },
+                    || false,
+                )
+                .await;
+                if result.is_err() {
+                    views_ref.lock().unwrap().retired.push(role);
+                }
+                result
+            }
+        })
+        .await;
+        assert!(retry_still_live.is_err());
+        assert_eq!(views.lock().unwrap().retired.len(), 1);
+        assert!(live_path.exists());
+        views.lock().unwrap().retired.clear();
+
+        // 4. A directory that cannot be removed goes on failing closed until it
+        // can actually be deleted from disk.
+        let parent = tempfile::tempdir().unwrap();
+        let locked_dir = tempfile::tempdir_in(parent.path()).unwrap();
+        let locked_path = locked_dir.path().to_path_buf();
+        let lock = DirectoryLock::lock(parent.path(), &locked_path);
+        let mut locked_role = disposable_role("locked-dir", Some(locked_dir));
+        let first_locked = retire_document_step(
+            &mut locked_role,
+            async { Err(failure("instance store erasure timed out")) },
+            || true,
+        )
+        .await;
+        assert!(first_locked.is_err());
+        assert!(locked_path.exists());
+        assert!(locked_role.directory.is_some());
+        views.lock().unwrap().retired.push(locked_role);
+
+        let retry_locked = settle_retired_roles(&views, &settle_lock, |mut role| {
+            let views_ref = &views;
+            async move {
+                let result = retire_document_step(&mut role, async { Ok(()) }, || true).await;
+                if result.is_err() {
+                    views_ref.lock().unwrap().retired.push(role);
+                }
+                result
+            }
+        })
+        .await;
+        assert!(retry_locked.is_err());
+        assert_eq!(views.lock().unwrap().retired.len(), 1);
+        assert!(locked_path.exists());
+
+        lock.unlock(&locked_path);
+        let retry_unlocked = settle_retired_roles(&views, &settle_lock, |mut role| {
+            let views_ref = &views;
+            async move {
+                let result = retire_document_step(&mut role, async { Ok(()) }, || true).await;
+                if result.is_err() {
+                    views_ref.lock().unwrap().retired.push(role);
+                }
+                result
+            }
+        })
+        .await;
+        assert!(retry_unlocked.is_ok());
+        assert!(views.lock().unwrap().retired.is_empty());
+        assert!(!locked_path.exists());
     }
 }

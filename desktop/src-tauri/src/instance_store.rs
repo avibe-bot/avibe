@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use avibe_runtime_host::instance_client::{protocol::ClientError, transport::Epoch};
 use tauri::{AppHandle, Manager, Webview};
 
-const ERASE_TIMEOUT: Duration = Duration::from_secs(10);
+// Native store erasure (WKWebsiteDataStore.removeDataOfTypes / WebView2
+// ClearBrowsingDataAll) coordinates across out-of-process browser storage
+// daemons and gets its own 30 s budget; destruction and UI barriers stay at 10 s.
+const ERASE_TIMEOUT: Duration = Duration::from_secs(30);
+const DESTROY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Project and verify the native cookie tuple before the destination can load.
 /// Wry's macOS adapter writes the string "FALSE" for Some(false); Foundation
@@ -87,7 +91,7 @@ fn erase_completed(window: &Webview) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn destroy_completed(window: &Webview) -> Result<(), String> {
+pub fn destroy_completed(window: &Webview) -> Result<(), String> {
     let label = window.label().to_owned();
     let app = window.app_handle().clone();
     // Hide before close so the child is no longer the visible layer owner
@@ -99,7 +103,7 @@ pub(crate) fn destroy_completed(window: &Webview) -> Result<(), String> {
     // single following main-thread turn establishes that the close handler
     // has run before the caller reveals or focuses another WebView.
     main_thread_barrier(&app, "instance window destruction completion timed out")?;
-    let deadline = Instant::now() + ERASE_TIMEOUT;
+    let deadline = Instant::now() + DESTROY_TIMEOUT;
     while app.get_webview(&label).is_some() {
         if Instant::now() >= deadline {
             return Err("instance window destruction timed out".into());
@@ -122,7 +126,7 @@ pub(crate) fn destroy_window_completed(window: &tauri::WebviewWindow) -> Result<
     // Destroy uses the runtime's window-event queue. A following main-thread
     // closure can run before Destroyed removes the manager entry, so observe
     // that terminal event too. This waits for one destruction, never retries it.
-    let deadline = Instant::now() + ERASE_TIMEOUT;
+    let deadline = Instant::now() + DESTROY_TIMEOUT;
     while app.get_window(label).is_some() || app.get_webview(label).is_some() {
         if Instant::now() >= deadline {
             return Err("app window destruction timed out".into());
@@ -139,8 +143,23 @@ fn main_thread_barrier(app: &AppHandle, timeout_error: &'static str) -> Result<(
     })
     .map_err(|_| "instance window main-thread completion unavailable".to_owned())?;
     receiver
-        .recv_timeout(ERASE_TIMEOUT)
+        .recv_timeout(DESTROY_TIMEOUT)
         .map_err(|_| timeout_error.to_owned())
+}
+
+/// Remove a disposable store's on-disk directory if present; fail closed on any
+/// error other than `NotFound` so retries never settle while files stay behind.
+pub(crate) fn remove_store_directory(directory: &mut Option<tempfile::TempDir>) -> Result<(), String> {
+    let Some(dir) = directory.as_ref() else {
+        return Ok(());
+    };
+    match std::fs::remove_dir_all(dir.path()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    directory.take();
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
