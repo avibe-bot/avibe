@@ -157,7 +157,10 @@ it('shows Avibe Desktop runtime unavailability and prevents enabling it', async 
   expect(screen.getByText(/Avibe Desktop is not running/)).toBeTruthy();
 });
 
-it('explains when the saved desktop setting cannot be verified', async () => {
+it.each([
+  ['en', 'Avibe could not verify the Computer Use state on this computer.'],
+  ['zh', 'Avibe 无法确认这台电脑上的电脑操作状态。'],
+] as const)('explains in %s when the saved desktop setting cannot be verified', async (lng, expected) => {
   apiFetch.mockImplementation(async (path: string) => {
     if (path === '/api/settings/computer-use/full-desktop') {
       return answer({
@@ -169,9 +172,11 @@ it('explains when the saved desktop setting cannot be verified', async () => {
     return answer({ enabled: false, supported: false });
   });
 
-  await page('en');
+  await page(lng);
 
-  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
+  const toggle = await screen.findByRole('switch');
   expect((toggle as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByText(/could not verify the Computer Use state/)).toBeTruthy();
+  const status = screen.getByRole('status');
+  expect(status.textContent).toBe(expected);
+  expect(status.textContent).not.toContain('Mac');
 });
