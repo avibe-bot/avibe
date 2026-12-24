@@ -46,7 +46,7 @@ _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
-NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
+NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "held"})
 _REFUSED = (
     "Not delivered: {to_addr} does not take it. The name may be wrong or closed, "
     "or its Avibe no longer lets this one in; which of these is not told."
@@ -58,7 +58,8 @@ _KEY_CHANGED = (
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
 OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
+    "accepted": "Left at avibe.bot for {to_addr}. `vibe mail list --sent` shows when its Avibe has taken it.",
+    "taken": "The Avibe of {to_addr} has taken the letter. Whether it was read is never told.",
     "refused": _REFUSED,
     "no_such_bot": _REFUSED,
     "unreadable": (
@@ -83,8 +84,8 @@ OUTCOME_SENTENCES: dict[str, str] = {
     "key_changed": _KEY_CHANGED,
     "held": _KEY_CHANGED,
     "blocked": "Not sent: your user has blocked {avibe} since its key changed.",
-    "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
-    "given_up": "Not sent: it could not go out within 24 hours.",
+    "waiting": "Not sent yet. Avibe keeps trying by itself for up to 14 days.",
+    "given_up": "Not sent: it could not go out within 14 days.",
     "withdrawn": (
         "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
         "It is not sent again by itself."

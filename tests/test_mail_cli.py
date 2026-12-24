@@ -331,7 +331,7 @@ class _FakeExchange:
 
 def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
     to_addr, stamp = "bob@other.avibe.email", "2026-12-23T00:00:00+00:00"
-    unsent = "Not sent yet. Avibe keeps trying by itself for 24 hours."
+    unsent = "Not sent yet. Avibe keeps trying by itself for up to 14 days."
     unconfirmed = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
     for attempted_at, want in ((None, unsent), (stamp, unconfirmed)):
         sent = {"ok": True, "outcome": "waiting", "to_addr": to_addr, "attempted_at": attempted_at}
@@ -350,10 +350,8 @@ def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
 
 def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, run, in_process_cli_control):
     expected = {
-        Outcome.ACCEPTED: (
-            "Accepted for bob@other. You are not told when it is collected or read; "
-            "`vibe mail list --sent` shows a failure once it is known."
-        ),
+        Outcome.ACCEPTED: "Left at avibe.bot for bob@other. `vibe mail list --sent` shows when its Avibe has taken it.",
+        Outcome.TAKEN: "The Avibe of bob@other has taken the letter. Whether it was read is never told.",
         Outcome.NO_SUCH_BOT: (
             "Not delivered: bob@other does not take it. "
             "The name may be wrong or closed, or its Avibe no longer lets this one in; which of these is not told."
@@ -384,8 +382,8 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
             "Your user has to remove it from the friends and add it again; then write again."
         ),
         Outcome.BLOCKED: "Not sent: your user has blocked other since its key changed.",
-        Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for 24 hours.",
-        Outcome.GIVEN_UP: "Not sent: it could not go out within 24 hours.",
+        Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for up to 14 days.",
+        Outcome.GIVEN_UP: "Not sent: it could not go out within 14 days.",
         Outcome.WITHDRAWN: (
             "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
             "It is not sent again by itself."
@@ -408,7 +406,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
     expected[Outcome.HELD] = expected[Outcome.KEY_CHANGED]  # Rows of an earlier version.
     assert set(expected) == set(Outcome)
 
-    non_errors = {Outcome.ACCEPTED, Outcome.WAITING, Outcome.HELD}
+    non_errors = {Outcome.ACCEPTED, Outcome.TAKEN, Outcome.WAITING, Outcome.HELD}
     for member in Outcome:
         want = expected[member]
         assert mail_cli.outcome_sentence(member.value, "bob@other.avibe.email") == want
@@ -496,14 +494,14 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     in_process_cli_control.mail_exchange = renamed_exchange
     replied_human = run("ses_alice", "reply", incoming_id, "--body", "answer", human=True)
     assert replied_human == (
-        "Accepted for bob@renamed. You are not told when it is collected or read; "
-        "`vibe mail list --sent` shows a failure once it is known.\nid: 01JREPLY000000000000000000\n"
+        "Left at avibe.bot for bob@renamed. "
+        "`vibe mail list --sent` shows when its Avibe has taken it.\nid: 01JREPLY000000000000000000\n"
     )
     replied = run("ses_alice", "reply", incoming_id, "--body", "answer")
     assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@renamed.avibe.email"
     assert replied["message"] == (
-        "Accepted for bob@renamed. You are not told when it is collected or read; "
-        "`vibe mail list --sent` shows a failure once it is known."
+        "Left at avibe.bot for bob@renamed. "
+        "`vibe mail list --sent` shows when its Avibe has taken it."
     )
     assert renamed_exchange.calls == [
         ("ses_alice", None, "Re: topic", "answer", incoming_id),
@@ -544,6 +542,7 @@ def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
     cases = [
         ("01JOUT01", "accepted", None, "accepted"),
         ("01JOUT02", "waiting", None, "waiting"),
+        ("01JOUT11", "taken", None, "taken"),
         ("01JOUT03", "held", None, "held"),
         ("01JOUT04", "failed", "no_such_bot", "no_such_bot"),
         ("01JOUT05", "failed", "expired", "expired"),
@@ -730,8 +729,8 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     homes.relay.devices["Three"] = homes.relay.registered["Three"] = "dev-three"
     reply_human = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "still you", human=True)
     want_renamed = (
-        "Accepted for alice@one-renamed. "
-        "You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known."
+        "Left at avibe.bot for alice@one-renamed. "
+        "`vibe mail list --sent` shows when its Avibe has taken it."
     )
     assert reply_human.startswith(want_renamed + "\nid: ")
     assert [row.to for row in homes.relay.rows.values()] == ["One"]
