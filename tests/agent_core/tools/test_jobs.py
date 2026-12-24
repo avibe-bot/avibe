@@ -68,9 +68,22 @@ def _wrapper_gone(job_dir):
 
 
 def _pid_written(path, timeout_s=10.0):
-    """The pid a command wrote to ``path``: waits until it is written, not only created (``echo $$ >``)."""
-    assert _wait_until(lambda: path.exists() and path.read_text().strip(), timeout_s=timeout_s)
-    return int(path.read_text())
+    """The pid a command wrote to ``path``: waits until a valid integer is written, not only created."""
+    parsed = None
+
+    def _ready():
+        nonlocal parsed
+        try:
+            text = path.read_text().strip()
+            if text:
+                parsed = int(text)
+                return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    assert _wait_until(_ready, timeout_s=timeout_s)
+    return parsed
 
 
 def _gone(pid):
@@ -277,7 +290,14 @@ async def test_output_on_disk_keeps_the_head_and_tail_of_a_long_command(tmp_path
 async def test_the_wrapper_enforces_the_deadline_while_no_host_runs(tmp_path):
     """J3: the host crashed right after the start; the deadline still ends the tree and is recorded."""
     host = LocalJobHost(str(tmp_path / "jobs"))
-    job_id = await _start(host, tmp_path, f"echo $$ > {tmp_path / 'sh.pid'}; sleep 30 & sleep 30", timeout_s=0.5)
+    sh_pid = tmp_path / "sh.pid"
+    sh_pid_tmp = tmp_path / "sh.pid.tmp"
+    job_id = await _start(
+        host,
+        tmp_path,
+        f"echo $$ > {sh_pid_tmp} && mv {sh_pid_tmp} {sh_pid}; sleep 30 & sleep 30",
+        timeout_s=0.5,
+    )
     del host  # nobody waits on the job from here on
 
     # Either the shell ran and the deadline stopped its tree, or (on a slow launch) the deadline passed

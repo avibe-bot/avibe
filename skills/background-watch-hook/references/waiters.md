@@ -79,7 +79,7 @@ Default behavior:
 - lets the agent inspect or stop the watch later
 - creates a follow-up Agent Run on event, once-Watch failure, or forever-Watch failure notice
 
-Use `--forever` when the same waiter should re-arm after each detected event instead of exiting after one follow-up.
+Use `--forever` to re-arm after each event until removed or retired via marked exit `65`.
 
 ## `vibe watch` Parameters To Remember
 
@@ -88,7 +88,7 @@ Use `--forever` when the same waiter should re-arm after each detected event ins
 - `--session-id`: only when the follow-up should continue a different explicit Agent Session
 - `--create-session --same-scope`: create a visible sibling Session for the follow-up instead of continuing this conversation
 - `--create-session --scope-id <scopes.id>`: create the follow-up Session in a specific existing scope
-- `--forever`: re-arm after each detected event
+- `--forever`: re-arm after each event until removed or retired via marked exit `65`
 - `--timeout`: per-cycle timeout
 - `--lifetime-timeout`: whole-watch lifetime cap, mainly for forever watches
 
@@ -103,24 +103,15 @@ Management commands:
 
 ## Waiter Contract
 
-Write waiters to follow this contract:
+Waiters signal via exit code, `stdout` (summary for the next turn), and `stderr` (logs and protocol markers):
 
 - `exit 0`: one new reportable event; summary on `stdout`
-- `exit 75` (or configured `--retry-exit-code`): still waiting; no turn, except one notice after 1h of healthy retries
-- `exit 64` + `avibe-watch: no-event` on `stderr`: quiet cycle, **no Agent Run**; retires `once` or re-arms `--forever`
-- `exit 124` (unconfigured) or other non-zero / launch / missing-cwd error: `once`/`job` Watches stop and notify; `--forever` command Watches retry with backoff (no stop code; see `SKILL.md`) and notify once at 3 consecutive failures until `0`, marked `64`, or a configured retry code (incl. `124`) resets the streak
+- `exit 75` (or `--retry-exit-code`): still waiting; no turn (one notice after 1h)
+- `exit 64` + stderr line `avibe-watch: no-event`: quiet cycle, **no Agent Run**; ends `once`, re-arms `--forever`
+- `exit 65` + stderr line `avibe-watch: done`: ends a `--forever` command Watch cleanly (`AVIBE_WATCH_DONE_EXIT_CODE=65` is set in its env); nonblank `stdout` queues the last report, empty `stdout` retires silently
+- `exit 124` (unconfigured) or other non-zero / launch / missing-cwd error: `once`/job Watches stop and notify; `--forever` command Watches retry with backoff and notify once at 3 consecutive failures until `0`, marked `64`, or a retry code (incl. `124`) resets the streak
 
-Exit `64` saves turns when an outcome is uninteresting (e.g., filtered chatter):
-a `once` watch retires as completed rather than failed, and `stderr` is logged
-beside the watch id. The marker is mandatory because `64` is also BSD `EX_USAGE`:
-a bare `64` is an error (stops `once`, or backs off toward the 3-failure notice in
-`--forever`), never a quiet cycle. Bundled waiters emit it via
-`_github_wait_common.no_event("<summary>")`.
-
-Keep the output split clean:
-
-- `stdout`: final summary for the next turn
-- `stderr`: polling logs and diagnostics
+Markers are required because `64` (`EX_USAGE`) and `65` (`EX_DATAERR`) are ordinary BSD error codes: bare `64`/`65` fail, and `65` only retires `--forever` command Watches. In a custom `--forever` waiter, emit the final report and retire directly (`echo "PR merged"; echo 'avibe-watch: done' >&2; exit 65`); piping the waiter through another command can lose exit `65`, and redirecting stderr to stdout hides the marker. Bundled waiters emit `64` via `_github_wait_common.no_event("<summary>")`.
 
 ## Generic Examples
 
@@ -180,24 +171,15 @@ For `vibe watch add`:
 - `--timeout` is the waiter timeout for one cycle
 - default is `21600` seconds
 - `0` means no per-cycle timeout
-- `--forever` means re-arm after each detected event
+- `--forever` re-arms after each event until removed, expired, or retired with marked exit `65`
 - an allowed `--retry-exit-code` keeps either mode waiting; a once Watch stops after its first event
-- `--lifetime-timeout` limits the whole long-running watch; default is `0` meaning run until killed
+- `--lifetime-timeout` limits the whole long-running watch; default is `0` (no lifetime cap)
 
-This separation matters: a once Watch may now have several retry cycles, and a forever
-Watch can still use a bounded timeout for each cycle.
+This separation matters: a once Watch may have retry cycles, and a forever Watch can still cap each cycle.
 
-Exit `0` means one new reportable event, never merely that a condition remains true.
-For a persistent level, return an allowed retry code (default `75`) until a new edge is
-observed. Exit `64` plus `avibe-watch: no-event` on stderr is a completed cycle with
-nothing worth reporting. A forever waiter must keep a durable cursor, state transition,
-or domain cooldown so it cannot emit the same level repeatedly.
+Exit `0` means one new reportable event, never a persistent level (return a retry code like `75` until a new edge). Exit `64` + `avibe-watch: no-event` on stderr is a quiet cycle; exit `65` + `avibe-watch: done` ends a `--forever` Watch (with optional final report on stdout). A forever waiter must keep a durable cursor, state transition, or cooldown so it never repeats the same level.
 
-Avibe admits only one queued/running follow-up per Watch. A forever Watch re-arms after
-that Agent Run settles and a five-second safety delay. If the waiter still produces six
-successful events within 60 seconds, Avibe pauses the Watch and sends the target Agent
-one repair message containing the bounded latest waiter output. The Agent should inspect
-and fix the waiter, and resume only after verifying an unambiguous, reversible fix.
+Avibe admits one active follow-up per Watch and re-arms a forever Watch 5s after that Run settles unless retired with marked exit `65`. Six events within 60s pause the Watch and send one repair message; resume only after fixing the waiter.
 
 ## Bundled Waiter Example
 
@@ -221,17 +203,14 @@ Bundled GitHub waiters classify temporary network failures and GitHub
 `408/429/5xx` responses as retryable. The one-shot PR and Actions waiters retry
 those failures inside the same process so the managed watch stays alive. A
 cycle-oriented waiter may use exit code `75` only when its supervisor explicitly
-opts into retrying that code. Exit code `64` with the
-`avibe-watch: no-event` marker means a cycle finished with nothing worth an Agent
-turn.
+opts into retrying that code. Exit code `64` + `avibe-watch: no-event` means a quiet cycle; exit `65` + `avibe-watch: done` retires a `--forever` Watch.
 
 **A waiter detects reportable change; the follow-up Agent Run makes the decision.**
-Do not turn the waiter into a merge authorizer. `--coalesce-success` is a narrow
-notification policy for recognized success shapes, not a generic readiness gate:
-known half-successes stay quiet, but findings, errors, unfamiliar review payloads,
-and head/lifecycle/thread changes still reach the Agent. The Agent must fetch live
-state and apply the repository's exact-head review, complete CI, and thread gates.
-A summary's "Completed" row or a `Reviewed commit` line alone is not a clean pass.
+`--coalesce-success` defers known half-successes, while findings, errors, unfamiliar
+reviews, and lifecycle or new/reopened thread changes still reach the Agent (paired
+with `--actionable-only`, pushes and unresolved→resolved threads stay quiet;
+`--notify-head` brings back pushes only). The Agent fetches live state and applies exact-head review,
+CI, and thread gates; a "Completed" row or `Reviewed commit` line alone is not a pass.
 
 Both Actions waiters accept an exact workflow name or `--workflow id:<workflow-id>`.
 Names resolve against the repository's Actions workflow list, not the run's
@@ -327,13 +306,15 @@ failed rerun remains visible. Set the forever Watch's `--timeout 0`: the default
 21600-second per-cycle timeout exits `124` after six quiet hours, which counts as a
 failure toward backoff and the 3-failure notice instead of waiting quietly.
 
-The reporting mode is part of cursor ownership. Enable it on a new, pre-action
-seed and Watch with the same arguments; do not append it to an armed activity-mode
-Watch, replace its cursor, or reseed between rounds. Existing Watches and installed
-Skill snapshots retain their configured behavior until deliberately rolled out.
-Malformed deferred notification history is a waiter failure, not permission to
-silently discard evidence or reseed. The supervisor reports that failure; Avibe
-service startup is unaffected.
+With `--coalesce-success --actionable-only`, pushes and unresolved→resolved
+threads advance the baseline silently; a merge reports once and retires (`65`),
+an unmerged close reports first and retires once the next quiet poll confirms
+closure, and an unclaimed open head wakes once after 45 minutes if no check or
+review starts (or no Codex review on a PR Codex has reviewed). Followers waiting
+on another writer's push pass `--notify-head` on **both** `--seed-state` and the
+armed waiter (`--coalesce-success --actionable-only --notify-head`): if their
+reporting flags differ, the Watch refuses the state file and exits `1`. Do not change them on an armed Watch or reseed between rounds;
+malformed deferred history fails rather than discarding evidence.
 
 The durable Actions snapshot is the notification baseline, not the latest poll.
 Missing runs, nonterminal responses, and older rerun attempts do not erase a
@@ -437,24 +418,22 @@ is everything the review loop needs to make progress or close out.
 
 Narrow it further with `--ignore-author <login>` and `--ignore-comment-pattern <regex>`
 (both repeatable). Filtered items still advance the cursors, so they are examined
-once and never re-reported. These filters suppress review/comment payloads, not
-review-thread status. A thread becoming unresolved or resolved remains an
-independent wake signal because thread state is a separate mutable resource and
-may later be changed by a different actor.
+once and never re-reported. These filters suppress review/comment payloads, not review-thread status. A new
+or reopened unresolved thread remains an independent wake signal (unresolved→resolved
+also wakes unless paired with `--coalesce-success --actionable-only`).
 
 A review can stall after Codex picks it up: its summary keeps saying "running"
 and GitHub emits nothing more, so a loop waiting for the verdict would stay silent.
 `wait_pr.py --pr` therefore reports `Codex review stalled` when the summary of an
 open, ready PR has shown the current head's review running for
 `--review-stall-minutes` (default 30; `0` disables) with no Codex answer naming
-that head since (a review of its commit, or a verdict comment for it). The clock
-starts at the latest of the summary's last update, a standalone `@codex review`
-request, and when the watch saw the head become reviewable (pushed, reopened, or
-marked ready). A re-request therefore restarts it, and one left unanswered is
-reported a window later. A head Codex never started on stays the post-push pickup
-check of `pr-delivery-loop`. The report rides the
-same staged delivery as any other event. Only a non-default window is part of the
-watch identity, so existing state files keep working.
+that head since. The clock starts at the latest of the summary's last update, a
+standalone `@codex review` request, and when the watch saw the head become
+reviewable (pushed, reopened, or marked ready), so a re-request restarts it. A
+head Codex never started on is not a stall; in quiet `--coalesce-success
+--actionable-only` mode, a separate 45-minute notice wakes once per SHA if no
+check or review starts (or no Codex review where Codex wrote before). Only a
+non-default stall window enters cursor identity.
 
 `--settle <seconds>` is worth setting on any review loop. A bot review arrives as a
 burst of inline comments plus an envelope, so the poll that happens to catch the
@@ -523,34 +502,18 @@ state file with cursors but no complete snapshot is rejected until it is deliber
 caught up or reseeded, rather than silently absorbing mutable changes.
 The login is reused only while the token still fingerprints to the account it was
 resolved for. Explicit cursor flags still request a replay from that cursor, while
-the complete PR collections remain the source of truth for edits and removals. The
-state also records the last observed PR head, review/comment fingerprints, and every
-review-thread resolution state, so a pushed head, edited object, deletion, or thread
-transition is activity even when no new numeric ID exists. Cursors that cover a reported event are not committed by the
-cycle that reports it. A waiter cannot observe its own delivery — `vibe watch` reads
-its stdout only after the process exits — so those cursors are staged under `pending`
-while the committed ones stay before the event, together with the rendered report
-and the value of
-`AVIBE_WATCH_LAST_DELIVERY` the cycle started from. That variable is when this watch
-last had a report durably queued, stamped in the same transaction as the follow-up, so
-any later cycle that reads a *different* value knows the report was delivered and
-promotes the staged cursors. An unchanged value means it may never have been queued,
-so they are dropped and the event is reported again: at-least-once, costing one
-repeated Agent turn instead of losing the activity for good. Comparing a durable stamp
-rather than consuming a one-shot acknowledgement is what makes this correct across a
-service restart, and for a `once` watch, whose one report is followed by no cycle at
-all until the user resumes it. A manual run has no supervisor, and there printing *is*
-the delivery, so it commits straight after reporting. Progress made by filtering — new
-activity that was deliberately not reported — commits immediately either way, since
-there is no delivery to wait for. Three state-file errors abort the waiter rather than warning —
-a path that cannot be written to (checked before the first poll), a path already owned
-by another watch, and an existing file whose cursors cannot be read — each exiting `1`
-(stopping a `once` watch, or retrying with backoff in `--forever`) rather than polling
-without the cursors it was asked to keep or clobbering another watch's. A corrupt or unrecognised state file is left
-exactly as found: re-baselining from the current PR would skip everything that
-arrived after the cursor it did hold and then overwrite the only evidence of how far
-the watch had got. An empty file is the one exception, since it is a claim caught
-between its exclusive create and its first write and never held a cursor at all.
+the complete PR collections remain the source of truth for edits and removals. The state also records the PR head, review/comment fingerprints, and thread
+states, so edits, deletions, and (outside quiet `--coalesce-success
+--actionable-only`) pushes or resolutions are activity without a new numeric ID.
+Cursors covering a reported event are staged under `pending` together with the
+rendered report and the cycle's `AVIBE_WATCH_LAST_DELIVERY` stamp. That stamp
+advances in the same transaction as the follow-up (and retirement on exit `65`),
+so a later cycle reading a new value promotes the staged cursors, while an
+unchanged value replays the staged report and its terminal exit — at-least-once
+across restarts and for `once` watches. A manual run commits immediately; filtered
+progress with nothing to report also commits immediately. Three state-file errors
+abort with exit `1`: unwritable path, another watch's owner, or unreadable cursors
+(left untouched for repair; an empty file is a newly claimed placeholder).
 
 Ownership is claimed, not assumed. A missing state file is created before the first
 poll holding nothing but the identity it belongs to, so two watches started together
@@ -558,10 +521,10 @@ cannot both see an unowned path; the one that loses that exclusive create reads 
 winner's claim and stops. Ownership is re-checked before every replacement as well,
 because the loser of a microsecond-wide race has already passed the startup check.
 Identity is the repo, the PR, and the options that decide what the watch reports
-(`--actionable-only`, `--coalesce-success`, `--ignore-author`, `--ignore-comment-pattern`,
-`--include-self-comments`, `--new-prs`) — two watches on the same PR that report
-different things cannot share cursors either, because the filtered one advances past
-events the other never reported. Pacing options such as `--interval` and `--settle`
+(`--actionable-only`, `--coalesce-success`, `--notify-head` in combined quiet mode,
+`--ignore-author`, `--ignore-comment-pattern`, `--include-self-comments`, `--new-prs`,
+`--workflow`, `--branch`, `--success-conclusion`, `--max-pages`, a non-default
+`--review-stall-minutes`); pass the same ones to `--seed-state` and the armed waiter. Pacing options such as `--interval` and `--settle`
 are not part of it. When `vibe watch` runs the cycle it also names the watch in
 `AVIBE_WATCH_ID`, and the waiter records it as the owner, so even two watches
 configured identically down to the last filter are kept apart; a manual run has no
@@ -598,8 +561,9 @@ GitHub-specific notes:
   and a reaction's stricter epoch qualification — remains the follow-up Agent's
   responsibility, not a merge decision encoded in the waiter
 - PR activity also includes lifecycle changes on the PR itself, for example draft/ready, closed, reopened, or merged transitions
-- a changed PR head is reported as activity so a new push cannot leave the review
-  loop asleep
+- a changed PR head wakes by default; in `--coalesce-success --actionable-only`,
+  pushes stay quiet (with a 45-minute unclaimed-head notice) unless `--notify-head`
+  is passed on both `--seed-state` and the armed waiter
 - self-authored comments are ignored by default when the current authenticated GitHub user can be resolved; pass `--include-self-comments` to keep them
 - authentication is preferred; unauthenticated polling is slower and more fragile
 - a waiter that finds no GitHub token on macOS may be running in an Avibe outside the user's desktop session, where the GitHub CLI's Keychain token is out of reach; check `vibe doctor` for a login-session warning before asking anyone to run `gh auth login`

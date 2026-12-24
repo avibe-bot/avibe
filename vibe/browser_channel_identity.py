@@ -21,6 +21,7 @@ from config.paths import get_state_dir
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
+from storage import device_channel_registry
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from vibe import browser_channel_custody as custody
@@ -217,17 +218,19 @@ def load_registered_browser_identity() -> RegisteredBrowserIdentity:
 
 
 def register_browser_identity(
-    *, loopback_port: int | None = None, lan_candidates: list[LanCandidate] | None = None,
+    *, generation: str | bool | None, loopback_port: int | None = None,
+    lan_candidates: list[LanCandidate] | None = None,
 ) -> RegisteredBrowserIdentity:
     """Serialize both publisher entry points without holding the config lock over the PUT."""
-    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not generation:
         raise MobileError("not_found", 404)
+    decision = device_channel_release.capture_browser_decision(generation=generation)
     lock = MigrationFileLock(get_state_dir() / "browser-channel-registration.lock", timeout_seconds=10)
     try:
         if lan_candidates is not None:
             _validate_lan_candidates(lan_candidates)
         with lock:
-            return _register_browser_identity(loopback_port, lan_candidates)
+            return _register_browser_identity(loopback_port, lan_candidates, decision=decision, generation=generation)
     except (OSError, ValueError, RuntimeError, MigrationLockTimeout):
         raise _state_unavailable() from None
 
@@ -249,36 +252,57 @@ def _validate_lan_candidates(candidates: list[LanCandidate]) -> None:
 
 
 def _register_browser_identity(
-    loopback_port: int | None, lan_candidates: list[LanCandidate] | None,
+    loopback_port: int | None, lan_candidates: list[LanCandidate] | None, *, decision, generation,
 ) -> RegisteredBrowserIdentity:
     from vibe.remote_access import BackendRequestError, _device_json_request
 
-    def require_current_scope():
+    scope = decision.scope if decision is not None else None
+
+    def require_current_scope(*, db=None):
+        if db is None:
+            device_channel_release.require_browser_account_channel(generation=generation)
+        else:
+            device_channel_release.check_browser_writer(db, decision, scope=scope)
         try:
-            if _scope(V2Config.load()) == expected:
+            if _scope(V2Config.load(recover=False), db=db) == expected:
                 return
         except (OSError, ValueError, RuntimeError):
             pass
         raise _state_unavailable() from None
 
-    def compare_and_clear():
+    def compare_and_clear(db):
+        # A definitive registrar conflict still invalidates the exact receipt
+        # during a temporary pause, but cannot clear a different generation or
+        # a retired pairing. The current file and the decision must both match.
+        from storage import browser_channel_lifecycle as lifecycle
+        from vibe.remote_access import device_binding
+
+        device_channel_release.check_browser_writer(db, decision, scope=scope, live=False)
+        current = V2Config.load(recover=False)
+        cloud = current.remote_access.vibe_cloud
+        pinned = (pairing_epoch(current), cloud.public_url, cloud.issuer, cloud.jwks_uri, cloud.instance_kind)
+        if (current.load_warnings or pinned != expected or device_binding(current) != device_binding(config)
+                or lifecycle.read(db) != decision
+                or _pairing_retired(binding=device_binding(current), epoch=pinned[0], db=db)):
+            return
         if _read_key() == snapshot and "receipt_id" in active:
             _write_key({name: active[name] for name in ("pairing_epoch", "public_key", "sealed_key")})
 
-    with config_file_lock():
-        config = V2Config.load()
-        expected = _scope(config)
+    with config_file_lock(), device_channel_registry.settings_writer() as db:
+        device_channel_release.check_browser_writer(db, decision, scope=scope)
+        config = V2Config.load(recover=False)
+        expected = _scope(config, db=db)
         epoch = expected[0]
         state = _read_key()
         active = state["active"] if state else None
         if active is not None and active["pairing_epoch"] != epoch:
-            if not _pairing_retired(epoch=active["pairing_epoch"]):
+            if not _pairing_retired(epoch=active["pairing_epoch"], db=db):
                 raise _state_unavailable()
             active = None
     if active is None:
         key = custody.provision(_helper(config), epoch)
-        with config_file_lock():
-            require_current_scope()
+        with config_file_lock(), device_channel_registry.settings_writer() as db:
+            require_current_scope(db=db)
             if _read_key() != state:
                 raise _state_unavailable()
             active = {"pairing_epoch": epoch, "public_key": key.public_key, "sealed_key": key.sealed_key}
@@ -291,25 +315,26 @@ def _register_browser_identity(
         fields["loopback_port"] = loopback_port
     if lan_candidates is not None:
         fields["lan_candidates"] = lan_candidates
+    require_current_scope()
     try:
         receipt = _device_json_request(config, "PUT", "browser-channel-key", fields, timeout=5.0)
     except BackendRequestError as error:
         if error.status == 409:
-            with config_file_lock():
-                compare_and_clear()
+            with config_file_lock(), device_channel_registry.settings_writer() as db:
+                compare_and_clear(db)
         raise _state_unavailable() from None
     binding_id = _binding_id(receipt.get("binding_id"))
     if type(receipt.get("key_version")) is not int or receipt["key_version"] != _KEY_VERSION:
         raise _state_unavailable()
-    with config_file_lock():
-        if _read_key() != snapshot:
-            raise _state_unavailable()
+    with config_file_lock(), device_channel_registry.settings_writer() as db:
         try:
-            require_current_scope()
+            require_current_scope(db=db)
         except MobileError:
             if active.get("binding_id") != binding_id:
-                compare_and_clear()
+                compare_and_clear(db)
             raise
+        if _read_key() != snapshot:
+            raise _state_unavailable()
         if active.get("binding_id") == binding_id and active.get("scope") == list(expected):
             receipt_id = active["receipt_id"]
         else:

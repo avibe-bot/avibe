@@ -39,7 +39,7 @@ import { canMarkConversationRead, usePageActive, usePagePresented } from '../../
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
-import { needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
+import { isRetryInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
 import { RestorePointsPanel } from './RestorePointsPanel';
@@ -1463,11 +1463,26 @@ export const ChatPage: React.FC = () => {
   // before a render is in what that render shows unless it was dropped.
   const liveMessageIdsRef = useRef(new Set<string>());
   const isLiveMessage = useCallback((id: string) => liveMessageIdsRef.current.has(id), []);
+  // Revisions raised by a LIVE `message.updated` SSE event (never reads/bootstrap/catch-up).
+  // Cleared in `useLayoutEffect` below, which runs right after Transcript's `afterCommit`.
+  const liveRevisionsRef = useRef(new Map<string, number>());
+  const isLiveRevision = useCallback(
+    (id: string, revision: number) => liveRevisionsRef.current.get(id) === revision,
+    [],
+  );
+  const getPendingLiveRevisions = useCallback(
+    (): ReadonlyMap<string, number> => liveRevisionsRef.current,
+    [],
+  );
   useLayoutEffect(() => {
     const live = liveMessageIdsRef.current;
-    if (live.size === 0) return;
-    const shown = new Set(transcriptRows.map((row) => row.id));
-    for (const id of live) if (!shown.has(id)) live.delete(id);
+    if (live.size > 0) {
+      const shown = new Set(transcriptRows.map((row) => row.id));
+      for (const id of live) if (!shown.has(id)) live.delete(id);
+    }
+    if (liveRevisionsRef.current.size > 0) {
+      liveRevisionsRef.current.clear();
+    }
   }, [transcriptRows]);
   const appendMessage = useCallback((msg: WorkbenchMessage) => {
     liveMessageIdsRef.current.add(msg.id);
@@ -2611,6 +2626,7 @@ export const ChatPage: React.FC = () => {
     liveRowRouteRef.current = null;
     setSessionCanChat(false);
     liveMessageIdsRef.current = new Set();
+    liveRevisionsRef.current.clear();
     pendingUnheldRevisionsRef.current.clear();
     setMessages([]);
     setHydratedTranscriptSessionId(null);
@@ -2737,23 +2753,21 @@ export const ChatPage: React.FC = () => {
         } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
-          if (
-            nextRev !== null &&
-            nextRev > 1 &&
-            msg.withdrawn !== true &&
-            (heldRev === null || nextRev > heldRev)
-          ) {
-            const scroller = transcriptScrollRef.current;
-            const rowEl =
-              cb.chatSurfaceVisible && scroller
-                ? scroller.querySelector(`[data-message-id="${CSS.escape(msg.id)}"]`)
-                : null;
-            // Withdrawn rows render head-only with no bubble; fall back to the
-            // row itself so a restore after withdrawal counts as watched.
-            const target = rowEl?.querySelector('[data-message-bubble]') ?? rowEl;
-            if (isElementPartlyInScrollViewport(target, scroller)) {
-              if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
-                scheduleSeenRevisionsFlushRef.current();
+          if (nextRev !== null && nextRev > 1 && (heldRev === null || nextRev > heldRev)) {
+            liveRevisionsRef.current.set(msg.id, nextRev);
+            if (msg.withdrawn !== true) {
+              const scroller = transcriptScrollRef.current;
+              const rowEl =
+                cb.chatSurfaceVisible && scroller
+                  ? scroller.querySelector(`[data-message-id="${CSS.escape(msg.id)}"]`)
+                  : null;
+              // Withdrawn rows render head-only with no bubble; fall back to the
+              // row itself so a restore after withdrawal counts as watched.
+              const target = rowEl?.querySelector('[data-message-bubble]') ?? rowEl;
+              if (isElementPartlyInScrollViewport(target, scroller)) {
+                if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
+                  scheduleSeenRevisionsFlushRef.current();
+                }
               }
             }
           }
@@ -4507,10 +4521,14 @@ export const ChatPage: React.FC = () => {
   }, [setSearchParams]);
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
   // what the user sent, and anything else, stays in the strip. Only the rows drawn
-  // change: Send now still acts on the real queue head.
+  // change: Send now still acts on the real queue head, and a hidden row that is held
+  // still makes the strip say why (QueueStrip).
   const shownQueueRows = useMemo(() => {
     if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
-    const strip = stripRows.filter((row) => !isSendingRow(row));
+    // A Retry input stays out of the strip unless it is held, when it carries the hold's reason.
+    const strip = stripRows.filter(
+      (row) => !isSendingRow(row) && !(isRetryInput(row) && row.requires_explicit_retry !== true),
+    );
     const visible = details.harnessMessages
       ? strip
       : strip.filter((row) => chatRowKind(row).kind !== 'harness');
@@ -4981,6 +4999,8 @@ export const ChatPage: React.FC = () => {
           findOverlay={transcriptFindOverlay}
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
+          isLiveRevision={isLiveRevision}
+          getPendingLiveRevisions={getPendingLiveRevisions}
           skeleton={Boolean(chatSnapshotView?.partial)}
           pendingIds={pendingRowIds}
           sentRowFollow={sentRowFollow}

@@ -29,7 +29,7 @@ from core.agent_core.messages import TextBlock
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, prompt_module
 from modules.agents.vibey import instructions
-from modules.agents.vibey.prompt import coding_prompt, preamble, system_prompt
+from modules.agents.vibey.prompt import coding_prompt, preamble, split_avibe_blocks, system_prompt
 
 logger = logging.getLogger(__name__)
 DEADLINE_S = 30 * 60
@@ -87,7 +87,7 @@ OPTIONAL_MODULES = frozenset({
     "mcp-capabilities-prompt", "mcp-pagination-prompt",
 })
 # The pending notice's names: every component it can list (tier 2 or 3, or an optional module coming or going) is a
-# path or one of these, and the instructions rule (``prompt.INSTRUCTIONS_RULE``) says how to read each one.
+# path or one of these, and the on-demand reload hint (``prompt.INSTRUCTIONS_RELOAD_HINT``) says how to read each one.
 CATALOG_NAMES = {
     "harness-agents-prompt": "agents",
     "projects-prompt": "projects",
@@ -306,22 +306,37 @@ def candidate_prefix(
     rendered: dict[str, str] = {}
     context = instructions.project_context(files, components=rendered)
     names = [tool.spec.name for tool in tools]
-    system = system_prompt(names, join_prompt_blocks(blocks), builtin_agent=builtin_agent, rg=rg, project_context=context)
+    leading_blocks, trailing_blocks = split_avibe_blocks(blocks)
+    system = system_prompt(
+        names,
+        join_prompt_blocks(trailing_blocks),
+        builtin_agent=builtin_agent,
+        rg=rg,
+        project_context=context,
+        leading_sections=join_prompt_blocks(leading_blocks),
+    )
     hosted_names = endpoint.hosted_tools
     specs = tuple(tool.spec for tool in tools)
     hosted = hosted_declarations(endpoint)
     components = [
         Component("agent-identity", preamble(builtin_agent)),
         Component("coding-rules", coding_prompt(names, builtin_agent=False, rg=False)),
-        Component("prefix-contract", system_prompt((), "<modules>", builtin_agent=False, rg=False, project_context="<instructions>")),
+        Component(
+            "prefix-contract",
+            system_prompt(
+                (), "<modules>", builtin_agent=False, rg=False,
+                project_context="<instructions>", leading_sections="<leading>",
+            ),
+        ),
         Component("tool-environment", str(rg)),
         Component("instruction-contract", "\n".join((instructions.HEADER, instructions.PRECEDENCE, instructions.SUBTREE,
                                                        instructions.TRUNCATED, instructions.NOT_LOADED,
                                                        str(instructions.LIMIT), str(instructions.OMITTED_ROOM)))),
         Component("local-tools", json.dumps([asdict(tool) for tool in specs if tool.name not in hosted_names])),
         Component("hosted-tools", json.dumps([hosted, [asdict(tool) for tool in specs if tool.name in hosted_names]])),
+        *(Component(block.module_id, block.text, contract_revision=revision(prompt_module(block.module_id).source())) for block in leading_blocks),
         *(Component("file:" + file.path, rendered.get(file.path, ""), file.path, file.is_global, file.source_revision) for file in files),
-        *(Component(block.module_id, block.text, contract_revision=revision(prompt_module(block.module_id).source())) for block in blocks),
+        *(Component(block.module_id, block.text, contract_revision=revision(prompt_module(block.module_id).source())) for block in trailing_blocks),
     ]
     return Prefix(system, tuple(components), specs, hosted, catalog)
 

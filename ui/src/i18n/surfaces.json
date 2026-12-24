@@ -1379,6 +1379,7 @@
     "update.status.downloading",
     "update.status.downloadingProgress",
     "update.status.installing",
+    "update.status.installingSlow",
     "update.status.restarting",
     "update.status.restartingHost",
     "update.status.restartBlocked",
