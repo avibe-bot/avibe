@@ -202,7 +202,9 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     assert call("GET", ROOT).get_json()["bots"] == [{"bot": "main", "open": False, "names": []}]
     assert call("GET", ROOT + "/suggest?bot=main").get_json()["name"] != "main"
     events = []
-    monkeypatch.setattr(mailboxes.broker, "publish", lambda *args: events.append(args))
+    from core.runtime_work import RuntimeWorkLane, _EVENT_LANES
+    from vibe import internal_client
+    monkeypatch.setattr(internal_client, "publish_event_sync", lambda topic, data, **kw: events.append((topic, data)))
 
     def post(action, status=200, **kwargs):
         response = call("POST", ROOT + "/" + action, payload={"bot": "main", **kwargs})
@@ -212,7 +214,9 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
 
     assert post("open", 409)["error"] == "changed"
     post("open", name="desk", note="first")
-    assert events == [("mail.mailboxes.updated", {})]
+    (topic, data), = events
+    assert topic == "mail.mailboxes.updated" and set(data) == {"_event_id"}
+    assert _EVENT_LANES[topic] == (RuntimeWorkLane.MAIL_EXCHANGE,)
     assert post("close", 409, name="desk")["error"] == "last_name"
     post("add", name="second")
     post("change", 409, name="second", new_name="desk", writes_from=True)

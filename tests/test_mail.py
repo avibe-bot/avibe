@@ -146,7 +146,7 @@ def test_refuse_malformed_and_remote_addresses(text, code):
         Address.parse(text)
 
 
-def test_only_open_names_enable_mail_but_old_reads_survive_close(store):
+def test_only_open_names_enable_mail_but_old_reads_survive_close(store, monkeypatch):
     letter = store.create("ses_alice", "bob", "", "body")
     with store.engine.begin() as conn:
         conn.execute(state_meta.insert().values(key="experimental.mailbox", value_json='{"enabled":true}', updated_at="t"))
@@ -160,6 +160,12 @@ def test_only_open_names_enable_mail_but_old_reads_survive_close(store):
     assert store.list_for("bob")[0].id == letter.id
     assert store.read("bob", [letter.id], "ses_bob")[0].body == "body"
     assert store.list_for("alice", sent=True)[0].id == letter.id
+    assert store.caller("", owner=True, history=True) == ""
+    assert store.log()[0].id == letter.id
+    _at(monkeypatch, days=2)
+    assert store.purge(1) == 1
+    with store.engine.begin() as conn:
+        conn.execute(state_meta.delete().filter_by(key="letters.preview"))
     sql = []
     event.listen(store.engine, "before_cursor_execute", lambda c, cur, stmt, *rest: sql.append(stmt))
     for call in (lambda: store.create("", "bob", "", ""), store.log, lambda: store.purge(1),

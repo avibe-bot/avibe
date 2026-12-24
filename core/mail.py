@@ -488,7 +488,7 @@ class MailStore:
                 raise
 
     def log(self, *, bot: str | None = None, limit: int = 50, full: bool = False) -> list[Envelope]:
-        with self._connection() as conn:
+        with self._connection(history=True) as conn:
             query = _envelopes(full=full)
             if bot is not None:
                 # Only local ends participate. This also keeps the two index walks disjoint.
@@ -497,7 +497,7 @@ class MailStore:
             return _history(conn, query, full=full)
 
     def purge(self, older_than_days: int) -> int:
-        with self._connection(write=True) as conn:
+        with self._connection(write=True, history=True) as conn:
             if type(older_than_days) is not int or older_than_days <= 0:
                 raise ValueError("Expected positive days")
             cutoff = (_now() - timedelta(days=older_than_days)).isoformat()

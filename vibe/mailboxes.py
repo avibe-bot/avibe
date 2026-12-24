@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from config.v2_config import V2Config, config_file_lock
 from core import mail_names
-from core.inbox_events import MAILBOXES_UPDATED_EVENT
+from core.inbox_events import publish_mailboxes_updated
 from core.mail import instance_label
 from core.mail_exchange_work import registration_known
 from core.mail_names import letters_released
@@ -14,7 +14,6 @@ from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
 )
 from vibe.binding_admission import reset_in_progress
-from vibe.sse_broker import broker
 
 
 def authorize(context: AuthorizationContext, local: bool, headers) -> None:
@@ -84,5 +83,5 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
         if not _is_sqlite_busy(exc):
             raise
         return unavailable("later") if action == "list" else ({"error": "later"}, 503)
-    broker.publish(MAILBOXES_UPDATED_EVENT, {})
+    publish_mailboxes_updated()
     return result, 200

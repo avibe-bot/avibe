@@ -298,8 +298,11 @@ def test_builtin_catalog_and_addresses_follow_only_the_calling_bot(store, run, t
     local.parent.mkdir(parents=True)
     local.write_text("---\nname: use-mail\ndescription: Project mail\n---\nLocal body\n")
     assert load_skill("use-mail", tmp_path).body == "Local body\n"
-    for argv in ((*SEND, "--body", "test"), ("list",), ("read",), ("reply", "x", "--body", "test"), ("log",), PURGE):
-        run(None, *argv, error="mailbox_disabled" if argv[0] in ("log", "purge") else "not_a_bot")
+    for argv in ((*SEND, "--body", "test"), ("list",), ("read",), ("reply", "x", "--body", "test")):
+        run(None, *argv, error="not_a_bot")
+    # With every mailbox closed the owner still looks through the history and clears it.
+    assert run(None, "log")["letters"] == []
+    assert run(None, *PURGE)["deleted"] == 0
     with store.engine.connect() as conn:
         assert not conn.execute(select(mail_letters)).first()
 
@@ -1056,6 +1059,8 @@ def test_own_addresses_and_refusals_before_sending_read_as_facts(capsys):
         'nailaobao@alex  writes from this one\n'
         'jobs@alex  note: "careers\\u2028page"\n'
     )
+    assert mail_cli.render_response(args, {"ok": True, "addresses": []})
+    assert capsys.readouterr().out == "You have no mailbox. Your user can open one on your card.\n"
     nothing = "Nothing was sent."
     for code, details, want in (
         ("not_a_friend", {"avibe": "harbor"}, f"harbor is not a friend of this Avibe. Your user can add it. {nothing}"),

@@ -378,6 +378,8 @@ def build_system_prompt_blocks(
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
     """
 
+    if isinstance(bot, dict):
+        bot = BotPromptInfo(**bot)
     skills = None
     if skills_cwd is not None:
         from core.managed_skills import resolve_skills
@@ -402,8 +404,6 @@ def build_system_prompt_blocks(
 
         if model_vendor(model) == "openai":
             blocks.append(render_prompt_block("gpt-reporting-prompt"))
-    if isinstance(bot, dict):
-        bot = BotPromptInfo(**bot)
     if bot is not None:
         blocks.extend(_bot_blocks(bot))
     if context is not None and backend != "vibey":

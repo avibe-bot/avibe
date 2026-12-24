@@ -141,7 +141,7 @@ def _execute(
     if verb in ("send", "reply"):
         bot = store.require_writer(session_id)
     else:
-        bot = store.caller(session_id, owner=verb in {"log", "purge"}, history=verb in ("list", "read"))
+        bot = store.caller(session_id, owner=verb in {"log", "purge"}, history=True)
     if verb == "purge":
         # The argument decoder validates types, not argparse's required flags.
         if not args.yes or args.older_than <= 0:

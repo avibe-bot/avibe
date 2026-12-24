@@ -277,6 +277,8 @@ def print_result(verb: str, result: dict) -> None:
         if more > 0:
             print(f"\nmore: {more}" if letters else f"more: {more}")
     elif verb == "addresses":
+        if not result["addresses"]:
+            print(_NO_OWN_MAILBOX)
         for item in result["addresses"]:
             writes = "  writes from this one" if item.get("writes_from") else ""
             note = f"  note: {_quote_subject(item['note'])}" if item.get("note") else ""

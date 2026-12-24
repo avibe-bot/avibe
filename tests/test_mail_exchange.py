@@ -29,7 +29,7 @@ from storage import models
 from storage.db import get_cached_sqlite_engine
 from tests.mail_relay_double import Connection, Pipes, RelayDouble, key_id, uid
 from tests.test_mail import _seed
-from tests.test_mail_peer import _friend, _owner
+from tests.test_mail_peer import _friend, _legacy_hold, _opened, _owner
 from vibe import mail_custody as custody, mail_identity as identity
 
 
@@ -849,10 +849,15 @@ def _hold_after_rotation(homes):
     del homes.relay.keys["One"], homes.relay.registered["One"]
     assert homes.tick("One", restart=True) == State.READY
     assert homes.send().outcome == Outcome.ACCEPTED
-    homes.make_friends()  # Test a previously held pin despite matching admission.
+    homes.make_friends()
+    store = homes.store("Two")
+    row, = homes.relay.rows.values()
+    peer = homes.relay.keys["One"]
+    opened = _opened(peer, row.row["letter_id"], homes.relay.keys["Two"])
+    sealed = row.row["sealed"]
+    _legacy_hold(store, peer, opened=opened, sealed=custody.decode_field(sealed, len(sealed) * 3 // 4))
     assert homes.tick("Two") == State.READY and len(homes.received()) == 1
-    binding = Binding("https://backend.test", "Two")
-    return PeerMailStore(MailStore(homes.use("Two").engine), binding, "two")
+    return store
 
 
 def test_approved_hold_survives_restart_without_second_disposition(homes):
