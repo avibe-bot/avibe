@@ -781,7 +781,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
       label: t('nav.capabilities'),
       icon: LayoutGrid,
-      match: (p: string) => ['/agents', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
+      match: (p: string) => ['/agents', '/balance', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
     }] : []),
     // Apps (§7.1b): replaces the old 更多 route tab. Tapping toggles the Dock
     // drawer (the mobile Dock) rather than navigating; `grid-2x2` distinguishes

@@ -93,6 +93,7 @@ export const APPLICATION_ROUTE_PATHS = [
 
 export const APPLICATION_DYNAMIC_ROUTE_PATHS = [
   '/apps/show/:sessionId',
+  '/balance/:id',
   '/chat/:sessionId',
   '/mobile/health/:requestId',
   '/settings/experimental/source-filter/log/:entryId',

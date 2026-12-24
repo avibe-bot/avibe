@@ -1185,6 +1185,8 @@ export type AccountBalance = {
   /** From the balance's own falls over at most seven days; null before a day of readings. */
   daily_fall: number | null;
   days_left: number | null;
+  /** How many days of readings the two above rest on; absent from an older server. */
+  pace_days?: number | null;
   state: 'ok' | 'stale';
   fetched_at: string;
   source_ids: string[];
