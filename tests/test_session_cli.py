@@ -1058,7 +1058,7 @@ def test_update_visibility_and_make_standalone_keeps_workdir(monkeypatch, tmp_pa
         anchor = conn.execute(
             agent_sessions.select().where(agent_sessions.c.id == "sesaaa")
         ).mappings().one()["session_anchor"]
-    assert anchor == "sesaaa"
+    assert anchor == "anc_sesaaa"  # Moving a Workbench chat keeps the live client key.
 
 
 def test_update_archived_is_not_found(monkeypatch, tmp_path, capsys):
