@@ -185,11 +185,18 @@ class MailRing:
                 self._transport = RelayStop()
             entries = sign_in_keys(binding.backend_origin, self._transport, lambda: not self._closed and binding == _binding())
             public = {}
+            seen = set()
             for jwk in entries:
-                kid = jwk.get("kid")
-                if (not isinstance(kid, str) or not kid or kid in public or jwk.get("kty") != "RSA"
-                        or jwk.get("alg") != "RS256" or jwk.get("use") != "sig" or "d" in jwk):
+                if jwk.keys() & {"d", "p", "q", "dp", "dq", "qi", "oth", "k"}:
                     return
+                kid = jwk.get("kid")
+                if not isinstance(kid, str) or not kid:
+                    continue
+                if kid in seen:
+                    return
+                seen.add(kid)
+                if jwk.get("kty") != "RSA" or jwk.get("alg") != "RS256" or jwk.get("use") != "sig":
+                    continue
                 public[kid] = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
             if public and binding == _binding():
                 with self._lock:

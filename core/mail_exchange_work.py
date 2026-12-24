@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import time
+from ipaddress import ip_address
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -27,8 +29,20 @@ def _links() -> frozenset | None:
 
     try:
         up = {name for name, stats in psutil.net_if_stats().items() if stats.isup}
-        return frozenset((name, addr.address) for name, addresses in psutil.net_if_addrs().items()
-                         if name in up for addr in addresses if addr.family in (socket.AF_INET, socket.AF_INET6))
+        links = set()
+        for name, addresses in psutil.net_if_addrs().items():
+            if name not in up:
+                continue
+            for addr in addresses:
+                if addr.family not in (socket.AF_INET, socket.AF_INET6):
+                    continue
+                try:
+                    ip = ip_address(addr.address)
+                except ValueError:
+                    continue
+                if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast):
+                    links.add((name, addr.address))
+        return frozenset(links)
     except (OSError, RuntimeError, psutil.Error):
         return None
 
@@ -76,7 +90,11 @@ class ExchangeWork:
         resumed = False
         if previous:
             gap = elapsed - previous[0]
-            resumed = gap - (now - previous[1]) > .5 or elapsed - self._last_idle > _SAMPLE + 1
+            resumed = gap - (now - previous[1]) > .5
+            # On platforms where both clocks advance, only a long absence
+            # of samples counts. A late worker is not a reason to poll.
+            if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+                resumed |= elapsed - self._last_idle >= 30
         self._last_idle = elapsed
         links = _links()
         if links is not None:

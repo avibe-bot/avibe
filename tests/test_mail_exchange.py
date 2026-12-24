@@ -885,6 +885,53 @@ def test_poll_clock_and_remote_access_stop(homes, monkeypatch, remote, period):
     assert homes.relay.calls["pull"] == 3
 
 
+def test_remote_poll_drains_pages_without_another_ring(homes, monkeypatch):
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    homes.relay.pull_cap = 1
+    homes.start()
+    for _ in range(3):
+        assert homes.send().outcome == Outcome.ACCEPTED
+    service = homes.use("Two")
+    homes.relay.calls.clear()
+    for elapsed, pulls in [(5, 1), (4, 1), (1, 2), (5, 3), (5, 4), (299, 4), (1, 5)]:
+        homes.relay.advance(elapsed)
+        homes.elapsed += elapsed
+        service.tick(wake=not homes.relay.calls["pull"])
+        assert homes.relay.calls["pull"] == pulls
+        assert len(homes.received()) == min(3, pulls)
+    assert not homes.relay.rows
+
+
+def test_late_worker_samples_are_not_resume_events(homes, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    monkeypatch.setattr(mail_exchange_work, "time", SimpleNamespace(monotonic=lambda: homes.elapsed))
+    monkeypatch.setattr(mail_exchange_work, "_links", lambda: None)
+    work = ExchangeWork(homes.use("One").engine, None)
+    work._tick()
+    for _ in range(7):
+        homes.elapsed += 9  # A three-second sample, six seconds late.
+        homes.relay.advance(9)
+        work._tick()
+    assert homes.relay.calls["pull"] == 1
+
+
+def test_link_return_ignores_loopback_and_link_local(monkeypatch):
+    from types import SimpleNamespace
+    import psutil
+
+    def addr(value):
+        return SimpleNamespace(family=socket.AF_INET6 if ":" in value else socket.AF_INET, address=value)
+
+    stats = {"up": SimpleNamespace(isup=True), "down": SimpleNamespace(isup=False)}
+    links = {"up": [addr(a) for a in ("127.0.0.2", "::1", "169.254.5.6", "fe80::2%up", "192.0.2.1", "2001:db8::1")],
+             "down": [addr("192.0.2.2")]}
+    monkeypatch.setattr(psutil, "net_if_stats", lambda: stats)
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: links)
+    assert mail_exchange_work._links() == {("up", "192.0.2.1"), ("up", "2001:db8::1")}
+
+
 def test_ring_during_pull_and_busy_lane_keeps_one_trailing_poll(homes, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock

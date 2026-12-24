@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import httpx
 import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from config.v2_config import V2Config
 from core import internal_server, mail_relay
@@ -208,6 +208,24 @@ async def test_stop_during_refresh_and_restart_are_independent(paired, monkeypat
     finally:
         await ui_server._stop_mail_ring()
         await _until(lambda: not second._thread.is_alive())
+
+
+def test_mixed_signing_key_set_preserves_rs256_without_ambiguous_or_private_entries(paired, signer, monkeypatch):
+    real = mail_relay.sign_in_keys
+    other = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(ec.generate_private_key(ec.SECP256R1()).public_key()))
+    other.update(kid="other", alg="ES256", use="sig")
+    monkeypatch.setattr(mail_relay, "sign_in_keys", lambda *args: [other, *real(*args)])
+    ring = mail_ring.MailRing()
+    now = connection_settings.suspend_elapsed()
+    ring._refresh(now)
+    assert ring._keys.accepts(_scope(_token(signer)))
+    assert set(ring._keys.public) == {"a"}
+    other["kid"] = "a"
+    ring._refresh(now + 21_600)
+    assert ring._keys is None
+    other.update(kid="other", d="private-part")
+    ring._refresh(now + 21_601)
+    assert ring._keys is None
 
 
 def test_key_timer_pairing_change_and_off_cost(paired, monkeypatch):

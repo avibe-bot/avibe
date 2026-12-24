@@ -461,15 +461,18 @@ class _Round:
             identity.attest_snapshot(self.snapshot, target="current", config=self.config)
         self.attested = True
         answer = self.relay.pull(key)
-        # A successful pull's polling suggestion is not a Retry-After. The
-        # connector can be switched off without changing this pairing.
-        service.polled_at = _now()
-        service.next_pull = service.polled_at + (300 if connector_requested() else 30)
         if answer.letters:
+            # Even a short page can be byte-limited. Drain until an empty
+            # answer, observing the same quiet window as a fresh wake.
+            service.next_pull = 0
             if service.in_hand is None:
                 service.in_hand = _InHand(self.snapshot.revision, key)
             service.in_hand.add(answer.letters)
             self.decide()
+        else:
+            # A successful pull's polling suggestion is not a Retry-After.
+            service.polled_at = _now()
+            service.next_pull = service.polled_at + (300 if connector_requested() else 30)
 
     def decide(self) -> None:
         pending = self.exchange.in_hand
