@@ -616,3 +616,164 @@ def test_mail_registration_known_stays_passive_on_sealed_config(paired, monkeypa
     conn = SimpleNamespace(scalar=lambda _stmt: marker)
     with config_file_lock():
         assert mail_exchange_work.registration_known(conn, saved, 'alice') is True
+
+
+def test_health_owner_checks_preserve_queued_cleanup_when_custody_unavailable(paired, monkeypatch):
+    import time
+    from sqlalchemy import select
+    from storage import device_health_owner_checks as checks_mod
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.models import device_health_links as links, device_health_owner_checks as checks
+    from vibe.account_session_revoke import pairing_epoch
+
+    saved = seal(paired)
+    ensure_sqlite_state()
+    now = int(time.time())
+    binding = remote.device_binding(saved)
+    epoch = pairing_epoch(saved)
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        conn.execute(links.insert().values(
+            mobile_id='mob-1', binding=binding, subject='owner', device_id='dev-1',
+            linked_at=now - 60, code_hash=None, cleanup_pending=None,
+        ))
+        checks_mod.queue(conn, binding=binding, epoch=epoch, subject='owner', device='dev-1',
+                         email='owner@example.com', now=now - 5)
+
+    # Custody unavailable before lock: must retain queued row for retry.
+    system.invalidate_remote_access_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        assert checks_mod.run_once(V2Config.load) is False
+    with engine.connect() as conn:
+        row = conn.execute(select(checks).where(checks.c.mobile_id == 'mob-1')).mappings().first()
+        assert row is not None and row['next_at'] > now
+
+    # Custody fails mid-flight (after live permissions check, before config lock): must still retain row.
+    with engine.begin() as conn:
+        conn.execute(checks.update().where(checks.c.mobile_id == 'mob-1').values(next_at=now - 5))
+    system.invalidate_remote_access_cache()
+    from vibe import permissions
+
+    with monkeypatch.context() as patch:
+        def fail_after_live(_cfg):
+            system.invalidate_remote_access_cache()
+            patch.setattr(system, '_unseal', lambda items: [
+                dict(key=i['key'], ok=False, code='outside_gui_session') for i in items
+            ])
+            return SimpleNamespace(
+                source='live',
+                projection={'instance': {'id': saved.remote_access.vibe_cloud.instance_id},
+                            'access': {'owner': {'user_id': 'owner', 'email': 'owner@example.com'}}},
+            )
+
+        patch.setattr(permissions, 'get_current_permissions', fail_after_live)
+        assert checks_mod.run_once(V2Config.load) is False
+    with engine.connect() as conn:
+        assert conn.execute(select(checks).where(checks.c.mobile_id == 'mob-1')).first() is not None
+
+
+def test_account_signout_worker_preserves_jobs_when_custody_unavailable_and_recovers(paired, monkeypatch):
+    import time
+    from sqlalchemy import select
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.models import remote_account_refs as refs, remote_account_revocations as jobs
+    from vibe import account_signout_worker as worker
+    from vibe.account_session_revoke import pairing_epoch
+
+    saved = seal(paired)
+    ensure_sqlite_state()
+    now = int(time.time())
+    binding = remote.device_binding(saved)
+    epoch = pairing_epoch(saved)
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        conn.execute(refs.insert().values(
+            sid='sid-1', epoch=epoch, cookie_binding=binding,
+            digest='dig-1', reference='asr1_' + 'a' * 43,
+            status='pending', expires_at=now + 3600,
+        ))
+        conn.execute(jobs.insert().values(
+            digest='dig-1', epoch=epoch, reference='asr1_' + 'a' * 43,
+            status='pending', attempts=0, answers=0,
+            created_at=now - 10, next_at=now - 5,
+        ))
+
+    hint = worker._BindingHint()
+    system.invalidate_remote_access_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='keychain_authorization_required') for i in items
+        ])
+        assert hint.current() is None
+        assert worker.run_once(V2Config.load, hint=hint) is False
+    with engine.connect() as conn:
+        job = conn.execute(select(jobs).where(jobs.c.digest == 'dig-1')).mappings().first()
+        ref = conn.execute(select(refs).where(refs.c.sid == 'sid-1')).mappings().first()
+        assert job is not None and job['status'] == 'pending' and job['reason'] is None
+        assert ref is not None and ref['status'] == 'pending'
+
+    # Once custody recovers without config.json bytes changing, hint re-evaluates and drains.
+    system.invalidate_remote_access_cache()
+    hint.verify_at = 0
+    recovered = hint.current()
+    assert recovered is not None and recovered[0] == epoch and recovered[1] == binding and recovered[2] is True
+
+    # binding_health._set() must also ignore None == None when custody is unavailable.
+    from vibe import binding_health
+    import json
+    binding_health._path().parent.mkdir(parents=True, exist_ok=True)
+    binding_health._path().write_text(json.dumps({'epoch': epoch, 'since': float(now - 5)}), encoding='utf-8')
+    system.invalidate_remote_access_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(system, '_unseal', lambda items: [
+            dict(key=i['key'], ok=False, code='outside_gui_session') for i in items
+        ])
+        binding_health._set(saved, rejected=False)
+    assert binding_health._path().exists()
+
+
+def test_credential_health_stays_within_three_state_contract_for_shipped_ui(paired, monkeypatch):
+    # Shipped vaultApi.ts rejects state values outside ok | needs_mac_approval | needs_reentry.
+    valid_legacy = {'ok', 'needs_mac_approval', 'needs_reentry'}
+    for health_obj in (
+        PlatformCredentialHealth(outside_gui_session=('discord',)),
+        PlatformCredentialHealth(outside_gui_session=('discord',), reentry=('slack',)),
+        PlatformCredentialHealth(outside_gui_session=('discord',), remote_access='outside_gui_session'),
+        PlatformCredentialHealth(reentry=('slack',), remote_access='outside_gui_session'),
+        PlatformCredentialHealth(remote_access='outside_gui_session'),
+        PlatformCredentialHealth(outside_gui_session=('discord',), remote_access='needs_mac_approval'),
+    ):
+        summary = health_obj.summary()
+        assert summary['state'] in valid_legacy
+        combined = system.remote_health(summary)
+        assert combined['state'] in valid_legacy
+
+    # IM outside_gui_session stays visible as paused on shipped 3-state UI while exposing structured state.
+    im_only = PlatformCredentialHealth(outside_gui_session=('discord',)).summary()
+    assert im_only['state'] == 'needs_reentry' and im_only['affected_platforms'] == ['discord']
+    assert im_only['outside_gui_session'] == ['discord']
+    assert im_only['platform_state'] == 'outside_gui_session' and im_only['platform_affected'] == ['discord']
+    merged = system.remote_health(im_only)
+    assert merged['state'] == 'needs_reentry' and merged['affected_platforms'] == ['discord']
+    assert merged['platform_state'] == 'outside_gui_session' and merged['platform_affected'] == ['discord']
+
+    # Remote-only outside_gui_session with a reentry IM platform preserves Slack's pause notice.
+    mixed = PlatformCredentialHealth(reentry=('slack',), remote_access='outside_gui_session').summary()
+    assert mixed['state'] == 'needs_reentry' and mixed['affected_platforms'] == ['slack']
+    assert mixed['remote_access'] == 'outside_gui_session'
+    assert system.remote_health(mixed)['affected_platforms'] == ['slack']
+
+    # Remote-only outside_gui_session without IM issues stays valid 'ok' at top level with remote_access preserved.
+    seal(paired)
+    monkeypatch.setattr(system, '_unseal', lambda items: [
+        dict(key=i['key'], ok=False, code='outside_gui_session') for i in items
+    ])
+    system.invalidate_remote_access_cache()
+    remote_only = system.remote_health({'state': 'ok', 'affected_platforms': []})
+    assert remote_only['state'] == 'ok' and remote_only['affected_platforms'] == []
+    assert remote_only['remote_access'] == 'outside_gui_session'

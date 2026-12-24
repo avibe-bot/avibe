@@ -27,16 +27,29 @@ class PlatformCredentialHealth:
         platform_state, affected = 'ok', []
         for state, platforms in (('needs_mac_approval', self.approval),
                                  ('outside_gui_session', self.outside_gui_session), ('needs_reentry', self.reentry)):
-            if result['state'] == 'ok' and (platforms or self.remote_access == state):
-                result['state'] = state
             if platforms:
                 platform_state, affected = state, list(platforms)
                 break
-        if self.remote_access != 'ok':
+        # Shipped 3-state UI consumers reject state == 'outside_gui_session' and
+        # retain stale health; keep top-level state in the 3-state contract while
+        # exposing outside_gui_session, platform_state, platform_affected, and remote_access.
+        if self.approval:
+            legacy_platform_state, legacy_affected = 'needs_mac_approval', list(self.approval)
+        elif self.reentry or self.outside_gui_session:
+            legacy_platform_state = 'needs_reentry'
+            legacy_affected = sorted(set(self.reentry) | set(self.outside_gui_session))
+        else:
+            legacy_platform_state, legacy_affected = 'ok', []
+        legacy_remote = self.remote_access if self.remote_access in ('needs_mac_approval', 'needs_reentry') else 'ok'
+        if legacy_platform_state == 'needs_mac_approval' or legacy_remote == 'needs_mac_approval':
+            result['state'] = 'needs_mac_approval'
+        elif legacy_platform_state == 'needs_reentry' or legacy_remote == 'needs_reentry':
+            result['state'] = 'needs_reentry'
+        if self.remote_access != 'ok' or self.outside_gui_session:
             result.update(platform_state=platform_state, platform_affected=affected)
         # Older clients label every affected card with the overall state.
-        if result['state'] == platform_state:
-            result['affected_platforms'] = affected
+        if result['state'] == legacy_platform_state:
+            result['affected_platforms'] = legacy_affected
         return result
 
 

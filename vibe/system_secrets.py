@@ -642,6 +642,12 @@ def controller_health(health) -> dict:
                    remote_access_since=status.since if status else None).summary()
 
 
+def _legacy_state(state: str, *, for_platform: bool = False) -> str:
+    if state == 'outside_gui_session':
+        return 'needs_reentry' if for_platform else 'ok'
+    return state
+
+
 def remote_health(controller: dict) -> dict:
     from vibe.upgrade import is_desktop_managed_runtime
 
@@ -656,12 +662,15 @@ def remote_health(controller: dict) -> dict:
                  if state == worst and s), default=None)
     storage = ('sealed' if cloud.has_sealed_credentials() else
                'plain_headless' if REMOTE_ACCESS_SEALING_ENABLED and cloud.has_any_credential() and headless_marker_active() else 'plain')
-    overall = max(controller.get('state', 'ok'), worst, key=CREDENTIAL_PRIORITY.index)
+    controller_state = _legacy_state(controller.get('state', 'ok'), for_platform=bool(controller.get('affected_platforms')))
+    overall = max(controller_state, _legacy_state(worst), key=CREDENTIAL_PRIORITY.index)
     platform_state = controller.get('platform_state', controller.get('state', 'ok') if controller.get('affected_platforms') else 'ok')
     affected = controller.get('platform_affected', controller.get('affected_platforms', []))
+    legacy_platform_state = _legacy_state(platform_state, for_platform=bool(affected))
+    legacy_affected = controller.get('affected_platforms', []) if controller.get('state') == legacy_platform_state else affected
     return {**controller, 'remote_access': worst, 'remote_access_since': since,
             'platform_state': platform_state, 'platform_affected': affected,
-            'affected_platforms': affected if overall == platform_state else [],
+            'affected_platforms': legacy_affected if overall == legacy_platform_state else [],
             'remote_access_storage': storage, 'desktop_managed': bool(is_desktop_managed_runtime()),
             'outside_gui_session': controller.get('outside_gui_session', []),
             'state': overall}

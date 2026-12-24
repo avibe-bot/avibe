@@ -40,9 +40,13 @@ def rejected_at_epoch(epoch: str | None) -> float | None:
 
 def _set(config: V2Config, *, rejected: bool) -> None:
     """Pairing writers share this lock. A delayed read cannot affect another generation."""
+    expected_epoch = pairing_epoch(config)
+    if not expected_epoch:
+        return
     with config_file_lock():
         current = V2Config.load()
-        if not current.remote_access.vibe_cloud.enabled or pairing_epoch(current) != pairing_epoch(config):
+        epoch = pairing_epoch(current)
+        if not current.remote_access.vibe_cloud.enabled or not epoch or epoch != expected_epoch:
             return
         from vibe import remote_access
         journal, error = remote_access._read_pending_pairing_record()
@@ -50,7 +54,7 @@ def _set(config: V2Config, *, rejected: bool) -> None:
             return  # An exact redeem may already have committed; recovery owns this verdict.
         if rejected:
             if rejected_at(current) is None:
-                write_atomic(_path(), json.dumps({"epoch": pairing_epoch(current), "since": time.time()}))
+                write_atomic(_path(), json.dumps({"epoch": epoch, "since": time.time()}))
         else:
             _path().unlink(missing_ok=True)
 

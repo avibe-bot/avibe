@@ -142,7 +142,8 @@ async def test_incident_pauses_preserves_request_and_denies_remote_http(paired, 
     system.invalidate_remote_access_cache()
     health = system.remote_health({'state': 'ok', 'affected_platforms': []})
     assert health['remote_access_since'] == status.since and health['remote_access_storage'] == 'sealed'
-    assert health['state'] == health['remote_access'] == state and not health['affected_platforms']
+    expected_top_state = 'ok' if state == 'outside_gui_session' else state
+    assert health['remote_access'] == state and health['state'] == expected_top_state and not health['affected_platforms']
     overview = personal_claims.RebindClaims().overview()
     assert overview['binding_state'] == state
     if state != 'needs_reentry':
@@ -358,7 +359,9 @@ def test_outside_gui_is_never_reentry_and_remote_priority_is_independent(paired,
     custody[0].put_and_commit({DISCORD: 'discord-fixture'})
     monkeypatch.setattr(system, '_unseal', lambda items: [dict(key=i['key'], ok=False, code=reason) for i in items])
     summary = system.controller_config(V2Config.load()).system_credentials.summary()
-    assert summary['outside_gui_session'] == ['discord'] and summary['state'] == 'outside_gui_session'
+    assert summary['outside_gui_session'] == ['discord']
+    assert summary['platform_state'] == 'outside_gui_session' and summary['platform_affected'] == ['discord']
+    assert summary['state'] == 'needs_reentry' and summary['affected_platforms'] == ['discord']
     seal(paired)
     monkeypatch.setattr(system, '_unseal', lambda items: [dict(key=i['key'], ok=False, code='keychain_authorization_required')
                                                           for i in items])
