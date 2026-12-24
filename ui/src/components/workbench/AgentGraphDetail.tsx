@@ -37,6 +37,7 @@ import {
   runElapsedSeconds,
   statusMeta,
 } from '../../lib/agentGraph';
+import { endRunningAgentFailureToastKey, endRunningAgentSuccessToastKey } from './agentGraphEndToast';
 
 interface AgentGraphDetailProps {
   node: AgentGraphNode;
@@ -139,7 +140,12 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
       // teardown. Resolve the live row for this session at click time so the
       // graph node stays free of transient process identifiers.
       const snap = await api.getRunningAgents();
-      const rows = (snap.ok ? snap.agents : []).filter((a) => a.session_id === node.session_id);
+      if (!snap.ok) {
+        console.warn('[AgentGraph] endRunningAgent snapshot failed:', snap.unreachable ? 'unreachable' : 'failed');
+        showToast(t(endRunningAgentFailureToastKey()), 'error');
+        return;
+      }
+      const rows = snap.agents.filter((a) => a.session_id === node.session_id);
       // A session can have multiple backend rows; the liveness merge picked one
       // state for the node. End the row whose state made the node live (else the
       // idle/persisted row could be targeted instead of the active one), then
@@ -163,16 +169,16 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
         pid: row.pid,
       });
       if (result.ok) {
-        showToast(
-          t(result.quota_wait_remains ? 'agents.running.endedQuotaWaitToast' : 'agents.running.endedToast'),
-          'success',
-        );
+        showToast(t(endRunningAgentSuccessToastKey(result)), 'success');
         onRefresh();
       } else {
-        showToast(t('agents.running.endFailedToast', { error: result.error || 'failed' }), 'error');
+        const code = result.error || (result.unreachable ? 'unreachable' : 'failed');
+        console.warn('[AgentGraph] endRunningAgent failed:', code);
+        showToast(t(endRunningAgentFailureToastKey(result.error)), 'error');
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error');
+      console.warn('[AgentGraph] endRunningAgent request failed:', err);
+      showToast(t(endRunningAgentFailureToastKey()), 'error');
     } finally {
       setBusy(false);
     }

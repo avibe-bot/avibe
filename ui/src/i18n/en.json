@@ -6165,8 +6165,9 @@
       "endOrphan": "Kill process",
       "confirmEnd": "Confirm",
       "endedToast": "Ended",
-      "endedQuotaWaitToast": "Ended. It continues by itself when the quota returns.",
-      "endFailedToast": "Couldn't end ({{error}})",
+      "endedQuotaWaitToast": "Disconnected. It continues by itself when the quota returns.",
+      "stopUnconfirmedToast": "Couldn't confirm that it stopped. You can press again.",
+      "endFailedToast": "It didn't stop. Try again.",
       "pidShared": "(shared)"
     },
     "graph": {
