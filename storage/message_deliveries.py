@@ -4296,7 +4296,9 @@ def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | N
 def topic_only(conn, turn_id):
     ids = conn.scalars(select(message_deliveries.c.id).where(
         message_deliveries.c.turn_id == turn_id, message_deliveries.c.state == 'accepted')).all()
-    return bool(ids) and all(mid.startswith(TOPIC_INPUT) for mid in ids)
+    # Callers have established a topic start. Before acceptance, including
+    # start failure and recovery, no shared input has opened this Turn.
+    return all(mid.startswith(TOPIC_INPUT) for mid in ids)
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:

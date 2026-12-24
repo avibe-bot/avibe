@@ -275,6 +275,10 @@ async def test_topic_only_turn_is_memory_not_shared_chat(talk, partner, manageme
     delivery, = wakes
     context = _context('avibe', bot.session_id, turn_id=tid, delivery_id=delivery['id'])
     context.platform_specific.update(store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific'])
+    # A start can report failure before native acceptance. Its first emit
+    # must neither publish a notice nor cache a public route for this Turn.
+    await h.controller.emit_agent_message(context, 'notify', 'Private start failure', is_error=True)
+    assert not h.rows('notify')
     body = delivery['dispatch_text']
     request = AgentRequest(context=context, message=body, user_message=body, working_path=str(bot.directory),
                            base_session_id=bot.session_id, composite_session_id=bot.session_id,
