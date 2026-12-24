@@ -48,7 +48,12 @@ import { RouteSurfaceActivityBoundary } from './RouteSurfaceActivityBoundary';
 import { MobileBrandHeader, type ShellNavItem } from './MobileChrome';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { useViewportHeightVar } from '../lib/useViewportHeightVar';
-import { APP_SHELL_SCROLL_ID, forgetMobileProjectsListUnlessPreserved } from '../lib/mobileProjectsListMemory';
+import {
+  APP_SHELL_SCROLL_ID,
+  forgetMobileProjectsListUnlessPreserved,
+  isWorkbenchTabPath,
+} from '../lib/mobileProjectsListMemory';
+import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
 import { useLatestRef } from '../lib/useLatestRef';
 import { useNativeOuterScrollLock } from '../lib/useNativeOuterScrollLock';
@@ -492,6 +497,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
+  const topicListEnabled = useTopicListEnabled();
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -760,7 +766,12 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // across the four capability pages.
   const workbenchTabs: ShellNavItem[] = [
     { to: '/inbox', label: t('nav.inbox'), icon: Inbox },
-    { to: '/projects', label: t('nav.workbench'), icon: FolderTree },
+    {
+      to: '/projects',
+      label: t('nav.workbench'),
+      icon: FolderTree,
+      match: (p: string) => isWorkbenchTabPath(p, topicListEnabled),
+    },
     ...(capabilities.can_use_agents || capabilities.can_use_skills || capabilities.can_use_vault_secrets ? [{
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
       label: t('nav.capabilities'),
@@ -780,13 +791,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // These mobile surfaces render their own top chrome, so the shell's mobile
   // brand header AND the bottom tab bar are hidden on them.
   const isChat = surfaceLocation.pathname.startsWith('/chat/');
+  const isNewTopic = surfaceLocation.pathname === '/topics/new';
   const windowChrome = isDesktop && isChat && !chromeless && desktopDragRegion() !== undefined;
   const isSearch = surfaceLocation.pathname === '/search';
   const isSettings = settingsOpen;
   const isShowPageApp = surfaceLocation.pathname.startsWith('/apps/show/');
   const isBuiltinApp = isStandaloneAppRoutePath(surfaceLocation.pathname);
   const isFullHeightApp = chromeless || isBuiltinApp || isShowPageApp;
-  const isFullScreenMobile = isChat || isSearch || isSettings || isShowPageApp || isBuiltinApp;
+  const isFullScreenMobile = isChat || isNewTopic || isSearch || isSettings || isShowPageApp || isBuiltinApp;
   // `/` is the Workbench canvas root (ui/design: workbench/home/desktop). It reads
   // the surface location, so Settings opened over the home keeps the home's own
   // background behind the overlay.
@@ -1061,7 +1073,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 : undefined
         )}
       >
-        <MacOSLoginSessionNotice overlay={(isChat || isSearch) && !isDesktop} />
+        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} />
         <div className={clsx(
           'w-full',
           isFullHeightApp
@@ -1091,7 +1103,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         <WorkbenchMobileTabBar
           items={workbenchTabs}
           barHidden={!bottomNavVisible}
-          onNewSession={capabilities.can_chat ? () => openNewSessionSheet() : undefined}
+          onNewSession={
+            capabilities.can_chat
+              ? () => (topicListEnabled ? navigate('/topics/new') : openNewSessionSheet())
+              : undefined
+          }
         />
       )}
 

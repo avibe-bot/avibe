@@ -5,6 +5,13 @@ DEFAULT_RETRY_EXIT_CODE = 75
 NO_EVENT_EXIT_CODE = 64
 NO_EVENT_MARKER = "avibe-watch: no-event"
 
+# Forever command waiters only: 65 (also EX_DATAERR) requires this exact stderr
+# line. Stdout is the last event; send empty stdout only if no report remains
+# undelivered. Older readers may show the retired Watch as failed on downgrade.
+DONE_EXIT_CODE = 65
+DONE_MARKER = "avibe-watch: done"
+DONE_EXIT_CODE_ENV = "AVIBE_WATCH_DONE_EXIT_CODE"
+
 # The watch id, handed to every waiter through its environment. Waiters that keep
 # per-watch state on disk use it as the owner of that state, so two identically
 # configured watches cannot silently share one file.
@@ -19,4 +26,4 @@ LAST_DELIVERY_ENV = "AVIBE_WATCH_LAST_DELIVERY"
 # Both describe one waiter cycle. A process Avibe owns must not inherit them from a
 # waiter that started it: the service would hand them to every Agent shell, and each
 # would take itself for that Watch.
-WATCH_CYCLE_ENV_NAMES = frozenset({WATCH_ID_ENV, LAST_DELIVERY_ENV})
+WATCH_CYCLE_ENV_NAMES = frozenset({WATCH_ID_ENV, LAST_DELIVERY_ENV, DONE_EXIT_CODE_ENV})

@@ -1528,12 +1528,17 @@ fn start_at_login_is_restored_through_the_toggle_write_policy() {
             .expect("function body")
             .to_owned()
     };
-    // The menu toggle and the uninstall's restore reach one adapter, which
-    // hands the write, the read-back, the checkbox and the failure message to
-    // the policy the unit tests exercise.
+    // The menu toggle, uninstall's restore, and take-over handoff reach one
+    // adapter, which hands the write, the read-back, the checkbox and the
+    // optional failure message to the policy the unit tests exercise.
     assert!(body("toggle_start_at_login").contains("set_start_at_login(app, requested);"));
     assert!(body("request_private_runtime_removal").contains("|| set_start_at_login(&restore_app, Ok(true)),"));
-    let adapter = body("set_start_at_login");
+    assert!(body("set_start_at_login").contains("apply_start_at_login(app, requested, true)"));
+    assert!(body("enable_start_at_login_for_takeover").contains("apply_start_at_login(app, Ok(true), false)"));
+    let migration_source = shipping_source("src/migration.rs");
+    assert!(migration_source.contains("enable_start_at_login_for_takeover("));
+    assert!(!migration_source.contains(".autolaunch()"));
+    let adapter = body("apply_start_at_login");
     for required in [
         "settle_start_at_login(",
         "manager.enable()",
@@ -1559,6 +1564,8 @@ fn start_at_login_is_restored_through_the_toggle_write_policy() {
             ".enable(",
             ".disable(",
             "set_start_at_login(",
+            "apply_start_at_login(",
+            "enable_start_at_login_for_takeover(",
             "toggle_start_at_login(",
             "settle_start_at_login(",
             ".save(",

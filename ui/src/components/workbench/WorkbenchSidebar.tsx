@@ -76,6 +76,8 @@ import { SidebarProjectRowsSkeleton, SidebarSessionRowsSkeleton } from './listSk
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { FlipList } from '../ui/flip-list';
 import { Presence } from '../ui/presence';
+import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
+import { SidebarTopics } from './topics/SidebarTopics';
 import { treeMotion } from './treeMotion';
 import logoImg from '../../assets/logo.png';
 
@@ -1169,6 +1171,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
   const { unreadBySession } = useWorkbenchInbox({
     feed: false,
   });
+  const topicListEnabled = useTopicListEnabled();
   // Projects/sessions tree — shared with the mobile ProjectsPage via the provider
   // (one EventSource + one cache, not a per-component reimplementation). The
   // sidebar owns only its inbox popover + the New Project dialog trigger.
@@ -1185,7 +1188,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
     archiveProject,
     reorderProjects,
     isReorderingProjects,
-  } = useWorkbenchProjectsTree({ active: surfaceActive });
+  } = useWorkbenchProjectsTree({ active: surfaceActive && !topicListEnabled });
   const projectListRef = useRef<HTMLDivElement | null>(null);
   const projectsRef = useLatestRef(projects);
   // Keep every expanded project (and any project holding the active session)
@@ -1346,6 +1349,9 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
           everyone who could reach it before, including the people this instance
           does not let create a project; ⌘K still opens the same palette from
           anywhere. */}
+      {topicListEnabled ? (
+        <SidebarTopics onOpenSearch={onOpenSearch} />
+      ) : (
       <div className="flex min-h-0 flex-1 flex-col gap-1.5">
         <div className="flex items-center px-1">
           <button
@@ -1481,8 +1487,9 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
           )}
         </div>
       </div>
+      )}
 
-      {showNewProject && canCreateProject && (
+      {!topicListEnabled && showNewProject && canCreateProject && (
         <LazyNewProjectDialog
           onClose={handleCloseNewProject}
           onCreated={handleCreatedProject}

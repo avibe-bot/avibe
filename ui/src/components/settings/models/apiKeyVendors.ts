@@ -53,8 +53,8 @@ export const apiKeyVendorPreset = (vendor: string): ApiKeyVendorPreset | null =>
 export const modelApiKeyVendorPreset = (vendor: string): ApiKeyVendorPreset | null =>
   API_KEY_VENDOR_PRESETS.find((preset) => preset.id === vendor) ?? null;
 
-/** First in every language: the two flagships most people arrive to add. */
-const FLAGSHIP_VENDORS: readonly string[] = ['openai', 'anthropic'];
+/** First in every language: the three flagships most people arrive to add. */
+const FLAGSHIP_VENDORS: readonly string[] = ['openai', 'anthropic', 'gemini'];
 
 /**
  * The 供应商 picker's rows for a UI language.

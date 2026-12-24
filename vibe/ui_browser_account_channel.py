@@ -28,7 +28,7 @@ from fastapi import FastAPI, Request, Response
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, _unique_object
 from core.browser_credential_ipc import seal_credential
 from core.mobile_health_contract import MobileError, object_fields
@@ -38,7 +38,7 @@ from vibe.browser_lan_addresses import direct_peer
 from vibe.browser_noise import BrowserNoise, InvalidBrowserTransport, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES
 from vibe.connection_settings import suspend_elapsed
 
-CONNECTION_PATH = "/api/device/v1/browser/connection"
+CONNECTION_PATH = browser_channel_runtime.RELAY_CONNECTION_PATH
 CONNECTION_METHODS = ("GET", "POST", "OPTIONS")
 STREAM_HEADER = "X-Avibe-Stream"
 EXTENSION_ORIGINS_ENV = "AVIBE_BROWSER_EXTENSION_ORIGINS"
@@ -63,12 +63,19 @@ _LINK_ERRORS = {"invalid_assertion", "credential_reused", "credential_retired", 
 _INVALID_ATTACH_LINK = {"account_changed", "target_changed", "invalid_link"}
 
 
+def _require_browser_stream(registration, generation):
+    device_channel_release.require_browser_account_channel(generation=generation)
+    require_current_registration(registration)
+
+
 class _ProtectedStream:
     def __init__(
         self, transport: BrowserNoise,
         receive_message: Callable[[], Awaitable[bytes]],
         send_message: Callable[[bytes], Awaitable[None]],
+        *, generation: str | bool | None,
     ):
+        self.generation = generation
         self.transport = transport
         self._receive_message = receive_message
         self._send_message = send_message
@@ -130,18 +137,18 @@ async def _bootstrap(stream: _ProtectedStream, registration) -> str:
             await internal_client.browser_channel_request("account-install", {
                 **scope, "challenge": consumed, "assertion": frame["assertion"],
                 "digest": credential_digest(frame["credential"]),
-            })
+            }, generation=stream.generation)
             await stream.send({"type": "linked"})
         elif kind == "authenticate":
             object_fields(frame, {"type", "credential"})
             credential = frame["credential"]
             # Reject malformed input before allocating a one-use recipient.
             credential_digest(credential)
-            exchange = await internal_client.browser_channel_request("account-recipient", {})
+            exchange = await internal_client.browser_channel_request("account-recipient", {}, generation=stream.generation)
             result = await internal_client.browser_channel_request("account-ticket", {
                 **scope, "recipient": exchange["recipient"],
                 "sealed_credential": seal_credential(exchange["recipient"], credential),
-            })
+            }, generation=stream.generation)
             return result["ticket"]
         else:
             raise MobileError("invalid_frame")
@@ -166,20 +173,21 @@ async def _from_browser(stream, connection_id):
             elif kind == "handover.click":
                 click = Click.from_frame(json.dumps(frame, ensure_ascii=False))
                 values = {key: value for key, value in asdict(click).items() if value is not None}
-                await stream.send(await internal_client.browser_channel_request("click", {**data, **values}))
+                result = await internal_client.browser_channel_request("click", {**data, **values}, generation=stream.generation)
+                await stream.send(result)
             elif kind in {"hold.take_back", "hold.recover"}:
                 operation = "take-back" if kind == "hold.take_back" else "hold-recover"
-                result = await internal_client.browser_channel_request(operation, {**data, "frame": frame})
+                result = await internal_client.browser_channel_request(operation, {**data, "frame": frame}, generation=stream.generation)
                 if result.get("type"):
                     await stream.send(result)
             elif kind == "browser.result":
                 try:
-                    await internal_client.browser_channel_request("snapshot-result", {**data, "frame": frame})
+                    await internal_client.browser_channel_request("snapshot-result", {**data, "frame": frame}, generation=stream.generation)
                 except UnicodeError:
                     raise MobileError("invalid_frame") from None
             elif kind == "link.revoke":
                 object_fields(frame, {"type"})
-                await internal_client.browser_channel_request("account-revoke", data)
+                await internal_client.browser_channel_request("account-revoke", data, generation=stream.generation)
                 await stream.send({"type": "link.revoked"})
                 return
             else:
@@ -191,7 +199,7 @@ async def _from_browser(stream, connection_id):
 
 
 async def _run_stream(stream, ticket, on_ready):
-    async with aclosing(internal_client.browser_channel_events(ticket)) as events:
+    async with aclosing(internal_client.browser_channel_events(ticket, generation=stream.generation)) as events:
         try:
             with fail_after(_FRAME_TIMEOUT):
                 ready = await anext(events)
@@ -227,15 +235,19 @@ async def _run_stream(stream, ticket, on_ready):
 class _HttpTransport:
     """Own one Noise state and its bounded queues for the lifetime of the GET."""
 
-    def __init__(self, registration, origin: str, endpoint: tuple[str, int] | None = None, peer: str | None = None):
+    def __init__(
+        self, registration, origin: str, endpoint: tuple[str, int] | None = None, peer: str | None = None,
+        *, generation: str | bool | None,
+    ):
         self.registration = registration
         self.origin = origin
         self.endpoint = endpoint
         self.peer = peer
+        self.generation = generation
         self.noise = BrowserNoise(self._respond)
         self.uplink, self.incoming = create_memory_object_stream[bytes](_QUEUE_SIZE)
         self.outgoing, self.downlink = create_memory_object_stream[bytes](_QUEUE_SIZE)
-        self.protected = _ProtectedStream(self.noise, self.read, self.send)
+        self.protected = _ProtectedStream(self.noise, self.read, self.send, generation=generation)
         self.handshake = asyncio.Event()
         self.worker = None
         self.posting = False
@@ -250,7 +262,7 @@ class _HttpTransport:
         if self.aborted:
             raise InvalidBrowserTransport
         try:
-            await asyncio.to_thread(require_current_registration, self.registration)
+            await asyncio.to_thread(_require_browser_stream, self.registration, self.generation)
         except (MobileError, OSError, ValueError):
             self.abort()
             raise InvalidBrowserTransport from None
@@ -320,7 +332,7 @@ class _HttpTransport:
             await _run_stream(self.protected, ticket, self.mark_ready)
         except MobileError as error:
             code = error.code if error.code in _LINK_ERRORS else "invalid_link"
-            if error.status >= 500:
+            if isinstance(error, internal_client.BrowserChannelRouteUnavailable) or error.status >= 500:
                 code = "authorization_unavailable"
             elif error.code in {"invalid_payload", "invalid_frame"}:
                 code = "invalid_frame"
@@ -370,11 +382,19 @@ class _DownlinkResponse(StreamingResponse):
             await Response(status_code=503, headers=headers)(scope, receive, send)
             return
         stream = self.streams[self.token] = self.stream
-        stream.worker = asyncio.create_task(stream.run(), name="browser-account-downlink")
         try:
+            if not await asyncio.to_thread(
+                device_channel_release.browser_account_channel_available, generation=stream.generation,
+            ):
+                headers = {name: value for name, value in self.headers.items() if name.lower() != STREAM_HEADER.lower()}
+                await Response(status_code=404, headers=headers)(scope, receive, send)
+                return
+            stream.worker = asyncio.create_task(stream.run(), name="browser-account-downlink")
+            output = browser_channel_runtime.ProtectedOutput(send, generation=stream.generation)
+
             async def send_bounded(message):
                 with fail_after(_SILENCE_TIMEOUT):
-                    await send(message)
+                    await output.send(message)
 
             # Listen even when the ASGI server offers disconnect-on-send:
             # there may be nothing to send when the browser closes the GET.
@@ -382,6 +402,8 @@ class _DownlinkResponse(StreamingResponse):
                 async def write_frames():
                     try:
                         await self.stream_response(send_bounded)
+                    except (MobileError, InvalidBrowserTransport):
+                        await output.finish()
                     except OSError:
                         pass
                     finally:
@@ -393,8 +415,9 @@ class _DownlinkResponse(StreamingResponse):
         finally:
             del self.streams[self.token]
             stream.abort()
-            with CancelScope(shield=True):
-                await asyncio.gather(stream.worker, return_exceptions=True)
+            if stream.worker is not None:
+                with CancelScope(shield=True):
+                    await asyncio.gather(stream.worker, return_exceptions=True)
 
 
 async def _read_packet(request: Request) -> bytes:
@@ -475,12 +498,18 @@ async def _post(request: Request, stream: _HttpTransport) -> int:
 
 def register_browser_account_channel(
     app, *, local_bindings: dict[tuple[str, int], IPv4Network | None] | None = None,
+    generation=None, accepting=lambda: True,
 ):
     streams: dict[str, _HttpTransport] = {}
     attempts = _LanAttempts()
+    mounted_generation = (
+        device_channel_release.browser_account_loaded_generation() if local_bindings is None else generation
+    )
 
     async def connect(request: Request):
-        if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if not accepting() or not await asyncio.to_thread(
+            device_channel_release.browser_account_channel_available, generation=mounted_generation,
+        ):
             return Response(status_code=404)
         endpoint = None
         peer = None
@@ -535,16 +564,36 @@ def register_browser_account_channel(
                 if (stream is None or stream.closed or stream.origin != origin
                         or stream.endpoint != endpoint or stream.peer != peer):
                     return Response(status_code=404)
+                if projection := request.scope.get(browser_channel_runtime.ACCOUNT_PROJECTION):
+                    projection.generation = stream.generation
                 return Response(status_code=await _post(request, stream))
             if ((is_lan and peer is not None and not attempts.admit(peer, time.monotonic())) or
                     _at_stream_capacity(streams, peer if is_lan else None)):
                 return Response(status_code=503)
             try:
+                generation = (
+                    await asyncio.to_thread(device_channel_release.select_browser_controller, mounted_generation)
+                    if local_bindings is None else mounted_generation
+                )
+            except MobileError:
+                return Response(status_code=503)
+            if generation is not True:
+                controller = await internal_client.health_identity() or {}
+                if (controller.get("browser_account_loaded_generation") != device_channel_release.decision_id(generation)
+                        or controller.get("browser_account_controller_generation") != device_channel_release.controller_number(generation)
+                        or controller.get("browser_account_controller_id") != device_channel_release.controller_incarnation(generation)
+                        or controller.get("browser_account_channel_active") is not True):
+                    return Response(status_code=503)
+            if not accepting():
+                return Response(status_code=404)
+            try:
                 registration = await asyncio.to_thread(load_registered_browser_identity)
             except MobileError:
                 return Response(status_code=503)
-            return _DownlinkResponse(_HttpTransport(registration, origin, endpoint, peer),
-                                     streams, secrets.token_urlsafe(16), cors, is_lan)
+            if projection := request.scope.get(browser_channel_runtime.ACCOUNT_PROJECTION):
+                projection.generation = generation
+            stream = _HttpTransport(registration, origin, endpoint, peer, generation=generation)
+            return _DownlinkResponse(stream, streams, secrets.token_urlsafe(16), cors, is_lan)
 
         response = (
             await app.dispatch_native_request(request, handler, parse_json=False)
@@ -560,7 +609,11 @@ def create_loopback_browser_app(port: int) -> FastAPI:
     return create_local_browser_app({("127.0.0.1", port): None})
 
 
-def create_local_browser_app(bindings: dict[tuple[str, int], IPv4Network | None]) -> FastAPI:
+def create_local_browser_app(
+    bindings: dict[tuple[str, int], IPv4Network | None], *, generation=None, accepting=lambda: True,
+) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
-    register_browser_account_channel(app, local_bindings=bindings)
+    if generation is None and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        generation = True  # Isolated fixtures only.
+    register_browser_account_channel(app, local_bindings=bindings, generation=generation, accepting=accepting)
     return app

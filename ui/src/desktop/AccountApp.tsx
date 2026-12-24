@@ -213,8 +213,11 @@ export function AccountApp() {
   // "Use a different account" that could not forget the stored account: shown until the next step.
   const [forgetFailure, setForgetFailure] = useState<{ code: string; generation: number } | null>(null);
   const [signOutRetryable, setSignOutRetryable] = useState<number | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const [returningLocal, setReturningLocal] = useState(false);
   const [enrollNotice, setEnrollNotice] = useState<{ generation: number } | null>(null);
   const epoch = useRef(0);
+  const signOutTicket = useRef(0);
   const requestBusy = useRef(false);
   // Synchronous eligibility spans the request and direct result before React
   // commits material. Native still owns authoritative invalidation/cleanup.
@@ -297,6 +300,7 @@ export function AccountApp() {
     epoch.current += 1;
     setCompletedSignIn(null);
     setSignOutRetryable(null);
+    setReturningLocal(false);
     setEnrollNotice(null);
     const ticket = epoch.current;
     const generation = state?.generation ?? 0;
@@ -352,6 +356,7 @@ export function AccountApp() {
     recoveryProtection.current = null;
     setCompletedSignIn(null);
     setSignOutRetryable(null);
+    if (type !== 'return_local') setReturningLocal(false);
     setEnrollNotice(null);
     setMaterial(null);
     setCode('');
@@ -414,6 +419,8 @@ export function AccountApp() {
   }, [leave, exitClaim, popover, claimDocument, view]);
   const requestSignOut = useCallback((intent?: SignOutIntent) => {
     setSignOutRetryable(null);
+    const signOutId = ++signOutTicket.current;
+    setSigningOut(true);
     const startingGeneration = intent?.generation ?? state?.generation ?? 0;
     const signedInAccount = state?.account.identity?.id;
     let reply: ReturnType<typeof send>;
@@ -442,15 +449,19 @@ export function AccountApp() {
       && outcome.state.account.status === 'signed_in'
       && outcome.state.account.identity?.id === signedInAccount
     );
-    void reply.then((outcome) => {
-      if (!isRetryableStale(outcome, startingGeneration)) return;
-      const retryGeneration = outcome.state.generation;
-      const retry = leave('sign_out');
-      ticket = epoch.current;
-      void retry.then((retryOutcome) => {
+    void (async () => {
+      try {
+        const outcome = await reply;
+        if (!isRetryableStale(outcome, startingGeneration)) return;
+        const retryGeneration = outcome.state.generation;
+        const retry = leave('sign_out');
+        ticket = epoch.current;
+        const retryOutcome = await retry;
         if (isRetryableStale(retryOutcome, retryGeneration)) setSignOutRetryable(retryOutcome.state.generation);
-      });
-    });
+      } finally {
+        if (signOutId === signOutTicket.current) setSigningOut(false);
+      }
+    })();
   }, [leave, send, state?.generation, state?.account.identity?.id]);
   useEffect(() => {
     if (popover || !signOutIntent || signOutIntent.generation !== state?.generation || attemptedSignOutIntents.has(signOutIntent.intent_id)) return;
@@ -471,6 +482,26 @@ export function AccountApp() {
     presentDesktopClient('account', undefined, desktopLocale(i18n.resolvedLanguage ?? i18n.language));
   };
   const signOut = () => { setView('sign-out'); requestSignOut(); };
+  const returnLocal = () => {
+    setReturningLocal(true);
+    const promise = leave('return_local');
+    const ticket = epoch.current;
+    void (async () => {
+      try {
+        const reply = await promise;
+        if (ticket !== epoch.current) return;
+        if (reply && 'kind' in reply) {
+          setSelection({ id: 'local', generation: reply.generation, error: reply.code });
+        } else if (reply && !reply.ok) {
+          setSelection(reply.error.code === 'stale_generation'
+            ? null
+            : { id: 'local', generation: reply.state.generation, error: reply.error.code });
+        }
+      } finally {
+        if (ticket === epoch.current) setReturningLocal(false);
+      }
+    })();
+  };
   const instances = () => {
     if (recoveryProtection.current) return;
     setMaterial(null); setView('instances'); void act({ type: 'refresh_instances' });
@@ -509,10 +540,10 @@ export function AccountApp() {
   // native could still read its instance from the older status, the row shows its domain already.
   const thisComputer = (state?.local.runtime_too_old && !state.local.instance_id) || localUpgrade ? { line: <LocalTooOldLine phase={localUpgrade} onUpgrade={() => void upgradeLocal()} /> } : null;
   const switcher = state && <InstanceSwitcherView state={state} localInstanceId={state.local.instance_id ?? null} thisComputer={thisComputer}
-    busy={busy} pendingId={failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
+    busy={busy} pendingId={returningLocal ? 'local' : failedPending ? null : state.connection.status === 'switching' ? state.connection.pending?.instance_id ?? null : busy && activeSelection ? activeSelection.id : null}
     failure={activeSelection?.error ? { instanceId: activeSelection.id, message: explainError(activeSelection.error) } : null}
     onSignOut={signOut} onAdd={() => setView('add')} onSelect={(instance_id) => void act({ type: 'select_instance', instance_id })}
-    onLocal={() => void leave('return_local')} onCancel={() => void leave('cancel')} onRefresh={() => void act({ type: 'refresh_instances' })}
+    onLocal={returnLocal} onCancel={() => void leave('cancel')} onRefresh={() => void act({ type: 'refresh_instances' })}
     onConsent={(approve) => void act({ type: 'decide_consent', approve })} consentError={state.consent ? errorMessage : null} />;
   const failure = errorMessage && (popover || view === 'updates' || view === 'setup-complete'
     ? <Notice warning>{errorMessage}</Notice>
@@ -550,7 +581,7 @@ export function AccountApp() {
     const both = state.connection.committed.kind === 'remote' && Boolean(state.instance_update);
     content = <div className="mx-auto w-full max-w-md pt-12">{both ? <Heading title={t('dashboard.versionAndUpdate')} /> : <Heading title={t('update.trustedView.title')}>{t('update.trustedView.body')}</Heading>}<div className="overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-2"><DesktopUpdatePanels state={state} act={act} busy={busy} install={install} close={exit} /></div>{failure}</div>;
   } else if (view === 'sign-out') {
-    content = <AccountSignOutView signingOut={!!signOutIntent} errorMessage={errorMessage} canRetry={signOutRetryable === state.generation && state.account.status === 'signed_in'} onRetry={() => requestSignOut()} onBack={() => void leave('cancel')} />;
+    content = <AccountSignOutView signingOut={signingOut || !!signOutIntent} errorMessage={signingOut ? null : errorMessage} canRetry={!signingOut && signOutRetryable === state.generation && state.account.status === 'signed_in'} onRetry={() => requestSignOut()} onBack={() => void leave('cancel')} />;
   } else if (view === 'setup-complete') {
     content = <SetupCompleteView onLocal={() => void leave('return_local')} onSignIn={openAccount} failure={failure} />;
   } else if (direct?.type === 'totp_enrolled' && direct.recoveryCodes?.length) {

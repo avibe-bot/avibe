@@ -97,7 +97,7 @@ const ReadOnlyMainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolea
 
 function centerPhase(phase: HoldPhase, progress: number, over: HoldOver | undefined): BotCenterPhase {
   if (phase === 'pressing') return progress <= 0 ? 'idle' : 'pressed';
-  if (phase === 'listening' || phase === 'recording') {
+  if (phase === 'starting' || phase === 'listening' || phase === 'recording') {
     return over && over !== 'home' ? 'away' : 'recording';
   }
   if (phase === 'armed') return over === 'away' ? 'armed' : 'away';
