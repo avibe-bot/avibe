@@ -839,7 +839,7 @@ export function ConnectionPage() {
     void (async () => {
       try {
         const [confirmation, hasOpenMailbox] = await Promise.all([
-          api.unbindPreview().catch((err) => {
+          api.unbindPreview(controller.signal).catch((err) => {
             controller.abort();
             throw err;
           }),

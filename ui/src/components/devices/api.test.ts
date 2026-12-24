@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { DevicesApiError, LostAnswer, devicesApi } from './api';
+import { DevicesApiError, LostAnswer, UNBIND_PREVIEW_DEADLINE_MS, devicesApi } from './api';
 
 const fetched = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/apiFetch', () => ({ apiFetch: fetched }));
+vi.mock('@/lib/apiFetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiFetch')>();
+  return { ...actual, apiFetch: fetched };
+});
 
 const answer = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body }) as unknown as Response;
-afterEach(() => fetched.mockReset());
+afterEach(() => {
+  vi.useRealTimers();
+  fetched.mockReset();
+});
 
 describe('devicesApi', () => {
   it('reads a refused route optimization as an answer with its reason, not as a failure', async () => {
@@ -118,5 +124,26 @@ describe('devicesApi', () => {
     await devicesApi.devices();
     expect(fetched.mock.calls[1][0]).toBe('/api/devices');
     expect(fetched.mock.calls[1][1].headers).toBeUndefined();
+  });
+
+  it('bounds unbindPreview by a 10s deadline across both fetch and response body reads', async () => {
+    vi.useFakeTimers();
+
+    // 1. Hanging fetch rejects as LostAnswer at 10s.
+    fetched.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const hangingFetch = devicesApi.unbindPreview().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(UNBIND_PREVIEW_DEADLINE_MS - 1);
+    let settled = false;
+    void hangingFetch.then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await hangingFetch).toBeInstanceOf(LostAnswer);
+
+    // 2. Hanging response.json() also rejects as LostAnswer at 10s.
+    fetched.mockResolvedValueOnce({ ok: true, status: 200, json: () => new Promise(() => {}) } as unknown as Response);
+    const hangingBody = devicesApi.unbindPreview().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(UNBIND_PREVIEW_DEADLINE_MS);
+    expect(await hangingBody).toBeInstanceOf(LostAnswer);
   });
 });
