@@ -459,7 +459,7 @@ def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: s
             # The caller owns the entire media + message transaction's retry.
             raise
         except Exception:
-            logger.exception("workbench_media: failed to register media for %s", safe_path)
+            logger.exception("workbench_media: failed to register media for %s", path)
             return source_url
         url = f"/api/media/{token}"
         # For an image, carry its pixel dimensions on the URL (``?w=&h=``) so the
