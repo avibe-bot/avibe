@@ -56,6 +56,14 @@ from core.handlers.model_hub.errors import ModelDiscoveryError
 from core.handlers.model_hub.oauth import oauth_failure_detail
 from core.handlers.model_hub.identifiers import model_id_without_credential_address
 from core.handlers.model_hub import reset_cards
+from core.handlers.model_hub.balance import (
+    BALANCE_FETCH_TIMEOUT_SECONDS,
+    BALANCE_PATHS,
+    BalanceError,
+    balance_target,
+    is_sub2api_refusal,
+    parse_balance,
+)
 from core.handlers.model_hub.quota import (
     CLAUDE_PLAN_FETCH_TIMEOUT_SECONDS,
     QUOTA_FETCH_TIMEOUT_SECONDS,
@@ -81,6 +89,8 @@ from vibe.model_hub_runtime.client import (
 from vibe import __version__ as AVIBE_VERSION
 from vibe.model_hub_runtime.api_key_vendors import (
     anthropic_api_key_header,
+    official_api_key_base_url,
+    official_api_key_hosts,
     pinned_api_key_protocol,
     search_service,
     validate_api_key_auth_scheme,
@@ -174,6 +184,7 @@ _HUB_SUBSCRIPTION_PROTOCOLS = {
     "xai": "openai_chat",
 }
 _SEARCH_BODY_MAX_BYTES = 8 * 1024 * 1024
+_BALANCE_BODY_MAX_BYTES = 256 * 1024
 _SEARCH_TIMEOUT_SECONDS = 30.0
 _SEARCH_CHECK_TIMEOUT_SECONDS = 10.0
 _SEARCH_CHECK_CONNECT_TIMEOUT_SECONDS = 5.0
@@ -1565,6 +1576,33 @@ def _fetch_subscription_quota(
     elif vendor in reset_cards.VENDORS:
         parsed["reset_card_account"] = card_use.account_key_or_none(vendor, account_id=auth.account_id)
     return parsed
+
+
+async def _balance_get(url: str, key: str | None) -> tuple[int, dict[str, str], bytes]:
+    """One GET that follows no redirect. No key, URL or upstream text leaves it in an error."""
+
+    headers = {"Accept": "application/json", "User-Agent": f"Avibe/{AVIBE_VERSION}"}
+    if key is not None:
+        headers["Authorization"] = f"Bearer {key}"
+    timeout = aiohttp.ClientTimeout(total=BALANCE_FETCH_TIMEOUT_SECONDS)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+            async with session.get(url, headers=headers, allow_redirects=False) as response:
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    body += chunk
+                    if len(body) > _BALANCE_BODY_MAX_BYTES:
+                        raise BalanceError("malformed")
+                return response.status, dict(response.headers), bytes(body)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+        raise BalanceError("unavailable", host_wide=True) from None
+
+
+def _raise_for_balance_status(status: int, headers: dict[str, str]) -> None:
+    if status == 429:
+        raise BalanceError("rate_limited", host_wide=True, retry_after_seconds=_retry_after_seconds(headers))
+    if status >= 500:
+        raise BalanceError("unavailable", host_wide=True)
 
 
 def _read_reset_cards(client: EngineClient, request: dict, vendor: str, usage: object, account: object) -> dict:
@@ -3976,6 +4014,33 @@ class CLIProxyEngineAdapter:
             )
         except (EngineClientError, OSError):
             raise SubscriptionQuotaError("unavailable") from None
+
+    async def recognize_relay(self, root: str) -> str | None:
+        """Ask the host, without a key, whether it is a relay whose balance we can read."""
+
+        status, headers, body = await _balance_get(f"{root}{BALANCE_PATHS['sub2api']}", None)
+        _raise_for_balance_status(status, headers)
+        return "sub2api" if is_sub2api_refusal(status, body) else None
+
+    async def api_key_balance(self, credential_ref: str, site: str, root: str) -> dict[str, Any]:
+        """Read what is left for one API key from the host the key is already used with."""
+
+        try:
+            metadata = await run_owned_in_thread(self.state_store.credential_metadata, credential_ref)
+            stored = metadata.get("base_url") or official_api_key_base_url(str(metadata.get("vendor") or ""))
+            target = balance_target(stored, official_api_key_hosts()) if metadata.get("kind") == "api_key" else None
+            if target is None or target.root != root or (target.site or site) != site or site not in BALANCE_PATHS:
+                raise BalanceError("unavailable")
+            key = await run_owned_in_thread(self.state_store.read_api_key, credential_ref)
+        except (EngineStateError, OSError, ValueError):
+            raise BalanceError("unavailable") from None
+        status, headers, body = await _balance_get(f"{root}{BALANCE_PATHS[site]}", key)
+        _raise_for_balance_status(status, headers)
+        if status in {401, 403}:
+            raise BalanceError("refused")
+        if status != 200:
+            raise BalanceError("unsupported")
+        return parse_balance(site, body, now=datetime.now(timezone.utc))
 
     @engine_operation
     async def reset_card_account_key(self, source_id: str, vendor: str, credential_ref: str) -> str | None:

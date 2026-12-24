@@ -1,0 +1,582 @@
+"""Balances of API-key Sources: where a key may be asked, the parsers, the book, and the adapter call."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from jsonschema import Draft7Validator, FormatChecker
+
+from core.handlers.model_hub import balance as balance_module
+from core.handlers.model_hub import service as service_module
+from core.handlers.model_hub.adapter import RawOutcomeKind
+from core.handlers.model_hub.balance import (
+    BALANCE_FORCED_REFRESH_INTERVAL,
+    BALANCE_REFRESH_INTERVAL,
+    BalanceBook,
+    BalanceError,
+    BalanceSourceRef,
+    balance_pace,
+    balance_target,
+    is_sub2api_refusal,
+    parse_deepseek,
+    parse_sub2api,
+)
+from core.handlers.model_hub.service import ModelHubError
+from tests.test_model_hub_account_refresh import SOURCE_ID, _capped, _request
+from tests.test_model_hub_l3 import _outcome, _source
+from tests.test_model_hub_retry_policy import clock_service
+from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+from vibe.model_hub_runtime.api_key_vendors import official_api_key_hosts
+from vibe.model_hub_runtime.state import EngineStateStore
+
+SCHEMA = json.loads(Path("docs/plans/model-hub-contracts/balance-summary.schema.json").read_text(encoding="utf-8"))
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+RELAY = "https://relay.example.com"
+
+# Shaped after sub2api v0.2.32 `GET /v1/usage`; every value is made up.
+USAGE = {
+    "usage": {"today": {"requests": 3, "cost": 9.0, "actual_cost": 1.25}, "total": {"actual_cost": 90.0}},
+    "daily_usage": [{"date": "2026-12-23", "cost": 7.0, "actual_cost": 2.5}, {"date": "2026-12-24", "actual_cost": 1.25}],
+}
+WALLET = {"mode": "unrestricted", "isValid": True, "planName": "钱包余额", "remaining": 128.4, "unit": "USD",
+          "balance": 128.4, **USAGE}
+CAPPED = {
+    "mode": "quota_limited", "isValid": True, "status": "active", "remaining": 30.0, "unit": "USD",
+    "quota": {"limit": 100, "used": 70, "remaining": 30, "unit": "USD"},
+    "rate_limits": [
+        {"window": "5h", "limit": 10, "used": 10.5, "remaining": 0, "window_start": "2026-12-24T09:00:00.123456789+08:00",
+         "reset_at": "2026-12-24T22:00:00.123456789+08:00"},
+        {"window": "7d", "limit": 50, "used": 0, "remaining": 50, "window_start": None},
+    ],
+    "expires_at": "2027-03-01T00:00:00Z", "days_until_expiry": 66, **USAGE,
+}
+PLAN = {
+    "mode": "unrestricted", "isValid": True, "planName": "team", "unit": "USD", "remaining": 4.0,
+    "subscription": {
+        "daily_usage_usd": 6, "weekly_usage_usd": 20, "monthly_usage_usd": 55.5,
+        "daily_limit_usd": 10, "weekly_limit_usd": 40, "monthly_limit_usd": None,
+        "weekly_window_start": "2026-12-20T00:00:00Z", "expires_at": "2027-01-20T00:00:00Z",
+    }, **USAGE,
+}
+
+
+def _ref(source_id: str, base_url: str = RELAY, *, generation: str | None = None, name: str | None = None):
+    return BalanceSourceRef(source_id, "openai", name or source_id, f"cred_{source_id}", generation, base_url)
+
+
+class _Host:
+    """One wallet per key group; answers like the adapter and counts what it was asked."""
+
+    def __init__(self, *, site: str | None = "sub2api"):
+        self.now = NOW
+        self.site = site
+        self.wallets: dict[str, float] = {}
+        self.answers: dict[str, object] = {}
+        self.asked: list[str] = []
+        self.recognized: list[str] = []
+        self.after_read = lambda: None
+
+    async def recognize(self, root):
+        self.recognized.append(root)
+        if isinstance(self.site, Exception):
+            raise self.site
+        return self.site
+
+    async def fetch(self, ref, site, root):
+        self.asked.append(ref.source_id)
+        answer = self.answers.get(ref.source_id)
+        if isinstance(answer, Exception):
+            raise answer
+        body = answer if answer is not None else {**WALLET, "balance": self.wallets[ref.source_id]}
+        reading = (parse_sub2api if site == "sub2api" else parse_deepseek)(json.dumps(body), now=self.now)
+        self.after_read()
+        return reading
+
+    def book(self, path: Path | None = None) -> BalanceBook:
+        return BalanceBook(
+            recognize=self.recognize, fetch=self.fetch, now=lambda: self.now,
+            official_hosts=official_api_key_hosts, cache_path=path,
+        )
+
+
+def _checked(summary: dict) -> dict:
+    Draft7Validator(SCHEMA, format_checker=FormatChecker()).validate(summary)
+    return summary
+
+
+@pytest.mark.parametrize(("base_url", "expected"), [
+    ("https://relay.example.com", ("relay", RELAY, None)),
+    ("https://Relay.Example.com:443/v1/", ("relay", RELAY, None)),
+    ("https://relay.example.com/v1beta", ("relay", RELAY, None)),
+    # sub2api refuses a spent key under its platform prefix, and answers it at the root.
+    ("https://relay.example.com/antigravity", ("relay", RELAY, None)),
+    ("https://relay.example.com/antigravity/v1beta", ("relay", RELAY, None)),
+    ("https://example.com/relay/v1?tenant=a", ("relay", "https://example.com/relay", None)),
+    ("http://192.168.1.4:8080/v1", ("relay", "http://192.168.1.4:8080", None)),
+    ("http://[::1]:8080", ("relay", "http://[::1]:8080", None)),
+    ("https://api.deepseek.com/v1", ("direct", "https://api.deepseek.com", "deepseek")),
+    ("https://api.openai.com/v1", None),
+    ("https://api.x.ai/v1", None),
+    ("ftp://relay.example.com", None),
+    (None, None),
+])
+def test_a_key_is_asked_only_at_the_host_it_is_used_with(base_url, expected):
+    target = balance_target(base_url, official_api_key_hosts())
+    assert (None if target is None else (target.kind, target.root, target.site)) == expected
+
+
+@pytest.mark.parametrize(("status", "body", "expected"), [
+    (401, b'{"code":"API_KEY_REQUIRED","message":"API key is required"}', True),
+    (200, b'{"code":"API_KEY_REQUIRED"}', False),
+    (401, b'{"error":{"code":"API_KEY_REQUIRED"}}', False),
+    (401, b'{"error":{"message":"Authentication Fails"}}', False),
+    (404, b"404 page not found", False),
+    (401, b"[" * 100_000, False),
+])
+def test_only_sub2apis_own_refusal_names_a_relay(status, body, expected):
+    assert is_sub2api_refusal(status, body) is expected
+
+
+def test_sub2api_wallet_reports_the_balance_and_what_the_key_really_spent():
+    reading = parse_sub2api(json.dumps(WALLET), now=NOW)
+    assert reading["basis"] == "balance" and reading["balances"][0]["amount"] == 128.4
+    assert (reading["today_spend"], reading["month_spend"]) == (1.25, 3.75)
+    # sub2api does not tell a wallet key when it expires; "never" would be a guess.
+    assert reading["expiry_known"] is False
+
+
+def test_sub2api_limited_key_reports_its_limits_and_no_wallet():
+    reading = parse_sub2api(json.dumps(CAPPED), now=NOW)
+    assert reading["balances"] == [] and reading["basis"] == "key_limit"
+    five_hours, week, total = reading["limits"]
+    assert five_hours == {"period": "5h", "limit": 10.0, "used": 10.5, "remaining": 0.0, "used_pct": 100.0,
+                          "resets_at": "2026-12-24T14:00:00.123456Z"}
+    assert week["resets_at"] is None and week["remaining"] == 50.0
+    assert (total["period"], total["used_pct"]) == ("total", 70.0)
+    assert reading["expires_at"] == "2027-03-01T00:00:00Z"
+    unlimited_expiry = parse_sub2api(json.dumps({**CAPPED, "expires_at": None}), now=NOW)
+    assert unlimited_expiry["expiry_known"] is True and unlimited_expiry["expires_at"] is None
+
+
+def test_sub2api_plan_reports_each_period_and_marks_the_unlimited_one():
+    day, week, month = parse_sub2api(json.dumps(PLAN), now=NOW)["limits"]
+    assert day["remaining"] == 4.0 and day["resets_at"] is None
+    assert week["resets_at"] == "2026-12-27T00:00:00Z"
+    assert month == {"period": "30d", "limit": None, "used": 55.5, "remaining": None, "used_pct": None, "resets_at": None}
+    # The relay clears a finished week at the next request only; until then its figure is last week's.
+    assert parse_sub2api(json.dumps(PLAN), now=NOW + timedelta(days=5))["limits"][1]["used"] == 0
+    assert parse_sub2api(json.dumps({**PLAN, "subscription": None}), now=NOW)["limits"] == []
+
+
+def test_deepseek_reports_each_currency():
+    body = {"is_available": True, "balance_infos": [
+        {"currency": "CNY", "total_balance": "86.40", "granted_balance": "6.40", "topped_up_balance": "80.00"},
+        {"currency": "USD", "total_balance": "-0.10", "granted_balance": "0.00", "topped_up_balance": "-0.10"},
+        {"currency": "<b>", "total_balance": "1"},
+    ]}
+    cny, usd = parse_deepseek(json.dumps(body), now=NOW)["balances"]
+    assert cny == {"currency": "CNY", "amount": 86.4, "topped_up": 80.0, "granted": 6.4}
+    assert usd["amount"] == -0.1
+
+
+@pytest.mark.parametrize("body", [
+    "", "[]", "null", '{"error":{"message":"x"}}', '{"mode":"unrestricted"}', '{"mode":["x"],"isValid":true}',
+    '{"mode":"unrestricted","isValid":true,"balance":"lots"}', '{"mode":"unrestricted","isValid":true,"balance":1e400}',
+])
+def test_an_unreadable_answer_is_malformed_not_a_figure(body):
+    for parse in (parse_sub2api, parse_deepseek):
+        with pytest.raises(BalanceError) as caught:
+            parse(body, now=NOW)
+        assert caught.value.reason == "malformed"
+
+
+@pytest.mark.parametrize(("points", "expected"), [
+    # Falls of 10, 10 and 20 over two days; the top-up of 100 is left out.
+    ([(0, 60), (12, 50), (24, 40), (25, 140), (48, 120)], (20.0, 6.0)),
+    ([(0, 60), (23, 10)], (None, None)),
+    ([(0, 60), (48, 60)], (None, None)),
+    ([(0, 10), (48, 110)], (None, None)),
+    ([(0, 10), (24, -5)], (15.0, None)),
+    ([], (None, None)),
+])
+def test_pace_adds_up_falls_and_leaves_out_top_ups(points, expected):
+    """MH-BALANCE-005"""
+    assert balance_pace([(NOW + timedelta(hours=hour), float(amount)) for hour, amount in points]) == expected
+
+
+@pytest.mark.asyncio
+async def test_keys_on_one_wallet_are_one_balance_even_while_it_falls():
+    """MH-BALANCE-003"""
+    host = _Host()
+    host.wallets = {"a": 100.0, "b": 100.0, "c": 100.0, "other": 7.5}
+
+    def spend():
+        for key in "abc":
+            host.wallets[key] = round(host.wallets[key] - 0.01, 2)
+
+    host.after_read = spend
+    summary = _checked(await host.book().summary([_ref(key) for key in host.wallets]))
+    [account] = summary["accounts"]
+    assert account["host"] == "relay.example.com" and account["display_name"] is None
+    assert [(item["amount"], item["source_ids"]) for item in account["balances"]] == [
+        (99.96, ["a", "b", "c"]), (7.5, ["other"]),
+    ]
+    assert host.recognized == [RELAY]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_keeps_the_last_figure_and_its_age():
+    """MH-BALANCE-004"""
+    host = _Host()
+    host.wallets = {"a": 50.0, "b": 50.0}
+    book = host.book()
+    refs = [_ref("a"), _ref("b")]
+    await book.summary(refs)
+    host.now += timedelta(hours=3)
+    host.answers = {"a": BalanceError("unavailable", host_wide=True)}
+    host.asked.clear()
+    [account] = _checked(await book.summary(refs, force=True))["accounts"]
+    # The host did not answer, so its second key was not tried.
+    assert host.asked == ["a"]
+    assert account["state"] == "stale" and account["error_key"] == "models.balance.error.unavailable"
+    assert account["balances"][0]["amount"] == 50.0 and account["balances"][0]["state"] == "stale"
+    assert account["fetched_at"] == "2026-12-24T12:00:00Z"
+    # One refused key among several does not age the wallet the other still reads.
+    host.now += timedelta(hours=1)
+    host.answers = {"a": BalanceError("refused")}
+    host.wallets["b"] = 40.0
+    [account] = _checked(await book.summary(refs, force=True))["accounts"]
+    assert account["state"] == "ok" and [source["state"] for source in account["sources"]] == ["stale", "ok"]
+    assert [(item["amount"], sorted(item["source_ids"])) for item in account["balances"]] == [(40.0, ["a", "b"])]
+
+
+@pytest.mark.asyncio
+async def test_reads_are_rate_limited_and_a_429_is_waited_out():
+    host = _Host()
+    host.wallets = {"a": 1.0}
+    book, refs = host.book(), [_ref("a")]
+    await asyncio.gather(book.summary(refs), book.summary(refs, force=True))
+    assert host.asked == ["a"]
+    host.now += BALANCE_FORCED_REFRESH_INTERVAL - timedelta(seconds=1)
+    await book.summary(refs, force=True)
+    assert host.asked == ["a"]
+    host.now += timedelta(seconds=1)
+    host.answers = {"a": BalanceError("rate_limited", host_wide=True, retry_after_seconds=1200)}
+    await book.summary(refs, force=True)
+    host.now += timedelta(minutes=19)
+    await book.summary(refs, force=True)
+    assert host.asked == ["a", "a"]
+    host.now += timedelta(minutes=1)
+    await book.summary(refs)
+    assert host.asked == ["a", "a", "a"]
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_is_no_relay_is_asked_without_a_key_once_and_never_with_one():
+    """MH-BALANCE-002"""
+    host = _Host(site=None)
+    book, refs = host.book(), [_ref("a"), _ref("official", "https://api.openai.com/v1")]
+    summary = _checked(await book.summary(refs))
+    assert summary["accounts"] == [] and sorted(summary["unsupported"]) == ["a", "official"]
+    host.now += timedelta(days=1)
+    await book.summary(refs)
+    assert host.recognized == [RELAY] and host.asked == []
+    host.now += timedelta(days=7)
+    await book.summary(refs)
+    assert host.recognized == [RELAY, RELAY]
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_cannot_be_reached_is_neither_a_relay_nor_unsupported():
+    host = _Host(site=BalanceError("unavailable", host_wide=True))
+    summary = _checked(await host.book().summary([_ref("a")]))
+    assert summary["accounts"] == summary["unsupported"] == [] and host.asked == []
+
+
+@pytest.mark.asyncio
+async def test_a_week_of_hourly_readings_survives_a_restart_and_tells_the_pace(tmp_path):
+    """MH-BALANCE-005"""
+    host = _Host()
+    host.wallets = {"a": 100.0}
+    path, refs = tmp_path / "balances.json", [_ref("a")]
+    book = host.book(path)
+    for _hour in range(24 * 9):
+        await book.sample(refs)
+        # A second look within the hour adds no sample and asks nobody.
+        await book.sample(refs)
+        host.now += timedelta(hours=1)
+        host.wallets["a"] = round(host.wallets["a"] - 0.25, 2)
+    assert len(host.asked) == 24 * 9
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    [account] = stored["accounts"].values()
+    assert len(account["balances"][0]["samples"]) == 24 * 7 + 1
+
+    host.asked.clear()
+    reopened = host.book(path)
+    [account] = _checked(await reopened.summary(refs))["accounts"]
+    balance = account["balances"][0]
+    assert balance["amount"] == 46.0 and balance["daily_fall"] == pytest.approx(6.0)
+    assert balance["days_left"] == 7.7
+    # The relay is not asked again what it is.
+    assert host.recognized == [RELAY]
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_key_keeps_nothing_of_the_old_wallet(tmp_path):
+    host = _Host()
+    host.wallets = {"a": 100.0}
+    path = tmp_path / "balances.json"
+    book = host.book(path)
+    await book.sample([_ref("a")])
+    host.now += timedelta(days=2)
+    host.wallets["a"] = 5.0
+    [account] = (await book.summary([_ref("a", generation="new")]))["accounts"]
+    # Otherwise the change of wallet would read as 95 spent.
+    assert account["balances"][0]["amount"] == 5.0 and account["balances"][0]["daily_fall"] is None
+    assert (await book.summary([]))["accounts"] == []
+    assert json.loads(path.read_text(encoding="utf-8"))["accounts"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_key_that_is_new_on_a_relay_is_read_at_once():
+    host = _Host()
+    host.wallets = {"a": 9.0, "b": 9.0}
+    host.answers = {"b": BalanceError("refused")}
+    book = host.book()
+    await book.summary([_ref("a"), _ref("b")])
+    host.answers = {}
+    [account] = (await book.summary([_ref("a"), _ref("b", generation="new")]))["accounts"]
+    assert [source["state"] for source in account["sources"]] == ["ok", "ok"]
+    assert [item["source_ids"] for item in account["balances"]] == [["a", "b"]]
+
+
+@pytest.mark.parametrize("content", [
+    "", "{}", '{"version":2,"accounts":{},"sites":{}}', '{"version":1,"accounts":{"x":{"readings":{"a":1}}},"sites":{}}',
+    "[" * 200_000,
+])
+@pytest.mark.asyncio
+async def test_an_unreadable_file_is_started_over(tmp_path, content):
+    host = _Host()
+    host.wallets = {"a": 3.0}
+    path = tmp_path / "balances.json"
+    path.write_text(content, encoding="utf-8")
+    [account] = (await host.book(path).summary([_ref("a")]))["accounts"]
+    assert account["balances"][0]["amount"] == 3.0
+
+
+@pytest.mark.asyncio
+async def test_exhausted_sources_come_only_from_a_successful_reading():
+    host = _Host()
+    host.answers = {
+        "spent": {**WALLET, "balance": 0}, "owing": {**WALLET, "balance": -2.5}, "fine": WALLET,
+        "limited": CAPPED, "dead": BalanceError("refused"),
+    }
+    book, refs = host.book(), [_ref(key) for key in host.answers]
+    assert book.exhausted_sources() == {}
+    await book.summary(refs)
+    assert book.exhausted_sources() == {"spent": None, "owing": None, "limited": "2026-12-24T14:00:00.123456Z"}
+    # A request that went through outranks the reading before it.
+    book.served("owing")
+    host.now += timedelta(hours=3)
+    assert book.exhausted_sources() == {"spent": None}
+    host.answers = {key: BalanceError("unavailable", host_wide=True) for key in host.answers}
+    await book.summary(refs, force=True)
+    assert book.exhausted_sources() == {"spent": None}
+    host.answers = {**dict.fromkeys(host.answers, WALLET), "owing": {**WALLET, "balance": -3}}
+    host.now += BALANCE_REFRESH_INTERVAL
+    await book.summary(refs, force=True)
+    assert book.exhausted_sources() == {"owing": None}
+
+
+# ── The adapter: the only place that holds the key ──────────────────────────
+
+KEY = "sk-a-made-up-key-0001"
+
+
+@pytest.fixture
+def store(tmp_path):
+    return EngineStateStore(tmp_path / "engine")
+
+
+@pytest.fixture
+def adapter(store):
+    return CLIProxyEngineAdapter(supervisor=SimpleNamespace(state_store=store))
+
+
+@pytest_asyncio.fixture
+async def host():
+    """A local relay whose answers a test sets; it records each request's path and Authorization."""
+
+    seen: list[tuple[str, str | None]] = []
+    state = SimpleNamespace(status=200, body=json.dumps(WALLET), headers={}, seen=seen)
+
+    async def handler(request):
+        seen.append((request.path_qs, request.headers.get("Authorization")))
+        if "Authorization" not in request.headers:
+            return web.json_response({"code": "API_KEY_REQUIRED", "message": "API key is required"}, status=401)
+        return web.Response(status=state.status, text=state.body, headers=state.headers)
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", handler)
+    server = TestServer(app)
+    await server.start_server()
+    state.root = str(server.make_url("")).rstrip("/")
+    yield state
+    await server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_key_goes_only_to_its_own_host(adapter, store, host):
+    """MH-BALANCE-001"""
+    assert await adapter.recognize_relay(host.root) == "sub2api"
+    assert host.seen == [("/v1/usage", None)]
+    ref = store.store_api_key(KEY, vendor="openai", protocol="openai_responses", base_url=f"{host.root}/v1")
+    reading = await adapter.api_key_balance(ref, "sub2api", host.root)
+    assert reading["balances"][0]["amount"] == 128.4
+    assert host.seen[1:] == [("/v1/usage", f"Bearer {KEY}")]
+    assert KEY not in json.dumps(reading)
+
+    # A credential stored for one address is never sent to another, whoever asks.
+    elsewhere = store.store_api_key(KEY, vendor="openai", protocol="openai_responses", base_url="https://api.openai.com/v1")
+    other_relay = store.store_api_key(KEY, vendor="openai", protocol="openai_responses", base_url=RELAY)
+    for bad, site in ((elsewhere, "sub2api"), (other_relay, "sub2api"), (ref, "deepseek "), ("cred_" + "0" * 32, "sub2api")):
+        with pytest.raises(BalanceError) as caught:
+            await adapter.api_key_balance(bad, site, host.root)
+        assert caught.value.reason == "unavailable"
+    assert len(host.seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_deepseek_is_asked_at_its_balance_address(adapter, store, host, monkeypatch):
+    monkeypatch.setattr(balance_module, "DIRECT_BALANCE_ROOTS", {"127.0.0.1": ("deepseek", host.root)})
+    host.body = json.dumps({"balance_infos": [{"currency": "CNY", "total_balance": "86.40"}]})
+    ref = store.store_api_key(KEY, vendor="deepseek", protocol="openai_chat", base_url=host.root)
+    reading = await adapter.api_key_balance(ref, "deepseek", host.root)
+    assert reading["balances"] == [{"currency": "CNY", "amount": 86.4, "topped_up": None, "granted": None}]
+    assert host.seen == [("/user/balance", f"Bearer {KEY}")]
+
+
+@pytest.mark.parametrize(("status", "body", "headers", "reason", "host_wide"), [
+    (401, f'{{"code":"INVALID_API_KEY","message":"{KEY}"}}', {}, "refused", False),
+    (403, KEY, {}, "refused", False),
+    (404, KEY, {}, "unsupported", False),
+    (302, "", {"Location": "/elsewhere"}, "unsupported", False),
+    (429, KEY, {"Retry-After": "90"}, "rate_limited", True),
+    (503, KEY, {}, "unavailable", True),
+    (200, KEY, {}, "malformed", False),
+    (200, "x" * (256 * 1024 + 1), {}, "malformed", False),
+])
+@pytest.mark.asyncio
+async def test_a_failure_names_a_reason_and_nothing_of_the_key_or_the_answer(
+    adapter, store, host, caplog, status, body, headers, reason, host_wide,
+):
+    """MH-BALANCE-001"""
+    caplog.set_level(logging.DEBUG)
+    host.status, host.body, host.headers = status, body, headers
+    ref = store.store_api_key(KEY, vendor="openai", protocol="openai_responses", base_url=host.root)
+    with pytest.raises(BalanceError) as caught:
+        await adapter.api_key_balance(ref, "sub2api", host.root)
+    assert (caught.value.reason, caught.value.host_wide) == (reason, host_wide)
+    assert caught.value.retry_after_seconds == (90 if status == 429 else None)
+    # A redirect is not followed: the key would travel with it.
+    assert len(host.seen) == 1
+    assert KEY not in str(caught.value) + repr(caught.value.__cause__) + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_host_is_unavailable(adapter, store, unused_tcp_port):
+    root = f"http://127.0.0.1:{unused_tcp_port}"
+    with pytest.raises(BalanceError) as caught:
+        await adapter.recognize_relay(root)
+    assert (caught.value.reason, caught.value.host_wide) == ("unavailable", True)
+    assert str(unused_tcp_port) not in str(caught.value)
+
+
+# ── The service: a report, and an hourly clock ──────────────────────────────
+
+
+async def _stop(service) -> None:
+    async def stopped():
+        return None
+
+    service.adapter.stop = stopped
+    await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_balance_read_lifts_no_pause_and_a_served_request_clears_an_empty_wallet(tmp_path):
+    """MH-BALANCE-006: A forced quota read resumes a paused Source; a forced balance read must not, however full the wallet."""
+
+    source = replace(_source(SOURCE_ID, "Relay key", vendor="openai", protocol="openai_responses"), base_url=RELAY)
+    service, _clock = clock_service(tmp_path, sources=[source], outcomes=[
+        _capped(),
+        replace(_outcome(RawOutcomeKind.SUCCESS, source_id=SOURCE_ID, stream_started=True), recovery_verified=True),
+    ])
+    amount = 500.0
+
+    async def recognize_relay(root):
+        return "sub2api"
+
+    async def api_key_balance(credential_ref, site, root):
+        return parse_sub2api(json.dumps({**WALLET, "balance": amount}), now=service.now())
+
+    service.adapter.recognize_relay = recognize_relay
+    service.adapter.api_key_balance = api_key_balance
+    with pytest.raises(ModelHubError):
+        await _request(service)
+    paused = service.store.load().sources[0].state_for("shared-model")
+    assert paused.status == "cooldown"
+
+    summary = _checked(await service.balance_summary(force=True))
+    assert summary["accounts"][0]["balances"][0]["amount"] == 500.0
+    assert service.store.load().sources[0].state_for("shared-model") == paused
+    assert (await service.quota_summary())["sources"] == []
+
+    amount = 0.0
+    service.balance._accounts.clear()
+    await service.balance_summary()
+    assert service.exhausted_balance_sources() == {SOURCE_ID: None}
+    service.recovery.clear_source(SOURCE_ID)
+    config = service.store.load()
+    service.store.save(replace(config, sources=[replace(config.sources[0], model_states={})]))
+    assert (await _request(service)).outcome.kind is RawOutcomeKind.SUCCESS
+    assert service.exhausted_balance_sources() == {}
+    await _stop(service)
+
+
+@pytest.mark.asyncio
+async def test_balances_are_sampled_by_the_clock_only_while_model_hub_is_on(tmp_path, monkeypatch):
+    service, _clock = clock_service(tmp_path, sources=[_source(SOURCE_ID, "Key", vendor="openai")], outcomes=[])
+    sampled = asyncio.Event()
+    refs = []
+
+    async def sample(sources):
+        refs.append([source.source_id for source in sources])
+        sampled.set()
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service.balance, "sample", sample)
+    monkeypatch.setattr(service_module, "_BALANCE_TICK", timedelta(milliseconds=1))
+    config = service.store.load()
+    service.store.save(replace(config, enabled=False))
+    service.start_balance_readings()
+    await asyncio.sleep(0.05)
+    assert refs == []
+    service.store.save(replace(service.store.load(), enabled=True))
+    # One failed reading does not end the clock.
+    for _tick in range(2):
+        sampled.clear()
+        await asyncio.wait_for(sampled.wait(), 5)
+    assert refs[0] == [SOURCE_ID]
+    await _stop(service)
+    assert service._balance_task is None
