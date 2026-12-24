@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -616,6 +616,48 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
         _cleanup_case(case_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
+def _write_verdict(evidence_dir: Path, verdict: dict[str, Any]) -> str:
+    out = json.dumps(verdict, indent=2, sort_keys=True)
+    target = evidence_dir / "verdict.json"
+    tmp = evidence_dir / "verdict.json.tmp"
+    tmp.write_text(out + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return out
+
+
+def _assert_wal_missing_or_empty(avibe_home: Path) -> None:
+    wal = avibe_home / "state/vibe.sqlite-wal"
+    if wal.exists() and wal.stat().st_size > 0:
+        raise GateError("refused_db_nonempty_wal_after_read_only_check", "product_failure", {"wal_size": wal.stat().st_size})
+
+
+def _assert_refused_occupied_state(app_dest: Path, home: Path, target_spec: ReleaseSpec, ref: dict[str, Any], *, stage: str) -> dict[str, Any]:
+    if _bundle_short_version(app_dest) != target_spec.desktop_version or base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != ref["binary_sha256"]:
+        raise GateError("refused_occupied_unexpectedly_swapped_bundle", "product_failure", {"stage": stage})
+    rec = _read_json(home / UPDATE_ROLLBACK_REL)
+    if not isinstance(rec, dict) or rec.get("state") != "pending_verification" or rec.get("failed_starts") != 1:
+        raise GateError("refused_occupied_unexpected_record", "product_failure", {"stage": stage, "record": rec})
+    if not (app_dest.parent / ROLLBACK_BACKUP_NAME).exists():
+        raise GateError("refused_occupied_backup_unexpectedly_deleted", "product_failure", {"stage": stage})
+    if _read_json(home / UPDATE_SKIPPED_REL) == target_spec.desktop_version:
+        raise GateError("refused_occupied_unexpectedly_skipped_target", "product_failure", {"stage": stage})
+    return rec
+
+
+def _select_restored_app_pid(
+    rows: list[dict[str, Any]],
+    pre_update_app_pid: int,
+    target_app_pids: set[int],
+    *,
+    is_pid_running: Callable[[int], bool] = _is_pid_running,
+) -> int | None:
+    if any(is_pid_running(pid) for pid in target_app_pids):
+        return None
+    excluded = {pre_update_app_pid, *target_app_pids}
+    candidates = [r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] not in excluded]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _run_rollback_way_back_row(
     row_name: str,
     plan: dict[str, Any],
@@ -631,6 +673,7 @@ def _run_rollback_way_back_row(
     orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
     app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     killed_target_services: set[int] = set()
+    target_app_pids: set[int] = set()
     try:
         proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_pre")
         ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
@@ -652,8 +695,9 @@ def _run_rollback_way_back_row(
             ver_now = _bundle_short_version(app_dest)
             if ver_now == target_spec.desktop_version:
                 saw_target_bundle = True
+                target_app_pids.update(r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] != ps_before["app"])
             rec = _read_json(home / UPDATE_ROLLBACK_REL)
-            apps = [r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] != ps_before["app"]]
+            candidate_pid = _select_restored_app_pid(rows, ps_before["app"], target_app_pids)
             if (
                 isinstance(rec, dict)
                 and rec.get("state") == "rolled_back"
@@ -662,18 +706,18 @@ def _run_rollback_way_back_row(
                 and rec.get("failed_starts") == 1
                 and ver_now == prev_spec.desktop_version
                 and (not _is_pid_running(ps_before["app"], proc))
-                and len(apps) == 1
+                and candidate_pid is not None
             ):
                 code, ready = rc8._probe_ready_status(timeout=2.0)
                 ver = intel_smoke.local_json("/api/version")
                 if code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == orig["runtime_id"] and intel_smoke.local_json("/health").get("status") == "ok" and ver.get("managed_by") == "desktop" and ver.get("current") == prev_spec.package_version:
-                    restored_pid = apps[0]
+                    restored_pid = candidate_pid
                     break
             time.sleep(0.15 if kill_target_service else 1.5)
         else:
-            raise GateError(f"{row_name}_did_not_roll_back", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "killed_target_services": sorted(killed_target_services), "processes": _ps_case(sub_root)})
-        if not saw_target_bundle:
-            raise GateError(f"{row_name}_target_bundle_never_observed", "product_failure")
+            raise GateError(f"{row_name}_did_not_roll_back", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "target_app_pids": sorted(target_app_pids), "killed_target_services": sorted(killed_target_services), "processes": _ps_case(sub_root)})
+        if not saw_target_bundle or not target_app_pids:
+            raise GateError(f"{row_name}_target_bundle_never_observed", "product_failure", {"saw_target_bundle": saw_target_bundle, "target_app_pids": sorted(target_app_pids)})
         if kill_target_service and len(killed_target_services) < 2:
             raise GateError(f"{row_name}_expected_two_launched_target_services", "product_failure", {"killed_target_services": sorted(killed_target_services)})
         intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
@@ -687,14 +731,19 @@ def _run_rollback_way_back_row(
         cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=True)
         ps_after = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], restored_pid)
         owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
+        if kill_target_service and (ps_after["service"] == ps_before["service"] or ps_after["ui"] == ps_before["ui"]):
+            raise GateError(f"{row_name}_reused_pre_update_runtime_pids", "product_failure", {"before": ps_before, "after": ps_after})
         if sum(1 for n in rc8._wait_for_workbench_ax(restored_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
             raise GateError(f"{row_name}_workbench_not_hydrated", "product_failure")
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
         return {
             "row": row_name,
             "saw_target_bundle": saw_target_bundle,
+            "target_app_pids": sorted(target_app_pids),
+            "restored_app_pid": restored_pid,
             "obstacle_path": obstacle_path,
             "killed_target_service_count": len(killed_target_services),
+            "service_pid_changed": ps_after["service"] != ps_before["service"],
             "restored_binary_sha256": restored_sha,
             "skipped_version": target_spec.desktop_version,
             "rollback_record": cleanup_snap["record"],
@@ -765,12 +814,14 @@ def _run_rollback_refused_db_row(
         db_sha_after = base.sha256_file(avibe_home / "state/vibe.sqlite")
         if db_sha_after != db_sha_before:
             raise GateError("refused_db_modified_sqlite_during_read_only_check", "product_failure")
+        _assert_wal_missing_or_empty(avibe_home)
         return {
             "row": "refused_database_incompatible",
             "obstacle_path": obstacle_path,
             "rollback_record": _read_json(home / UPDATE_ROLLBACK_REL),
             "stayed_on_target_version": target_spec.desktop_version,
             "db_unchanged_sha256": db_sha_after,
+            "wal_missing_or_empty": True,
             "target_not_skipped": True,
             "click_methods": click_methods,
         }
@@ -811,21 +862,16 @@ def _run_rollback_refused_occupied_row(
                 time.sleep(1.5)
             else:
                 raise GateError("refused_occupied_decision_not_logged", "product_failure", {"record": _read_json(home / UPDATE_ROLLBACK_REL), "bundle_version": _bundle_short_version(app_dest), "processes": _ps_case(sub_root)})
-            if _bundle_short_version(app_dest) != target_spec.desktop_version or base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != ref["binary_sha256"]:
-                raise GateError("refused_occupied_unexpectedly_swapped_bundle", "product_failure")
-            rec = _read_json(home / UPDATE_ROLLBACK_REL)
-            if not isinstance(rec, dict) or rec.get("state") != "pending_verification" or rec.get("failed_starts") != 1:
-                raise GateError("refused_occupied_unexpected_record", "product_failure", {"record": rec})
-            if not (app_dest.parent / ROLLBACK_BACKUP_NAME).exists():
-                raise GateError("refused_occupied_backup_unexpectedly_deleted", "product_failure")
-            if _read_json(home / UPDATE_SKIPPED_REL) == target_spec.desktop_version:
-                raise GateError("refused_occupied_unexpectedly_skipped_target", "product_failure")
+            _assert_refused_occupied_state(app_dest, home, target_spec, ref, stage="initial")
+            time.sleep(10.0)
+            rec = _assert_refused_occupied_state(app_dest, home, target_spec, ref, stage="after_10s")
             return {
                 "row": "refused_port_occupied",
                 "occupied_port": dummy.port,
                 "rollback_record": rec,
                 "stayed_on_target_version": target_spec.desktop_version,
                 "logged_refused_occupied": True,
+                "rechecked_after_seconds": 10,
                 "target_not_skipped": True,
                 "click_methods": click_methods,
             }
@@ -836,17 +882,138 @@ def _run_rollback_refused_occupied_row(
         _wait_step(lambda: not intel_smoke.occupied(), 20, "refused_occ_port_release", sub_root)
 
 
-def run_rollback(previous_tag: str, target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
+def _run_rollback_quit_during_wait_row(
+    plan: dict[str, Any],
+    ref: dict[str, Any],
+    sub_root: Path,
+    dl_dir: Path,
+    *,
+    token: str | None,
+) -> dict[str, Any]:
+    prev_spec, target_spec = plan["previous"], plan["target"]
+    home, avibe_home, desktop_env = _prepare_env(sub_root)
+    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
+    app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    target_app_pids: set[int] = set()
+    try:
+        proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, "_quit_wait_pre")
+        ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
+        owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
+        sentinel = _create_sentinel(avibe_home, f"{prev_spec.tag}-quit-wait")
+        obstacle_path = str(plant_runtime_tree_obstacle(home, str(ref["manifest"]["runtime_version"])))
+        click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
+        wait_fail1, target_pid = time.monotonic() + 240.0, None
+        while time.monotonic() < wait_fail1:
+            rows = _ps_case(sub_root)
+            for row in rows:
+                if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                    owned_pids.add(row["pid"])
+            rec = _read_json(home / UPDATE_ROLLBACK_REL)
+            apps = [r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] != ps_before["app"]]
+            if isinstance(rec, dict) and rec.get("state") == "pending_verification" and rec.get("failed_starts") == 1 and _bundle_short_version(app_dest) == target_spec.desktop_version and not _is_pid_running(ps_before["app"], proc) and len(apps) == 1:
+                target_pid = apps[0]
+                target_app_pids.add(target_pid)
+                break
+            time.sleep(0.5)
+        else:
+            raise GateError("quit_wait_first_failure_not_observed", "product_failure", {"record": _read_json(home / UPDATE_ROLLBACK_REL), "bundle_version": _bundle_short_version(app_dest), "processes": _ps_case(sub_root)})
+        # Let B finish transitioning from handle_launch_failure into the 30 s wait state.
+        time.sleep(1.0)
+        quit_method = _quit_via_dialog(target_pid, "Keep Runtime running", "quit_during_30s_wait", sub_root)
+        time.sleep(5.0)
+        if _is_pid_running(target_pid) or any(r["role"] == "desktop_app" for r in _ps_case(sub_root)):
+            raise GateError("quit_wait_app_still_running", "product_failure", {"pid": target_pid, "processes": _ps_case(sub_root)})
+        rec_after_quit = _read_json(home / UPDATE_ROLLBACK_REL)
+        if _bundle_short_version(app_dest) != target_spec.desktop_version or not isinstance(rec_after_quit, dict) or rec_after_quit.get("state") != "pending_verification" or rec_after_quit.get("failed_starts") != 1:
+            raise GateError("quit_wait_unexpected_state_after_quit", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": rec_after_quit})
+        if _read_json(home / UPDATE_SKIPPED_REL) == target_spec.desktop_version:
+            raise GateError("quit_wait_skipped_before_second_start", "product_failure")
+        relaunch_proc = subprocess.Popen([str(app_dest / "Contents/MacOS/avibe-desktop")], cwd=sub_root, env=desktop_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        owned_pids.add(relaunch_proc.pid)
+        target_app_pids.add(relaunch_proc.pid)
+        deadline, restored_pid = time.monotonic() + 240.0, None
+        while time.monotonic() < deadline:
+            rows = _ps_case(sub_root)
+            for row in rows:
+                if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                    owned_pids.add(row["pid"])
+            ver_now = _bundle_short_version(app_dest)
+            if ver_now == target_spec.desktop_version:
+                target_app_pids.update(r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] != ps_before["app"])
+            rec = _read_json(home / UPDATE_ROLLBACK_REL)
+            candidate_pid = _select_restored_app_pid(
+                rows,
+                ps_before["app"],
+                target_app_pids,
+                is_pid_running=lambda pid: _is_pid_running(pid, relaunch_proc if pid == relaunch_proc.pid else None),
+            )
+            if (
+                isinstance(rec, dict)
+                and rec.get("state") == "rolled_back"
+                and rec.get("from_version") == prev_spec.desktop_version
+                and rec.get("to_version") == target_spec.desktop_version
+                and rec.get("failed_starts") == 1
+                and ver_now == prev_spec.desktop_version
+                and (not _is_pid_running(ps_before["app"], proc))
+                and candidate_pid is not None
+            ):
+                code, ready = rc8._probe_ready_status(timeout=2.0)
+                ver = intel_smoke.local_json("/api/version")
+                if code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == orig["runtime_id"] and intel_smoke.local_json("/health").get("status") == "ok" and ver.get("managed_by") == "desktop" and ver.get("current") == prev_spec.package_version:
+                    restored_pid = candidate_pid
+                    break
+            time.sleep(1.5)
+        else:
+            raise GateError("quit_wait_next_start_did_not_roll_back", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "target_app_pids": sorted(target_app_pids), "processes": _ps_case(sub_root)})
+        intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
+        restored_sha = base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop")
+        if restored_sha != orig["binary_sha256"]:
+            raise GateError("quit_wait_restored_binary_sha256_mismatch", "product_failure")
+        if _read_json(home / UPDATE_SKIPPED_REL) != target_spec.desktop_version:
+            raise GateError("quit_wait_target_not_skipped", "product_failure", {"skipped": _read_json(home / UPDATE_SKIPPED_REL)})
+        if not bootstrap_log_has_rollback_decision(home, "RolledBack"):
+            raise GateError("quit_wait_missing_rollback_log_entry", "product_failure")
+        cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=True)
+        ps_after = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], restored_pid)
+        owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
+        if sum(1 for n in rc8._wait_for_workbench_ax(restored_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
+            raise GateError("quit_wait_workbench_not_hydrated", "product_failure")
+        sentinel_ok = _verify_sentinel(avibe_home, sentinel)
+        return {
+            "row": "quit_during_30s_wait",
+            "obstacle_path": obstacle_path,
+            "quit_method": quit_method,
+            "target_app_pids": sorted(target_app_pids),
+            "restored_app_pid": restored_pid,
+            "restored_binary_sha256": restored_sha,
+            "skipped_version": target_spec.desktop_version,
+            "rollback_record": cleanup_snap["record"],
+            "backup_deleted": not cleanup_snap["backup_exists"],
+            "sentinel_preserved": sentinel_ok,
+            "click_methods": click_methods,
+            "runtime_slots": ps_after["slots"],
+        }
+    finally:
+        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
+        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _wait_zero_case_processes(sub_root, "quit_wait_cleanup")
+        _wait_step(lambda: not intel_smoke.occupied(), 20, "quit_wait_port_release", sub_root)
+
+
+def run_rollback(
+    previous_tag: str,
+    target_tag: str,
+    case_root: Path,
+    dl_dir: Path,
+    *,
+    token: str | None,
+    on_row_done: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     plan = plan_self_update(previous_tag, target_tag)
     prev_spec, target_spec = plan["previous"], plan["target"]
     ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
-    rows = {
-        "way_back_complete": _run_rollback_way_back_row("way_back_complete", plan, ref, case_root / "row-way-back", dl_dir, token=token, kill_target_service=False),
-        "way_back_launched_service_stopped": _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True),
-        "refused_database_incompatible": _run_rollback_refused_db_row(plan, ref, case_root / "row-refused-db", dl_dir, token=token),
-        "refused_port_occupied": _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token),
-    }
-    return {
+    rows: dict[str, dict[str, Any]] = {}
+    summary: dict[str, Any] = {
         "case": "c_rollback",
         "previous_tag": prev_spec.tag,
         "target_tag": target_spec.tag,
@@ -854,6 +1021,30 @@ def run_rollback(previous_tag: str, target_tag: str, case_root: Path, dl_dir: Pa
         "target_dmg_sha256": ref["dmg_sha256"],
         "rows": rows,
     }
+    row_specs: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+        ("way_back_complete", lambda: _run_rollback_way_back_row("way_back_complete", plan, ref, case_root / "row-way-back", dl_dir, token=token, kill_target_service=False)),
+        ("way_back_launched_service_stopped", lambda: _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True)),
+        ("refused_database_incompatible", lambda: _run_rollback_refused_db_row(plan, ref, case_root / "row-refused-db", dl_dir, token=token)),
+        ("refused_port_occupied", lambda: _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token)),
+        ("quit_during_30s_wait", lambda: _run_rollback_quit_during_wait_row(plan, ref, case_root / "row-quit-wait", dl_dir, token=token)),
+    ]
+    failed_rows: list[str] = []
+    for name, fn in row_specs:
+        row_started = time.monotonic()
+        try:
+            row_res = fn()
+            rows[name] = {"status": "pass", "elapsed_seconds": round(time.monotonic() - row_started, 2), "result": row_res}
+        except GateError as err:
+            failed_rows.append(name)
+            rows[name] = {"status": "fail", "elapsed_seconds": round(time.monotonic() - row_started, 2), "classification": err.classification, "error_code": err.code, "error_detail": err.detail}
+        except Exception as exc:
+            failed_rows.append(name)
+            rows[name] = {"status": "fail", "elapsed_seconds": round(time.monotonic() - row_started, 2), "classification": "unexpected_error", "error_code": type(exc).__name__, "error_detail": {"type": type(exc).__name__, "message": str(exc)[:400]}}
+        if on_row_done is not None:
+            on_row_done(summary)
+    if failed_rows:
+        raise GateError("rollback_rows_failed", "product_failure", {"failed_rows": failed_rows})
+    return summary
 
 
 def main() -> int:
@@ -880,18 +1071,22 @@ def main() -> int:
         elif args.case == "self_update":
             verdict["result"] = run_self_update(previous_tag, target_tag, case_root, dl_dir, token=token)
         else:
-            verdict["result"] = run_rollback(previous_tag, target_tag, case_root, dl_dir, token=token)
+            def _flush_row(partial: dict[str, Any]) -> None:
+                verdict["status"] = "in_progress"
+                verdict["result"] = partial
+                verdict["elapsed_seconds"] = round(time.monotonic() - started, 2)
+                _write_verdict(evidence_dir, verdict)
+
+            verdict["result"] = run_rollback(previous_tag, target_tag, case_root, dl_dir, token=token, on_row_done=_flush_row)
         verdict["status"], rc = "pass", 0
     except GateError as err:
-        verdict["classification"], verdict["error_code"], verdict["error_detail"] = err.classification, err.code, err.detail
+        verdict["status"], verdict["classification"], verdict["error_code"], verdict["error_detail"] = "fail", err.classification, err.code, err.detail
     except Exception as exc:
-        verdict["classification"], verdict["error_code"] = "unexpected_error", type(exc).__name__
+        verdict["status"], verdict["classification"], verdict["error_code"] = "fail", "unexpected_error", type(exc).__name__
         verdict["error_detail"] = {"type": type(exc).__name__, "message": str(exc)[:400]}
     finally:
         verdict["elapsed_seconds"] = round(time.monotonic() - started, 2)
-        out = json.dumps(verdict, indent=2, sort_keys=True)
-        (evidence_dir / "verdict.json").write_text(out + "\n", encoding="utf-8")
-        print(out)
+        print(_write_verdict(evidence_dir, verdict))
     return rc
 
 

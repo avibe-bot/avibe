@@ -173,6 +173,14 @@ def test_rollback_helpers_plant_obstacle_cleanup_stamp_and_log_match(tmp_path: P
     with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
         migrations.preflight_database(db, read_only=True)
     assert gate.base.sha256_file(db) == sha
+    gate._assert_wal_missing_or_empty(avibe_home)
+    wal = avibe_home / "state/vibe.sqlite-wal"
+    wal.write_bytes(b"")
+    gate._assert_wal_missing_or_empty(avibe_home)
+    wal.write_bytes(b"dirty")
+    with pytest.raises(gate.GateError) as wal_err:
+        gate._assert_wal_missing_or_empty(avibe_home)
+    assert wal_err.value.code == "refused_db_nonempty_wal_after_read_only_check"
 
     # Config port override + bootstrap log decision matching + dummy server.
     cfg = avibe_home / "config/config.json"
@@ -219,3 +227,79 @@ def test_main_dispatches_rollback_case(tmp_path: Path, monkeypatch: pytest.Monke
     verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
     assert verdict["status"] == "pass"
     assert verdict["result"]["case"] == "c_rollback"
+
+
+def test_select_restored_app_pid_never_mistakes_quitting_target_app() -> None:
+    rows_quitting_target = [{"pid": 200, "role": "desktop_app", "runtime_slot": None}]
+    assert gate._select_restored_app_pid(rows_quitting_target, 100, {200}, is_pid_running=lambda pid: pid == 200) is None
+    rows_both = [
+        {"pid": 200, "role": "desktop_app", "runtime_slot": None},
+        {"pid": 300, "role": "desktop_app", "runtime_slot": None},
+    ]
+    assert gate._select_restored_app_pid(rows_both, 100, {200}, is_pid_running=lambda pid: pid == 200) is None
+    rows_restored = [{"pid": 300, "role": "desktop_app", "runtime_slot": None}]
+    assert gate._select_restored_app_pid(rows_restored, 100, {200}, is_pid_running=lambda _: False) == 300
+
+
+def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ev_dir = tmp_path / "ev"
+    ref = {"dmg_sha256": "deadbeef", "manifest": {"runtime_version": "3.2.15rc18"}}
+    flushed_snapshots: list[tuple[str, int]] = []
+    real_write = gate._write_verdict
+
+    def spy_write(evidence_dir: Path, verdict: dict[str, object]) -> str:
+        res = verdict.get("result")
+        rows = res["rows"] if isinstance(res, dict) and isinstance(res.get("rows"), dict) else {}
+        flushed_snapshots.append((str(verdict.get("status")), len(rows)))
+        return real_write(evidence_dir, verdict)
+
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "GITHUB_REPOSITORY": gate.intel_smoke.REPO,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/master",
+        "RUNNER_TEMP": str(tmp_path),
+        "MACOS_GATE_PREVIOUS_TAG": "gh-v3.2.15rc17",
+        "MACOS_GATE_TARGET_TAG": "gh-v3.2.15rc18",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(gate.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(gate.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(sys, "argv", ["prog", "--case", "rollback", "--evidence-dir", str(ev_dir)])
+
+    with (
+        mock.patch.object(gate, "_write_verdict", side_effect=spy_write),
+        mock.patch.object(gate, "_extract_signed_app", return_value=ref),
+        mock.patch.object(gate, "_run_rollback_way_back_row", side_effect=[gate.GateError("row1_boom", "product_failure"), {"row": "row2_ok"}]),
+        mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"row": "row3_ok"}),
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row", side_effect=RuntimeError("row4_boom")),
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", return_value={"row": "row5_ok"}),
+    ):
+        assert gate.main() == 1
+
+    assert flushed_snapshots == [
+        ("in_progress", 1),
+        ("in_progress", 2),
+        ("in_progress", 3),
+        ("in_progress", 4),
+        ("in_progress", 5),
+        ("fail", 5),
+    ]
+    verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
+    assert verdict["status"] == "fail"
+    assert verdict["error_code"] == "rollback_rows_failed"
+    assert verdict["error_detail"] == {"failed_rows": ["way_back_complete", "refused_port_occupied"]}
+    assert sorted(verdict["result"]["rows"].keys()) == [
+        "quit_during_30s_wait",
+        "refused_database_incompatible",
+        "refused_port_occupied",
+        "way_back_complete",
+        "way_back_launched_service_stopped",
+    ]
+    assert verdict["result"]["rows"]["way_back_complete"]["error_code"] == "row1_boom"
+    assert verdict["result"]["rows"]["refused_port_occupied"]["error_code"] == "RuntimeError"
+    assert verdict["result"]["rows"]["quit_during_30s_wait"]["status"] == "pass"
