@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from config.json_time import utc_now
 from storage.agent_session_rows import reserve_write_lock
-from storage.message_deliveries import POSSIBLY_WRITTEN_DELIVERY_STATES, START_UNCONFIRMED, STEER_UNCONFIRMED
+from storage.message_deliveries import _utc_instant
 from storage.message_when import message_when
 
 _MONTH = timedelta(days=30)
@@ -95,19 +95,44 @@ _HISTORY = """m.number IN (
 )"""
 # Only kept mail can expire at day 30 and still need seven days in the default outbox.
 _OPEN = """m.created_at>=:earliest AND (m.held_state IN ('waiting','not_delivered')
-    OR (m.created_at>=:month AND m.run_id IS NOT NULL AND (r.completed_at IS NULL OR r.completed_at>=:week)))"""
+    OR (m.created_at>=:month AND r.status!='succeeded' AND (r.completed_at IS NULL OR r.completed_at>=:week)))"""
+
+
+def _unwritten(history):
+    # Only a definitive negative settles an attempt. Start close events have
+    # no attempt id (the Turn, not the Delivery, owns it); steers retain theirs.
+    unresolved, start = set(), None
+    for event in json.loads(history or '{}').get('events', []):
+        if not isinstance(event, dict):
+            return False
+        kind, outcome = event.get('kind'), event.get('outcome')
+        if kind == 'turn_carry' or outcome == 'accepted':
+            return False
+        if kind == 'admission' or not outcome and kind not in ('start', 'steer'):
+            continue
+        attempt = event.get('attempt_id')
+        if kind == 'start':
+            if attempt:
+                start = attempt
+            else:
+                attempt, start = start, None
+        elif kind == 'steer' and outcome in ('pending_native_identity', 'target_changed_before_claim'):
+            continue  # no native write attempted
+        elif kind == 'interrupt_join' and outcome in ('coalesced_to_queue', 'control_slot_claimed',
+                                                       'refused_to_p3', 'service_shutdown_deferred', 'scheduled_input_expired'):
+            continue
+        if (outcome == 'not_written' or kind == 'start' and outcome in ('canceled', 'invalid_input')
+                or kind == 'steer' and outcome in ('refused', 'not_active')):
+            unresolved.discard((kind, attempt))
+        else:
+            unresolved.add((kind, attempt))
+    return not unresolved
 
 
 def _push(row):
-    # Delivery may have been rebound. A lost receipt is not proof of non-delivery.
-    if (row.delivery in POSSIBLY_WRITTEN_DELIVERY_STATES or row.start_receipt_outcome in ('accepted', 'unknown')
-            or row.current_receipt_outcome in ('accepted', 'unknown') or row.status == 'succeeded'):
-        return 'delivered'
-    for event in json.loads(row.delivery_history_json or '{}').get('events', []):
-        if isinstance(event, dict) and (event.get('kind') == 'turn_carry' or event.get('outcome') in (
-                'accepted', 'unknown', 'restart_replayed', START_UNCONFIRMED, STEER_UNCONFIRMED)):
-            return 'delivered'
-    if row.delivery in (None, 'reserved', 'queued', 'pending_steer', 'interrupt_waiting', 'retired'):
+    if (row.delivery in (None, 'reserved', 'queued', 'pending_steer', 'interrupt_waiting', 'retired')
+            and row.start_receipt_outcome in (None, 'not_written') and row.current_receipt_outcome is None
+            and _unwritten(row.delivery_history_json)):
         if row.status in ('failed', 'canceled'):
             return 'not_delivered'
         if row.status in ('pending', 'queued', 'running', 'processing'):
@@ -125,9 +150,11 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False):
               AND json_extract(g.metadata_json,'$.bot.removed_at') IS NULL
               THEN json_extract(g.metadata_json,'$.bot.handle') END AS handle,
             EXISTS(SELECT 1 FROM agent_sessions WHERE id=substr(m.{peer}_session_id,5)) AS shadowed,
-            EXISTS(SELECT 1 FROM agent_messages a WHERE a.answers=m.number AND
-              (a.held_state IS NULL OR a.held_state='read' OR (:incoming AND a.held_state='waiting'
-               AND a.body_until>:now))) AS answered,
+            EXISTS(SELECT 1 FROM agent_messages a LEFT JOIN agent_runs ar ON ar.id=a.run_id
+              LEFT JOIN message_deliveries ad ON ad.id=ar.delivery_id WHERE a.answers=m.number AND
+              (ar.status='succeeded' OR (ar.status IN ('running','processing') AND
+                (ad.state='accepted' OR ad.current_receipt_outcome='accepted')) OR a.held_state='read'
+                OR (:incoming AND a.held_state='waiting' AND a.body_until>:now))) AS answered,
             r.status, r.completed_at, d.state AS delivery, d.delivery_history_json, d.current_receipt_outcome,
             t.start_receipt_outcome, CASE WHEN m.run_id IS NOT NULL THEN r.prompt
               WHEN m.body_until>:now AND (m.held_state='read' OR :body) THEN b.body END AS content
@@ -155,7 +182,7 @@ def _matches(row, name, address):
 
 def list_box(conn, sid, *, incoming, address, q, all_rows, now) -> dict:
     words = (q or '').casefold().split()
-    search = incoming and q is not None
+    search = incoming and bool(words)
     summary = incoming and not all_rows and not search
     if incoming:
         where = "m.held_state='waiting'" if summary else _HISTORY
@@ -174,8 +201,8 @@ def list_box(conn, sid, *, incoming, address, q, all_rows, now) -> dict:
                 continue
             state = 'unread' if state == 'waiting' else 'read'
         elif not all_rows and state != 'waiting':
-            end = row.completed_at or row.settled_at or min(row.body_until or '', now.isoformat())
-            if state != 'not_delivered' or not end or datetime.fromisoformat(end) <= now-_WEEK:
+            end = row.completed_at or row.settled_at or row.body_until or row.created_at
+            if state != 'not_delivered' or _utc_instant(end) <= now-_WEEK:
                 continue
         content = row.content if incoming or row.run_id or row.peer_status == 'active' else None
         if words:
@@ -193,7 +220,7 @@ def list_box(conn, sid, *, incoming, address, q, all_rows, now) -> dict:
             state = 'delivered'
         item = dict(number=row.number, address=name, at=row.created_at, state=state)
         if content:
-            item['text'] = next((line[:80] for line in content.splitlines() if line.strip()), '')
+            item['text'] = next((line.strip()[:80] for line in content.splitlines() if line.strip()), '')
         items.append(item)
     if summary:
         return dict(ok=True, unread=sum(g['count'] for g in groups.values()), senders=list(groups.values()))

@@ -3,6 +3,7 @@
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -91,7 +92,7 @@ def test_kept_never_wakes_and_receiver_cannot_search_or_preview(db):
 
 
 def test_inbox_query_searches_read_history_and_counts_only_matching_unread(db, clock):
-    body = '\r\n \t\n' + 'x'*81 + '\nneedle'
+    body = '\r\n \t\n' + ' '*88 + 'x'*81 + '\nneedle'
     keep(db, body)
     assert out(db)[0]['text'] == 'x'*80
     assert read(db)['items'][0]['text'] == body
@@ -105,6 +106,7 @@ def test_inbox_query_searches_read_history_and_counts_only_matching_unread(db, c
     assert query['unsearched'] == 2 and query['items'] == [
         dict(number=1, address=ALICE, at=START.isoformat(), state='read', text='x'*80)]
     assert box(db, q='anything')['unsearched'] == 3
+    assert box(db, q='  \t') == box(db, q='') == box(db)
     clock(31)
     assert box(db, q='needle') == dict(ok=True, items=[], remaining=0, unsearched=0)
 
@@ -198,6 +200,16 @@ def test_exact_bytes_whole_messages_remaining_and_lost_result(db):
     assert box(db, all=True, q='猫')['items'][0]['state'] == 'read'
 
 
+def test_only_the_returned_hundred_are_read(db):
+    with db.begin() as conn:
+        for i in range(102):
+            store.keep_message(conn, ALICE, BOB, str(i))
+    page = read(db)
+    assert page['remaining'] == 2 and [i['number'] for i in page['items']] == list(range(1, 101))
+    assert box(db)['unread'] == 2
+    assert [i['number'] for i in read(db)['items']] == [101, 102]
+
+
 def test_read_races_withdraw_exactly_one_wins(db):
     keep(db)
     barrier = Barrier(2)
@@ -233,6 +245,7 @@ def test_expiry_runs_on_distinct_clocks_even_if_sweep_is_late(db, clock):
     clock(30)
     assert not box(db)['unread'] and not read(db)['items']
     assert withdraw(db)['code'] == 'not_delivered'
+    assert keep(db, sender=BOB, receiver=ALICE, answers=1)['code'] == 'wrong_answer'
     assert out(db) == [dict(number=1, address='bob', at=START.isoformat(), state='not_delivered')]
     now = clock(36)
     assert not out(db, all=True)
@@ -282,14 +295,15 @@ def test_receiver_archive_erases_both_states_without_changing_a_read(db):
     assert all('text' not in item for item in out(db, all=True))
 
 
-def push(db, key, *, status='queued', delivery=None, history=None, end=None):
+def push(db, key, *, status='queued', delivery=None, history=None, end=None, sender=ALICE, receiver=BOB, answers=None):
     values = SQLiteBackgroundTaskStore._run_values(dict(
-        id=key, session_id=BOB, source_actor=ALICE, source_kind='agent', run_type='agent_run',
-        status=status, prompt='prompt '+key, created_at=store.utc_now().isoformat(), agent_backend='vibey',
+        id=key, session_id=receiver, source_actor=sender, source_kind='agent' if sender else 'cli', run_type='agent_run',
+        metadata={'answers': answers}, status=status, prompt='prompt '+key, created_at=store.utc_now().isoformat(),
+        agent_backend='vibey',
     ))
     with db.begin() as conn:
         if delivery:
-            insert_delivery(conn, delivery_id=key, session_id=BOB, priority='p3', state=delivery,
+            insert_delivery(conn, delivery_id=key, session_id=receiver, priority='p3', state=delivery,
                             snapshot={}, dispatch_text='prompt '+key, history_event=history)
         number = enqueue_message_run(conn, values)
         conn.exec_driver_sql('UPDATE agent_runs SET delivery_id=?,completed_at=? WHERE id=?',
@@ -328,6 +342,96 @@ def test_retired_delivery_needs_history_to_distinguish_lost_ack_from_rejection(d
                                          next_state='retired', outcome=outcome)
     assert out(db, all=True)[0]['state'] == expected
     assert bool(box(db, all=True)['items']) == (expected == 'delivered')
+
+
+def test_history_names_for_main_read_removed_and_cli_origins(db, tmp_path):
+    with db.begin() as conn:
+        for handle in ('main', 'read', 'departed'):
+            metadata = dict(handle=handle)
+            if handle == 'departed':
+                metadata['removed_at'] = START.isoformat()
+            conn.exec_driver_sql('INSERT INTO agents(id,name,normalized_name,backend,enabled,source,metadata_json,created_at,updated_at) '
+                                 "VALUES (?,?,?,'vibey',1,'user',?,'now','now')", (handle, handle, handle, json.dumps({'bot': metadata})))
+            create_agent_session_row(conn, session_id='ses_'+handle, agent_id=handle, session_anchor=handle,
+                                     scope_id=None, agent_backend='vibey', workdir=str(tmp_path))
+    for sender in ('ses_main', 'ses_read', 'ses_departed', None):
+        push(db, sender or 'script', sender=sender, status='succeeded')
+    assert [i['address'] for i in box(db, q='prompt')['items']] == ['main', 'ses_read', 'ses_departed', None]
+
+
+def test_history_outcomes_require_proof_before_declaring_non_delivery(db):
+    # Vocabulary of the start/steer writers, plus admission and control-only events.
+    from core.services.agent_steering import SteerOutcome
+
+    negative = {
+        'start': ('not_written', 'canceled', 'invalid_input'),
+        'steer': ('pending_native_identity', 'target_changed_before_claim', 'not_active', 'refused', 'not_written'),
+        'admission': ('runtime_generation_retired_before_claim', 'observed_turn_settled_before_claim', 'backend_initiated'),
+        'interrupt_join': ('coalesced_to_queue', 'control_slot_claimed', 'refused_to_p3', 'service_shutdown_deferred',
+                           'scheduled_input_expired', 'not_written'),
+    }
+    possible = {
+        'start': ('opened', 'claimed', 'claimed_after_interrupt', 'accepted', 'unknown', 'start_unconfirmed',
+                  'backend_refresh_failed', 'outage_trial_acceptance_unknown', 'restart_retry_exhausted', 'restart_replayed'),
+        'steer': ('opened', 'accepted', 'unknown', 'steer_unconfirmed', 'future_ack'),
+    }
+    assert {s.value for s in SteerOutcome} <= set(negative['steer'] + possible['steer'])
+    expected = {}
+    for cases, state in ((negative, 'not_delivered'), (possible, 'delivered')):
+        for kind, outcomes in cases.items():
+            for outcome in outcomes:
+                key = kind+'-'+outcome
+                push(db, key, delivery='queued', status='failed', end=START.isoformat(),
+                     history=dict(kind=kind, outcome=outcome, attempt_id=key))
+                expected['prompt '+key] = state
+    assert {i['text']: i['state'] for i in out(db, all=True)} == expected
+
+
+def test_attempt_closure_proves_only_its_own_negative(db):
+    from storage.message_deliveries import insert_turn, mark_attempt_unknown, open_steer_attempt, record_definitive_attempt
+
+    for key in ('settled', 'replay'):
+        push(db, key, status='running', delivery='queued', history=(
+            {'kind': 'start', 'attempt_id': 'old', 'outcome': 'restart_replayed'} if key == 'replay' else None))
+    with db.begin() as conn:
+        insert_turn(conn, turn_id='t', session_id=BOB, initial_delivery_id='settled', state='active', backend='vibey')
+        for key in ('settled', 'replay'):
+            steer = open_steer_attempt(conn, key, expected_version=1, turn_id='t', attempt_id=key, expected_native_turn_id='n')
+            lost = mark_attempt_unknown(conn, key, expected_version=steer['version'], receipt={})
+            assert record_definitive_attempt(conn, key, expected_version=lost['version'], expected_states=['reconciling_steer'],
+                                             outcome='not_active', next_state='queued')
+    assert [i['state'] for i in out(db, all=True)] == ['waiting', 'delivered']
+    assert [i['number'] for i in box(db, all=True)['items']] == [2]
+
+
+def test_failed_outbox_age_uses_z_completion_or_send_time(db, clock):
+    push(db, 'missing', status='failed')
+    push(db, 'end', status='canceled', end='2026-12-25T01:00:00Z')
+    clock(2)
+    assert [i['number'] for i in out(db)] == [1, 2]
+    clock(7)
+    assert [i['number'] for i in out(db)] == [2]
+
+
+def test_only_confirmed_push_answers_change_both_parent_views(db):
+    from storage.message_deliveries import insert_turn, mark_attempt_receipt, open_steer_attempt
+
+    keep(db)
+    read(db)
+    for status in ('queued', 'failed', 'canceled', 'running'):
+        push(db, status, status=status, sender=BOB, receiver=ALICE, answers=1, delivery='queued',
+             history={'kind': 'start', 'outcome': 'restart_retry_exhausted'} if status == 'failed' else None)
+        assert box(db, all=True)['items'][0]['state'] == 'read'
+        assert out(db, all=True)[0]['state'] == 'delivered'
+    with db.begin() as conn:
+        insert_turn(conn, turn_id='a', session_id=ALICE, initial_delivery_id='queued', state='active', backend='vibey')
+        receipt = open_steer_attempt(conn, 'running', expected_version=1, turn_id='a', attempt_id='a1', expected_native_turn_id='n')
+        assert mark_attempt_receipt(conn, 'running', expected_version=receipt['version'], outcome='accepted', receipt={})
+    assert box(db, all=True)['items'][0]['state'] == out(db, all=True)[0]['state'] == 'answered'
+    keep(db)
+    read(db)
+    push(db, 'ok', status='succeeded', sender=BOB, receiver=ALICE, answers=6)
+    assert box(db, all=True)['items'][-1]['state'] == out(db, all=True)[-1]['state'] == 'answered'
 
 
 def test_card_tracks_actual_pair_not_status_or_spelling(db, clock):
