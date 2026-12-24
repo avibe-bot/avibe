@@ -167,5 +167,5 @@ def test_press_after_progress_recut_and_completion_starts_nothing(episode, monke
     with engine.connect() as conn:
         assert messages_service.get_message(conn, mid)["content"]["retry_done"] is True
         assert "retry_done" not in conn.scalar(select(messages.c.content_json).where(messages.c.id == mid))
-    assert any("SEARCH later USING INTEGER PRIMARY KEY (rowid>?)" in plan for plan in plans), plans
+    assert any("ix_session_turns_session_outcome (session_id=? AND terminal_outcome=?)" in plan for plan in plans), plans
     assert all("SEARCH" in plan for plan in plans), plans

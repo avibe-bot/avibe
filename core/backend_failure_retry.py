@@ -109,33 +109,45 @@ def _retained_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, A
 
 
 def work_finished_since(conn: Connection, turn: dict[str, Any]) -> bool:
-    """Follow this Turn's own work, not a report carried beside it."""
+    """Every accepted input must have finished, including steers beside a carried report."""
     from storage import quota_continuations
 
     def root(row):
         return (deliveries.turn_carry(row) or {}).get("original_id", row["id"])
 
-    sid, line = turn["session_id"], {turn["id"]}
-    inputs = {row["id"]: root(row) for row in deliveries.deliveries_for_turn(conn, turn["id"])}
-    own = inputs.get(turn["initial_delivery_id"])
-    for row in conn.execute(text("""
-        SELECT later.id AS tid, later.terminal_outcome, d.id, d.delivery_history_json
-        FROM session_turns AS source CROSS JOIN session_turns AS later NOT INDEXED
-        CROSS JOIN message_deliveries AS d ON d.turn_id=later.id
+    sid = turn["session_id"]
+    later = conn.execute(text("""
+        SELECT later.rowid, later.id, later.terminal_outcome
+        FROM session_turns AS source CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
         WHERE source.id=:tid AND later.rowid > source.rowid AND later.session_id=:sid
-        AND later.state='terminal' ORDER BY later.rowid
-    """), {"tid": turn["id"], "sid": sid}).mappings():
-        if root(row) == own or any(cut["cut_turn_id"] in line for cut in quota_continuations.cuts(row)):
-            line.add(row["tid"])
-            if row["terminal_outcome"] == "completed":
-                break
-    else:
+        AND later.terminal_outcome IN ('failed', 'completed')
+    """), {"tid": turn["id"], "sid": sid}).all()
+    if not any(outcome == "completed" for _, _, outcome in later):
         return False
-    # A press must still be able to wake a waiting sibling of the completed input.
-    return not any(root(row) in inputs.values() for row in conn.execute(
-        select(message_deliveries.c.id, message_deliveries.c.delivery_history_json).where(
-            message_deliveries.c.session_id == sid, message_deliveries.c.state.in_(("queued", "reserved")),
-        )).mappings())
+    pending = {root(row) for row in deliveries.deliveries_for_turn(conn, turn["id"]) if row["state"] == "accepted"}
+    if not pending:
+        return False
+    # A quota attempt takes all the work of each cut it continues. Ordinary
+    # carries take just their own inputs, possibly in separate Turns.
+    work = {turn["id"]: pending.copy()}
+    for _, tid, outcome in sorted(later):
+        taken = set()
+        for row in deliveries.deliveries_for_turn(conn, tid):
+            if row["state"] == "accepted":
+                taken.add(root(row))
+                for cut in quota_continuations.cuts(row):
+                    taken.update(work.get(cut["cut_turn_id"], ()))
+        if outcome == "completed":
+            pending.difference_update(taken)
+            if not pending:
+                # A late accepted report can have its own carry outside the wait.
+                with conn.execute(select(message_deliveries.c.id, message_deliveries.c.delivery_history_json).where(
+                    message_deliveries.c.session_id == sid, message_deliveries.c.state.in_(("queued", "reserved")),
+                )) as waiting:
+                    return not any(root(row) in work[turn["id"]] for row in waiting.mappings())
+        elif taken & pending:
+            work[tid] = taken & pending
+    return False
 
 
 def _validate_boundary(
@@ -161,6 +173,13 @@ def _validate_boundary(
         or (turn["backend"] != session["agent_backend"] and turn["terminal_outcome"] != "not_written")
     ):
         raise RetryUnavailable("retry_not_available")
+    if has_newer_work(conn, turn) or work_finished_since(conn, turn):
+        raise RetryUnavailable("retry_stale")
+    return _validate_retry_inputs(conn, turn, exclude_ids)
+
+
+def has_newer_work(conn: Connection, turn: dict[str, Any]) -> bool:
+    session_id, turn_id = turn["session_id"], turn["id"]
     # Stale once anything newer than this failure ran or runs: a live Turn, or a
     # Turn that took an input no failed or stopped Turn carried, or one whose
     # inputs left it (a Turn stopped before its write). Turns of carried inputs
@@ -185,11 +204,11 @@ def _validate_boundary(
         ))
         .limit(1)
     )
-    latest = (
-        turn_id if source_created is not None and conn.execute(newer_work).first() is None else None
-    )
-    if latest != turn_id or work_finished_since(conn, turn):
-        raise RetryUnavailable("retry_stale")
+    return source_created is None or conn.execute(newer_work).first() is not None
+
+
+def _validate_retry_inputs(conn: Connection, turn: dict[str, Any], exclude_ids: set[str]) -> dict[str, Any]:
+    session_id = turn["session_id"]
     if turn["state"] != "terminal":
         raise RetryUnavailable("retry_busy")
     if turn["terminal_outcome"] not in {"failed", "not_written"} or turn["settled_by"] in {
@@ -453,7 +472,8 @@ def workspace_notice_retry_available(
             {"session_id": session_id, "metadata": {"turn_id": turn_id}},
             exclude_ids={row["id"] for row in retained},
         )
-    except RetryUnavailable:
+    except Exception:
+        # A failed read is not permission to retry, nor a reason to lose the notices page.
         return False
     # A retained input bound to an Agent Run that has already ended can never
     # start: the start claim retires it (``SessionTurnManager._delivery_agent_runs_can_start``),

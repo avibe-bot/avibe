@@ -71,9 +71,9 @@ def plain_text(conn: Connection, sid: str, mid: str, metadata: Row, content: Row
                 and cut.get("at") == turn["terminal_at"] and mid in _notice_ids(conn, turn)):
             if content is not None:
                 try:
-                    from core.backend_failure_retry import work_finished_since
+                    from core.backend_failure_retry import has_newer_work, work_finished_since
 
-                    if work_finished_since(conn, turn):
+                    if not has_newer_work(conn, turn) and work_finished_since(conn, turn):
                         content["retry_done"] = True
                 except Exception:
                     logger.warning("Could not check completion for Message=%s", mid)
