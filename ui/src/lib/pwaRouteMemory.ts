@@ -50,6 +50,7 @@ const RESTORABLE_EXACT_PATHS = new Set([
 
 const RESTORABLE_DYNAMIC_PATHS = [
   /^\/chat\/[^/]+$/,
+  /^\/topics\/[^/]+$/,
   /^\/apps\/show\/[^/]+$/,
   /^\/settings\/experimental\/source-filter\/log\/[^/]+$/,
   /^\/settings\/experimental\/source-filter\/context\/[^/]+$/,

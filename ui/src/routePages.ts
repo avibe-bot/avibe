@@ -92,6 +92,8 @@ export const ChatPage = lazyPage(() => Promise.all([
 ]).then(([m]) => m.ChatPage));
 export const InboxPage = lazyPage(() => withCopy('inbox', () => import('./components/workbench/InboxPage')).then((m) => m.InboxPage));
 export const ProjectsPage = lazyPage(() => withCopy('projects', () => import('./components/workbench/ProjectsPage')).then((m) => m.ProjectsPage));
+export const TopicsPlacePage = lazyPage(() => withCopy('projects', () => import('./components/workbench/topics/TopicsPlacePage')).then((m) => m.TopicsPlacePage));
+export const NewTopicPage = lazyPage(() => import('./components/workbench/topics/NewTopicPage').then((m) => m.NewTopicPage));
 // A page whose copy is its own surface's loads with it (src/i18n/surfaceCopy.ts),
 // and draws once both are here.
 export const AgentsPage = lazyPage(() => withCopy('agents', () => import('./components/workbench/AgentsPage')).then((m) => m.AgentsPage));
@@ -153,7 +155,9 @@ const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
 };
 
 function pageForPath(pathname: string): { preload: () => Promise<unknown> } | null {
+  if (pathname === '/topics/new') return NewTopicPage;
   if (pathname.startsWith('/chat/')) return ChatPage;
+  if (pathname.startsWith('/topics/')) return TopicsPlacePage;
   if (pathname === '/settings' || pathname.startsWith('/settings/')) return SettingsLayout;
   if (pathname.startsWith('/apps/')) return StandaloneAppRoute;
   return EXACT_PAGES[pathname] ?? null;

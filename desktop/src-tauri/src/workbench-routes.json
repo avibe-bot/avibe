@@ -10,6 +10,7 @@
     "/harness",
     "/vaults",
     "/projects",
+    "/topics/new",
     "/more",
     "/pet",
     "/apps",
@@ -90,6 +91,7 @@
     "/chat/:sessionId",
     "/mobile/health/:requestId",
     "/settings/experimental/source-filter/log/:entryId",
-    "/settings/experimental/source-filter/context/:sessionId"
+    "/settings/experimental/source-filter/context/:sessionId",
+    "/topics/:place"
   ]
 }

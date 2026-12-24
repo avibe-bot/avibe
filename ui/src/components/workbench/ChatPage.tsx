@@ -71,6 +71,10 @@ import {
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
+import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
+import type { TopicPlace } from '../../lib/topicList/types';
+import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
+import { isMovableTopicSession } from './topics/topicMenuPolicy';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -627,6 +631,8 @@ export const ChatPage: React.FC = () => {
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
   const reviseLatestEnabled = useReviseLatestEnabled();
+  const topicListEnabled = useTopicListEnabled();
+  const [moveDialogSessionId, setMoveDialogSessionId] = useState<string | null>(null);
   const chatSurfaceVisible =
     pagePresented &&
     routeSurfaceActive &&
@@ -4273,6 +4279,18 @@ export const ChatPage: React.FC = () => {
     // keep any newly materialized route in the header.
     void refreshSessionRowRef.current();
   }, [installServerSession, refreshSessionRowRef]);
+  const canMoveTopic = topicListEnabled && metadataWritable && isMovableTopicSession(session, botConversation);
+  const handleSessionMoveStart = useCallback(() => {
+    const id = sessionIdRef.current;
+    if (id) setMoveDialogSessionId(id);
+  }, []);
+  const handleTopicMoved = useCallback(
+    (movedSessionId: string, to: TopicPlace) => {
+      handleSessionPatched({ project_id: to }, movedSessionId);
+    },
+    [handleSessionPatched],
+  );
+  const moveDialogOpen = canMoveTopic && session != null && moveDialogSessionId === session.id;
   const {
     actions: sessionActions,
     archiveDialog: sessionArchiveDialog,
@@ -4286,6 +4304,7 @@ export const ChatPage: React.FC = () => {
     // Rename focuses the header's existing click-to-edit title instead of adding
     // a second editor for the same field.
     onRenameStart: handleSessionRenameStart,
+    onMoveStart: canMoveTopic ? handleSessionMoveStart : undefined,
     onOpenSession: handleSessionOpen,
     onArchived: handleSessionArchived,
     // The provider cache feeds the sidebar, not this page's own session copy. The
@@ -5108,6 +5127,13 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {moveDialogOpen && session && (
+        <ChatTopicMoveHost
+          session={session}
+          onClose={() => setMoveDialogSessionId(null)}
+          onMoved={handleTopicMoved}
+        />
+      )}
       {conversationBotName && (
         <ResetConversationDialog
           open={resetDialogOpen}
