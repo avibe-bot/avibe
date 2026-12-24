@@ -1,7 +1,12 @@
 """Owner operations on friend grants. A lookup holds neither lock and is never retried as a database write."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
+from math import ceil
+from threading import Lock
+from time import monotonic
+from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config, config_file_lock
 from core import mail, mail_friend_settings as settings, mail_names
@@ -17,6 +22,42 @@ from vibe.account_session_revoke import pairing_epoch
 from vibe.authorization import AuthorizationContext, require_room_owner
 from vibe.mailboxes import availability, owner_config
 from vibe.remote_access import device_binding
+
+
+# The only caller is the owner Web process. Never retain credentials, share
+# exchange quotas, or hold this small lock during a directory request.
+_previews = WeakKeyDictionary()
+_preview_lock = Lock()
+
+
+def _directory(engine, identity, action, target, credentials, fence):
+    now = monotonic()
+    with _preview_lock:
+        epoch, calls, entries = _previews.get(engine, (None, None, None))
+        if epoch != identity:
+            calls, entries = deque(), {}
+            _previews[engine] = identity, calls, entries
+        while calls and calls[0] <= now - 60:
+            calls.popleft()
+        for label, (stamp, _) in list(entries.items()):
+            if stamp <= now - 60:
+                del entries[label]
+        if action in ("find", "add") and target.label in entries:
+            return entries[target.label][1]
+        if action == "find":
+            if len(calls) >= 20:
+                raise MailError("limit", retry_after=ceil(calls[0] + 60 - now))
+            calls.append(now)
+    directory = Relay(credentials, fence)
+    if target.instance:
+        return directory.lookup_entry(instance_id=target.instance)
+    result = directory.lookup_entry(label=target.label)
+    if action == "find":
+        fence()
+        with _preview_lock:
+            if target.label not in entries or entries[target.label][0] <= now:
+                entries[target.label] = now, result
+    return result
 
 
 def _book(conn, store, config):
@@ -70,22 +111,31 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 return settings.read(conn, book, count=action == "count")
             settings.validate(action, data)
             target = settings.target(conn, book, action, data)
+            if action == "find":
+                if known := settings.find(conn, book, target.label):
+                    return known
+                if not scope[3]:
+                    raise MailError("later")
+            identity = book.binding, pairing_epoch(book.store.config), book.label, scope[3]
 
         def fence():
             with admitted(expected=scope) as (conn, book, _):
                 if settings.target(conn, book, action, data) != target:
                     raise MailError("changed")
 
-        peer = None
+        peer = same_owner = None
         if target:
-            directory = Relay(scope[0], fence)
-            peer = directory.lookup(instance_id=target.instance) if target.instance else directory.lookup(label=target.label)
+            peer, same_owner = _directory(book.store.engine, identity, action, target, scope[0], fence)
             if peer.label == book.label or peer.instance_id == book.binding.local_instance_id:
                 raise MailError("self")
+            if action == "find":
+                with admitted(expected=scope) as (conn, book, _):
+                    return settings.find(conn, book, target.label, peer.instance_id) or dict(
+                        result="found", avibe=peer.label, same_owner=same_owner)
 
         def apply():
             with admitted(write=True, expected=scope) as (conn, book, _):
-                return settings.apply(conn, book, action, data, target, peer)
+                return settings.apply(conn, book, action, data, target, peer, same_owner)
 
         return retry_sqlite_write(apply)
 
@@ -105,6 +155,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             return refused("limit", retry_after=exc.retry_after or 60)
         return refused("later", 503)
     except MailError as exc:
+        if action == "find" and exc.code == "self":
+            return {"result": "self"}, 200
         if exc.code in ("directory_unusable", "retired_key"):
             return refused("later", 503)
         if exc.code in ("bare_avibe", "invalid_address", "invalid_request"):

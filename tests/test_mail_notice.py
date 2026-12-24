@@ -594,9 +594,8 @@ async def test_private_lines_survive_restart_and_last_close_but_never_revive_unr
         mail_lines.enqueue(conn, "bob", mail_lines.REMOVED.format(address="desk@home"))
         mail_lines.enqueue(conn, "bob", mail_lines.CLOSED)
     item, = _items(handler)
+    from storage.models import state_meta
     with store.engine.begin() as conn:
-        conn.execute(mail_lines.work.update().filter_by(kind="notice").values(created_at="now"))
-        from storage.models import state_meta
         conn.execute(state_meta.update().filter_by(key="letters.preview").values(value_json="false"))
     await handler.process(item)
     assert not _items(handler) and not _rows(store.engine)

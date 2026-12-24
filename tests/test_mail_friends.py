@@ -259,11 +259,9 @@ def test_block_precedes_the_cap_is_private_and_explicit_add_reverses_it(homes):
     _next(homes, "Two")
     assert _only(one).state == _only(two).state == "friend"
     queued = homes.store("Two").queue("ses_bob", homes.relay.keys["One"], "alice", "", "body")
-    two.remove("One", request, block=True)
+    two.remove("One", request)
     assert homes.store("Two").status(queued.letter_id).reason == "withdrawn"
-    block, = _rows(two, "blocked")
-    two.unblock(block.id)
-    assert not _rows(two, "blocked") and not _rows(two, "incoming")
+    assert _only(two).state == "ended" and not _rows(two, "blocked") and not _rows(two, "incoming")
 
 
 @pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim"])

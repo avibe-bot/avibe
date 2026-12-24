@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
+from core import mail
 from core.mail import MailError
 from storage.models import (
     mail_addresses as addresses, mail_changes as changes, mail_pins as pins, mail_retired_keys as retired,
@@ -111,7 +112,10 @@ def _install(conn: Connection, change: PinChange, *, local_label: str | None = N
                 **scope, instance_id=peer.instance_id, half=half, public_key=getattr(old, half),
             ))
     if old != peer:
-        conn.execute(insert(pins).values(**scope, **asdict(peer)).on_conflict_do_update(set_=asdict(peer)))
+        values = asdict(peer)
+        if not old or peer.keys() != old.keys():
+            values["key_since"] = mail._now().date().isoformat()
+        conn.execute(insert(pins).values(**scope, **values).on_conflict_do_update(set_=values))
     if peer.label not in ("local", local_label) and (old != peer or change.moved):
         # Pins follow a number. A local address never moves with them unless
         # the owner explicitly adds that address or approves a move.

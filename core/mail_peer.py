@@ -212,8 +212,8 @@ class PeerMailStore:
         if value.type != "letter" or (friend.state == "asked" and (
                 value.request != friend.request or mail_friends.expired(friend, now))):
             return Decision("refused", "refused")
-        confirmation = not value.body and not value.subject
-        if not value.body and not confirmation:
+        confirmation = not value.body
+        if confirmation and len(value.subject) > 64:
             return Decision("refused", "unreadable")
         bot = mail_names.recipient(conn, value.to_name)
         if not bot or not mail._recipient_enabled(conn, bot):
@@ -221,7 +221,7 @@ class PeerMailStore:
         if not self._follow(conn, peer):
             return Decision("refused", "unreadable")
         if friend.state == "asked":
-            mail_friends.promote(conn, self.binding, peer.instance_id)
+            mail_friends.promote(conn, self.binding, peer.instance_id, display_name=value.subject if confirmation else None)
         if confirmation:
             return Decision("discarded", receipt=value.receipt)
         return self._store(conn, peer, value, bot, now)

@@ -25,6 +25,16 @@ def upgrade() -> None:
         op.add_column("mail_friends", sa.Column("key_changed", sa.String()))
     if "same_owner" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_friends")}:
         op.add_column("mail_friends", sa.Column("same_owner", sa.Boolean()))
+    if "nickname" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_friends")}:
+        op.add_column("mail_friends", sa.Column("nickname", sa.String()))
+    if "display_name" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_friends")}:
+        op.add_column("mail_friends", sa.Column("display_name", sa.String()))
+    if "remark" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_friends")}:
+        op.add_column("mail_friends", sa.Column("remark", sa.String()))
+    if "asked_us" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_friends")}:
+        op.add_column("mail_friends", sa.Column("asked_us", sa.Boolean()))
+    if "key_since" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_pins")}:
+        op.add_column("mail_pins", sa.Column("key_since", sa.String()))
     op.create_index("ix_mail_friends_entry", "mail_friends", ["backend_origin", "local_instance_id", "entry_id"],
                     if_not_exists=True)
     op.create_index("ix_mail_friends_state", "mail_friends", ["backend_origin", "local_instance_id", "state", "since"],

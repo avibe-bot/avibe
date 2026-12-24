@@ -83,7 +83,7 @@ def display_peer(conn: Connection, binding: Binding, label: str, peer: Peer, fri
 def follow(conn: Connection, binding: Binding, label: str, peer: Peer, now: datetime, *, claim: bool = False) -> Peer:
     scope = asdict(binding)
     prior = _friend(conn, scope, peer.instance_id)
-    if prior and not claim:
+    if prior and prior.state != "ended" and not claim:
         peer = display_peer(conn, binding, label, peer, prior)
     # Pre-existing grants may not have been used yet, so cover a current
     # name even when the first friend's address row has not been written.
@@ -94,7 +94,7 @@ def follow(conn: Connection, binding: Binding, label: str, peer: Peer, now: date
         conn.execute(insert(addresses).values(**scope, label=peer.label, instance_id=owner.instance_id)
                      .on_conflict_do_nothing())
     mail_holds.follow_friend(conn, binding, label, peer, now, claim=claim)
-    if prior and prior.label != peer.label:
+    if prior and prior.state != "ended" and prior.label != peer.label:
         conn.execute(insert(addresses).values(**scope, label=prior.label, instance_id=peer.instance_id).on_conflict_do_nothing())
         conn.execute(friends.update().filter_by(**scope, instance_id=peer.instance_id).values(label=peer.label, entry_id=str(uuid4())))
         changed(conn)
@@ -162,7 +162,7 @@ def _sender(conn, proposer=None, addressed=None):
 def _schedule(conn, scope, peer, request, to, now, *, proposer=None, note="", addressed=None):
     bot, sender = _sender(conn, proposer, addressed)
     kind = "yes" if addressed else "request"
-    subject = "" if addressed else _CONTROL.sub("", mail_names._bots(conn).get(bot, ""))[:64]
+    subject = _CONTROL.sub("", mail_names._bots(conn).get(bot, ""))[:64]
     payload = dict(bot=bot, sender=sender, request=request, to=to, subject=subject, body=note,
                    letter_id=str(uuid4()) if addressed else request,
                    receipt=secrets.token_urlsafe(32) if addressed else None)
@@ -170,10 +170,10 @@ def _schedule(conn, scope, peer, request, to, now, *, proposer=None, note="", ad
     return bot
 
 
-def promote(conn, binding, instance, *, sender=None):
+def promote(conn, binding, instance, *, sender=None, display_name=None):
     scope = asdict(binding)
     row = conn.execute(friends.update().filter_by(**scope, instance_id=instance, state="asked").values(
-        state="friend", entry_id=str(uuid4())).returning(friends.c.added_by, friends.c.name, friends.c.label)).first()
+        state="friend", display_name=display_name or None, entry_id=str(uuid4())).returning(friends.c.added_by, friends.c.name, friends.c.label)).first()
     if row:
         changed(conn)
         if row.added_by:
@@ -208,7 +208,7 @@ class Friends:
             return True
 
     def _grant(self, conn, peer: Peer, name: str, now, *, incoming=None, note="", proposer=None, confirmed=False,
-               claim=False):
+               claim=False, nickname=None, same_owner=None):
         if peer.instance_id == self.binding.local_instance_id or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
@@ -226,9 +226,13 @@ class Friends:
         request = incoming["request"] if incoming else str(uuid4())
         peer = follow(conn, self.binding, self.label, peer, now, claim=claim)
         conn.execute(work.delete().filter_by(**self.scope, slot=peer.instance_id).where(work.c.kind.in_(("blocked", "incoming"))))
+        keep = existing and (existing.state == "no_answer" or (existing.state == "ended" and not expired(existing, now)))
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend" if incoming else "asked",
                       since=now.isoformat(), added_by=proposer, name=name, note=note,
-                      same_owner=incoming and incoming["same_owner"], key_changed=None)
+                      nickname=nickname if nickname is not None else existing.nickname if keep else None,
+                      remark=existing.remark if keep else None, asked_us=bool(incoming),
+                      display_name=(incoming["subject"] or None) if incoming else None,
+                      same_owner=incoming["same_owner"] if incoming else same_owner, key_changed=None)
         conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
         bot = _schedule(conn, self.scope, peer, request, name, now, proposer=proposer, note=note,
                         addressed=incoming and incoming["to"])
@@ -261,19 +265,25 @@ class Friends:
         conn.execute(work.delete().filter_by(id=entry_id))
         changed(conn)
 
-    def remove(self, instance: str, request: str, *, block=False) -> None:
+    def remove(self, instance: str, request: str) -> None:
         with self.store._connection(write=True, history=True) as conn:
             row = _friend(conn, self.scope, instance)
-            if not row or row.request != request:
+            if not row or row.state == "ended" or row.request != request:
                 raise MailError("changed")
-            self.remove_in(conn, row, block=block)
+            self.remove_in(conn, row)
 
-    def remove_in(self, conn, row, *, block=False):
+    def remove_in(self, conn, row):
         now = mail._now()
         _withdraw(conn, self.scope, row.instance_id)
-        conn.execute(friends.delete().filter_by(**self.scope, instance_id=row.instance_id))
-        if block:
-            _put(conn, self.scope, "blocked", row.instance_id, dict(label=row.label, address=row.name, name=None), now)
+        key = dict(**self.scope, instance_id=row.instance_id)
+        if row.state in ("friend", "stopped") or row.nickname or row.remark:
+            # The original schema requires strings. Empty values are not a
+            # pair, a request or an address. Only local annotations survive.
+            conn.execute(friends.update().filter_by(**key).values(
+                state="ended", since=now.isoformat(), label="", name=None, request="", key_id="", seal_key="", sign_key="",
+                display_name=None, asked_us=None, entry_id=None, added_by=None, note=None, same_owner=None, key_changed=None))
+        else:
+            conn.execute(friends.delete().filter_by(**key))
         _invalidate(conn, self.binding, now)
 
     def unblock(self, entry_id: str) -> None:
@@ -327,7 +337,7 @@ class Friends:
                     if exc.code != "retired_key":
                         raise
                     return
-                promote(conn, self.binding, instance, sender=value.from_name)
+                promote(conn, self.binding, instance, sender=value.from_name, display_name=value.subject)
                 changed(conn)
                 conn.execute(friends.update().filter_by(**self.scope, instance_id=instance).values(
                     entry_id=str(uuid4()), request=value.request, name=value.from_name, same_owner=same_owner))
@@ -335,7 +345,7 @@ class Friends:
             else:
                 _put(conn, self.scope, "incoming", instance, {
                     "peer": asdict(peer), "from": value.from_name, "to": value.to_name, "subject": value.subject,
-                    "note": value.body, "same_owner": same_owner, "request": value.request,
+                    "note": value.body, "same_owner": same_owner, "request": value.request, "bot": mail_names.recipient(conn, value.to_name),
                 }, now, due=now + LIFETIME)
             conn.execute(decisions.insert().values(**identity, recipient_key_id=recipient_key, sender_key_id=peer.key_id,
                                                    action="discarded", charged_at=now.isoformat()))
@@ -395,8 +405,8 @@ class Friends:
         now = mail._now()
         waiting = select(work.c.id).filter_by(**self.scope).where(
             work.c.kind.in_(("incoming", "proposal")), work.c.due_at <= now.isoformat())
-        due = select(friends.c.instance_id).filter_by(**self.scope, state="asked").where(
-            friends.c.since <= (now - LIFETIME).isoformat()).limit(100)
+        due = select(friends.c.instance_id).filter_by(**self.scope).where(
+            friends.c.state.in_(("asked", "ended")), friends.c.since <= (now - LIFETIME).isoformat())
         with self.store._connection() as conn:
             if not conn.scalar(waiting.limit(1)) and not conn.scalar(due.limit(1)):
                 return
@@ -409,6 +419,9 @@ def decline(conn, data):
 
 
 def expire_local(conn, scope, now):
+    gone = select(friends.c.instance_id).filter_by(**scope, state="ended").where(
+        friends.c.since <= (now - LIFETIME).isoformat()).limit(100)
+    conn.execute(friends.delete().filter_by(**scope).where(friends.c.instance_id.in_(gone)))
     pending = work.delete().filter_by(**scope).where(work.c.kind.in_(("incoming", "proposal")),
                                                    work.c.due_at <= now.isoformat())
     for row in conn.execute(pending.returning(work.c.kind, work.c.payload_json)):
@@ -417,7 +430,7 @@ def expire_local(conn, scope, now):
             decline(conn, json.loads(row.payload_json))
     due = select(friends).filter_by(**scope, state="asked").where(friends.c.since <= (now - LIFETIME).isoformat()).limit(100)
     ids = []
-    for row in conn.execute(due):
+    for row in conn.execute(due).all():
         ids.append(row.instance_id)
         if row.added_by:
             mail_lines.enqueue(conn, row.added_by, mail_lines.UNANSWERED.format(to=f"{row.name}@{row.label}"))

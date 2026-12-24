@@ -228,6 +228,7 @@ class MailNoticeHandler:
                 return [], False
             # A closed mailbox can still owe a line, but never an unread count.
             ordinary = bool(mail_names.open_generation(conn))
+
             def page(key):
                 return select(key.label("bot")).where(key > (cursor or ""), key.not_in(occupied) if occupied else True)
 

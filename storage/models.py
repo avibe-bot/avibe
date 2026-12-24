@@ -352,6 +352,10 @@ mail_friends = Table(
     Column("seal_key", String, nullable=False),
     Column("sign_key", String, nullable=False),
     Column("key_id", String, nullable=False),
+    Column("nickname", String),
+    Column("display_name", String),
+    Column("remark", String),
+    Column("asked_us", Boolean),
     Column("request", String, nullable=False),
     Column("state", String, nullable=False),
     Column("name", String),
@@ -422,6 +426,7 @@ mail_pins = Table(
     Column("seal_key", String, nullable=False),
     Column("sign_key", String, nullable=False),
     Column("key_id", String, nullable=False),
+    Column("key_since", String),
 )
 
 mail_addresses = Table(

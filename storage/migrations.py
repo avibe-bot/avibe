@@ -1727,8 +1727,10 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
     if expected is HEAD_TABLES:
         if (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
             return False
-        if not {"name", "since", "added_by", "note", "key_changed", "same_owner", "entry_id"}.issubset(
-                _column_names(conn, "mail_friends")):
+        if "key_since" not in _column_names(conn, "mail_pins"):
+            return False
+        if not {"name", "since", "added_by", "note", "key_changed", "same_owner", "entry_id", "nickname",
+                "display_name", "remark", "asked_us"}.issubset(_column_names(conn, "mail_friends")):
             return False
         if not {"peer_instance_id", "peer_message_id", "claimed_date"}.issubset(_column_names(conn, "mail_letters")):
             return False

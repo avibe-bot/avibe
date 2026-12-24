@@ -466,10 +466,20 @@ class Relay:
         return result
 
     def lookup(self, *, label: str | None = None, instance_id: str | None = None) -> Peer:
+        return self.lookup_entry(label=label, instance_id=instance_id)[0]
+
+    def lookup_entry(self, *, label: str | None = None, instance_id: str | None = None) -> tuple[Peer, bool | None]:
         _require((label is None) != (instance_id is None))
         selector = {"label": label} if label is not None else {"instance_id": instance_id}
         _, obj = self._call("lookup", selector)
-        _exact(obj, "instance_id", "label", "seal_key", "sign_key", "key_id")
+        _require(isinstance(obj, _Object))
+        claim = None
+        if "same_owner" in obj:
+            _require(type(obj["same_owner"]) is bool)
+            _exact(obj, "instance_id", "label", "seal_key", "sign_key", "key_id", "same_owner")
+            claim = obj.pop("same_owner")
+        else:
+            _exact(obj, "instance_id", "label", "seal_key", "sign_key", "key_id")
         _require(selector.items() <= obj.items() and type(obj["label"]) is str and _LABEL.fullmatch(obj["label"]))
         _require(obj["label"] != "local" and obj["instance_id"] != "local")
         try:
@@ -478,7 +488,7 @@ class Relay:
         except ValueError:
             raise RelayError(Failure.PROTOCOL) from None
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
-        return Peer(**obj)
+        return Peer(**obj), claim
 
     def compare_friends(self, state: str, marks: set[Mark]) -> tuple[set[Mark], set[Mark]]:
         _, obj = self._call("friends", dict(state=state, all=[vars(m) for m in sorted(marks)]))

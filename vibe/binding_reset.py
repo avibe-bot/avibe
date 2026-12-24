@@ -273,14 +273,17 @@ def _advance(record, *, open_source=None):
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,
             # key, binding or retry payload. A replay of reset is idempotent.
-            mail_names.close_mailbox(conn, None, mail._now())
+            if mail_names.close_mailbox(conn, None, mail._now()):
+                conn.execution_options(mailboxes_changed=True)
             mail.outbox_end(conn, mail_outbox.c.state.in_(("waiting", "held")), "pairing_reset")
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))
             for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_open_limits,
                           mail_peer_refs, mail_pins, mail_retired_keys):
-                conn.execute(table.delete())
+                removed = conn.execute(table.delete())
+                if table in (mail_friends, mail_friend_work) and removed.rowcount:
+                    conn.execution_options(mail_friends_changed=True)
         for generation in generations | {record['registry']}:
             epoch = pairing_epoch(cfg) if generation == record['registry'] else None
             device_registry.retire_binding(generation, epoch=epoch, now=int(time.time()))

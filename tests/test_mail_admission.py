@@ -159,8 +159,9 @@ def test_legacy_decisions_prefer_the_stored_letter_across_receiving_keys(client)
     assert not client.store.log()
 
 
-def test_only_an_empty_subject_and_empty_body_are_a_confirmation_and_bots_cannot_send_one(client):
-    assert _receive(client, content=_frame(HEADER, b"")) == Decision("refused", "unreadable")
+def test_confirmation_name_is_bounded_and_bots_cannot_send_one(client):
+    assert _receive(client, content=_frame(HEADER | {"subject": "x" * 65}, b"")) == Decision("refused", "unreadable")
+    assert _receive(client, content=_frame(HEADER, b"")) == Decision("discarded", receipt=HEADER["receipt"])
     for body in ("", " \n\t "):
         with pytest.raises(MailError, match="no_text"):
             client.preflight("ses_alice", Address("bob", BOB.label), "subject", body)

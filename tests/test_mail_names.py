@@ -53,7 +53,8 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
         assert db.execute("SELECT receipt, request FROM mail_outbox").fetchone() == (None, None)
-        later = {models.mail_friends: {"entry_id", "name", "since", "added_by", "note", "key_changed", "same_owner"}}
+        later = {models.mail_friends: {"entry_id", "name", "since", "added_by", "note", "key_changed", "same_owner",
+                                        "nickname", "display_name", "remark", "asked_us"}}
         for table in (models.mail_names, models.mail_friends, models.mail_decisions, models.mail_outbox):
             assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - later.get(table, set())
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):

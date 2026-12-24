@@ -21,11 +21,11 @@ from vibe.authorization import AuthorizationContext, can_receive_workbench_event
 from vibe.mail_friends import request_friends
 
 ROOT = "/api/mail/friends"
-VERBS = ("add", "answer", "withdraw", "again", "remove", "block", "unblock")
+VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "unblock")
 
 
-def _api(homes, name, action="list", status=200, **kwargs):
-    engine = homes.use(name).engine
+def _api(homes, home, action="list", status=200, **kwargs):
+    engine = homes.use(home).engine
     value, code = request_friends(lambda: engine, instance_owner_context(), action, kwargs)
     assert code == status, value
     return value
@@ -95,7 +95,7 @@ def test_proposal_is_local_bound_to_the_actual_bot_and_does_not_grant_mail(homes
     assert _propose(homes, address="else@two", session="ses_bob")["code"] == "already_asked"
     assert _api(homes, "One", "count") == {"waiting": 1}
     proposal, = _api(homes, "One")["proposals"]
-    assert proposal == dict(id=proposal["id"], bot="alice", session="ses_alice", address="bob@two",
+    assert proposal == dict(id=proposal["id"], bot="alice", name="alice", session="ses_alice", address="bob@two",
                             reason="a reason", at=homes.relay.now.isoformat())
     assert not one.current().dirty and not _rows(one, "request")
     for i in range(19):
@@ -117,7 +117,7 @@ def test_proposal_is_local_bound_to_the_actual_bot_and_does_not_grant_mail(homes
     assert _propose(homes)["code"] == "mailbox_disabled"
 
 
-def test_owner_approval_and_promotion_notify_once_then_private_block_and_explicit_readd(homes, monkeypatch):
+def test_owner_approval_and_promotion_notify_once_then_private_removal_and_explicit_readd(homes, monkeypatch):
     one, two = _two(homes)
     events = []
     monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
@@ -125,7 +125,8 @@ def test_owner_approval_and_promotion_notify_once_then_private_block_and_explici
     assert _propose(homes)["ok"]
     proposal, = _api(homes, "One")["proposals"]
     sent = _api(homes, "One", "answer", id=proposal["id"], answer="agree")
-    assert sent == dict(id=sent["id"], address="bob@two", avibe="two", by=dict(kind="bot", bot="alice"),
+    assert sent == dict(id=sent["id"], address="bob@two", avibe="two", by=dict(kind="bot", bot="alice", name="alice"),
+                        name=None, named=False,
                         at=homes.relay.now.isoformat(), note="a reason", state="waiting")
     assert proposal["id"] != sent["id"] != _only(one).request
     assert _api(homes, "One")["sent"] == [sent] and not _api(homes, "One")["proposals"]
@@ -133,11 +134,11 @@ def test_owner_approval_and_promotion_notify_once_then_private_block_and_explici
     _next(homes, "One")
     _next(homes, "Two")
     req, = _api(homes, "Two")["requests"]
-    assert req["id"] != _only(one).request and req["address"] == "alice@one" and req["wants"] == "bob"
+    assert req["id"] != _only(one).request and req["address"] == "alice@one" and req["wants"] == dict(bot="bob", name="bob")
     assert req["note"] == "a reason" and req["warning"] is None and req["key_changed_on"] is None
     assert _api(homes, "Two", "count") == {"waiting": 1}
     friend = _api(homes, "Two", "answer", id=req["id"], answer="agree")
-    assert friend["added_by"] == dict(kind="owner", bot=None) and friend["name"] is None
+    assert friend["added_by"] == dict(kind="them", bot=None, name=None) and friend["name"] is None
     assert friend["state"] == "friend" and friend["id"] != req["id"]
     assert _lines(two, "bob") == ["New friend: alice@one. You can write to each other."]
     _next(homes, "Two")
@@ -151,12 +152,24 @@ def test_owner_approval_and_promotion_notify_once_then_private_block_and_explici
     assert can_receive_workbench_event(instance_owner_context(), topic)
     assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
     calls = homes.relay.calls.copy()
-    assert _api(homes, "Two", "block", id=friend["id"]) == {}
-    block, = _api(homes, "Two")["blocked"]
-    assert block["address"] == "alice@one" and block["id"] != friend["id"]
+    edited = _api(homes, "Two", "edit", id=friend["id"], name="Mine", remark="private")
+    assert edited["name"] == "Mine" and edited["remark"] == "private" and edited["named"]
+    assert _api(homes, "Two", "remove", 409, id=friend["id"]) == {"error": "changed"}
+    assert _api(homes, "Two", "remove", id=edited["id"]) == {}
+    ended = _only(two)
+    assert ended.state == "ended" and not any((ended.request, ended.key_id, ended.seal_key, ended.sign_key, ended.label))
     assert not _api(homes, "Two")["friends"] and homes.relay.calls == calls
-    assert _api(homes, "Two", "add", address="alice@one")["state"] == "waiting"
-    assert not _api(homes, "Two")["blocked"]
+    homes.relay.advance(86400)
+    added = _api(homes, "Two", "add", address="alice@one")
+    assert added["state"] == "waiting" and added["named"] and added["name"] == "Mine"
+    assert _only(two).remark == "private"
+    with two.store.engine.connect() as conn:
+        assert conn.scalar(select(models.mail_pins.c.key_since)) == friend["key_since"]
+    _api(homes, "Two", "withdraw", id=added["id"])
+    homes.relay.advance(30 * 86400)
+    two.expire()
+    with two.store.engine.connect() as conn:
+        assert not conn.scalar(select(models.mail_friends.c.instance_id))
 
 
 def test_unanswered_resend_by_number_and_local_withdrawal(homes):
@@ -259,3 +272,72 @@ def test_count_and_used_are_two_bounded_indexed_reads_not_one_per_name(homes):
     assert not any("SCAN mail_" in s for s in count + used)
     counts = {name["name"]: name["used"] for bot in boxes for name in bot["names"]}
     assert counts["bob"] == 1 and counts["alice"] == 0
+    plans.clear()
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        friend, = _api(homes, "Two")["friends"]
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    history, = [plan for plan in plans if any("mail_letters" in step for step in plan)]
+    assert all(any("SEARCH mail_letters" in s and key in s for s in history) for key in ("to_bot=", "from_bot="))
+    assert not any("SCAN mail_letters" in s for s in history)
+    assert friend["with"] == [dict(bot="bob", name="bob", letters=2, last=friend["last"])] and friend["last"]
+
+
+def test_preview_bound_to_the_avibe_not_the_mailbox_and_add_reuses_only_a_recent_lookup(homes, monkeypatch):
+    from vibe import mail_friends
+
+    one, _ = _two(homes)
+    clock = [100.0]
+    monkeypatch.setattr(mail_friends, "monotonic", lambda: clock[0])
+    server = homes.relay
+    before = server.calls["lookup"]
+    assert _api(homes, "One", "find", address="bob@one") == {"result": "self"}
+    assert _api(homes, "One", "find", address="absent@two") == dict(result="found", avibe="two", same_owner=None)
+    assert _api(homes, "One", "find", address="bob@two")["result"] == "found"
+    assert server.calls["lookup"] == before + 1
+    clock[0] += 60
+    server.override["lookup"] = 200, dict(**vars(server.keys["Two"]), same_owner=False)
+    assert _api(homes, "One", "find", address="desk@two")["same_owner"] is False
+    sent = _api(homes, "One", "add", address="bob@two", name="Mine")
+    assert sent["named"] and sent["name"] == "Mine" and _only(one).same_owner is False
+    assert _api(homes, "One", "find", address="desk@two") == dict(result="known", kind="sent", id=sent["id"], name="Mine")
+    assert server.calls["lookup"] == before + 2
+    assert _api(homes, "One", "edit", 422, id=sent["id"], remark="a" * 201) == {"error": "invalid_request"}
+    assert _api(homes, "One", "edit", id=sent["id"], name="")["name"] is None
+
+
+def test_owner_preview_budget_cannot_spend_a_letter_bucket_and_rejects_non_boolean_claim(homes, monkeypatch):
+    from vibe import mail_friends
+
+    _two(homes)
+    monkeypatch.setattr(mail_friends, "monotonic", lambda: 123.0)
+    server = homes.relay
+    server.override["lookup"] = 200, dict(**vars(server.keys["Two"]), same_owner=1)
+    assert _api(homes, "One", "find", 503, address="bob@two") == {"error": "later"}
+    del server.override["lookup"]
+    for i in range(19):
+        assert _api(homes, "One", "find", 409, address=f"desk@missing{i}") == {"error": "unknown_avibe"}
+    assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "limit", "retry_after": 60}
+    assert "lookup" not in homes.use("One").limits
+    assert _api(homes, "One", "add", address="bob@two")["state"] == "waiting"
+
+
+def test_confirmation_supplies_display_name_once_and_private_name_wins(homes):
+    one, two = _two(homes)
+    with two.store.engine.begin() as conn:
+        table = models.agents
+        conn.execute(table.update().where(table.c.metadata_json.contains('"handle": "bob"')).values(
+            metadata_json=json.dumps({"bot": {"handle": "bob", "display_name": "Bob Desk"}})))
+    _api(homes, "One", "add", address="bob@two", name="My desk")
+    _next(homes, "One")
+    _next(homes, "Two")
+    request, = _api(homes, "Two")["requests"]
+    assert request["wants"] == dict(bot="bob", name="Bob Desk")
+    _api(homes, "Two", "answer", id=request["id"], answer="agree")
+    _next(homes, "Two")
+    _next(homes, "One")
+    friend, = _api(homes, "One")["friends"]
+    assert friend["name"] == "My desk" and _only(one).display_name == "Bob Desk"
+    assert _api(homes, "One", "edit", id=friend["id"], name="")["name"] == "Bob Desk"
+    assert not one.store.log()
