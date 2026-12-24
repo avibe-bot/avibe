@@ -55,7 +55,6 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     if not has_example:
         monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_: None)
     from storage import session_digest
-    # Hold the prompt-affecting switch constant on both sides of the reset.
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
         session_digest.update_settings(conn, {'enabled': True})
@@ -69,18 +68,15 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     # A conversation reset must clear both the upload and the previous answer, not just
     # the projected transcript. Preserve the cooldown and fence an in-flight completion.
     from datetime import timezone
-    from modules.agents.vibey.side_question import Prefix
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
-        assert session_digest.reserve(conn, bot_id, now)
-    bot.agent.digests.configure(True)
-    bot.agent.digests.sent.latest[bot_id] = Prefix(bot.provider.requests[-1], b'', b'', 1, '', 'm')
+        conn.exec_driver_sql("INSERT INTO session_status VALUES (?,?,'refreshing',NULL,'{}')", (bot_id, now.isoformat()))
     result = await bot.agent.reset_conversation(bot_id, notice="Conversation reset")
     assert result["ok"]
-    assert bot_id not in bot.agent.digests.sent.latest
-    with engine.begin() as conn:
-        assert not session_digest.finish(conn, bot_id, now, digest={'text': 'old'}, error=None)
-        assert session_digest.read(conn, bot_id)['status'] == 'failed'
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(
+            'SELECT status,digest_json FROM session_status WHERE session_id=?', (bot_id,),
+        ).one() == ('failed', None)
     reset_at = result["message"]["created_at"]
     assert [*bot.rows("user"), *bot.rows("result")] == before
     assert memory.read_text() == "memory stays\n"

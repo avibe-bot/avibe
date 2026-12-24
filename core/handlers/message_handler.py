@@ -41,7 +41,7 @@ from modules.agents.catalog import AGENT_BACKENDS, NATIVE_CLI_BACKENDS, display_
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
 
-from .base import BaseHandler, stop_failed_suggests_new
+from .base import BaseHandler, _ROOM_STOP_STATE
 
 logger = logging.getLogger(__name__)
 
@@ -1146,10 +1146,30 @@ class MessageHandler(BaseHandler):
         client = clients.get(platform) if isinstance(clients, dict) else self._get_im_client(context)
         return sender, await self._channel_names.lookup(client, context)
 
+    async def _send_removed_bot_notice(self, context: MessageContext, name: str) -> None:
+        from dataclasses import replace
+
+        platform = resolve_context_platform(context)
+        lookup_platform = "lark" if platform == "feishu" else platform
+        clients = getattr(self.controller, "im_clients", None)
+        client = clients.get(lookup_platform) if isinstance(clients, dict) else self._get_im_client(context)
+        if client is None:
+            logger.warning("Skipping removed-Bot notice: no IM client for %s", lookup_platform or "unknown")
+            return
+        target = replace(context, thread_id=None) if lookup_platform == "telegram" and context.thread_id == "1" else context
+        try:
+            formatter = getattr(client, "formatter", self.formatter)
+            escape = getattr(formatter, "escape_special_chars", None)
+            escaped_name = escape(name) if callable(escape) else name
+            text = self._t("message.removedBotNotice", name=escaped_name)
+            await client.send_message(target, text, parse_mode="markdown")
+        except Exception:
+            logger.warning("Failed to send removed-Bot notice to %s", lookup_platform or "unknown", exc_info=True)
+
     async def _deliver_bot_input(self, context: MessageContext, handle: str, message: str) -> None:
         from core.bots import bot_directory
         from core.runtime_work import land_step
-        from .im_delivery import deliver_bot_input, reserve_bot_input
+        from .im_delivery import RemovedBotNotice, deliver_bot_input, reserve_bot_input
 
         manager = self.controller.session_turns
         sender, channel = await self._input_names(context)
@@ -1166,7 +1186,7 @@ class MessageHandler(BaseHandler):
                 reserve_bot_input, context, handle, message, sender, files, channel_name=channel,
             ))
             row = step.result()
-            if row and lease:
+            if isinstance(row, dict) and lease:
                 lease.adopt()
             if cancelled:
                 raise asyncio.CancelledError
@@ -1175,6 +1195,9 @@ class MessageHandler(BaseHandler):
         finally:
             if lease:
                 lease.release()
+        if isinstance(row, RemovedBotNotice):
+            await self._send_removed_bot_notice(context, row.name)
+            return
         # The transaction, not the subsequent Turn, owns this input now.
         context.resolve_inbound(received=True)
         result = await deliver_bot_input(manager, row, has_attachments=bool(files))
@@ -1954,6 +1977,9 @@ class MessageHandler(BaseHandler):
 
     async def _handle_inline_stop(self, context: MessageContext) -> bool:
         """Route inline 'stop' messages to the active agent."""
+        return await self._run_bounded_room_stop(context, self._handle_inline_stop_inner(context), timeout_result=True)
+
+    async def _handle_inline_stop_inner(self, context: MessageContext) -> bool:
         try:
             if not self.session_handler:
                 raise RuntimeError("Session handler not initialized")
@@ -1989,6 +2015,9 @@ class MessageHandler(BaseHandler):
                         engine=db_engine,
                     )
                     session_id = str((existing or {}).get("id") or "").strip()
+                    self._note_stop_backend(existing.get("agent_backend") if isinstance(existing, dict) else None)
+            if self._room_stop_closed():
+                return True
             if session_id and callable(cancel):
                 result = await cancel(session_id, person_stop=True, wait_for_interrupt=True)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
@@ -1996,16 +2025,8 @@ class MessageHandler(BaseHandler):
                     if result.get("joined_existing_interrupt") is True:
                         logger.warning("Inline Stop joined an unconfirmed interrupt for session=%s", session_id)
                         if not (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
-                            backend = result.get("backend")
                             try:
-                                await self._get_im_client(context).send_message(
-                                    context,
-                                    self._t(
-                                        "error.stopFailed"
-                                        if stop_failed_suggests_new(backend)
-                                        else "error.stopFailedShort"
-                                    ),
-                                )
+                                await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send inline joined-interrupt stop notice", exc_info=True)
                     elif (
@@ -2014,19 +2035,13 @@ class MessageHandler(BaseHandler):
                         and not (context.platform_specific or {}).get("suppress_stop_no_active_notice")
                     ):
                         try:
-                            await self._get_im_client(context).send_message(
-                                context,
-                                self._t("command.stop.waitCanceled"),
-                            )
+                            await self._say_stop(context, self._t("command.stop.waitCanceled"))
                         except Exception:
                             logger.warning("Failed to send inline wait-stop confirmation", exc_info=True)
                     return True
                 code = result.get("code") if isinstance(result, dict) else None
                 if code == "not_in_flight":
-                    await self._get_im_client(context).send_message(
-                        context,
-                        f"ℹ️ {self._t('command.stop.noActiveSession')}",
-                    )
+                    await self._say_stop(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
                     return False
                 reason = result.get("reason") if isinstance(result, dict) else None
                 backend = result.get("backend") if isinstance(result, dict) else None
@@ -2038,14 +2053,7 @@ class MessageHandler(BaseHandler):
                     backend,
                 )
                 try:
-                    await self._get_im_client(context).send_message(
-                        context,
-                        self._t(
-                            "error.stopFailed"
-                            if stop_failed_suggests_new(backend)
-                            else "error.stopFailedShort"
-                        ),
-                    )
+                    await self._say_stop_failed(context, backend)
                 except Exception as send_error:
                     logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
                 return True
@@ -2065,8 +2073,11 @@ class MessageHandler(BaseHandler):
                 else:
                     base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
             agent_name = self.controller.resolve_agent_for_context(context)
+            from dataclasses import replace
+
+            req_context = replace(context, platform_specific={**(context.platform_specific or {}), "suppress_stop_no_active_notice": True})
             request = AgentRequest(
-                context=context,
+                context=req_context,
                 message="stop",
                 user_message="",
                 working_path=working_path,
@@ -2074,21 +2085,28 @@ class MessageHandler(BaseHandler):
                 composite_session_id=composite_key,
                 session_key=session_key,
             )
+            if self._room_stop_closed():
+                return True
             try:
                 handled = await self.controller.agent_service.handle_stop(agent_name, request)
             except KeyError:
-                await self._handle_missing_agent(context, agent_name)
+                if (state := _ROOM_STOP_STATE.get()) is None or not state.closed:
+                    if state is not None:
+                        state.closed = True
+                    await self._handle_missing_agent(context, agent_name)
                 return False
             if not handled:
-                await self._get_im_client(context).send_message(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
+                from modules.agents.service import STALE_STOP_REASONS
+
+                if request.stop_failure_reason and request.stop_failure_reason not in STALE_STOP_REASONS:
+                    await self._say_stop_failed(context, agent_name)
+                else:
+                    await self._say_stop(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
             return handled
         except Exception as e:
             logger.error(f"Error handling inline stop: {e}", exc_info=True)
             try:
-                await self._get_im_client(context).send_message(
-                    context,
-                    self._t("error.stopFailedShort"),
-                )
+                await self._say_stop_failed(context)
             except Exception as send_error:
                 logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
             return True

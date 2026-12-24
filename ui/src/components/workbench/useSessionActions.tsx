@@ -202,7 +202,9 @@ export const useSessionActions = ({
     // "Reference this session" needs a chat composer mounted somewhere else — you
     // cannot reference the session you are already typing in, which is also why
     // the chat header never shows this row for its own session.
-    const canReference = insertTarget != null && insertTarget.sessionId !== target.id;
+    // A topic with a partner runs nothing itself: there is nothing to fork, to hide or to refer to.
+    const partnerTopic = target.visibility === 'topic';
+    const canReference = !partnerTopic && insertTarget != null && insertTarget.sessionId !== target.id;
     const rows: SessionActionDescriptor[] = botSession ? [] : [
       ...(onMoveStart
         ? [
@@ -243,7 +245,7 @@ export const useSessionActions = ({
         onSelect: () => insertTarget?.insertSessionReference(target.id, target.title),
       });
     }
-    if (lifecycleWritable && !botSession) {
+    if (lifecycleWritable && !botSession && !partnerTopic) {
       rows.push({
         id: 'fork',
         group: 'continue',
@@ -258,7 +260,7 @@ export const useSessionActions = ({
         onSelect: () => void fork(),
       });
     }
-    if (!botSession) rows.push({
+    if (!botSession && !partnerTopic) rows.push({
       id: 'visibility',
       group: 'continue',
       icon: inBackground ? Eye : EyeOff,

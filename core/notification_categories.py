@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Iterable, Mapping
 
-from sqlalchemy import and_, case, func, literal, select
+from sqlalchemy import and_, case, func, literal, or_, select
+from storage.agent_session_rows import SESSION_ID_ALPHABET, is_partner_topic
 from sqlalchemy.engine import Connection
 
 CATEGORY_BOT = "bot"
@@ -37,7 +38,7 @@ def current_bot_session_ids(conn: Connection) -> frozenset[str]:
     return frozenset(bot.session_id for bot in list_bots_in(conn) if bot.agent.enabled)
 
 
-def current_bot_session_predicate(session_id_column):
+def current_bot_session_predicate(session_id_column, *, topics=True):
     """Return a SQL predicate for a current Bot permanent Session.
 
     Keeping this expression here lets the Inbox query classify and filter in the
@@ -61,10 +62,10 @@ def current_bot_session_predicate(session_id_column):
             removed_at.is_(None),
         )
     )
-    return and_(
-        session_id_column.is_not(None),
-        session_id_column.in_(bot_session_ids),
-    )
+    match = session_id_column.in_(bot_session_ids)
+    if topics:
+        match = or_(match, session_id_column.op("GLOB")("top" + f"[{SESSION_ID_ALPHABET}]" * 10))
+    return and_(session_id_column.is_not(None), match)
 
 
 def category_expression(session_id_column):
@@ -84,7 +85,7 @@ def category_for_session_id(
     """Classify one Inbox destination from the Bot registry snapshot."""
 
     bot_ids = bot_session_ids if isinstance(bot_session_ids, (set, frozenset)) else set(bot_session_ids)
-    return CATEGORY_BOT if session_id is not None and str(session_id) in bot_ids else CATEGORY_SESSION
+    return CATEGORY_BOT if is_partner_topic(session_id) or str(session_id) in bot_ids else CATEGORY_SESSION
 
 
 def split_unread_counts(
@@ -97,6 +98,6 @@ def split_unread_counts(
     bot_ids = set(bot_session_ids)
     counts = {CATEGORY_BOT: 0, CATEGORY_SESSION: 0}
     for session_id, count in unread_by_session.items():
-        category = CATEGORY_BOT if session_id in bot_ids else CATEGORY_SESSION
+        category = CATEGORY_BOT if is_partner_topic(session_id) or session_id in bot_ids else CATEGORY_SESSION
         counts[category] += int(count)
     return counts

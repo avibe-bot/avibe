@@ -1179,6 +1179,13 @@ def _owners_hidden_from_session(
 ) -> list[str]:
     """Subscription owners who cannot read this Bot conversation."""
     from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
+    from storage.agent_session_rows import is_partner_topic
+
+    if is_partner_topic(session_id):
+        from storage.project_access_service import can_read_partner_topic
+        from vibe.authorization import instance_owner_context
+        return [key for key in user_keys if not can_read_partner_topic(
+            conn, instance_owner_context() if key == 'local' else contexts.get(key))]
 
     if not session_id or not is_bot_session_id(session_id) or not is_bot_session(conn, session_id):
         return []
@@ -1225,8 +1232,10 @@ def _badge_count_for_user_key(
                 for project_id in project_access_service.accessible_project_ids(conn, context)
             ]
 
+    from storage.project_access_service import can_read_partner_topic
+    from vibe.authorization import instance_owner_context
     per_session = messages_service.unread_counts_by_session(
-        conn,
+        conn, topics=can_read_partner_topic(conn, instance_owner_context() if user_key == 'local' else contexts[user_key]),
         platform="avibe",
         scope_ids=scope_ids,
         include_visible_bots=user_key == "local" or contexts[user_key].can_read_instance,

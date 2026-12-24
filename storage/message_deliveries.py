@@ -76,6 +76,7 @@ WEB_BOT_CONVERSATION = "web_bot_conversation"
 # ``ui.steer_session_messages``; the steer reads it back from the Delivery's history.
 STEER_SESSION_MESSAGES_REASON = "setting:steer_session_messages"
 OWNER_TOPIC_REASON = "owner_topic"
+TOPIC_INPUT = "topic:"
 
 
 def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -844,6 +845,9 @@ def _delivery_payload_from_snapshot(
     snapshot: dict[str, Any],
 ) -> dict[str, Any]:
     content = _json_object(snapshot.get("content_json"))
+    if snapshot.get("content_text") is not None:
+        # An accepted Delivery reads its Message instead of the original snapshot.
+        content.setdefault("text", snapshot["content_text"])
     metadata = _json_object(snapshot.get("metadata_json"))
     retry_receipt = explicit_start_retry_receipt(row) if row.get("state") == "queued" else None
     return {
@@ -1017,6 +1021,10 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
     metadata = value.get("metadata")
     if not isinstance(metadata, dict):
         metadata = _json_object(value.get("metadata_json"))
+    from storage.agent_session_rows import is_partner_topic
+    provenance = scheduled_delivery_provenance({'metadata': metadata, 'source': value.get('source')}) or {}
+    spec = provenance.get('platform_specific')
+    origin = spec.get('im_origin') if isinstance(spec, dict) else None
     kind = (
         normalize_message_kind(value.get("message_kind"))
         if "message_kind" in value
@@ -1033,6 +1041,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         legacy_admitted_user_id(metadata)
         if value.get("platform") == "avibe" and not value.get("author_id") else None,
         _delegated_authority_merge_identity(metadata),
+        # A private topic and a public Harness input cannot share one display row.
+        isinstance(origin, dict) and is_partner_topic(origin.get('channel_id')),
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
@@ -1099,6 +1109,9 @@ def insert_turn(
     dispatch_text: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    from storage.agent_session_rows import require_runnable_session
+
+    require_runnable_session(session_id)
     timestamp = now or turn_now_iso()
     has_started = state in {"starting", "active"}
     resolved_attempt_id = start_attempt_id or new_attempt_id() if has_started else None
@@ -1168,6 +1181,9 @@ def insert_delivery(
 ) -> dict[str, Any]:
     from core import device_channel_release
 
+    from storage.agent_session_rows import require_runnable_session
+
+    require_runnable_session(session_id)
     # Waiting custody needs subsecond order even if the browser routes did
     # not start. Keep the released timestamp shape for unrelated submissions.
     from storage.browser_handover_receipts import parked_wait_exists
@@ -1386,6 +1402,9 @@ def cas_delivery(
     if (result.rowcount == 1 and values.get('state') in ('retired', 'reserved')
             and revision_replies.FACTS in (current.get('delivery_history_json') or '')):
         revision_replies.transition(conn, current, values['state'], history_event or {})
+    if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
+        from core import partner_topics
+        partner_topics.retire(conn, current)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -1900,7 +1919,7 @@ def _insert_message(
     accepted_at: str,
 ) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
-    from storage.messages_service import canonical_message_timestamp
+    from storage.messages_service import canonical_message_timestamp, stored_content
 
     existing = conn.execute(select(messages).where(messages.c.id == message_id)).mappings().first()
     normalized_accepted_at = canonical_message_timestamp(accepted_at)
@@ -1952,6 +1971,14 @@ def _insert_message(
 
         values.update(type="agent_initiated", content_text=None, created_at=normalized_accepted_at,
                       delivered_at=quota_episode.trial_order(conn, snapshot["session_id"]) or normalized_accepted_at)
+    # Keep the hashed snapshot and dispatch payload intact, and compact against
+    # the final content_text column (hidden ~quota_ continuations set it to
+    # None and keep their display label in content_json["text"] for promotion).
+    # On retry a released writer may already have stored uncompacted JSON.
+    if existing is None or existing["content_json"] != values["content_json"]:
+        content = _json_object(values["content_json"])
+        if "text" in content:
+            values["content_json"] = _canonical_json(stored_content(content, values["content_text"]))
     if existing is None:
         conn.execute(messages.insert().values(**values))
         stamp_message(conn, snapshot["session_id"], message_id)
@@ -3253,6 +3280,10 @@ def carry_accepted_inputs(
     to write in the same transaction (``SessionTurnManager._record_turn_carry_notices``).
     """
     turn_id = str(turn["id"])
+    # Both the terminal writer and a steer receipt arriving after it meet here.
+    if any(row['id'].startswith(TOPIC_INPUT) for row in rows):
+        from core import partner_topics
+        partner_topics.settle(conn, turn, rows)
     reason = _carry_reason(turn)
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
@@ -4271,6 +4302,18 @@ def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | N
         .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(1),
     )
+
+
+def topic_only(conn, turn_id, *, read=False):
+    """``read``: only what the model had in its context. A steer accepted while a
+    response is being written opens the Turn for the next one, not for this one."""
+    ids = select(message_deliveries.c.id).where(
+        message_deliveries.c.turn_id == turn_id, message_deliveries.c.state == 'accepted')
+    if read:
+        ids = ids.join(messages, messages.c.id == message_deliveries.c.message_id).where(messages.c.context_seq.is_not(None))
+    # Callers have established a topic start. Before acceptance, including
+    # start failure and recovery, no shared input has opened this Turn.
+    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids))
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:

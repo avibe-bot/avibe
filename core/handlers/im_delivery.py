@@ -6,13 +6,16 @@ import asyncio
 import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
+from config.json_time import json_dumps, utc_now_iso
 from config.v2_settings import make_thread_native_id
-from core.bots import bot_session_id
+from core.bots import RESERVED_BOT_HANDLES, bot_session_id
 from core.im_input import admit_bot_im_input
 from core.message_context import resolve_context_platform, resolve_context_thread_id
 from modules.im import MessageContext
@@ -20,7 +23,7 @@ from modules.im.base import FileAttachment
 from storage import media_service, message_deliveries
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
-from storage.models import scope_settings
+from storage.models import agent_sessions, agents, scope_settings, state_meta
 from storage.settings_service import make_scope_id, room_handles
 
 logger = logging.getLogger(__name__)
@@ -110,7 +113,7 @@ def register_im_files(
     return refs
 
 
-def _still_bound(conn: Connection, context: MessageContext, handle: str) -> bool:
+def _still_bound(conn: Connection, context: MessageContext, handle: str) -> str | None:
     """A download or name lookup may have raced a rebind, disable, or revocation."""
     platform = resolve_context_platform(context)
     if platform == "feishu":
@@ -126,11 +129,44 @@ def _still_bound(conn: Connection, context: MessageContext, handle: str) -> bool
     )}
     route = rows.get(topic) or rows.get(room)
     if not route or not route.enabled:
-        return False
+        return None
     settings = json.loads(route.settings_json)
     if not dm and settings.get("require_bind") and not (sender in rows and rows[sender].enabled):
-        return False
-    return room_handles(route.scope_id, settings) == [handle]
+        return None
+    return route.scope_id if room_handles(route.scope_id, settings) == [handle] else None
+
+
+@dataclass(frozen=True)
+class RemovedBotNotice:
+    name: str
+
+
+def _claim_removal(conn: Connection, scope_id: str, handle: str) -> RemovedBotNotice | None:
+    # A removal retains the Bot home. Never infer one from unavailability alone.
+    if handle in RESERVED_BOT_HANDLES:
+        return None
+    home, agent = agent_sessions.c, agents.c
+    metadata = conn.scalar(
+        select(agent.metadata_json).select_from(agent_sessions.join(agents, agent.id == home.agent_id)).where(
+            home.id == bot_session_id(handle), home.scope_id.is_(None), home.status == "active",
+            home.visibility == "foreground", home.agent_backend == "vibey",
+            func.json_extract(home.metadata_json, "$.kind") == "bot",
+            agent.backend == "vibey", agent.enabled.is_(True), agent.archived_at.is_(None),
+        )
+    )
+    record = json.loads(metadata or "{}").get("bot")
+    if not isinstance(record, dict) or record.get("handle") != handle:
+        return None
+    name, removed_at = record.get("display_name"), record.get("removed_at")
+    if not all(isinstance(value, str) and value.strip() for value in (name, removed_at)):
+        return None
+    # One slot per effective binding, independent of settings saves. Commit before sending.
+    values = dict(value_json=json_dumps([handle, removed_at]), updated_at=utc_now_iso())
+    stmt = sqlite_insert(state_meta).values(key=f"im_removed_bot:{scope_id}", **values)
+    claimed = conn.execute(stmt.on_conflict_do_update(
+        index_elements=[state_meta.c.key], set_=values, where=state_meta.c.value_json != stmt.excluded.value_json,
+    ))
+    return RemovedBotNotice(name) if claimed.rowcount == 1 else None
 
 
 async def deliver_bot_input(manager, row: dict, *, has_attachments: bool = False):
@@ -143,15 +179,21 @@ async def deliver_bot_input(manager, row: dict, *, has_attachments: bool = False
 def reserve_bot_input(
     context: MessageContext, handle: str, text: str, sender_name: str, files: list[FileAttachment],
     *, channel_name: str | None = None,
-) -> dict[str, Any] | None:
-    """Commit the input and its media together, or leave both with the caller."""
+) -> dict[str, Any] | RemovedBotNotice | None:
+    """Only a delivery dict takes ownership of the input and its media."""
     session_id = bot_session_id(handle)
     delivery_id = message_deliveries.new_delivery_id()
     with get_cached_sqlite_engine().begin() as conn:
         reserve_write_lock(conn)
-        if not _still_bound(conn, context, handle) or not visible_bot_session_agent_id(conn, session_id):
+        scope_id = _still_bound(conn, context, handle)
+        if not scope_id:
             logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)
             return None
+        if not visible_bot_session_agent_id(conn, session_id):
+            notice = _claim_removal(conn, scope_id, handle)
+            if notice is None:
+                logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)
+            return notice
         refs = register_im_files(conn, session_id, None, files, for_bot=True)
         row = admit_bot_im_input(conn, context, session_id=session_id, sender_name=sender_name,
                                  channel_name=channel_name, text=text, attachments=refs, delivery_id=delivery_id).delivery

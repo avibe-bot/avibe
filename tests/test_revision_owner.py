@@ -104,8 +104,9 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     assert (head['freeze_delivery_id'], head['revision']) == (did, 4)
     with engine.connect() as conn:
         assert not conn.exec_driver_sql('SELECT 1 FROM messages WHERE id=?', (did,)).first()
-        display = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
-        assert display['text'] == 'held' and display['quick_replies'] == ['then']
+        plain, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        display = json.loads(raw)
+        assert plain == 'held' and 'text' not in display and display['quick_replies'] == ['then']
         assert display['revision'] == 4 and 'frozen_from' not in display
         assert conn.exec_driver_sql("SELECT json_extract(display_json,'$.frozen_from') FROM message_revisions "
                                     'WHERE message_id=? AND revision=4', (mid,)).scalar_one() == f'{mid}@2'
@@ -483,7 +484,7 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
     with engine.begin() as conn:
         # Fixture: simulate a fresh eligible receipt in the new generation.
         conn.exec_driver_sql('''UPDATE message_revision_heads SET generation=(SELECT json_extract(value_json,'$.generation')
-            FROM state_meta WHERE key='experimental.revise-latest') WHERE session_id=?''', (SID,))
+            FROM state_meta WHERE key='experimental.topic-list') WHERE session_id=?''', (SID,))
     assert (await asyncio.to_thread(_post, mid, key='late')).status_code == 202
     prepared, _ = await _input(engine, queue)
     fact, = prepared.replies
@@ -504,7 +505,8 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
     assert lines[0].startswith('[Reply 2 of 2 sent ') and recovered.replies[0].slots['split']
 
 
-async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch):
+@pytest.mark.parametrize('topic_between', [False, True])
+async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch, topic_between):
     """Suspension is not a definitive removal. A lost 502 cannot create two successors."""
     from vibe import internal_client
 
@@ -519,6 +521,14 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'suspended'
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
     assert _head(engine)['revision'] == 5
+    if topic_between:
+        from core.topics import admit_owner_input
+        with engine.begin() as conn:
+            did_topic = admit_owner_input(conn, SID, 'top23456789ab', 'avibe::channel::top23456789ab',
+                                           'private', 'external', 'words')['id']
+            turn = _accept(conn, [did_topic])
+            assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
+                                               evidence_kind='terminal_result')['changed']
     assert (await asyncio.to_thread(_post, mid, held=3)).status_code == 202
     assert queue == [did] and _head(engine)['revision'] == 6
     assert _head(engine)['reason'] is None  # Nor is reclaiming the original Delivery.
@@ -603,9 +613,10 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
     assert fact.case == 'stale_older' and not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, [did])
-        body = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
+        words, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        body = json.loads(raw)
         if plain or transcript:
-            assert (body['text'], body['revision']) == display
+            assert (words, body['revision']) == display
         elif intervene != 'speech_before_reclaim':
             assert body['quick_reply_chosen'] == ('then' if before else 'now')
         assert body['revision'] == (4 if before else 5)
@@ -642,8 +653,8 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
     with engine.begin() as conn:
         _accept(conn, queue)
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
-        raw = conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one()
-        assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
+        words, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        assert words == 'newer' and 'quick_reply_chosen' not in raw
 
 
 @pytest.mark.parametrize('author', ['harness', 'user'])
@@ -689,11 +700,11 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(b
     assert [(fact.case, fact.slots['split']) for fact in facts] == [('withdrawn', True), ('withdrawn', False)]
     with engine.begin() as conn:
         _accept(conn, queue)
-        raw, stamp = conn.exec_driver_sql('SELECT content_json,read_at FROM messages WHERE id=?', (mid,)).one()
+        raw, words, stamp = conn.exec_driver_sql('SELECT content_json,content_text,read_at FROM messages WHERE id=?', (mid,)).one()
         body = json.loads(raw)
-        assert (body['revision'], body['text'], body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
+        assert (body['revision'], words, body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
         extra_id, extra = conn.exec_driver_sql("SELECT id,content_json FROM messages WHERE type='output'").one()
-        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'text': '', 'revision_successor': True}
+        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'revision_successor': True}
         output = messages_service.get_message(conn, extra_id)
     assert output['revision_successor'] is True and output['withdrawn'] is True
     held_event = json.dumps({'type': 'message.new', 'data': output})

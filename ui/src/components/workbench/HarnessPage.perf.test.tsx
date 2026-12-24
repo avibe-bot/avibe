@@ -111,8 +111,11 @@ const makeRun = (index: number): HarnessRun => ({
 } as unknown as HarnessRun);
 
 const eventHandlers = vi.hoisted(() => ({
+  onConnected: undefined as (() => void) | undefined,
+  onBotsChanged: undefined as (() => void) | undefined,
   onDefinitionsUpdated: undefined as (() => void) | undefined,
   onRunsUpdated: undefined as (() => void) | undefined,
+  disconnectCalls: 0,
 }));
 const allTasks = Array.from({ length: 210 }, (_, i) => makeTask(i));
 const allRuns = Array.from({ length: 210 }, (_, i) => makeRun(i));
@@ -123,6 +126,7 @@ const api = vi.hoisted(() => ({
   getHarnessBootstrap: vi.fn(),
   getHarnessRun: vi.fn(),
   listAgents: vi.fn(),
+  listVibeAgents: vi.fn(),
   connectWorkbenchEvents: vi.fn(),
   setHarnessTaskEnabled: vi.fn(),
   deleteHarnessTask: vi.fn(),
@@ -138,14 +142,29 @@ beforeEach(() => {
   counters.definitionRowLineCalls = 0;
   counters.runRowTitleCalls = 0;
   counters.createDialogMounts = 0;
+  eventHandlers.onConnected = undefined;
+  eventHandlers.onBotsChanged = undefined;
+  eventHandlers.onDefinitionsUpdated = undefined;
+  eventHandlers.onRunsUpdated = undefined;
+  eventHandlers.disconnectCalls = 0;
   api.getWorkbenchPrefs.mockResolvedValue({ background_work_banner_enabled: true });
   api.setBackgroundWorkBannerEnabled.mockResolvedValue({ background_work_banner_enabled: false });
   api.listAgents.mockResolvedValue({ agents: [] });
+  api.listVibeAgents.mockResolvedValue({ ok: true, agents: [], default_agent_name: null });
   api.connectWorkbenchEvents.mockImplementation(
-    (handlers: { onDefinitionsUpdated?: () => void; onRunsUpdated?: () => void }) => {
+    (handlers: {
+      onConnected?: () => void;
+      onBotsChanged?: () => void;
+      onDefinitionsUpdated?: () => void;
+      onRunsUpdated?: () => void;
+    }) => {
+      eventHandlers.onConnected = handlers.onConnected;
+      eventHandlers.onBotsChanged = handlers.onBotsChanged;
       eventHandlers.onDefinitionsUpdated = handlers.onDefinitionsUpdated;
       eventHandlers.onRunsUpdated = handlers.onRunsUpdated;
-      return () => undefined;
+      return () => {
+        eventHandlers.disconnectCalls += 1;
+      };
     },
   );
   api.getHarnessRun.mockImplementation((id: string) =>
@@ -172,6 +191,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.clearAllMocks();
 });
 
@@ -296,11 +316,13 @@ describe('HarnessPage scale & render isolation', () => {
     expect(screen.getByText('Scheduled task 119')).toBeTruthy();
 
     // SSE update changes list length (210 -> 211): expanded slice must NOT collapse back to 60.
+    const bootstrapBeforeSse = api.getHarnessBootstrap.mock.calls.length;
     liveTasks = [...allTasks, makeTask(210)];
     await act(async () => {
       eventHandlers.onDefinitionsUpdated?.();
     });
     await waitFor(() => {
+      expect(api.getHarnessBootstrap.mock.calls.length).toBeGreaterThan(bootstrapBeforeSse);
       expect(screen.getByText('Scheduled task 119')).toBeTruthy();
     });
 
@@ -313,5 +335,157 @@ describe('HarnessPage scale & render isolation', () => {
       expect(screen.getByText('Scheduled task 1059')).toBeTruthy();
     });
     expect(screen.queryByText('Scheduled task 1060')).toBeNull();
+  });
+
+  it('coalesces a burst of runs.updated events into one silent bootstrap and one agent-catalog refresh without flickering loading', async () => {
+    vi.useFakeTimers();
+    const settle = async () => {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    render(
+      <MemoryRouter initialEntries={['/harness?tab=tasks']}>
+        <HarnessPage />
+      </MemoryRouter>,
+    );
+    await settle();
+    expect(screen.getByText('Scheduled task 0')).toBeTruthy();
+
+    const bootstrapBefore = api.getHarnessBootstrap.mock.calls.length;
+    const agentsBefore = api.listVibeAgents.mock.calls.length;
+    const refreshButton = screen.getByRole('button', { name: 'common.refresh' }) as HTMLButtonElement;
+
+    let resolveSilentRefresh!: (value: unknown) => void;
+    const silentRefreshResult = new Promise((resolve) => {
+      resolveSilentRefresh = resolve;
+    });
+    api.getHarnessBootstrap.mockReturnValueOnce(silentRefreshResult);
+
+    // Emit 6 rapid runs.updated frames (50 ms apart): must not refetch mid-burst.
+    for (let i = 0; i < 6; i += 1) {
+      act(() => {
+        eventHandlers.onRunsUpdated?.();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+    }
+    expect(api.getHarnessBootstrap).toHaveBeenCalledTimes(bootstrapBefore);
+    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore);
+
+    // 250 ms after the final event: exactly one coalesced silent bootstrap + one agent-catalog refresh fires.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(api.getHarnessBootstrap).toHaveBeenCalledTimes(bootstrapBefore + 1);
+    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore + 1);
+    expect(refreshButton.disabled).toBe(false);
+    expect(refreshButton.querySelector('.animate-spin')).toBeNull();
+
+    const counts = {
+      tasks: { total: 210, running: 0, waiting: 210, paused: 0, finished: 0 },
+      watches: { total: 0, running: 0, waiting: 0, paused: 0, finished: 0 },
+      runs: { all: 210, queued: 0, running: 0, succeeded: 210, failed: 0, canceled: 0 },
+    };
+    await act(async () => {
+      resolveSilentRefresh({ counts, page: { tasks: allTasks, counts: counts.tasks, has_more: false } });
+      await silentRefreshResult;
+    });
+
+    // Advancing past maxWait must not fire a stray second refresh.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(api.getHarnessBootstrap).toHaveBeenCalledTimes(bootstrapBefore + 1);
+    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore + 1);
+  });
+
+  it('keeps an existing error banner visible during an in-flight silent SSE refresh and clears it on success', async () => {
+    vi.useFakeTimers();
+    const settle = async () => {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    api.getHarnessBootstrap.mockRejectedValueOnce(new Error('Bootstrap temporarily unavailable'));
+
+    render(
+      <MemoryRouter initialEntries={['/harness?tab=tasks']}>
+        <HarnessPage />
+      </MemoryRouter>,
+    );
+    await settle();
+    expect(screen.getByText('Bootstrap temporarily unavailable')).toBeTruthy();
+
+    let resolveRecovery!: (value: unknown) => void;
+    const recoveryResult = new Promise((resolve) => {
+      resolveRecovery = resolve;
+    });
+    api.getHarnessBootstrap.mockReturnValueOnce(recoveryResult);
+
+    act(() => {
+      eventHandlers.onRunsUpdated?.();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    // While the silent refresh is still in flight, the error banner remains visible.
+    expect(screen.getByText('Bootstrap temporarily unavailable')).toBeTruthy();
+
+    const counts = {
+      tasks: { total: 210, running: 0, waiting: 210, paused: 0, finished: 0 },
+      watches: { total: 0, running: 0, waiting: 0, paused: 0, finished: 0 },
+      runs: { all: 210, queued: 0, running: 0, succeeded: 210, failed: 0, canceled: 0 },
+    };
+    await act(async () => {
+      resolveRecovery({ counts, page: { tasks: allTasks, counts: counts.tasks, has_more: false } });
+      await recoveryResult;
+    });
+
+    expect(screen.queryByText('Bootstrap temporarily unavailable')).toBeNull();
+    expect(screen.getByText('Scheduled task 0')).toBeTruthy();
+  });
+
+  it('keeps connectWorkbenchEvents subscribed without teardown across search, filter, and tab changes', async () => {
+    const view = render(
+      <MemoryRouter initialEntries={['/harness?tab=tasks']}>
+        <HarnessPage />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Scheduled task 0')).toBeTruthy();
+    });
+    expect(api.connectWorkbenchEvents).toHaveBeenCalledTimes(1);
+    expect(eventHandlers.disconnectCalls).toBe(0);
+
+    fireEvent.change(screen.getByPlaceholderText('harness.searchPlaceholder'), {
+      target: { value: 'nightly' },
+    });
+    await waitFor(() => {
+      expect(api.getHarnessBootstrap).toHaveBeenCalledWith(expect.objectContaining({ query: 'nightly' }));
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /harness\.statusFilter\.paused/ }));
+    await waitFor(() => {
+      expect(api.getHarnessBootstrap).toHaveBeenCalledWith(expect.objectContaining({ status: 'paused' }));
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /harness\.tabs\.runs/ }));
+    await waitFor(() => {
+      expect(api.getHarnessBootstrap).toHaveBeenCalledWith(expect.objectContaining({ tab: 'runs' }));
+    });
+
+    expect(api.connectWorkbenchEvents).toHaveBeenCalledTimes(1);
+    expect(eventHandlers.disconnectCalls).toBe(0);
+
+    view.unmount();
+    expect(eventHandlers.disconnectCalls).toBe(1);
   });
 });

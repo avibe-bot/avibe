@@ -38,6 +38,31 @@ const userRows = (page: Page) => page.locator('[data-message-id][data-transcript
 
 type AssertionOutcome = 'passed' | 'passed_document_replaced' | 'failed' | 'unreached';
 
+type Probe3TextMatch = {
+  text_len: number;
+  probe3_len: number;
+  matches_probe3_exact: boolean;
+  is_probe3_prefix: boolean;
+  is_probe3_suffix: boolean;
+  contains_probe3_marker: boolean;
+  contains_probe3_ts: boolean;
+  contains_controlled_error: boolean;
+};
+
+function classifyProbe3Text(raw: string, probe3: string, probe3Ts: string): Probe3TextMatch {
+  const trimmed = raw.trim();
+  return {
+    text_len: raw.length,
+    probe3_len: probe3.length,
+    matches_probe3_exact: raw.includes(probe3),
+    is_probe3_prefix: trimmed.length > 0 && probe3.startsWith(trimmed),
+    is_probe3_suffix: trimmed.length > 0 && probe3.endsWith(trimmed),
+    contains_probe3_marker: raw.includes('SMOKE_PROBE_3_NEG_'),
+    contains_probe3_ts: probe3Ts.length > 0 && raw.includes(probe3Ts),
+    contains_controlled_error: raw.includes('SMOKE_CONTROLLED_AGENT_ERROR'),
+  };
+}
+
 type Turn2SessionGetOutcome = {
   count: number;
   httpStatus: 200;
@@ -1181,6 +1206,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       page_errors_empty: 'unreached',
     };
     let latestLogoutObserved: Record<string, unknown> | null = null;
+    let probe3FailureDiag: Record<string, unknown> | null = null;
     let smoke005Pushed = false;
     let postReloadBootstrapObserver: ReturnType<typeof createPostReloadBootstrapObserver> | null = null;
 
@@ -1446,7 +1472,8 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       // BSMOKE-004-NEG (S4): controlled agent error renders user echo but zero independent agent reply.
       diagPhase = 'turn_3_neg';
       await harness.setAgentMode('a', 'error');
-      const probe3 = `SMOKE_PROBE_3_NEG_${engine}_${Date.now()}`;
+      const probe3Ts = String(Date.now());
+      const probe3 = `SMOKE_PROBE_3_NEG_${engine}_${probe3Ts}`;
       const probe3Digest = sha256Prefix8(probe3);
 
       await chatComposerEditor(page).click();
@@ -1463,7 +1490,152 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const probe3PostStatus = probe3PostResp.status();
       expect([200, 201, 202]).toContain(probe3PostStatus);
 
-      await expect(userRows(page).filter({ hasText: probe3 })).toHaveCount(1, { timeout: 20_000 });
+      let probe3PostDiag: Record<string, unknown> = { status: probe3PostStatus };
+      try {
+        const reqBody = probe3PostResp.request().postDataJSON() as Record<string, unknown> | null;
+        const respBody = await probe3PostResp.json().catch(() => null) as Record<string, unknown> | null;
+        probe3PostDiag = {
+          status: probe3PostStatus,
+          req_text: typeof reqBody?.text === 'string'
+            ? classifyProbe3Text(reqBody.text, probe3, probe3Ts)
+            : null,
+          resp_has_id: typeof respBody?.id === 'string' && respBody.id.length > 0,
+          resp_type: typeof respBody?.type === 'string' ? respBody.type : null,
+          resp_author: typeof respBody?.author === 'string' ? respBody.author : null,
+          resp_state: typeof respBody?.state === 'string' ? respBody.state : null,
+          resp_delivery_state: typeof respBody?.delivery_state === 'string' ? respBody.delivery_state : null,
+          resp_queued: typeof respBody?.queued === 'boolean' ? respBody.queued : null,
+          resp_projection: typeof respBody?.projection === 'string' ? respBody.projection : null,
+          resp_text: typeof respBody?.text === 'string'
+            ? classifyProbe3Text(respBody.text, probe3, probe3Ts)
+            : null,
+        };
+      } catch {
+        // Keep status-only summary if request/response body cannot be parsed.
+      }
+
+      try {
+        await expect(userRows(page).filter({ hasText: probe3 })).toHaveCount(1, { timeout: 20_000 });
+      } catch (err) {
+        try {
+          const [messagesResp, queueResp, turnStateResp] = await Promise.all([
+            context.request.get(`${origin}/api/sessions/${sessionId}/messages`).catch(() => null),
+            context.request.get(`${origin}/api/sessions/${sessionId}/queue`).catch(() => null),
+            context.request.get(`${origin}/api/sessions/${sessionId}/turn-state`).catch(() => null),
+          ]);
+          const messagesPayload = messagesResp && messagesResp.status() === 200
+            ? (await messagesResp.json().catch(() => null) as {
+                messages?: Array<{
+                  type?: unknown;
+                  author?: unknown;
+                  source?: unknown;
+                  state?: unknown;
+                  projection?: unknown;
+                  text?: unknown;
+                }>;
+              } | null)
+            : null;
+          const queuePayload = queueResp && queueResp.status() === 200
+            ? (await queueResp.json().catch(() => null) as {
+                queued?: Array<{
+                  type?: unknown;
+                  author?: unknown;
+                  state?: unknown;
+                  text?: unknown;
+                }>;
+              } | null)
+            : null;
+          const turnStatePayload = turnStateResp && turnStateResp.status() === 200
+            ? (await turnStateResp.json().catch(() => null) as {
+                in_flight?: unknown;
+                foreground?: unknown;
+                pending_input_count?: unknown;
+              } | null)
+            : null;
+          const domSnapshot = await page.evaluate(
+            ({ target, ts }) => {
+              const classify = (raw: string) => {
+                const trimmed = raw.trim();
+                return {
+                  text_len: raw.length,
+                  probe3_len: target.length,
+                  matches_probe3_exact: raw.includes(target),
+                  is_probe3_prefix: trimmed.length > 0 && target.startsWith(trimmed),
+                  is_probe3_suffix: trimmed.length > 0 && target.endsWith(trimmed),
+                  contains_probe3_marker: raw.includes('SMOKE_PROBE_3_NEG_'),
+                  contains_probe3_ts: ts.length > 0 && raw.includes(ts),
+                  contains_controlled_error: raw.includes('SMOKE_CONTROLLED_AGENT_ERROR'),
+                };
+              };
+              const messageNodes = Array.from(document.querySelectorAll('[data-message-id]'));
+              const queueNodes = Array.from(document.querySelectorAll('[data-queue-row]'));
+              const unconfirmedNodes = Array.from(document.querySelectorAll('[data-unconfirmed-row]'));
+              const statusNodes = Array.from(document.querySelectorAll('[role="status"]'));
+              const editor = document.querySelector('main [data-composer-root] [contenteditable="true"]');
+              return {
+                all_message_rows: messageNodes.map((el) => ({
+                  side: el.getAttribute('data-transcript-side'),
+                  aria_busy: el.getAttribute('aria-busy'),
+                  ...classify(el.textContent ?? ''),
+                })),
+                queue_rows: queueNodes.map((el) => classify(el.textContent ?? '')),
+                unconfirmed_rows: unconfirmedNodes.map((el) => ({
+                  state: el.getAttribute('data-unconfirmed-row'),
+                  ...classify(el.textContent ?? ''),
+                })),
+                status_nodes: statusNodes.map((el) => classify(el.textContent ?? '')),
+                user_row_count: document.querySelectorAll('[data-message-id][data-transcript-side="end"]').length,
+                assistant_row_count: document.querySelectorAll('[data-message-id]:not([data-transcript-side="end"])').length,
+                composer_editor_count: editor ? 1 : 0,
+                composer_text: editor ? classify(editor.textContent ?? '') : null,
+                alert_count: document.querySelectorAll('[role="alert"]').length,
+              };
+            },
+            { target: probe3, ts: probe3Ts },
+          ).catch(() => null);
+          probe3FailureDiag = {
+            rel_ms: relMs(),
+            doc_seq: docSeq,
+            page_route_template: sanitizeRouteTemplate(page.url()),
+            post: probe3PostDiag,
+            server_messages: {
+              http_status: messagesResp?.status() ?? null,
+              count: messagesPayload?.messages?.length ?? null,
+              rows: (messagesPayload?.messages ?? []).map((row) => ({
+                type: typeof row.type === 'string' ? row.type : null,
+                author: typeof row.author === 'string' ? row.author : null,
+                source: typeof row.source === 'string' ? row.source : null,
+                state: typeof row.state === 'string' ? row.state : null,
+                projection: typeof row.projection === 'string' ? row.projection : null,
+                ...classifyProbe3Text(typeof row.text === 'string' ? row.text : '', probe3, probe3Ts),
+              })),
+            },
+            server_queue: {
+              http_status: queueResp?.status() ?? null,
+              count: queuePayload?.queued?.length ?? null,
+              rows: (queuePayload?.queued ?? []).map((row) => ({
+                type: typeof row.type === 'string' ? row.type : null,
+                author: typeof row.author === 'string' ? row.author : null,
+                state: typeof row.state === 'string' ? row.state : null,
+                ...classifyProbe3Text(typeof row.text === 'string' ? row.text : '', probe3, probe3Ts),
+              })),
+            },
+            server_turn_state: {
+              http_status: turnStateResp?.status() ?? null,
+              in_flight: typeof turnStatePayload?.in_flight === 'boolean' ? turnStatePayload.in_flight : null,
+              foreground: typeof turnStatePayload?.foreground === 'string' ? turnStatePayload.foreground : null,
+              pending_input_count: typeof turnStatePayload?.pending_input_count === 'number'
+                ? turnStatePayload.pending_input_count
+                : null,
+            },
+            dom: domSnapshot,
+          };
+          console.error('BSMOKE-004-NEG probe3_user_row_missing_diag', JSON.stringify(probe3FailureDiag));
+        } catch {
+          // Never let diagnostic capture mask the primary assertion failure.
+        }
+        throw err;
+      }
       let settledMessages: Array<{ author?: string; type?: string; text?: string }> = [];
       await expect.poll(
         async () => {
@@ -1758,6 +1930,7 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
             status: 'failed',
             observed: {
               ...(latestLogoutObserved ?? { logout_stage_reached: false }),
+              ...(probe3FailureDiag ? { probe3_failure_diag: probe3FailureDiag } : {}),
               assertions: { ...assertionOutcomes },
               page_errors_count: pageErrors.length,
               page_errors: pageErrors,

@@ -18,7 +18,7 @@ from modules.agents.native_sessions.types import NativeResumeSession
 from modules.agents.base import AgentRequest
 from modules.im import MessageContext, InlineKeyboard, InlineButton
 
-from .base import BaseHandler, agent_room_command, stop_failed_suggests_new
+from .base import BaseHandler, _ROOM_STOP_STATE, agent_room_command
 
 logger = logging.getLogger(__name__)
 
@@ -1099,6 +1099,9 @@ class CommandHandlers(BaseHandler):
     @agent_room_command
     async def handle_im_stop(self, context: MessageContext, args: str = ""):
         """Only an incoming room command is subject to the current room route."""
+        return await self._run_bounded_room_stop(context, self._handle_im_stop_inner(context, args))
+
+    async def _handle_im_stop_inner(self, context: MessageContext, args: str) -> bool:
         payload = context.platform_specific or {}
         sid = payload.get("agent_session_id")
         gate = getattr(self.controller, "session_turns", None)
@@ -1123,6 +1126,7 @@ class CommandHandlers(BaseHandler):
                     engine=gate._sqlite_engine(),
                 )
                 sid = existing and existing["id"]
+                self._note_stop_backend(existing.get("agent_backend") if isinstance(existing, dict) else None)
             except Exception:
                 logger.warning("Turn lookup failed during IM Stop")
                 wait_may_exist = True
@@ -1144,6 +1148,8 @@ class CommandHandlers(BaseHandler):
                     except Exception:
                         logger.warning("Turn lookup failed during IM Stop")
                         owned = True
+        if self._room_stop_closed():
+            return False
         if owned or lookup_failed:
             result = None
             cancel_error = lookup_failed
@@ -1158,16 +1164,8 @@ class CommandHandlers(BaseHandler):
                     if result.get("joined_existing_interrupt") is True:
                         logger.warning("IM Stop joined an unconfirmed interrupt for session=%s", sid)
                         if not (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
-                            backend = result.get("backend")
                             try:
-                                await self._get_im_client(context).send_message(
-                                    context,
-                                    self._t(
-                                        "error.stopFailed"
-                                        if stop_failed_suggests_new(backend)
-                                        else "error.stopFailedShort"
-                                    ),
-                                )
+                                await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send IM joined-interrupt stop notice", exc_info=True)
                     elif (
@@ -1175,23 +1173,19 @@ class CommandHandlers(BaseHandler):
                         and not result.get("interrupt_accepted")
                         and not (context.platform_specific or {}).get("suppress_stop_no_active_notice")
                     ):
-                        channel_context = self._get_channel_context(context)
                         try:
-                            await self._get_im_client(context).send_message(
-                                channel_context,
-                                self._t("command.stop.waitCanceled"),
-                            )
+                            await self._say_stop(self._get_channel_context(context), self._t("command.stop.waitCanceled"))
                         except Exception:
                             logger.warning("Failed to send IM wait-stop confirmation", exc_info=True)
                     return True
                 code = result.get("code") if isinstance(result, dict) else None
                 reason = result.get("reason") if isinstance(result, dict) else None
                 if code == "not_in_flight":
-                    return await self.handle_stop(context, args)
+                    return False if self._room_stop_closed() else bool(await self.handle_stop(context, args))
                 if (
                     reason == "quota_wait_not_canceled"
                     or (isinstance(result, dict) and result.get("interrupt_accepted"))
-                    or code not in {"stop_failed", "stop_unknown"}
+                    or code != "stop_failed"
                 ):
                     backend = result.get("backend") if isinstance(result, dict) else None
                     logger.warning(
@@ -1201,20 +1195,15 @@ class CommandHandlers(BaseHandler):
                         reason,
                         backend,
                     )
-                    await self._get_im_client(context).send_message(
-                        context,
-                        self._t(
-                            "error.stopFailed"
-                            if stop_failed_suggests_new(backend)
-                            else "error.stopFailedShort"
-                        ),
-                    )
+                    await self._say_stop_failed(context, backend)
                     return False
             # Fall back to the in-memory Stop path when room lookup failed, or
-            # durable cancel raised or returned stop_failed/stop_unknown without
+            # durable cancel raised or returned stop_failed without
             # an accepted interrupt or an unretired quota wait. Suppress
             # handle_stop's own notices so we never report noActiveSession or
             # send two answers.
+            if self._room_stop_closed():
+                return False
             had_payload = context.platform_specific is not None
             had_suppress = had_payload and "suppress_stop_no_active_notice" in context.platform_specific
             prev_suppress = context.platform_specific.get("suppress_stop_no_active_notice") if had_suppress else None
@@ -1249,20 +1238,15 @@ class CommandHandlers(BaseHandler):
                 result.get("reason") if isinstance(result, dict) else None,
                 backend,
             )
-            await self._get_im_client(context).send_message(
-                context,
-                self._t(
-                    "error.stopFailed"
-                    if stop_failed_suggests_new(backend)
-                    else "error.stopFailedShort"
-                ),
-            )
+            await self._say_stop_failed(context, backend)
             return False
-        return await self.handle_stop(context, args)
+        return bool(await self.handle_stop(context, args))
 
     async def handle_stop(self, context: MessageContext, args: str = ""):
         """Interrupt the captured Agent turn, even if its room was rebound mid-turn."""
         session_agent_backend: str | None = None
+        in_room_stop = _ROOM_STOP_STATE.get() is not None
+        suppress_notice = bool((context.platform_specific or {}).get("suppress_stop_no_active_notice"))
         try:
             im_client = self._get_im_client(context)
             session_handler = self.controller.session_handler
@@ -1307,8 +1291,9 @@ class CommandHandlers(BaseHandler):
                 else None
             )
             agent_name = session_agent_backend or self.controller.resolve_agent_for_context(context)
+            req_context = replace(context, platform_specific={**payload, "suppress_stop_no_active_notice": True}) if in_room_stop and not suppress_notice else context
             request = AgentRequest(
-                context=context,
+                context=req_context,
                 message="stop",
                 user_message="",
                 working_path=working_path,
@@ -1322,9 +1307,13 @@ class CommandHandlers(BaseHandler):
                 if context.platform_specific is None:
                     context.platform_specific = {}
                 context.platform_specific["stop_failure_reason"] = request.stop_failure_reason
-            if not handled and not payload.get("suppress_stop_no_active_notice"):
-                channel_context = self._get_channel_context(context)
-                await im_client.send_message(channel_context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
+            if not handled and not suppress_notice:
+                from modules.agents.service import STALE_STOP_REASONS
+
+                if in_room_stop and request.stop_failure_reason and request.stop_failure_reason not in STALE_STOP_REASONS:
+                    await self._say_stop_failed(context, agent_name)
+                else:
+                    await self._say_stop(self._get_channel_context(context), f"ℹ️ {self._t('command.stop.noActiveSession')}")
             # Return whether the backend actually interrupted a turn, so callers
             # like web ``send-now`` can confirm the stop before cutting in a queued
             # turn (a falsy result means nothing was interrupted).
@@ -1332,14 +1321,6 @@ class CommandHandlers(BaseHandler):
 
         except Exception as e:
             logger.error(f"Error sending stop command: {e}", exc_info=True)
-            if not (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
-                # For errors, still use original context to maintain thread consistency
-                await self._get_im_client(context).send_message(
-                    context,  # Use original context
-                    self._t(
-                        "error.stopFailed"
-                        if stop_failed_suggests_new(session_agent_backend)
-                        else "error.stopFailedShort"
-                    ),
-                )
+            if not suppress_notice:
+                await self._say_stop_failed(context, session_agent_backend)
             return False

@@ -130,7 +130,7 @@ class VibeyContextHost:
         from core.managed_skills import load_skill, render_skill_content, resolve_skills
 
         cwd = str(self._environment(session_id).get("cwd") or "") or None
-        catalog = resolve_skills(cwd)
+        catalog = resolve_skills(cwd, mailbox_session=session_id)
         found: dict[str, tuple[str, str]] = {}
         for name in names:
             skill = load_skill(name, cwd, resolved_skills=catalog)
