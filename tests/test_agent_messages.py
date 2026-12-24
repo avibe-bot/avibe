@@ -44,7 +44,8 @@ def test_one_counter_and_record_per_run_not_per_prompt(engine):
         rows = conn.exec_driver_sql("SELECT * FROM agent_messages ORDER BY number").mappings().all()
         assert dict(rows[0]) == dict(
             number=1, run_id="a", sender_session_id="ses_alice", receiver_session_id="sesbob",
-            wished="next", reply_wanted=0, answers=None, created_at="2026-12-24T01:00:00Z",
+            wished="next", given=None, held_state=None, settled_at=None, body_until=None,
+            reply_wanted=0, answers=None, created_at="2026-12-24T01:00:00Z",
         )
         assert rows[1]["answers"] == 1 and rows[1]["reply_wanted"] == 1 and rows[1]["wished"] == "now"
         assert rows[2]["sender_session_id"] is None
