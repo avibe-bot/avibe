@@ -45,6 +45,10 @@ import {
 
 export const NATIVE_CAPTURE_SAMPLE_RATE = 16_000;
 
+/** Samples of continuous zeros that count as live audio on a Bluetooth headset (300 ms at 16 kHz,
+ *  Ruling 8): silent Bluetooth headsets may emit exact zeros while the user waits for the cue. */
+export const BLUETOOTH_ZERO_LIVE_SAMPLES = Math.round(NATIVE_CAPTURE_SAMPLE_RATE * 300 / 1000);
+
 /** Samples per loudness reading, as the page's own capture reports them. */
 const LEVEL_SAMPLES = Math.round(NATIVE_CAPTURE_SAMPLE_RATE * VOICE_LEVEL_INTERVAL_MS / 1000);
 
@@ -70,6 +74,28 @@ const NATIVE_ENDS = new Set<VoiceNativeEnd>(['interrupted', 'route', 'background
 const nativeEnd = (reason: string | undefined): VoiceNativeEnd => (
   NATIVE_ENDS.has(reason as VoiceNativeEnd) ? reason as VoiceNativeEnd : 'other'
 );
+
+const NATIVE_CAPTURE_ENDED_MESSAGE = /^native voice capture ended: ([a-z_]+)$/;
+
+/** Builds the capture error for a take the App ended on its own (`interrupted`, `route`, …),
+ *  carrying `nativeEnd` non-enumerably so error equality keeps its shape. */
+export const nativeCaptureEndedError = (reason: VoiceNativeEnd): Error => {
+  const error = new Error(`native voice capture ended: ${reason}`);
+  Object.defineProperty(error, 'nativeEnd', { value: reason, enumerable: false });
+  return error;
+};
+
+/** Why the App ended a capture on its own, or null for any other error. */
+export const nativeCaptureEndReason = (error: unknown): VoiceNativeEnd | null => {
+  if (!error || typeof error !== 'object') return null;
+  const tagged = (error as { nativeEnd?: unknown }).nativeEnd;
+  if (typeof tagged === 'string') return nativeEnd(tagged);
+  if (error instanceof Error) {
+    const match = NATIVE_CAPTURE_ENDED_MESSAGE.exec(error.message);
+    if (match) return nativeEnd(match[1]);
+  }
+  return null;
+};
 
 /** The most samples handed on at once: 100 ms, what the App sends at a time. A take the App
  *  began at touch-down arrives first as everything since then, in one event (over a second of
@@ -318,6 +344,9 @@ export class NativePcmCapture implements VoicePcmCapture {
   private started = false;
   private stopping = false;
   private stopped = false;
+  private bluetoothInput = false;
+  private zeroSamples = 0;
+  private audioLive = false;
 
   constructor(
     handlers: VoicePcmCaptureHandlers,
@@ -383,6 +412,13 @@ export class NativePcmCapture implements VoicePcmCapture {
         const started = await nativeVoiceCaptureStart(this.take, deviceUid ? { deviceUid } : undefined);
         if (started.deviceFallback === true && typeof window !== 'undefined') {
           window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));
+        }
+        if (started.inputPort === 'bluetooth') {
+          this.bluetoothInput = true;
+          if (!this.audioLive && !this.stopping && !this.stopped && this.zeroSamples >= BLUETOOTH_ZERO_LIVE_SAMPLES) {
+            this.audioLive = true;
+            this.handlers.onAudio?.();
+          }
         }
         // The App's own steps: activating its session, and starting the microphone.
         if (attempt) {
@@ -458,7 +494,7 @@ export class NativePcmCapture implements VoicePcmCapture {
           this.attempt.nativeEnd = reason;
           this.trace?.ended(this.attempt, 'error', null);
         }
-        this.handlers.onError(new Error(`native voice capture ended: ${reason}`));
+        this.handlers.onError(nativeCaptureEndedError(reason));
       }
       this.finish();
     }
@@ -466,6 +502,18 @@ export class NativePcmCapture implements VoicePcmCapture {
 
   private deliver(samples: Int16Array<ArrayBuffer>): void {
     if (this.attempt) this.trace?.frames(this.attempt);
+    if (!this.audioLive && !this.stopping && !this.stopped) {
+      if (samples.some((sample) => sample !== 0)) {
+        this.audioLive = true;
+        this.handlers.onAudio?.();
+      } else {
+        this.zeroSamples += samples.length;
+        if (this.bluetoothInput && this.zeroSamples >= BLUETOOTH_ZERO_LIVE_SAMPLES) {
+          this.audioLive = true;
+          this.handlers.onAudio?.();
+        }
+      }
+    }
     this.handlers.onSamples(samples);
     if (!this.handlers.onLevel) return;
     for (const sample of samples) {

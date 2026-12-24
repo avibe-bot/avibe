@@ -932,6 +932,12 @@ export function hasNativeVoiceHoldStart(): boolean {
   return hasNativeCapability('voiceHold', 3) && hasNativeVoiceHold();
 }
 
+/** From `voiceHold` 4: the App vibrates and sends `live` only when the first real audio has
+ *  arrived, instead of at `recognised`. */
+export function hasNativeVoiceHoldLive(): boolean {
+  return hasNativeCapability('voiceHold', 4) && hasNativeVoiceHold();
+}
+
 /** A place where a hold may record now, in the WebView's own points. */
 export type NativeVoiceHoldSurface = {
   id: string;
@@ -974,10 +980,11 @@ export async function nativeVoiceHoldSurfaces(
 /** The App's own timings of a hold (ms from touch-down unless a duration), numbers and states only. */
 export type NativeVoiceHoldTimings = Record<string, unknown>;
 
-/** What the App says of a press it follows: a hold was `recognised` (the cue was given, its take
- *  waits to be taken), the microphone `failed` to start for it, or a taken take's `timings` at its end. */
+/** What the App says of a press it follows: a hold was `recognised` (its take waits to be taken),
+ *  the microphone went `live` (`voiceHold` 4: first real audio arrived together with the vibration),
+ *  the microphone `failed` to start for it, or a taken take's `timings` at its end. */
 export type NativeVoiceHoldEvent = {
-  phase: 'recognised' | 'failed' | 'timings';
+  phase: 'recognised' | 'live' | 'failed' | 'timings';
   take: string;
   surface?: string;
   step?: string;
@@ -1009,7 +1016,7 @@ export function onNativeVoiceHold(handler: (event: NativeVoiceHoldEvent) => void
     if (!payload || typeof payload !== 'object') return;
     const event = payload as Partial<NativeVoiceHoldEvent>;
     if (typeof event.take !== 'string') return;
-    if (event.phase !== 'recognised' && event.phase !== 'failed' && event.phase !== 'timings') return;
+    if (event.phase !== 'recognised' && event.phase !== 'live' && event.phase !== 'failed' && event.phase !== 'timings') return;
     handler({
       phase: event.phase,
       take: event.take,

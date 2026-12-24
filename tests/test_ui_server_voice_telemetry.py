@@ -585,6 +585,24 @@ def test_voice_telemetry_logs_how_a_hold_ended(caplog):
     ]
     assert all(metric["entry"] == "hold" and metric["captureClass"] == "no_frames" for metric in metrics)
 
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
+        response = client.post(
+            "/api/asr/telemetry",
+            json={
+                "event": "dictation_finalized",
+                "outcome": "interrupted",
+                "entry": "hold",
+                "captureClass": "no_frames",
+                "interruptReason": "mic-interrupted",
+                "dictationId": "take-2",
+            },
+            headers=csrf_headers(client),
+        )
+    assert response.status_code == 200
+    _, metric = _logged_metric(caplog)
+    assert metric["interruptReason"] == "mic-interrupted"
+
 
 def test_voice_telemetry_logs_how_a_stalled_take_was_carried(caplog):
     client = app.test_client()

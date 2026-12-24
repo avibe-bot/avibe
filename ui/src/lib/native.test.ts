@@ -9,6 +9,8 @@ import {
   hasNativeShare,
   hasNativeShareExport,
   hasNativeVoiceHold,
+  hasNativeVoiceHoldLive,
+  hasNativeVoiceHoldStart,
   isNativeShell,
   nativeAppInfo,
   nativeDeviceOpenRequest,
@@ -490,6 +492,7 @@ describe("the iOS App's own hold recognition", () => {
     expect(on).toHaveBeenCalledWith('voice.hold', expect.any(Function));
 
     emit({ phase: 'recognised', take: 'n1', surface: 'composer' });
+    emit({ phase: 'live', take: 'n1', surface: 'composer' });
     emit({ phase: 'failed', take: 'n2', surface: 'composer', step: 'engine:1' });
     emit({ phase: 'timings', take: 'n1', timings: { liveAt: 61 }, extra: true });
     for (const malformed of [null, 'recognised', { phase: 'recognised' }, { phase: 'other', take: 'n1' }, { phase: 'recognised', take: 7 }]) {
@@ -497,9 +500,20 @@ describe("the iOS App's own hold recognition", () => {
     }
     expect(handler.mock.calls.map(([event]) => event)).toEqual([
       { phase: 'recognised', take: 'n1', surface: 'composer' },
+      { phase: 'live', take: 'n1', surface: 'composer' },
       { phase: 'failed', take: 'n2', surface: 'composer', step: 'engine:1' },
       { phase: 'timings', take: 'n1', timings: { liveAt: 61 } },
     ]);
+  });
+
+  it('recognises voiceHold 4+ for deferred speak-now vibration and live event', () => {
+    installBridge({ capabilities: { voice: 1, voiceCapture: 1, voiceHold: 3 } });
+    expect(hasNativeVoiceHold()).toBe(true);
+    expect(hasNativeVoiceHoldStart()).toBe(true);
+    expect(hasNativeVoiceHoldLive()).toBe(false);
+
+    installBridge({ capabilities: { voice: 1, voiceCapture: 1, voiceHold: 4 } });
+    expect(hasNativeVoiceHoldLive()).toBe(true);
   });
 });
 

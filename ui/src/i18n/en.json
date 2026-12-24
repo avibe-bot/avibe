@@ -9257,6 +9257,7 @@
   },
   "voice": {
     "to": "To {{name}}",
+    "starting": "Starting the microphone…",
     "cutOff": "Cut off",
     "lockedChip": "Locked",
     "tidying": "Tidying…",

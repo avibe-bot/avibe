@@ -12,6 +12,8 @@ import {
   NATIVE_CAPTURE_SAMPLE_RATE,
   NATIVE_HOLD_GONE,
   nativeCaptureAllowed,
+  nativeCaptureEndedError,
+  nativeCaptureEndReason,
   NativePcmCapture,
   nativeCaptureFactory,
 } from './nativeVoiceCapture';
@@ -23,6 +25,7 @@ import {
 import { VoiceTranscriptionError } from './voiceRuntimeCore';
 import { VoiceCaptureTrace } from './voiceCaptureTrace';
 import { VoiceRecordingPipeline } from './voiceRecording';
+import { ShowPageVoiceDictation } from './showPageVoiceDictation';
 
 // A take the iOS App records (ios/Avibe/NativeHoldCapture.swift), against a stand-in bridge:
 // its PCM reaches the pipeline as the page's own capture's does, and its end is the take's.
@@ -91,6 +94,7 @@ const pcm = (samples: number[]) => {
 const handlers = () => ({
   onSamples: vi.fn(),
   onLevel: vi.fn(),
+  onAudio: vi.fn(),
   onCaptureState: vi.fn(),
   onStopped: vi.fn(),
   onError: vi.fn(),
@@ -444,6 +448,9 @@ describe('NativePcmCapture', () => {
     emit({ ended: true, reason: 'interrupted' });
     expect(on.onSamples).toHaveBeenCalledTimes(1);
     expect(on.onError).toHaveBeenCalledWith(new Error('native voice capture ended: interrupted'));
+    expect(nativeCaptureEndReason(on.onError.mock.calls[0][0])).toBe('interrupted');
+    expect(nativeCaptureEndReason(nativeCaptureEndedError('route'))).toBe('route');
+    expect(nativeCaptureEndReason(new Error('other'))).toBeNull();
     expect(on.onStopped).toHaveBeenCalledTimes(1);
     expect(on.onError.mock.invocationCallOrder[0]).toBeLessThan(on.onStopped.mock.invocationCallOrder[0]);
   });
@@ -581,6 +588,104 @@ describe('NativePcmCapture', () => {
     expect(call.mock.calls.filter(([method]) => method === 'voice.captureStop')).toHaveLength(2);
     emit({ ended: true });
     expect(on.onStopped).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts 300 ms of zeros as live audio on Bluetooth headsets, and never on built_in or missing inputPort (Ruling 8)', async () => {
+    // 1) Bluetooth headset: 200 ms of zeros is not live yet; 300 ms (4,800 samples at 16 kHz) fires onAudio once.
+    startAnswer = async () => ({ sampleRate: 16_000, inputPort: 'bluetooth' });
+    const btOn = handlers();
+    const btCapture = new NativePcmCapture(btOn, 5_000);
+    await btCapture.start();
+    emit({ pcm: pcm(new Array(1_600).fill(0)) });
+    emit({ pcm: pcm(new Array(1_600).fill(0)) });
+    expect(btOn.onAudio).not.toHaveBeenCalled();
+    emit({ pcm: pcm(new Array(1_600).fill(0)) });
+    expect(btOn.onAudio).toHaveBeenCalledTimes(1);
+    emit({ pcm: pcm([100, 200]) });
+    expect(btOn.onAudio).toHaveBeenCalledTimes(1);
+    btCapture.stop();
+    emit({ ended: true });
+
+    // 2) Built-in microphone and missing inputPort (older App): zeros never fire onAudio; first non-zero sample does.
+    for (const answer of [{ sampleRate: 16_000, inputPort: 'built_in' }, { sampleRate: 16_000 }]) {
+      install();
+      startAnswer = async () => answer;
+      const on = handlers();
+      const capture = new NativePcmCapture(on, 5_000);
+      await capture.start();
+      for (let i = 0; i < 10; i += 1) emit({ pcm: pcm(new Array(1_600).fill(0)) });
+      expect(on.onAudio, JSON.stringify(answer)).not.toHaveBeenCalled();
+      emit({ pcm: pcm([0, 0, 5, 0]) });
+      expect(on.onAudio, JSON.stringify(answer)).toHaveBeenCalledTimes(1);
+      capture.stop();
+      emit({ ended: true });
+    }
+  });
+
+  it('wires real NativePcmCapture + VoiceRecordingPipeline + ShowPageVoiceDictation onAudio for Bluetooth zeros before or after start reply', async () => {
+    const runCase = async (port: string | undefined, early: boolean, adopt: boolean) => {
+      install({ voice: 1, voiceCapture: 1, voiceHold: 4 });
+      let answerStart!: () => void;
+      const startGate = new Promise<void>((resolve) => { answerStart = resolve; });
+      const reply = async () => {
+        await startGate;
+        return { sampleRate: 16_000, timings: {}, ...(port ? { inputPort: port } : {}) };
+      };
+      startAnswer = reply;
+      adoptAnswer = reply;
+      let audioCount = 0;
+      const dictation = new ShowPageVoiceDictation(
+        {
+          before: '',
+          after: '',
+          entry: 'hold',
+          nativeCapture: adopt ? { adopt: 'n1' } : true,
+          onAudio: () => { audioCount += 1; },
+        },
+        {
+          createRealtime: () => ({
+            start: async () => undefined,
+            sendPcm: () => true,
+            finish: async () => ({ text: '', cleanup: 'success' as const }),
+            abort: () => undefined,
+          }),
+          createQueue: () => ({ enqueue: async () => undefined }),
+        },
+      );
+      void dictation.done.catch(() => undefined);
+      const starting = dictation.start();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const zeros100ms = pcm(new Array(1_600).fill(0));
+      const emitZeros = () => {
+        const id = adopt ? 'n1' : takeId();
+        for (const listener of [...listeners]) listener({ take: id, pcm: zeros100ms });
+      };
+      if (early) {
+        for (let i = 0; i < 4; i += 1) emitZeros();
+      }
+      const beforeReply = audioCount;
+      answerStart();
+      await starting;
+      const atReply = audioCount;
+      if (!early) {
+        emitZeros();
+        emitZeros();
+      }
+      const at200ms = audioCount;
+      if (!early) emitZeros();
+      emitZeros();
+      emitZeros();
+      const atEnd = audioCount;
+      dictation.abort();
+      return { beforeReply, atReply, at200ms, atEnd };
+    };
+
+    expect(await runCase('bluetooth', false, false)).toEqual({ beforeReply: 0, atReply: 0, at200ms: 0, atEnd: 1 });
+    expect(await runCase('bluetooth', true, false)).toEqual({ beforeReply: 0, atReply: 1, at200ms: 1, atEnd: 1 });
+    expect(await runCase('built_in', false, false)).toEqual({ beforeReply: 0, atReply: 0, at200ms: 0, atEnd: 0 });
+    expect(await runCase(undefined, true, false)).toEqual({ beforeReply: 0, atReply: 0, at200ms: 0, atEnd: 0 });
+    expect(await runCase('wired', false, false)).toEqual({ beforeReply: 0, atReply: 0, at200ms: 0, atEnd: 0 });
+    expect(await runCase('bluetooth', false, true)).toEqual({ beforeReply: 0, atReply: 0, at200ms: 0, atEnd: 0 });
   });
 
   it("drives the take's pipeline: its segments are the App's audio", async () => {

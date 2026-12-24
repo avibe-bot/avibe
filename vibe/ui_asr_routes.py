@@ -532,7 +532,7 @@ def asr_telemetry():
         "browserFamily": {"chrome", "firefox", "edge", "safari", "other", "unknown"},
         "entry": {"tap", "hold", "show_page"},
         "captureClass": {"no_microphone", "no_frames", "muted", "silence", "sound", "recorded"},
-        "interruptReason": {"dropped", "failed", "system", "send-failed"},
+        "interruptReason": {"dropped", "failed", "system", "send-failed", "mic-interrupted"},
         "surface": {"app_shell", "standalone", "mobile_browser", "desktop_browser"},
         "origin": {"loopback", "https", "http", "other"},
         "stop": {"finish", "hidden", "abort", "error"},
