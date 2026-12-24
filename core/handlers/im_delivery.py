@@ -187,10 +187,13 @@ def reserve_bot_input(
         reserve_write_lock(conn)
         scope_id = _still_bound(conn, context, handle)
         if not scope_id:
-            logger.info("Skipping changed IM binding for %s", session_id)
+            logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)
             return None
         if not visible_bot_session_agent_id(conn, session_id):
-            return _claim_removal(conn, scope_id, handle)
+            notice = _claim_removal(conn, scope_id, handle)
+            if notice is None:
+                logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)
+            return notice
         refs = register_im_files(conn, session_id, None, files, for_bot=True)
         row = admit_bot_im_input(conn, context, session_id=session_id, sender_name=sender_name,
                                  channel_name=channel_name, text=text, attachments=refs, delivery_id=delivery_id).delivery

@@ -1195,7 +1195,8 @@
   "message": {
     "ack": "{agent} received, processing...",
     "quickReplyNote": "Reply: {text}",
-    "citationUnresolved": "(source unavailable)"
+    "citationUnresolved": "(source unavailable)",
+    "removedBotNotice": "{name} no longer answers here."
   },
   "reasoning": {
     "none": "None",
