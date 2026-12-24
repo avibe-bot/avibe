@@ -262,7 +262,7 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
-        "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_names", "mail_friends", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
         "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
         "topics",
         "topic_messages",

@@ -54,7 +54,7 @@ export type VoiceTelemetryEvent = {
   entry?: VoiceCaptureEntry;
   captureClass?: VoiceCaptureClass;
   /** Why an interrupted hold stopped. */
-  interruptReason?: 'dropped' | 'failed' | 'system' | 'send-failed';
+  interruptReason?: 'dropped' | 'failed' | 'system' | 'send-failed' | 'mic-interrupted';
 };
 
 type TelemetryFetch = (path: string, init?: RequestInit) => Promise<Response>;

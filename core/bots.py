@@ -48,7 +48,7 @@ from core.vibe_agents import (
     is_main_bot_agent,
     normalize_agent_name,
 )
-from core.inbox_events import publish_bots_changed
+from core.inbox_events import publish_bots_changed, publish_mailboxes_updated
 from storage.agent_session_rows import (
     BOT_SESSION_ID_PREFIX,
     SYSTEM_BOT_HANDLES,
@@ -59,7 +59,7 @@ from storage.agent_session_rows import (
 )
 from storage.agent_session_rows import hidden_bot_session_ids as stored_hidden_bot_session_ids
 from storage.messages_service import canonical_message_timestamp
-from storage.models import agent_sessions, agents, messages
+from storage.models import agent_sessions, agents, mail_names as mailbox_names, messages
 from vibe.authorization import AuthorizationContext, require_instance_read, require_instance_role
 
 logger = logging.getLogger(__name__)
@@ -201,6 +201,9 @@ def handle_taken(conn: Connection, handle: str, *, agent_id: Optional[str] = Non
         select(agent_sessions.c.agent_id).where(agent_sessions.c.id == bot_session_id(handle)).limit(1)
     ).first()
     if session_agent is not None and (agent_id is None or session_agent[0] != agent_id):
+        return True
+    # Named mailboxes survive removal of the Agent, Session and directory.
+    if conn.scalar(select(mailbox_names.c.name).filter_by(bot=handle).limit(1)) is not None:
         return True
     return bot_directory(handle).exists()
 
@@ -870,8 +873,14 @@ class BotService:
                 raise BotError("bot_main_not_removable", "The main Bot cannot be removed", status=409)
             VibeAgentStore._require_manageable_agent(conn, bot.agent, user_context=context)
             record = dict(agent_bot_record(bot.agent) or {})
-            record["removed_at"] = _now()
+            from core import mail_names
+
+            now = datetime.now(timezone.utc)
+            record["removed_at"] = now.isoformat()
             self._write_record(conn, bot.agent, record)
+            closed = mail_names.close_mailbox(conn, handle, now)
+        if closed:
+            publish_mailboxes_updated()
         publish_bots_changed(handle)
         return bot
 

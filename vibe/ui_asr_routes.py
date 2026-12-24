@@ -257,6 +257,18 @@ _VOICE_INPUT_PORTS = {
     "none",
     "other",
 }
+_VOICE_HOLD_INTERRUPT_REASONS = {
+    "default",
+    "app_suspended",
+    "mic_muted",
+    "route_disconnected",
+    "none",
+    "other",
+}
+_VOICE_HOLD_INTERRUPT_RESTARTS = {"helped", "no_audio", "failed"}
+_VOICE_HOLD_HAPTICS = {"allowed", "failed", "refused"}
+_VOICE_HOLD_INPUT_PORTS = {"built_in", "bluetooth", "wired", "other"}
+_VOICE_HOLD_CUE_SOURCES = {"audio", "bluetooth_zeros"}
 _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # "microphone": a fresh microphone, which earlier releases tried; "native": the iOS App
     # recorded the take itself (ui/src/lib/nativeVoiceCapture.ts).
@@ -277,9 +289,15 @@ _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # Why the App deferred a hold's microphone until recognition, and the output port when it began.
     "holdWhy": _VOICE_HOLD_WHY,
     "holdRoute": _VOICE_HOLD_ROUTES,
-    # The App's input before and after its engine's configuration changed under the take.
+    # The App's closed input port for every take, and raw input before/after a config change.
+    "holdInput": _VOICE_HOLD_INPUT_PORTS,
     "holdCfgFrom": _VOICE_INPUT_PORTS,
     "holdCfgTo": _VOICE_INPUT_PORTS,
+    # What triggered the live cue, interruption reason/restart outcome, and haptics allowance.
+    "holdCueSource": _VOICE_HOLD_CUE_SOURCES,
+    "holdInterruptReason": _VOICE_HOLD_INTERRUPT_REASONS,
+    "holdInterruptRestart": _VOICE_HOLD_INTERRUPT_RESTARTS,
+    "holdHaptics": _VOICE_HOLD_HAPTICS,
 }
 _VOICE_CAPTURE_ATTEMPT_INTS = {
     "atMs",
@@ -332,12 +350,15 @@ _VOICE_CAPTURE_ATTEMPT_INTS = {
     "holdTapsC100",
     "holdTapsC120",
     # How often the App's engine started again after its configuration changed under the take,
-    # and the last change's input rate and channels before and after.
+    # when it changed, and the last change's input rate and channels before and after.
     "holdRestarts",
+    "holdCfgMs",
     "holdCfgFromHz",
     "holdCfgFromCh",
     "holdCfgToHz",
     "holdCfgToCh",
+    # Milliseconds from touch-down to the vibration (`voiceHold` 4).
+    "cueMs",
 }
 _VOICE_RECORDER_TYPES = {"audio/mp4", "audio/webm", "audio/ogg"}
 _VOICE_HOLD_SURFACES = {"composer", "bot_avatar", "main_bot_tab"}
@@ -395,6 +416,15 @@ def _sanitize_voice_capture_lists(payload: dict[str, Any]) -> tuple[dict[str, An
                 if not _voice_count(attempt[key]):
                     return {}, "attempts"
                 entry[key] = attempt[key]
+            if "holdCuePeakDbfs" in attempt:
+                cue_peak = attempt["holdCuePeakDbfs"]
+                if (
+                    not isinstance(cue_peak, int)
+                    or isinstance(cue_peak, bool)
+                    or not -200 <= cue_peak <= 0
+                ):
+                    return {}, "attempts"
+                entry["holdCuePeakDbfs"] = cue_peak
             kept.append(entry)
         sanitized["attempts"] = kept
     if "trackEvents" in payload:
@@ -502,7 +532,7 @@ def asr_telemetry():
         "browserFamily": {"chrome", "firefox", "edge", "safari", "other", "unknown"},
         "entry": {"tap", "hold", "show_page"},
         "captureClass": {"no_microphone", "no_frames", "muted", "silence", "sound", "recorded"},
-        "interruptReason": {"dropped", "failed", "system", "send-failed"},
+        "interruptReason": {"dropped", "failed", "system", "send-failed", "mic-interrupted"},
         "surface": {"app_shell", "standalone", "mobile_browser", "desktop_browser"},
         "origin": {"loopback", "https", "http", "other"},
         "stop": {"finish", "hidden", "abort", "error"},

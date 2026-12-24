@@ -127,6 +127,9 @@ jobs:
         run: python3 scripts/ci_desktop_i18n_contract.py
       - name: Verify desktop sources do not reference mobile-only UI
         run: python3 scripts/ci_scope.py --check-desktop-mobile-boundary
+      - name: Verify native probe source assembly without building
+        if: fromJSON(steps.scope.outputs.dispatch_jobs)['desktop-shell'] == 'run'
+        run: python3 desktop/src-tauri/tests/instance_chain/test_probe_assembly.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: steps.scope.outputs.docs_only == 'true'
         with:
