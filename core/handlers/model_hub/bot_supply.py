@@ -27,7 +27,7 @@ def _supply(config: ModelHubConfig, route: ModelHubTurnResolution) -> dict:
         return {
             "state": "ok",
             "current_source": _source(route.source),
-            "usual": route.source.id == route.inspected_hops[0].source_id,
+            "usual": route.candidate_hops[0].identity == route.inspected_hops[0].identity,
         }
 
     # A single unattended recovery is enough for the Bot, even when the

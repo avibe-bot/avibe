@@ -7,7 +7,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from config.v2_config import ModelHubBackendModelConfig, ModelHubSourceStateConfig
+from config.v2_config import (
+    ModelHubBackendModelConfig,
+    ModelHubRouteConfig,
+    ModelHubRouteHopConfig,
+    ModelHubSourceStateConfig,
+)
 from core.bots import BotService
 from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 from storage.importer import ensure_sqlite_state
@@ -102,6 +107,15 @@ async def test_relay_effort_selects_the_wire_hop_and_fallback_is_not_usual(tmp_p
     assert high["usual"] is False
     assert low["current_source"] == {"id": primary.id, "display_name": "First"}
     assert low["usual"] is True
+
+    # A manual fallback can stay on the same source but use a different target.
+    hub.store.load().agents["vibey"].routes[family] = ModelHubRouteConfig(hops=(
+        ModelHubRouteHopConfig(primary.id, family),
+        ModelHubRouteHopConfig(primary.id, family + "-medium"),
+    ))
+    _, high, low = await _read(hub)
+    assert high["current_source"] == low["current_source"] == {"id": primary.id, "display_name": "First"}
+    assert high["usual"] is False and low["usual"] is True
 
 
 @pytest.mark.asyncio
