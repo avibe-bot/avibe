@@ -5292,10 +5292,12 @@ class ScheduledTaskService:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
             if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):
                 from core.send_address import sender_address
-                from storage.db import get_cached_sqlite_engine
 
-                with get_cached_sqlite_engine(read_only=True).connect() as conn:
-                    callback_metadata["failed_message_target"] = sender_address(conn, run["session_id"])
+                target = run["session_id"]
+                if sqlite_store := self.request_store.sqlite_backend:
+                    with sqlite_store.engine.connect() as conn:
+                        target = sender_address(conn, target)
+                callback_metadata["failed_message_target"] = target
                 callback_metadata["failed_message_number"] = run_metadata["message_number"]
             # No callback was asked for on a failure-only Run. An explicit
             # callback failure uses the very same incomplete-run notice.

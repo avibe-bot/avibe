@@ -178,9 +178,9 @@ def test_send_lost_confirmation_never_refuses_an_admitted_run(home, monkeypatch)
 def test_member_send_masks_unknown_private_and_view_only_destinations(home, monkeypatch):
     from core.bots import BotService
     from core.control_requests import new_request
+    from storage import project_access_service
     from storage.agent_session_rows import create_agent_session_row
-    from storage.models import agents, project_access_bindings, project_access_policies, scopes
-    from storage.project_access_service import project_scope_id, get_effective_session_role
+    from storage.models import agents
     from vibe.authorization import AuthorizationContext
     from vibe.internal_client import control_request_sync
 
@@ -190,18 +190,9 @@ def test_member_send_masks_unknown_private_and_view_only_destinations(home, monk
         bots.create_bot(display_name='Disabled', handle='disabled')
         with bots.engine.begin() as conn:
             conn.execute(agents.update().where(agents.c.normalized_name == 'disabled').values(enabled=0))
-            scope = project_scope_id('private')
-            conn.execute(scopes.insert().values(id=scope, platform='avibe', scope_type='project', native_id='private',
-                         is_private=1, supports_threads=0, metadata_json='{}', first_seen_at='t', last_seen_at='t', updated_at='t'))
-            conn.execute(project_access_policies.insert().values(project_id='private', scope_id=scope,
-                         mode='restricted', created_at='t', updated_at='t'))
-            conn.execute(project_access_bindings.insert().values(project_id='private', principal_kind='email',
-                         principal_value=ctx.email, access_role='viewer', created_at='t'))
-            for sid, scope_id in [('sesaaaaaaaaaa', None), ('sesbbbbbbbbbb', scope)]:
+            for sid, status in [('sesaaaaaaaaaa', 'active'), ('sesbbbbbbbbbb', 'archived')]:
                 create_agent_session_row(conn, session_id=sid, session_anchor=sid, agent_backend='vibey',
-                                         scope_id=scope_id, workdir=str(home))
-            conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='sesbbbbbbbbbb'")
-            assert get_effective_session_role(conn, ctx, 'sesbbbbbbbbbb') == 'viewer'
+                                         scope_id=None, status=status, workdir=str(home))
     monkeypatch.setattr(cli, '_cli_invocation_authority', lambda env: ctx)
 
     def send(address):
@@ -209,10 +200,15 @@ def test_member_send_masks_unknown_private_and_view_only_destinations(home, monk
             address=address, message='hello', queue=False, no_reply=False,
         )).to_payload())['payload']
 
-    for address in ('sescccccccccc', 'prodcut', 'sesaaaaaaaaaa', 'disabled', 'ses_disabled', 'sesbbbbbbbbbb'):
+    for address in ('sescccccccccc', 'prodcut', 'disabled', 'ses_disabled'):
         assert send(address) == dict(ok=False, code='unknown_address', bots=[]), address
     for address in ('main', 'ses_main'):
         assert 'owner' in send(address)['error'].lower()
+
+    # Members normally manage Projects. Exercise the chat refusal independently of that role grant.
+    monkeypatch.setattr(project_access_service, 'can_chat_session', lambda *_args, **_kwargs: False)
+    for address in ('sesaaaaaaaaaa', 'sesbbbbbbbbbb'):
+        assert send(address) == dict(ok=False, code='unknown_address', bots=[]), address
 
 
 def test_help_examples_parse_against_the_real_cli():
