@@ -2457,6 +2457,8 @@
           "left": "{{pct}}% left",
           "spent": "Used up",
           "unlimited": "Unlimited, {{used}} used",
+          "spentInline": "used up",
+          "unlimitedInline": "unlimited, {{used}} used",
           "back": "back {{time}}",
           "resets": "resets {{time}}",
           "tomorrow": "tomorrow {{time}}"

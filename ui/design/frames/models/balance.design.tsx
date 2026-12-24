@@ -88,7 +88,7 @@ const capped: BalanceAccount = {
   ...direct, id: 'bal_0000000000000004', host: 'openrouter.ai', display_name: 'OpenRouter', balances: [],
   sources: [key({
     source_id: 'src_openrouter', display_name: 'OpenRouter', vendor: 'openrouter', basis: 'key_limit', expiry_known: true, today_spend: 1.2, month_spend: null,
-    limits: [{ period: '30d', limit: 100, used: 25.5, remaining: 74.5, used_pct: 25.5, resets_at: null }],
+    limits: [{ period: 'total', limit: 100, used: 25.5, remaining: 74.5, used_pct: 25.5, resets_at: null }],
   })],
 };
 

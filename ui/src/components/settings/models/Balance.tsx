@@ -15,7 +15,6 @@ import { useVisibleNow } from '@/lib/useVisibleNow';
 import { cn } from '@/lib/utils';
 import {
   balanceDays,
-  balanceIsLow,
   coversAWeek,
   formatMoney,
   freshBalances,
@@ -45,11 +44,16 @@ const useBalanceText = (now: number) => {
     const date = new Date(at);
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
   };
+  /** Why nothing was read. Of several keys on a relay, the row of the refused one says that it was. */
+  const failure = (account: BalanceAccount): string => {
+    const refusedOne = account.kind === 'relay' && account.sources.length > 1 && account.error_key === 'models.balance.error.refused';
+    return t(((refusedOne ? null : account.error_key) ?? 'models.balance.error.unavailable') as never) as string;
+  };
   /** 「余额 $128.40，约够 9 天。」, or what the last try could not say. */
   const state = (account: BalanceAccount): string => {
     const read = account.fetched_at === null ? null : quota.ago(Date.parse(account.fetched_at));
     const fresh = freshBalances(account);
-    if (account.state === 'error' || read === null) return t((account.error_key ?? 'models.balance.error.unavailable') as never) as string;
+    if (account.state === 'error' || read === null) return failure(account);
     const kept = shownBalances(account);
     if (fresh.length === 0 && kept.length > 0) {
       return t('settings.models.balance.state.amountOld', {
@@ -76,13 +80,21 @@ const useBalanceText = (now: number) => {
     return (pct <= 0 ? t('settings.models.balance.limit.spent') : t('settings.models.balance.limit.left', { pct })) as string;
   };
   const limitName = (limit: BalanceLimit) => t(`settings.models.balance.limit.${limit.period}` as never) as string;
+  /** The words of a limit's row, as they stand inside a sentence. */
+  const leftInline = (limit: BalanceLimit, currency: string | null): string => {
+    const pct = limitLeftPct(limit, now);
+    if (pct === null) return t('settings.models.balance.limit.unlimitedInline', { used: money(limit.used ?? 0, currency ?? 'USD') }) as string;
+    return (pct === 0 ? t('settings.models.balance.limit.spentInline') : t('settings.models.balance.limit.left', { pct })) as string;
+  };
   /** The answer to 「check again」 for a screen reader. No age in it: a text that grows older would be read out again every minute. */
   const spoken = (account: BalanceAccount, failed: boolean): string => {
-    if (failed || account.state !== 'ok') return t(((failed ? null : account.error_key) ?? 'models.balance.error.unavailable') as never) as string;
+    if (failed) return t('models.balance.error.unavailable') as string;
+    if (account.state !== 'ok') return failure(account);
     if (freshBalances(account).length > 0) return state(account);
     if (account.balances.length > 0) return t('models.balance.error.unavailable') as string;
     if (account.kind === 'relay') return state(account);
-    return formatNameList(account.sources.flatMap((source) => source.limits).map((limit) => `${limitName(limit)} ${left(limit) ?? ''}`.trim()), i18n.language);
+    const limits = account.sources.flatMap((source) => source.limits.map((limit) => `${limitName(limit)} ${leftInline(limit, source.currency)}`));
+    return limits.length > 0 ? formatNameList(limits, i18n.language) : t('settings.models.balance.unsupported') as string;
   };
   /** 「21:30 重置」, or 「21:30 恢复」 for one that is used up; null when that time is unknown or past. */
   const resets = (limit: BalanceLimit): string | null => {
@@ -93,9 +105,10 @@ const useBalanceText = (now: number) => {
   };
   /** 「每周 14% 剩余，周三 14:00 重置。」: what a provider without a balance says under its name. */
   const limitState = (source: BalanceSource): string | null => {
+    if (source.limits.length === 0) return t('settings.models.balance.unsupported') as string;
     const limit = tightestLimit(source, now);
     if (limit === null) return null;
-    const said = { name: limitName(limit), left: left(limit) ?? '' };
+    const said = { name: limitName(limit), left: leftInline(limit, source.currency) };
     const clock = resets(limit);
     return (clock === null
       ? t('settings.models.balance.state.limit', said)
@@ -204,15 +217,15 @@ const KeyFacts: React.FC<{ source: BalanceSource; title: string; now: number; te
   );
 };
 
-const Head: React.FC<{ tile: React.ReactNode; title: string; small?: string; headingRef?: React.Ref<HTMLHeadingElement>; children?: React.ReactNode }> = ({ tile, title, small, headingRef, children }) => (
-  <header className="flex items-start gap-3">
+const Head: React.FC<{ tile: React.ReactNode; title: string; small?: string; headingRef?: React.Ref<HTMLHeadingElement>; state: string | null }> = ({ tile, title, small, headingRef, state }) => (
+  <header className={cn('flex gap-3', state ? 'items-start' : 'items-center')}>
     <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-edge bg-field text-foreground">{tile}</span>
     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
       <div className="flex min-w-0 items-baseline gap-1.5">
         <h1 ref={headingRef} tabIndex={-1} className={cn('text-lg font-bold text-foreground outline-none', small ? 'shrink-0' : 'min-w-0 truncate')} title={title}>{title}</h1>
         {small && <span className="min-w-0 truncate text-xs text-muted" title={small}>{small}</span>}
       </div>
-      <p className="text-xs leading-snug text-muted">{children}</p>
+      {state && <p className="text-xs leading-snug text-muted">{state}</p>}
     </div>
   </header>
 );
@@ -238,7 +251,7 @@ const MonthUse: React.FC<{ sourceId: string; readMonth: () => Promise<UsageRepor
   return (
     <div className={GROUP}>
       {onOpen
-        ? <button type="button" onClick={onOpen} className={cn(shape, 'hover:bg-wash')}>{row}<ChevronRight aria-hidden className="size-4 shrink-0 text-muted" /></button>
+        ? <button type="button" onClick={onOpen} className={cn(shape, 'hover:bg-wash')}>{row}<ChevronRight aria-hidden className="size-4 shrink-0 text-muted/70" /></button>
         : <div className={shape}>{row}</div>}
     </div>
   );
@@ -263,14 +276,13 @@ export const RelayBalance: React.FC<{
   const single = account.sources.length === 1;
   return (
     <div className="flex min-w-0 flex-col gap-5" data-balance-account={account.id}>
-      <Head headingRef={headingRef} tile={<ArrowLeftRight aria-hidden className="size-5" />} title={t('settings.models.balance.relay') as string} small={account.host}>{state(account)}</Head>
+      <Head headingRef={headingRef} tile={<ArrowLeftRight aria-hidden className="size-5" />} title={t('settings.models.balance.relay') as string} small={account.host} state={state(account)} />
       {old.length > 0 && (
         <div className={GROUP}>
           {old.map((item) => (
             <Fact
               key={`${item.currency}:${item.source_ids[0]}`}
               label={<>{t('settings.models.balance.title')}<span className="ml-2 text-xs text-muted">{t('settings.models.balance.asked.at', { ago: quota.ago(Date.parse(item.fetched_at)) })}</span></>}
-              tone={balanceIsLow(item) ? 'bad' : undefined}
             >
               {money(item.amount, item.currency)}
             </Fact>
@@ -304,7 +316,7 @@ export const RelayBalance: React.FC<{
                   {source.today_spend !== null && <span>{t('settings.models.balance.today', { amount: money(source.today_spend, source.currency ?? 'USD') })}</span>}
                   {source.month_spend !== null && <span>{t('settings.models.balance.month', { amount: money(source.month_spend, source.currency ?? 'USD') })}</span>}
                 </span>}
-                <ChevronRight aria-hidden className="size-4 shrink-0 text-muted" />
+                <ChevronRight aria-hidden className="size-4 shrink-0 text-muted/70" />
               </button>
             );
           })}
@@ -331,17 +343,17 @@ export const DirectBalance: React.FC<{
   const [first, ...others] = shownBalances(account);
   // As drawn: the sentence speaks of the first balance; another currency is a row of its own.
   const main = { ...account, balances: first === undefined ? [] : [first] };
+  const said = account.state === 'error' || first !== undefined
+    ? formatSentences([
+      state(main),
+      ...(first !== undefined && first.daily_fall !== null && account.state === 'ok'
+        ? [t(coversAWeek(first) ? 'settings.models.balance.dailyFallWeek' : 'settings.models.balance.dailyFall', { amount: money(first.daily_fall, first.currency) }) as string]
+        : []),
+    ], i18n.language)
+    : account.state === 'ok' ? text.limitState(source) : null;
   return (
     <div className="flex min-w-0 flex-col gap-5" data-balance-account={account.id}>
-      <Head headingRef={headingRef} tile={<VendorGlyph vendor={source.vendor} className="size-5" />} title={account.display_name ?? source.display_name}>
-        {(account.state === 'error' || first !== undefined) && formatSentences([
-          state(main),
-          ...(first !== undefined && first.daily_fall !== null && account.state === 'ok'
-            ? [t(coversAWeek(first) ? 'settings.models.balance.dailyFallWeek' : 'settings.models.balance.dailyFall', { amount: money(first.daily_fall, first.currency) }) as string]
-            : []),
-        ], i18n.language)}
-        {account.state === 'ok' && first === undefined && text.limitState(source)}
-      </Head>
+      <Head headingRef={headingRef} tile={<VendorGlyph vendor={source.vendor} className="size-5" />} title={account.display_name ?? source.display_name} state={said} />
       {account.state === 'stale' && account.sources.some(keyRefused) && <p className="model-hub-accent-ink--gold text-xs">{t('models.balance.error.refused')}</p>}
       {first !== undefined && (
         <div className={GROUP}>
@@ -367,9 +379,12 @@ export const NoBalance: React.FC<{
   const text = useBalanceText(useVisibleNow());
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      <Head headingRef={headingRef} tile={<VendorGlyph vendor={source.vendor} className="size-5" />} title={source.display_name}>
-        {text.t(providerTellsNoBalance(source) ? 'settings.models.balance.untold' : 'settings.models.balance.unsupported')}
-      </Head>
+      <Head
+        headingRef={headingRef}
+        tile={<VendorGlyph vendor={source.vendor} className="size-5" />}
+        title={source.display_name}
+        state={text.t(providerTellsNoBalance(source) ? 'settings.models.balance.untold' : 'settings.models.balance.unsupported') as string}
+      />
       <MonthUse sourceId={source.id} readMonth={readMonth} text={text} />
     </div>
   );

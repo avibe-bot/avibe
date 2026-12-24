@@ -2457,6 +2457,8 @@
           "left": "{{pct}}% 剩余",
           "spent": "已用完",
           "unlimited": "不限，已用 {{used}}",
+          "spentInline": "已用完",
+          "unlimitedInline": "不限，已用 {{used}}",
           "back": "{{time}} 恢复",
           "resets": "{{time}} 重置",
           "tomorrow": "明天 {{time}}"
