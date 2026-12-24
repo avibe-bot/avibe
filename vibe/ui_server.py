@@ -6701,6 +6701,15 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/friends", include_in_schema=False)
+@app.get("/api/mail/friends/count", include_in_schema=False)
+@app.post("/api/mail/friends/add", include_in_schema=False)
+@app.post("/api/mail/friends/answer", include_in_schema=False)
+@app.post("/api/mail/friends/withdraw", include_in_schema=False)
+@app.post("/api/mail/friends/again", include_in_schema=False)
+@app.post("/api/mail/friends/remove", include_in_schema=False)
+@app.post("/api/mail/friends/block", include_in_schema=False)
+@app.post("/api/mail/friends/unblock", include_in_schema=False)
 @app.get("/api/mail/mailboxes", include_in_schema=False)
 @app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
 @app.post("/api/mail/mailboxes/open", include_in_schema=False)
@@ -6715,7 +6724,8 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
         context = _request_authorization_context()
         try:
             await asyncio.to_thread(_mail_owner, context)
-            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            path = starlette_request.url.path
+            action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if action == "suggest":
                 if len(query.multi_items()) != 1 or "bot" not in query:
@@ -6726,13 +6736,17 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action != "suggest":
+                if action not in ("suggest", "count"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+            operation = request_mailbox
+            if path.startswith("/api/mail/friends"):
+                from vibe.mail_friends import request_friends
+                operation = request_friends
+            result, status = await asyncio.to_thread(operation, _projects_engine, context, action, data)
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
         except StarletteHTTPException as exc:

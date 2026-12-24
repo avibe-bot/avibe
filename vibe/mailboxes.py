@@ -40,22 +40,27 @@ def availability(context: AuthorizationContext, config: V2Config | None) -> str 
     return None
 
 
+def owner_config(conn, context: AuthorizationContext) -> V2Config:
+    if not letters_released(conn):
+        raise mail_names.Refused("not_offered")
+    try:
+        config = V2Config.load(recover=False, persist_migrations=False)
+    except FileNotFoundError:
+        raise mail_names.Refused("not_paired") from None
+    except (ValueError, OSError):
+        raise mail_names.Refused("later", 503) from None
+    if error := availability(context, config):
+        raise mail_names.Refused(error)
+    return config
+
+
 def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
 
     def attempt():
         with config_file_lock(), get_engine().begin() as conn:
-            if not letters_released(conn):
-                raise mail_names.Refused("not_offered")
-            try:
-                config = V2Config.load(recover=False, persist_migrations=False)
-            except FileNotFoundError:
-                raise mail_names.Refused("not_paired") from None
-            except (ValueError, OSError):
-                raise mail_names.Refused("later", 503) from None
-            if error := availability(context, config):
-                raise mail_names.Refused(error)
+            config = owner_config(conn, context)
             if action == "list":
                 bots = mail_names.list_mailboxes(conn)
                 label = instance_label(config)
@@ -66,7 +71,7 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
             reserve_write_lock(conn)
             if not letters_released(conn):
                 raise mail_names.Refused("not_offered")
-            return mail_names.edit(conn, action, data)
+            return mail_names.edit(conn, action, data, label=instance_label(config))
 
     def unavailable(reason):
         return {"available": False, "reason": reason, "avibe": None, "bots": []}, 200

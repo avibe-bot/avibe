@@ -293,10 +293,17 @@ def _sender(conn: Connection, session_id: str) -> str:
 
 @contextmanager
 def transaction(engine: Engine) -> Iterator[Connection]:
-    """Coalesce failure hints per transaction and never publish one on rollback."""
+    """Coalesce change hints per transaction and never publish one on rollback."""
     with engine.begin() as conn:
         yield conn
-        wake = conn.get_execution_options().get("mail_notice_wake") and mailbox_enabled(conn)
+        options = conn.get_execution_options()
+        wake = options.get("mail_notice_wake") and mailbox_enabled(conn)
+    if options.get("mail_friends_changed"):
+        from core.inbox_events import publish_mail_friends_updated
+        publish_mail_friends_updated()
+    if options.get("mailboxes_changed"):
+        from core.inbox_events import publish_mailboxes_updated
+        publish_mailboxes_updated()
     if wake:
         from core.mail_notice import wake_lane
         wake_lane()

@@ -11,4 +11,10 @@ A mailbox address is not permission to write. Only the local owner's choice of a
 - Check the independent request quota, hourly refusal retries, note collection, stale revision without a write, expiry before the next sweep and invalid list replies. Successful exchange alone cannot show whether an ordinary letter was starved or a repeated confirmation was refused. Assert the receipt, absence of an inbox entry, and refusal of blank submissions. Check a stopped pair at dispatch and replies crossing routes: ordinary removals and same-route replies do not exercise those outcomes.
 - Verify that the migration's head table and column requirements match fresh installs, not just that the migration can be replayed.
 
-Owner commands and the notification bridge build on the store separately. No release switch, change to custody, or bump of the minimum client until both the friendship and receipt protocols are present.
+## Owner decisions and local notifications
+
+- Use the existing direct-owner boundary for reads and edits. Check the pairing, release and local entry again under the writer after a directory lookup, without holding either lock during the request. Answer and remove by local entry ID, not an address or a number supplied by another instance. A Bot may only propose from its own Session and writing name. Proposals are local until approval; no new CLI or wire verb.
+- Publish empty updates only after commit. Queue each private Mail line in the transaction that changed the list or mailbox. Hand it off once under the existing idle reservation, including after closing the last mailbox. No new worker. Check restart, rollback, races and the separation between private lines, outside claims and ordinary unread notices.
+- Check direct and delegated reads and writes, refusal with release off, proposal and request expiry, and the indexed count and per-name usage plans. The mailbox settings read groups retained incoming letters by recipient Bot and name; it does not maintain a second history or run on a turn.
+
+No release switch, change to custody, or bump of the minimum client until both the friendship and receipt protocols are present.

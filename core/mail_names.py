@@ -6,9 +6,10 @@ from datetime import datetime, timedelta, timezone
 import re
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
+from core import mail_lines
 from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_bots_in
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
 from storage.models import mail_letters, mail_names as names, mail_outbox, state_meta
@@ -110,7 +111,20 @@ def mailbox(conn: Connection, bot: str) -> dict:
 
 
 def list_mailboxes(conn: Connection) -> list[dict]:
-    return [mailbox(conn, bot) for bot in _bots(conn)]
+    bots = [mailbox(conn, bot) for bot in _bots(conn)]
+    recipients = [bot["bot"] for bot in bots if bot["names"]]
+    if recipients:
+        c = mail_letters.c
+        # Labels can change. Keep the recipient Bot as well as the name so a
+        # later claimant cannot inherit the first Bot's correspondence count.
+        name = func.substr(c.to_addr, 1, func.instr(c.to_addr, "@") - 1)
+        usage = select(c.to_bot, name, func.count(c.peer_instance_id.distinct())).where(
+            c.to_bot.in_(recipients), c.route == "incoming").group_by(c.to_bot, name)
+        counts = {(bot, key): n for bot, key, n in conn.execute(usage)}
+        for bot in bots:
+            for entry in bot["names"]:
+                entry["used"] = counts.get((bot["bot"], entry["name"]), 0)
+    return bots
 
 
 def suggest(conn: Connection, bot: str) -> str:
@@ -149,6 +163,7 @@ def close_mailbox(conn: Connection, bot: str | None, now: datetime) -> bool:
     changed = bool(conn.execute(active.values(closed_at=now.isoformat())).rowcount)
     if changed and bot is not None:  # Reset ends all outstanding letters as pairing_reset itself.
         _withdraw(conn, bot)
+        mail_lines.enqueue(conn, bot, mail_lines.CLOSED)
     return changed
 
 
@@ -172,7 +187,7 @@ def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from:
         conn.execute(names.insert().values(name=name, **values))
 
 
-def edit(conn: Connection, action: str, data: dict) -> dict:
+def edit(conn: Connection, action: str, data: dict, *, label: str = "local") -> dict:
     """Caller owns the transaction. A refused rename rolls back both halves."""
     fields = {"open": {"bot", "name", "note"}, "add": {"bot", "name", "note", "writes_from"},
               "change": {"bot", "name", "new_name", "note", "writes_from"}, "close": {"bot", "name"}}
@@ -207,6 +222,7 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
             raise Refused("changed")
         else:
             _claim(conn, bot, name, note, True, now)
+        mail_lines.enqueue(conn, bot, mail_lines.OPENED.format(address=f"{prior or name}@{label}"))
     elif not current:
         raise Refused("changed")
     elif action == "add":
@@ -234,4 +250,5 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
             _claim(conn, bot, data["new_name"], note, primary, now)
         conn.execute(active.where(names.c.name == name).values(closed_at=now.isoformat(), removed=True, writes_from=False))
         _withdraw(conn, bot, name)
+        mail_lines.enqueue(conn, bot, mail_lines.REMOVED.format(address=f"{name}@{label}"))
     return mailbox(conn, bot)

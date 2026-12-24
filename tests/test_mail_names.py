@@ -245,7 +245,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     post("open", name="desk", note="first")
     (topic, data), = events
     assert topic == "mail.mailboxes.updated" and set(data) == {"_event_id"}
-    assert _EVENT_LANES[topic] == (RuntimeWorkLane.MAIL_EXCHANGE,)
+    assert _EVENT_LANES[topic] == (RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES)
     assert post("close", 409, name="desk")["error"] == "last_name"
     post("add", name="second")
     post("change", 409, name="second", new_name="desk", writes_from=True)
@@ -261,7 +261,20 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     again = post("add", name="desk")
     assert [n["name"] for n in again["names"] if n["writes_from"]] == ["second-2"]
     assert next(n for n in again["names"] if n["name"] == "desk")["note"] == "first"
+    for entry in again["names"]:
+        entry["used"] = 0
     assert call("GET", ROOT).get_json()["bots"] == [again]
+    from core import mail, mail_lines
+    import json
+
+    label = mail.instance_label(config)
+    with get_cached_sqlite_engine().connect() as conn:
+        work = mail_lines.work
+        lines = [json.loads(raw) for raw in conn.scalars(select(work.c.payload_json).filter_by(
+            backend_origin="", local_instance_id="main", kind="notice").order_by(work.c.due_at))]
+    assert lines == [f"You have a mailbox now: desk@{label}.", f"Your address second@{label} was removed.",
+                     f"Your address desk@{label} was removed.", "Your mailbox is closed. You can still read your letters.",
+                     f"You have a mailbox now: second-2@{label}."]
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403
