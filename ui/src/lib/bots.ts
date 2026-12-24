@@ -9,6 +9,19 @@ export type BotAvatar =
   | { kind: 'emoji'; emoji: string; hue: number }
   | { kind: 'image'; url: string };
 
+/** Error details for a Bot's latest finished turn (`GET /api/bots`, `GET /api/bots/<handle>/card`). */
+export type BotTurnError = {
+  text?: string | null;
+  code?: string | null;
+  at: string | null;
+};
+
+/** Bound IM room counts for a Bot (`GET /api/bots`, `GET /api/bots/<handle>/card`). */
+export type BotRooms = {
+  groups: number;
+  direct: number;
+};
+
 export type Bot = {
   /** Lowercase ASCII, frozen once the Bot exists (D2). */
   handle: string;
@@ -27,6 +40,16 @@ export type Bot = {
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
+  /** The partner's own status line (`vibe who set`). Absent means not known (never "none"). */
+  line?: string | null;
+  /** ISO timestamp when `line` was set. Absent means not known. */
+  line_set_at?: string | null;
+  /** Whether the partner's latest finished turn failed. Absent means not known. */
+  last_turn_failed?: boolean;
+  /** Error summary for the latest failed turn, or `null` when none. Absent means not known. */
+  last_turn_error?: BotTurnError | null;
+  /** Bound IM rooms (`groups` and `direct`). Absent means not known. */
+  rooms?: BotRooms | null;
 };
 
 /** The places for custom Bots, as `GET /api/bots` sends them beside the list
@@ -235,6 +258,30 @@ export function keepBotOrder(bots: readonly Bot[], held: readonly string[]): Bot
   return [...bots].sort((a, b) => (place.get(a.handle) ?? held.length) - (place.get(b.handle) ?? held.length));
 }
 
+export function parseBotTurnError(value: unknown): BotTurnError | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const text = typeof raw.text === 'string' ? raw.text : raw.text === null ? null : undefined;
+  const code = typeof raw.code === 'string' ? raw.code : raw.code === null ? null : undefined;
+  if (text === undefined && code === undefined) return undefined;
+  const at = typeof raw.at === 'string' ? raw.at : null;
+  return {
+    ...(text !== undefined ? { text } : {}),
+    ...(code !== undefined ? { code } : {}),
+    at,
+  };
+}
+
+export function parseBotRooms(value: unknown): BotRooms | null | undefined {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.groups !== 'number' || typeof raw.direct !== 'number') return undefined;
+  if (!Number.isFinite(raw.groups) || !Number.isFinite(raw.direct)) return undefined;
+  return { groups: raw.groups, direct: raw.direct };
+}
+
 export function parseBot(value: unknown): Bot | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as Record<string, unknown>;
@@ -242,6 +289,15 @@ export function parseBot(value: unknown): Bot | null {
   const status = raw.agent_status === 'idle' || raw.agent_status === 'running' || raw.agent_status === 'failed'
     ? raw.agent_status
     : undefined;
+  const line = 'line' in raw
+    ? (typeof raw.line === 'string' ? raw.line : raw.line === null ? null : undefined)
+    : undefined;
+  const lineSetAt = 'line_set_at' in raw
+    ? (typeof raw.line_set_at === 'string' ? raw.line_set_at : raw.line_set_at === null ? null : undefined)
+    : undefined;
+  const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
+  const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
+  const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
   return {
     handle: raw.handle,
     display_name: typeof raw.display_name === 'string' ? raw.display_name : '',
@@ -253,6 +309,11 @@ export function parseBot(value: unknown): Bot | null {
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
     ...(status ? { agent_status: status } : {}),
+    ...(line !== undefined ? { line } : {}),
+    ...(lineSetAt !== undefined ? { line_set_at: lineSetAt } : {}),
+    ...(lastTurnFailed !== undefined ? { last_turn_failed: lastTurnFailed } : {}),
+    ...(lastTurnError !== undefined ? { last_turn_error: lastTurnError } : {}),
+    ...(rooms !== undefined ? { rooms } : {}),
   };
 }
 

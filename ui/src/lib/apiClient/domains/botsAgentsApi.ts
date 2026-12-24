@@ -12,6 +12,11 @@ import { mcpPath } from '../../mcpPath';
 import { ApiError, type ApiTransport } from '../transport';
 import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
+  BotCard,
+  BotCardInterrupt,
+  BotCardWait,
+  BotCardWaitOwner,
+  BotCardWaitRuntime,
   McpError,
   McpOAuthMutationResult,
   McpResult,
@@ -68,8 +73,125 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     return bot;
   };
 
+  const parseWaitOwner = (value: unknown): BotCardWaitOwner | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    return {
+      session_id: typeof raw.session_id === 'string' ? raw.session_id : null,
+      title: typeof raw.title === 'string' ? raw.title : null,
+      handle: typeof raw.handle === 'string' ? raw.handle : null,
+      deleted: raw.deleted === true,
+    };
+  };
+
+  const parseWaitRuntime = (value: unknown): BotCardWaitRuntime | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    const running = typeof raw.running === 'boolean' ? raw.running : null;
+    return { running };
+  };
+
+  const parseBotCardWait = (value: unknown): BotCardWait | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    if ((raw.kind !== 'task' && raw.kind !== 'watch') || typeof raw.id !== 'string' || !raw.id) {
+      return null;
+    }
+    const lifecycleState =
+      raw.lifecycle_state === 'running' ||
+      raw.lifecycle_state === 'waiting' ||
+      raw.lifecycle_state === 'paused' ||
+      raw.lifecycle_state === 'finished'
+        ? raw.lifecycle_state
+        : null;
+    const health =
+      raw.health === 'healthy' ||
+      raw.health === 'degraded' ||
+      raw.health === 'failing' ||
+      raw.health === 'unknown'
+        ? raw.health
+        : null;
+    const consecutiveFailures =
+      typeof raw.consecutive_failures === 'number' && Number.isFinite(raw.consecutive_failures)
+        ? raw.consecutive_failures
+        : null;
+    return {
+      kind: raw.kind,
+      id: raw.id,
+      name: typeof raw.name === 'string' ? raw.name : '',
+      owner: parseWaitOwner(raw.owner),
+      lifecycle_state: lifecycleState,
+      health,
+      consecutive_failures: consecutiveFailures,
+      problem: raw.problem === true,
+      next_run_at: typeof raw.next_run_at === 'string' ? raw.next_run_at : null,
+      waiting_since: typeof raw.waiting_since === 'string' ? raw.waiting_since : null,
+      finished_at: typeof raw.finished_at === 'string' ? raw.finished_at : null,
+      runtime: parseWaitRuntime(raw.runtime),
+    };
+  };
+
+  const parseBotCardInterrupt = (value: unknown): BotCardInterrupt | null | undefined => {
+    if (value === null) return null;
+    if (typeof value === 'string') return value;
+    if (!value || typeof value !== 'object') return undefined;
+    const raw = value as Record<string, unknown>;
+    const text = typeof raw.text === 'string' ? raw.text : raw.text === null ? null : undefined;
+    const line = typeof raw.line === 'string' ? raw.line : raw.line === null ? null : undefined;
+    const setAt = typeof raw.set_at === 'string' ? raw.set_at : raw.set_at === null ? null : undefined;
+    const at = typeof raw.at === 'string' ? raw.at : raw.at === null ? null : undefined;
+    if (text === undefined && line === undefined) return undefined;
+    return {
+      ...(text !== undefined ? { text } : {}),
+      ...(line !== undefined ? { line } : {}),
+      ...(setAt !== undefined ? { set_at: setAt } : {}),
+      ...(at !== undefined ? { at } : {}),
+    };
+  };
+
+  const parseBotCard = (value: unknown): BotCard => {
+    const base = parseBot(value);
+    if (!base) throw new ApiError('The server returned no Bot card', 0, null);
+    const raw = value as Record<string, unknown>;
+    const when = 'when' in raw ? parseBotCardInterrupt(raw.when) : undefined;
+    const waits = Array.isArray(raw.waits)
+      ? raw.waits.map(parseBotCardWait).filter((item): item is BotCardWait => item !== null)
+      : undefined;
+    const waitCount =
+      typeof raw.wait_count === 'number' && Number.isFinite(raw.wait_count) ? raw.wait_count : undefined;
+    const runningCount =
+      typeof raw.running_count === 'number' && Number.isFinite(raw.running_count) ? raw.running_count : undefined;
+    const directory = 'directory' in raw
+      ? (typeof raw.directory === 'string' ? raw.directory : raw.directory === null ? null : undefined)
+      : undefined;
+    return {
+      ...base,
+      ...(when !== undefined ? { when } : {}),
+      ...(waits !== undefined ? { waits } : {}),
+      ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
+      ...(runningCount !== undefined ? { running_count: runningCount } : {}),
+      ...(directory !== undefined ? { directory } : {}),
+    };
+  };
+
   return {
     ...createInitialBotsAgentsApi(transport),
+    getBotCard: async (
+      handle: string,
+      opts?: { cache?: boolean; handleError?: boolean },
+    ): Promise<BotCard> => {
+      const path = `/api/bots/${encodeURIComponent(handle)}/card`;
+      const payload = opts?.cache === false
+        ? await botRequest(path, { method: 'GET' })
+        : await getCachedJson<Record<string, unknown>>(path, 1500, { handleError: opts?.handleError ?? false });
+      if (!payload || payload.ok === false || !payload.card) {
+        const parsed = payload && typeof payload === 'object'
+          ? selectApiErrorFields(payload, `Request failed: ${path}`)
+          : null;
+        throw new ApiError(parsed?.fallback ?? `Request failed: ${path}`, 0, parsed?.code ?? null);
+      }
+      return parseBotCard(payload.card);
+    },
     createBot: async (payload: {
       display_name: string;
       handle?: string | null;

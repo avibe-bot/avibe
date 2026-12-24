@@ -10402,5 +10402,38 @@
       "whoLabel": "Choose agent",
       "projectLabel": "Choose project"
     }
+  },
+  "contacts": {
+    "title": "Contacts",
+    "friends": "Friends",
+    "none": "None",
+    "header": {
+      "problemWaits_one": "{{count}} timer failing",
+      "problemWaits_other": "{{count}} timers failing"
+    },
+    "partner": {
+      "lastTurnFailed": "Last turn failed",
+      "lastTurnFailedWithCode": "Last turn failed ({{code}})"
+    },
+    "waitsRow": {
+      "label": "Timers and waits",
+      "problem": "{{count}} failing"
+    },
+    "card": {
+      "openConversation": "Open conversation",
+      "settings": "Its settings",
+      "doing": "Doing now",
+      "writtenByItself": "In its own words",
+      "writtenByItselfWithTime": "In its own words · {{time}}",
+      "interrupt": "What may interrupt it",
+      "interruptEmpty": "It has not written this yet. To have it write a line, tell it.",
+      "interruptHint": "Other Bots see this when they message it. Your messages always arrive at once. To change it, just tell it.",
+      "waits": "Waiting on",
+      "allWaits": "All {{count}}",
+      "deals": "Who it deals with",
+      "runningSessions": "Running Sessions",
+      "loadFailed": "Could not load this card. Try again in a moment.",
+      "notFound": "This Bot is not in your contacts."
+    }
   }
 }

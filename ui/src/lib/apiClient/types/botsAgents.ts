@@ -1,4 +1,5 @@
-import type { AgentBotSummary } from '../../bots';
+import type { AgentBotSummary, Bot } from '../../bots';
+import type { HarnessDefinitionHealth, HarnessLifecycleState } from './harness';
 
 export interface McpServerSummary {
   name: string;
@@ -254,3 +255,58 @@ export type RunningAgentCounts = {
 export type RunningAgentsResult =
   | { ok: true; agents: RunningAgent[]; counts: RunningAgentCounts; unreachable?: false }
   | { ok: false; unreachable: true; agents: RunningAgent[]; counts: Partial<RunningAgentCounts> };
+
+/** Owner metadata on a unified wait row (`GET /api/harness/waits`, `GET /api/bots/<handle>/card`). */
+export type BotCardWaitOwner = {
+  session_id: string | null;
+  title: string | null;
+  handle: string | null;
+  deleted: boolean;
+};
+
+/** Runtime process summary on a Watch wait row; `running` is `null` when unknown. */
+export type BotCardWaitRuntime = {
+  running: boolean | null;
+};
+
+/** One wait row in a partner card's `waits` preview (at most 3 items). */
+export type BotCardWait = {
+  kind: 'task' | 'watch';
+  id: string;
+  name: string;
+  owner: BotCardWaitOwner | null;
+  lifecycle_state: HarnessLifecycleState | null;
+  health: HarnessDefinitionHealth | null;
+  consecutive_failures: number | null;
+  problem: boolean;
+  next_run_at: string | null;
+  waiting_since: string | null;
+  finished_at: string | null;
+  runtime: BotCardWaitRuntime | null;
+};
+
+/** Partner's self-authored interruption sentence (`when` on `GET /api/bots/<handle>/card`). */
+export type BotCardInterrupt =
+  | string
+  | {
+      text?: string | null;
+      line?: string | null;
+      set_at?: string | null;
+      at?: string | null;
+    };
+
+/** Partner card returned by `GET /api/bots/<handle>/card`.
+ *  Fields omitted by the server (e.g. due to viewer permissions or older server versions)
+ *  stay `undefined` ("not known"), never fabricated as empty or zero. */
+export type BotCard = Bot & {
+  /** Interruption sentence (`null` while the server does not carry one yet). */
+  when?: BotCardInterrupt | null;
+  /** Up to 3 upcoming waits for this partner. Absent when not known or not permitted. */
+  waits?: BotCardWait[];
+  /** Total active waits for this partner. Absent when not known or not permitted. */
+  wait_count?: number;
+  /** Currently running Sessions spawned by this partner. Absent when not known or not permitted. */
+  running_count?: number;
+  /** Memory directory path (owner only). Absent when not permitted or not known. */
+  directory?: string | null;
+};

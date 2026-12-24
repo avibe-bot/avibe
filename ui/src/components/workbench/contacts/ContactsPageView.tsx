@@ -1,0 +1,201 @@
+// 通讯录 (Contacts) page view (props only): partner list on the left, selected partner's card
+// on the right on desktop; on a phone the card replaces the list one level down.
+// ui/design: abilities/contacts/book
+import { useEffect, useRef, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
+import { BookUser } from 'lucide-react';
+import clsx from 'clsx';
+
+import { BotAvatar } from '@/components/ui/bot-avatar';
+import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
+import { WorkbenchPageHeader } from '@/components/workbench/WorkbenchPageHeader';
+
+import type { PartnerListRowModel, WaitsRowModel } from './contactsModel';
+import {
+  ContactsGroup,
+  ContactsListSkeleton,
+  ContactsRow,
+  ContactsValueRow,
+} from './contactsPrimitives';
+
+export interface ContactsPageViewProps {
+  /** Mobile sub-tab strip rendered above the page header when viewing the list. */
+  topStrip?: ReactNode;
+  /** Subtitle line under the title ("N 个定时出了问题"), or undefined for no line. */
+  headerState?: string;
+  /** Partners of this Avibe in the Workbench's order. */
+  partners: readonly PartnerListRowModel[];
+  /** True while the first partner list read is still in flight. */
+  partnersLoading?: boolean;
+  /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
+  waitsRow: WaitsRowModel | null;
+  /** Handle highlighted on desktop (the partner open in the right column). */
+  selectedHandle: string | null;
+  /** On a phone, the card replaces the list; on desktop, list and card sit side by side. */
+  detailOpen: boolean;
+  /** Selected partner's card (`<PartnerCardView />`). */
+  detail?: ReactNode;
+  onSelectPartner?: (handle: string) => void;
+  onNavigate?: (href: string) => void;
+  /** Reports whether a pointer or touch is currently on the partners list so its order holds still. */
+  onPartnersPointerHoldChange?: (held: boolean) => void;
+}
+
+export function ContactsPageView({
+  topStrip,
+  headerState,
+  partners,
+  partnersLoading = false,
+  waitsRow,
+  selectedHandle,
+  detailOpen,
+  detail,
+  onSelectPartner,
+  onNavigate,
+  onPartnersPointerHoldChange,
+}: ContactsPageViewProps) {
+  const { t } = useTranslation();
+  const mouseInsideRef = useRef(false);
+  const touchActiveRef = useRef(false);
+  const heldRef = useRef(false);
+  const onHoldChangeRef = useRef(onPartnersPointerHoldChange);
+  useEffect(() => {
+    onHoldChangeRef.current = onPartnersPointerHoldChange;
+  }, [onPartnersPointerHoldChange]);
+
+  const syncHold = () => {
+    const next = mouseInsideRef.current || touchActiveRef.current;
+    if (next !== heldRef.current) {
+      heldRef.current = next;
+      onHoldChangeRef.current?.(next);
+    }
+  };
+
+  useEffect(() => {
+    const releaseTouch = () => {
+      if (!touchActiveRef.current) return;
+      touchActiveRef.current = false;
+      syncHold();
+    };
+    window.addEventListener('pointerup', releaseTouch, { passive: true });
+    window.addEventListener('pointercancel', releaseTouch, { passive: true });
+    window.addEventListener('touchend', releaseTouch, { passive: true });
+    window.addEventListener('touchcancel', releaseTouch, { passive: true });
+    return () => {
+      window.removeEventListener('pointerup', releaseTouch);
+      window.removeEventListener('pointercancel', releaseTouch);
+      window.removeEventListener('touchend', releaseTouch);
+      window.removeEventListener('touchcancel', releaseTouch);
+      mouseInsideRef.current = false;
+      touchActiveRef.current = false;
+      if (heldRef.current) {
+        heldRef.current = false;
+        onHoldChangeRef.current?.(false);
+      }
+    };
+  }, []);
+
+  return (
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2">
+      {topStrip && !detailOpen ? topStrip : null}
+
+      <div className="flex flex-col gap-5 md:flex-row md:items-start md:gap-8 lg:gap-10">
+        <div
+          className={clsx(
+            'flex min-w-0 flex-col gap-5 md:w-[360px] md:shrink-0 lg:w-[420px]',
+            detailOpen && 'max-md:hidden',
+          )}
+        >
+          <WorkbenchPageHeader
+            icon={<BookUser className="size-5" />}
+            title={t('contacts.title')}
+            subtitle={headerState}
+            accent="mint"
+          />
+
+          <section className="flex flex-col gap-1.5">
+            <PageSectionTitle title={t('contacts.friends')} />
+            {partnersLoading && partners.length === 0 ? (
+              <ContactsListSkeleton label={t('common.loading')} />
+            ) : partners.length > 0 ? (
+              <div
+                onPointerEnter={(event) => {
+                  if (event.pointerType === 'mouse') {
+                    mouseInsideRef.current = true;
+                    syncHold();
+                  }
+                }}
+                onPointerLeave={(event) => {
+                  if (event.pointerType === 'mouse') {
+                    mouseInsideRef.current = false;
+                    syncHold();
+                  }
+                }}
+                onPointerDown={(event) => {
+                  if (event.pointerType !== 'mouse') {
+                    touchActiveRef.current = true;
+                    syncHold();
+                  }
+                }}
+                onTouchStart={() => {
+                  touchActiveRef.current = true;
+                  syncHold();
+                }}
+              >
+                <ContactsGroup>
+                  {partners.map((partner) => (
+                    <ContactsRow
+                      key={partner.handle}
+                      dataHandle={partner.handle}
+                      lead={
+                        <BotAvatar
+                          avatar={partner.avatar}
+                          name={partner.displayName}
+                          size={40}
+                          inList
+                        />
+                      }
+                      title={partner.displayName}
+                      line={partner.line?.text}
+                      tone={partner.line?.tone}
+                      selected={selectedHandle === partner.handle}
+                      href={partner.href}
+                      onSelect={
+                        onSelectPartner ? () => onSelectPartner(partner.handle) : undefined
+                      }
+                      onNavigate={onNavigate}
+                    />
+                  ))}
+                </ContactsGroup>
+              </div>
+            ) : null}
+          </section>
+
+          {waitsRow ? (
+            <ContactsGroup>
+              <ContactsValueRow
+                label={t('contacts.waitsRow.label')}
+                alert={waitsRow.alert}
+                value={waitsRow.value}
+                loading={waitsRow.loading}
+                href={waitsRow.href}
+                onNavigate={onNavigate}
+              />
+            </ContactsGroup>
+          ) : null}
+        </div>
+
+        {detail ? (
+          <aside
+            className={clsx(
+              'min-w-0 flex-1 self-start md:rounded-2xl md:border md:border-edge md:bg-surface md:p-6 md:shadow-elevation-0',
+              !detailOpen && 'max-md:hidden',
+            )}
+          >
+            {detail}
+          </aside>
+        ) : null}
+      </div>
+    </div>
+  );
+}
