@@ -1199,7 +1199,8 @@
   "message": {
     "ack": "{agent} 已收到，正在处理...",
     "quickReplyNote": "回复：{text}",
-    "citationUnresolved": "（来源不可用）"
+    "citationUnresolved": "（来源不可用）",
+    "removedBotNotice": "{name}已经不在这里回答了。"
   },
   "reasoning": {
     "none": "无",
