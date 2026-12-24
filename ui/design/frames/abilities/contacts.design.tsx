@@ -5,9 +5,8 @@
 // partner-card-failed, and desktop split view.
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { BookUser, Bot as BotIcon, KeyRound, WandSparkles } from 'lucide-react';
-import clsx from 'clsx';
 
+import { CapabilityTabs } from '@/components/workbench/CapabilityTabs';
 import { ContactsPageView } from '@/components/workbench/contacts/ContactsPageView';
 import { PartnerCardView } from '@/components/workbench/contacts/PartnerCardView';
 import {
@@ -70,34 +69,6 @@ function useCast() {
   return { t, en, pick, main, release, security, pm };
 }
 
-/** Four-entry mobile strip as P5 will wire into `CapabilityTabs` (book numeral 1). */
-function FourEntriesStrip() {
-  const { i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const items = [
-    { id: 'intelligence', icon: BotIcon, label: en ? 'Intelligence' : '智能', active: false },
-    { id: 'contacts', icon: BookUser, label: en ? 'Contacts' : '通讯录', active: true },
-    { id: 'skills', icon: WandSparkles, label: en ? 'Skills' : '技能', active: false },
-    { id: 'vaults', icon: KeyRound, label: en ? 'Vaults' : '保险库', active: false },
-  ];
-  return (
-    <div className="-mx-4 flex scroll-px-4 gap-2 overflow-x-auto px-4 pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:hidden">
-      {items.map(({ id, icon: Icon, label, active }) => (
-        <span
-          key={id}
-          className={clsx(
-            'flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12.5px] font-medium',
-            active ? 'border-mint/40 bg-mint-soft text-mint-ink' : 'border-edge bg-field text-muted',
-          )}
-        >
-          <Icon className="size-3.5" />
-          <span>{label}</span>
-        </span>
-      ))}
-    </div>
-  );
-}
-
 function BookScene({
   mode,
 }: {
@@ -142,7 +113,7 @@ function BookScene({
 
   return (
     <ContactsPageView
-      topStrip={<FourEntriesStrip />}
+      topStrip={<CapabilityTabs />}
       headerState={resolveContactsHeaderState(counts, true, t)}
       partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
       waitsRow={resolveWaitsRowSummary(counts, true, t)}
