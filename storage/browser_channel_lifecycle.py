@@ -86,9 +86,11 @@ def retire_binding_grants(db, binding: str, epoch: str | None, now: int):
 
 
 def end_instance_grants(db, scope, now, *, reason):
-    # Match the account link type and instances only; the currently valid
-    # pairing's proof is checked by the caller before selecting old epochs.
-    sweep_links(db, device_channel_registry.links.c.instance_id == scope[0], now, reason=reason)
+    # A stored decision can authorize a sweep only of its own account scope.
+    links = device_channel_registry.links.c
+    instance, binding, epoch = scope
+    sweep_links(db, (links.instance_id == instance) & (links.binding == binding)
+                & (links.pairing_epoch == epoch), now, reason=reason)
 
 
 def save(db, previous, scope, *, enabled):

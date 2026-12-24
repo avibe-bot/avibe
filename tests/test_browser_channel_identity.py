@@ -37,6 +37,7 @@ from sqlalchemy import event, func, select
 from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
+from config.v2_config import V2Config
 from core import device_channel_release
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
 from core.browser_channel_ipc import _events, register_browser_channel_ipc
@@ -51,7 +52,7 @@ from storage.models import agent_sessions, browser_account_links
 from storage.device_channel_registry import settings_writer
 from tests.browser_noise_peer import NoiseInitiator, respond_in_fixture
 from tests.device_channel_fixture import accept_instance_account
-from tests.ui_server_test_helpers import _save_config, csrf_headers
+from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from vibe import browser_channel_custody as custody
 from vibe import browser_channel_identity as identity, remote_access
 from vibe import browser_loopback, cli, cli_device_channel, internal_client, ui_server
@@ -202,7 +203,7 @@ def test_late_registration_cannot_write_or_clear_an_old_receipt(paired_config, m
         try:
             assert started.wait(5)
             if transition == "close":
-                assert setting.save_choice(False, owner).transition.phase == "off"
+                assert setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id).transition.phase == "off"
             else:
                 device_registry.retire_binding(remote_access.device_binding(paired_config),
                                                epoch=identity.pairing_epoch(paired_config), now=1)
@@ -1313,6 +1314,10 @@ def test_browser_ipc_reconnect_uses_a_single_use_sealed_credential(account_socke
 @pytest.mark.parametrize("phase", ["authenticate", "take_back"])
 def test_controller_route_missing_pauses_browser_until_fresh_authorization(account_socket, monkeypatch, phase):
     state = account_socket
+    # The temporary socket is for this browser request only. The UI's inbox
+    # relay otherwise follows it too and keeps a long-lived SSE request open
+    # while this test waits for the private server to shut down.
+    state.client.portal.call(ui_server._stop_inbox_bridge)
     credential = _encoded(bytes(range(32)))
     with _connect_http(state) as stream:
         _, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
@@ -1595,13 +1600,13 @@ def test_explicit_close_fences_old_grant_across_interruptions(account_socket, mo
             with monkeypatch.context() as fault:
                 fault.setattr(lifecycle, "_write", refuse)
                 with pytest.raises(OSError):
-                    setting.save_choice(False, owner)
+                    setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id)
             paths.get_config_path().write_bytes(original_config)
             assert lifecycle.read() == opened and setting.read_choice().enabled
             assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
             expected_successors = 1
         else:
-            closed = setting.save_choice(False, owner).transition
+            closed = setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id).transition
             assert closed.phase == "off" and lifecycle.read() == closed
             assert not setting.read_choice().enabled
             assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "access_disabled"
@@ -2135,7 +2140,7 @@ def test_snapshot_body_is_fenced_after_headers_and_before_controller_drain(accou
     try:
         state.client.portal.call(asyncio.wait_for, started.wait(), 3)
         assert sent[0]["status"] == 200 and len(sent) == 1
-        closed = setting.save_choice(False, owner).transition
+        closed = setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id).transition
         assert closed.phase == "off"
     finally:
         state.client.portal.call(release_body.set)
@@ -2191,7 +2196,7 @@ def test_closed_decision_fences_late_account_ticket_writer_after_waiter_cancella
         try:
             assert pending.wait(3)
             admission.cancel()
-            closed = setting.save_choice(False, owner).transition
+            closed = setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id).transition
             assert closed.phase == "off" and not runtime.finished()
             assert state.client.portal.call(post, "account-recipient", {}).status_code == 503
             setting.save_choice(True, owner)
@@ -2264,7 +2269,7 @@ def test_outer_ui_can_deliver_one_admitted_frame_but_close_fences_next_operation
             try:
                 state.client.portal.call(asyncio.wait_for, admitted.wait(), 4)
                 assert not in_flight.done()
-                closed = setting.save_choice(False, owner).transition
+                closed = setting.save_choice(False, owner, expected_decision=setting.read_settings().transition.id).transition
                 assert closed.phase == "off" and not setting.read_choice().enabled
                 assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "access_disabled"
                 with pytest.raises(MobileError, match="authorization_unavailable"):
@@ -2287,6 +2292,9 @@ def test_outer_ui_can_deliver_one_admitted_frame_but_close_fences_next_operation
                 assert offered["request_id"] == offer["request_id"]
                 renewed = _click_offer(fresh, offered)["hold_id"]
                 assert renewed != hold_id and not cleanup_done.is_set()
+                with pytest.raises(setting.DecisionChanged):
+                    setting.save_choice(False, owner, expected_decision=generation)
+                assert browser_channel._read_grant(hold_id=renewed)["ended_reason"] is None
                 state.client.portal.call(release_cleanup.set)
                 state.client.portal.call(asyncio.wait_for, cleanup_done.wait(), 4)
                 assert _recover(fresh, hold_id=renewed)["code"] == "attached"
@@ -2849,6 +2857,165 @@ def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_soc
         assert _recover(peer, hold_id=hold_id) == {
             "type": "hold.recovery", "code": "ended", "hold_id": hold_id, "reason": "round_finished",
         }
+
+
+def test_chat_only_reports_definitive_off_for_an_authorized_projection(account_socket, monkeypatch):
+    from core import browser_channel_runtime as runtime
+    from vibe import browser_channel_setting as setting
+    from vibe.authorization import AuthorizationContext
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+    who = AuthorizationContext(
+        instance_role="member", subject=state.claims["sub"], instance_id=state.claims["instance_id"], is_remote=True,
+    )
+
+    def authenticated():
+        ui_server.g.remote_session_identity = {"_device_binding": remote_access.device_binding(V2Config.load())}
+        return who
+
+    monkeypatch.setattr(ui_server, "_request_authorization_context", authenticated)
+    monkeypatch.setattr(ui_server, "_session_can_chat", lambda db, actor, session: session == caller.session_id)
+    owner, generation = _production_decision_for_ipc(monkeypatch)
+    work = runtime.work
+    # The fixture shares one process for both roles. Keep the real IPC generation header.
+    monkeypatch.setattr(runtime, "work", lambda **_: work())
+    monkeypatch.setattr(runtime, "owner", lambda role: "1" * 32 if role in {"ui", "controller"} else None)
+    base = f"/api/sessions/{caller.session_id}/browser-handovers"
+    response = state.client.get(base)
+    assert response.status_code == 200, response.text
+    assert response.json()["handovers"][0]["hold_id"] == hold_id
+    with monkeypatch.context() as damaged:
+        def corrupt():
+            raise setting.ConfigRepairRequired
+
+        damaged.setattr(setting, "_trusted_config", corrupt)
+        unavailable = state.client.get(base)
+        assert unavailable.status_code == 503 and unavailable.json() == {"code": "authorization_unavailable"}
+        assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+        assert setting.save_choice(False, owner, expected_decision=generation).closed
+        assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "access_disabled"
+        assert state.client.get(base).json() == {"code": "authorization_unavailable"}
+    disabled = state.client.get(base)
+    assert disabled.status_code == 503 and disabled.json() == {"code": "browser_access_disabled"}
+    foreign = state.client.get("/api/sessions/another-session/browser-handovers")
+    assert foreign.status_code == 404 and foreign.json() == {"code": "not_found"}
+    with monkeypatch.context() as other:
+        other.setattr(ui_server, "_request_authorization_context", lambda: replace(who, instance_id="another-instance"))
+        assert state.client.get(base).json() == {"code": "authorization_unavailable"}
+    device_channel_release.configure_browser_channel_at_startup()
+    assert not device_channel_release.browser_account_channel_enabled()
+    assert state.client.get(base).json() == {"code": "browser_access_disabled"}
+    foreign = state.client.get("/api/sessions/another-session/browser-handovers")
+    assert foreign.status_code == 404 and foreign.json() == {"code": "not_found"}
+
+
+@pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
+def test_forwarded_chat_keeps_typed_refusals_and_checks_the_authenticated_binding(account_socket, paired_config, monkeypatch):
+    from core import browser_channel_runtime as runtime
+    from storage import remote_access_authorization_service
+    from vibe import browser_channel_setting as setting
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+    subject, instance = state.claims["sub"], state.claims["instance_id"]
+    accept_instance_account(instance, subject, "member")
+    cookie = remote_session_cookie(paired_config, "linked@example.test", subject, role="member", access_source="email")
+    owner, generation = _production_decision_for_ipc(monkeypatch)
+    work = runtime.work
+    monkeypatch.setattr(runtime, "work", lambda **_: work())
+    monkeypatch.setattr(runtime, "owner", lambda role: "1" * 32 if role in {"ui", "controller"} else None)
+    monkeypatch.setattr(ui_server, "_session_can_chat", lambda db, actor, session: session == caller.session_id)
+    authority = ui_server._request_authorization_context
+    forwarded = []
+
+    def read_authority():
+        result = authority()
+        forwarded.append(ui_server.request._request.scope["scheme"])
+        return result
+
+    monkeypatch.setattr(ui_server, "_request_authorization_context", read_authority)
+    headers = {"X-Forwarded-Proto": "https", "Cookie": f"{remote_access.SESSION_COOKIE_NAME}={cookie}"}
+    path = f"http://instance.test/api/sessions/{caller.session_id}/browser-handovers"
+    opened = state.client.get(path, headers=headers)
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["handovers"][0]["hold_id"] == hold_id
+    assert forwarded[-1] == "https"  # The real app rewrote a copied scope.
+    request_ipc = internal_client.browser_channel_request
+
+    async def close_during_output(operation, payload):
+        response = await request_ipc(operation, payload)
+        choice = await runtime.run_sync(setting.save_choice, False, owner, expected_decision=generation)
+        assert choice.closed
+        return response
+
+    with monkeypatch.context() as delayed:
+        delayed.setattr(internal_client, "browser_channel_request", close_during_output)
+        racing = state.client.get(path, headers=headers)
+        assert racing.status_code == 503 and racing.json() == {"code": "browser_access_disabled"}
+    disabled = state.client.get(path, headers=headers)
+    assert disabled.status_code == 503 and disabled.json() == {"code": "browser_access_disabled"}
+    foreign = state.client.get("http://instance.test/api/sessions/unrelated/browser-handovers", headers=headers)
+    assert foreign.status_code == 404 and foreign.json() == {"code": "not_found"}
+
+    def prior_binding():
+        result = read_authority()
+        ui_server.g.remote_session_identity = {**ui_server.g.remote_session_identity, "_device_binding": "retired-binding"}
+        return result
+
+    with monkeypatch.context() as retired:
+        retired.setattr(ui_server, "_request_authorization_context", prior_binding)
+        unknown = state.client.get(path, headers=headers)
+        assert unknown.status_code == 503 and unknown.json() == {"code": "authorization_unavailable"}
+    with monkeypatch.context() as denied:
+        denied.setattr(ui_server, "_request_authorization_context", lambda: None)
+        forbidden = state.client.get(path, headers=headers)
+        assert forbidden.status_code == 403 and forbidden.json() == {"code": "forbidden"}
+
+    record_scope = {"instance_id": instance, "subject": subject, "scope_kind": "instance", "scope_ref": instance}
+    record = remote_access_authorization_service.load_scoped(**record_scope)
+    now = int(time.time())
+    remote_access_authorization_service.upsert_scoped(
+        **record_scope, reference=record["id"], email=record["email"], claims=record["claims"],
+        authorization_state="revoked", last_checked_at=now, updated_at=now,
+    )
+    session = remote_access.parse_session_identity(paired_config, cookie)
+    assert remote_access.resolve_current_authorization(paired_config, session).state == "revoked"
+    assert device_channel_release.browser_account_loaded_generation() == generation
+    handled = len(forwarded)
+    revoked = state.client.get(path, headers=headers)
+    assert revoked.status_code == 403 and revoked.json() == {"code": "browser_handover_request_refused"}
+    assert len(forwarded) == handled  # The revoked cookie was rejected before the handler.
+
+
+def test_closed_chat_preserves_unmarked_status_but_discards_unmarked_stream(account_socket, monkeypatch):
+    from starlette.responses import StreamingResponse
+
+    from core import browser_channel_runtime as runtime
+    from vibe import browser_channel_setting as setting
+
+    owner, generation = _production_decision_for_ipc(monkeypatch)
+    assert setting.save_choice(False, owner, expected_decision=generation).closed
+    work = runtime.work
+    monkeypatch.setattr(runtime, "work", lambda **_: work())
+    base = "/api/sessions/synthetic-chat/browser-handovers"
+
+    def temporary_limit():
+        if ui_server.request.path == base:
+            return StreamingResponse(iter([b"unmarked content", b"another chunk"]), status_code=429,
+                                     media_type="text/plain", headers={"Retry-After": "3"})
+        return None
+
+    hooks = ui_server.app._before_request_handlers
+    monkeypatch.setattr(ui_server.app, "_before_request_handlers", [temporary_limit, *hooks])
+    response = account_socket.client.get(base)
+    assert response.status_code == 429 and response.json() == {"code": "browser_handover_request_refused"}
+    assert response.headers["Retry-After"] == "3"
+    assert response.headers["Content-Type"] == "application/json"
+    assert int(response.headers["Content-Length"]) == len(response.content)
 
 
 def test_linked_chat_can_take_back_offline_without_an_active_turn(account_socket, monkeypatch):

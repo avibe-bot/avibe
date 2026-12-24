@@ -1,12 +1,13 @@
 """Exercise browser ownership across real, overlapping UI processes."""
 
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -15,6 +16,80 @@ from config.paths import get_sqlite_state_path
 from core import browser_channel_runtime as runtime
 from storage.importer import ensure_sqlite_state
 from tests.ui_server_test_helpers import _save_config
+
+
+def test_stopped_controller_keeps_ownership_until_its_work_ends():
+    old = runtime.start_owner("controller")
+    try:
+        with runtime.work(expected_role="controller"):
+            runtime.stop_owner(old)
+            assert not runtime.join_owner(old, wait=False)
+            with pytest.raises(RuntimeError, match="previous runtime"):
+                runtime.start_owner("controller")
+    finally:
+        runtime.stop_owner(old)
+        assert runtime.join_owner(old)
+
+    new = runtime.start_owner("controller")
+    try:
+        runtime.stop_owner(old)
+        assert not runtime.join_owner(old, wait=False)
+        assert runtime.owner("controller") == new
+    finally:
+        runtime.stop_owner(new)
+        assert runtime.join_owner(new)
+
+
+@pytest.mark.parametrize("safe", [False, True])
+def test_second_main_cannot_release_a_previous_service_lifetime(monkeypatch, tmp_path, safe):
+    import main
+    from vibe import runtime as service
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path, paired=True)
+    ensure_sqlite_state()
+    owners = []
+
+    class Controller:
+        service_lock_safe_to_release = safe
+
+        def run(self):
+            owners.append(runtime.owner("controller"))
+            assert service.current_process_owns_service_instance()
+
+    @contextmanager
+    def prepare():
+        service.acquire_service_instance_lock()
+        yield lambda _: SimpleNamespace(imported=False, db_path="", backup_path="")
+
+    monkeypatch.setattr(main, "_shipping_preparation", prepare)
+    monkeypatch.setattr(main, "_load_controller", lambda config, logger: (lambda _: Controller(), config))
+    monkeypatch.setattr(main.signal, "signal", lambda *_: None)
+    for name in ("raise_open_file_limit", "observe_service_startup", "setup_logging", "shutdown_service_logging",
+                 "start_macos_session_diagnostics", "_stop_owned_desktop_runtime_ui", "_relocate_home_stores"):
+        monkeypatch.setattr(main, name, lambda *_: None)
+    try:
+        main.main()
+        assert len(owners) == 1 and owners[0]
+        if safe:
+            assert not service.service_instance_lock_attached_to_process()
+            main.main()
+            assert len(owners) == 2 and owners[1] and owners[0] != owners[1]
+            assert not service.service_instance_lock_attached_to_process()
+        else:
+            lock = service.get_service_lock_path().read_bytes()
+            assert service.current_process_owns_service_instance()
+            with pytest.raises(SystemExit) as refused:
+                main.main()
+            assert refused.value.code == 2 and len(owners) == 1
+            assert service.current_process_owns_service_instance()
+            assert not service.service_instance_lock_available()[0]
+            assert service.get_service_lock_path().read_bytes() == lock
+    finally:
+        if service.service_instance_lock_attached_to_process():
+            service.release_service_instance_lock()
+        if owners and not runtime.unowned():
+            assert runtime.join_owner(owners[-1], wait=False)
 
 
 def _serve(path, release, role):
@@ -158,7 +233,7 @@ def test_close_persists_when_only_one_service_restarts(monkeypatch, tmp_path, ro
             Path(path).unlink(missing_ok=True)
             # The other side and the plugin are absent. No acknowledgement
             # is needed to commit or read back the close.
-            closed = setting.save_choice(False, owner).transition
+            closed = setting.save_choice(False, owner, expected_decision=opened.id).transition
             assert closed.phase == "off" and setting.read_choice().transition == closed
             _, after = spawn_ready()
             assert after["owner"] != before["owner"]

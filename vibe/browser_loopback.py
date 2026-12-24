@@ -199,14 +199,14 @@ def serving_browser_ui_owner():
                     if stop.is_set():
                         return
                     # Acquire only after the predecessor joined browser work.
-                    browser_channel_runtime.start_owner("ui")
+                    owner = browser_channel_runtime.start_owner("ui")
                     try:
                         with serving_browser_loopback():
                             stop.wait()
-                            browser_channel_runtime.stop_owner()
+                            browser_channel_runtime.stop_owner(owner)
                     finally:
-                        browser_channel_runtime.stop_owner()
-                        browser_channel_runtime.join_owner()
+                        browser_channel_runtime.stop_owner(owner)
+                        browser_channel_runtime.join_owner(owner)
                     return
             except MigrationLockTimeout:
                 stop.wait(.1)

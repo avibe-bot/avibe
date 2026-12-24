@@ -25,6 +25,10 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
           if (!controller.signal.aborted) setHandovers([]);
           return;
         }
+        if (response.status === 503
+            && (await response.json().catch(() => null))?.code === 'browser_access_disabled') {
+          if (!controller.signal.aborted) setHandovers([]);
+        }
         if (response.ok) {
           const data = await response.json() as { handovers?: Handover[] } | null;
           if (!Array.isArray(data?.handovers)) return;

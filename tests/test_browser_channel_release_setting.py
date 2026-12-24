@@ -1,6 +1,7 @@
 """Browser access uses one durable choice and the existing owner boundary."""
 
 import json
+from sqlite3 import OperationalError
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -8,13 +9,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from starlette.routing import WebSocketRoute
+from starlette.testclient import TestClient
 
 from config import V2Config, paths
+from config.v2_config import RemoteAccessConfig
 from core import browser_channel_runtime, device_channel_release, internal_server
 from storage import browser_channel_lifecycle as lifecycle
 from storage.device_channel_registry import settings_writer
 from storage.importer import ensure_sqlite_state
-from tests.ui_server_test_helpers import _save_config, csrf_headers
+from tests.ui_server_test_helpers import _mock_interface, _save_config, csrf_headers
 from vibe import browser_channel_setting as setting, cli, internal_client, ui_server
 from vibe.ui_browser_account_channel import CONNECTION_PATH
 from vibe.ui_browser_channel_routes import SOCKET_PATH, TICKET_PATH
@@ -48,14 +51,14 @@ def test_default_and_startup_route_boundary():
     assert IPC_PATH not in {route.path for route in internal_server.create_app(Mock()).routes}
 
     client = ui_server.app.test_client()
-    assert client.get(SETTING).get_json() == {"enabled": False, "activation": "applied", "can_enable": True}
+    assert client.get(SETTING).get_json() == {"enabled": False, "activation": "off", "can_enable": True}
     assert client.get(CONNECTION_PATH).status_code == 404
     assert client.put(SETTING, json={"enabled": True}).status_code == 403
     csrf = csrf_headers(client)
     for payload in ({"enabled": "true"}, {"enabled": True, "legacy": True}):
         assert client.put(SETTING, json=payload, headers=csrf).status_code == 400
     assert client.put(SETTING, json={"enabled": True}, headers=csrf).get_json() == {
-        "enabled": True, "activation": "restart_required", "can_enable": True,
+        "enabled": True, "activation": "restart_required", "can_enable": True, "decision_id": lifecycle.read().id,
     }
     assert lifecycle.read().phase == "on"
     assert "browser_account_channel_enabled" not in client.get("/api/config").get_json()["runtime"]
@@ -88,7 +91,7 @@ def test_saved_on_with_missing_or_wrong_peer_generation(monkeypatch):
     for health, expected in cases:
         internal_client.health_identity.return_value = health
         response = client.get(SETTING)
-        assert response.get_json() == {"enabled": True, "activation": expected, "can_enable": True}
+        assert response.get_json() == {"enabled": True, "activation": expected, "can_enable": True, "decision_id": transition.id}
         assert response.headers["Cache-Control"] == "no-store"
 
 
@@ -132,11 +135,12 @@ def test_invalid_scope_pauses_without_certifying_a_close(damage):
         bad.remote_access.vibe_cloud.instance_id = ""
         bad.save()
     assert not device_channel_release.browser_account_channel_available()
-    with pytest.raises(setting.ConfigRepairRequired):
-        setting.save_choice(False, OWNER)
     assert lifecycle.read() == transition
     response = ui_server.app.test_client().get(SETTING)
-    assert response.status_code == 409 and response.headers["Cache-Control"] == "no-store"
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+    view = response.get_json()
+    assert view["enabled"] and view["decision_id"] == transition.id
+    assert view["blocked"] in {"config", "unpaired"}
     path.write_bytes(saved)
     assert setting.read_choice().enabled
     assert device_channel_release.browser_account_channel_available()
@@ -150,25 +154,29 @@ def test_release_not_ready_does_not_hide_close(monkeypatch):
         assert not client.get(SETTING).get_json()["can_enable"]
         refused = client.put(SETTING, json={"enabled": True}, headers=csrf)
         assert refused.status_code == 409 and refused.get_json()["code"] == "browser_channel_release_not_ready"
-    setting.save_choice(True, OWNER)
+    opened = setting.save_choice(True, OWNER).transition
     monkeypatch.setattr(setting, "release_ready", lambda: False)
     internal_client.health_identity.return_value = None
-    assert client.get(SETTING).get_json()["enabled"]
-    result = client.put(SETTING, json={"enabled": False}, headers=csrf)
-    assert result.get_json() == {"enabled": False, "activation": "applied", "can_enable": False, "closure": "closed"}
+    assert client.get(SETTING).get_json()["decision_id"] == opened.id
+    result = client.put(SETTING, json={"enabled": False, "decision_id": opened.id}, headers=csrf)
+    assert result.get_json() == {"enabled": False, "activation": "off", "can_enable": False, "closure": "closed"}
+    assert client.get(SETTING).get_json() == {"enabled": False, "activation": "off", "can_enable": False}
 
 
 def test_close_applies_immediately_and_each_open_requires_its_own_generation():
     initial = setting.save_choice(True, OWNER).transition
     device_channel_release.configure_browser_channel_at_startup()
-    close_one = setting.save_choice(False, OWNER).transition
+    close_one = setting.save_choice(False, OWNER, expected_decision=initial.id).transition
     assert not device_channel_release.browser_account_channel_available()
     assert setting.save_choice(False, OWNER).transition == close_one
     open_again = setting.save_choice(True, OWNER).transition
+    with pytest.raises(setting.DecisionChanged):
+        setting.save_choice(False, OWNER, expected_decision=initial.id)
+    assert lifecycle.read() == open_again
     assert not device_channel_release.browser_account_channel_available()
     device_channel_release.configure_browser_channel_at_startup()
     assert device_channel_release.browser_account_channel_available()
-    close_two = setting.save_choice(False, OWNER).transition
+    close_two = setting.save_choice(False, OWNER, expected_decision=open_again.id).transition
     assert len({initial.id, close_one.id, open_again.id, close_two.id}) == 4
     assert lifecycle.read() == close_two and close_two.phase == "off"
     assert not device_channel_release.browser_account_channel_available()
@@ -180,7 +188,7 @@ def test_historical_retirement_does_not_touch_current_decision():
     on = setting.save_choice(True, OWNER).transition
     retire_binding("historical-not-current", epoch="historic", now=1)
     assert lifecycle.read() == on
-    off = setting.save_choice(False, OWNER).transition
+    off = setting.save_choice(False, OWNER, expected_decision=on.id).transition
     retire_binding("historical-not-current", epoch="historic", now=1)
     assert lifecycle.read() == off
     retire_binding(off.scope[1], epoch=off.scope[2], now=1)
@@ -195,3 +203,109 @@ def test_first_enable_does_not_sweep(monkeypatch):
         assert lifecycle.read(db) is None
     assert setting.save_choice(True, OWNER).enabled
     sweep.assert_not_called()
+
+
+def test_never_enabled_with_config_damage_or_db_busy_stays_hidden(monkeypatch):
+    client = ui_server.app.test_client()
+    csrf = csrf_headers(client)
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", False)
+    monkeypatch.setattr(setting, "release_ready", lambda: False)
+    with monkeypatch.context() as damaged:
+        config = Mock(side_effect=setting.ConfigRepairRequired)
+        damaged.setattr(setting, "_trusted_config", config)
+        assert client.get(SETTING).get_json() == {"enabled": False, "activation": "off", "can_enable": False}
+        assert client.put(SETTING, json={"enabled": False}, headers=csrf).status_code == 200
+        config.assert_not_called()
+    monkeypatch.setattr(setting.lifecycle, "read", Mock(side_effect=OperationalError("database is locked")))
+    busy = client.get(SETTING)
+    assert busy.status_code == 503 and busy.get_json() == {"code": "browser_channel_settings_unavailable"}
+    assert client.put(SETTING, json={"enabled": False}, headers=csrf).status_code == 503
+
+
+def test_direct_loopback_can_close_a_saved_decision_with_malformed_config():
+    client = ui_server.app.test_client()
+    csrf = csrf_headers(client)
+    chosen = setting.save_choice(True, OWNER).transition
+    paths.get_config_path().write_text("{")
+    assert client.get(SETTING).get_json()["decision_id"] == chosen.id
+    response = client.put(SETTING, json={"enabled": False, "decision_id": chosen.id}, headers=csrf)
+    assert response.status_code == 200 and response.get_json()["closure"] == "closed"
+    assert lifecycle.read().phase == "off"
+
+
+@pytest.mark.parametrize("ingress", ["local_proxy", "lan_setup"])
+def test_non_loopback_local_owner_cannot_close_the_recorded_decision(ingress, monkeypatch):
+    chosen = setting.save_choice(True, OWNER).transition
+    config = V2Config.load()
+    if ingress == "lan_setup":
+        host, peer = "192.168.70.5", "192.168.70.20"
+        config.ui.setup_host = host
+        config.remote_access = RemoteAccessConfig()
+        _mock_interface(monkeypatch, host, 24)
+        base_url = origin = f"http://{host}"
+        forwarded = {}
+    else:
+        peer = "192.168.70.20"
+        monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, peer)
+        base_url = "http://127.0.0.1"
+        origin = "https://workbench.example.test"
+        config.ui.trusted_public_origins = [origin]
+        forwarded = {"X-Forwarded-Host": "workbench.example.test", "X-Forwarded-Proto": "https"}
+    config.save()
+    client = TestClient(ui_server.app, base_url=base_url, client=(peer, 54678))
+    csrf = client.get("/api/csrf-token", headers=forwarded)
+    assert csrf.status_code == 200, csrf.text
+    token = csrf.json()["csrf_token"]
+    current = client.get(SETTING, headers=forwarded)
+    assert current.status_code == 200, current.text
+    assert current.json()["decision_id"] == chosen.id
+    response = client.put(
+        SETTING, json={"enabled": False, "decision_id": chosen.id},
+        headers={**forwarded, "Origin": origin, "X-Vibe-CSRF-Token": token,
+                 "Cookie": f"vibe_csrf_token={token}"},
+    )
+    assert response.status_code == 403 and response.json() == {"ok": False, "code": "not_owner"}
+    assert lifecycle.read() == chosen
+
+
+def test_paused_and_unpaired_config_keeps_known_off_available_without_repair():
+    client = ui_server.app.test_client()
+    csrf = csrf_headers(client)
+    opened = setting.save_choice(True, OWNER).transition
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.enabled = False
+    config.save()
+    paused = client.get(SETTING).get_json()
+    assert paused["blocked"] == "paused" and paused["enabled"] and not paused["can_enable"]
+    assert paused["decision_id"] == opened.id
+    assert client.put(SETTING, json={"enabled": False, "decision_id": opened.id}, headers=csrf).get_json()["closure"] == "closed"
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_id = ""
+    config.save()
+    assert client.get(SETTING).get_json() == {"enabled": False, "activation": "off", "can_enable": False}
+    refused = client.put(SETTING, json={"enabled": True}, headers=csrf)
+    assert refused.status_code == 409 and refused.get_json()["code"] == "browser_channel_pairing_unavailable"
+
+
+def test_binding_changes_allow_fresh_choice_but_not_off_from_old_page():
+    from storage.device_registry import retire_binding
+
+    client = ui_server.app.test_client()
+    csrf = csrf_headers(client)
+    prior = setting.save_choice(True, OWNER).transition
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_id = "replacement-instance"
+    config.save()
+    mismatched = client.get(SETTING).get_json()
+    assert mismatched["enabled"] and mismatched["blocked"] == "pairing_changed"
+    assert client.put(SETTING, json={"enabled": True}, headers=csrf).status_code == 409
+    retire_binding(prior.scope[1], epoch=prior.scope[2], now=1)
+    assert client.get(SETTING).get_json() == {"enabled": False, "activation": "off", "can_enable": True}
+    enabled = client.put(SETTING, json={"enabled": True}, headers=csrf).get_json()
+    assert enabled["enabled"] and enabled["decision_id"] != prior.id
+    refused = client.put(SETTING, json={"enabled": False, "decision_id": prior.id}, headers=csrf)
+    assert refused.status_code == 409 and refused.get_json()["code"] == "browser_channel_decision_changed"
+    assert lifecycle.read().id == enabled["decision_id"]
+    assert client.put(
+        SETTING, json={"enabled": False, "decision_id": enabled["decision_id"]}, headers=csrf,
+    ).get_json()["closure"] == "closed"

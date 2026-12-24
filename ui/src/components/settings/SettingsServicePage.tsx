@@ -46,6 +46,7 @@ export const SettingsServicePage: React.FC = () => {
   const [controlMessage, setControlMessage] = useState<string | null>(null);
   const [browserLanSaving, setBrowserLanSaving] = useState(false);
   const [browserLanError, setBrowserLanError] = useState(false);
+  const [browserAccessAvailable, setBrowserAccessAvailable] = useState(false);
 
   // The console server's host and port as the configuration has them, apart from what is typed.
   const [savedUi, setSavedUi] = useState({ setup_host: '127.0.0.1', setup_port: 5123 });
@@ -370,9 +371,12 @@ export const SettingsServicePage: React.FC = () => {
           )}
         />
         {/* ui/design: settings/service/browser-extension */}
-        {config?.capabilities?.browser_channel_settings === true && <BrowserExtensionSettingRow />}
+        {config?.capabilities?.browser_channel_settings === true && (
+          <BrowserExtensionSettingRow onAvailability={setBrowserAccessAvailable} />
+        )}
         {/* ui/design: settings/service/browser-lan */}
-        {canChangeListener && config?.capabilities?.browser_lan === true && (
+        {canChangeListener && config?.capabilities?.browser_lan === true
+          && (config?.capabilities?.browser_channel_settings !== true || browserAccessAvailable) && (
           <SettingsRow
             title={t('settings.browserLanTitle')}
             description={

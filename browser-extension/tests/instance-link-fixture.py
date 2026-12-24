@@ -15,6 +15,7 @@ import time
 from contextlib import ExitStack, aclosing
 from ipaddress import IPv4Network
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -26,7 +27,7 @@ from fastapi import Request, Response
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from config.v2_config import V2Config
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import settings_writer
 from storage import projects_service, workbench_sessions_service
@@ -41,7 +42,7 @@ from tests.test_browser_channel_identity import (
     paired_config,
     synthetic_custody as synthetic_custody,
 )
-from vibe import browser_channel_identity, internal_client, ui_browser_account_channel, ui_server
+from vibe import browser_channel_identity, browser_channel_setting, internal_client, ui_browser_account_channel, ui_server
 from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_local_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,13 +66,27 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
     if staging:
         # Exercise the persisted opt-in with the product release defaults, not
         # the synthetic account fixture's switch override.
-        config = V2Config.load()
-        config.runtime.browser_account_channel_enabled = True
-        config.save()
+        monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", True)
+        owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+        generation = browser_channel_setting.save_choice(True, owner).transition.id
         monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
-        monkeypatch.setattr(device_channel_release, "_browser_account_opt_in", False)
+        monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
         device_channel_release.configure_browser_channel_at_startup()
         assert device_channel_release.browser_account_channel_enabled()
+        # The fixture starts with both roles on one loop; its later Controller
+        # child loads the same saved decision in its own process.
+        work = browser_channel_runtime.work
+        monkeypatch.setattr(browser_channel_runtime, "_owner", "1" * 32)
+        monkeypatch.setattr(browser_channel_runtime, "_accepting", True)
+        monkeypatch.setattr(browser_channel_runtime, "work", lambda **_: work())
+        monkeypatch.setattr(browser_channel_runtime, "owner", lambda role: {
+            "ui": "1" * 32, "controller": "2" * 32,
+        }.get(role))
+
+        async def health():
+            return {"browser_account_owner": "2" * 32, "browser_account_loaded_generation": generation}
+
+        monkeypatch.setattr(internal_client, "health_identity", health)
     lan_fixture = staging and os.environ.get("AVIBE_LINK_FIXTURE_LAN") == "1"
     lan_exec = os.environ.get("AVIBE_LINK_FIXTURE_LAN_EXEC") if lan_fixture else None
     if lan_fixture:
@@ -263,7 +278,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                         db.execute(agent_sessions.update().where(agent_sessions.c.id == caller.session_id).values(
                             scope_id=project["scope_id"], agent_backend="vibey",
                         ))
-                    child = RestartableBrowserController(caller.session_id, claims)
+                    child = RestartableBrowserController(caller.session_id, claims, tmp_path, instance_setting=staging)
                     await asyncio.to_thread(child.start)
                     started = await child.control(reply=True)
                     for connection in list(state.service._by_device.values()):

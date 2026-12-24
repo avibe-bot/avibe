@@ -1,9 +1,12 @@
 """Transfer browser custody at the durable accepted-input boundary."""
 
+from contextlib import closing
 from datetime import datetime, timezone
+from heapq import merge
+from itertools import chain, groupby
 import time
 
-from sqlalchemy import String, case, func, inspect, select, type_coerce
+from sqlalchemy import inspect, select
 
 from core import device_channel_release
 from storage import browser_handover_grants as grants, device_channel_registry as registry, message_deliveries as deliveries
@@ -74,27 +77,53 @@ def parked_wait_exists(db, session_id):
     ).limit(1)) is not None
 
 
+def _wait_candidates(session_id, start):
+    submitted = message_deliveries.c.submitted_at
+    return select(message_deliveries).where(
+        message_deliveries.c.session_id == session_id, message_deliveries.c.state == "accepted",
+        submitted >= start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+        message_deliveries.c.turn_role.in_(("steer", "initial")),
+    ).order_by(submitted, message_deliveries.c.id)
+
+
+def _receipt_order(row):
+    stamp = row["submitted_at"]
+    # Sort old whole seconds as zero microseconds, breaking ties by ID.
+    return (stamp[:19] + ".000000Z" if len(stamp) == 20 else stamp, row["id"])
+
+
+def _second_rows(db, candidates, rows):
+    for second, bucket in groupby(rows, key=lambda row: row["submitted_at"][:19]):
+        first = next(bucket)
+        if len(first["submitted_at"]) == 20:
+            yield from chain((first,), bucket)
+            continue
+        # A raw index puts old whole-second rows after that second's
+        # fractions. Seek just the old timestamp and merge both ordered
+        # cursors lazily. Even a large bucket can stop at its first match.
+        old_stamp = second + "Z"
+        with db.execute(candidates.where(message_deliveries.c.submitted_at == old_stamp)) as whole_seconds:
+            fractions = chain((first,), (row for row in bucket if row["submitted_at"] != old_stamp))
+            yield from merge(fractions, whole_seconds.mappings(), key=_receipt_order)
+
+
 def _first_wait_receipt(db, grant, owner):
     """Use the existing session/state/time index, including already-ended Turns."""
     start = datetime.fromisoformat(grant["wait_started_at"])
-    submitted = message_deliveries.c.submitted_at
-    # Older Deliveries have second precision. Normalize only their order;
-    # the exact timestamp and receipt are still checked below.
-    order = case((func.length(submitted) == 20, type_coerce(func.substr(submitted, 1, 19), String) + ".000000Z"), else_=submitted)
-    candidates = select(message_deliveries).where(
-        message_deliveries.c.session_id == grant["session_id"], message_deliveries.c.state == "accepted",
-        submitted >= start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
-        message_deliveries.c.turn_role.in_(("steer", "initial")),
-    ).order_by(order, message_deliveries.c.id)
-    for receipt in db.execute(candidates).mappings():
-        if not qualifying_reply(
-            db, receipt, started_at=start, account_subject=grant["account_id"],
-            owner_subject=owner, instance_id=grant["instance_id"],
-        ):
-            continue
-        target = deliveries.get_turn(db, receipt["turn_id"])
-        if target is not None and target["session_id"] == grant["session_id"]:
-            return target
+    candidates = _wait_candidates(grant["session_id"], start)
+    with (
+        db.execute(candidates) as result,
+        closing(_second_rows(db, candidates, result.mappings())) as ordered,
+    ):
+        for receipt in ordered:
+            if not qualifying_reply(
+                db, receipt, started_at=start, account_subject=grant["account_id"],
+                owner_subject=owner, instance_id=grant["instance_id"],
+            ):
+                continue
+            target = deliveries.get_turn(db, receipt["turn_id"])
+            if target is not None and target["session_id"] == grant["session_id"]:
+                return target
     return None
 
 

@@ -26,15 +26,18 @@ const browserLanConfig = {
 
 const browserExtensionSetting = (setting: {
   enabled: boolean;
-  activation: 'applied' | 'restart_required' | 'unknown';
+  activation: 'applied' | 'restart_required' | 'unknown' | 'off';
   can_enable?: boolean;
   closure?: 'closed';
-} | Response) => settingsFixtures({
+  blocked?: 'config';
+}) => settingsFixtures({
   '/api/config': {
     ...boundConfig,
     capabilities: { ...boundConfig.capabilities, browser_channel_settings: true, browser_lan: false },
   },
-  '/api/settings/browser-extension': setting instanceof Response ? setting : { can_enable: true, ...setting },
+  '/api/settings/browser-extension': {
+    can_enable: true, ...(setting.enabled ? { decision_id: 'a'.repeat(32) } : {}), ...setting,
+  },
 });
 const browserLanSettings = settingsFixtures({
   '/api/config': {
@@ -189,10 +192,7 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route,
-    fixtures: browserExtensionSetting(new Response(JSON.stringify({ ok: false, code: 'browser_channel_config_recovery_required' }), {
-      status: 409,
-      headers: { 'Content-Type': 'application/json' },
-    })),
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'unknown', blocked: 'config', can_enable: false }),
     render: page,
   },
   {

@@ -9,6 +9,8 @@ SHIPS_BROWSER_CONNECTION = False
 
 # Existing isolated fixtures may opt in without publishing an owner decision.
 SHIPS_BROWSER_ACCOUNT_CHANNEL = False
+# Product release gate for first enable. It never bypasses the owner's decision.
+SHIPS_BROWSER_EXTENSION_READY = False
 _browser_account_generation: str | bool | None = None
 _LOADED = object()
 

@@ -355,15 +355,21 @@ def test_remote_browser_extension_setting_preserves_owner_boundary(management_ht
     response = request("GET", route)
     assert response.status_code == (200 if access_source == "owner" else 403)
     if response.status_code == 200:
-        assert response.get_json() == {"enabled": False, "activation": "applied", "can_enable": True}
+        assert response.get_json() == {"enabled": False, "activation": "off", "can_enable": True}
     else:
         health.assert_not_awaited()
         assert "activation" not in response.get_json()
     response = request("PUT", route, payload={"enabled": True}, csrf=csrf)
     assert response.status_code == expected, response.get_json()
     if expected == 200:
-        assert request("GET", route).get_json() == {"enabled": True, "activation": "restart_required", "can_enable": True}
-        assert browser_channel_setting.read_choice().enabled
+        saved = browser_channel_setting.read_choice()
+        assert request("GET", route).get_json() == {
+            "enabled": True, "activation": "restart_required", "can_enable": True, "decision_id": saved.transition.id,
+        }
+        assert saved.enabled
+        close = {"enabled": False, "decision_id": saved.transition.id}
+        assert request("PUT", route, payload=close, csrf=False).status_code == 403
+        assert request("PUT", route, payload=close, csrf=True).get_json()["closure"] == "closed"
     else:
         assert paths.get_config_path().read_bytes() == before
 

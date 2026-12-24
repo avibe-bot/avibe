@@ -37,6 +37,7 @@ from vibe.runtime import (
     consume_shutdown_intent,
     record_service_start_failure,
     release_service_instance_lock,
+    service_instance_lock_attached_to_process,
     service_start_failure,
     shutdown_intent_required,
 )
@@ -323,10 +324,16 @@ def _load_controller(config: Any, logger: logging.Logger):
 
 def main():
     """Main entry point"""
+    # A previous embedded invocation may have retained this process's service
+    # lock after an unsafe shutdown. A second invocation cannot borrow it.
+    if service_instance_lock_attached_to_process():
+        logging.error("Failed to start: this process still owns a prior service lifetime")
+        sys.exit(2)
     process_started_at = time.monotonic()
     observe_service_startup()
     configure_service_gc()
     lock_acquired = False
+    browser_owner = None
     macos_session_diagnostics = None
     controller = None
     shutdown_intent = None
@@ -383,7 +390,7 @@ def main():
             from core import browser_channel_runtime
 
             device_channel_release.configure_browser_channel_at_startup()
-            browser_channel_runtime.start_owner("controller")
+            browser_owner = browser_channel_runtime.start_owner("controller")
             _relocate_home_stores(config)
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",
@@ -468,10 +475,17 @@ def main():
                 try:
                     from core import browser_channel_runtime
 
-                    browser_channel_runtime.stop_owner()
-                    lock_safe = browser_channel_runtime.finished() and bool(
+                    if browser_owner is not None:
+                        browser_channel_runtime.stop_owner(browser_owner)
+                    controller_done = bool(
                         controller is None
                         or getattr(controller, "service_lock_safe_to_release", True)
+                    )
+                    # Keep the service lock and its owner if a publisher outlived
+                    # Controller cleanup. A drained embedded main() can run again.
+                    lock_safe = controller_done and (
+                        browser_channel_runtime.join_owner(browser_owner, wait=False)
+                        if browser_owner is not None else browser_channel_runtime.unowned()
                     )
                     if lock_acquired and lock_safe:
                         if device_channel_release.SHIPS_V1:

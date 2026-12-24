@@ -1,7 +1,6 @@
 import { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { apiFetch } from '@/lib/apiFetch';
 import { SettingsRow } from './SettingsPrimitives';
@@ -12,86 +11,103 @@ const activationText = {
   restart_required: 'settings.browserExtensionRestart',
   unknown: 'settings.browserExtensionStatusUnknown',
 } as const;
+const blockedText = {
+  config: 'settings.browserExtensionReadConfigFailed',
+  pairing_changed: 'settings.browserExtensionPairingChanged',
+  paused: 'settings.browserExtensionPaused',
+  unpaired: 'settings.browserExtensionUnpaired',
+} as const;
+const errorText = {
+  unavailable: 'settings.browserExtensionSettingUnavailable',
+  changed: 'settings.browserExtensionDecisionChanged',
+  config: 'settings.browserExtensionRepairConfig',
+  pairing: 'settings.browserExtensionPairingUnavailable',
+  save: 'common.saveFailed',
+} as const;
 
 type BrowserExtensionSetting = {
   enabled: boolean;
   activation: keyof typeof activationText;
   canEnable: boolean;
   closed: boolean;
+  decisionId?: string;
+  blocked?: keyof typeof blockedText;
 };
 
 async function readSetting(response: Response): Promise<BrowserExtensionSetting> {
   if (!response.ok) throw new Error('Browser extension setting request failed');
-  const payload: { enabled?: unknown; activation?: unknown; can_enable?: unknown; closure?: unknown } = await response.json();
+  const payload = await response.json() as {
+    enabled?: unknown; activation?: unknown; can_enable?: unknown; closure?: unknown; decision_id?: unknown; blocked?: unknown;
+  };
   if (typeof payload.enabled !== 'boolean') throw new Error('Invalid browser extension setting');
   const activation = payload.activation === 'applied' || payload.activation === 'restart_required'
     ? payload.activation : 'unknown';
-  return { enabled: payload.enabled, activation, closed: payload.closure === 'closed', canEnable: payload.can_enable === true };
+  const blocked = typeof payload.blocked === 'string' && Object.prototype.hasOwnProperty.call(blockedText, payload.blocked)
+    ? payload.blocked as keyof typeof blockedText : undefined;
+  return {
+    enabled: payload.enabled, activation, closed: payload.closure === 'closed', canEnable: payload.can_enable === true,
+    decisionId: typeof payload.decision_id === 'string' ? payload.decision_id : undefined, blocked,
+  };
 }
 
-async function needsConfigRepair(response: Response): Promise<boolean> {
-  if (response.status !== 409) return false;
-  const payload: { code?: unknown } | null = await response.json().catch(() => null);
-  return payload?.code === 'browser_channel_config_recovery_required';
-}
-
-export function BrowserExtensionSettingRow() {
+export function BrowserExtensionSettingRow({ onAvailability }: { onAvailability?: (available: boolean) => void }) {
   const { t } = useTranslation();
   const description = useId();
   const [setting, setSetting] = useState<BrowserExtensionSetting | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<'load' | 'save' | null>(null);
-  const [repair, setRepair] = useState<'read' | 'write' | null>(null);
+  const [error, setError] = useState<keyof typeof errorText | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    void apiFetch(route, { signal: controller.signal }).then(async (response) => {
-      if (await needsConfigRepair(response)) {
-        if (!controller.signal.aborted) setRepair('read');
-      } else {
-        const value = await readSetting(response);
-        if (!controller.signal.aborted) setSetting(value);
-      }
+    void apiFetch(route, { signal: controller.signal }).then(readSetting).then((value) => {
+      if (!controller.signal.aborted) setSetting(value);
     }).catch(() => {
-      if (!controller.signal.aborted) setError('load');
+      if (!controller.signal.aborted) setError('unavailable');
     });
     return () => controller.abort();
   }, []);
 
-  async function save(value: boolean) {
+  useEffect(() => {
+    onAvailability?.(setting?.enabled === true && !setting.blocked);
+  }, [onAvailability, setting]);
+
+  async function save(enabled: boolean) {
     setSaving(true);
     setError(null);
     try {
       const response = await apiFetch(route, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: value }),
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled, ...(!enabled ? { decision_id: setting?.decisionId } : {}) }),
       });
       if (!response.ok) {
-        const payload: { code?: unknown } | null = response.status === 409 ? await response.json().catch(() => null) : null;
+        const payload: { code?: unknown } | null = await response.json().catch(() => null);
         if (payload?.code === 'browser_channel_release_not_ready') {
           setSetting((prior) => prior && { ...prior, canEnable: false });
           setError('save');
+        } else if (payload?.code === 'browser_channel_decision_changed') {
+          setError('changed');
         } else if (payload?.code === 'browser_channel_config_recovery_required') {
-          setSetting(null);
-          setRepair(value ? 'write' : 'read');
-          if (!value) setError('save');
+          setError('config');
+        } else if (payload?.code === 'browser_channel_pairing_unavailable') {
+          setError('pairing');
         } else {
-          setError('save');
+          setError(response.status === 503 ? 'unavailable' : 'save');
         }
         return;
       }
       setSetting(await readSetting(response));
-      setRepair(null);
     } catch {
-      setError('save');
+      setError('unavailable');
     } finally {
       setSaving(false);
     }
   }
 
-  if (!repair && !error && setting && !setting.enabled && !setting.canEnable && !setting.closed) return null;
-  if (!setting && !repair && !error) return null;
-  const status = setting?.closed ? 'settings.browserExtensionClosed'
-    : setting ? activationText[setting.activation] : null;
+  // No known saved choice is shown while the database is unavailable.
+  if (!setting || (!setting.enabled && !setting.canEnable && !setting.closed && !error)) return null;
+  const status = setting.closed ? 'settings.browserExtensionClosed'
+    : setting.blocked ? blockedText[setting.blocked]
+    : setting.enabled && !error ? activationText[setting.activation] : null;
 
   return (
     <SettingsRow
@@ -100,19 +116,12 @@ export function BrowserExtensionSettingRow() {
         <span id={description}>
           {t('settings.browserExtensionHint')}
           {status && <span className="mt-1 block" role="status">{t(status)}</span>}
-          {repair && <span className="mt-1 block" role="alert">{t(repair === 'read'
-            ? 'settings.browserExtensionReadConfigFailed' : 'settings.browserExtensionRepairConfig')}</span>}
-          {error && <span className="mt-1 block" role="alert">{t(error === 'load' ? 'settings.browserExtensionLoadFailed'
-            : 'common.saveFailed')}</span>}
+          {error && <span className="mt-1 block" role="alert">{t(errorText[error])}</span>}
         </span>
       )}
-      control={repair ? (
-        <Button type="button" variant="secondary" size="sm" aria-describedby={description} disabled={saving} onClick={() => void save(false)}>
-          {t(saving ? 'common.saving' : 'settings.browserExtensionSaveOff')}
-        </Button>
-      ) : setting && (setting.enabled || setting.canEnable) && (
+      control={(setting.enabled || setting.canEnable) && (
         <Switch size="md" label={t('settings.browserExtensionTitle')} aria-describedby={description}
-          checked={setting.enabled} disabled={saving} onCheckedChange={(value) => void save(value)} />
+          checked={setting.enabled} disabled={saving || error === 'changed'} onCheckedChange={(value) => void save(value)} />
       )}
     />
   );
