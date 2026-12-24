@@ -129,6 +129,7 @@ def _checked(summary: dict) -> dict:
     ("https://api.x.ai/v1", None),
     # Another spelling of an official host is still that host, and never a relay.
     ("https://api.openai.com./v1", None),
+    ("https://relay.example.com../v1", None),
     # Two libraries read these as two domains (xn--fa-hia.example, fass.example): never asked.
     ("https://fa\u00df.example/v1", None),
     ("https://\uff41\uff50\uff49.openai.com/v1", None),
