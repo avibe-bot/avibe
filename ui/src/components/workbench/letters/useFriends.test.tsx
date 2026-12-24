@@ -20,10 +20,15 @@ import {
 } from '@/lib/sessionInfo';
 
 const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
-vi.mock('@/lib/apiFetch', () => ({
-  apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
-}));
+vi.mock('@/lib/apiFetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiFetch')>();
+  return {
+    ...actual,
+    apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+  };
+});
 
+import { LETTERS_POST_DEADLINE_MS } from './lettersWire';
 import { useFriends } from './useFriends';
 import { useFriendsCount } from './useFriendsCount';
 
@@ -719,5 +724,187 @@ describe('useFriends', () => {
     });
     expect(getCount - baseGets).toBe(5);
     expect(result.current.friends).toHaveLength(1);
+  });
+
+  it('sends queued actions and notifies sibling hooks immediately even after the acting view unmounts (P1)', async () => {
+    vi.useFakeTimers();
+    const server = createFakeFriendsServer({
+      initial: {
+        ...FRIENDS_SCENE_FIXTURES.sentStates,
+        friends: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal.friends,
+      },
+    });
+    const calls: string[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (init?.method === 'POST') calls.push(path);
+      return (await server.handleRequest(path, init))!;
+    });
+
+    // Sibling list stays mounted while card view acts and unmounts.
+    const listHook = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    const cardHook = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(listHook.result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeTruthy();
+
+    // 1. Hold `againSent`, queue `withdrawSent`, then unmount cardHook before `againSent` settles.
+    const heldAgain = server.pauseNext('again');
+    let againPromise!: ReturnType<typeof cardHook.result.current.againSent>;
+    let withdrawPromise!: ReturnType<typeof cardHook.result.current.withdrawSent>;
+    act(() => {
+      againPromise = cardHook.result.current.againSent({ id: 'sent_no_answer' });
+      withdrawPromise = cardHook.result.current.withdrawSent('sent_no_answer');
+    });
+    await heldAgain.entered;
+    cardHook.unmount();
+
+    // Releasing `againSent` MUST still send queued `withdrawSent` and refresh the mounted list immediately (no 5s wait).
+    await act(async () => {
+      heldAgain.release();
+      const [r1, r2] = await Promise.all([againPromise, withdrawPromise]);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(true);
+      await flushMicrotasks(8);
+    });
+    expect(calls).toEqual(['/api/mail/friends/again', '/api/mail/friends/withdraw']);
+    expect(listHook.result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeUndefined();
+
+    // 2. Removing a friend on a card and leaving at once refreshes the list behind it immediately.
+    const cardHook2 = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const heldRemove = server.pauseNext('remove');
+    let removePromise!: ReturnType<typeof cardHook2.result.current.removeFriend>;
+    act(() => {
+      removePromise = cardHook2.result.current.removeFriend('fr_existing_1');
+    });
+    await heldRemove.entered;
+    cardHook2.unmount();
+
+    await act(async () => {
+      heldRemove.release();
+      expect((await removePromise).ok).toBe(true);
+      await flushMicrotasks(8);
+    });
+    expect(listHook.result.current.friends).toHaveLength(0);
+  });
+
+  it('times out a hanging POST at 30s as later, re-reads immediately, and unblocks queued actions (P2-5)', async () => {
+    vi.useFakeTimers();
+    const server = createFakeFriendsServer({
+      initial: FRIENDS_SCENE_FIXTURES.sentStates,
+    });
+    let getCount = 0;
+    const postCalls: string[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/friends') getCount += 1;
+      if (init?.method === 'POST') postCalls.push(path);
+      return (await server.handleRequest(path, init))!;
+    });
+
+    const { result } = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const baseGets = getCount;
+
+    // First POST hangs indefinitely; queue `withdrawSent` behind it on the same id.
+    const hangingAgain = server.pauseNext('again');
+    let againPromise!: ReturnType<typeof result.current.againSent>;
+    let withdrawPromise!: ReturnType<typeof result.current.withdrawSent>;
+    act(() => {
+      againPromise = result.current.againSent({ id: 'sent_no_answer' });
+      withdrawPromise = result.current.withdrawSent('sent_no_answer');
+    });
+    await hangingAgain.entered;
+    expect(result.current.isPending('sent_no_answer')).toBe(true);
+    expect(postCalls).toEqual(['/api/mail/friends/again']);
+
+    // Advancing 30s times out `againSent` -> `later` + immediate re-read, then runs queued `withdrawSent`.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
+      await flushMicrotasks(8);
+    });
+    expect(await againPromise).toEqual({ ok: false, refusal: { error: 'later' } });
+    expect(await withdrawPromise).toEqual({ ok: true });
+    expect(postCalls).toEqual(['/api/mail/friends/again', '/api/mail/friends/withdraw']);
+    expect(getCount).toBeGreaterThan(baseGets);
+    expect(result.current.isPending('sent_no_answer')).toBe(false);
+    expect(result.current.sent.find((s) => s.id === 'sent_no_answer')).toBeUndefined();
+  });
+
+  it('clears pending marks when letters flips off and ignores late completions from earlier lifecycles (P2-6)', async () => {
+    const server = createFakeFriendsServer({
+      initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    let lettersFlag = true;
+    const { result, rerender } = renderHook(() => useFriends(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <InstanceAuthorizationContext.Provider
+          value={{
+            authorizationState: 'current',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            letters: lettersFlag,
+          }}
+        >
+          <ApiContext.Provider value={{ connectWorkbenchEvents: connectEventsSpy } as unknown as ApiContextType}>
+            <RouteSurfaceActiveContext.Provider value={true}>
+              {children}
+            </RouteSurfaceActiveContext.Provider>
+          </ApiContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      ),
+    });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // Start an action in lifecycle 0, then flip `letters` off and back on while it is still pending.
+    const heldOld = server.pauseNext('answer');
+    let oldPromise!: ReturnType<typeof result.current.answerRequest>;
+    act(() => {
+      oldPromise = result.current.answerRequest({ id: 'req_1', answer: 'accept' });
+    });
+    await heldOld.entered;
+    expect(result.current.isPending('req_1')).toBe(true);
+
+    lettersFlag = false;
+    rerender();
+    expect(result.current.isPending('req_1')).toBe(false);
+
+    lettersFlag = true;
+    rerender();
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    // Mark MUST stay cleared when `letters` comes back on!
+    expect(result.current.isPending('req_1')).toBe(false);
+
+    // Start a NEW action in lifecycle 1 on the same id; settling lifecycle 0 MUST NOT clear lifecycle 1's mark.
+    const heldNew = server.pauseNext('answer');
+    let newPromise!: ReturnType<typeof result.current.answerRequest>;
+    act(() => {
+      newPromise = result.current.answerRequest({ id: 'req_1', answer: 'decline' });
+    });
+    await heldNew.entered;
+    expect(result.current.isPending('req_1')).toBe(true);
+
+    await act(async () => {
+      heldOld.release();
+      await oldPromise;
+      await flushMicrotasks();
+    });
+    expect(result.current.isPending('req_1')).toBe(true);
+
+    await act(async () => {
+      heldNew.release();
+      await newPromise;
+      await flushMicrotasks();
+    });
+    expect(result.current.isPending('req_1')).toBe(false);
   });
 });

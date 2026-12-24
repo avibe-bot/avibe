@@ -345,10 +345,17 @@ function CloseMailboxSheetBody({
     setSubmitting(true);
     setFailed(false);
     const result = await onConfirm();
+    if (result.ok) {
+      onCompleted?.();
+      if (mountedRef.current) {
+        setSubmitting(false);
+        onOpenChange(false);
+      }
+      return;
+    }
     if (!mountedRef.current) return;
     setSubmitting(false);
-    if (result.ok) { onOpenChange(false); onCompleted?.(); }
-    else setFailed(true);
+    setFailed(true);
   };
 
   return (
@@ -555,10 +562,17 @@ function NameDetailSheetBody({
     setDeleting(true);
     setDeleteError(null);
     const result = await onDeleteName(item.name);
+    if (result.ok) {
+      onDeleted?.();
+      if (mountedRef.current) {
+        setDeleting(false);
+        onOpenChange(false);
+      }
+      return;
+    }
     if (!mountedRef.current) return;
     setDeleting(false);
-    if (result.ok) { onOpenChange(false); onDeleted?.(); }
-    else if (result.refusal.error === 'writes_from') setDeleteError(t('letters.mailbox.nameDetail.deleteConfirmMustSwitch'));
+    if (result.refusal.error === 'writes_from') setDeleteError(t('letters.mailbox.nameDetail.deleteConfirmMustSwitch'));
     else if (result.refusal.error === 'last_name') setDeleteError(t('letters.mailbox.nameDetail.deleteConfirmLastName'));
     else setDeleteError(t('letters.mailbox.nameDetail.deleteFailed'));
   };

@@ -78,13 +78,14 @@ export function usePartnerMailbox(bot: string) {
   const runBotMutation = useCallback(
     async (
       dedupeKey: string,
-      mark: string,
       task: () => Promise<PartnerMailboxBot>,
     ): Promise<MailboxActionResult> => {
-      const res = await act({ dedupeKey, mark, serialize: true }, task, mergeBotEntry);
+      // One serial queue per partner (`bot:<bot>`) so cross-name mutations such as
+      // switching `writes_from` across two names always execute in tap order.
+      const res = await act({ dedupeKey, mark: `bot:${bot}`, serialize: true }, task, mergeBotEntry);
       return res.ok ? { ok: true, entry: res.data } : res;
     },
-    [act],
+    [act, bot],
   );
 
   const suggestName = useCallback(
@@ -103,7 +104,6 @@ export function usePartnerMailbox(bot: string) {
     (name: string) =>
       runBotMutation(
         `open:${JSON.stringify({ bot, name })}`,
-        `bot:${bot}`,
         () => defaultPartnerMailboxClient.openMailbox({ bot, name }),
       ),
     [bot, runBotMutation],
@@ -112,7 +112,6 @@ export function usePartnerMailbox(bot: string) {
     () =>
       runBotMutation(
         `open:${JSON.stringify({ bot })}`,
-        `bot:${bot}`,
         () => defaultPartnerMailboxClient.openMailbox({ bot }),
       ),
     [bot, runBotMutation],
@@ -121,7 +120,6 @@ export function usePartnerMailbox(bot: string) {
     (name: string, note: string) =>
       runBotMutation(
         `add:${JSON.stringify({ bot, name, note })}`,
-        `name:${bot}:${name}`,
         () => defaultPartnerMailboxClient.addName({ bot, name, note }),
       ),
     [bot, runBotMutation],
@@ -130,7 +128,6 @@ export function usePartnerMailbox(bot: string) {
     (name: string) =>
       runBotMutation(
         `add:${JSON.stringify({ bot, name })}`,
-        `name:${bot}:${name}`,
         () => defaultPartnerMailboxClient.addName({ bot, name }),
       ),
     [bot, runBotMutation],
@@ -139,7 +136,6 @@ export function usePartnerMailbox(bot: string) {
     (input: { name: string; note?: string; writes_from?: boolean }) =>
       runBotMutation(
         `change:${JSON.stringify({ bot, ...input })}`,
-        `name:${bot}:${input.name}`,
         () => defaultPartnerMailboxClient.changeName({ bot, ...input }),
       ),
     [bot, runBotMutation],
@@ -148,7 +144,6 @@ export function usePartnerMailbox(bot: string) {
     (name: string) =>
       runBotMutation(
         `close:${JSON.stringify({ bot, name })}`,
-        `name:${bot}:${name}`,
         () => defaultPartnerMailboxClient.closeMailbox({ bot, name }),
       ),
     [bot, runBotMutation],
@@ -157,7 +152,6 @@ export function usePartnerMailbox(bot: string) {
     () =>
       runBotMutation(
         `close:${JSON.stringify({ bot })}`,
-        `bot:${bot}`,
         () => defaultPartnerMailboxClient.closeMailbox({ bot }),
       ),
     [bot, runBotMutation],

@@ -1,6 +1,8 @@
 // Shared wire primitives, refusal table/parser, and JSON request helpers
 // for both `/api/mail/mailboxes*` and `/api/mail/friends*`.
-import { apiFetch } from '@/lib/apiFetch';
+import { apiFetch, withApiDeadline } from '@/lib/apiFetch';
+
+export const LETTERS_POST_DEADLINE_MS = 30_000;
 
 export type LettersUnavailableReason = 'not_paired' | 'pair_again' | 'not_offered' | 'later';
 
@@ -88,14 +90,45 @@ export function parseLettersRefusal<TRefusal extends { error: string }>(
   return (simpleCodes.has(body.error) ? { error: body.error } : { error: 'unknown' }) as TRefusal;
 }
 
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('request aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('request aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function readJsonBody(res: Response, signal?: AbortSignal): Promise<unknown> {
+  try {
+    return await raceWithSignal(res.json(), signal);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  }
+}
+
 export async function fetchLettersJson<TRefusal extends { error: string }>(
   path: string,
   init: RequestInit | undefined,
   makeError: (status: number, refusal: TRefusal, message?: string) => LettersApiError<TRefusal>,
   parseRefusal: (status: number, body: unknown) => TRefusal,
 ): Promise<{ status: number; body: unknown }> {
-  const res = await apiFetch(path, init);
-  const body = await res.json().catch(() => null);
+  const signal = init?.signal ?? undefined;
+  const res = await raceWithSignal(apiFetch(path, init), signal);
+  const body = await readJsonBody(res, signal);
   if (!res.ok) throw makeError(res.status, parseRefusal(res.status, body));
   return { status: res.status, body };
 }
@@ -106,13 +139,16 @@ export const postLettersJson = <TRefusal extends { error: string }>(
   makeError: (status: number, refusal: TRefusal, message?: string) => LettersApiError<TRefusal>,
   parseRefusal: (status: number, body: unknown) => TRefusal,
 ) =>
-  fetchLettersJson(
-    path,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    },
-    makeError,
-    parseRefusal,
+  withApiDeadline(LETTERS_POST_DEADLINE_MS, undefined, (signal) =>
+    fetchLettersJson(
+      path,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      },
+      makeError,
+      parseRefusal,
+    ),
   );

@@ -9,6 +9,7 @@ import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { useBots } from '@/context/BotsContext';
 import { useIsMobile } from '@/lib/useIsMobile';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
 
 import {
@@ -80,9 +81,15 @@ function PartnerMailboxBody({ bot, partnerName: explicitPartnerName, onNavigate 
   );
   if (detailName !== null && selectedNameItem === null) setActiveSheet(null);
 
+  const activeSheetRef = useLatestRef(activeSheet);
   const focusSectionHeading = useCallback(() => {
+    const active = document.activeElement;
+    if (activeSheetRef.current === null && (!active || active === document.body || !active.isConnected)) {
+      headingRef.current?.focus();
+      return;
+    }
     pendingFocusHeadingRef.current = true;
-  }, []);
+  }, [activeSheetRef]);
 
   useEffect(() => {
     if (!pendingFocusHeadingRef.current || activeSheet !== null) return;

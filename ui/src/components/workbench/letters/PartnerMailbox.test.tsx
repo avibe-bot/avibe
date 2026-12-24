@@ -30,12 +30,17 @@ vi.mock('@/lib/useIsMobile', () => ({
 }));
 
 const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
-vi.mock('@/lib/apiFetch', () => ({
-  apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
-}));
+vi.mock('@/lib/apiFetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiFetch')>();
+  return {
+    ...actual,
+    apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+  };
+});
 
 import { PartnerMailbox } from './PartnerMailbox';
 import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF } from './partnerMailboxApi';
+import { usePartnerMailbox } from './usePartnerMailbox';
 
 function createI18n(lng: 'zh' | 'en' = 'zh') {
   const inst = i18next.createInstance();
@@ -1248,5 +1253,68 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     // Zero follow-up GETs after `letters` turned false.
     expect(getCount).toBe(countBeforeSettle);
     expect(container.innerHTML).toBe('');
+  });
+
+  it('serializes writes_from switches across two names per partner (P2-7) and finishes queued POSTs after unmount (P1)', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+    });
+    const changePayloads: Record<string, unknown>[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/mailboxes/change' && typeof init?.body === 'string') {
+        changePayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return (await server.handleRequest(path, init))!;
+    });
+
+    // Capture hook actions through a small harness using the same context tree.
+    let hookState: ReturnType<typeof usePartnerMailbox> | null = null;
+    function Probe({ bot }: { bot: string }) {
+      hookState = usePartnerMailbox(bot);
+      return null;
+    }
+    const api = { connectWorkbenchEvents: connectEventsSpy } as unknown as ApiContextType;
+    const { unmount } = render(
+      <InstanceAuthorizationContext.Provider
+        value={{ authorizationState: 'current', capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true }}
+      >
+        <ApiContext.Provider value={api}>
+          <RouteSurfaceActiveContext.Provider value={true}>
+            <Probe bot="product" />
+          </RouteSurfaceActiveContext.Provider>
+        </ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(hookState?.entry?.bot).toBe('product'));
+
+    // Tap writes_from on `hiring` (slow), then writes_from on `product`, then leave the page!
+    const heldFirst = server.pauseNext('change');
+    let firstPromise!: ReturnType<ReturnType<typeof usePartnerMailbox>['changeName']>;
+    let secondPromise!: ReturnType<ReturnType<typeof usePartnerMailbox>['changeName']>;
+    act(() => {
+      firstPromise = hookState!.changeName({ name: 'hiring', writes_from: true });
+      secondPromise = hookState!.changeName({ name: 'product', writes_from: true });
+    });
+    await heldFirst.entered;
+    // Only the first POST went out so far (`bot:product` queue holds the second).
+    expect(changePayloads).toEqual([{ bot: 'product', name: 'hiring', writes_from: true }]);
+
+    // Leave the page while the first is still running -> queued second POST MUST still go out in order!
+    unmount();
+    await act(async () => {
+      heldFirst.release();
+      const [r1, r2] = await Promise.all([firstPromise, secondPromise]);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(true);
+    });
+
+    expect(changePayloads).toEqual([
+      { bot: 'product', name: 'hiring', writes_from: true },
+      { bot: 'product', name: 'product', writes_from: true },
+    ]);
+    const finalNames = server.getSnapshot().bots.find((b) => b.bot === 'product')?.names ?? [];
+    expect(finalNames.find((n) => n.name === 'product')?.writes_from).toBe(true);
+    expect(finalNames.find((n) => n.name === 'hiring')?.writes_from).toBe(false);
   });
 });

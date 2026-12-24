@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
-vi.mock('@/lib/apiFetch', () => ({
-  apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
-}));
+vi.mock('@/lib/apiFetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiFetch')>();
+  return {
+    ...actual,
+    apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+  };
+});
+
+import { isApiFetchDeadlineAbort } from '@/lib/apiFetch';
 
 import {
   createFriendsClient,
@@ -13,8 +19,10 @@ import {
   parseFriendsRefusal,
   parseFriendsSnapshot,
 } from './friendsApi';
+import { LETTERS_POST_DEADLINE_MS } from './lettersWire';
 
 afterEach(() => {
+  vi.useRealTimers();
   apiFetchMock.mockReset();
 });
 
@@ -271,5 +279,36 @@ describe('friendsApi parsing and refusal codes', () => {
       }),
     ).toEqual({ kind: 'empty' });
     expect(parseFriendsAnswerOutcome({ id: 'broken_without_state' })).toBeNull();
+  });
+
+  it('enforces the 30s POST deadline across both fetch and hanging response body reads (P2-5)', async () => {
+    vi.useFakeTimers();
+    const client = createFriendsClient();
+
+    // 1. Hanging fetch rejects at LETTERS_POST_DEADLINE_MS (30s) with a deadline abort.
+    apiFetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const hangingFetch = client.addFriend({ address: 'books@nimbus' }).catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS - 1);
+    let settled = false;
+    void hangingFetch.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(isApiFetchDeadlineAbort(await hangingFetch)).toBe(true);
+
+    // 2. Response headers arrive quickly, but `res.json()` stalls past 30s -> still aborts at 30s.
+    apiFetchMock.mockImplementationOnce(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: () => new Promise<unknown>(() => {}),
+        }) as unknown as Response,
+    );
+    const hangingBody = client.withdrawSent('s1').catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
+    expect(isApiFetchDeadlineAbort(await hangingBody)).toBe(true);
   });
 });
