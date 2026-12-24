@@ -1209,6 +1209,7 @@ AvibeTests	NativeHoldCaptureTests	testAPressThatEndsWhileItsCueWaitsGetsNone	NIG
 AvibeTests	NativeHoldCaptureTests	testAPressThatMovesOrIsNotOnASurfaceIsNotAHold	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAPressWithdrawnWithTheFingerStillDownIsNotATap	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testARefitTapsTheOutputsLayoutAtTheHardwaresRate	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testASecondInterruptionOrOneAfterAudioNeverRestarts	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testASecondPageCannotTakeTheMicrophoneButTheSamePageReplacesItsTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testASurfaceMarkedAtRecognitionStartsItsInputOnlyWithTheCue	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testASurfaceThatPreparesAtTheStartActivatesNothingBeforeIt	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
@@ -1230,6 +1231,8 @@ AvibeTests	NativeHoldCaptureTests	testAWithdrawalSentRightAfterAListIsNotOvertak
 AvibeTests	NativeHoldCaptureTests	testAfterItsFirstAudioATakeCarriesAbout100msAnEvent	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAfterTheCueTheFingersSlidesAreThePages	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAnEngineWhoseConfigurationChangesStartsAgainWhileAnInputRemains	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testAnInterruptionBeforeFirstAudioWithFingerDownRestartsOnceAndRecordsOutcome	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testAnInterruptionBeforeFirstAudioWithFingerUpOrRefusedActivationEndsAsToday	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAnUntakenHoldsAudioIsDroppedHoweverItEnds	NIGHTLY	0.2	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAudioForAPageThatWentAwayEndsTheTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAudioOfATouchThatIsNotAHoldNeverLeavesMemory	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
@@ -1237,6 +1240,7 @@ AvibeTests	NativeHoldCaptureTests	testGoingToTheBackgroundEndsTheTake	NIGHTLY	0.
 AvibeTests	NativeHoldCaptureTests	testLeavingTheFrontEndsAPressButNotATakeItsPageHas	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testNoPressIsFollowedWithoutThePermissionInTheBackgroundOrUnderAnActionButtonTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testNoTakeStartsWithoutThePermissionOrWhileTheActionButtonRecords	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testNonBluetoothOutputOmitsAllowBluetoothAndTracksRouteChanges	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testOnlyItsOwnWebViewTakesOrRefusesAHold	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnDocumentReachesTheMicrophone	GATING	3.6	class default
 AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnMainFrameNamesSurfacesAndTakesAHold	GATING	4.7	class default
@@ -1266,6 +1270,8 @@ AvibeTests	NativeHoldCaptureTests	testTheSwitchForStartingAtRecognitionIsOffAndF
 AvibeTests	NativeHoldCaptureTests	testTheSystemEndingTheInputEndsTheTakeWithItsReason	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheTapCountsKeepOpenAndWouldOpenAndAHoldCarriesThem	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheWaitForTouchesEndsOnAnIdleMainThreadAndCanBeCancelled	NIGHTLY	0.3	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testTraceCarriesTimingHapticsAllowanceAndPostCuePeakDbfs	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testVibrationAndLiveWaitForFirstRealAudioAndFireOnce	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativePushCoordinatorTests	testAPNsCallbackDuringLogoutCreateReconciliationKeepsTheNewestTuple	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testAPersistedBulkRevokeIsRetriedWithItsStagedReason	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testARevokeStagedBeforeReasonsIsSentAsUnspecified	GATING	0.0	class default
