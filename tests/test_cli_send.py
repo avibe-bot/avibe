@@ -208,7 +208,7 @@ def test_unclear_service_answers_report_uncertainty_once(invoke, response):
 def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
-    send_parser = next(a.choices["send"] for a in parser._actions if hasattr(a, "choices") and "send" in a.choices)
+    send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
     assert send_parser.format_usage().strip() == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"
 
     with pytest.raises(SystemExit) as help_exit:
