@@ -252,12 +252,15 @@ def _publish_change(topic: str, payload: dict) -> None:
 
     from uuid import uuid4
 
-    from vibe.inbox_bridge import remember_local_event
+    from vibe.inbox_bridge import publish_bot_update, remember_local_event
     from vibe.sse_broker import broker
 
     event_id = uuid4().hex
     remember_local_event(event_id)
-    broker.publish(topic, payload)
+    if topic == BOTS_CHANGED_EVENT:
+        publish_bot_update(payload.get("handle"))
+    else:
+        broker.publish(topic, payload)
     try:
         from vibe import internal_client
 

@@ -208,6 +208,7 @@ const BOTS_AGENTS_DEFERRED_METHODS: Record<keyof Omit<BotsAgentsApi, keyof Initi
   createBot: true,
   setBot: true,
   updateBot: true,
+  getBotRemovalCounts: true,
   removeBot: true,
   uploadBotAvatar: true,
   suggestBotHandle: true,
