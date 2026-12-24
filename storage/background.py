@@ -2678,7 +2678,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         if_absent: bool = False,
-    ) -> None:
+    ) -> int | None:
+        from storage.agent_messages import enqueue_message_run
+
         values = self._run_values(payload)
         with run_update_event_transaction(self.engine) as conn:
             if if_absent or expected_enabled_agent_id is not None or expected_reference_agent_id is not None:
@@ -2703,7 +2705,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 values["agent_id"] = identity["id"]
                 values["agent_name"] = identity["name"]
                 values["agent_backend"] = identity["backend"]
-            enqueue_run_in_connection(conn, values)
+            return enqueue_message_run(conn, values)
 
     def enqueue_callback_run(
         self,

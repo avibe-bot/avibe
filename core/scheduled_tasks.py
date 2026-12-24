@@ -8934,6 +8934,8 @@ class ScheduledTaskService:
                 ),
                 "source_kind": source_kind,
                 "source_actor": source_actor,
+                **{key: metadata[key] for key in ("message_number", "message_sender", "answers")
+                   if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),
                 "vault_request_type": (metadata or {}).get("vault_request_type"),

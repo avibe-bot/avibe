@@ -435,12 +435,20 @@ async def handle_control_request(
         path = OPERATIONS.get(request.operation)
         if path is None:
             return failure("unsupported_operation", "This service does not support the requested operation")
-        args = _agent_run_arguments(request.arguments) if request.operation == "agent.run" else None
+        args = None
+        if request.operation == "message.send":
+            from core.send_address import send_arguments
+
+            address, arguments = send_arguments(request.arguments)
+            args = _agent_run_arguments(arguments)
+            args.send_address = address
+        elif request.operation == "agent.run":
+            args = _agent_run_arguments(request.arguments)
     except ValueError as exc:
         return failure("invalid_control_request", str(exc))
     if request.expired:
         return failure("deadline_expired", "Control request expired before execution")
-    if request.operation == "agent.run":
+    if args is not None:
         return await _agent_run(controller, request, args, run_sync)
     return await _command(controller, request, path, run_sync)
 
@@ -543,7 +551,7 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
             authority = cli._cli_invocation_authority(request.caller_env)
             with invocation_authority(authority):
                 try:
-                    cli._require_command_path_admission(("agent", "run"))
+                    cli._require_command_path_admission(OPERATIONS[request.operation])
                 except cli.TaskCliError as exc:
                     return result(cli._task_error_payload(exc), execution="not_executed"), None
                 if request.expired:
@@ -597,6 +605,8 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
             if callback_session_id and cli._sync_run_detached(run_payload):
                 await asyncio.to_thread(request_store.mark_callback_pending, run_id)
                 run_payload["callback_status"] = "pending"
+        if "number" in response["payload"]["run"]:
+            run_payload["number"] = response["payload"]["run"]["number"]
         response["payload"]["run"] = run_payload
         return response
     except asyncio.CancelledError:

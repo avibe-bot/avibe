@@ -723,6 +723,35 @@ command_failure_incidents = Table(
     Column("recovery_fire_id", String, nullable=True),
 )
 
+agent_messages = Table(
+    "agent_messages", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("run_id", String, unique=True),
+    Column("sender_session_id", String),
+    Column("receiver_session_id", String, nullable=False),
+    Column("wished", String, nullable=False),
+    Column("given", String),
+    Column("held_state", String),
+    Column("settled_at", String),
+    Column("body_until", String),
+    Column("reply_wanted", Integer, nullable=False),
+    Column("answers", Integer),
+    Column("created_at", String, nullable=False),
+    Index("ix_agent_messages_in", "receiver_session_id", "held_state", "created_at"),
+    Index("ix_agent_messages_out", "sender_session_id", "created_at"),
+    Index("ix_agent_messages_pair", "sender_session_id", "receiver_session_id", "created_at"),
+    Index("ix_agent_messages_answer", "answers", sqlite_where=text("answers IS NOT NULL")),
+    Index("ix_agent_messages_expire", "body_until", sqlite_where=text("body_until IS NOT NULL")),
+    sqlite_autoincrement=True,
+)
+agent_message_bodies = Table(
+    "agent_message_bodies", metadata, Column("number", Integer, primary_key=True), Column("body", Text, nullable=False),
+)
+session_message_when = Table(
+    "session_message_when", metadata, Column("session_id", String, primary_key=True),
+    Column("line", Text, nullable=False), Column("set_at", String, nullable=False),
+)
+
 agent_runs = Table(
     "agent_runs",
     metadata,
