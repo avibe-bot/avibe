@@ -1,13 +1,16 @@
 """HFR-514: quota waits with real Harness admission, dispatch, settlement and recovery."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
 
+from core import web_push_notifications as push
 from core.handlers.message_handler import MessageHandler
 from core.internal_server import _build_session_context, create_app
 from core.message_output import terminal_turn_output
@@ -37,7 +40,10 @@ class _Queue:
             held_notice_route=AsyncMock(return_value=None),
             _managed_recovery_route=AsyncMock(return_value=SimpleNamespace(backend="vibey", requested_model="fixture-model")),
         )
-        create_app(controller)
+        self.app = create_app(controller)
+        self.wait_text = WAIT
+        self.notices = 1
+        self.debt = False
         self.runs = TaskExecutionStore()
         self.service = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=self.runs)
         controller.scheduled_task_service = self.service
@@ -48,6 +54,9 @@ class _Queue:
 
     async def start(self, session, context, text, *, logical_turn_id, **kwargs):
         self.before_start = self.chat()
+        with self.engine.connect() as conn:
+            inbox = messages_service.get_inbox_session(conn, self.sid)
+            self.before_preview = (inbox or {}).get("preview_text")
         token = "rt-" + logical_turn_id
         spec = context.platform_specific
         spec.update(agent_backend="vibey", agent_runtime_turn_token=token)
@@ -97,14 +106,17 @@ class _Queue:
         with self.engine.connect() as conn:
             owner = quota.pending(conn, self.sid)
             rows = messages_service.list_session_messages(conn, session_id=self.sid, types=messages_service.TRANSCRIPT_TYPES)["messages"]
-            notice, = [row for row in rows if row["type"] == "notify"]
-            assert notice["text"] == WAIT
+            notices = [row for row in rows if row["type"] == "notify"]
+            assert len(notices) == self.notices, [(row["type"], row["text"]) for row in rows]
+            notice, = [row for row in notices if row["content"].get("quota_continuation")]
+            assert notice == notices[-1] and notice["text"] == self.wait_text
             action = notice["content"]["quota_continuation"]
             assert (action["id"], action["cut_turn_id"]) == (owner["id"], tid)
-            assert [p["message_id"] for p in self.asks] == [notice["id"]]
+            assert [p["message_id"] for p in self.asks] == ([] if self.debt else [notices[0]["id"]])
             assert store.get_turn(conn, tid)["terminal_at"] == quota_episode._read(conn, self.sid)["cut"]
-            assert messages_service.get_inbox_session(conn, self.sid)["preview_text"] == WAIT
+            assert messages_service.get_inbox_session(conn, self.sid)["preview_text"] == self.wait_text
             assert messages_service.session_unread_summary(conn, self.sid)["unread_count"] == self.unread
+            return action["id"]
 
     async def recover(self):
         observed, _ = self.gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
@@ -217,34 +229,163 @@ async def test_queued_dispatch_is_not_itself_cut_or_reported_to_its_caller(block
 
 
 @pytest.mark.asyncio
-async def test_stop_releases_only_untried_work_and_does_not_rearm_the_alert(blocked):
-    q = blocked
-    rid = await q.fire("scheduled", "Daily report")
+@pytest.mark.parametrize("language,plain,waiting", [
+    ("en", "Fixture1 quota used up.", WAIT),
+    ("zh", "Fixture1 额度已用完。", "Fixture1 额度已用完，恢复后自动继续。"),
+])
+async def test_stopped_wait_never_acquires_the_next_tasks_button(queue, monkeypatch, language, plain, waiting):
+    q = queue
+    q.gate.controller.config.language = language
+    q.wait_text = waiting
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
+    await q.person()
+    daily = await q.fire("scheduled", "Daily report")
+    manual = await q.fire("manual", "Manual check")
     await q.recover()
     await q.cut("quota_continuation")
-    q.queued(rid)
+    q.queued(daily, manual)
+    assert q.chat() == [("user", "Write the plan"), ("notify", waiting)]
+    old = q.waiting(q.turns[-1][0])
     with q.engine.begin() as conn:
-        old = quota.pending(conn, q.sid)["id"]
         messages_service.mark_session_read(conn, q.sid)
     q.unread = 0
     assert (await q.gate.cancel(q.sid, person_stop=True))["ok"]
-    # The drain may already be running by the time cancel returns. Observe
-    # both sides of the Task's native start, not the race with the caller.
-    with q.engine.connect() as conn:
-        assert not quota.pending(conn, q.sid)
-        assert store.get_delivery(conn, old)["state"] == "retired"
-    await q.gate.drain_delivery_queue(q.sid)
-    await q.cut("scheduled")
-    assert q.before_start == [("user", "Write the plan"), ("notify", "quota failure")]
-    assert q.chat() == [("user", "Write the plan"), ("notify", WAIT), ("harness", "Daily report")]
-    with q.engine.connect() as conn:
-        new = quota.pending(conn, q.sid)
-        assert new["id"] != old and quota.cuts(new)[0]["episode_turn_id"] == q.turns[-1][0]
-    assert q.runs.get_run(rid)["wait_state"] == "waiting_for_quota"
+    stopped = [("user", "Write the plan"), ("notify", "quota failure")]
+    for i, (rid, prompt) in enumerate(((daily, "Daily report"), (manual, "Manual check"))):
+        # The drain can beat the Stop response. Capture the transcript on
+        # both sides of native acceptance, then re-read after reopening.
+        q.notices += 1
+        await q.gate.drain_delivery_queue(q.sid)
+        await q.cut("scheduled")
+        assert q.before_start == stopped
+        assert q.before_preview == stopped[-1][1]
+        q.engine.dispose()
+        action = q.waiting(q.turns[-1][0])
+        assert action != old
+        assert q.chat() == stopped + [("harness", prompt), ("notify", waiting)]
+        assert q.runs.get_run(rid)["wait_state"] == "waiting_for_quota"
+        if i == 0:
+            q.queued(manual)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=q.app), base_url="http://test") as client:
+                result = await client.post("/internal/quota-continuations/cancel", json={"session_id": q.sid, "id": action})
+                assert result.json() == {"ok": True, "status": "canceled"}
+            stopped += [("harness", prompt), ("notify", plain)]
+            old = action
+    assert not quota.cancel_queued(q.engine, q.sid, old)
+    q.waiting(q.turns[-1][0])
     await q.recover()
-    await q.reply("quota_continuation", "Report ready")
-    assert q.runs.get_run(rid)["result_text"] == "Report ready"
-    assert [kind for _, kind, _ in q.turns] == ["person", "quota_continuation", "scheduled", "quota_continuation"]
+    await q.reply("quota_continuation", "Check ready")
+    assert q.runs.get_run(daily)["status"] == "canceled"
+    assert q.runs.get_run(manual)["result_text"] == "Check ready"
+    assert len(q.asks) == 2 and q.asks[-1]["body"] == "Check ready"
+    assert [kind for _, kind, _ in q.turns] == ["person", "quota_continuation", "scheduled", "scheduled", "quota_continuation"]
+    label = "已自动继续" if language == "zh" else "Continued by itself"
+    assert q.chat() == stopped + [("harness", "Manual check"), ("notify", plain),
+                                  ("harness", label), ("result", "Check ready")]
     with q.engine.connect() as conn:
         assert not quota.pending(conn, q.sid)
         assert store.get_delivery(conn, old)["state"] == "retired"
+
+
+@pytest.mark.asyncio
+async def test_only_the_second_stop_can_interrupt_the_task_released_by_the_first(queue, monkeypatch):
+    q = queue
+    await q.person()
+    rid = await q.fire("scheduled", "Daily report")
+    q.queued(rid)
+    check = q.gate._cancel_durable_owner
+    interrupt = q.gate.controller.command_handler.handle_stop
+
+    async def start_before_check(*args, **kwargs):
+        assert kwargs["canceled_wait"]
+        await q.gate.drain_delivery_queue(q.sid)
+        await asyncio.wait_for(q.started.get(), 3)
+        with q.engine.connect() as conn:
+            assert store.active_turn(conn, q.sid)["state"] == "active"
+        return await check(*args, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(q.gate, "_cancel_durable_owner", start_before_check)
+        first = await q.gate.cancel(q.sid, person_stop=True)
+    interrupt.assert_not_awaited()
+    assert first["status"] == "canceled"
+    tid, kind, _ = q.turns[-1]
+    assert kind == "scheduled" and q.runs.get_run(rid)["status"] == "running"
+    with q.engine.connect() as conn:
+        assert not store.get_turn(conn, tid)["control_mode"]
+    assert (await q.gate.cancel(q.sid, person_stop=True))["ok"]
+    interrupt.assert_awaited_once()
+    with q.engine.connect() as conn:
+        assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_stop_still_interrupts_the_continuation_that_won_the_claim(queue, monkeypatch):
+    q = queue
+    await q.person()
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
+    retire = quota.cancel_queued
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+
+    def wait_for_trial(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return retire(*args, **kwargs)
+
+    monkeypatch.setattr(quota, "cancel_queued", wait_for_trial)
+    press = asyncio.create_task(q.gate.cancel(q.sid, person_stop=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await q.recover()
+        await asyncio.wait_for(q.started.get(), 3)
+    finally:
+        release.set()
+    assert (await press)["ok"]
+    q.gate.controller.command_handler.handle_stop.assert_awaited_once()
+    tid, kind, _ = q.turns[-1]
+    assert kind == "quota_continuation"
+    with q.engine.connect() as conn:
+        assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_run_cancellation_retires_the_request_not_the_outage(queue):
+    q = queue
+    await q.person()
+    rid = await q.fire("watch", "Build event")
+    await q.cut("watch")
+    assert q.runs.cancel_run(rid)
+    with q.engine.connect() as conn:
+        assert not quota.pending(conn, q.sid)
+    q.notices = 2
+    await q.fire("scheduled", "Next task")
+    await q.cut("scheduled")
+    assert q.chat()[-2:] == [("harness", "Next task"), ("notify", WAIT)]
+
+
+@pytest.mark.asyncio
+async def test_first_push_stays_owed_through_stop_busy_drain_and_next_task(queue, monkeypatch):
+    q = queue
+    q.debt = True
+    with monkeypatch.context() as fault:
+        def refused(*args):
+            raise RuntimeError("handover unavailable")
+
+        fault.setattr(push, "maybe_notify_inbox_message", refused)
+        await q.person()
+        rid = await q.fire("scheduled", "Daily report")
+        q.queued(rid)
+        assert (await q.gate.cancel(q.sid, person_stop=True))["ok"]
+        q.notices = 2
+        await q.gate.drain_delivery_queue(q.sid)
+        await q.cut("scheduled")
+    with q.engine.connect() as blocker:
+        blocker.exec_driver_sql("BEGIN IMMEDIATE")
+        await asyncio.to_thread(quota_episode.drain, q.engine, "", 0)
+        assert not q.asks and quota_episode._read(blocker, q.sid)["push"] == "owed"
+        blocker.rollback()
+    for _ in range(2):
+        await asyncio.to_thread(quota_episode.drain, q.engine, "", 0)
+    q.debt = False
+    q.waiting(q.turns[-1][0])

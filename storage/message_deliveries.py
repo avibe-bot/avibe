@@ -4050,10 +4050,8 @@ def retire_for_run_cancellation(
         inline_return=inline_return,
         stopped_by=stopped_by,
     ):
-        if delivery and is_quota_row(delivery):
-            from storage import quota_episode
-
-            quota_episode.clear(conn, session_id)
+        # Retiring one Run ends that wait, not the outage. Keep the Session's
+        # first-alert receipt (including a still-owed push), just as for Stop.
         return True
     delivery = get_delivery(conn, delivery_id)
     if (
