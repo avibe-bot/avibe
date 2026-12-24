@@ -1280,7 +1280,13 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     const api = { connectWorkbenchEvents: connectEventsSpy } as unknown as ApiContextType;
     const { unmount } = render(
       <InstanceAuthorizationContext.Provider
-        value={{ authorizationState: 'current', capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true }}
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          letters: true,
+        }}
       >
         <ApiContext.Provider value={api}>
           <RouteSurfaceActiveContext.Provider value={true}>
