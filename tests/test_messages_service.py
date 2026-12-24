@@ -1058,7 +1058,8 @@ def test_delivery_snapshot_preserves_accepted_message_identity(
     assert snapshot["type"] == expected
 
 
-def test_show_annotation_reservation_flushes_as_annotation(isolated_state):
+@pytest.mark.parametrize("released_receipt", [False, True])
+def test_show_annotation_reservation_flushes_as_annotation(isolated_state, released_receipt):
     engine = create_sqlite_engine()
     legacy_prompt = (
         "[show-annotation] comment\n\nLegacy body\n\n"
@@ -1107,11 +1108,23 @@ def test_show_annotation_reservation_flushes_as_annotation(isolated_state):
             runtime_turn_id="annotation-runtime-turn",
             native_turn_id="annotation-native-turn",
         ) is not None
-        message_deliveries.materialize_start_acceptance(
+        if released_receipt:
+            # Replay a claimed Delivery whose Message was already stored by the old writer.
+            created = messages_service.canonical_message_timestamp(delivery["submitted_at"])
+            original = json.dumps({"text": legacy_prompt}, separators=(",", ":"))
+            conn.execute(messages.insert().values(
+                id=queued["id"], session_id="ses_legacy_annotation", scope_id=scope_id, platform="avibe",
+                author="harness", source="harness", author_name="show_annotation", type="annotation",
+                content_text=legacy_prompt, content_json=original, metadata_json="{}", created_at=created, updated_at=created,
+            ))
+        accepted, = message_deliveries.materialize_start_acceptance(
             conn,
             turn_id=turn_id,
             evidence={"kind": "native_start"},
         )
+        assert accepted["state"] == "accepted" and accepted["message_id"] == queued["id"]
+        raw = conn.scalar(select(messages.c.content_json).where(messages.c.id == queued["id"]))
+        assert raw == (original if released_receipt else "{}")
         visible = messages_service.get_message(conn, queued["id"])
 
     assert visible is not None

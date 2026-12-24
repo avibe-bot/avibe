@@ -19,14 +19,17 @@ recall. Change only new writes. No migration, startup work, setting or repair.
   The unique index already normalizes NULL. Loads (including failures) keep
   Session identity. `sum(catalog_offer_count)` spans both grains; count distinct
   loading Sessions on load rows. Use `skill_events` for individual offers during
-  raw retention. Shared counters survive a single Session purge, but not scope
-  deletion, expiry or clear. There is no retroactive regrouping.
+  raw retention. Shared counters survive Session deletion; scoped ones cascade
+  on scope deletion. Sessions without a scope share offer rows (`scope_id=NULL,
+  session_id=NULL`) removed only by 365-day expiry or an explicit clear.
+  There is no retroactive regrouping.
 
 ## Verification
 
-- [x] Test raw rows and public reads together. Old payload checks alone miss
-  re-duplication, loss of rich content, or JSON-only history becoming blank;
-  test Delivery acceptance, mirror promotion, revisions and transcript resume.
+- [x] Test raw rows alongside public reads for Delivery acceptance, mirror
+  promotion, revisions, retries and transcript resume. A public read alone can
+  hide duplicate text, and comparing only compact JSON can reject an old
+  receipt. Check that a retry preserves a JSON-only notice's text.
 - [x] Persist a nonempty fork audit with recovery facts. In-memory loop tests
   cannot detect an unwanted SQLite dump or missing durable fields.
 - [x] Offer the same catalog to two Sessions and also load Skills. Single-Session

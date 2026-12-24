@@ -203,7 +203,7 @@ def surviving_input(
         raise ValueError("surviving_input requires a surviving Delivery")
     row = (
         conn.execute(
-            select(messages.c.content_json, messages.c.metadata_json, messages.c.session_id).where(
+            select(messages.c.content_text, messages.c.content_json, messages.c.metadata_json, messages.c.session_id).where(
                 messages.c.id == message_id
             )
         )
@@ -211,6 +211,8 @@ def surviving_input(
         .one()
     )
     content = json.loads(row["content_json"])
+    if row["content_text"] is not None:
+        content.setdefault("text", row["content_text"])
     meta = json.loads(row["metadata_json"])
     render = meta.get("carry_render") or {}
     histories = conn.execute(

@@ -9,7 +9,7 @@ Schema contract: [harness-skill-observability.sql](harness-skill-observability.s
 ## Decision
 
 Add **one table**, `skill_usage_daily`, for daily Skill metrics. Loads keep Session
-identity; new catalog offers share a bucket within a scope and runtime grain.
+identity; new catalog offers share a bucket per scope (including NULL) and runtime grain.
 Reuse `agent_events` for structured observations, adding one partial index and
 two event types without adding columns. Keep operational Sessions, Turns, Runs,
 deliveries, and Model Hub usage under their existing owners.
@@ -320,13 +320,15 @@ make a global statistics endpoint implicitly available to every remote caller.
   allowlist within the existing retention service. Tool and silent-terminal
   policies stay independent.
 - Daily rows: 365 UTC dates including today; prune in bounded batches by `day`.
-  This is a session-grained local history, not an anonymous global aggregate.
+  Load history remains local and Session-grained.
 - Daily rows are updated transactionally at recording time, so raw pruning
   cannot erase pending aggregation work. Do not rebuild older daily rows from
   a partially retained raw window or reset them on upgrade.
 - Purging a Session deletes its Skill events before the existing event FK can
   set `session_id` to null; Session-owned daily rows cascade. Shared offer
-  counts survive a Session purge. Purging a scope removes both surfaces.
+  counts survive a Session purge; deleting a scope removes its scoped rows.
+  Sessions without a scope share offer rows (`scope_id=NULL, session_id=NULL`)
+  removed only by 365-day expiry or an explicit clear.
   Archiving is not purging. Restore/replay must not resurrect purged events.
   Late submissions referencing deleted ownership are rejected, not reassigned
   to an unassociated bucket.

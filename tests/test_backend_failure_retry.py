@@ -951,6 +951,28 @@ def _retry_notice(tmp_path, *, backend="claude", not_written=False, content=None
     return session_id, notice, turn, inputs
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retry_links_notice_without_copying_or_losing_display_text(isolated_state, tmp_path, legacy):
+    _, notice, _, _ = _retry_notice(tmp_path)
+    with create_sqlite_engine().begin() as conn:
+        target = messages.c.id == notice["id"]
+        if legacy:
+            conn.execute(update(messages).where(target).values(
+                content_text=None, content_json='{"text":"Legacy failure"}',
+            ))
+        retry = reserve_failure_retry(conn, notice)
+        plain, raw = conn.execute(select(messages.c.content_text, messages.c.content_json).where(target)).one()
+        body = json.loads(raw)
+        assert body.pop("failure_retry") == {"delivery_id": retry["id"]}
+        if legacy:
+            assert plain is None and body == {"text": "Legacy failure"}
+        else:
+            assert plain == "Backend interrupted" and "text" not in body
+        assert messages_service.get_message(conn, notice["id"])["text"] == (
+            "Legacy failure" if legacy else "Backend interrupted"
+        )
+
+
 @pytest.mark.parametrize("can_manage", [True, False])
 def test_retry_notice_preserves_authorized_local_details(isolated_state, tmp_path, monkeypatch, can_manage):
     # Retry replaces the existing UI row from its POST reply/event. A default
