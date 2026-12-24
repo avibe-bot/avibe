@@ -339,6 +339,8 @@ describe('a topic with a partner', () => {
       try {
         mount(topic, [mine({ delivery_pending: true })], 'running');
         await screen.findByText('Can you hear me?');
+        // The row's own effect starts the wait, a moment after the row stands there.
+        await act(async () => undefined);
         expect(mark()).toBeNull();
         act(() => { vi.advanceTimersByTime(5_000); });
         expect(mark()?.textContent).toBe('bots.conversation.undelivered');

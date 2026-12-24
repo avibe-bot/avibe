@@ -397,6 +397,7 @@ describe('NewTopicPage', () => {
 
   it('puts the topic into the Project whose plus opened the page', async () => {
     renderNewTopic(['/projects', '/topics/new?project=proj_older']);
+    await waitFor(() => expect(screen.getByTestId('mock-route-picker').textContent).toBe('model-alpha'));
     expect(mocks.createSessionForProject).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Kick off review' } });
