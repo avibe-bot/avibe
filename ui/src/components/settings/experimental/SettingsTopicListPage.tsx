@@ -142,7 +142,7 @@ const TopicListOwnerPage: React.FC = () => {
         eventDuringLoopRef.current = true;
         return;
       }
-      void readSetting('refresh');
+      void readSetting(confirmedRef.current === null ? 'load' : 'refresh');
     };
     window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
     return () => window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
@@ -176,18 +176,27 @@ const TopicListOwnerPage: React.FC = () => {
   }, [readSetting, sessionEnabled]);
 
   // Serialize PUT mutations so two quick turns never race on the server and
-  // always settle on the last requested value. After every drained loop (failed
-  // ones too), read the setting once (no-store) so the switch always shows the
-  // server's true position. List turnover happens only after the loop settles,
-  // never at the tap.
+  // always settle on the last requested value. Notify the open app right after
+  // the last successful PUT (never at the tap), then read the setting once
+  // (no-store) after every drained loop (failed ones too) so the switch always
+  // shows the server's true position.
   const drainSaves = useCallback(async () => {
     if (loopRunningRef.current) return;
     loopRunningRef.current = true;
     setSaving(true);
-    const confirmedBeforeLoop = confirmedRef.current;
-    let anyMutationCommitted = false;
+    let lastAnnounced = confirmedRef.current;
+    let dirtyForAnnounce = false;
     let lastFailedTarget: boolean | null = null;
     let extraEventReconciles = 0;
+
+    const announce = () => {
+      notifyingSelfRef.current = true;
+      try {
+        announceExperimentsChanged();
+      } finally {
+        notifyingSelfRef.current = false;
+      }
+    };
 
     try {
       for (;;) {
@@ -200,7 +209,7 @@ const TopicListOwnerPage: React.FC = () => {
           try {
             const next = await topicListSettingApi.setEnabled(target);
             confirmedRef.current = next.enabled;
-            anyMutationCommitted = true;
+            dirtyForAnnounce = true;
             lastFailedTarget = null;
             if (liveRef.current) {
               setConfirmed(next.enabled);
@@ -221,6 +230,14 @@ const TopicListOwnerPage: React.FC = () => {
           }
         }
 
+        // Tell the open app right after the last successful PUT, before the
+        // reconcile read that follows.
+        if (dirtyForAnnounce) {
+          dirtyForAnnounce = false;
+          lastAnnounced = confirmedRef.current;
+          announce();
+        }
+
         if (!liveRef.current) break;
 
         // Reconcile once with the server's actual state after draining all taps.
@@ -239,6 +256,7 @@ const TopicListOwnerPage: React.FC = () => {
               if (lastFailedTarget !== null && latest.enabled !== lastFailedTarget) {
                 setErrorKind('save');
               } else {
+                lastFailedTarget = null;
                 setErrorKind(null);
               }
             }
@@ -267,13 +285,8 @@ const TopicListOwnerPage: React.FC = () => {
         setSaving(false);
         setPendingDesired(null);
       }
-      if (anyMutationCommitted || confirmedRef.current !== confirmedBeforeLoop) {
-        notifyingSelfRef.current = true;
-        try {
-          announceExperimentsChanged();
-        } finally {
-          notifyingSelfRef.current = false;
-        }
+      if (confirmedRef.current !== lastAnnounced) {
+        announce();
       }
     }
   }, []);

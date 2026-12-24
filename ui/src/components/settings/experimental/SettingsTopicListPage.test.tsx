@@ -245,7 +245,7 @@ describe.each([
       });
       await waitFor(() => expect(changed.count()).toBe(1));
       expect(toggle.getAttribute('aria-checked')).toBe('true');
-      expect(toggle.getAttribute('aria-busy')).toBeNull();
+      await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
       // Post-loop reconcile GET uses cache:'no-store'.
       expect(server.getInits.length).toBeGreaterThanOrEqual(2);
       expect(server.getInits.every((init) => init?.cache === 'no-store')).toBe(true);
@@ -605,5 +605,83 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
       announceExperimentsChanged();
     });
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+  });
+
+  it('shows load error with enabled Retry if experiments.changed interrupts the first read and fails', async () => {
+    const server = createTopicSettingServer(false);
+    const firstGet = deferred<Response>();
+    let getCalls = 0;
+    server.setOnGet(() => {
+      getCalls += 1;
+      if (getCalls === 1) return firstGet.promise;
+      return answer({ code: 'unavailable' }, 503);
+    });
+    server.install();
+
+    await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+    expect(getCalls).toBe(1);
+
+    // An event arrives while the first read is still pending; its replacement read fails.
+    act(() => {
+      announceExperimentsChanged();
+    });
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Could not load topics setting. Try again.');
+    const retryButton = within(alert).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+    expect(retryButton.disabled).toBe(false);
+    expect(toggle.disabled).toBe(true);
+
+    // Pressing Retry after the server recovers enables the switch and clears the alert.
+    server.enabled = true;
+    server.setOnGet(null);
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('announces experiments.changed right after the last successful PUT without waiting for the follow-up GET', async () => {
+    const server = createTopicSettingServer(false);
+    const put = deferred<Response>();
+    const followUpGet = deferred<Response>();
+    let getCalls = 0;
+    server.setOnGet(() => {
+      getCalls += 1;
+      return getCalls === 1 ? answer({ enabled: server.enabled }) : followUpGet.promise;
+    });
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return put.promise;
+    });
+    server.install();
+    const changed = listenExperimentsChanged();
+
+    try {
+      await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+      const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+      await waitFor(() => expect(toggle.disabled).toBe(false));
+
+      fireEvent.click(toggle);
+      expect(changed.count()).toBe(0);
+
+      await act(async () => {
+        put.resolve(answer({ enabled: true }));
+      });
+      // App is told immediately after PUT answers, even while the follow-up GET is still in flight.
+      await waitFor(() => expect(changed.count()).toBe(1));
+      expect(getCalls).toBe(2);
+      expect(toggle.getAttribute('aria-busy')).toBe('true');
+
+      // Resolving the follow-up GET with the same state does not double-announce and clears busy.
+      await act(async () => {
+        followUpGet.resolve(answer({ enabled: true }));
+      });
+      await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
+      expect(changed.count()).toBe(1);
+    } finally {
+      changed.stop();
+    }
   });
 });
