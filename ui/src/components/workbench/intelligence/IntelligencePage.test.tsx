@@ -12,6 +12,7 @@ import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import type { ModelBotStatus } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
+import { settingsOverlayOriginFromState } from '@/lib/settingsOverlay';
 import {
   DENIED_INSTANCE_CAPABILITIES,
   OWNER_INSTANCE_CAPABILITIES,
@@ -125,11 +126,9 @@ const SAMPLE_BALANCE: BalanceSummary = {
 
 function LocationProbe() {
   const loc = useLocation();
-  const hasOverlay = Boolean(
-    loc.state && typeof loc.state === 'object' && 'settingsOverlayContinuation' in loc.state,
-  );
+  const origin = settingsOverlayOriginFromState(loc.state);
   return (
-    <div data-testid="location" data-overlay={hasOverlay ? 'true' : 'false'}>
+    <div data-testid="location" data-origin={origin?.location.pathname ?? ''}>
       {`${loc.pathname}${loc.search}`}
     </div>
   );
@@ -442,11 +441,65 @@ describe('IntelligencePage container', () => {
 
     fireEvent.click(document.querySelector('[data-door="gateway"]')!);
     expect(screen.getByTestId('location').textContent).toBe('/settings/models');
-    expect(screen.getByTestId('location').getAttribute('data-overlay')).toBe('true');
+    expect(screen.getByTestId('location').getAttribute('data-origin')).toBe('/agents');
 
     fireEvent.click(document.querySelector('[data-balance="bal_1"]')!);
     expect(screen.getByTestId('location').textContent).toBe('/settings/models?balance=bal_1');
-    expect(screen.getByTestId('location').getAttribute('data-overlay')).toBe('true');
+    expect(screen.getByTestId('location').getAttribute('data-origin')).toBe('/agents');
+  });
+
+  it('coalesces event-driven reads to at most once per 5s and defers while hidden', async () => {
+    vi.useFakeTimers();
+    let handlers: { onTurnStart?: () => void } | null = null;
+    const getRunningAgents = vi.fn().mockResolvedValue({
+      ok: true,
+      agents: [],
+      counts: { total: 1, active: 1, idle: 0, orphan: 0, by_backend: {} },
+    });
+    renderPage({
+      api: {
+        getRunningAgents,
+        connectWorkbenchEvents: vi.fn((h) => {
+          handlers = h;
+          return vi.fn();
+        }),
+      },
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getRunningAgents).toHaveBeenCalledTimes(1);
+
+    // Burst of 3 events inside 5s -> 1 immediate + 1 trailing after 5s.
+    await act(async () => {
+      handlers?.onTurnStart?.();
+      handlers?.onTurnStart?.();
+      handlers?.onTurnStart?.();
+      await Promise.resolve();
+    });
+    expect(getRunningAgents).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+      await Promise.resolve();
+    });
+    expect(getRunningAgents).toHaveBeenCalledTimes(3);
+
+    // Event while hidden -> deferred until visible.
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await act(async () => {
+      handlers?.onTurnStart?.();
+      vi.advanceTimersByTime(10_000);
+      await Promise.resolve();
+    });
+    expect(getRunningAgents).toHaveBeenCalledTimes(3);
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+    });
+    expect(getRunningAgents).toHaveBeenCalledTimes(4);
   });
 
   it('shows unread text when running-agents controller is unreachable', async () => {
