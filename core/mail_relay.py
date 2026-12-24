@@ -294,6 +294,31 @@ def _interrupt(sock) -> None:
         pass
 
 
+def sign_in_keys(origin: str, stop: RelayStop, check: Callable[[], bool]) -> list:
+    """Public sign-in key set over the paired HTTPS transport; no device credentials."""
+    deadline = time.monotonic() + 5
+    conn, host = _connection(origin, deadline, stop)
+    try:
+        stop.on_stop(lambda sock=conn.sock: _interrupt(sock))
+        _require(check() and not stop.is_set() and time.monotonic() < deadline)
+        watchdog = threading.Timer(deadline - time.monotonic(), _interrupt, args=(conn.sock,))
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            conn.request("GET", "/oauth/jwks.json", headers={"Host": host, "Connection": "close"})
+            with conn.getresponse() as response:
+                _require(response.status == 200)
+                obj = _read(response, 65_536, deadline)
+        finally:
+            watchdog.cancel()
+    finally:
+        stop.on_stop(None)
+        conn.close()
+    keys = obj.get("keys")
+    _require(isinstance(keys, list) and all(isinstance(key, _Object) and not key.repeated for key in keys))
+    return keys
+
+
 class Relay:
     """One admitted service step. Fence again after DNS/TLS and before sending any credential."""
 

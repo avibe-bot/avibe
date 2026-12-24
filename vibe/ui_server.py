@@ -80,6 +80,7 @@ from core.show_pages import (
     show_event_write_token,
     show_public_event_write_token,
 )
+from vibe.mail_ring import MailRing, PATH as MAIL_RING_PATH
 from core.show_session_events import (
     HUMAN_EVENT_TYPES,
     ShowSessionEventError,
@@ -329,7 +330,15 @@ _API_CACHE_DEFAULT = "private, no-store"
 class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
+    mail_ring: MailRing | None = None
+
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == MAIL_RING_PATH:
+            ring = self.mail_ring
+            if ring is not None and await ring.accept(scope):
+                await send({"type": "http.response.start", "status": 204, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
         if scope["type"] == "websocket":
             from vibe.ui_browser_channel_routes import refuse_upgrade
 
@@ -21010,6 +21019,21 @@ async def _stop_account_signout_worker():
             pass
 
 
+async def _start_mail_ring() -> None:
+    if app.mail_ring is None:
+        ring = MailRing()
+        ring.start()
+        app.mail_ring = ring
+
+
+async def _stop_mail_ring() -> None:
+    ring, app.mail_ring = app.mail_ring, None
+    if ring is not None:
+        ring.stop()
+
+
+app.add_event_handler("startup", _start_mail_ring)
+app.add_event_handler("shutdown", _stop_mail_ring)
 app.add_event_handler('startup', _start_account_signout_worker)
 app.add_event_handler('shutdown', _stop_account_signout_worker)
 app.add_event_handler("startup", _start_direct_lifecycle)
