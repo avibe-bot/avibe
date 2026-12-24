@@ -143,13 +143,17 @@ const LimitRow: React.FC<{ limit: BalanceLimit; currency: string; now: number; t
 
 /** One key's limits and its end; nothing when the relay told neither. */
 const KeyFacts: React.FC<{ source: BalanceSource; title: string; now: number; text: BalanceText }> = ({ source, title, now, text }) => {
-  const { t, day } = text;
+  const { t, day, quota } = text;
   const expiry = keyExpiry(source, now);
   if (source.limits.length === 0 && expiry === null) return null;
   return (
     <section className="flex flex-col gap-1.5" data-balance-key={source.source_id}>
       <PageSectionTitle title={title} />
       <div className={GROUP}>
+        {/* Another key's answer does not make this one's figures new. */}
+        {source.state === 'stale' && source.fetched_at !== null && (
+          <p className="px-3.5 py-2.5 text-xs text-muted">{t('settings.models.balance.asked.missed', { ago: quota.ago(Date.parse(source.fetched_at)) })}</p>
+        )}
         {source.limits.map((limit) => <LimitRow key={limit.period} limit={limit} currency={source.currency ?? 'USD'} now={now} text={text} />)}
         {expiry && (
           <Fact label={t('settings.models.balance.expiry.label')} tone={expiry.kind === 'past' ? 'bad' : expiry.kind === 'soon' ? 'warn' : undefined}>
