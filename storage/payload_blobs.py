@@ -89,6 +89,24 @@ def _extract_blob_ref(content_json: str) -> str | None:
     return ref
 
 
+def _inflate_blob(sha256: str, raw_bytes: int, blob_bytes: bytes) -> bytes:
+    """Accept exactly one complete stream of the expected (already capped) size."""
+    decompressor = zlib.decompressobj()
+    try:
+        raw = decompressor.decompress(blob_bytes, raw_bytes + 1)
+    except zlib.error as exc:
+        raise PayloadBlobError(f"corrupt zlib data in payload blob {sha256}: {exc}") from exc
+    if len(raw) > raw_bytes or decompressor.unconsumed_tail:
+        raise PayloadBlobError(f"payload blob {sha256} exceeds declared raw_bytes ({raw_bytes} bytes)")
+    if not decompressor.eof or decompressor.unused_data:
+        raise PayloadBlobError(f"incomplete or trailing zlib data in payload blob {sha256}")
+    if len(raw) != raw_bytes:
+        raise PayloadBlobError(
+            f"payload blob {sha256} raw_bytes mismatch: expected {raw_bytes}, got {len(raw)}"
+        )
+    return raw
+
+
 def _decode_blob(sha256: str, codec: Any, raw_bytes: Any, data: Any) -> str:
     """Verify codec, bounded zlib decompression, byte length, SHA-256, and JSON object shape."""
     if codec != SUPPORTED_CODEC:
@@ -104,28 +122,7 @@ def _decode_blob(sha256: str, codec: Any, raw_bytes: Any, data: Any) -> str:
     else:
         raise PayloadBlobError(f"invalid payload blob data type: {type(data).__name__}")
 
-    decompressor = zlib.decompressobj()
-    try:
-        chunk = decompressor.decompress(blob_bytes, raw_bytes + 1)
-        if len(chunk) > raw_bytes or decompressor.unconsumed_tail:
-            raise PayloadBlobError(
-                f"payload blob {sha256} exceeds declared raw_bytes ({raw_bytes} bytes)"
-            )
-        tail = decompressor.flush()
-    except zlib.error as exc:
-        raise PayloadBlobError(f"corrupt zlib data in payload blob {sha256}: {exc}") from exc
-
-    raw = chunk + tail
-    if len(raw) > MAX_DECOMPRESSED_BYTES:
-        raise PayloadBlobError(
-            f"payload blob {sha256} exceeds max decompressed size ({MAX_DECOMPRESSED_BYTES} bytes)"
-        )
-    if not decompressor.eof or decompressor.unused_data:
-        raise PayloadBlobError(f"incomplete or trailing zlib data in payload blob {sha256}")
-    if len(raw) != raw_bytes:
-        raise PayloadBlobError(
-            f"payload blob {sha256} raw_bytes mismatch: expected {raw_bytes}, got {len(raw)}"
-        )
+    raw = _inflate_blob(sha256, raw_bytes, blob_bytes)
     if hashlib.sha256(raw).hexdigest() != sha256:
         raise PayloadBlobError(f"payload blob {sha256} SHA-256 mismatch")
 
@@ -260,6 +257,13 @@ def prepare_tool_result(content_json: str, *, interrupted: Callable[[], bool] | 
         compressed = b"".join([*chunks, encoder.flush()])
     else:
         compressed = zlib.compress(raw_data, level=ZLIB_LEVEL)
+    # Verify the exact stream we'll insert (or compare on conflict), outside
+    # the writer. A valid stream of the right length need not be the original.
+    try:
+        if _inflate_blob(digest, len(raw_data), compressed) != raw_data:
+            return None
+    except PayloadBlobError:
+        return None
     if len(raw_data) - (skeleton_bytes + len(compressed)) < MIN_SAVINGS_BYTES:
         return None
     return PreparedToolResult(skeleton_json, digest, raw_data, compressed)

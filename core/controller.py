@@ -3328,9 +3328,14 @@ class Controller:
             try:
                 from storage import tool_result_compaction
 
+                def active_session_ids() -> set[str]:
+                    sessions = self.session_turns.snapshot_active_session_ids()
+                    sessions.update(self._collect_in_flight_vibey_sessions())
+                    return sessions
+
                 delay = tool_result_compaction.run_pass(
                     get_cached_sqlite_engine(), cancel_event=cancel_event,
-                    idle=lambda: not self._shutdown_requested and not self.session_turns.in_flight,
+                    active_session_ids=active_session_ids, shutdown_requested=lambda: self.shutdown_requested,
                 )
             except Exception as exc:
                 original = getattr(exc, "orig", exc)
@@ -3481,7 +3486,8 @@ class Controller:
         runtimes = getattr(vibey, "_runtimes", None)
         if not isinstance(runtimes, Mapping):
             return frozenset()
-        return frozenset(str(session_id) for session_id in runtimes)
+        # The maintenance worker also snapshots this loop-owned registry.
+        return frozenset(str(session_id) for session_id in list(runtimes))
 
     async def _maybe_prune_agent_core_disk(self) -> None:
         if getattr(self, "_shutdown_requested", False):

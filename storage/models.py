@@ -1117,7 +1117,7 @@ agent_events = Table(
 )
 
 # Content-addressed compressed payload side-table for cold agent_events payloads.
-# Appends stay inline. Idle maintenance interns eligible context tool results.
+# Appends stay inline. Background maintenance interns eligible context tool results.
 payload_blobs = Table(
     "payload_blobs",
     metadata,

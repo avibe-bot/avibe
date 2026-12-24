@@ -518,7 +518,7 @@ def test_sql_skeleton_preserves_all_queried_json_extract_paths(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) -> None:
+async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path, monkeypatch) -> None:
     db_path = tmp_path / "e2e_readers.sqlite"
     migrations.run_migrations(db_path)
     engine = create_sqlite_engine(db_path)
@@ -630,7 +630,8 @@ async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) ->
             point = context_versions.capture(conn, "ses_pb")
         inherited = await store.load("fork")
         assert {ev_bash.row_id, ev_fetch.row_id} <= {row.row_id for row in inherited}
-        tool_result_compaction.run_pass(engine, idle=lambda: True, cancel_event=threading.Event())
+        monkeypatch.setattr(tool_result_compaction, "is_on_battery", lambda: False)
+        tool_result_compaction.run_pass(engine, active_session_ids=set, cancel_event=threading.Event())
         with engine.begin() as conn:
             assert len(conn.execute(select(payload_blobs)).all()) == 2
             assert context_versions.capture(conn, "ses_pb").body == point.body
