@@ -859,12 +859,13 @@ class BotService:
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
             from storage.bot_removal import resume_removed_work
-            from storage.workbench_sessions_service import ensure_bot_session
+            from storage.workbench_sessions_service import ensure_bot_session, sync_bot_route
 
             if previous.get("pause_id"):
                 # Repair visibility before testing whether another removed Bot blocks the return.
                 ensure_bot_session(conn, session_id=bot_session_id(handle), agent={"id": agent.id, "name": agent.name},
                                    workdir=str(bot_directory(handle)), title=name, authorization_context=context)
+            sync_bot_route(conn, bot_session_id(handle), agent_id=agent.id)
             changed = resume_removed_work(conn, agent.id, previous)
             # A Bot set again reconnects its conversation, and with it when the user last wrote there.
             bot = self._require_bot(conn, handle)

@@ -50,11 +50,13 @@ from storage.agent_session_rows import (
     SESSION_SPEED_FAST,
     SESSION_SPEED_METADATA_KEY,
     WORKSPACE_NOTICE_SESSION_ID,
+    bot_route_row,
     bot_session_ids,
     create_agent_session_row,
     deliberate_session_title,
     hidden_bot_session_ids,
     is_bot_session,
+    is_bot_session_id,
     is_reserved_bot_session,
     new_session_id,
     pending_backend_handoff,
@@ -69,6 +71,7 @@ from storage.db import escape_sql_like
 from storage.session_reclaim import (
     RECLAIM_DELETE,
     reclaim_bound_definitions,
+    explicit_override_names,
     reconcile_explicit_overrides,
     retire_session_delivery_owners,
 )
@@ -245,6 +248,44 @@ def _apply_session_speed(metadata: dict[str, Any], speed: Any) -> None:
         metadata[SESSION_SPEED_METADATA_KEY] = SESSION_SPEED_FAST
     else:
         raise ValueError(f"invalid session speed: {speed!r}")
+
+
+def sync_bot_route(conn: Connection, session_id: str, *, agent_id=None, model=_UNSET,
+                   reasoning_effort=_UNSET, speed=_UNSET, seed=False) -> bool | None:
+    """Under the caller's writer lock, keep both released representations of a live Bot's route equal.
+
+    The chat wins on upgrade and reconnect. A missing model inherits; an explicitly cleared effort
+    does not (even mid-Turn or on a fork). Return None for a non-pair, otherwise whether it changed.
+    """
+    from core.vibe_agents import _clean_optional as clean
+
+    row = bot_route_row(conn, session_id)
+    if not row or (agent_id and agent_id != row.bot_agent_id):
+        return None
+    before = _load_metadata(row.metadata_json)
+    metadata = dict(before)
+    pinned = "reasoning_effort" in explicit_override_names(metadata)
+    chosen = clean(row.model) or clean(row.agent_model)
+    effort = clean(row.reasoning_effort) or (None if pinned else clean(row.agent_effort))
+    if model is not _UNSET and not (seed and chosen):
+        chosen = clean(model) or chosen
+    if reasoning_effort is not _UNSET and not (seed and (clean(row.model) or effort or pinned)):
+        effort = clean(reasoning_effort)
+    if speed is not _UNSET:
+        _apply_session_speed(metadata, speed)
+    pin = effort is None and (chosen or reasoning_effort is not _UNSET or pinned)
+    metadata = reconcile_explicit_overrides(metadata, cleared=("model", "reasoning_effort"),
+                                            explicit=["reasoning_effort"] if pin else [])
+    route = dict(model=chosen, reasoning_effort=effort, updated_at=_utc_now_iso())
+    agent_changed = (row.agent_model, row.agent_effort) != (chosen, effort)
+    if agent_changed:
+        conn.execute(agents.update().where(agents.c.id == row.bot_agent_id).values(**route))
+    if before != metadata:
+        route["metadata_json"] = _dumps_metadata(metadata)
+    if "metadata_json" in route or (row.model, row.reasoning_effort) != (chosen, effort):
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(**route))
+        return True
+    return agent_changed
 
 
 def _not_bot_session(conn: Connection):
@@ -1183,8 +1224,9 @@ def ensure_bot_session(
                                              location=location, legacy_builtin=legacy_builtin)
         if repairs:
             _apply_owner_bot_repairs(conn, session_id, repairs)
+        sync_bot_route(conn, session_id)
         return get_session(conn, session_id, authorization_context=context)
-    return create_session(
+    create_session(
         conn,
         scope_id=None,
         session_id=session_id,
@@ -1197,6 +1239,8 @@ def ensure_bot_session(
         authorization_context=context,
         workdir_prepared=True,
     )
+    sync_bot_route(conn, session_id)
+    return get_session(conn, session_id, authorization_context=context)
 
 
 def ensure_main_session(
@@ -1464,6 +1508,9 @@ def update_session(
     ``system`` itself is not assignable in the other direction either: see the
     ``visibility`` branch below.
     """
+    # A Bot may be reconnected concurrently. Only its namespace needs the role decided under lock.
+    if is_bot_session_id(session_id):
+        reserve_write_lock(conn)
     is_bot_session_row = is_bot_session(conn, session_id)
     authorization = require_instance_role(
         authorization_context,
@@ -1498,7 +1545,8 @@ def update_session(
         is_bot_session_row and not requested_fields.issubset(BOT_SESSION_UPDATABLE_FIELDS)
     ):
         raise ReservedSessionError(str(session_id))
-    reserve_write_lock(conn)
+    if not is_bot_session_id(session_id):
+        reserve_write_lock(conn)
     existing = conn.execute(
         select(
             agent_sessions.c.id,
@@ -1732,6 +1780,12 @@ def update_session(
             values["agent_variant"] = str(agent_backend or "default")
     if agent_variant is not _UNSET:
         values["agent_variant"] = str(agent_variant or "default")
+    if is_bot_session_row and requested_fields.intersection({"model", "reasoning_effort", "speed"}):
+        synced = sync_bot_route(conn, session_id, model=model, reasoning_effort=reasoning_effort, speed=speed)
+        if synced is not None:
+            if pinned is _UNSET:
+                return get_session(conn, session_id, authorization_context=authorization)
+            model = reasoning_effort = speed = _UNSET
     # ``model`` / ``reasoning_effort`` use a sentinel default so a PRESENT
     # ``None`` clears the column (switching to an agent whose default model /
     # effort is empty must drop the previous agent's override), while an omitted

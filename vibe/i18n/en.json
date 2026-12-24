@@ -630,6 +630,7 @@
     }
   },
   "error": {
+    "botChatNotReady": "This Bot's chat is not set up yet, so its speed cannot be changed.",
     "settingsConflict": {
       "message": "Agent routing changed while these settings were open.",
       "hint": "Reload the settings and apply your change again."

@@ -13789,6 +13789,13 @@ async def sessions_update(session_id: str):
     # out-of-process DB write.
     if "model" in updatable:
         await _wake_quota_after_selection(session_id)
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and updatable.keys() & {"model", "reasoning_effort", "speed"}:
+        if await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+            return jsonify(session)
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13851,6 +13858,12 @@ async def sessions_cli_activity(session_id: str):
         session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+        return jsonify({"ok": True})
     _publish_session_update_activity(
         broker,
         session_id=session_id,

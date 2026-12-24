@@ -1,5 +1,6 @@
 import type { AgentBotSummary, BotRooms, BotTurnError } from '../../bots';
 import type { HarnessDefinitionHealth, HarnessLifecycleState } from './harness';
+import type { SessionSpeed } from './settings';
 
 export interface McpServerSummary {
   name: string;
@@ -53,6 +54,8 @@ export type VibeAgentBrief = {
   backend: string;
   model: string | null;
   reasoning_effort: string | null;
+  /** Processing tier for a Bot's conversation ("fast" or null); absent on non-Bot Agents. */
+  speed?: SessionSpeed;
   enabled: boolean;
   archived: boolean;
   archived_at: string | null;
@@ -210,6 +213,7 @@ export type VibeAgentUpdatePayload = {
   description?: string | null;
   model?: string | null;
   reasoning_effort?: string | null;
+  speed?: SessionSpeed;
   system_prompt?: string | null;
   metadata?: Record<string, unknown>;
   enabled?: boolean;
