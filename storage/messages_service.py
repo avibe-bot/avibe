@@ -99,6 +99,12 @@ def _timestamp_key(value: Any, row_id: Any) -> tuple[datetime, str]:
     return instant.astimezone(timezone.utc), str(row_id or "")
 
 
+BOT_PROFILE_EVENT = "bot_profile_changed"
+# Like stop: IDs, these transcript-only rows can be excluded using the
+# covering inbox indexes, without parsing message bodies for every Session.
+BOT_PROFILE_ID_PREFIX = "bot-profile:"
+
+
 def _new_message_id() -> str:
     """Time-sortable message id.
 
@@ -157,6 +163,7 @@ def _row_to_payload(
 
         # Only project live ownership; stored content cannot advertise a wait.
         content.pop("quota_continuation", None)
+        content.pop("quota_notice", None)
         try:
             text = quota_notices.project(conn, row, metadata, content, plain=plain_quota) or text
         except Exception:
@@ -1108,7 +1115,7 @@ def find_in_session(
                     from storage import quota_notices
 
                     if projected is None:
-                        projected = quota_notices.display_wait(conn, session_id)
+                        projected = quota_notices.display_wait(conn, session_id, timed=False)
                     if projected is not None:
                         text = projected.get(row["id"]) or quota_notices.plain_text(conn, session_id, row["id"], metadata) or text
                 if not text:
@@ -1252,6 +1259,8 @@ def append(
         "delivered_at": canonical_message_timestamp(delivered_at),
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
+    if author == "system" and resolved_type == NOTIFY_TYPE and row_metadata.get("event") == BOT_PROFILE_EVENT:
+        payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
     # Generic appends also run on older schemas without the context column.
     if context_seq is not None:
         payload["context_seq"] = context_seq
@@ -1609,6 +1618,7 @@ def activity_message_filter(types, table=messages):
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
     return and_(_in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
+                c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
 
@@ -2415,6 +2425,7 @@ def list_inbox_sessions(
         query = query.where(msg.c.type.in_(bindparam(
             "type", types, expanding=True, literal_execute=True, unique=True,
         )))
+        query = query.where(msg.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"))
         if types == INBOX_ACTIVITY_TYPES:
             query = query.where(msg.c.id.not_like("stop:%"))
         if input_only:
@@ -2646,6 +2657,7 @@ def list_inbox_sessions(
     candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at'),
                         older.c.metadata_json).where(
         older.c.session_id == page.session_id,
+        older.c.id.not_like(BOT_PROFILE_ID_PREFIX + "%"),
         _in_chat(older), older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
     ).correlate(limited_sessions)
     if platform is not None:
@@ -2702,7 +2714,7 @@ def list_inbox_sessions(
             from storage import quota_notices
 
             sid, mid = row["session_id"], row["preview_id"]
-            live = quota_notices.display_wait(conn, sid)
+            live = quota_notices.display_wait(conn, sid, timed=False)
             if live is not None:
                 preview = live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(row['preview_meta'])) or preview
         if not preview and row["preview_json"]:

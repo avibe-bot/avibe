@@ -29,8 +29,10 @@ ROOT = "/api/mail/mailboxes"
 def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_path):
     path = tmp_path / "letters.sqlite"
     parent, revision = "20261223_0138", "20261224_0139"
-    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261224_0139_mail_names.py").read_text()
-    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    versions = Path(__file__).parents[1] / "storage/alembic/versions"
+    for name in ("20261224_0139_mail_names.py", "20261225_0141_mail_retry.py"):
+        source = (versions / name).read_text()
+        assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     migrations.run_migrations(path, revision=parent)
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO state_meta VALUES ('another', ?, 'before')", ('{"enabled":true}',))
@@ -49,8 +51,9 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
         conn.exec_driver_sql("INSERT INTO mail_outbox (letter_id,row_id,queued_at,waiting_since,state) "
                              "VALUES ('id','row','t','t','waiting')")
     engine.dispose()
-    migrations.run_migrations(path, revision=revision)
+    migrations.run_migrations(path, revision="20261225_0141")
     with sqlite3.connect(path) as db:
+        assert db.execute("SELECT sealed, sealed_at, sealed_for FROM mail_outbox").fetchone() == (None, None, None)
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
         assert db.execute("SELECT receipt, request FROM mail_outbox").fetchone() == (None, None)
         later = {models.mail_friends: {"entry_id", "name", "since", "added_by", "note", "key_changed", "same_owner",
@@ -63,7 +66,7 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
 
 def test_pending_friend_work_survives_migration_retry_and_is_private(tmp_path):
     path = tmp_path / "friends.db"
-    parent, revision = "20261225_0140", "20261225_0141"
+    parent, revision = "20261225_0141", "20261225_0142"
     source = (Path(__file__).parents[1] / f"storage/alembic/versions/{revision}_mail_friend_work.py").read_text()
     assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     migrations.run_migrations(path, revision=parent)
@@ -232,12 +235,20 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     assert call("POST", ROOT + "/open", payload={"bot": "main", "name": "desk"}).status_code == 409
     monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     assert call("GET", "/api/session").get_json()["letters"]
-    assert call("GET", ROOT).get_json()["bots"] == [{"bot": "main", "open": False, "names": []}]
+    assert call("GET", ROOT).get_json()["bots"] == [{"bot": "main", "open": False, "names": [], "sent_open": 0}]
     assert call("GET", ROOT + "/suggest?bot=main").get_json()["name"] != "main"
     events = []
     from core.runtime_work import RuntimeWorkLane, _EVENT_LANES
     from vibe import internal_client
     monkeypatch.setattr(internal_client, "publish_event_sync", lambda topic, data, **kw: events.append((topic, data)))
+    wakes = []
+
+    class Ring:
+        def nudge(self, *, wake):
+            wakes.append(wake)
+            raise RuntimeError  # An unavailable wake must not change the committed answer.
+
+    monkeypatch.setattr(ui_server.app, "mail_ring", Ring())
 
     def post(action, status=200, **kwargs):
         response = call("POST", ROOT + "/" + action, payload={"bot": "main", **kwargs})
@@ -267,7 +278,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     assert next(n for n in again["names"] if n["name"] == "desk")["note"] == "first"
     for entry in again["names"]:
         entry["used"] = 0
-    assert call("GET", ROOT).get_json()["bots"] == [again]
+    assert call("GET", ROOT).get_json()["bots"] == [{**again, "sent_open": 0}]
     from core import mail
     import json
 
@@ -281,6 +292,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403
+    assert wakes == [True] * 7
 
 
 def test_released_session_flag_needs_ownership_not_pairing(management_http, monkeypatch):

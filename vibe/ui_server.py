@@ -6717,11 +6717,12 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            operation = request_mailbox
             if path.startswith("/api/mail/friends"):
                 from vibe.mail_friends import request_friends
-                operation = request_friends
-            result, status = await asyncio.to_thread(operation, _projects_engine, context, action, data)
+                result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
+            else:
+                result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
+                                                         ring=app.mail_ring)
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
         except StarletteHTTPException as exc:

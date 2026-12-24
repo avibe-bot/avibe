@@ -104,6 +104,7 @@ class Connection:
     def request(self, method, path, data, headers):
         _, api, version, instances, caller, mail, action = path.split("/")
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
+        assert headers.pop("X-Avibe-Mail-Client") == "3"
         assert headers.pop("X-Vibe-Device-Secret") == self.server.devices[caller]
         assert headers.pop("Host") == "backend.test" and headers.pop("Connection") == "close"
         if method == "GET":
@@ -163,6 +164,7 @@ class RelayDouble:
         self.friends_state = {}
         self.rows = {}
         self.notes = {}
+        self.receipts = {}
         self.calls = Counter()
         self.losses = {}
         self.override = {}
@@ -316,13 +318,16 @@ class RelayDouble:
                     return 200, asdict(peer)
             return 404, {"error": "no_mailbox"}
         if action == "notes":
-            assert len(body["kept"]) <= 64
+            assert len(body["kept"]) <= 128
             for key in body["kept"]:
+                if key in self.receipts and self.receipts[key][0] == name:
+                    del self.receipts[key]
                 if key in self.notes and self.notes[key][0] == name:
                     del self.notes[key]
                 if key in self.rows and self.rows[key].sender == name and self.rows[key].expires <= self.now:
                     del self.rows[key]
-            return 200, {"notes": list(self.visible(name))[:64]}
+            receipts = [item for owner, item, expires in self.receipts.values() if owner == name and expires > self.now]
+            return 200, {"notes": list(self.visible(name))[:64], "receipts": receipts[:64]}
         if (name not in self.keys or body["key_id"] != self.keys[name].key_id
                 or (action in ("send", "pull") and not self.live(name))):
             return 409, {"error": "state_changed"}
@@ -383,6 +388,7 @@ class RelayDouble:
         assert action in ("ack", "refuse") and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:
+            assert item.keys() == {"id", "lease_token", "reason" if action == "refuse" else "receipt"}
             key = item["id"]
             row = self.rows.get(key)
             if row and row.to == name:
@@ -393,6 +399,10 @@ class RelayDouble:
                 if action == "refuse":
                     self.note(key, item["reason"])
                 else:
+                    if item["receipt"] is not None:
+                        custody.decode_field(item["receipt"], 32)
+                        receipt = dict(id=key, letter_id=row.row["letter_id"], receipt=item["receipt"])
+                        self.receipts[key] = row.sender, receipt, self.now + timedelta(days=21)
                     del self.rows[key]
             results.append(dict(id=key, status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}

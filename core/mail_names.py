@@ -110,8 +110,18 @@ def mailbox(conn: Connection, bot: str) -> dict:
     ]}
 
 
-def list_mailboxes(conn: Connection) -> list[dict]:
-    bots = [mailbox(conn, bot) for bot in _bots(conn)]
+def list_mailboxes(conn: Connection, origin: str, instance_id: str) -> list[dict]:
+    """One count across writers, excluding old pairings, local retries and settled mail."""
+    from core.mail import _now
+
+    box, letters = mail_outbox.c, mail_letters.c
+    counts = select(letters.from_bot, func.count()).select_from(mail_outbox).join(
+        mail_letters, letters.id == box.row_id).where(
+            box.backend_origin == origin, box.local_instance_id == instance_id, box.state == "accepted",
+            box.accepted_at > (_now() - timedelta(days=14)).isoformat(),
+        ).group_by(letters.from_bot)
+    sent = dict(conn.execute(counts).all())
+    bots = [dict(mailbox(conn, bot), sent_open=sent.get(bot, 0)) for bot in _bots(conn)]
     recipients = [bot["bot"] for bot in bots if bot["names"]]
     if recipients:
         c = mail_letters.c

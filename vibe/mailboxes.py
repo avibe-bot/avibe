@@ -80,7 +80,7 @@ def owner_access(engine, context, *, write=False, history=False):
             yield conn, owner_config(context)
 
 
-def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
+def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
 
@@ -90,7 +90,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
             if action == "suggest":
                 return {"name": mail_names.suggest(conn, data["bot"])}
             if action == "list":
-                bots = mail_names.list_mailboxes(conn)
+                credentials = config.remote_access.vibe_cloud.runtime_credentials()
+                if not credentials:
+                    raise mail_names.Refused("not_paired")
+                bots = mail_names.list_mailboxes(conn, *credentials[:2])
                 label = instance_label(config)
                 return dict(available=True, avibe=label, bots=bots,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
@@ -111,5 +114,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
         if not _is_sqlite_busy(exc):
             raise
         return unavailable("later") if action == "list" else ({"error": "later"}, 503)
+    if ring is not None:
+        try:
+            ring.nudge(wake=True)
+        except Exception:
+            pass  # The edit is committed; neither wake is part of its result.
     publish_mailboxes_updated()
     return result, 200

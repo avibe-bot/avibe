@@ -220,7 +220,8 @@ async def test_overturned_and_refined_failures_do_not_reappear(mailbox):
     keys = [client.queue("ses_alice", BOB, "bob", "", "letter").letter_id for _ in range(2)]
     for key in keys:
         assert client.prepare(key, BOB)
-        client.attempting(key)
+        assert client.save_seal(key, BOB, b"sealed")
+        assert client.attempting(key, b"sealed")
         client.finish(key, reason="given_up")
         assert client.status(key).reason == "not_confirmed"
     stale, = _items(handler)

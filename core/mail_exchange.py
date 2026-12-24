@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Callable
@@ -25,9 +25,9 @@ from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
 from core.mail_exchange_work import binding_tag, read_marker
-from core.mail_peer import Decision, Opened, PeerMailStore, Wait
+from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
-from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Row
+from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from storage.agent_session_rows import reserve_write_lock
@@ -56,6 +56,7 @@ class State(str, Enum):
 
 class Outcome(str, Enum):
     ACCEPTED = "accepted"
+    TAKEN = "taken"
     REFUSED = "refused"
     NO_SUCH_BOT = "no_such_bot"
     UNREADABLE = "unreadable"
@@ -98,7 +99,6 @@ class _Pause(Exception):
 _SUBMIT_WAIT = 30
 _SUBMIT_BUDGET = 95  # Shared by lock wait, registration, lookup and one send.
 _MARKER = "mail.exchange"
-_TTL = timedelta(hours=24)
 _SLOW = {State.ABSENT: 3600, State.REBIND: 900, State.OWNER: 900, State.AUTH: 600,
          State.KEYCHAIN: 300, State.CUSTODY: 120, State.UNPAIRED: 30, State.OFF: 30}
 
@@ -120,14 +120,14 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
     status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
-    if status.state in ("accepted", "waiting", "held"):
+    if status.state in ("accepted", "taken", "waiting", "held"):
         outcome = Outcome(status.state)
     elif status.state == "failed":
         try:
             outcome = Outcome.FAILED if status.reason == "address_changed" else Outcome(status.reason)
         except ValueError:
             outcome = Outcome.UNKNOWN
-        if outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED):
+        if outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED, Outcome.TAKEN):
             outcome = Outcome.UNKNOWN
     else:
         outcome = Outcome.UNKNOWN
@@ -513,7 +513,7 @@ class _Round:
                 if self.store.open_budget():
                     return  # Local capacity, keep the original lease for refill.
             else:
-                pending.rows[row.id] = Receipt(row.id, row.lease_token, result.reason)
+                pending.rows[row.id] = Receipt(row.id, row.lease_token, result.reason, result.receipt)
                 if result.arrival:
                     mail_notice.notify_arrival(self.engine, result.arrival.to_bot)
             del pending.sealed[row.id]
@@ -557,7 +557,10 @@ class _Round:
                 break
 
     def _record_note(self, note) -> None:
-        self.commit(self.store.finish, note.letter_id, reason=note.reason)
+        if isinstance(note, Returned):
+            self.commit(self.store.confirm, note.letter_id, note.receipt)
+        else:
+            self.commit(self.store.finish, note.letter_id, reason=note.reason)
 
     def _recipient(self, peer: Peer) -> custody.MailRecipient:
         return custody.MailRecipient(peer.instance_id, *peer.keys())
@@ -631,12 +634,17 @@ class _Round:
         status = self.store.status(letter_id)
         if not status or status.state != "waiting":
             return
-        deadline = datetime.fromisoformat(status.waiting_since) + _TTL
+        if mail._now() >= retry_deadline(status.queued_at, status.waiting_since):
+            self.commit(self.store.expire_waiting, letter_id)
+            status = self.store.status(letter_id)
+            if not status or status.state != "waiting":
+                return
+        deadline = retry_deadline(status.queued_at, status.waiting_since)
         dispatch = None
 
         def before_write(request_deadline: float) -> None:
             nonlocal dispatch
-            dispatch = self.commit(self.store.attempting, letter_id, waiting_since=status.waiting_since, peer=peer)
+            dispatch = self.commit(self.store.attempting, letter_id, raw, waiting_since=status.waiting_since, peer=peer)
             if dispatch is None:
                 raise _NotWaiting
             if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
@@ -649,7 +657,7 @@ class _Round:
         for attempt in range(2):
             dispatch = None
             if mail._now() >= deadline:
-                self.expire_one(letter_id)
+                self.commit(self.store.expire_waiting, letter_id)
                 return
             try:
                 # The address is resolved once, when writing. A later owner of
@@ -660,13 +668,20 @@ class _Round:
                 if content is None:
                     return
                 self.check()
-                sealed = identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=letter_id,
-                                              content=content, config=self.config)
+                if isinstance(content, Sealed):
+                    raw = content.data
+                    sealed = custody.encode_field(raw)
+                else:
+                    sealed = identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=letter_id,
+                                                  content=content, config=self.config)
+                    raw = custody.decode_field(sealed, len(sealed) * 3 // 4)
+                    if not self.commit(self.store.save_seal, letter_id, peer, raw):
+                        return
                 self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write)
                 self.commit(self.store.finish, letter_id)
                 return
             except _NotWaiting:
-                self.expire_one(letter_id)
+                self.commit(self.store.expire_waiting, letter_id)
                 return
             except RelayError as exc:
                 if dispatch and not exc.code.uncertain_after_write:
@@ -724,14 +739,9 @@ class _Round:
         if result and result.arrival:
             mail_notice.notify_arrival(self.engine, result.arrival.to_bot)
 
-    def expire_one(self, letter_id: str) -> None:
-        status = self.store.status(letter_id)
-        if status and status.state == "waiting" and mail._now() >= datetime.fromisoformat(status.waiting_since) + _TTL:
-            self.commit(self.store.finish, letter_id, reason=Outcome.GIVEN_UP.value)
-
     def expire(self) -> None:
-        for letter_id, _ in self.store.pending(limit=20):
-            self.work("expire", self.expire_one, letter_id, item=letter_id)
+        self.commit(self.store.expire_acceptances)
+        self.commit(self.store.expire_waiting)
         if not _future(self.exchange.cleanup_at):
             self.commit(self.store.expire_holds)
             self.exchange.cleanup_at = _now() + 3600

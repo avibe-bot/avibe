@@ -273,10 +273,11 @@ def test_count_and_used_are_two_bounded_indexed_reads_not_one_per_name(homes):
     try:
         assert _api(homes, "Two", "count") == {"waiting": 0}
         with engine.connect() as conn:
-            boxes = mail_names.list_mailboxes(conn)
+            boxes = mail_names.list_mailboxes(conn, "https://backend.test", "Two")
     finally:
         event.remove(engine, "before_cursor_execute", capture)
-    count, used = plans
+    count, sent, used = plans
+    assert any("SEARCH mail_outbox" in s for s in sent), sent
     assert any("SEARCH mail_friend_work" in s and "ix_mail_friend_work_due" in s for s in count), count
     assert any("SEARCH mail_letters" in s and "to_bot=" in s for s in used), used
     assert not any("SCAN mail_" in s for s in count + used)
