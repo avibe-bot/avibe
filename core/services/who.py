@@ -22,7 +22,6 @@ from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage import quota_waits
 from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id, is_partner_topic
 from storage.messages_service import normalize_transcript_text
-from storage.state_switches import quota_auto_continue_enabled
 from core.services import who_digest
 
 ROW_LIMIT = 12
@@ -1193,15 +1192,14 @@ class Roster:
             "WHERE session_id=s.id AND state='waiting') OR EXISTS (SELECT 1 FROM agent_runs WHERE session_id=s.id "
             f"AND status in ('queued','pending','running','processing') AND {_TURN_RUN})"
         )
-        if quota_auto_continue_enabled(self.conn):
-            try:
-                # Consume the cursor here: even a later row can fail the optional subquery.
-                return list(self.query(
-                    filtered + " OR EXISTS (SELECT 1 FROM message_deliveries WHERE dedupe_key='quota:' || s.id))",
-                    sender, active_since,
-                ))
-            except Exception:
-                logging.getLogger(__name__).warning("Quota wait view unavailable for peers")
+        try:
+            # Consume the cursor here: even a later row can fail the optional subquery.
+            return list(self.query(
+                filtered + " OR EXISTS (SELECT 1 FROM message_deliveries WHERE dedupe_key='quota:' || s.id))",
+                sender, active_since,
+            ))
+        except Exception:
+            logging.getLogger(__name__).warning("Quota wait view unavailable for peers")
         return self.query(filtered + ")", sender, active_since)
 
     def bot(self, bot, *, detail, all_rows, _batch: _DetailBatch | None = None):

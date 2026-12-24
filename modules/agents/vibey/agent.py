@@ -1740,7 +1740,9 @@ class VibeyAgent(BaseAgent):
             else:
                 # A reply the model chose to keep silent: the Turn's end with no reply of
                 # its own; any earlier reply in the Turn was already delivered as one.
-                await emit_output(self.controller, context, TurnEnd(output=terminal_output_for(request)))
+                output = terminal_output_for(request)
+                output = replace(output, metadata={**output.metadata, 'intentional_silence': True})
+                await emit_output(self.controller, context, TurnEnd(output=output))
             return
         if run.stop_requested and reason == "aborted":
             # The stop receipt IM shows, as for the other backends.
@@ -2688,6 +2690,9 @@ class VibeyAgent(BaseAgent):
             # A proxied hosted call shows once, as its card, when its result lands.
             return
         call = run.tool_calls.get(event.tool_call_id)
+        from core.tool_activity import private_topic_reply
+        if call and private_topic_reply(event.name, call.arguments):
+            return
         await self._emit_tool_line(run, event.name, dict(call.arguments) if call is not None else {}, call_id=event.tool_call_id)
 
     @staticmethod

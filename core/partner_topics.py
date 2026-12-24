@@ -4,12 +4,12 @@ import logging
 
 from sqlalchemy import func, select
 
-from core import topics
+from core import topics, message_answers
 from core.im_reply import Refused
 from storage import message_deliveries as deliveries, messages_service, project_access_service as access
 from storage import topic_list, workbench_sessions_service as sessions
-from storage.agent_session_rows import is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import agent_events, agent_sessions, messages
+from storage.agent_session_rows import is_bot_session, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
+from storage.models import agent_sessions, messages, message_deliveries
 
 PENDING = 'partner_topic_publications'
 
@@ -38,8 +38,13 @@ def send(engine, sid, context, payload, reader, author, language):
         raise topic_list.ListError(400, 'unsupported_content')
     text = payload.get('text') or content.get('text')
     topics._validate_text(text)
-    key = deliveries.composer_delivery_key(sid, reader, metadata.get('client_message_id'), text=text,
-                                            content=None, answer_to=None, message_kind='original', voice=False)
+    try:
+        answer = message_answers.parse(payload)
+    except (ValueError, TypeError, AttributeError):
+        raise topic_list.ListError(400, 'invalid_answer') from None
+    client_id = answer.operation_id if answer and not answer.legacy else metadata.get('client_message_id')
+    key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=None,
+        answer_to=answer.request_id if answer else None, message_kind='quick_reply' if answer else 'original', voice=False)
     with engine.begin() as conn:
         reserve_write_lock(conn)
         topic_list.require_enabled(conn)
@@ -54,26 +59,73 @@ def send(engine, sid, context, payload, reader, author, language):
         native = deliveries.native_dedupe_key('avibe', mid, scope_id=room)
         if key and (old := deliveries.get_delivery_by_dedupe(conn, deliveries.native_dedupe_key('avibe', native))):
             row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=mid)
+            if not row or row['session_id'] != sid:
+                raise Refused('message_unavailable')
             return dict(row, duplicate=True), old
+        if answer:
+            target_row = messages_service.get_message(conn, answer.request_id, session_id=sid)
+            options = (target_row or {}).get('content', {}).get('quick_replies') or []
+            if ((answer.revision and answer.revision != message_answers.revision(options)) or
+                    not messages_service.set_quick_reply_chosen(conn, sid, answer.request_id, text)):
+                raise Refused('invalid_answer')
         title = session['title'] or topics.auto_title(text)
         facts = {'_web_push_user_key': reader, 'client_message_id': metadata.get('client_message_id')}
         if record := web_push_authorization_context_record(reader, context):
             facts[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [record]
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user',
                                       text=text, author_id=author, metadata=facts, native_message_id=mid)
-        delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text)
+        invite = not session['title'] and not session['metadata'].get('title_source')
+        delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite)
         now = deliveries.turn_now_iso()
-        pending = session['metadata'].get('pending_inputs', {})
-        pending[delivery['id']] = [target, language]
+        if answer:
+            row['_answered'] = messages_service.get_message(conn, answer.request_id, session_id=sid)
+        path = '$.pending_inputs."' + delivery['id'] + '"'
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(
             title=title, last_active_at=now, updated_at=now, agent_status='running',
-            metadata_json=func.json_set(agent_sessions.c.metadata_json, '$.pending_inputs', func.json(json.dumps(pending)))))
+            metadata_json=func.json_set(agent_sessions.c.metadata_json, path, func.json(json.dumps([row['id'], language])))))
         return row, delivery
+
+
+def project_pending(conn, sid, rows):
+    # Probe only unsettled inputs, not history. Accepted inputs still owe an
+    # answer (the topic is running) but have reached the partner.
+    raw = conn.scalar(select(func.json_extract(agent_sessions.c.metadata_json, '$.pending_inputs')).where(
+        agent_sessions.c.id == sid))
+    pending = json.loads(raw or '{}')
+    if not pending:
+        return
+    c = message_deliveries.c
+    waiting = {pending[did][0] for did in conn.scalars(select(c.id).where(
+        c.id.in_(pending.keys()), c.state.not_in(('accepted', 'retired'))))}
+    for row in rows:
+        if row['id'] in waiting:
+            row['delivery_pending'] = True
+
+
+def publish_accepted(engine, mid):
+    """Clear the waiting mark for each input of a just-committed batch."""
+    from core import message_mirror
+
+    try:
+        with engine.connect() as conn:
+            meta = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == mid))
+            ids = json.loads(meta or '{}').get('merged_delivery_ids') or [mid]
+            for did in ids:
+                delivery = deliveries.get_delivery(conn, did)
+                if delivery and (sid := origin(delivery)):
+                    native = delivery['dedupe_key'].rsplit(':', 1)[-1]
+                    row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=native)
+                    if row and row['session_id'] == sid:
+                        message_mirror._publish_event('message.updated', row)
+    except Exception:
+        logging.getLogger(__name__).exception('Could not refresh accepted topic message')
 
 
 def origin(row):
     # Acceptance discards snapshot_json and may merge many inputs into one
     # message. Each Delivery keeps its own immutable room-scoped native key.
+    if not row['id'].startswith(deliveries.TOPIC_INPUT):
+        return None
     key = row.get('dedupe_key') or ''
     head, _, tail = key.partition(':avibe::channel::')
     sid, _, mid = tail.partition(':')
@@ -91,20 +143,25 @@ def addressed(rows):
     return result
 
 
-def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None):
+def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
     c = agent_sessions.c
-    topic = conn.execute(select(c.metadata_json, c.scope_id).where(c.id == sid, c.visibility == 'topic')).first()
+    topic = conn.execute(select(c.metadata_json).where(c.id == sid, c.visibility == 'topic')).first()
     if not topic:
         return None
     meta = json.loads(topic.metadata_json)
     pending = meta.get('pending_inputs', {})
-    match = [did for did in inputs if did in pending and pending[did][0] == source]
-    if not match:
+    # An explicit tool call is authorized by the permanent Bot identity,
+    # never by a pending debt. Settlement itself owns only its accepted ids.
+    agent = meta['partner_agent_id']
+    if native and (not is_bot_session(conn, source) or conn.scalar(select(c.agent_id).where(c.id == source)) != agent):
         return None
-    lang = pending[match[0]][1]
+    match = [did for did in inputs if did in pending]
+    if not native and not match:
+        return None
+    lang = pending[match[0]][1] if match else 'en'
     for did in match:
         del pending[did]
     status = 'running' if pending else 'idle'
@@ -114,9 +171,11 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         parsed = process_reply(text, include_quick_replies=True)
         error = failed or not parsed.text.strip()
         body = error_text(None if failed else 'empty_response', lang) if error else parsed.text
-        buttons = {'quick_replies': [item.text for item in parsed.buttons]} if parsed.buttons and not error else {}
-        row = messages_service.append(conn, scope_id=topic.scope_id, session_id=sid, platform='avibe', author='agent',
-            author_id=meta['partner_agent_id'], author_name=meta['partner'], message_type='error' if error else 'result',
+        options = buttons or [item.text for item in parsed.buttons]
+        buttons = {'quick_replies': options} if options and not error else {}
+        handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
+        row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
+            author_id=agent, author_name=handle, message_type='error' if error else 'result',
             text=body, content=buttons, native_message_id=native)
         changes.update(last_active_at=row['created_at'], updated_at=row['created_at'])
     conn.execute(agent_sessions.update().where(c.id == sid).values(**changes))
@@ -136,6 +195,16 @@ def reply(conn, call, sid, receipt, text, reply_to):
     return change
 
 
+def _defer(conn, change):
+    if change and PENDING in conn.info:
+        conn.info[PENDING].append(change)
+
+
+def retire(conn, row):
+    if sid := origin(row):
+        _defer(conn, _answer(conn, sid, row['session_id'], [row['id']], '', failed=True))
+
+
 def settle(conn, turn, rows):
     rooms = addressed(rows)
     if not rooms:
@@ -143,12 +212,19 @@ def settle(conn, turn, rows):
     facts = json.loads(turn['terminal_evidence_json'])
     failed = turn['terminal_outcome'] != 'completed'
     text = facts.get('result_text') or ''
-    silent = not failed and not text and conn.scalar(select(agent_events.c.id).where(
-        agent_events.c.turn_id == turn['id'], agent_events.c.event_type == 'silent_terminal').limit(1))
+    silent = not failed and not text and facts.get('intentional_silence')
+    if silent:
+        # An answer in another topic makes an omitted topic a missed answer,
+        # not a deliberate silent end. Late receipts see earlier inputs too.
+        for sid, inputs in addressed(deliveries.deliveries_for_turn(conn, turn['id'])).items():
+            pending = conn.scalar(select(func.json_extract(agent_sessions.c.metadata_json, '$.pending_inputs'))
+                                  .where(agent_sessions.c.id == sid))
+            if inputs.difference(json.loads(pending or '{}')):
+                silent = False
+                break
     for sid, inputs in rooms.items():
-        change = _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent)
-        if change and PENDING in conn.info:
-            conn.info[PENDING].append(change)
+        _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
+                             buttons=facts.get('topic_buttons')))
 
 
 def publish(engine, change):

@@ -37,13 +37,13 @@ def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, sys_pl
     assert response.status_code == 200
     expected = {"computer_use_schema": 1, "computer_use_tool_profile": "session-display-v1", "controller_id": "controller-test"}
     if sys_platform == "darwin":
-        expected["computer_use_desktop_profile"] = "mac-desktop-control-v1"
+        expected["computer_use_desktop_profile"] = "mac-desktop-control-v2"
     if sys_platform == "win32":
         expected["computer_use_windows_schema"] = windows_schema
     assert response.json() == expected
 
 
-@pytest.mark.parametrize("profile", [None, "session-display-v1", "mac-desktop-control-v1"])
+@pytest.mark.parametrize("profile", [None, "session-display-v1", "mac-desktop-control-v1", "mac-desktop-control-v2"])
 def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatch, profile) -> None:
     monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
@@ -52,7 +52,7 @@ def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatc
         return {} if profile is None else {"computer_use_desktop_profile": profile}
 
     monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
-    assert asyncio.run(ui_server._desktop_control_setting_supported()) is (profile == "mac-desktop-control-v1")
+    assert asyncio.run(ui_server._desktop_control_setting_supported()) is (profile == "mac-desktop-control-v2")
 
 
 @pytest.mark.parametrize("permission", ["accessibility", "screen_recording"])
@@ -64,7 +64,7 @@ def test_desktop_setting_availability_blocks_missing_macos_permission(
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
 
     async def capabilities():
-        return {"computer_use_desktop_profile": "mac-desktop-control-v1"}
+        return {"computer_use_desktop_profile": "mac-desktop-control-v2"}
 
     monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
     monkeypatch.setattr(
@@ -102,7 +102,7 @@ def test_desktop_setting_availability_rejects_an_older_ready_snapshot(
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
 
     async def capabilities():
-        return {"computer_use_desktop_profile": "mac-desktop-control-v1"}
+        return {"computer_use_desktop_profile": "mac-desktop-control-v2"}
 
     monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
     state = (
@@ -140,7 +140,7 @@ def test_desktop_setting_availability_explains_computer_use_state(
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
 
     async def capabilities():
-        return {"computer_use_desktop_profile": "mac-desktop-control-v1"}
+        return {"computer_use_desktop_profile": "mac-desktop-control-v2"}
 
     monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
     monkeypatch.setattr(

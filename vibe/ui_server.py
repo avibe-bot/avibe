@@ -158,6 +158,7 @@ from vibe import (
     ui_asset_archive,
     ui_static_compression,
 )
+from storage.project_access_service import can_read_partner_topic
 from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 
@@ -2823,6 +2824,8 @@ async def reject_disabled_model_hub_api():
 
     from config.v2_config import is_model_hub_enabled
 
+    if request.method == "GET" and request.path == "/api/models/bots":
+        return None  # The roster still reports why there is no supply. Normal authorization follows.
     if request.path.startswith("/api/models/") and not is_model_hub_enabled():
         # The lazy service import can be cold on the first disabled request.
         return await asyncio.to_thread(_disabled_model_hub_response)
@@ -3507,10 +3510,16 @@ def enforce_project_role_capabilities():
     from storage import project_access_service
     from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
-    if resource and resource[0] == "session" and is_partner_topic(resource[1]):
+    if resource and resource[0] in {"session", "show_page"} and is_partner_topic(resource[1]):
         with _projects_engine().connect() as conn:
             if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
+                if request.method == 'POST' and request.path.endswith('/messages'):
+                    return jsonify({'code': 'not_found'}), 404
                 return jsonify({"ok": False, "error": "not_found"}), 404
+        if resource[0] == "show_page":
+            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
+        if _is_cli_session_activity_request():
+            return None
         # Only the partner receives the input; the topic itself never runs.
         suffix = request.path.split("/", 4)
         if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
@@ -12629,6 +12638,8 @@ def sessions_create():
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    if 'partner' in payload and payload.get('project_id') is not None and not isinstance(payload['project_id'], str):
+        return jsonify({'code': 'invalid_project'}), 400
     project_id = (payload.get("project_id") or "").strip()
     agent_backend = (payload.get("agent_backend") or "").strip()
     agent_id = payload.get("agent_id")
@@ -13252,6 +13263,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
             unread_summary = messages_service.session_unread_summary(
                 conn,
                 session_id,
+                topics=can_read_partner_topic(conn, authorization_context),
                 platform="avibe",
                 scope_ids=accessible_scope_ids,
                 include_visible_bots=bool(authorization_context and authorization_context.can_read_instance),
@@ -13273,6 +13285,9 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         )
         from storage import message_deliveries
 
+        if is_partner_topic(session_id):
+            from core.partner_topics import project_pending
+            project_pending(conn, session_id, messages_result['messages'])
         queued = (
             _web_conversation_queue(conn, session_id, authorization_context)
             if can_chat
@@ -13574,7 +13589,7 @@ def _publish_session_update_activity(
 
     previous_scope_id = previous_session.get("scope_id")
     current_scope_id = session.get("scope_id")
-    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") == "foreground":
+    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") in {"foreground", "topic"}:
         from storage import project_access_service as access, topic_list_setting
 
         if topic_list_setting.events_enabled(_projects_engine()) and all(
@@ -13809,7 +13824,6 @@ async def sessions_update(session_id: str):
 async def _wake_quota_after_selection(session_id: str) -> None:
     """An update is a hint, not admission. A missed hint is covered by the delivery scan."""
     from storage.quota_continuations import pending
-    from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
     def parked_id():
@@ -13819,8 +13833,6 @@ async def _wake_quota_after_selection(session_id: str) -> None:
 
     try:
         engine = _projects_engine()
-        if not quota_auto_continue_enabled(engine):
-            return
         if delivery_id := await asyncio.to_thread(parked_id):
             await internal_client.dispatch_async({"session_id": session_id, "user_message_id": delivery_id}, timeout=1)
     except Exception:
@@ -13845,7 +13857,8 @@ async def sessions_cli_activity(session_id: str):
         broker.publish("queue.updated", {"session_id": session_id})
         return jsonify({"ok": True})
 
-    await _wake_quota_after_selection(session_id)
+    if not is_partner_topic(session_id):
+        await _wake_quota_after_selection(session_id)
     previous_session = None
     if "previous_scope_id" in payload and "previous_visibility" in payload:
         previous_session = {
@@ -14206,6 +14219,9 @@ def sessions_messages_list(session_id: str):
             authorization_context=authorization_context,
             tail=tail,
         )
+        if is_partner_topic(session_id):
+            from core.partner_topics import project_pending
+            project_pending(conn, session_id, result['messages'])
         if tail and not any(
             (after_id, before_id, around_id, around_native_id, around_turn_id, around_run_id)
         ):
@@ -15141,15 +15157,20 @@ async def sessions_messages_create(session_id: str):
             return jsonify({'code': exc.code}), exc.status
         except (Refused, LookupError) as exc:
             return jsonify({'code': str(exc)}), 409
-        if not row.get('duplicate'):
+        if delivery['state'] not in ('accepted', 'retired'):
+            row['delivery_pending'] = True
+        if not row.pop('duplicate', False):
+            if answered := row.pop('_answered', None):
+                broker.publish('message.updated', answered)
             broker.publish('message.new', row)
             broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
             broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+        if delivery['state'] in ('queued', 'reserved'):
             try:
                 await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
             except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
                 return jsonify({**row, 'dispatch_error': 'dispatch_pending'}), 503
-        return jsonify({**row, 'delivery_id': delivery['id'], 'delivery_state': 'accepted'}), 200
+        return jsonify({**row, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']}), 200
     retry_for = payload.get("retry_for")
     # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
@@ -15495,7 +15516,7 @@ async def sessions_messages_create(session_id: str):
                     language=retry_language,
                     allow_retained_input=allow_retained_input,
                 )
-                # Only the live, flag-gated Retry lookup can supply this owner.
+                # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
             else:
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
@@ -15879,19 +15900,14 @@ async def sessions_reset(session_id: str):
 @app.route("/api/sessions/<session_id>/quota-continuations/<delivery_id>/cancel", methods=["POST"])
 async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
     """Same Session-control authorization as Stop, but never interrupt a running Turn."""
-    from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
-    if not await asyncio.to_thread(lambda: quota_auto_continue_enabled(_projects_engine())):
-        return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
     try:
         result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
     except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
         return jsonify({"ok": False, "code": "internal_unavailable"}), 503
     if result.get("ok"):
         return jsonify(result), 200
-    if result.get("code") == "quota_auto_continue_disabled":
-        return jsonify(result), 404
     if result.get("code") == "stale_quota_continuation":
         return jsonify(result), 409
     return jsonify({"ok": False, "code": "internal_unavailable"}), 503
@@ -15909,15 +15925,10 @@ async def sessions_cancel(session_id: str):
 
     from vibe import internal_client
 
-    from storage.state_switches import quota_auto_continue_enabled
-
     logger.info("Workbench Stop requested for session=%s", session_id)
 
     try:
-        if await asyncio.to_thread(quota_auto_continue_enabled, _projects_engine()):
-            result = await internal_client.cancel_dispatch(session_id, person_stop=True)
-        else:
-            result = await internal_client.cancel_dispatch(session_id)
+        result = await internal_client.cancel_dispatch(session_id, person_stop=True)
     except internal_client.InternalServerUnavailable as exc:
         return jsonify({"ok": False, "code": "internal_unavailable", "detail": str(exc)}), 503
     status = result.get("status_code", 500)
@@ -15976,6 +15987,7 @@ def sessions_mark_read(session_id: str):
             if not has_unread:
                 unread_counts, unread_by_session = messages_service.unread_summary(
                     conn,
+                    topics=can_read_partner_topic(conn, authorization_context),
                     platform="avibe",
                     scope_ids=accessible_scope_ids,
                     include_visible_bots=authorization_context.can_read_instance,
@@ -15994,6 +16006,7 @@ def sessions_mark_read(session_id: str):
             # includes other platforms and non-badge agent messages).
             before_target = messages_service.unread_counts_by_session(
                 conn, platform="avibe", scope_ids=accessible_scope_ids,
+                topics=can_read_partner_topic(conn, authorization_context),
                 hidden_session_ids=hidden_session_ids, only_session=session_id,
                 include_visible_bots=authorization_context.can_read_instance,
             )
@@ -16015,6 +16028,7 @@ def sessions_mark_read(session_id: str):
             conn.exec_driver_sql("BEGIN")
             unread_counts, unread_by_session = messages_service.unread_summary(
                 conn,
+                topics=can_read_partner_topic(conn, authorization_context),
                 platform="avibe",
                 scope_ids=accessible_scope_ids,
                 include_visible_bots=authorization_context.can_read_instance,
@@ -16127,7 +16141,7 @@ def _queue_item_for_context(conn, session_id, row, context) -> bool:
     from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
     from storage import message_deliveries
 
-    if not row or row.get("session_id") != session_id:
+    if not row or row.get("session_id") != session_id or row['id'].startswith(message_deliveries.TOPIC_INPUT):
         return False
     if context is None or context.is_instance_owner or not is_bot_session(conn, session_id):
         return True
@@ -16386,8 +16400,12 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
+    if data and event_type in _BOT_MESSAGE_EVENTS:
+        from storage.message_deliveries import TOPIC_INPUT
+        if str(data.get('id') or '').startswith(TOPIC_INPUT):
+            return False
     if is_partner_topic(session_id):
-        return event_type in {'session.activity', 'session.status', 'message.new', 'inbox.session.updated',
+        return event_type in {'session.activity', 'session.status', 'message.new', 'message.updated', 'inbox.session.updated',
                               'inbox.unread.changed'} and _partner_topic_event_allowed(context)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
@@ -16646,6 +16664,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         hidden_session_ids = _hidden_bot_session_ids(conn, context)
         unread_counts, unread_by_session = messages_service.unread_summary(
             conn,
+            topics=can_read_partner_topic(conn, context),
             platform="avibe",
             scope_ids=scope_ids,
             include_visible_bots=context is None or context.can_read_instance,
@@ -16659,7 +16678,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 
         if topic_list_setting.events_enabled(engine):
             try:
-                data["unread_projects"] = topic_list.unread_places(conn, unread_by_session)
+                data["unread_projects"] = topic_list.unread_places(conn, unread_by_session, context=context)
             except Exception:
                 logger.debug("Topic unread projection unavailable", exc_info=True)
         current_badge_total = notification_badge_total(
@@ -16682,7 +16701,6 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
-@track_read_op("ui_sse_enrichment")
 def _partner_topic_event_allowed(context):
     from storage import project_access_service
 
@@ -16690,6 +16708,7 @@ def _partner_topic_event_allowed(context):
         return project_access_service.can_read_partner_topic(conn, context)
 
 
+@track_read_op("ui_sse_enrichment")
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.

@@ -220,11 +220,11 @@ def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answ
     return row if context.can_manage_instance or access.can_read_project(conn, context, row.native_id) else None
 
 
-def unread_places(conn: Connection, counts: dict) -> dict:
+def unread_places(conn: Connection, counts: dict, *, context=None) -> dict:
     """Input is the recipient's Inbox map, on this same read snapshot."""
     if not counts:
         return {}
-    query = _live_placement().where(agent_sessions.c.id.in_(counts.keys()), sessions._not_bot_session(conn))
+    query = _live_placement(context).where(agent_sessions.c.id.in_(counts.keys()), sessions._not_bot_session(conn))
     return {r.id: r.native_id for r in conn.execute(query) if access.project_id_from_scope_id(r.scope_id) == r.native_id}
 
 

@@ -14,10 +14,10 @@ from sqlalchemy.engine import Connection, Engine
 from core.agent_input import format_harness_time
 from core.input_admission import HarnessFact
 from storage import message_deliveries as store
+from storage.optional_step import StepFailed, optional_step
 from storage.agent_session_rows import reserve_write_lock
 from storage.context_boundary import latest as latest_return
 from storage.models import session_turns, state_meta
-from storage.state_switches import quota_auto_continue_enabled
 
 Row = dict[str, Any]
 
@@ -73,8 +73,8 @@ def record(conn: Connection, turn: Row) -> None:
 
 
 def _source(conn: Connection, sid: str, pending: Row) -> Row | None:
-    # T2/T3 may run with projection disabled. Neither the same Session nor
-    # the same backend proves that the stopped Turn still ends its history.
+    # Neither the same Session nor the same backend proves that the stopped
+    # Turn still ends its history after recovery.
     # Exclude later accepted work, not no-writes or the current starting Turn.
     if (pending.get("branch") != _branch(conn, sid)
             or conn.scalar(_LAST_ACCEPTED.where(session_turns.c.session_id == sid)) != pending["turn_id"]):
@@ -93,15 +93,15 @@ def finish_vibey(engine: Engine, session_id: str, *, starting: bool) -> None:
     from storage.agent_transcript import append_stop_fact
 
     with engine.connect() as conn:
-        if not quota_auto_continue_enabled(conn) or _pending(conn, session_id).get("backend") != "vibey":
+        if _pending(conn, session_id).get("backend") != "vibey":
             return
     with engine.begin() as conn:
         reserve_write_lock(conn)
         pending = _pending(conn, session_id)
-        if not quota_auto_continue_enabled(conn) or pending.get("backend") != "vibey":
+        if pending.get("backend") != "vibey":
             return
         try:
-            with conn.begin_nested():
+            with optional_step(conn):
                 turn = _source(conn, session_id, pending)
                 if turn and not append_stop_fact(conn, turn, fact(turn["terminal_at"]).model_text, tools_settled=True):
                     # Startup T2 can precede steer reconciliation. Retry at the
@@ -109,7 +109,7 @@ def finish_vibey(engine: Engine, session_id: str, *, starting: bool) -> None:
                     if not starting:
                         return
                     logging.getLogger(__name__).warning("Stop context still outstanding for Turn=%s", turn["id"])
-        except Exception:
+        except StepFailed:
             logging.getLogger(__name__).warning("Could not project pending Stop for Session=%s", session_id)
         clear(conn, session_id)
 
@@ -117,13 +117,13 @@ def finish_vibey(engine: Engine, session_id: str, *, starting: bool) -> None:
 def native_context(engine: Engine, session_id: str, turn_id: str, backend: str) -> str | None:
     """Bind the prefix to this exact start. A no-write can bind it again; an unknown write cannot."""
     with engine.connect() as conn:
-        if not quota_auto_continue_enabled(conn) or _pending(conn, session_id).get("backend") != backend:
+        if _pending(conn, session_id).get("backend") != backend:
             return None
     with engine.begin() as conn:
         reserve_write_lock(conn)
         pending = _pending(conn, session_id)
         successor = store.get_turn(conn, turn_id)
-        if (not quota_auto_continue_enabled(conn) or not successor or successor["state"] != "starting"
+        if (not successor or successor["state"] != "starting"
                 or successor["session_id"] != session_id
                 or successor["backend"] != backend or pending.get("backend") != backend):
             return None
@@ -145,10 +145,9 @@ def native_context(engine: Engine, session_id: str, turn_id: str, backend: str) 
 
 def accepted(conn: Connection, turn: Row) -> None:
     try:
-        pending = _pending(conn, turn["session_id"])
-        if pending.get("successor") == turn["id"] and pending.get("attempt") == turn["start_attempt_id"]:
-            # Isolate the optional delete, not the authoritative native receipt.
-            with conn.begin_nested():
+        with optional_step(conn):
+            pending = _pending(conn, turn["session_id"])
+            if pending.get("successor") == turn["id"] and pending.get("attempt") == turn["start_attempt_id"]:
                 clear(conn, turn["session_id"])
-    except Exception:
+    except StepFailed:
         logging.getLogger(__name__).warning("Could not clear Stop context for Turn=%s", turn["id"])

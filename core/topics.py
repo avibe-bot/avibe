@@ -140,14 +140,18 @@ def record_bot_reply(conn: Connection, topic_id: str, receipt: dict, *, receipt_
                    bot=json.loads(topic.bot_handles_json)[0], receipt_key=receipt_key, reply_to=reply_to)
 
 
-def admit_owner_input(conn, sid, topic_id, room, title, message_id, text):
+def admit_owner_input(conn, sid, topic_id, room, title, message_id, text, *, invite_title=False):
     m = messages.c
     floor = conn.scalar(select(func.max(m.context_seq)).where(m.session_id == sid, m.context_seq.is_not(None)))
     origin = {"platform": "avibe", "room": room, "channel_id": topic_id, "message_id": message_id,
               "topic": im_name(title) or "New topic", "context_floor": floor or 0,
               "sender_id": "owner", "sender_name": "Owner", "role": "admin", "is_reply": False, "body_chars": len(text)}
+    if invite_title:
+        origin['invite_title'] = True
     native_id = deliveries.native_dedupe_key("avibe", message_id, scope_id=room)
-    return admit_room_input(conn, sid, origin, native_id, text, deliveries.new_delivery_id(), owner_topic=True).delivery
+    from storage.agent_session_rows import is_partner_topic
+    prefix = deliveries.TOPIC_INPUT if is_partner_topic(topic_id) else ''
+    return admit_room_input(conn, sid, origin, native_id, text, prefix + deliveries.new_delivery_id(), owner_topic=True).delivery
 
 
 def _post(conn: Connection, topic, text: str, now: str) -> dict:

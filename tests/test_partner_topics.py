@@ -65,7 +65,7 @@ def test_page_cannot_start_retry_continue_steer_or_fork(topic, management_http, 
     monkeypatch.setattr(internal_client, "send_now", unexpected)
     sid, _ = topic
     owner = management_http("owner")
-    for action, payload in [("messages", {"text": "start"}), ("messages", {"retry_for": "notice"}),
+    for action, payload in [("messages", {"retry_for": "notice"}),
                             ("messages", {"retry_for": "notice", "continue_on_backend": "vibey"}),
                             ("queue/delivery/send-now", {}), ("fork", {})]:
         response = owner("POST", f"/api/sessions/{sid}/{action}", payload=payload)
@@ -75,6 +75,8 @@ def test_page_cannot_start_retry_continue_steer_or_fork(topic, management_http, 
 
 
 def test_agent_run_task_watch_and_callback_cannot_resolve_a_pin(topic):
+    from vibe import cli
+
     sid, _ = topic
     with get_cached_sqlite_engine().connect() as conn:
         # Both the service and CLI read-only resolver, plus callback admission
@@ -85,6 +87,7 @@ def test_agent_run_task_watch_and_callback_cannot_resolve_a_pin(topic):
             with pytest.raises(UnresolvableSessionTarget) as caught:
                 resolve()
             assert caught.value.reason == "topic_not_runnable"
+            assert cli._task_error_payload(caught.value)["code"] == "topic_not_runnable"
         _assert_inert(conn, sid)
 
 
@@ -102,7 +105,7 @@ def test_no_fork_restore_mention_or_digest_side_question(topic):
         assert sid not in resolve_mentions_in_conn(conn, session_ids=[sid], authorization_context=owner).sessions
     digests = Digests(db, None)
     result = asyncio.run(digests.refresh(sid, None, False, authority=owner))
-    assert result["code"] == "topic_not_runnable" and not digests.tasks
+    assert result["code"] == "topic_not_runnable" and result["message"] and not digests.tasks
 
 
 def test_no_binding_even_from_an_im_target_cache(topic):
@@ -113,11 +116,73 @@ def test_no_binding_even_from_an_im_target_cache(topic):
     with pytest.raises(ValueError, match="topic_not_runnable"):
         service.bind_agent_session_by_id(session_id=sid, native_session_id="native")
     with pytest.raises(ValueError, match="topic_not_runnable"):
+        service.replace_agent_session_native(session_id=sid, expected_native_session_id="null",
+                                             replacement_native_session_id="native")
+    with pytest.raises(ValueError, match="topic_not_runnable"):
         service.bind_agent_session(scope_key="slack::channel::C1", agent_name="vibey", session_anchor=sid,
                                    native_session_id="native")
     for raw in ({"agent_session_id": sid}, {"agent_run_target": {"agent_session_id": sid, "source": "human"}}):
         with pytest.raises(ValueError, match="topic_not_runnable"):
             agent_run_target.resolve_agent_run_target(SimpleNamespace(platform_specific=raw), controller=None)
+
+
+def test_cli_refresh_prints_the_refusal(topic, capsys, monkeypatch):
+    from vibe import cli, internal_client
+
+    async def refresh(data):
+        return await Digests(get_cached_sqlite_engine(), None).refresh(
+            data["session_id"], None, False, authority=instance_owner_context())
+
+    monkeypatch.setattr(internal_client, "session_digest", refresh)
+    args = SimpleNamespace(who_command="refresh", session_id=topic[0], wait=False, json=False)
+    assert cli.cmd_who(args) == 1
+    assert capsys.readouterr().out.strip() == "topic_not_runnable"
+
+
+def test_no_show_page_or_rewrite_even_for_owner(topic, management_http):
+    from core.show_pages import ShowPageError, ShowPageStore
+    from storage import context_rewrite
+
+    sid, _ = topic
+    pages = ShowPageStore()
+    try:
+        with pytest.raises(ShowPageError, match="topic_not_runnable"):
+            pages.ensure_active(sid, user_context=instance_owner_context())
+    finally:
+        pages.close()
+    with get_cached_sqlite_engine().connect() as conn:
+        with pytest.raises(restore_points.PointError, match="topic_not_runnable"):
+            context_rewrite.head(conn, sid)
+    response = management_http("owner")("POST", f"/api/show-pages/{sid}/ensure", payload={})
+    assert (response.status_code, response.get_json()["code"]) == (409, "topic_not_runnable")
+    assert management_http("member")("POST", f"/api/show-pages/{sid}/ensure", payload={}).status_code == 404
+
+
+def test_cli_move_emits_placement_not_a_message(topic, monkeypatch):
+    from vibe import ui_server
+    from vibe.sse_broker import broker
+
+    sid, pid = topic
+    events = []
+    monkeypatch.setattr(broker, "publish", lambda kind, data: events.append(data))
+    db = get_cached_sqlite_engine()
+    topic_list_setting.subscribe(db)
+    with db.begin() as conn:
+        previous = sessions.get_session(conn, sid)
+        moved = sessions.update_session(conn, sid, scope_id=None)
+    ui_server._publish_session_update_activity(broker, session_id=sid, session=moved, previous_session=previous)
+    assert [event["event"] for event in events] == ["updated", "moved"]
+    assert events[-1]["previous_project_id"] == pid and events[-1]["project_id"] is None
+
+
+def test_topic_media_does_not_inherit_project_access(topic, monkeypatch):
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext
+
+    with get_cached_sqlite_engine().connect() as conn:
+        for role in ("owner", "member", "viewer"):
+            monkeypatch.setattr(ui_server, "g", SimpleNamespace(authorization_context=AuthorizationContext(instance_role=role)))
+            assert ui_server._request_can_read_media_row(conn, "token", {"session_id": topic[0]}) == (role == "owner")
 
 
 def test_no_work_for_maintenance_or_restart_to_recover_even_if_admission_is_bypassed(topic):
@@ -172,13 +237,18 @@ def test_definitions_cannot_pin_topic_even_for_a_callback(topic, kind):
                                                                       expect=None, definition_type=kind)
 
 
-def test_title_and_events_follow_the_bound_agent_not_a_reused_name(topic, partner, management_http):
+def test_title_and_events_follow_the_bound_agent_not_a_reused_name(topic, partner, management_http, monkeypatch):
+    from unittest.mock import AsyncMock
+    from vibe import internal_client
+
+    monkeypatch.setattr(internal_client, "turn_state", AsyncMock(return_value={"body": {}}))
     sid, _ = topic
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql("UPDATE agents SET metadata_json=json_set(metadata_json,'$.bot.handle','renamed') WHERE id=?",
                              (partner[0].agent.id,))
     owner = management_http("owner")
     assert owner("GET", f"/api/topic-list/row/{sid}").get_json()["row"]["partner"] == "renamed"
+    assert owner("GET", f"/api/sessions/{sid}/bootstrap").get_json()["session"]["partner"] == "renamed"
     assert _event(sid, event="updated")["partner"] == "renamed"
     with get_cached_sqlite_engine().connect() as conn:
         assert who.Roster(conn, None, datetime.now(timezone.utc)).snapshot(session_id=sid)["session"]["partner"] == "renamed"
@@ -232,7 +302,7 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert row["partner"] == "research" and row["agent_name"] is row["agent_display_name"] is None
     assert row["sentence"]["text"] == "Independent answer" and row["sentence"]["message_id"] == answer
     assert row["sorted_at"] == row["last_active_at"]
-    assert row["capabilities"] == {"can_chat": False, "can_edit": True, "can_move": True}
+    assert row["capabilities"] == {"can_chat": True, "can_edit": True, "can_move": True}
     assert frame["projects"][0]["total"] == 1
     assert owner("GET", f"{url}/page?place={pid}").get_json()["rows"] == [row]
     assert owner("GET", f"{url}/row/{sid}").get_json() == {"row": row}
@@ -292,22 +362,22 @@ def test_shared_project_grants_no_title_message_total_or_event(topic, management
             sessions.get_session(conn, sid)
 
 
-def test_no_inbox_unread_badge_or_push_even_for_owner(topic, management_http):
+def test_owner_inbox_unread_badge_and_push(topic, management_http):
     from core.web_push_notifications import _badge_count_for_user_key, _owners_hidden_from_session
     from storage import messages_service
 
     sid, pid = topic
     with get_cached_sqlite_engine().begin() as conn:
         _answer(conn, sid)
-        assert sid not in messages_service.unread_counts_by_session(conn, platform="avibe")
+        assert sid in messages_service.unread_counts_by_session(conn, platform="avibe", topics=True)
         contexts = {"self": instance_owner_context()}
-        assert _owners_hidden_from_session(conn, session_id=sid, user_keys=["self"], contexts=contexts) == ["self"]
-        assert _badge_count_for_user_key(conn, user_key="self", contexts=contexts, preferences={}) == 0
+        assert _owners_hidden_from_session(conn, session_id=sid, user_keys=["self"], contexts=contexts) == []
+        assert _badge_count_for_user_key(conn, user_key="self", contexts=contexts, preferences={}) == 1
     owner = management_http("owner")
-    assert sid not in owner("GET", "/api/inbox").text
-    assert _event(sid, kind="inbox.session.updated") is None
+    assert sid in owner("GET", "/api/inbox").text
+    assert _event(sid, kind="inbox.session.updated") is not None
     frame = owner("GET", f"/api/topic-list?open={pid}:5").get_json()
-    assert frame["projects"][0]["unread"] == frame["open"][pid]["rows"][0]["unread"] == 0
+    assert frame["projects"][0]["unread"] == frame["open"][pid]["rows"][0]["unread"] == 1
 
 
 def test_off_answers_are_identical_with_topics_and_without_them(partner, management_http, tmp_path):

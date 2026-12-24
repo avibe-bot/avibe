@@ -326,6 +326,11 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     2026-11-18); ``--no-reply`` replaces that hint with an explicit receipt
     suppression marker. The sender-Session prefix rule still suppresses the hint.
     """
+    im = spec.get('im_origin')
+    if isinstance(im, Mapping) and im.get('invite_title'):
+        from storage.agent_session_rows import is_partner_topic
+        if im.get('platform') == 'avibe' and is_partner_topic(sid := im.get('channel_id')):
+            return f"Once the subject is clear, title this topic: vibe session update --session-id {sid} --title 'short title' --if-untitled"
     if _token(spec.get("task_trigger_kind")) != "agent_run":
         return ""
     source_kind = _token(spec.get("source_kind"))

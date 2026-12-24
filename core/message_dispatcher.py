@@ -88,7 +88,6 @@ from storage.background import (
     normalize_run_status,
 )
 from storage.session_delegations import turn_took_person_input
-from storage.state_switches import quota_auto_continue_enabled
 from vibe.i18n import t as i18n_t
 from vibe.message_types import TRANSCRIPT_COPY_KEY
 
@@ -430,6 +429,7 @@ class ConsolidatedMessageDispatcher:
 
     def __init__(self, controller):
         self.controller = controller
+        self._topic_privacy = OrderedDict()
         self._consolidated_message_ids: dict[str, str] = {}
         self._consolidated_message_buffers: dict[str, str] = {}
         self._consolidated_message_locks: dict[str, asyncio.Lock] = {}
@@ -3073,6 +3073,27 @@ class ConsolidatedMessageDispatcher:
         while len(self._harness_prompt_echo_order) > HARNESS_PROMPT_ECHO_MEMORY:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
+    def _topic_private(self, context, output):
+        from storage import message_deliveries as deliveries
+        from storage.db import get_cached_sqlite_engine
+
+        spec = context.platform_specific or {}
+        if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
+            return False
+        # The committed response is already classified in its writer. Otherwise
+        # use one indexed Turn probe, invalidated by any accepted steer.
+        if output.persisted_row_id and output.persisted_row_id.startswith(deliveries.TOPIC_INPUT):
+            return True
+        tid = spec.get('turn_token')
+        if not tid:
+            return True
+        if tid not in self._topic_privacy:
+            with get_cached_sqlite_engine().connect() as conn:
+                self._topic_privacy[tid] = deliveries.topic_only(conn, tid)
+            if len(self._topic_privacy) > 256:
+                self._topic_privacy.popitem(last=False)
+        return self._topic_privacy[tid]
+
     async def emit_agent_message(
         self,
         context: MessageContext,
@@ -3172,6 +3193,10 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
+        topic_private = self._topic_private(context, output_semantics)
+        if topic_private and not mutates_turn_lifecycle:
+            return None
+
         # A native backend can finish with a visible error result (e.g. Vibey's
         # refused final row) rather than a separate backend_failure notice. It
         # has the same owner: preserve the diagnosis and settle, but do not send
@@ -3248,8 +3273,7 @@ class ConsolidatedMessageDispatcher:
                 # A quota cut can follow output. Keep Hub facts private to the
                 # terminal writer, independent of unprocessed-input recovery.
                 try:
-                    engine = getattr(getattr(self.controller, "session_turns", None), "_sqlite_engine", None)
-                    if registry is not None and callable(engine) and quota_auto_continue_enabled(engine()):
+                    if registry is not None:
                         cut = registry.quota_cut_facts(turn_id, backend=backend)
                         if cut is not None and cut.cause == "quota_exhausted":
                             from core.backend_failure import _controller_language
@@ -3257,6 +3281,7 @@ class ConsolidatedMessageDispatcher:
                             quota_evidence["quota_cut"] = {
                                 **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
                                 "notice_language": _controller_language(self.controller),
+                                **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
                             }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
@@ -3298,6 +3323,12 @@ class ConsolidatedMessageDispatcher:
             # finalized, and an internal token must never be what a later steer
             # reads back as the turn's result.
             terminal_body = materialize_citations(terminal_body, citations)
+            if output_semantics.metadata.get('intentional_silence') or (
+                raw_text.strip() and not strip_silent_blocks(raw_text).strip()
+            ):
+                quota_evidence['intentional_silence'] = True
+            if enhanced and enhanced.buttons:
+                quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
             if manager is not None:
                 manager.on_terminal_result(
@@ -3318,6 +3349,9 @@ class ConsolidatedMessageDispatcher:
                         "output_provenance": output_semantics.provenance(context),
                     },
                 )
+        if topic_private:
+            # Terminal evidence above belongs to the Turn, not the chat.
+            enhanced, text, raw_text, level, result_footer = None, '', '', 'silent', None
         # How an output with content is shown is decided once, by the presentation
         # policy (``core.presentation``); every branch below executes that decision,
         # and a decision outside what they can execute is refused rather than half-run.
@@ -3797,6 +3831,26 @@ class ConsolidatedMessageDispatcher:
             # sidecar to the body it finalizes.
             notify_text = materialize_citations(text, citations)
             im_notify_text = await self._resolve_im_mentions(target_context, notify_text)
+            stage = False
+            if ((not persists_without_delivery or decision.web_push)
+                    and (output_metadata or {}).get("event") == "backend_failure"):
+                spec = context.platform_specific or {}
+                registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
+                try:
+                    if registry and spec.get("turn_token"):
+                        cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
+                        stage = cut is not None and cut.cause == "quota_exhausted"
+                except Exception:
+                    logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
+            if stage and not persists_without_delivery:
+                # Pending is not a transport receipt. Leave delivery evidence
+                # empty; only the terminal hand-over may call the room told.
+                pending = await persist_agent_message(
+                    target_context, "notify", im_notify_text, metadata=output_metadata,
+                    presentation=decision, stage_quota=True,
+                )
+                if pending and pending.get("quota_staged"):
+                    return None
             try:
                 message_id = await im_client.send_message(
                     target_context, im_notify_text, parse_mode=parse_mode
@@ -3824,6 +3878,7 @@ class ConsolidatedMessageDispatcher:
                     error_sink=persist_errors,
                     citations=citations,
                     presentation=decision,
+                    **({"stage_quota": True} if stage and persists_without_delivery else {}),
                 )
                 if delivery is not None:
                     delivery.persisted_row = persisted_notify
@@ -3832,6 +3887,8 @@ class ConsolidatedMessageDispatcher:
                             "Web notification returned without a persisted receipt"
                         )
                         delivery.error_stage = STAGE_PERSIST
+                if persisted_notify and persisted_notify.get("quota_staged"):
+                    return message_id
             # Keep the original stream identity independent of the receipt.
             try:
                 await _stream_chunk(

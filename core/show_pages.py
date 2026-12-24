@@ -1437,6 +1437,10 @@ class ShowPageStore:
         is returned untouched (archive already took it offline).
         """
         session_id = validate_session_id(session_id)
+        from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
+
+        if is_partner_topic(session_id):
+            raise ShowPageError(TOPIC_NOT_RUNNABLE, code=TOPIC_NOT_RUNNABLE)
         context = _resolve_resource_access_context(user_context)
         ownership = self._resolve_instance_ownership()
         now = _utc_now_iso()

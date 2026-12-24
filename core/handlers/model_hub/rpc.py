@@ -243,6 +243,8 @@ async def dispatch_model_hub_rpc(
         return await service.clear_source_evidence(payload.get("source_id"), payload.get("target"))
     if operation == "get_agent_chain":
         return service.agent_chain(payload.get("backend"), payload.get("model_id"))
+    if operation == "get_bot_supply":
+        return await service.bot_supply()
     if operation == "get_agent_chains":
         return service.agent_chains(payload.get("backend"))
     if operation == "get_opencode_public_models":

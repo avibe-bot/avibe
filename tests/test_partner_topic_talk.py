@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 from sqlalchemy import select
 
-from core.agent_core.ai.provider import Done
+from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import ToolCallBlock
 from core.agent_input import harness_source
 from core.im_reply import has_bound_room
@@ -89,7 +89,8 @@ def end(engine, tid, outcome='completed', text='final'):
 
 
 @pytest.mark.asyncio
-async def test_scripted_reply_lands_only_once_and_only_in_owner_inbox(talk, partner, management_http, tmp_path,
+@pytest.mark.parametrize('failure', [False, True])
+async def test_scripted_reply_lands_only_once_and_only_in_owner_inbox(talk, partner, management_http, tmp_path, failure,
                                                                     published, monkeypatch):
     engine, owner, wakes = talk
     bot, bots = partner
@@ -99,14 +100,18 @@ async def test_scripted_reply_lands_only_once_and_only_in_owner_inbox(talk, part
     question = send(owner, sid)
     assert send(owner, sid)['id'] == question['id']
     assert status(owner, sid) == 'running'
-    delivery, = wakes
+    assert "pending_inputs" not in owner("GET", f"/api/sessions/{sid}").text
+    delivery, duplicate = wakes
+    assert duplicate == delivery
+    wakes.pop()
     assert delivery['session_id'] == bot.session_id and delivery['priority'] == 'p1'
     spec = store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific']
     room = 'avibe::channel::' + sid
     assert f'IM avibe room={room} topic="A question" audience=owner-only' in harness_source(spec)
     tid = start(engine, wakes)
     call = ToolCallBlock('post', 'reply', {'room': room, 'text': 'Here it is.'})
-    scripts = [[Done(assistant('', calls=(call,)))], [Done(assistant('<silent>sent</silent>'))]]
+    finish = ProviderError('invalid_request', 'private provider failure', False) if failure else Done(assistant('<silent>sent</silent>'))
+    scripts = [[Done(assistant('Private narration before looking at the question. ' * 10, calls=(call,)))], [finish]]
     h = _Harness(engine, tmp_path, 'avibe', scripts, session_id=bot.session_id)
     h.controller.vibe_agent_store = bots.store
     context = _context('avibe', bot.session_id, turn_id=tid, delivery_id=delivery['id'])
@@ -117,13 +122,23 @@ async def test_scripted_reply_lands_only_once_and_only_in_owner_inbox(talk, part
                            session_key='avibe::' + bot.session_id, vibe_agent_model='test-model')
     await h.agent.handle_message(_as_agent(request, bot.agent))
     assert status(owner, sid) == 'idle'
-    assert end(engine, tid) and not end(engine, tid)
+    assert end(engine, tid, 'failed' if failure else 'completed') and not end(engine, tid)
+    assert not [e for e, row in published if row.get('session_id') == bot.session_id
+                and e not in {'turn.start', 'turn.end', 'session.status'}]
+    for read in (owner, management_http('member')):
+        transcript = read('GET', f'/api/sessions/{bot.session_id}/messages').get_json()
+        assert transcript['messages'] == []
+        activity = read('GET', f'/api/sessions/{bot.session_id}/activity')
+        assert 'Here it is.' not in activity.text and 'Private narration' not in activity.text
     assert history(engine, sid) == [('user', 'A question'), ('result', 'Here it is.')]
     assert any(e == 'message.new' and row.get('session_id') == sid for e, row in published)
     assert any(e == 'inbox.session.updated' and row.get('session_id') == sid for e, row in published)
     assert [c.args[0]['text'] for c in push.call_args_list if c.args[0]['session_id'] == sid] == ['Here it is.']
     inbox = owner('GET', '/api/inbox?category=bot').get_json()
     assert inbox['unread_by_session'][sid] == 1 and inbox['unread_by_category']['bot'] >= 1
+    assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 1
+    assert owner('POST', f'/api/sessions/{bot.session_id}/mark-read', payload={}).get_json()['unread_by_session'][sid] == 1
+    assert sid not in owner('POST', f'/api/sessions/{sid}/mark-read', payload={}).get_json()['unread_by_session']
     assert sid not in management_http('member')('GET', '/api/inbox').text
 
 
@@ -195,3 +210,227 @@ def test_admission_failure_rolls_back_title_and_input(talk, monkeypatch):
     with engine.connect() as conn:
         assert not conn.scalar(select(agent_sessions.c.title).where(agent_sessions.c.id == sid))
         assert not conn.scalar(select(message_deliveries.c.id))
+
+
+@pytest.mark.asyncio
+async def test_only_bound_agent_can_post_twice_or_from_later_work(talk):
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    room = 'avibe::channel::' + sid
+    send(owner, sid)
+    tid = start(engine, wakes)
+    with engine.begin() as conn:
+        accept(conn, tid)
+    for body in ('checking', 'ready'):
+        assert (await reply(engine, room, body, turn=tid))['ok']
+    assert end(engine, tid)
+    later = start(engine, [main_delivery(engine)], 'turn_later')
+    with engine.begin() as conn:
+        accept(conn, later)
+    assert (await reply(engine, room, 'later', turn=later))['ok']
+    assert (await reply(engine, 'avibe::channel::' + create(owner), turn=later))['code'] == 'not_bound'
+    assert [x[1] for x in history(engine, sid)] == ['A question', 'checking', 'ready', 'later']
+
+
+@pytest.mark.parametrize('stopped', [True, False])
+def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stopped):
+    engine, owner, wakes = talk
+    sid = create(owner)
+    send(owner, sid)
+    tid = start(engine, wakes)
+    with run_update_event_transaction(engine) as conn:
+        accept(conn, tid)
+        store.terminalize_turn(conn, tid, outcome='canceled' if stopped else 'failed',
+                               settled_by='stopped' if stopped else 'terminal_result', evidence_kind='terminal_result',
+                               evidence={'output_provenance': {'error_kind': 'network', 'turn_id': tid}})
+        assert not store.list_queued(conn, wakes[0]['session_id'])
+    assert history(engine, sid)[1][0] == 'error' and status(owner, sid) == 'idle'
+
+
+@pytest.mark.parametrize('claimed', [False, True])
+def test_retiring_an_unwritten_delivery_settles_the_topic(talk, claimed, published):
+    engine, owner, wakes = talk
+    sid = create(owner)
+    send(owner, sid)
+    if claimed:
+        start(engine, wakes)
+    with run_update_event_transaction(engine) as conn:
+        current = store.get_delivery(conn, wakes[0]['id'])
+        assert store.cas_delivery(conn, current['id'], expected_states=[current['state']],
+                                  expected_version=current['version'], values={'state': 'retired', 'turn_id': None, 'turn_role': None, 'turn_position': None})
+    assert status(owner, sid) == 'idle' and history(engine, sid)[1][0] == 'error'
+    assert any(e == 'message.new' and row.get('type') == 'error' for e, row in published)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('final', ['PrivateAnswer', '<silent>thanks</silent>'])
+async def test_topic_only_turn_is_memory_not_shared_chat(talk, partner, management_http, tmp_path, final, published):
+    engine, owner, wakes = talk
+    bot, bots = partner
+    sid = create(owner)
+    send(owner, sid, 'PrivateQuestion')
+    tid = start(engine, wakes)
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))]], session_id=bot.session_id)
+    h.controller.vibe_agent_store = bots.store
+    delivery, = wakes
+    context = _context('avibe', bot.session_id, turn_id=tid, delivery_id=delivery['id'])
+    context.platform_specific.update(store.scheduled_delivery_provenance(store.delivery_payload(delivery))['platform_specific'])
+    # A start can report failure before native acceptance. Its first emit
+    # must neither publish a notice nor cache a public route for this Turn.
+    await h.controller.emit_agent_message(context, 'notify', 'Private start failure', is_error=True)
+    assert not h.rows('notify')
+    body = delivery['dispatch_text']
+    request = AgentRequest(context=context, message=body, user_message=body, working_path=str(bot.directory),
+                           base_session_id=bot.session_id, composite_session_id=bot.session_id,
+                           session_key='avibe::' + bot.session_id, vibe_agent_model='test-model')
+    await h.agent.handle_message(_as_agent(request, bot.agent))
+    with run_update_event_transaction(engine) as conn:
+        assert conn.scalar(select(messages.c.context_seq).where(messages.c.id == delivery['id'])) is not None
+        store.terminalize_turn(conn, tid, outcome='completed', settled_by='done', evidence_kind='result',
+                               evidence=h.controller.terminal_evidence[-1])
+    for role in ('member', 'viewer', 'owner'):
+        read = management_http(role)
+        for path in ('/messages', '/bootstrap', '/messages/find?q=Private', '/activity'):
+            got = read('GET', '/api/sessions/' + bot.session_id + path)
+            assert got.status_code in (200, 403, 404) and 'PrivateQuestion' not in got.text and 'PrivateAnswer' not in got.text
+        assert bot.session_id not in read('GET', '/api/search/messages?q=PrivateQuestion').text
+        assert 'PrivateQuestion' not in read('GET', '/api/inbox').text or role == 'owner'
+    assert not [r for e, r in published if e == 'message.new' and r.get('session_id') == bot.session_id]
+    assert status(owner, sid) == 'idle'
+    assert history(engine, sid)[1:] == ([] if final.startswith('<silent>') else [('result', final)])
+
+
+def main_delivery(engine):
+    with engine.begin() as conn:
+        return store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id='ses_main',
+            priority='p1', state='queued', snapshot=store.message_snapshot(
+                scope_id=None, session_id='ses_main', platform='avibe', author='user', source='user', text='direct'),
+            dispatch_text='direct')
+
+
+@pytest.mark.asyncio
+async def test_two_topics_one_explicit_answer_silent_end_and_button(talk):
+    from core.message_answers import revision
+    engine, owner, wakes = talk
+    sid, forgotten = create(owner, 'main'), create(owner, 'main')
+    for room in (sid, forgotten):
+        send(owner, room)
+    tid = start(engine, wakes)
+    with engine.begin() as conn:
+        accept(conn, tid)
+    assert (await reply(engine, 'avibe::channel::' + sid, 'Pick one\n\n---\n[yes] | [no]', turn=tid))['ok']
+    with run_update_event_transaction(engine) as conn:
+        store.terminalize_turn(conn, tid, outcome='completed', settled_by='done', evidence_kind='result',
+                               evidence={'intentional_silence': True, 'result_text': ''})
+        mid, body = conn.execute(select(messages.c.id, messages.c.content_json).where(
+            messages.c.session_id == sid, messages.c.type == 'result')).one()
+        assert json.loads(body)['quick_replies'] == ['yes', 'no']
+    assert history(engine, forgotten)[1][0] == 'error'
+    payload = {'text': 'yes', 'metadata': {'quick_reply_for': mid}, 'revision': revision(['yes', 'no']),
+               'operation_id': 'press'}
+    url = f'/api/sessions/{sid}/messages'
+    first = owner('POST', url, payload=payload)
+    assert first.status_code == 200, first.text
+    assert first.get_json()['id'] == owner('POST', url, payload=payload).get_json()['id']
+    assert history(engine, sid) == [('user', 'A question'), ('result', 'Pick one'), ('user', 'yes')]
+    with engine.connect() as conn:
+        from storage import messages_service
+        assert messages_service.get_quick_reply_chosen(conn, sid, mid) == 'yes'
+
+
+def test_project_removal_keeps_both_halves(talk, tmp_path):
+    from storage import projects_service
+    from storage.models import scopes
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(tmp_path))['id']
+    sid = owner('POST', '/api/sessions', payload={'partner': 'research', 'project_id': pid}).get_json()['id']
+    send(owner, sid)
+    tid = start(engine, wakes)
+    with engine.begin() as conn:
+        accept(conn, tid)
+    end(engine, tid)
+    with engine.begin() as conn:
+        scope = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == sid))
+        assert scope and conn.execute(scopes.delete().where(scopes.c.id == scope)).rowcount == 1
+    assert history(engine, sid) == [('user', 'A question'), ('result', 'final')]
+
+
+@pytest.mark.asyncio
+async def test_direct_input_joining_topic_turn_keeps_the_main_reply(talk, management_http, published):
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    send(owner, sid)
+    tid = start(engine, wakes)
+    direct = main_delivery(engine)
+    with run_update_event_transaction(engine) as conn:
+        accept(conn, tid)
+        assert store.topic_only(conn, tid)
+        assert store.open_steer_attempt(conn, direct['id'], expected_version=direct['version'], turn_id=tid,
+                                        attempt_id='steer', expected_native_turn_id='native')
+        assert store.materialize_acceptance(conn, delivery_id=direct['id'], expected_attempt_id='steer', turn_id=tid,
+                                            evidence={'kind': 'accepted'})
+        assert not store.topic_only(conn, tid)
+    assert (await reply(engine, 'avibe::channel::' + sid, 'PrivateAnswer', turn=tid))['ok']
+    from storage.agent_transcript import SQLiteTranscriptStore
+    await SQLiteTranscriptStore(engine).append_response('ses_main', assistant('DirectAnswer'), final=True, turn_id=tid)
+    assert end(engine, tid)
+    assert history(engine, sid)[1] == ('result', 'PrivateAnswer')
+    for read in (owner, management_http('member')):
+        rows = read('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+        assert [r['text'] for r in rows] == ['direct', 'DirectAnswer']
+        assert 'PrivateAnswer' not in read('GET', '/api/sessions/ses_main/activity').text
+
+
+@pytest.mark.asyncio
+async def test_first_input_only_invites_its_partner_to_title_once(talk, partner, monkeypatch):
+    from types import SimpleNamespace
+    from core.agent_input import harness_hints
+    from vibe import cli
+    engine, owner, wakes = talk
+    bot, _ = partner
+    sid = create(owner)
+    url = '/api/sessions/' + sid
+    send(owner, sid, 'How does it work?')
+    send(owner, sid, 'Second', key='two')
+    sources = [store.scheduled_delivery_provenance(store.delivery_payload(row))['platform_specific'] for row in wakes]
+    expected = f"Once the subject is clear, title this topic: vibe session update --session-id {sid} --title 'short title' --if-untitled"
+    assert harness_hints(sources[0]) == (expected,) and not harness_hints(sources[1])
+    assert expected not in owner('GET', url + '/messages').text
+    assert not owner('GET', url).get_json()['metadata'].get('title_source')
+    posted = Mock()
+    monkeypatch.setattr(cli, '_post_session_activity_to_live_ui', posted)
+
+    def title(caller):
+        invocation = cli._ServiceInvocation({'AVIBE_SESSION_ID': caller}, '.', SimpleNamespace(session_engine=engine))
+        return cli._session_update(SimpleNamespace(session_id=sid, title='Short', if_untitled=True), invocation)
+
+    with pytest.raises(cli.TaskCliError):
+        title('ses_main')
+    result = await title(bot.session_id)()
+    assert result['updated'] and result['session']['title'] == 'Short'
+    assert not title(bot.session_id)['updated'] and posted.call_count == 1
+    chosen = create(owner)
+    assert owner('PATCH', '/api/sessions/' + chosen, payload={'title': 'Mine'}).status_code == 200
+    send(owner, chosen)
+    assert not harness_hints(store.scheduled_delivery_provenance(store.delivery_payload(wakes[-1]))['platform_specific'])
+
+
+def test_waiting_is_a_read_projection_of_unaccepted_inputs_only(talk, published):
+    engine, owner, wakes = talk
+    sid = create(owner)
+    first = send(owner, sid)
+    send(owner, sid, 'Another', key='two')
+    assert first['delivery_pending'] is True
+    tid = start(engine, wakes[:1])
+    with engine.begin() as conn:
+        accept(conn, tid)
+    from core.partner_topics import publish_accepted
+    publish_accepted(engine, wakes[0]['id'])
+    assert any(e == 'message.updated' and r.get('id') == first['id'] and not r.get('delivery_pending')
+               for e, r in published)
+    for suffix in ('/bootstrap', '/messages'):
+        page = owner('GET', '/api/sessions/' + sid + suffix).get_json()['messages']
+        assert [row.get('delivery_pending') for row in page] == [None, True]
+    assert end(engine, tid)
+    assert status(owner, sid) == 'running'

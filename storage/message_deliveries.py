@@ -36,7 +36,7 @@ from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voi
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
 from storage import revision_replies
-from storage.state_switches import quota_auto_continue_enabled
+from storage.optional_step import StepFailed, optional_step
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
     FENCE_STATES,
@@ -76,6 +76,7 @@ WEB_BOT_CONVERSATION = "web_bot_conversation"
 # ``ui.steer_session_messages``; the steer reads it back from the Delivery's history.
 STEER_SESSION_MESSAGES_REASON = "setting:steer_session_messages"
 OWNER_TOPIC_REASON = "owner_topic"
+TOPIC_INPUT = "topic:"
 
 
 def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -306,6 +307,18 @@ def _one(conn: Connection, query: Select[Any]) -> dict[str, Any] | None:
 
 def get_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
     return _one(conn, select(session_turns).where(session_turns.c.id == turn_id))
+
+
+def save_quota_notice_evidence(conn: Connection, turn: dict[str, Any], evidence: dict[str, Any]) -> str:
+    """Attach the mirror or settled alert under the same Turn writer, without a new lifecycle event."""
+    saved = _canonical_json(evidence)
+    written = conn.execute(update(session_turns).where(
+        session_turns.c.id == turn["id"], session_turns.c.session_id == turn["session_id"],
+        session_turns.c.terminal_evidence_json == turn["terminal_evidence_json"],
+    ).values(terminal_evidence_json=saved))
+    if written.rowcount != 1:
+        raise RuntimeError("stale quota notice evidence")
+    return saved
 
 
 def get_delivery(conn: Connection, delivery_id: str) -> dict[str, Any] | None:
@@ -931,7 +944,7 @@ def public_message_metadata(
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
                                '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
-                               revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
+                               'claude_process_exited', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1005,6 +1018,10 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
     metadata = value.get("metadata")
     if not isinstance(metadata, dict):
         metadata = _json_object(value.get("metadata_json"))
+    from storage.agent_session_rows import is_partner_topic
+    provenance = scheduled_delivery_provenance({'metadata': metadata, 'source': value.get('source')}) or {}
+    spec = provenance.get('platform_specific')
+    origin = spec.get('im_origin') if isinstance(spec, dict) else None
     kind = (
         normalize_message_kind(value.get("message_kind"))
         if "message_kind" in value
@@ -1021,6 +1038,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         legacy_admitted_user_id(metadata)
         if value.get("platform") == "avibe" and not value.get("author_id") else None,
         _delegated_authority_merge_identity(metadata),
+        # A private topic and a public Harness input cannot share one display row.
+        isinstance(origin, dict) and is_partner_topic(origin.get('channel_id')),
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
@@ -1321,12 +1340,13 @@ def turn_last_reply(conn: Connection, turn_id: str) -> str | None:
     ).scalar_one_or_none()
 
 
-def turn_has_native_output(conn: Connection, turn_id: str) -> bool:
+def turn_has_native_output(conn: Connection, turn_id: str, *, include_boundary: bool = True) -> bool:
     """A Vibey tool can leave only a context result, not a mirrored tool trace."""
     return turn_last_reply(conn, turn_id) is not None or conn.execute(
         select(agent_events.c.id).where(
             agent_events.c.turn_id == turn_id,
-            agent_events.c.event_type.in_(("tool_call", "tool_result", "silent_terminal")),
+            agent_events.c.event_type.in_(("tool_call", "tool_result", "silent_terminal") if include_boundary
+                                          else ("tool_call", "tool_result")),
         ).limit(1)
     ).first() is not None or conn.execute(
         select(messages.c.id).where(
@@ -1379,6 +1399,9 @@ def cas_delivery(
     if (result.rowcount == 1 and values.get('state') in ('retired', 'reserved')
             and revision_replies.FACTS in (current.get('delivery_history_json') or '')):
         revision_replies.transition(conn, current, values['state'], history_event or {})
+    if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
+        from core import partner_topics
+        partner_topics.retire(conn, current)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -1706,8 +1729,7 @@ def bind_native_start(
             "started_at": turn.get("started_at") or turn_now_iso(),
         },
     )
-    if (bound and turn["backend"] != "vibey" and turn["state"] == "starting"
-            and quota_auto_continue_enabled(conn)):
+    if bound and turn["backend"] != "vibey" and turn["state"] == "starting":
         from storage.person_stop import accepted
 
         accepted(conn, bound)
@@ -1936,6 +1958,16 @@ def _insert_message(
         "delivered_at": normalized_accepted_at,
         "read_at": snapshot.get("read_at"),
     }
+    # A continuation needs a real accepted input for execution, but it isn't
+    # visible progress. Keep the display translation separate from model text.
+    if message_id.startswith("~quota_") and is_quota_row(members[0]):
+        # A released input kind is required by Vibey's unconsumed-input
+        # index and by older transcript readers after downgrade. Keep only
+        # its display order behind the anchor until there is real progress.
+        from storage import quota_episode
+
+        values.update(type="agent_initiated", content_text=None, created_at=normalized_accepted_at,
+                      delivered_at=quota_episode.trial_order(conn, snapshot["session_id"]) or normalized_accepted_at)
     if existing is None:
         conn.execute(messages.insert().values(**values))
         stamp_message(conn, snapshot["session_id"], message_id)
@@ -2491,12 +2523,10 @@ def _reserve_quota_at_end(
     conn: Connection, turn: dict[str, Any], settled: dict[str, Any], inputs: list[dict[str, Any]], facts: dict[str, Any],
 ) -> str | None:
     """The normal terminal CAS already won. Only optional work belongs in the savepoint."""
-    if not quota_auto_continue_enabled(conn):
-        return None
     try:
-        from storage import quota_continuations as quota
+        with optional_step(conn):
+            from storage import quota_continuations as quota
 
-        with conn.begin_nested():
             cut = quota.ending(conn, turn, facts, settled["terminal_at"])
             if not cut:
                 return None
@@ -2506,7 +2536,7 @@ def _reserve_quota_at_end(
             evidence = _json_object(settled["terminal_evidence_json"])
             saved = _canonical_json({**evidence, "ending": cut})
             conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(terminal_evidence_json=saved))
-    except Exception:
+    except StepFailed:
         logging.getLogger(__name__).warning("Quota continuation reservation failed for Turn=%s", turn["id"])
         return None
     settled["terminal_evidence_json"] = saved
@@ -2547,7 +2577,6 @@ def terminalize_turn(
             or (evidence_kind == "runtime_gone" and evidence.get("origin") == "person_stop"
                 and turn["control_mode"] is None)
         )
-        and quota_auto_continue_enabled(conn)
     )
     if stopped:
         evidence["ending"] = {"cause": "person_stop", "at": terminal_at, "turn_id": turn_id}
@@ -2584,11 +2613,11 @@ def terminalize_turn(
         accepted_inputs = deliveries_for_turn(conn, turn_id)
         if stopped:
             try:
-                from storage.person_stop import record
+                with optional_step(conn):
+                    from storage.person_stop import record
 
-                with conn.begin_nested():
                     record(conn, settled)
-            except Exception:
+            except StepFailed:
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
@@ -2612,6 +2641,13 @@ def terminalize_turn(
                 restart_cut=restart_cut, cancelled=cancelled,
             )
         carried = carry_accepted_inputs(conn, settled, accepted_inputs, quota_owned=bool(quota_owner))
+        if (quota_owner or outcome == "completed" or "quota_notice" in (turn.get("terminal_evidence_json") or "")
+                or (turn.get("initial_delivery_id") or "").startswith("~quota_")):
+            from storage import quota_episode
+
+            effect = quota_episode.finish(conn, turn, settled, accepted_inputs, quota_owner)
+            if effect:
+                carried["quota_effect"] = effect
         if quota_owner:
             carried["quota_owner"] = quota_owner
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
@@ -2788,8 +2824,6 @@ def outage_route(conn: Connection, delivery: dict[str, Any]) -> tuple[str, str] 
     carry = current_parked_carry(delivery)
     if carry and carry.get("quota_leader"):
         return None  # Only its leader participates in either outage scan.
-    if carry and carry.get("quota_wait") and not quota_auto_continue_enabled(conn):
-        return None
     if not carry or any(
         isinstance(event, dict) and event.get("kind") == "outage_binding_changed"
         for event in _history(delivery.get("delivery_history_json"))["events"]
@@ -2885,9 +2919,19 @@ def _outage_hold_query(route: tuple[str, str]) -> Select:
 
 def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any]]:
     """Live FIFO candidates; Session and route eligibility belong to the runtime owner."""
-    query = _outage_hold_query(route).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-    rows = conn.execute(query).mappings()
-    return [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
+    from storage.messages_service import canonical_message_timestamp
+    from storage.quota_continuations import cuts
+
+    def route_order(row):
+        # Keep a wait's Session position across re-cuts, but let other
+        # Sessions try the route before that same request gets another turn.
+        history = cuts(row) if is_quota_row(row) else []
+        cut_at = history[-1].get("at") if history else None
+        return canonical_message_timestamp(cut_at or row["submitted_at"]) or "", row["id"]
+
+    rows = conn.execute(_outage_hold_query(route)).mappings()
+    holds = [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
+    return sorted(holds, key=route_order)
 
 
 def queued_head_id(session_id: str | ColumnElement[str]) -> ColumnElement[str]:
@@ -2993,6 +3037,7 @@ def record_outage_route_success(conn: Connection, route: tuple[str, str], observ
     if pending is None:
         return False
     value_json, info = pending
+    info.pop("quota_pace", None)
     written = conn.execute(update(state_meta).where(
         state_meta.c.key == key, state_meta.c.value_json == value_json,
     ).values(value_json=_canonical_json({**info, "verified": True}), updated_at=observed_at))
@@ -3005,11 +3050,62 @@ def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> str:
     prior = outage_route_state(conn, route)
     episode = str((prior.get("episode") if not prior.get("closed") else None) or uuid.uuid4().hex)
     retained = prior.get("retained") if prior.get("episode") == episode else None
-    values = {"value_json": _canonical_json({"generation": uuid.uuid4().hex, "episode": episode, "retained": retained or {}}),
-              "updated_at": turn_now_iso()}
+    state = {"generation": uuid.uuid4().hex, "episode": episode, "retained": retained or {}}
+    if "quota_pace" in prior and not prior.get("verified"):
+        state["quota_pace"] = prior["quota_pace"]
+    values = {"value_json": _canonical_json(state), "updated_at": turn_now_iso()}
     statement = sqlite_insert(state_meta).values(key=_outage_success_key(route), **values)
     conn.execute(statement.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
     return episode
+
+
+def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
+    pace = state.get("quota_pace")
+    if state.get("verified") or not isinstance(pace, dict):
+        return 0, 0.0
+    try:
+        minutes = pace["minutes"]
+        remaining = (_utc_instant(pace["next"]) - now).total_seconds()
+        if type(minutes) is int and minutes in (5, 10, 20, 30) and remaining <= 1800:
+            return minutes, remaining
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        pass
+    return 0, 0.0
+
+
+def quota_trial_deferred(conn: Connection, route: tuple[str, str]) -> bool:
+    """Optional extra gate on a quota trial only. Never change Hub/source admission."""
+    from storage.message_revisions import rollback_guard
+
+    lost_write = rollback_guard(conn)
+    try:
+        return _quota_distance(outage_route_state(conn, route), _utc_instant(turn_now_iso()))[1] > 0
+    except Exception:
+        if lost_write():
+            raise
+        logging.getLogger(__name__).warning("Quota trial distance unavailable")
+        return False
+
+
+def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[str, Any], *, trial: bool,
+                          person: bool) -> None:
+    """One streak per backend/model. Joining a queue is not a provider attempt."""
+    try:
+        with optional_step(conn):
+            state = outage_route_state(conn, route)
+            now = _utc_instant(cut["at"])
+            prior, _ = _quota_distance(state, now)
+            if cut.get("reset_at"):
+                state.pop("quota_pace", None)
+            elif trial or person or not prior:
+                minutes = min(30, 2 * prior) if trial and prior and not person else 5
+                state["quota_pace"] = {"minutes": minutes, "next": (now + timedelta(minutes=minutes)).isoformat()}
+            else:
+                return
+            conn.execute(update(state_meta).where(state_meta.c.key == _outage_success_key(route)).values(
+                value_json=_canonical_json(state)))
+    except StepFailed:
+        logging.getLogger(__name__).warning("Quota trial distance not recorded for Turn=%s", cut["turn_id"])
 
 
 def record_outage_retained_runs(conn: Connection, route: tuple[str, str], episode: str, by_caller: dict[str, list[str]]) -> None:
@@ -3174,7 +3270,7 @@ def carry_accepted_inputs(
     """
     turn_id = str(turn["id"])
     # Both the terminal writer and a steer receipt arriving after it meet here.
-    if any(':avibe::channel::top' in (row.get('dedupe_key') or '') for row in rows):
+    if any(row['id'].startswith(TOPIC_INPUT) for row in rows):
         from core import partner_topics
         partner_topics.settle(conn, turn, rows)
     reason = _carry_reason(turn)
@@ -3189,8 +3285,7 @@ def carry_accepted_inputs(
     owner = None
     ending = evidence.get("ending")
     if (late and isinstance(ending, dict) and ending.get("turn_id") == turn_id
-            and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id")
-            and quota_auto_continue_enabled(conn)):
+            and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id")):
         # A later wait in this Session cannot take over this Turn's steers.
         # A retired wait cannot take them either. Acceptance consumes the key
         # but preserves the owner's authority in its materialized Message.
@@ -3995,6 +4090,8 @@ def retire_for_run_cancellation(
         inline_return=inline_return,
         stopped_by=stopped_by,
     ):
+        # Retiring one Run ends that wait, not the outage. Keep the Session's
+        # first-alert receipt (including a still-owed push), just as for Stop.
         return True
     delivery = get_delivery(conn, delivery_id)
     if (
@@ -4084,6 +4181,9 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
             .where(message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES))
         ).mappings()
     ]
+    from storage import quota_episode
+
+    quota_episode.clear(conn, session_id)
     retired = 0
     retired_delivery_ids: list[str] = []
     # The leader retires its own members; do not let SQLite's scan order
@@ -4191,6 +4291,14 @@ def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | N
         .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(1),
     )
+
+
+def topic_only(conn, turn_id):
+    ids = conn.scalars(select(message_deliveries.c.id).where(
+        message_deliveries.c.turn_id == turn_id, message_deliveries.c.state == 'accepted')).all()
+    # Callers have established a topic start. Before acceptance, including
+    # start failure and recovery, no shared input has opened this Turn.
+    return all(mid.startswith(TOPIC_INPUT) for mid in ids)
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:
