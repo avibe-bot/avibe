@@ -197,9 +197,6 @@ async def test_owner_topic_stop_is_in_the_bots_context_not_the_room(rooms, app):
     from core.agent_core.messages import UserMessage, text
 
     db = rooms.engine
-    with db.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=NOW))
     question = rooms.create_topic("main", "Old work")
     await wake(app, question)
     turn, context, body = accept_start(app.session_turns)

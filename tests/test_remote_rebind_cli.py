@@ -735,7 +735,7 @@ def test_open_mailboxes_are_among_what_is_lost_before_the_question(bound_termina
 
     out = capsys.readouterr().out
     closes = "Every mailbox on this Avibe closes, and friends have to be added again."
-    stays = "The letters stay on this computer."
+    stays = "Letters already here stay; those still on their way to it are lost."
     assert (closes in out, stays in out) == (open_mailbox, open_mailbox)
     lost, kept = out.index(remote_rebind.TEXT["reset_lose_heading"]), out.index("You keep:")
     if open_mailbox:

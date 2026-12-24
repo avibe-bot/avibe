@@ -12,7 +12,7 @@ from typing import Any
 # not know, as after a rollback, gets the address and no claim about it.
 _SOURCE_FACTS = {
     "local": " (a Bot on this Avibe)",
-    "incoming": " (from another Avibe, one your user made friends with; the address is verified)",
+    "incoming": " (from another Avibe; the address is verified)",
 }
 _ADDRESS_SUFFIX = ".avibe.email"
 
@@ -47,20 +47,31 @@ _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
 NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
-_REFUSED = "Not delivered: {to_addr} does not take it. The name may be wrong or closed; which of the two is not told."
+_REFUSED = (
+    "Not delivered: {to_addr} does not take it. The name may be wrong or closed, "
+    "or its Avibe no longer lets this one in; which of these is not told."
+)
+_KEY_CHANGED = (
+    "Not sent: {avibe} has a new key. "
+    "Your user has to remove it from the friends and add it again; then write again."
+)
+_UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
 OUTCOME_SENTENCES: dict[str, str] = {
     "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
     "refused": _REFUSED,
     "no_such_bot": _REFUSED,
-    "unreadable": "Not delivered: the Avibe of {to_addr} could not open the letter.",
+    "unreadable": (
+        "Not delivered: the Avibe of {to_addr} could not open the letter, "
+        "or knows this Avibe by another key; which of the two is not told."
+    ),
     "unverified_sender": (
         "Not delivered: the Avibe of {to_addr} could not confirm that the letter comes from this one. "
         "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
         "after the letter was sent."
     ),
     "key_replaced": (
-        "Not delivered: {avibe} has a new key, and the letter was locked for the old one. "
+        "Not delivered: {avibe} no longer uses the key the letter was locked for. "
         "It is not sent again by itself."
     ),
     "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
@@ -69,33 +80,43 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "Not sent: {avibe} has no mailbox for this Avibe. "
         "None is open there, or it no longer lets this one in; which of the two is not told."
     ),
-    "held": (
-        "Not sent: {avibe} has a new key. "
-        "Your user has to remove it from the friends and add it again; then write again."
-    ),
+    "key_changed": _KEY_CHANGED,
+    "held": _KEY_CHANGED,
     "blocked": "Not sent: your user has blocked {avibe} since its key changed.",
     "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
     "given_up": "Not sent: it could not go out within 24 hours.",
-    "withdrawn": "Not sent: the name it was written from is closed, or {avibe} is no longer a friend.",
-    "no_exchange": "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
+    "withdrawn": (
+        "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
+        "It is not sent again by itself."
+    ),
+    "no_exchange": (
+        "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
+        "It is not sent again by itself."
+    ),
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
     "missing_receipt": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
     "missing_letter": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
+    # A state or reason of a version this one does not know.
+    "unknown": _UNKNOWN,
 }
 WAITING_UNCONFIRMED = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
 _NO_OWN_MAILBOX = "You have no mailbox. Your user can open one on your card."
 _ERRORS = {
-    "mailbox_disabled": _NO_OWN_MAILBOX,
+    "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
     "no_own_mailbox": _NO_OWN_MAILBOX,
     "not_a_bot": "Only a Bot's Session has a mailbox.",
     "invalid_address": "That is not an address; those look like <name>@<avibe>.",
     "bare_avibe": "{to} is an Avibe, not an address; those look like <name>@<avibe>.",
     "not_a_friend": "{avibe} is not a friend of this Avibe. Your user can add it.",
     "asked": "{avibe} has not agreed to be friends yet.",
-    "reply_name_closed": "The letter came to {name}, and that name is closed. An answer never goes out under another name.",
-    "unknown_bot": "No enabled Bot with that handle exists on this Avibe.",
+    "reply_name_closed": "The letter came to {name}, and that is no longer a name of yours. An answer never goes out under another name.",
+    "reply_address": "That letter came from another address than {to}. `vibe mail reply ID` answers it where it came from.",
+    "unknown_bot": (
+        "That is neither the handle of an enabled Bot on this Avibe nor an address one of them has open. "
+        "An address on another Avibe looks like <name>@<avibe>."
+    ),
     "self_address": "A Bot's mailbox does not accept letters addressed to itself.",
     "too_large": "The letter exceeds the size limit (32 KiB body or 200-character single-line subject).",
     "mailbox_full": "The recipient Bot's inbox is at its unread letter limit.",
@@ -222,12 +243,14 @@ def outgoing_outcome(outgoing: dict | None) -> str:
         return "missing_receipt"
     state, reason = outgoing.get("state"), outgoing.get("reason")
     if state == "failed":
+        if reason == "address_changed":
+            return "failed"
         if isinstance(reason, str) and reason in OUTCOME_SENTENCES and reason not in NON_ERROR_OUTCOMES:
             return reason
-        return "failed"
+        return "unknown"
     if isinstance(state, str) and state in NON_ERROR_OUTCOMES:
         return state
-    return "failed"
+    return "unknown"
 
 
 def print_result(verb: str, result: dict) -> None:
@@ -238,7 +261,7 @@ def print_result(verb: str, result: dict) -> None:
             if result.get("id"):
                 print(f"id: {result['id']}")
             return
-        print(f"id: {result['id']}\nmessage_id: {result['message_id']}\nhops: {result['hops']}")
+        print(f"id: {result['id']}\nhops: {result['hops']}")
     elif verb in ("list", "log"):
         letters, is_log = result["letters"], verb == "log"
         if not letters:
@@ -272,6 +295,8 @@ def print_result(verb: str, result: dict) -> None:
             if i:
                 print()
             print(item.get("source") or source_line(item))
+            if item.get("subject"):
+                print(f"subject: {_quote_subject(item['subject'])}")
             print(_quote(item["body"]))
             print(f"id: {item['id']}  reply: vibe mail reply {item['id']} --body-file FILE")
         if more > 0:

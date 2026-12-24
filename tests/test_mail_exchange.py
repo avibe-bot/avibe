@@ -172,8 +172,13 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     assert reply.outcome == Outcome.ACCEPTED and reply.to_addr == "alice@new-name.avibe.email"
     assert selectors == [{"instance_id": "One"}, {"instance_id": "One"}]
     assert [r.to for r in server.rows.values()] == ["One"]
-    with pytest.raises(mail.MailError, match="not_found"):
-        service.send("ses_bob", Address("alice", "one"), "Re", "wrong address", reply_to=parent.id)
+    with pytest.raises(mail.MailError, match="reply_address") as exc:
+        service.send("ses_bob", Address("alice", "other"), "Re", "wrong address", reply_to=parent.id)
+    assert exc.value.details == {"to": "alice@other.avibe.email"}
+    sent_again = service.send("ses_bob", Address("alice", "one"), "Hello", "another letter")
+    assert sent_again.outcome == Outcome.ACCEPTED and sent_again.to_addr == reply.to_addr
+    assert selectors == [{"instance_id": "One"}] * 4
+    assert [r.to for r in server.rows.values()] == ["One", "One"]
     homes.use("One")
     config = V2Config.load()
     config.remote_access.vibe_cloud.public_url = "https://new-name-app.example.test"
@@ -182,8 +187,10 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     store = MailStore(homes.use("One").engine)
     sent, = store.list_for("alice", sent=True)
     assert sent.id == original.row_id
-    received, = store.read_unread("alice", 1, "ses_alice")
-    assert received.body == "private answer" and received.in_reply_to == sent.message_id
+    received = {row.body: row for row in store.read_unread("alice", 2, "ses_alice")}
+    assert set(received) == {"private answer", "another letter"}
+    assert received["private answer"].in_reply_to == sent.message_id
+    assert received["another letter"].in_reply_to is None
     assert not server.rows
 
 
@@ -202,11 +209,11 @@ def test_reply_missing_author_then_changed_key(homes):
     del server.keys["One"]
     assert homes.tick("One", restart=True) == State.READY
     homes.use("Two")
-    held = service.send("ses_bob", None, "Re", "text", reply_to=parent.id)
-    assert held.outcome == Outcome.HELD and held.to_addr == parent.from_addr and not server.rows
-    store = PeerMailStore(MailStore(service.engine), Binding("https://backend.test", "Two"), "two")
-    question, = _owner(store).questions()
-    assert question.instance_id == "One" and question.key_id == server.keys["One"].key_id
+    changed = service.send("ses_bob", None, "Re", "text", reply_to=parent.id)
+    assert changed.outcome == Outcome.KEY_CHANGED and changed.to_addr == parent.from_addr and not server.rows
+    assert changed.letter_id is changed.row_id is None
+    store = homes.store("Two")
+    assert not _owner(store).questions() and not store.store.list_for("bob", sent=True)
 
 
 def test_reply_from_pin_uses_instance_even_when_label_was_reassigned(homes, monkeypatch):
@@ -798,7 +805,9 @@ def test_state_notes_and_key_change_relookup(homes):
     server.after["lookup"] = lambda: server.keys.update(Two=type(server.keys["Two"])(
         "Two", "two", rotated.seal_key, rotated.sign_key, rotated.key_id))
     calls = server.calls["send"]
-    assert homes.send().outcome == Outcome.HELD and server.calls["send"] == calls
+    changed = homes.send()
+    assert changed.outcome == Outcome.KEY_CHANGED and server.calls["send"] == calls
+    assert changed.row_id and homes.outcome("One", changed.letter_id) == "key_changed"
     assert len(server.rows) == 2
 
 
@@ -844,6 +853,38 @@ def test_terminal_send_reasons(homes, code, outcome):
     with homes.use("One").engine.connect() as conn:
         assert mail_failures.count(conn, "alice") == 0  # The send result already told this Bot.
     homes.tick("One")
+    assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
+@pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])
+def test_command_reads_ended_submission_after_losing_admission(homes, monkeypatch, reset, expected):
+    from core import mail_names
+    from core.handlers.mail import _deliver_remote
+
+    homes.start()
+    service = homes.use("One")
+    with service.engine.begin() as conn:
+        conn.execute(models.mail_names.delete().where(models.mail_names.c.bot != "alice"))
+    dispatch = homes.relay.dispatch
+    homes.relay.override["send"] = 409, {"error": "state_changed"}
+
+    def close(caller, action, body):
+        answer = dispatch(caller, action, body)
+        if action == "send":
+            with service.engine.begin() as conn:
+                if reset:
+                    mail_names.close_mailbox(conn, None, mail._now())
+                    table = models.mail_outbox
+                    mail.outbox_end(conn, table.c.state == "waiting", "pairing_reset")
+                    conn.execute(table.update().values(backend_origin=None, local_instance_id=None, target_id=None))
+                    conn.execute(models.mail_open_limits.delete())
+                else:
+                    mail_names.edit(conn, "close", {"bot": "alice"})
+        return answer
+
+    monkeypatch.setattr(homes.relay, "dispatch", close)
+    result = _deliver_remote(service, "ses_alice", Address("bob", "two"), "", "subject", "body", None, "send")
+    assert result["ok"] is False and result["code"] == result["outcome"] == expected
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
 
 
@@ -1456,6 +1497,34 @@ def test_off_even_when_snapshot_or_marker_unusable(homes, damage):
     assert not relay.live("Two") and relay.calls["delete"] == 1
 
 
+def test_exchange_scan_withdraws_on_last_close_without_waiting_for_the_poll(homes):
+    work = ExchangeWork(homes.use("One").engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0]
+    assert work._tick() and homes.relay.live("One")
+    homes.switch_off("One")  # Same clock, running service, no ring hint.
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0]
+    assert work._tick() is None and not homes.relay.live("One")
+    assert homes.relay.calls["delete"] == 1
+
+
+def test_reopen_during_withdrawal_schedules_an_immediate_scan(homes, monkeypatch):
+    work = ExchangeWork(homes.use("One").engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0] and work._tick()
+    homes.switch_off("One")
+    withdraw = mail_exchange._Round.withdraw
+
+    def reopen(round_):
+        withdraw(round_)
+        with round_.engine.begin() as conn:
+            conn.execute(models.mail_names.update().filter_by(bot="alice").values(closed_at=None, generation=uid()))
+        assert not work.scan(limit=1, occupied={"exchange"}, cursor=None)[0]
+
+    monkeypatch.setattr(mail_exchange._Round, "withdraw", reopen)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0]
+    assert work._tick() == 1 and not homes.relay.live("One")
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0] and work._tick() and homes.relay.live("One")
+
+
 def test_off_dormant_marker_needs_no_worker(homes):
     homes.relay.override["get"] = 404, {"error": "not_found"}
     assert homes.tick("One") == State.ABSENT
@@ -1584,23 +1653,37 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
         assert not mail_failures.count(conn, "alice")
 
 
-@pytest.mark.parametrize("hours,expected", [(23, Outcome.ACCEPTED), (25, Outcome.GIVEN_UP)])
-def test_approved_outbox_keeps_its_original_deadline(homes, hours, expected):
+def test_lost_answer_then_changed_key_counts_one_failure_without_another_send(homes):
     homes.start()
-    homes.send()
+    server = homes.relay
+    server.losses["send"] = "after"
+    lost = homes.send()
+    assert lost.outcome == Outcome.WAITING and lost.attempted_at and len(server.rows) == 1
     homes.use("Two")
-    next_slot = identity.install_candidate(identity.create_candidate()).current
-    peer = replace(homes.relay.keys["Two"], seal_key=next_slot.seal_key, sign_key=next_slot.sign_key, key_id=next_slot.key_id)
+    slot = identity.install_candidate(identity.create_candidate()).current
+    server.keys["Two"] = replace(server.keys["Two"], seal_key=slot.seal_key, sign_key=slot.sign_key, key_id=slot.key_id)
+    for _ in range(2):
+        homes.tick("One", restart=True)
+        assert homes.outcome("One", lost.letter_id) == Outcome.NOT_CONFIRMED
+        assert server.calls["send"] == 1
+        with homes.use("One").engine.connect() as conn:
+            assert mail_failures.count(conn, "alice") == 1
+
+
+def test_reauthorized_friend_replaces_the_pin_without_an_incoming_letter(homes):
+    homes.start()
+    assert homes.send().outcome == Outcome.ACCEPTED
+    homes.use("Two")
+    slot = identity.install_candidate(identity.create_candidate()).current
+    peer = replace(homes.relay.keys["Two"], seal_key=slot.seal_key, sign_key=slot.sign_key, key_id=slot.key_id)
     homes.relay.keys["Two"] = peer
-    sent = homes.send()
-    assert sent.outcome == Outcome.HELD
-    homes.relay.advance(hours * 3600)
-    service = homes.use("One")
-    store = PeerMailStore(MailStore(service.engine), Binding("https://backend.test", "One"), "one")
-    _owner(store).approve(peer.instance_id, peer.key_id, peer.label, peer)
+    changed = homes.send()
+    assert changed.outcome == Outcome.KEY_CHANGED and changed.row_id is changed.letter_id is None
+    assert not _owner(homes.store("One")).questions()
+    with homes.use("One").engine.begin() as conn:
+        conn.execute(models.mail_friends.delete().filter_by(instance_id="Two"))
     homes.make_friends()
-    homes.tick("One")
-    assert homes.outcome("One", sent.letter_id) == expected
+    assert homes.send().outcome == Outcome.ACCEPTED and homes.relay.calls["send"] == 2
 
 
 def test_slow_pull_queues_only_from_known_pin(homes, monkeypatch):

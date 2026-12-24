@@ -74,8 +74,10 @@ def _legacy_hold(client, peer, *, opened=None, sealed=b"opaque", dropped=False):
     scope = asdict(client.binding)
     with client.store.engine.begin() as conn:
         _friend(conn, peer, client.binding)
-        change = mail_pins.check_pin(conn, client.binding, client.local_label, peer)
-        assert change is not None
+        mail_pins.remember_local(conn, client.binding, client.local_label)
+        change = mail_pins.snapshot(conn, client.binding, peer)
+        if not mail_pins.blocked(conn, client.binding, peer.instance_id):
+            mail_pins.ask(conn, change)
         key = dict(**scope, sender_id=peer.instance_id, recipient_key_id=opened.recipient_key_id,
                    letter_id=opened.letter_id)
         now = mail._now()
@@ -443,7 +445,6 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     reassigned = replace(OTHER, label=BOB.label)
     assert _legacy_hold(client, reassigned).action == "held"
     assert _legacy_hold(client, ROTATED).action == "held"
-    assert client.queue("ses_alice", reassigned, "bob", "", "").state == "held"
     assert not client.pending() and len(client.store.list_for("alice")) == 2
     with client.store._connection(write=True) as conn:
         holds = conn.execute(select(models.mail_held)).all()
@@ -481,7 +482,7 @@ def test_outbox_changes_on_retry_and_late_failure_do_not_requeue(client):
     client.finish(ok.letter_id)
     with client.store.engine.connect() as conn:
         rows = {r.letter_id: r for r in conn.execute(select(models.mail_outbox))}
-        assert rows[msg.letter_id].state == "held"
+        assert (rows[msg.letter_id].state, rows[msg.letter_id].reason) == ("failed", "key_changed")
         assert (rows[ok.letter_id].state, rows[ok.letter_id].reason) == ("failed", "expired")
 
 
