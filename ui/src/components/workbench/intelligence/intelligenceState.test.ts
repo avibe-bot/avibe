@@ -567,6 +567,52 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
     expect(formatSubtitleText(tEn, 'en', directSub)).toBe(
       "All 4 Bots have a model. DeepSeek's balance lasts about 2 more days.",
     );
+
+    // Stale low-balance accounts/entries must NOT produce an urgent subtitle warning.
+    const staleBalance: BalanceSummary = {
+      ...mixedBalance,
+      accounts: mixedBalance.accounts.map((acc) => ({
+        ...acc,
+        state: 'stale',
+        balances: acc.balances.map((entry) => ({ ...entry, state: 'stale' })),
+      })),
+    };
+    const staleSub = deriveIntelligenceSubtitle({
+      canReadModels: true,
+      partners,
+      botStatuses: directStatuses,
+      botStatusesReady: true,
+      sourcesReady: true,
+      sourcesCount: 2,
+      quotaRows: [],
+      balanceSummary: staleBalance,
+    });
+    expect(formatSubtitleText(tZh, 'zh', staleSub)).toBe('4 位伙伴都有模型可用。');
+  });
+
+  it('respects healthy direct backends when Model Hub sources are empty', () => {
+    const directStatuses = [
+      makeStatus('main', { state: 'ok', current_source: null, usual: null }),
+    ];
+    const partners = derivePartnerRows({
+      bots: [TEAM[0]],
+      botStatuses: directStatuses,
+      agents: [],
+      sources: [],
+      displayName: (b) => b.display_name,
+      now: NOW,
+    });
+    const sub = deriveIntelligenceSubtitle({
+      canReadModels: true,
+      partners,
+      botStatuses: directStatuses,
+      botStatusesReady: true,
+      sourcesReady: true,
+      sourcesCount: 0,
+      quotaRows: [],
+      balanceSummary: null,
+    });
+    expect(formatSubtitleText(tZh, 'zh', sub)).toBe('歪比有模型可用。');
   });
 
   it('produces viewer subtitle with count and empty fallback', () => {

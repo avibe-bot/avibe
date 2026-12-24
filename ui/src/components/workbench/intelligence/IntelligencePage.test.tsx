@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -126,10 +126,16 @@ const SAMPLE_BALANCE: BalanceSummary = {
 
 function LocationProbe() {
   const loc = useLocation();
+  const navigate = useNavigate();
   const origin = settingsOverlayOriginFromState(loc.state);
   return (
-    <div data-testid="location" data-origin={origin?.location.pathname ?? ''}>
-      {`${loc.pathname}${loc.search}`}
+    <div>
+      <div data-testid="location" data-origin={origin?.location.pathname ?? ''}>
+        {`${loc.pathname}${loc.search}`}
+      </div>
+      <button type="button" data-testid="go-back-agents" onClick={() => navigate('/agents')}>
+        back
+      </button>
     </div>
   );
 }
@@ -502,17 +508,123 @@ describe('IntelligencePage container', () => {
     expect(getRunningAgents).toHaveBeenCalledTimes(4);
   });
 
-  it('shows unread text when running-agents controller is unreachable', async () => {
-    renderPage({
-      api: {
-        getRunningAgents: vi
-          .fn()
-          .mockResolvedValue({ ok: false, unreachable: true, agents: [], counts: {} }),
-      },
-    });
+  it('shows unread text when running-agents controller is unreachable and recovers on reactivation', async () => {
+    const getRunningAgents = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, unreachable: true, agents: [], counts: {} })
+      .mockResolvedValueOnce({ ok: true, agents: [], counts: { total: 2, active: 2, idle: 0, orphan: 0, by_backend: {} } });
+
+    renderPage({ api: { getRunningAgents } });
     await screen.findByText('运行中');
     await waitFor(() => {
       expect(document.querySelector('[data-door="running"]')?.textContent).toContain('读不到');
     });
+
+    // Reactivating the page reconciles running count even with no SSE event.
+    await act(async () => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-door="running"]')?.textContent).toContain('2');
+    });
+  });
+
+  it('caps pending rereads at 6 across in-flight refreshes and periodically refreshes settled quota', async () => {
+    vi.useFakeTimers();
+    let resolveNextQuota: ((value: QuotaSummary) => void) | null = null;
+    const pendingQuota: QuotaSummary = {
+      refresh_interval_seconds: 300,
+      sources: [],
+      pending: ['src_1'],
+    };
+    const getQuota = vi.mocked(modelsApi.getQuota).mockImplementation(() => {
+      return new Promise<QuotaSummary>((resolve) => {
+        resolveNextQuota = resolve;
+      });
+    });
+
+    renderPage();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getQuota).toHaveBeenCalledTimes(1);
+
+    // Resolve initial + 6 pending rereads; each subsequent reread stays in-flight (degraded) before resolving.
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        resolveNextQuota?.(pendingQuota);
+        resolveNextQuota = null;
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+        await Promise.resolve();
+      });
+    }
+    // 1 initial + at most 6 pending rereads = 7 total (cap preserved across degraded states).
+    expect(getQuota).toHaveBeenCalledTimes(7);
+
+    // Once settled (no pending), periodic 5-minute visible refresh keeps quota current.
+    await act(async () => {
+      resolveNextQuota?.({ refresh_interval_seconds: 300, sources: [] });
+      resolveNextQuota = null;
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(5 * 60_000);
+      await Promise.resolve();
+    });
+    expect(getQuota).toHaveBeenCalledTimes(8);
+  });
+
+  it('reads balance before /api/models/bots when returning from Settings', async () => {
+    const order: string[] = [];
+    let releaseBalance: ((value: BalanceSummary) => void) | null = null;
+    vi.mocked(modelsApi.getBalance)
+      .mockResolvedValueOnce(SAMPLE_BALANCE)
+      .mockImplementationOnce(
+        () =>
+          new Promise<BalanceSummary>((resolve) => {
+            order.push('balance:start');
+            releaseBalance = (val) => {
+              order.push('balance:end');
+              resolve(val);
+            };
+          }),
+      );
+    const getModelBots = vi
+      .fn()
+      .mockResolvedValueOnce({ available: true, bots: SAMPLE_BOT_STATUSES })
+      .mockImplementationOnce(async () => {
+        order.push('bots:start');
+        return { available: true, bots: SAMPLE_BOT_STATUSES };
+      });
+
+    renderPage({ api: { getModelBots } });
+    await screen.findByText('模型网关');
+
+    // Open Settings balance detail, then return to Intelligence (`/agents`).
+    fireEvent.click(document.querySelector('[data-balance="bal_1"]')!);
+    expect(screen.getByTestId('location').textContent).toBe('/settings/models?balance=bal_1');
+
+    fireEvent.click(screen.getByTestId('go-back-agents'));
+    expect(screen.getByTestId('location').textContent).toBe('/agents');
+
+    await waitFor(() => expect(order).toEqual(['balance:start']));
+    expect(getModelBots).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      releaseBalance?.(SAMPLE_BALANCE);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(order).toEqual(['balance:start', 'balance:end', 'bots:start']));
   });
 });

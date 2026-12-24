@@ -767,8 +767,11 @@ export function findUrgentLowBalance(
 
   let best: { kind: BalanceAccount['kind']; name: string | null; rawDays: number } | null = null;
   for (const account of balanceSummary.accounts) {
-    if (account.state === 'error') continue;
+    // Only fresh readings trigger an urgent subtitle warning; stale readings are
+    // suppressed on the row and must not leave an outdated warning under the title.
+    if (account.state !== 'ok') continue;
     for (const entry of account.balances) {
+      if (entry.state !== 'ok') continue;
       if (entry.days_left === null || !Number.isFinite(entry.days_left)) continue;
       if (entry.days_left >= BALANCE_LOW_DAYS) continue;
       if (!entry.source_ids.some((id) => activeSourceIds.has(id))) continue;
@@ -832,8 +835,14 @@ export function deriveIntelligenceSubtitle({
       : { kind: 'viewer_count', count: partners.length };
   }
 
-  // First-use empty state ONLY when sources were actually read and there are none.
-  if (sourcesReady && sourcesCount === 0) {
+  const statusByHandle = new Map((botStatuses ?? []).map((row) => [row.handle, row]));
+  const hasHealthyDirectPartner =
+    botStatusesReady &&
+    partners.some((partner) => statusByHandle.get(partner.handle)?.state === 'ok');
+
+  // First-use empty state ONLY when sources were actually read, there are none,
+  // and no partner is healthy on a direct backend (`state: "ok", current_source: null`).
+  if (sourcesReady && sourcesCount === 0 && !hasHealthyDirectPartner) {
     return {
       kind: 'no_sources',
       singlePartnerName: partners.length === 1 ? partners[0].name : null,
@@ -845,9 +854,8 @@ export function deriveIntelligenceSubtitle({
   }
 
   // "All partners have a model" may ONLY be said when the server answered for every one.
-  const answeredHandles = new Set((botStatuses ?? []).map((row) => row.handle));
   const everyPartnerAnswered =
-    botStatusesReady && partners.every((partner) => answeredHandles.has(partner.handle));
+    botStatusesReady && partners.every((partner) => statusByHandle.has(partner.handle));
   if (!everyPartnerAnswered) {
     return { kind: 'unknown' };
   }
@@ -877,7 +885,6 @@ export function deriveIntelligenceSubtitle({
   }
 
   // Every partner is answered and none is stopped; check if any partner has `state: 'none'`.
-  const statusByHandle = new Map((botStatuses ?? []).map((row) => [row.handle, row]));
   if (partners.some((partner) => statusByHandle.get(partner.handle)?.state === 'none')) {
     return { kind: 'unknown' };
   }

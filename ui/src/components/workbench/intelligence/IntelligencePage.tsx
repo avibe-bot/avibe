@@ -21,7 +21,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import type { ModelBotStatus, VibeAgentBrief } from '@/lib/apiClient/types';
 import { botSessionPath, liveBotAgentNames } from '@/lib/bots';
 import { onPageReactivated } from '@/lib/pageActivity';
-import { settingsOverlayContinuationState } from '@/lib/settingsOverlay';
+import { isSettingsRoutePath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useVisibleNow } from '@/lib/useVisibleNow';
 
@@ -36,6 +36,7 @@ import {
 import { IntelligencePageView } from './IntelligencePageView';
 
 const VISIBLE_POLL_MS = 60_000;
+const QUOTA_POLL_MS = 5 * 60_000;
 const EVENT_COALESCE_MS = 5_000;
 const PENDING_REREAD_MS = 2_000;
 const MAX_PENDING_REREADS = 6;
@@ -299,6 +300,15 @@ export function IntelligencePage({
     }
   }, [api, canReadTemplates]);
 
+  // After a relay top-up, `/api/models/bots` can keep reporting balance exhausted
+  // until balance is read again; read balance first, then bots.
+  const readBalanceThenBots = useCallback(async () => {
+    if (!canReadModels) return;
+    await readBalance();
+    if (!aliveRef.current) return;
+    await readModelBots();
+  }, [canReadModels, readBalance, readModelBots]);
+
   // ── Initial reads on open ───────────────────────────────────────────
 
   useEffect(() => {
@@ -308,13 +318,27 @@ export function IntelligencePage({
       if (!active) return;
       void readSources();
       void readQuota();
-      void readModelBots();
       void readBalance();
+      void readModelBots();
     });
     return () => {
       active = false;
     };
   }, [canReadModels, readSources, readQuota, readModelBots, readBalance]);
+
+  // When returning from Settings (e.g. after 「重新查询」 on a topped-up relay),
+  // read balance first and then re-read `/api/models/bots` so partners clear promptly.
+  const prevPathnameRef = useRef(location.pathname);
+  useEffect(() => {
+    const prev = prevPathnameRef.current;
+    prevPathnameRef.current = location.pathname;
+    if (!canReadModels) return;
+    if (isSettingsRoutePath(prev) && !isSettingsRoutePath(location.pathname)) {
+      void readSources();
+      void readQuota();
+      void readBalanceThenBots();
+    }
+  }, [canReadModels, location.pathname, readBalanceThenBots, readQuota, readSources]);
 
   useEffect(() => {
     if (!canReadRunning) return undefined;
@@ -340,60 +364,90 @@ export function IntelligencePage({
     };
   }, [canReadTemplates, readTemplates]);
 
-  // ── Visible-only polling (60s) & reactivation for models/bots + balance ─
+  // ── Visible-only polling (60s bots/balance/running, 5m quota) & reactivation ─
 
   useEffect(() => {
-    if (!canReadModels) return undefined;
+    if (!canReadModels && !canReadRunning && !canReadTemplates) return undefined;
 
-    let timer: number | undefined;
-    const arm = () => {
-      window.clearTimeout(timer);
+    let pollTimer: number | undefined;
+    let quotaTimer: number | undefined;
+
+    const armPoll = () => {
+      window.clearTimeout(pollTimer);
       if (!isDocumentVisible()) return;
-      timer = window.setTimeout(() => {
+      pollTimer = window.setTimeout(() => {
         if (!isDocumentVisible()) return;
-        void readModelBots();
-        void readBalance();
-        arm();
+        if (canReadModels) void readBalanceThenBots();
+        if (canReadRunning) void readRunning();
+        armPoll();
       }, VISIBLE_POLL_MS);
     };
 
-    arm();
+    const armQuota = () => {
+      window.clearTimeout(quotaTimer);
+      if (!canReadModels || !isDocumentVisible()) return;
+      quotaTimer = window.setTimeout(() => {
+        if (!isDocumentVisible()) return;
+        void readQuota();
+        armQuota();
+      }, QUOTA_POLL_MS);
+    };
+
+    armPoll();
+    armQuota();
 
     const onVisibility = () => {
       if (isDocumentVisible()) {
-        arm();
+        armPoll();
+        armQuota();
       } else {
-        window.clearTimeout(timer);
+        window.clearTimeout(pollTimer);
+        window.clearTimeout(quotaTimer);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
 
     const stopReactivation = onPageReactivated(() => {
-      void readSources();
-      void readQuota();
-      void readModelBots();
-      void readBalance();
-      arm();
+      if (canReadModels) {
+        void readSources();
+        void readQuota();
+        void readBalanceThenBots();
+      }
+      if (canReadRunning) void readRunning();
+      if (canReadTemplates) void readTemplates();
+      armPoll();
+      armQuota();
     });
 
     return () => {
-      window.clearTimeout(timer);
+      window.clearTimeout(pollTimer);
+      window.clearTimeout(quotaTimer);
       document.removeEventListener('visibilitychange', onVisibility);
       stopReactivation();
     };
-  }, [canReadModels, readSources, readQuota, readModelBots, readBalance]);
+  }, [
+    canReadModels,
+    canReadRunning,
+    canReadTemplates,
+    readBalanceThenBots,
+    readQuota,
+    readRunning,
+    readSources,
+    readTemplates,
+  ]);
 
   // ── Short pending rereads for quota & balance while visible ─────────
 
-  const quotaPendingKey = foldRegionRead<QuotaSummary, string>(quotaRead, {
-    loading: () => '',
+  const quotaPendingKey = foldRegionRead<QuotaSummary, string | null>(quotaRead, {
+    loading: () => null,
     ready: (data) => (data.pending ?? []).join('\u0000'),
-    unread: () => '',
-    degraded: () => '',
+    unread: () => null,
+    degraded: () => null,
   });
   const quotaPendingAttemptsRef = useRef(0);
   useEffect(() => {
-    if (!canReadModels || !quotaPendingKey) {
+    if (!canReadModels || quotaPendingKey === null) return undefined;
+    if (quotaPendingKey === '') {
       quotaPendingAttemptsRef.current = 0;
       return undefined;
     }
@@ -407,15 +461,16 @@ export function IntelligencePage({
     return () => window.clearTimeout(timer);
   }, [canReadModels, quotaPendingKey, quotaRead, readQuota]);
 
-  const balancePendingKey = foldRegionRead<BalanceSummary | null, string>(balanceRead, {
-    loading: () => '',
+  const balancePendingKey = foldRegionRead<BalanceSummary | null, string | null>(balanceRead, {
+    loading: () => null,
     ready: (data) => (data?.pending ?? []).join('\u0000'),
-    unread: () => '',
-    degraded: () => '',
+    unread: () => null,
+    degraded: () => null,
   });
   const balancePendingAttemptsRef = useRef(0);
   useEffect(() => {
-    if (!canReadModels || !balancePendingKey) {
+    if (!canReadModels || balancePendingKey === null) return undefined;
+    if (balancePendingKey === '') {
       balancePendingAttemptsRef.current = 0;
       return undefined;
     }

@@ -214,9 +214,11 @@ export function formatSubtitleText(
       return t('intelligence.subtitle.unknown');
     case 'stopped': {
       const names = formatNameList(subtitle.names, locale);
+      const name = subtitle.names[0] ?? names;
       const count = subtitle.names.length;
       if (subtitle.until) {
         return t('intelligence.subtitle.stoppedUntil', {
+          name,
           names,
           count,
           time: formatClock(t, locale, subtitle.until),
@@ -224,9 +226,9 @@ export function formatSubtitleText(
       }
       const cause = formatStoppedCause(t, subtitle.cause);
       if (cause) {
-        return t('intelligence.subtitle.stoppedCause', { names, count, cause });
+        return t('intelligence.subtitle.stoppedCause', { name, names, count, cause });
       }
-      return t('intelligence.subtitle.stopped', { names, count });
+      return t('intelligence.subtitle.stopped', { name, names, count });
     }
     case 'ok': {
       const head = subtitle.singlePartnerName

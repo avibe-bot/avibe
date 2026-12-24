@@ -2,6 +2,7 @@
 // Kept in its own component-only file so `.design.tsx` satisfies react-refresh lint.
 import { useTranslation } from 'react-i18next';
 
+import { AgentDetailPanel } from '@/components/workbench/AgentsPage';
 import {
   IntelligencePageView,
   deriveBalanceRows,
@@ -11,10 +12,12 @@ import {
   deriveQuotaRows,
 } from '@/components/workbench/intelligence';
 import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
+import type { VibeAgentFull } from '@/context/ApiContext';
 import type { ModelBotStatus } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
 
-import { team } from '../../shell/teamFixtures';
+const noop = () => undefined;
+const settled = () => Promise.resolve();
 
 export function IntelligenceScene({
   wide = false,
@@ -27,7 +30,7 @@ export function IntelligenceScene({
   templates = 5,
   role = 'owner',
   selectedHandle = null,
-  showDetail = false,
+  selectedAgent = null,
   modelLabels,
   now,
 }: {
@@ -41,7 +44,7 @@ export function IntelligenceScene({
   templates?: number | null;
   role?: 'owner' | 'member' | 'viewer';
   selectedHandle?: string | null;
-  showDetail?: boolean;
+  selectedAgent?: VibeAgentFull | null;
   modelLabels: Readonly<Record<string, string>>;
   now: number;
 }) {
@@ -76,16 +79,19 @@ export function IntelligenceScene({
     balanceSummary: canReadModels ? balance : null,
   });
 
-  const detail = showDetail ? (
-    <section className="flex flex-col gap-3 rounded-xl border border-edge bg-surface p-5 shadow-elevation-0">
-      <div className="text-base font-semibold text-foreground">{team[1].display_name}</div>
-      <p className="text-xs leading-relaxed text-muted">{team[1].role}</p>
-      <div className="h-px bg-border" />
-      <div className="flex items-center justify-between text-xs text-muted">
-        <span>{t('agents.detail.model')}</span>
-        <span className="font-medium text-foreground">Claude Opus 5.6</span>
-      </div>
-    </section>
+  // Render the shipped AgentDetailPanel in the desktop right column rather than a custom stub.
+  const detail = selectedAgent ? (
+    <AgentDetailPanel
+      agent={selectedAgent}
+      isDefault={false}
+      canEdit
+      canRun
+      onChange={settled}
+      onSetDefault={settled}
+      onRename={settled}
+      onDelete={noop}
+      onClose={noop}
+    />
   ) : undefined;
 
   const content = (

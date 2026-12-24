@@ -9,11 +9,13 @@ import {
   deriveQuotaRows,
 } from '@/components/workbench/intelligence';
 import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
+import type { VibeAgentFull } from '@/context/ApiContext';
 import type { ModelBotStatus } from '@/lib/apiClient/types';
 
 import { frames } from '../../frame';
 import { mainBot } from '../../shell/fixtures';
 import { team } from '../../shell/teamFixtures';
+import { agentBrief } from '../agents/fixtures';
 import { consolePage, workbenchFixtures } from '../workbench/fixtures';
 import { IntelligenceScene } from './IntelligenceScene';
 
@@ -358,6 +360,37 @@ const sceneDefaults = {
   now: NOW,
 };
 
+const csoBot = team[1];
+const csoAgent: VibeAgentFull = {
+  ...agentBrief(csoBot.handle, 'vibey', {
+    model: OPUS,
+    reasoning_effort: 'xhigh',
+    description: csoBot.role || null,
+    source: 'user',
+    bot: { handle: csoBot.handle, display_name: csoBot.display_name, builtin: false },
+  }),
+  system_prompt: '负责依赖与权限的安全审计。每周一汇报一次：先列高危，再列建议。',
+  metadata: {},
+  created_at: new Date(NOW - 86_400_000).toISOString(),
+};
+
+const efforts = (...values: string[]) => values.map((value) => ({ value, label: value }));
+const detailFixtures = workbenchFixtures(
+  {
+    '/api/models/agents/vibey/models': { ok: true, agent: { backend: 'vibey', mode: 'direct' } },
+    '/api/vibey/models': {
+      ok: true,
+      models: [OPUS, NEON],
+      model_labels: MODEL_LABELS,
+      reasoning_options: {
+        [OPUS]: efforts('low', 'medium', 'high', 'xhigh'),
+        [NEON]: efforts('low', 'medium', 'high', 'xhigh'),
+      },
+    },
+  },
+  { bots: team },
+);
+
 const fixtures = workbenchFixtures();
 
 const designFrames = frames([
@@ -383,10 +416,12 @@ const designFrames = frames([
     name: 'desktop-selected',
     title: '智能 · 桌面选中伙伴',
     width: 1192,
-    height: 620,
+    height: 860,
     status: 'shipped',
-    fixtures,
-    render: consolePage(<IntelligenceScene {...sceneDefaults} wide selectedHandle="cso" showDetail />),
+    fixtures: detailFixtures,
+    render: consolePage(
+      <IntelligenceScene {...sceneDefaults} wide selectedHandle="cso" selectedAgent={csoAgent} />,
+    ),
   },
   {
     name: 'empty-quota',
