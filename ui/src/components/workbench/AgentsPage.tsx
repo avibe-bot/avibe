@@ -112,9 +112,18 @@ type PartnerRouteQueue = {
   pending?: PartnerRoutePending;
 };
 
+type PartnerQueueHost = {
+  beginMutation: (name: string) => number;
+  onCommitted: (name: string, agent: VibeAgentFull) => void;
+  onError: (error: unknown, seq: number) => void;
+  onBurstDone: (name: string, shouldReconcile: boolean) => void;
+};
+
 // Module-scoped so accepted partner route/speed edits survive navigating away
-// from AgentsPage (e.g. clicking "Open conversation" while a PATCH is in flight).
+// from AgentsPage (e.g. clicking "Open conversation" while a PATCH is in flight),
+// and always reconcile whichever AgentsPage instance is currently mounted.
 const partnerWriteQueues = new Map<string, PartnerRouteQueue>();
+let activePartnerQueueHost: PartnerQueueHost | null = null;
 
 const readPartnerPending = (queue: PartnerRouteQueue): PartnerRoutePending | undefined => queue.pending;
 
@@ -1416,6 +1425,39 @@ export const AgentsPage: React.FC = () => {
   };
 
 
+  useLayoutEffect(() => {
+    const host: PartnerQueueHost = {
+      beginMutation: (name: string) => {
+        const coordinator = selectedCoordinatorRef.current;
+        const seq = ++coordinator.nextMutationVersion;
+        mutationErrorSequenceRef.current = Math.max(mutationErrorSequenceRef.current, seq);
+        beginResourceError('mutation');
+        advanceSelectedRead(coordinator, name);
+        definitionsVersionRef.current.invalidate();
+        return seq;
+      },
+      onCommitted: (name: string, agent: VibeAgentFull) => {
+        const coordinator = selectedCoordinatorRef.current;
+        if (coordinator.desiredName === name && !coordinator.retired.has(name)) {
+          commitSelected(agent);
+        }
+      },
+      onError: (error: unknown, seq: number) => {
+        publishMutationError(error, seq);
+      },
+      onBurstDone: (name: string, shouldReconcile: boolean) => {
+        void refreshRef.current();
+        if (shouldReconcile && selectedCoordinatorRef.current.desiredName === name) {
+          void reconcileSelected();
+        }
+      },
+    };
+    activePartnerQueueHost = host;
+    return () => {
+      if (activePartnerQueueHost === host) activePartnerQueueHost = null;
+    };
+  }, [beginResourceError, commitSelected, publishMutationError, reconcileSelected]);
+
   const enqueuePartnerRoutePatch = (name: string, patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     const queue: PartnerRouteQueue = partnerWriteQueues.get(name) ?? { inFlight: false, reconcileAfter: false };
     partnerWriteQueues.set(name, queue);
@@ -1430,19 +1472,12 @@ export const AgentsPage: React.FC = () => {
     if (queue.inFlight) return promise;
     queue.inFlight = true;
     void (async () => {
-      const coordinator = selectedCoordinatorRef.current;
       let hadFailure = false;
       try {
         while (queue.pending) {
           const { patch: currentPatch, waiters } = queue.pending;
           queue.pending = undefined;
-          const seq = ++coordinator.nextMutationVersion;
-          if (selectedMountedRef.current) {
-            mutationErrorSequenceRef.current = Math.max(mutationErrorSequenceRef.current, seq);
-            beginResourceError('mutation');
-            advanceSelectedRead(coordinator, name);
-            definitionsVersionRef.current.invalidate();
-          }
+          const seq = activePartnerQueueHost?.beginMutation(name) ?? 0;
           try {
             const result = await api.updateVibeAgent(name, currentPatch);
             if (!result.ok) throw result;
@@ -1463,13 +1498,11 @@ export const AgentsPage: React.FC = () => {
                 speed: settledAgent.speed ?? null,
               });
             }
-            if (selectedMountedRef.current && settledAgent && coordinator.desiredName === name && !coordinator.retired.has(name)) {
-              commitSelected(settledAgent);
-            }
+            if (settledAgent) activePartnerQueueHost?.onCommitted(name, settledAgent);
             for (const waiter of waiters) waiter.resolve(settledAgent);
           } catch (err) {
             hadFailure = true;
-            if (selectedMountedRef.current) publishMutationError(err, seq);
+            activePartnerQueueHost?.onError(err, seq);
             for (const waiter of waiters) waiter.reject(err);
             // A refused model drops any effort/speed chosen against it; a replacement that
             // overwrites the refused fields still runs so the newer choice wins.
@@ -1486,10 +1519,7 @@ export const AgentsPage: React.FC = () => {
         queue.inFlight = false;
         queue.reconcileAfter = false;
         if (!readPartnerPending(queue)) partnerWriteQueues.delete(name);
-        if (selectedMountedRef.current) {
-          void refreshRef.current();
-          if (shouldReconcile && coordinator.desiredName === name) void reconcileSelected();
-        }
+        activePartnerQueueHost?.onBurstDone(name, shouldReconcile);
       }
     })();
     return promise;

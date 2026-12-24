@@ -437,14 +437,24 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     fireEvent.click(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.high' }));
     expect(updateVibeAgent).toHaveBeenCalledTimes(1);
 
-    // Navigate away (unmount AgentsPage) while the first PATCH is still in flight.
+    // Navigate away (unmount AgentsPage) while the first PATCH is still in flight,
+    // then return (mount a fresh AgentsPage) before it settles: the queued edit still
+    // goes out and reconciles the newly mounted page.
     view.unmount();
+    const returned = renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    act(() => handlers?.onBotsChanged?.({ handle: 'cso' }));
 
     await act(async () => {
       resolveFirst(full({ ...cso, model: 'gpt-6-astra' }));
     });
     await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(2));
     expect(updateVibeAgent).toHaveBeenNthCalledWith(2, 'cso', { reasoning_effort: 'high' });
+    await waitFor(() => {
+      expect(within(panel()).getByRole('combobox').textContent).toContain('gpt-6-astra');
+      expect(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.high' }).className).toContain('bg-mint-soft');
+    });
+    returned.unmount();
   });
 
   it('does not overwrite an in-flight speed PATCH when an external bots.changed arrives mid-flight, then converges both', async () => {
