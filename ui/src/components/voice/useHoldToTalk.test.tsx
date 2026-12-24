@@ -2781,25 +2781,53 @@ describe('a hold the iOS App recognises', () => {
       expect(pipeline.takes[2].abort).toHaveBeenCalled();
     });
 
-    it('ends with no-sound after 10 s without real audio (held and locked), and counts 5:00 cap from live (Ruling 4)', async () => {
+    it('switches to drawing 4e (no_sound) at 5 s without ending, recovers cleanly at 7 s without clock jump, releases at 6 s with no-sound note, and runs 4:30/5:00 cap when locked (Rules 11-13)', async () => {
       native.holdLive.mockReturnValue(true);
       const el = await mountFollowed();
 
-      // 1) Held without audio for 10 s -> closes mic and ends with no-sound.
+      // 1) At 4.9 s still `starting` ("正在开麦…"); at 5 s switches to drawing 4e (`listening` + `captureState: 'no_sound'`, clock at 5 s);
+      //    real audio at 7 s restores listening card with NO clock jump and gives one vibration (when locked/page-started).
       down(el);
       await elapse(200);
-      await say({ phase: 'recognised', take: 'n-timeout-held', surface: surfaceId() });
-      await elapse(9_999);
+      await say({ phase: 'recognised', take: 'n-5s-live', surface: surfaceId() });
+      await elapse(0);
+      await flush();
+      await elapse(4_900);
       expect(hold.phase).toBe('starting');
-      await elapse(1);
-      expect(hold.phase).toBe('idle');
-      expect(hold.outcome).toBe('no-sound');
-      expect(pipeline.takes[0].abort).toHaveBeenCalled();
+      expect(hold.micStarting).toBe(true);
+      expect(hold.captureState).toBe('live');
+      expect(hold.seconds).toBe(0);
 
-      // 2) Locked while starting without audio for 10 s -> closes mic and ends with no-sound.
+      await elapse(100);
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+      expect(hold.awaitingLive).toBe(false);
+      expect(hold.captureState).toBe('no_sound');
+      expect(hold.seconds).toBe(5);
+      expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
+
+      // Sound arrives at 7 s: switches back to ordinary listening card, clock stays at 7 (no jump back to 0).
+      await elapse(2_000);
+      expect(hold.seconds).toBe(7);
+      await say({ phase: 'live', take: 'n-5s-live', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(hold.captureState).toBe('live');
+      expect(hold.seconds).toBe(7);
+      await elapse(1_000);
+      expect(hold.seconds).toBe(8);
+      up(el);
+      await act(async () => pipeline.takes[0].resolve('七秒后出声'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('七秒后出声', { input: 'voice' });
+
+      // 1b) Locked and no sound until 7 s: at 5 s shows drawing 4e, at 7 s `live` gives ONE vibration, ordinary listening card, no clock jump.
+      native.impact.mockClear();
+      native.notify.mockClear();
       down(el);
       await elapse(200);
-      await say({ phase: 'recognised', take: 'n-timeout-locked', surface: surfaceId() });
+      await say({ phase: 'recognised', take: 'n-lock-7s', surface: surfaceId() });
+      await elapse(0);
+      await flush();
       await elapse(300);
       const lockTarget = hold.geo!.t.lock;
       const lockY = hold.geo!.rootBottom - lockTarget.b;
@@ -2807,14 +2835,66 @@ describe('a hold the iOS App recognises', () => {
       move(el, lockY, lockX);
       up(el, lockY, lockX);
       expect(hold.phase).toBe('locked');
-      await elapse(9_699);
+      expect(native.notify).not.toHaveBeenCalledWith('success');
+      await elapse(4_600);
+      expect(hold.micStarting).toBe(true);
+      expect(hold.captureState).toBe('live');
+      await elapse(100);
       expect(hold.phase).toBe('locked');
-      await elapse(1);
+      expect(hold.micStarting).toBe(false);
+      expect(hold.awaitingLive).toBe(false);
+      expect(hold.captureState).toBe('no_sound');
+      expect(hold.seconds).toBe(5);
+      await elapse(2_000);
+      expect(hold.seconds).toBe(7);
+      await say({ phase: 'live', take: 'n-lock-7s', surface: surfaceId() });
+      expect(hold.phase).toBe('locked');
+      expect(hold.captureState).toBe('live');
+      expect(hold.seconds).toBe(7);
+      expect(native.impact).toHaveBeenCalledTimes(1);
+      expect(native.impact).toHaveBeenCalledWith('medium');
+      act(() => hold.cancelLocked());
+      act(() => hold.dismiss());
+
+      // 2) Held and released at 6 s without sound -> closes mic and shows `no-sound` note (never sends).
+      send.mockClear();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n-release-6s', surface: surfaceId() });
+      await elapse(6_000);
+      expect(hold.phase).toBe('listening');
+      expect(hold.captureState).toBe('no_sound');
+      expect(hold.seconds).toBe(6);
+      up(el);
       expect(hold.phase).toBe('idle');
       expect(hold.outcome).toBe('no-sound');
-      expect(pipeline.takes[1].abort).toHaveBeenCalled();
+      expect(pipeline.takes.at(-1)!.abort).toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
 
-      // 3) Locked with `live` at 2 s -> 5:00 cap hits at live + 300 s, not recognised + 300 s.
+      // 3) Locked and left alone with no sound: warning at 4:30 (270 s), ends at 5:00 (300 s) with mic closed and `no-sound` note.
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n-lock-cap', surface: surfaceId() });
+      await elapse(0);
+      await flush();
+      await elapse(300);
+      move(el, lockY, lockX);
+      up(el, lockY, lockX);
+      await elapse(4_700);
+      expect(hold.phase).toBe('locked');
+      expect(hold.captureState).toBe('no_sound');
+      expect(hold.seconds).toBe(5);
+      // 4:30 warning (270 s from recognised).
+      await elapse(265_000);
+      expect(hold.phase).toBe('locked');
+      expect(hold.seconds).toBe(270);
+      // 5:00 cap (300 s from recognised) closes the microphone and ends with `no-sound`.
+      await elapse(30_000);
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('no-sound');
+      expect(pipeline.takes.at(-1)!.abort).toHaveBeenCalled();
+
+      // 4) Locked with `live` at 2 s (before 5 s): 5:00 cap still counts from `live`.
       down(el);
       await elapse(200);
       await say({ phase: 'recognised', take: 'n-cap', surface: surfaceId() });
@@ -2828,7 +2908,7 @@ describe('a hold the iOS App recognises', () => {
       expect(hold.phase).toBe('locked');
       await elapse(1_250);
       expect(hold.phase).toBe('settling');
-      expect(pipeline.takes[2].finish).toHaveBeenCalledTimes(1);
+      expect(pipeline.takes.at(-1)!.finish).toHaveBeenCalledTimes(1);
     });
 
     it('counts the 500 ms minimum from recognised and never drops words on the card as too-short or no-sound (Ruling 3)', async () => {
@@ -3017,7 +3097,7 @@ describe('a hold the iOS App recognises', () => {
       });
     });
 
-    it('preserves earlier words and recordings after Cancel + Undo on 10 s timeout or pre-audio native end (Ruling 7)', async () => {
+    it('preserves earlier words and recordings after Cancel + Undo when replacement gets no sound or ends pre-audio (Rules 7 & 11-13)', async () => {
       const lockLive = async (words: string) => {
         native.holdLive.mockReturnValue(true);
         const el = await mountFollowed({ onSystemInterrupt: 'interrupt' });
@@ -3036,7 +3116,8 @@ describe('a hold the iOS App recognises', () => {
         return el;
       };
 
-      // 1) Undo-resume with words on card, then 10 s without audio: closes mic, keeps words interrupted, no vibration.
+      // 1) Undo-resume with words on card, then no audio: stays locked in drawing 4e at 5 s (no 10 s close, no buzz),
+      //    tapping Send at 6 s sends the earlier words cleanly, and leaving it until 5:00 cap keeps them as interrupted.
       await lockLive('前面的话');
       act(() => hold.cancelLocked());
       await elapse(500);
@@ -3049,19 +3130,25 @@ describe('a hold the iOS App recognises', () => {
       expect(hold.micStarting).toBe(true);
       expect(hold.awaitingLive).toBe(true);
       expect(native.notify).not.toHaveBeenCalledWith('success');
-      await elapse(9_700);
-      expect(hold.phase).toBe('interrupted');
-      expect(hold.interruptReason).toBe('system');
+      await elapse(4_600);
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(false);
+      expect(hold.captureState).toBe('no_sound');
       expect(hold.text).toBe('前面的话');
-      expect(hold.seconds).toBe(4);
       expect(native.impact).not.toHaveBeenCalled();
+      // Tap Send at 6 s: sends earlier words, closes replacement mic, nothing lost.
+      await elapse(1_000);
+      act(() => hold.sendLocked());
+      await flush();
+      expect(send).toHaveBeenCalledWith('前面的话', { input: 'voice' });
       expect(pipeline.takes[1].abort).toHaveBeenCalled();
       cleanup();
       await elapse(20);
 
-      // 2) Undo-resume of a take without preview (priorPromise + priorTakes), then 10 s without audio:
-      //    never aborts prior take, keeps resolved text as interrupted.
+      // 2) Undo-resume of a take without preview (priorPromise + priorTakes), then no audio until 5:00 cap:
+      //    does not close at 10 s, never aborts prior take, keeps resolved text as interrupted at 5:00 cap.
       pipeline.takes = [];
+      send.mockClear();
       await lockLive('');
       act(() => hold.cancelLocked());
       await elapse(500);
@@ -3071,8 +3158,14 @@ describe('a hold the iOS App recognises', () => {
       await flush();
       await elapse(9_700);
       await flush();
+      expect(hold.phase).toBe('locked');
+      expect(hold.captureState).toBe('no_sound');
+      expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
+      // Reaching 5:00 cap keeps the earlier words as interrupted (`cap`).
+      await elapse(290_000);
+      await flush();
       expect(hold.phase).toBe('interrupted');
-      expect(hold.interruptReason).toBe('system');
+      expect(hold.interruptReason).toBe('cap');
       expect(hold.text).toBe('先前说的一大段');
       expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
       expect(pipeline.takes[1].abort).toHaveBeenCalled();
@@ -3182,15 +3275,19 @@ describe('a hold the iOS App recognises', () => {
         expect(pipeline.takes[0].detach, `${tag} own-cancel`).not.toHaveBeenCalled();
       }
 
-      // 10 s timer while prior transcription is still pending: closes mic and clears starting
-      // immediately (P3 #2), then detaches failed prior on rejection and ends with no-sound.
+      // 5 s no-sound transition while prior transcription is still pending: switches to drawing 4e
+      // (clearing starting), and when Send is tapped after prior fails, detaches failed prior and ends with no-sound.
       const pendingResumed = await setupFailedPrior(true, 0, null);
-      await elapse(10_100);
+      await elapse(5_100);
       await flush();
-      expect(pendingResumed.abort).toHaveBeenCalled();
+      expect(pendingResumed.abort).not.toHaveBeenCalled();
+      expect(hold.phase).toBe('locked');
       expect(hold.micStarting).toBe(false);
       expect(hold.awaitingLive).toBe(false);
+      expect(hold.captureState).toBe('no_sound');
       await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('connection')));
+      await flush();
+      act(() => hold.sendLocked());
       await flush();
       expect(hold.phase).toBe('idle');
       expect(hold.outcome).toBe('no-sound');
@@ -3548,6 +3645,40 @@ describe('a hold the iOS App recognises', () => {
       } finally {
         delete win.__AVIBE_DESKTOP_SHELL__;
         delete win.__AVIBE_DESKTOP_VOICE__;
+      }
+
+      // 3) App ends a take AFTER audio arrived (without and with words on the card):
+      //    with VOICE_HOLD_STARTING_CARD off, card shows rc16's `dropped` (both branches bite).
+      for (const wordsOnCard of ['', '说到一半']) {
+        for (const captureClass of ['sound', 'no_frames'] as const) {
+          if (!wordsOnCard && captureClass === 'no_frames') continue;
+          cleanup();
+          await elapse(20);
+          pipeline.takes = [];
+          telemetry.emit.mockClear();
+          native.holdLive.mockReturnValue(true);
+          const el = await mountFollowed();
+          down(el);
+          await elapse(200);
+          await say({ phase: 'recognised', take: 'n-after-audio', surface: surfaceId() });
+          await elapse(100);
+          if (wordsOnCard) await speak(wordsOnCard);
+          pipeline.takes[0].captureClass.mockReturnValue(captureClass);
+          pipeline.takes[0].voiced.mockReturnValue(captureClass === 'sound');
+          await act(async () => pipeline.takes[0].reject(nativeCaptureEndedError('background')));
+          await flush();
+
+          expect(hold.phase, `${captureClass}/${wordsOnCard}`).toBe('interrupted');
+          expect(hold.interruptReason, `${captureClass}/${wordsOnCard}`).toBe('dropped');
+          expect(hold.text, `${captureClass}/${wordsOnCard}`).toBe(wordsOnCard);
+          expect(holdLogs()).toEqual([
+            expect.objectContaining({
+              outcome: 'interrupted',
+              interruptReason: captureClass === 'no_frames' ? 'mic-interrupted' : 'dropped',
+              dictationId: 'take-1',
+            }),
+          ]);
+        }
       }
     });
 

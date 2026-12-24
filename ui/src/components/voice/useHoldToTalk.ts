@@ -159,9 +159,10 @@ export const HOLD_MIN_TAKE_MS = 500;
 /** On iOS `voiceHold` 4+, how long after `recognised` the card waits for `live` before saying the
  *  microphone is still starting. A `live` within this grace never shows the starting words. */
 export const NATIVE_LIVE_GRACE_MS = 300;
-/** On iOS `voiceHold` 4+, the longest a take (held or locked) waits for real audio after
- *  `recognised` before closing the microphone and ending with `no-sound`. */
-export const NATIVE_LIVE_TIMEOUT_MS = 10_000;
+/** On iOS `voiceHold` 4+, how long after `recognised` without real audio before the card switches
+ *  from starting to the silent-microphone state (`captureState: 'no_sound'`, drawing 4e) and the
+ *  clock starts running from `recognised`. The take does not end by itself. */
+export const NATIVE_NO_SOUND_MS = 5_000;
 
 export type HoldToTalkOptions = {
   /** Sends the final text; resolves true once the message is accepted. */
@@ -291,6 +292,9 @@ type Take = {
   liveAt?: number;
   /** True once `NATIVE_LIVE_GRACE_MS` elapsed without `live` (the starting words were shown). */
   startingShown?: boolean;
+  /** True once `NATIVE_NO_SOUND_MS` elapsed without real audio (`captureState: 'no_sound'`,
+   *  clock running from `recognised` without jumping back if sound arrives later). */
+  noSoundShown?: boolean;
   /** The macOS Desktop early native take adopted by this take at hold recognition. */
   desktopAdopt?: string;
   /** This take was locked (hands-free) before or after the microphone opened. */
@@ -579,7 +583,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const retainedRetryText = useRef<{ take: Take; text: string } | null>(null);
   const clock = useRef<ReturnType<typeof setInterval> | null>(null);
   const startingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const liveTimeoutTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noSoundTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const armed = useRef(false);
   // Set while this hook releases the pointer itself, so its lostpointercapture is not the system's.
   const releasing = useRef(false);
@@ -728,11 +732,27 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     clock.current = null;
   }, []);
 
+  const startClockFor = useCallback((current: Take) => {
+    if (clock.current) return;
+    clock.current = setInterval(() => {
+      if (!mounted.current || take.current !== current) return;
+      if (current.awaitingLive && !current.noSoundShown) return;
+      const clockOrigin = current.liveAt ?? current.startedAt;
+      const elapsed = current.offsetSeconds + Math.floor((Date.now() - clockOrigin) / 1000);
+      if (phaseRef.current === 'locked' && elapsed >= LOCKED_MAX_SECONDS) {
+        updateSeconds(LOCKED_MAX_SECONDS);
+        finishTakeRef.current('cap');
+        return;
+      }
+      updateSeconds(elapsed);
+    }, 250);
+  }, [updateSeconds]);
+
   const clearLiveTimers = useCallback(() => {
     if (startingTimer.current) clearTimeout(startingTimer.current);
     startingTimer.current = null;
-    if (liveTimeoutTimer.current) clearTimeout(liveTimeoutTimer.current);
-    liveTimeoutTimer.current = null;
+    if (noSoundTimer.current) clearTimeout(noSoundTimer.current);
+    noSoundTimer.current = null;
   }, []);
 
   const releasePointer = useCallback(() => {
@@ -1104,17 +1124,23 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   ) => void>(() => undefined);
 
   /** Real audio has arrived for a `voiceHold` 4+ take (App `live` event, first non-zero PCM
-   *  sample on a page-started take, or live transcript words on the card): leave any starting
-   *  state, start the clock from now, and give the one speak-now vibration when the App did not. */
+   *  sample on a page-started take, or live transcript words on the card): leave any starting or
+   *  no-sound state, start the clock from now (unless it already started at 5 s from `recognised`),
+   *  and give the one speak-now vibration when the App did not. */
   const markTakeLive = useCallback((current: Take, opts?: { vibrate?: boolean }) => {
     if (take.current !== current || !current.awaitingLive || current.ending !== 'none') return;
     clearLiveTimers();
     current.awaitingLive = false;
     current.startingShown = false;
-    current.liveAt = Date.now();
+    const hadNoSound = Boolean(current.noSoundShown);
+    current.noSoundShown = false;
+    // Rule 11: if the clock already started running from `recognised` at 5 s, keep that origin so
+    // the clock never jumps back when sound arrives later.
+    if (!hadNoSound) current.liveAt = Date.now();
     if (mounted.current) {
       setMicStarting(false);
       setAwaitingLiveState(false);
+      if (hadNoSound) setCaptureState('live');
     }
     if (phaseRef.current === 'starting') {
       const heard = joinVoiceText(current.prefixText, `${current.heard.text}${current.heard.stash}`.trim());
@@ -1152,7 +1178,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const now = Date.now();
     const recognisedAt = extra.recognisedAt ?? now;
     const elapsedSinceRecognised = Math.max(0, now - recognisedAt);
-    const alreadyPastGrace = awaitingLive && elapsedSinceRecognised >= NATIVE_LIVE_GRACE_MS;
+    const alreadyNoSound = awaitingLive && elapsedSinceRecognised >= NATIVE_NO_SOUND_MS;
+    const alreadyPastGrace = awaitingLive && !alreadyNoSound && elapsedSinceRecognised >= NATIVE_LIVE_GRACE_MS;
     // The microphone the press opened is this take's from here: it records from now on.
     const opened = pageMic ? press.current?.mic ?? null : null;
     const holdStart = (pageMic || desktopNative) ? press.current?.holdStart ?? null : null;
@@ -1191,7 +1218,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         }
       },
       onCaptureState: (state) => {
-        if (take.current === current && mounted.current) setCaptureState(state);
+        if (take.current !== current || !mounted.current) return;
+        if (current.noSoundShown && state === 'live') return;
+        setCaptureState(state);
       },
       ...(pageLiveWait
         ? {
@@ -1235,7 +1264,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       ...(extra.priorPromise ? { priorPromise: extra.priorPromise } : {}),
       ...(extra.priorTakes?.length ? { priorTakes: extra.priorTakes } : {}),
       ...(adopt ? { adopt } : {}),
-      ...(awaitingLive ? { awaitingLive: true, startingShown: alreadyPastGrace } : {}),
+      ...(awaitingLive ? { awaitingLive: true, startingShown: alreadyPastGrace, noSoundShown: alreadyNoSound } : {}),
       ...(pageLiveWait ? { pageLiveWait: true } : {}),
       ...(desktopAdopt ? { desktopAdopt } : {}),
       sendMetadata: extra.sendMetadata ?? null,
@@ -1245,7 +1274,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     clearLiveTimers();
     if (mounted.current) {
       setMicStarting(alreadyPastGrace);
-      setAwaitingLiveState(awaitingLive);
+      setAwaitingLiveState(awaitingLive && !alreadyNoSound);
+      setCaptureState(alreadyNoSound ? 'no_sound' : 'live');
     }
     // The last take's words (kept for its toast) are not this one's (except when undo-resuming).
     updateText(prefixText);
@@ -1254,59 +1284,43 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // The card appears at once at `recognised` (or page take start on `voiceHold` 4+). On
     // `voiceHold` 4+, if real audio (`live`) has not arrived after `NATIVE_LIVE_GRACE_MS`, the
     // card says the microphone is still starting; a `live` within that grace never shows those
-    // words. With no audio after `NATIVE_LIVE_TIMEOUT_MS`, the take closes cleanly with `no-sound`.
+    // words. After `NATIVE_NO_SOUND_MS` without real audio, the card switches to drawing 4e
+    // (`captureState: 'no_sound'`) and the clock runs from `recognised` (Rule 11).
     if (extra.locked) toPhase('locked');
     else if (adopt || pageLiveWait) toPhase(armed.current ? 'armed' : alreadyPastGrace ? 'starting' : 'listening');
-    if (awaitingLive) {
+    if (awaitingLive && !alreadyNoSound) {
       if (!alreadyPastGrace) {
         startingTimer.current = setTimeout(() => {
           startingTimer.current = null;
-          if (take.current !== current || !current.awaitingLive || current.ending !== 'none') return;
+          if (take.current !== current || !current.awaitingLive || current.noSoundShown || current.ending !== 'none') return;
           current.startingShown = true;
           if (mounted.current) setMicStarting(true);
           if (phaseRef.current === 'listening') toPhase('starting');
         }, NATIVE_LIVE_GRACE_MS - elapsedSinceRecognised);
       }
-      const timeoutRemaining = Math.max(0, NATIVE_LIVE_TIMEOUT_MS - elapsedSinceRecognised);
-      liveTimeoutTimer.current = setTimeout(() => {
-        liveTimeoutTimer.current = null;
+      noSoundTimer.current = setTimeout(() => {
+        noSoundTimer.current = null;
         if (take.current !== current || !current.awaitingLive || current.ending !== 'none') return;
-        // Ruling 7: if the hold carries an earlier part (after Cancel + Undo), close this
-        // microphone and leave that part as an interrupted take, with no vibration and no `live`.
-        const hasEarlier = Boolean(
-          current.prefixText.trim()
-          || current.priorPromise
-          || current.priorTakes?.length,
-        );
-        if (hasEarlier) {
-          current.ending = 'system';
-          current.dictation.abort();
-          // Clear starting state as soon as the timer closes the microphone, even while waiting
-          // for a pending earlier transcription.
-          current.awaitingLive = false;
-          current.startingShown = false;
-          if (mounted.current) {
-            setMicStarting(false);
-            setAwaitingLiveState(false);
-          }
-          if (current.priorPromise) {
-            void resolveCombinedWords(current, '').then((combined) => {
-              if (take.current !== current) return;
-              const trimmed = combined.trim();
-              if (trimmed) interrupt('system', trimmed);
-              else end('no-sound');
-            });
-          } else if (current.prefixText.trim()) {
-            interrupt('system', current.prefixText.trim());
-          } else {
-            end('no-sound');
-          }
+        current.startingShown = false;
+        current.noSoundShown = true;
+        if (mounted.current) {
+          setMicStarting(false);
+          setAwaitingLiveState(false);
+          setCaptureState('no_sound');
+        }
+        if (phaseRef.current === 'starting') {
+          const heard = joinVoiceText(current.prefixText, `${current.heard.text}${current.heard.stash}`.trim());
+          toPhase(heard ? 'recording' : 'listening');
+        }
+        const elapsed = current.offsetSeconds + Math.floor((Date.now() - current.startedAt) / 1000);
+        if (phaseRef.current === 'locked' && elapsed >= LOCKED_MAX_SECONDS) {
+          updateSeconds(LOCKED_MAX_SECONDS);
+          finishTakeRef.current('cap');
           return;
         }
-        current.ending = 'cancel';
-        current.dictation.abort();
-        end('no-sound');
-      }, timeoutRemaining);
+        updateSeconds(elapsed);
+        startClockFor(current);
+      }, NATIVE_NO_SOUND_MS - elapsedSinceRecognised);
     }
     void dictation.done.then((words) => settle(current, words), (error: unknown) => fail(current, error));
     void dictation.start().then(() => {
@@ -1332,17 +1346,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         toPhase('listening');
         impactFeedback('medium');
       }
-      clock.current = setInterval(() => {
-        if (!mounted.current || take.current !== current || current.awaitingLive) return;
-        const clockOrigin = current.liveAt ?? current.startedAt;
-        const elapsed = current.offsetSeconds + Math.floor((Date.now() - clockOrigin) / 1000);
-        if (phaseRef.current === 'locked' && elapsed >= LOCKED_MAX_SECONDS) {
-          updateSeconds(LOCKED_MAX_SECONDS);
-          finishTakeRef.current('cap');
-          return;
-        }
-        updateSeconds(elapsed);
-      }, 250);
+      startClockFor(current);
     }, (error: unknown) => {
       // The App no longer had the take (it waits a second for the page, or the system ended it):
       // while the finger is still down, the page starts the take itself, as it does elsewhere.
@@ -1366,7 +1370,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       fail(current, error);
       dictation.abort();
     });
-  }, [clearLiveTimers, end, fail, interrupt, level, markTakeLive, resolveCombinedWords, settle, toPhase, updateSeconds, updateStash, updateText]);
+  }, [clearLiveTimers, fail, level, markTakeLive, settle, startClockFor, toPhase, updateSeconds, updateStash, updateText]);
   const startTake = useCallback((granted: boolean, pressedAt: number, adopt?: string, extra: StartTakeExtra = {}) => {
     const loaded = getLoadedVoiceRuntime();
     if (loaded) {
@@ -1668,10 +1672,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       }
       return;
     }
-    if (!current.started) {
-      // Undo-resumed locked take ended (Send, Edit, or interruption) while the replacement
-      // microphone was still opening: abort only the unstarted replacement and settle/preserve the
-      // restored prior words instead of discarding them as a slip.
+    if (!current.started || (current.awaitingLive && hasPrefix && !hasHeard)) {
+      // Undo-resumed locked take ended (Send, Edit, interruption, or 5:00 cap) while the
+      // replacement microphone was still opening or never received real audio: abort only the
+      // replacement and settle/preserve the restored prior words (or detach a failed prior).
       if (hasPrefix) {
         stopClock();
         armed.current = false;
@@ -1681,7 +1685,12 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
           if (take.current !== current) return;
           const trimmed = combined.trim();
           if (!trimmed) {
-            end(how === 'system' || !current.granted ? 'asking' : 'too-short');
+            if (current.awaitingLive) {
+              if (how === 'system') end('no-sound', { outcome: 'interrupted', interruptReason: 'mic-interrupted' });
+              else end('no-sound');
+            } else {
+              end(how === 'system' || !current.granted ? 'asking' : 'too-short');
+            }
             return;
           }
           if (how === 'edit') landEdit(current, trimmed);
@@ -1784,9 +1793,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // Ruling 2: one vibration, and it means speak. Locking while still starting gives no
     // vibration; the page gives it when `live` arrives (the App gives none with the finger up).
     if (!current.awaitingLive) void nativeHapticNotify('success');
+    const clockRunning = !current.awaitingLive || Boolean(current.noSoundShown);
     const clockOrigin = current.liveAt ?? current.startedAt;
-    const elapsed = current.offsetSeconds + (current.started && !current.awaitingLive ? Math.floor((Date.now() - clockOrigin) / 1000) : 0);
-    if (current.started && !current.awaitingLive && elapsed >= LOCKED_MAX_SECONDS) {
+    const elapsed = current.offsetSeconds + (current.started && clockRunning ? Math.floor((Date.now() - clockOrigin) / 1000) : 0);
+    if (current.started && clockRunning && elapsed >= LOCKED_MAX_SECONDS) {
       updateSeconds(LOCKED_MAX_SECONDS);
       finishTake('cap');
       return;
@@ -2272,7 +2282,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (clock.current) clearInterval(clock.current);
     if (startingTimer.current) clearTimeout(startingTimer.current);
-    if (liveTimeoutTimer.current) clearTimeout(liveTimeoutTimer.current);
+    if (noSoundTimer.current) clearTimeout(noSoundTimer.current);
     if (press.current) {
       clearTimeout(press.current.timer);
       if (press.current.ringTimer) clearTimeout(press.current.ringTimer);

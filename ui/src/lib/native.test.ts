@@ -507,15 +507,14 @@ describe("the iOS App's own hold recognition", () => {
     ]);
   });
 
-  it('recognises voiceHold 4+ for deferred speak-now vibration and live event only when VOICE_HOLD_STARTING_CARD is on', () => {
+  it('recognises voiceHold 4+ for deferred speak-now vibration and live event when VOICE_HOLD_STARTING_CARD is on', () => {
     installBridge({ capabilities: { voice: 1, voiceCapture: 1, voiceHold: 3 } });
     expect(hasNativeVoiceHold()).toBe(true);
     expect(hasNativeVoiceHoldStart()).toBe(true);
     expect(hasNativeVoiceHoldLive()).toBe(false);
 
     installBridge({ capabilities: { voice: 1, voiceCapture: 1, voiceHold: 4 } });
-    expect(VOICE_HOLD_STARTING_CARD).toBe(false);
-    expect(hasNativeVoiceHoldLive()).toBe(false);
+    expect(hasNativeVoiceHoldLive()).toBe(VOICE_HOLD_STARTING_CARD);
   });
 });
 
