@@ -167,7 +167,7 @@ function TopicsPlaceContent({
           >
             <ChevronLeft className="size-[18px]" />
           </button>
-          <h2 className="min-w-0 truncate text-[13px] font-semibold text-muted">{placeTitle}</h2>
+          <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">{placeTitle}</h2>
         </div>
 
         <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
