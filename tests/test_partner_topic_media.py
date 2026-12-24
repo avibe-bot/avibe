@@ -14,7 +14,7 @@ from storage import media_service, topic_list_setting
 from storage.models import media_objects
 from tests.test_avibe_rooms import reply
 from tests.test_partner_topic_talk import (  # noqa: F401
-    _Harness, _context, accept, create, end, history, management_http, partner, send, start, talk,
+    _Harness, _context, accept, consume_topic, create, end, history, management_http, partner, send, start, talk,
 )
 from tests.test_workbench_media import _png_bytes
 
@@ -123,6 +123,7 @@ async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, mana
     tid = start(engine, wakes)
     with engine.begin() as conn:
         accept(conn, tid)
+    await consume_topic(engine, wakes[0]['id'])
     pic, doc = tmp_path / 'plot.png', tmp_path / 'notes.txt'
     pic.write_bytes(_png_bytes(3, 4))
     doc.write_text('notes')
