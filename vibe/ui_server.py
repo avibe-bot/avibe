@@ -12619,7 +12619,8 @@ def sessions_create():
     agent_backend = (payload.get("agent_backend") or "").strip()
     agent_id = payload.get("agent_id")
     agent_name = payload.get("agent_name")
-    if not project_id:
+    root = "project_id" in payload and payload["project_id"] is None
+    if not project_id and not root:
         return jsonify({"error": "project_id is required"}), 400
     # When the caller doesn't pin a backend/agent (a plain "new chat"), leave
     # agent_backend empty rather than stamping a concrete backend onto the
@@ -12629,7 +12630,7 @@ def sessions_create():
     # be ignored. Leaving it empty lets the shared resolver pick the default
     # Vibe Agent — including default_agent_name — at dispatch time.
 
-    scope_id = _project_to_scope_id(project_id)
+    scope_id = None if root else _project_to_scope_id(project_id)
     metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
     engine = _projects_engine()
     try:
@@ -12637,8 +12638,22 @@ def sessions_create():
             from storage.agent_session_rows import reserve_write_lock
 
             reserve_write_lock(conn)
+            workdir = None
+            if root:
+                from core.vibe_agents import ensure_default_agent_access
+                from storage import sessions_service, topic_list_setting
+
+                if not topic_list_setting.enabled(conn):
+                    return jsonify({"error": "project_id is required"}), 400
+                context = getattr(g, "authorization_context", None)
+                if not _has_runtime_management_access(context):
+                    raise workbench_sessions_service.ProjectAccessDeniedError
+                if not agent_id and not agent_name:
+                    default = ensure_default_agent_access(conn, user_context=context, missing_is_error=True)
+                    agent_id = default.id
+                workdir = sessions_service.root_chat_workdir()
             if agent_id or agent_name:
-                identity = _workbench_selected_identity(conn, project_id, agent_id, agent_name)
+                identity = _workbench_selected_identity(conn, None if root else project_id, agent_id, agent_name)
                 agent_id = identity["id"]
                 agent_name = identity["name"]
                 agent_backend = identity["backend"]
@@ -12652,6 +12667,7 @@ def sessions_create():
                 model=payload.get("model"),
                 reasoning_effort=payload.get("reasoning_effort"),
                 title=payload.get("title"),
+                workdir=workdir,
                 metadata=metadata,
                 speed=payload.get("speed"),
                 authorization_context=getattr(g, "authorization_context", None),
