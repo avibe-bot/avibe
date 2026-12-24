@@ -37,7 +37,7 @@ def _merge(manager, text, *, harness=True):
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex", "vibey", "opencode"])
-def test_archive_retires_a_joined_report_returned_to_the_queue_at_restart(managers, backend):
+def test_archive_retires_a_joined_report_returned_to_the_queue_at_restart(managers, backend, monkeypatch):
     """A crash before Stop must neither replay a joined report nor block restore forever."""
     from core.controller import Controller
     from storage import workbench_sessions_service as sessions
@@ -55,6 +55,17 @@ def test_archive_retires_a_joined_report_returned_to_the_queue_at_restart(manage
     controller.session_turns = restarted
     restarted._active_identity = lambda *_args, **_kwargs: None
 
+    if backend == "opencode":
+        # Let a wrongly scheduled queue resume claim the report before the archive sweep.
+        settle = restarted.fail_restored_backend_turn_async
+
+        async def slow_cleanup(*args, **kwargs):
+            result = await settle(*args, **kwargs)
+            await asyncio.sleep(0.05)
+            return result
+
+        monkeypatch.setattr(restarted, "fail_restored_backend_turn_async", slow_cleanup)
+
     async def restart():
         await restarted.recover_durable_delivery_state(service_restart=True)
         _seed_session(engine, "ses_control")
@@ -63,6 +74,7 @@ def test_archive_retires_a_joined_report_returned_to_the_queue_at_restart(manage
         await controller._settle_archived_orphans()
         with engine.begin() as conn:
             assert [item["dispatch_text"] for item in store.list_queued(conn, "ses_control")] == ["still wanted"]
+            assert list(conn.scalars(select(session_turns.c.id).where(session_turns.c.session_id == "ses_fsm"))) == [tid]
             assert sessions.restore_session(conn, "ses_fsm")["status"] == "active"
         await restarted._resume_post_terminal("ses_fsm")
 

@@ -1785,7 +1785,7 @@ class Controller:
         for turn_id, sid, backend in await asyncio.to_thread(orphans):
             try:
                 if sid not in manager.in_flight and manager._active_identity(backend, sid, turn_id) is None:
-                    await settle(turn_id, backend=backend, reason="archive_without_owner")
+                    await settle(turn_id, backend=backend, reason="archive_without_owner", resume_successors=False)
             except Exception:
                 logger.exception("Could not settle archived Turn %s; retry on next startup", turn_id)
 

@@ -14958,6 +14958,7 @@ class SessionTurnManager:
         backend: str,
         reason: str,
         notify_interrupted: bool = False,
+        resume_successors: bool = True,
     ) -> bool:
         """Nonblocking terminal-fail for an exact durable owner whose backend restore failed."""
 
@@ -14994,10 +14995,12 @@ class SessionTurnManager:
                     evidence={"backend": backend, "reason": reason},
                     abandon_unaccepted_start=True,
                     is_delivered_outcome=False,
+                    resume_successors=resume_successors,
                 ),
             )
         else:
             session_id = pending.session_id
+            pending.resume_successors = pending.resume_successors and resume_successors
         result = await self._join_terminal_cleanup(turn_id)
         if self._pending_terminals.get(turn_id) is pending:
             raise RuntimeError(f"durable terminal completion is unresolved: {turn_id}")
