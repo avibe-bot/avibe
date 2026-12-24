@@ -240,9 +240,14 @@ export function WaitsPage() {
   );
 
   const applyListResult = useCallback((result: HarnessWaitsResult) => {
-    setWaits(result.waits);
-    setCounts(result.counts);
-    setTotal(result.total);
+    setWaits(Array.isArray(result.waits) ? result.waits : []);
+    setCounts({
+      waiting: result.counts?.waiting ?? 0,
+      problem: result.counts?.problem ?? 0,
+      paused: result.counts?.paused ?? 0,
+      finished: result.counts?.finished ?? 0,
+    });
+    setTotal(typeof result.total === 'number' ? result.total : 0);
     setServerHasMore(typeof result.has_more === 'boolean' ? result.has_more : null);
     setHasLoadedList(true);
     setListError(null);
@@ -317,9 +322,14 @@ export function WaitsPage() {
               deferredListRef.current = { queryKey: reqQueryKey, result };
               return;
             }
-            setWaits(result.waits);
-            setCounts(result.counts);
-            setTotal(result.total);
+            setWaits(Array.isArray(result.waits) ? result.waits : []);
+            setCounts({
+              waiting: result.counts?.waiting ?? 0,
+              problem: result.counts?.problem ?? 0,
+              paused: result.counts?.paused ?? 0,
+              finished: result.counts?.finished ?? 0,
+            });
+            setTotal(typeof result.total === 'number' ? result.total : 0);
             setServerHasMore(typeof result.has_more === 'boolean' ? result.has_more : null);
             setHasLoadedList(true);
             setListError(null);
@@ -367,7 +377,7 @@ export function WaitsPage() {
           : api.getHarnessWatch(target.id, { handleError: false }).then((r) => r.watch);
       const runsPromise = api
         .listHarnessRuns({ definitionId: target.id, limit: 5 }, { handleError: false })
-        .then((r) => r.runs);
+        .then((r) => (Array.isArray(r.runs) ? r.runs : []));
 
       const [itemResult, runsResult] = await Promise.allSettled([itemPromise, runsPromise]);
       if (detailSeqRef.current !== seq) return;
@@ -514,8 +524,8 @@ export function WaitsPage() {
     if (!ownerParam) return null;
     const bot = botsBySessionId.get(ownerParam);
     if (bot) return displayName(bot);
-    const matchingRow = waits.find((row) => row.owner.session_id === ownerParam);
-    if (matchingRow?.owner.title) return matchingRow.owner.title;
+    const matchingRow = waits.find((row) => row.owner?.session_id === ownerParam);
+    if (matchingRow?.owner?.title) return matchingRow.owner.title;
     return ownerParam;
   }, [ownerParam, botsBySessionId, displayName, waits]);
 

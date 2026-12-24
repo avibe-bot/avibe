@@ -241,8 +241,9 @@ export function resolveWaitOwner(
 }
 
 function problemPrefix(row: HarnessWaitRow, t: TFunction): string {
-  if (row.consecutive_failures >= 2) return t('harness.health.failing');
-  if (row.consecutive_failures === 1) return t('waits.row.lastRunFailed');
+  const failures = row.consecutive_failures ?? 0;
+  if (failures >= 2) return t('harness.health.failing');
+  if (failures === 1) return t('waits.row.lastRunFailed');
   if (row.kind === 'watch' && row.runtime?.running === false) {
     return t('harness.row.processDead');
   }
@@ -579,7 +580,7 @@ function formatOpenedWhy(
   if (summaryKey || item.last_error) {
     const sentences: string[] = [];
     if (summaryKey) sentences.push(t(summaryKey));
-    if (item.consecutive_failures >= 2) {
+    if ((item.consecutive_failures ?? 0) >= 2) {
       sentences.push(t('waits.open.consecutiveFailures', { count: item.consecutive_failures }));
     }
     if (item.last_exit_code != null && definitionExitCodeTone(item) === 'failure') {
@@ -714,13 +715,15 @@ function formatOpenedMore(
     label: t('harness.detail.agent'),
     value: formatAgentValue(watch, agent, effortMenus, t),
   });
-  if (watch.timeout_seconds > 0 || watch.lifetime_timeout_seconds > 0) {
+  const watchTimeout = watch.timeout_seconds ?? 0;
+  const watchLifetime = watch.lifetime_timeout_seconds ?? 0;
+  if (watchTimeout > 0 || watchLifetime > 0) {
     const parts: string[] = [];
-    if (watch.timeout_seconds > 0) {
-      parts.push(t('harness.detail.timeoutSeconds', { seconds: watch.timeout_seconds }));
+    if (watchTimeout > 0) {
+      parts.push(t('harness.detail.timeoutSeconds', { seconds: watchTimeout }));
     }
-    if (watch.lifetime_timeout_seconds > 0) {
-      parts.push(formatElapsed(watch.lifetime_timeout_seconds, t));
+    if (watchLifetime > 0) {
+      parts.push(formatElapsed(watchLifetime, t));
     }
     more.push({
       label: t('harness.detail.timeout'),
