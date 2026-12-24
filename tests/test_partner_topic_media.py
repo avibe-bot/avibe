@@ -21,7 +21,7 @@ from tests.test_workbench_media import _png_bytes
 
 def upload(owner, sid, name='private.txt', mime='text/plain', data=b'private'):
     url = f'/api/sessions/{sid}/attachments'
-    payload = {'name': name, 'mime': mime, 'data': base64.b64encode(data).decode(), 'upload_id': 'u' * 16 + name.split('.')[0]}
+    payload = {'name': name, 'mime': mime, 'data': base64.b64encode(data).decode(), 'upload_id': 'u' * 16 + re.sub(r'[^a-zA-Z0-9]', '', name)}
     first = owner('POST', url, payload=payload)
     assert first.status_code == 201, first.text
     again = owner('POST', url, payload=payload)
@@ -55,9 +55,10 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
     doc, other = upload(owner, a), upload(owner, b)
     assert post(owner, b, [doc]).status_code == 400 and not wakes
     assert post(owner, 'ses_main', [doc]).status_code == 400 and not wakes
-    first = post(owner, a, [pic, doc])
+    first = post(owner, a, [dict(pic, name='forged', url='/other', local_path='/other'), pic, doc])
     assert first.status_code == 200, first.text
     assert first.get_json()['content']['attachments'] == [pic, doc]
+    assert owner('GET', f'/api/sessions/{a}').get_json()['title'] == 'private'
     again = post(owner, a, [dict(pic, width=88), doc])
     assert again.get_json()['id'] == first.get_json()['id']
     assert wakes.pop() == wakes[0] and len(history(engine, a)) == 1
@@ -80,6 +81,15 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
     assert [f.local_path for f in recovered[2]] == [f.local_path for f in ctx.files]
     rendered = await h.agent._render_input('ses_main', 'look', recovered[2], None)
     snapshot = rendered.content[-1].media_token
+    read = h.agent.media.image_sink('ses_main')
+    alias = tmp_path / 'alias.png'
+    alias.symlink_to(ctx.files[0].local_path)
+    assert await read(alias.read_bytes(), 'image/png', str(alias)) == snapshot
+    with engine.begin() as conn:
+        snap = Path(media_service.get_by_token(conn, snapshot)['local_path'])
+        assert rewrite_agent_media(conn, scope_id=None, session_id='ses_main',
+                                   text=f'![image]({snap.as_uri()})') == '![image]()'
+    assert await read(snap.read_bytes(), 'image/png', str(snap)) == snapshot
     for sid, token in ((a, pic['token']), (a, doc['token']), (b, other['token']), (a, snapshot)):
         assert_private(engine, owner, member, sid, token)
     assert end(engine, tid)
@@ -115,7 +125,7 @@ async def test_voice_metadata_reaches_topic_and_partner_not_just_display(talk, m
 
 
 @pytest.mark.asyncio
-async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, management_http, tmp_path):
+async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, management_http, tmp_path, monkeypatch):
     engine, owner, wakes = talk
     sid = create(owner, 'main')
     room = 'avibe::channel::' + sid
@@ -128,10 +138,22 @@ async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, mana
     pic.write_bytes(_png_bytes(3, 4))
     doc.write_text('notes')
     links = f'![plot]({pic.as_uri()}) [notes]({doc.as_uri()})'
+    probes = []
+    probe = media_service._probe_image_dimensions
+
+    def checked(*args):
+        # An independent writer can still enter when the file header is read.
+        with engine.begin() as conn:
+            conn.exec_driver_sql('BEGIN IMMEDIATE')
+            probes.append(args[-1])
+        return probe(*args)
+
+    monkeypatch.setattr(media_service, '_probe_image_dimensions', checked)
     for bad in ('$<TOKEN>', '<envelope subject="Ask"/>'):
         assert (await reply(engine, room, links + '\n' + bad, turn=tid))['code'] == 'unsupported'
     assert (await reply(engine, 'avibe::channel::other', links, turn=tid))['code'] == 'unsupported'
     assert (await reply(engine, room, links + '\n---\n[Yes] | [No]', turn=tid))['ok']
+    assert str(pic) in probes
     assert end(engine, tid, text=links)
     result, = history(engine, sid)[1:]
     match = re.fullmatch(r'!\[plot\]\(/api/media/([^?]+)\?w=3&h=4\) \[notes\]\(/api/media/([^)]+)\)', result[1])
@@ -140,3 +162,18 @@ async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, mana
         assert set(conn.scalars(select(media_objects.c.token))) == set(match.groups())
     for token in match.groups():
         assert_private(engine, owner, management_http('member'), sid, token)
+
+
+@pytest.mark.parametrize('name', ['image.png', 'IMG_1234.png', 'Screenshot 2026-01-01.png'])
+def test_unnamed_image_has_no_english_title_but_invites_the_partner_once(talk, name):
+    from core.agent_input import harness_hints
+    from storage import message_deliveries as store
+
+    _, owner, wakes = talk
+    sid = create(owner)
+    pic = upload(owner, sid, name, 'image/png', _png_bytes(3, 4))
+    assert post(owner, sid, [pic]).status_code == 200
+    assert not owner('GET', f'/api/sessions/{sid}').get_json()['title']
+    send(owner, sid, 'Second')
+    first, second = [store.scheduled_delivery_provenance(store.delivery_payload(w))['platform_specific'] for w in wakes]
+    assert harness_hints(first) and not harness_hints(second)

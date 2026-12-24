@@ -14817,21 +14817,10 @@ async def _workbench_attachment_error(code: str, status: int):
 
 
 def _workbench_attachment_response(result: Any):
-    return (
-        jsonify(
-            {
-                "token": result.token,
-                "name": result.name,
-                "mime": result.mime,
-                "size": result.size,
-                "kind": result.kind,
-                "url": f"/api/media/{result.token}",
-                "width": result.width,
-                "height": result.height,
-            }
-        ),
-        201 if result.created else 200,
-    )
+    from core.workbench_media import upload_card
+
+    card = upload_card(result.token, result.name, result.mime, result.size, result.kind, result.width, result.height)
+    return jsonify(card), 201 if result.created else 200
 
 
 @app.post("/api/sessions/{session_id}/attachments", include_in_schema=False)

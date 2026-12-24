@@ -92,10 +92,16 @@ class MediaSnapshots:
         return ImageBlock(mime_type=mime_type, media_token=token, name=name or Path(path).name)
 
     def image_sink(self, session_id: str):
-        """The ``read`` tool's sink: ``(bytes, mime_type, name) -> media token``."""
+        """Keep a read-tool copy under the original file's reader boundary."""
 
-        async def sink(data: bytes, mime_type: str, name: str) -> str:
-            return await self.snapshot(data, mime_type, session_id=session_id, name=name)
+        def owner(path):
+            canonical = str(Path(path).resolve())
+            with self._engine.connect() as conn:
+                return media_service.topic_path_owner(conn, canonical, session_id) or session_id
+
+        async def sink(data: bytes, mime_type: str, path: str) -> str:
+            sid = await asyncio.to_thread(owner, path)
+            return await self.snapshot(data, mime_type, session_id=sid, name=Path(path).name)
 
         return sink
 

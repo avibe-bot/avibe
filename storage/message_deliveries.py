@@ -2587,6 +2587,7 @@ def terminalize_turn(
             row['id'].startswith(TOPIC_INPUT) for row in deliveries_for_turn(conn, turn_id)
         ):
             del evidence['topic_media_text']
+            evidence.pop('topic_media', None)
     terminal_at = turn_now_iso()
     stopped = (
         outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"

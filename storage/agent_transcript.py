@@ -509,6 +509,12 @@ class SQLiteTranscriptStore:
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
 
+        earlier_media = None
+        if superseded and 'file://' in display_text:
+            from core.workbench_media import prepare_reply_media
+
+            earlier_media = await asyncio.to_thread(prepare_reply_media, display_text)
+
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
             seq = _next_context_seq(conn, session_id)
@@ -524,6 +530,8 @@ class SQLiteTranscriptStore:
             private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
             kind = 'assistant' if private else resolved_type
             if private and superseded and kind != resolved_type:
+                if earlier_media is not None:
+                    row_metadata_for_write['topic_media'] = earlier_media
                 row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
             row = messages_service.append(
                 conn,

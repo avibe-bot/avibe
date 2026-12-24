@@ -8846,6 +8846,18 @@ class SessionTurnManager:
         start_deferred = False
         linked_activation_deferred = False
         claimed_successor_was_linked = False
+        if (evidence or {}).get('topic_media_text'):
+            from core.workbench_media import prepare_reply_media
+
+            # A direct Bot answer needs this only if a topic joined by steer.
+            with self._sqlite_engine().connect() as reader:
+                topic_input = any(row['id'].startswith(delivery_store.TOPIC_INPUT)
+                                  for row in delivery_store.deliveries_for_turn(reader, turn_id))
+            evidence = dict(evidence)
+            if topic_input:
+                evidence['topic_media'] = prepare_reply_media(evidence['topic_media_text'])
+            else:
+                del evidence['topic_media_text']
         with run_update_event_transaction(self._sqlite_engine()) as conn:
             if try_write_lock:
                 if not _try_reserve_write_lock(conn):

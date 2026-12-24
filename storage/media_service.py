@@ -88,6 +88,53 @@ def _probe_image_dimensions(
     return None, None
 
 
+class PrivateTopicPath(ValueError):
+    """A private file cannot be published under a new reader boundary."""
+
+
+def topic_path_owner(conn, path, session_id):
+    """A read or re-link of an existing file is not an independent new upload.
+
+    The local_path prefix of ix_media_objects_dedup covers uploads, replies
+    and content-addressed snapshots. Keep independent grants to identical
+    content; revocation never makes a private path public.
+    """
+    from storage.agent_session_rows import is_partner_topic
+
+    c = media_objects.c
+    owner = None
+    for sid, revoked in conn.execute(select(c.session_id, c.revoked_at).where(c.local_path == path)):
+        if sid == session_id and not revoked:
+            return None
+        if is_partner_topic(sid):
+            owner = sid
+    return owner
+
+
+def _fingerprint(local_path):
+    if is_mobile_private_path(local_path):
+        raise ValueError("Private mobile storage is unavailable to media")
+    require_non_database_file(local_path)
+    path = Path(local_path)
+    try:
+        if path.is_file():
+            stat = path.stat()
+            return stat.st_size, stat.st_mtime_ns
+    except OSError:
+        pass
+    return None, None
+
+
+def prepare_reply_file(local_path, kind):
+    """Filesystem half of registration. The proxy revalidates at open."""
+    safe = str(Path(local_path).resolve())
+    size, mtime = _fingerprint(safe)
+    if size is None:
+        raise ValueError('Not a regular file')
+    mime = mimetypes.guess_type(safe)[0]
+    return [safe, size, mtime, *_probe_image_dimensions(kind, mime, safe)]
+
+
 def register(
     conn: Connection,
     *,
@@ -99,6 +146,7 @@ def register(
     file_name: Optional[str] = None,
     content_type: Optional[str] = None,
     message_id: Optional[str] = None,
+    prepared=None,
 ) -> str:
     """Register *local_path* under a token and return it, reusing an existing
     token for the same file so its proxy URL is stable + cacheable.
@@ -111,23 +159,13 @@ def register(
     derived from the path when not supplied so the proxy response and UI card
     don't re-compute them.
     """
-    if is_mobile_private_path(local_path):
-        raise ValueError("Private mobile storage is unavailable to media")
-    require_non_database_file(local_path)
+    if source == 'agent_reply' and topic_path_owner(conn, str(local_path), session_id):
+        raise PrivateTopicPath()
     path = Path(local_path)
     name = file_name or path.name
     ext = (path.suffix.lower().lstrip(".") or None)
     ctype = content_type or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-    size: Optional[int] = None
-    mtime_ns: Optional[int] = None
-    try:
-        if path.is_file():
-            stat = path.stat()
-            size = stat.st_size
-            mtime_ns = stat.st_mtime_ns
-    except OSError:
-        size = None
-        mtime_ns = None
+    size, mtime_ns = prepared[1:3] if prepared else _fingerprint(local_path)
 
     # Reuse an existing live token for the same fingerprint (stable, cacheable
     # URL). Only when both size + mtime are known — an unstattable file can't be
@@ -153,7 +191,7 @@ def register(
 
     # Read image dimensions only for a freshly-minted row (a dedup hit above
     # already carries them) so the UI can reserve the image's box before it loads.
-    width_px, height_px = _probe_image_dimensions(kind, ctype, str(local_path))
+    width_px, height_px = prepared[3:] if prepared else _probe_image_dimensions(kind, ctype, str(local_path))
 
     token = _new_token()
     created_at = utc_now_iso_z(timespec="seconds")
