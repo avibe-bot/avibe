@@ -2222,6 +2222,8 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
 
         client = SimpleNamespace(
             query=AsyncMock(side_effect=_query_at_native_boundary),
+            _vibe_current_model="selected-model",
+            _vibe_reasoning_effort="high",
             _vibe_runtime_base_session_id="wechat_o9:reviewer",
             _vibe_runtime_session_key=runtime_key,
         )
@@ -2266,6 +2268,9 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             controller.session_handler.get_or_create_claude_session.side_effect = prepare_session
             await agent.handle_message(request)
         await asyncio.sleep(0)
+        self.assertEqual(request_context.platform_specific["run_route"], {
+            "model": "selected-model", "reasoning_effort": "high",
+        })
 
         controller.session_handler.get_or_create_claude_session.assert_awaited_once()
         self.assertEqual(mark_active_calls, [runtime_key])

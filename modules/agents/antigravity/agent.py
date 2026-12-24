@@ -1398,6 +1398,7 @@ class AntigravityAgent(AcpRuntimeBase):
         turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks)
 
         mark_backend_dispatch_attempted(request.context)
+        self.record_run_route(request.context, applied.model, applied.effort)
         self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
 
         if skill_catalog is not None:
