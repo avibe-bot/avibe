@@ -137,11 +137,11 @@ fn desktop_pair_requires_both_exact_markers_and_reverts_on_controller_rollback()
     let environment = paths.driver_environment(profile);
     assert!(environment.contains(&(
         "CUA_DRIVER_MANAGED_POLICY_FILE".into(),
-        root.join("desktop-control/policy.yaml").into_os_string(),
+        root.join(r"desktop-control\policy.yaml").into_os_string(),
     )));
     assert!(environment.contains(&(
         "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY".into(),
-        root.join("state/desktop-control-policy.json").into_os_string(),
+        root.join(r"state\desktop-control-policy.json").into_os_string(),
     )));
     let previous = cache.clone();
     payload["computer_use_desktop_profile"] = json!("mac-desktop-control-v1");
