@@ -253,6 +253,8 @@ _VOICE_HOLD_INTERRUPT_REASONS = {
 }
 _VOICE_HOLD_INTERRUPT_RESTARTS = {"helped", "no_audio", "failed"}
 _VOICE_HOLD_HAPTICS = {"allowed", "failed", "refused"}
+_VOICE_HOLD_INPUT_PORTS = {"built_in", "bluetooth", "wired", "other"}
+_VOICE_HOLD_CUE_SOURCES = {"audio", "bluetooth_zeros"}
 _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # "microphone": a fresh microphone, which earlier releases tried; "native": the iOS App
     # recorded the take itself (ui/src/lib/nativeVoiceCapture.ts).
@@ -273,10 +275,12 @@ _VOICE_CAPTURE_ATTEMPT_ENUMS = {
     # Why the App deferred a hold's microphone until recognition, and the output port when it began.
     "holdWhy": _VOICE_HOLD_WHY,
     "holdRoute": _VOICE_HOLD_ROUTES,
-    # The App's input before and after its engine's configuration changed under the take.
+    # The App's closed input port for every take, and raw input before/after a config change.
+    "holdInput": _VOICE_HOLD_INPUT_PORTS,
     "holdCfgFrom": _VOICE_INPUT_PORTS,
     "holdCfgTo": _VOICE_INPUT_PORTS,
-    # Audio-session interruption reason code, pre-audio restart outcome, and haptics allowance.
+    # What triggered the live cue, interruption reason/restart outcome, and haptics allowance.
+    "holdCueSource": _VOICE_HOLD_CUE_SOURCES,
     "holdInterruptReason": _VOICE_HOLD_INTERRUPT_REASONS,
     "holdInterruptRestart": _VOICE_HOLD_INTERRUPT_RESTARTS,
     "holdHaptics": _VOICE_HOLD_HAPTICS,

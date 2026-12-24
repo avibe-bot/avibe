@@ -269,6 +269,8 @@ describe('NativePcmCapture', () => {
           cfgFrom: 'MicrophoneBuiltIn', cfgFromHz: 48_000, cfgFromCh: 1,
           cfgTo: 'AirPodsMicrophone', cfgToHz: 24_000, cfgToCh: 1,
           cueMs: 245,
+          inputPort: 'bluetooth',
+          cueSource: 'bluetooth_zeros',
           interruptReason: 'route_disconnected',
           interruptRestart: 'helped',
           haptics: 'refused',
@@ -285,6 +287,8 @@ describe('NativePcmCapture', () => {
       // A port the trace does not name is `other`.
       holdCfgTo: 'other', holdCfgToHz: 24_000, holdCfgToCh: 1,
       cueMs: 245,
+      holdInput: 'bluetooth',
+      holdCueSource: 'bluetooth_zeros',
       holdInterruptReason: 'route_disconnected',
       holdInterruptRestart: 'helped',
       holdHaptics: 'refused',
@@ -301,6 +305,8 @@ describe('NativePcmCapture', () => {
         variant: 'late',
         cueMs: -1,
         cfgAt: 12.5,
+        inputPort: 'Owner AirPods Pro',
+        cueSource: 'timeout',
         interruptReason: 'free text from phone',
         interruptRestart: 'maybe',
         haptics: 'muted_by_user',
@@ -312,6 +318,8 @@ describe('NativePcmCapture', () => {
     const attempt = trace.toEvent('sent').attempts[0];
     expect(attempt.cueMs).toBeUndefined();
     expect(attempt.holdCfgMs).toBeUndefined();
+    expect(attempt.holdInput).toBeUndefined();
+    expect(attempt.holdCueSource).toBeUndefined();
     expect(attempt.holdInterruptReason).toBeUndefined();
     expect(attempt.holdInterruptRestart).toBeUndefined();
     expect(attempt.holdHaptics).toBeUndefined();
@@ -319,12 +327,17 @@ describe('NativePcmCapture', () => {
     capture.stop();
     for (const listener of [...listeners]) listener({ take: 'n0123456789abcdef', ended: true });
 
-    // Second start path (`voice.captureStart`) also forwards `haptics`.
+    // Second start path (`voice.captureStart`) also forwards `haptics` and `inputPort`.
     const startTrace = new VoiceCaptureTrace('hold', 'dictation-start-haptics');
-    startAnswer = async () => ({ sampleRate: 16_000, activateMs: 20, engineMs: 15, haptics: 'failed' });
+    startAnswer = async () => ({
+      sampleRate: 16_000, activateMs: 20, engineMs: 15, haptics: 'failed', inputPort: 'built_in',
+    });
     const startCapture = new NativePcmCapture(handlers(), 5_000, startTrace);
     await startCapture.start();
-    expect(startTrace.toEvent('sent').attempts[0]).toMatchObject({ holdHaptics: 'failed' });
+    expect(startTrace.toEvent('sent').attempts[0]).toMatchObject({
+      holdHaptics: 'failed',
+      holdInput: 'built_in',
+    });
     startCapture.stop();
     emit({ ended: true });
   });

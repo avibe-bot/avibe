@@ -845,6 +845,8 @@ export type NativeVoiceCaptureStarted = {
   deviceFallback?: boolean;
   /** Whether haptics during recording were in force once the input started (`allowed`, `failed`, `refused`). */
   haptics?: string;
+  /** Closed input port active when the take started (`built_in`, `bluetooth`, `wired`, `other`). */
+  inputPort?: 'built_in' | 'bluetooth' | 'wired' | 'other';
 };
 
 /** What a take's App capture says: a chunk of PCM (base64, Int16 little-endian), or its end. */

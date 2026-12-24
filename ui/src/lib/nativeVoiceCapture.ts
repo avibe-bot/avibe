@@ -26,7 +26,9 @@ import { VOICE_LEVEL_INTERVAL_MS } from './voiceActivity';
 import type {
   VoiceCaptureAttempt,
   VoiceCaptureTrace,
+  VoiceHoldCueSource,
   VoiceHoldHaptics,
+  VoiceHoldInputPort,
   VoiceHoldInterruptReason,
   VoiceHoldInterruptRestart,
   VoiceHoldRoute,
@@ -232,6 +234,20 @@ const holdHaptics = (value: unknown): VoiceHoldHaptics | undefined => (
     : undefined
 );
 
+const HOLD_INPUT_PORTS = new Set<VoiceHoldInputPort>(['built_in', 'bluetooth', 'wired', 'other']);
+const holdInputPort = (value: unknown): VoiceHoldInputPort | undefined => (
+  typeof value === 'string' && HOLD_INPUT_PORTS.has(value as VoiceHoldInputPort)
+    ? value as VoiceHoldInputPort
+    : undefined
+);
+
+const HOLD_CUE_SOURCES = new Set<VoiceHoldCueSource>(['audio', 'bluetooth_zeros']);
+const holdCueSource = (value: unknown): VoiceHoldCueSource | undefined => (
+  typeof value === 'string' && HOLD_CUE_SOURCES.has(value as VoiceHoldCueSource)
+    ? value as VoiceHoldCueSource
+    : undefined
+);
+
 /** The App's own timings of a hold, as the capture trace keeps them (ms from touch-down, except
  *  the two durations). Unknown values are left out. */
 const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<VoiceCaptureAttempt> => {
@@ -267,6 +283,8 @@ const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<Voice
     holdCfgToHz: count(timings.cfgToHz),
     holdCfgToCh: count(timings.cfgToCh),
     cueMs: count(timings.cueMs),
+    holdInput: holdInputPort(timings.inputPort),
+    holdCueSource: holdCueSource(timings.cueSource),
     holdInterruptReason: holdInterruptReason(timings.interruptReason),
     holdInterruptRestart: holdInterruptRestart(timings.interruptRestart),
     holdHaptics: holdHaptics(timings.haptics),
@@ -373,6 +391,7 @@ export class NativePcmCapture implements VoicePcmCapture {
             startMs: started.engineMs,
             firstBufferAt: started.firstBufferMs,
             haptics: started.haptics,
+            inputPort: started.inputPort,
           }));
         }
       }

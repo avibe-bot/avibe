@@ -2137,6 +2137,7 @@ private final class NativeBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                         "activateMs": timings.activateMs,
                         "engineMs": timings.engineMs,
                         "haptics": timings.haptics.rawValue,
+                        "inputPort": timings.inputPort.rawValue,
                     ])
                 case .failure(.permission):
                     self.reply(replyHandler, error: .failed("permission"))

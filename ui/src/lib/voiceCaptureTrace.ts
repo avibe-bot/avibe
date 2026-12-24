@@ -220,6 +220,10 @@ export type VoiceCaptureAttempt = {
   holdCfgToCh?: number;
   /** Milliseconds from touch-down to the vibration (`voiceHold` 4: when first real audio arrived). */
   cueMs?: number;
+  /** Closed input port active for this take (`built_in`, `bluetooth`, `wired`, `other`). */
+  holdInput?: VoiceHoldInputPort;
+  /** What triggered the `live` / vibration cue: real non-zero audio, or 300 ms of Bluetooth zeros. */
+  holdCueSource?: VoiceHoldCueSource;
   /** Audio-session interruption reason code during the take, and whether the single pre-audio
    *  interruption restart happened and helped. */
   holdInterruptReason?: VoiceHoldInterruptReason;
@@ -230,6 +234,10 @@ export type VoiceCaptureAttempt = {
   /** Peak level in dBFS of the 150 ms of captured audio after the vibration. */
   holdCuePeakDbfs?: number;
 };
+
+export type VoiceHoldInputPort = 'built_in' | 'bluetooth' | 'wired' | 'other';
+
+export type VoiceHoldCueSource = 'audio' | 'bluetooth_zeros';
 
 export type VoiceHoldInterruptReason =
   | 'default'
