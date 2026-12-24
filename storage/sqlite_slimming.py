@@ -2483,7 +2483,7 @@ def _flush_thinking_batch(
             if state.scheduled and modified:
                 # An admission on an inherited prefix can start after the fork
                 # check above. Recheck those owners at the same commit edge.
-                state.batch_sessions.update(watched_child_ids)
+                state.batch_sessions.update(watched_child_ids - {cid for cid, _ in live_fork_children})
             state.checkpoint(conn, modified, saved_bytes)
             if not state.renew(conn):
                 ownership = False

@@ -2424,6 +2424,31 @@ def test_backfill_distinguishes_existing_turn_owners_from_durable_context(slim_d
         assert again["batches"] == 0  # No daily rewind to durable context.
 
 
+def test_already_live_compacted_fork_does_not_block_ancestor_or_later_session(slim_db):
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    raw = _response_content_json()
+    with engine.begin() as conn:
+        _insert_session(conn, "a_parent", status="archived")
+        _insert_message(conn, "parent", "a_parent", context_seq=1, content_json=raw)
+        _insert_session(conn, "child", agent_status="running", metadata={
+            "fork_source_session_id": "a_parent", "fork_source_context_seq": 1,
+        })
+        _insert_message(conn, "own", "child", context_seq=2, content_json=raw)
+        _insert_compaction(conn, "cmp", "child", context_seq=4, first_kept_seq=3)
+        _insert_session(conn, "z_cold", status="archived")
+        _insert_message(conn, "cold", "z_cold", context_seq=1, content_json=raw)
+
+    result = sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy, now=_NOW, active_session_ids=lambda: {"child"},
+    )
+    assert result["status"] == "ok" and not result["truncated"] and result["modified_rows"] == 2
+    with engine.connect() as conn:
+        rows = dict(conn.execute(select(messages.c.id, messages.c.content_json)).all())
+        assert rows["own"] == raw
+        assert all("signature" not in rows[mid] for mid in ("parent", "cold"))
+
+
 def test_fork_admission_during_ancestor_rewrite_aborts_before_commit(slim_db):
     engine, _ = slim_db
     policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
