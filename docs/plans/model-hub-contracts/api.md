@@ -1742,7 +1742,8 @@ The Source's effective address decides where to ask. An official vendor host is 
 if its API tells an ordinary key its balance (`api.deepseek.com`: `GET /user/balance`);
 other vendors' Sources are listed in `unsupported`. Any other host is asked once, without
 the key, what it is: sub2api refuses a keyless `GET /v1/usage` with 401 and the code
-`API_KEY_REQUIRED`. A host that is no known relay is asked again after seven days.
+`API_KEY_REQUIRED`. A host that is no known relay is asked again after seven days. An address whose host name is not
+ASCII is never asked: libraries disagree on the domain it names.
 
 The adapter reads the key and sends it only to the host in the credential's own stored
 address, follows no redirect, and returns parsed figures. No key, address or upstream text

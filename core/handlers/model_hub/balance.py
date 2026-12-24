@@ -118,15 +118,15 @@ def balance_target(base_url: Optional[str], official_hosts: frozenset[str]) -> O
     try:
         parts = urlsplit(base_url)
         port = parts.port
-        host = (parts.hostname or "").removesuffix(".")
-        if ":" not in host:
-            # One spelling per host, the one the HTTP client connects to.
-            host = host.encode("idna").decode("ascii")
-        host = host.lower()
+        host = (parts.hostname or "").removesuffix(".").lower()
     except ValueError:
         return None
     scheme = parts.scheme.lower()
     if scheme not in {"http", "https"} or not host or port == 0 or _UNCLEAR_AUTHORITY.search(parts.netloc):
+        return None
+    if not host.isascii():
+        # Libraries disagree on which domain such a name is, and a key must not follow
+        # a guess to another one. Its xn-- spelling is one name everywhere.
         return None
     default_port = port in {None, 443 if scheme == "https" else 80}
     direct = DIRECT_BALANCE_ROOTS.get(host)
