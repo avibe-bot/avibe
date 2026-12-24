@@ -562,7 +562,7 @@ async def test_deepseek_is_asked_at_its_balance_address(adapter, store, monkeypa
     ref = store.store_api_key(KEY, vendor="deepseek", protocol="openai_chat", base_url=None)
     reading = await adapter.api_key_balance(ref, "deepseek", "https://api.deepseek.com")
     assert reading["balances"] == [{"currency": "CNY", "amount": 86.4, "topped_up": None, "granted": None}]
-    assert asked == [("https://api.deepseek.com/user/balance", KEY)]
+    assert asked == [("https://api.deepseek.com/user/balance", f"Bearer {KEY}")]
 
 
 @pytest.mark.parametrize(("status", "body", "headers", "reason", "host_wide"), [

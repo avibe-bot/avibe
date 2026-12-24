@@ -104,7 +104,7 @@ const LimitRow: React.FC<{ limit: BalanceLimit; currency: string; now: number; t
   const left = limitLeftPct(limit, now);
   const label = t(`settings.models.balance.limit.${limit.period}` as never) as string;
   if (left === null) {
-    return <Fact label={label}>{t('settings.models.balance.limit.unlimited', { used: money(limit.used, currency) })}</Fact>;
+    return <Fact label={label}>{t('settings.models.balance.limit.unlimited', { used: money(limit.used ?? 0, currency) })}</Fact>;
   }
   const spent = left <= 0;
   const resetsAt = limit.resets_at === null ? null : Date.parse(limit.resets_at);
@@ -128,7 +128,9 @@ const LimitRow: React.FC<{ limit: BalanceLimit; currency: string; now: number; t
         <span className={cn('block h-full rounded-full', spent ? 'bg-destructive' : left <= 20 ? 'bg-gold' : 'bg-mint')} style={{ width: `${100 - left}%` }} />
       </span>
       <span className="flex justify-between gap-2 text-xs text-muted">
-        <span className="min-w-0 truncate tabular-nums">{limitWasReset(limit, now) ? t('settings.models.quota.reset.done') : t('settings.models.balance.limit.of', { used: money(limit.used, currency), limit: money(limit.limit ?? 0, currency) })}</span>
+        <span className="min-w-0 truncate tabular-nums">{limitWasReset(limit, now)
+          ? t('settings.models.quota.reset.done')
+          : limit.limit !== null && limit.used !== null && t('settings.models.balance.limit.of', { used: money(limit.used, currency), limit: money(limit.limit, currency) })}</span>
         {resets !== null && (
           <span className={cn('shrink-0', spent && 'font-medium text-destructive-ink')}>
             <TimeHint text={t(spent ? 'settings.models.balance.limit.back' : 'settings.models.quota.reset.in', { duration: quota.duration(resets - now) }) as string} exact={quota.exact(resets)} />
@@ -287,10 +289,10 @@ const SourceBalanceBlock: React.FC<{
       {account === null
         ? <p className="text-muted">{t('settings.models.balance.unsupported')}</p>
         : <>
-            <p className={cn('font-medium', amountTone(account) === 'text-muted' ? 'text-foreground' : 'text-destructive-ink')}>
+            {(account.state !== 'ok' || shown.length > 0) && <p className={cn('font-medium', amountTone(account) === 'text-muted' ? 'text-foreground' : 'text-destructive-ink')}>
               {state(account)}
               {only?.daily_fall != null && account.state === 'ok' && <span className="ml-1 font-normal text-muted">{t('settings.models.balance.dailyFall', { amount: money(only.daily_fall, only.currency) })}</span>}
-            </p>
+            </p>}
             {account.state === 'stale' && account.sources.some(keyRefused) && <p className="model-hub-accent-ink--gold text-xs">{t('models.balance.error.refused')}</p>}
             {/* A lone total is already in the sentence, unless that says it could not be read. */}
             {(only === null || only.topped_up !== null || only.granted !== null || account.state !== 'ok') && shown.map((item) => (
@@ -304,6 +306,7 @@ const SourceBalanceBlock: React.FC<{
                 ))}
               </dl>
             ))}
+            {account.sources.map((source) => <KeyFacts key={source.source_id} source={source} title={t('settings.models.balance.thisKey') as string} now={fixedNow ?? ticking} text={text} />)}
           </>}
       {cost !== null && (
         <button type="button" disabled={!onOpenUsage} onClick={onOpenUsage} className="flex min-h-8 min-w-0 items-center gap-1 self-start text-left text-xs text-muted enabled:hover:text-foreground">

@@ -1739,16 +1739,35 @@ A report beside the quota summary, not part of it: a forced quota read resumes p
 Sources, and a balance never may. It covers `kind: api_key`, `supply_channel: hub` Sources.
 
 The Source's effective address decides where to ask. An official vendor host is asked only
-if its API tells an ordinary key its balance (`api.deepseek.com`: `GET /user/balance`);
-other vendors' Sources are listed in `unsupported`. Any other host is asked once, without
-the key, what it is: sub2api refuses a keyless `GET /v1/usage` with 401 and the code
-`API_KEY_REQUIRED`. A host that is no known relay is asked again after seven days. An address whose host name is not
+if its API tells an ordinary key something:
+
+| Host | Address | What it tells |
+| --- | --- | --- |
+| `api.deepseek.com` | `GET /user/balance` | The account's balance per currency |
+| `api.moonshot.cn`, `api.moonshot.ai` | `GET /v1/users/me/balance` | The account's balance, in CNY and USD |
+| `open.bigmodel.cn`, `api.z.ai` | `GET /api/monitor/usage/quota/limit` (key without `Bearer`) | A coding plan's used shares, no amounts |
+| `api.minimax.cn`, `api.minimaxi.com`, `api.minimax.io` | `GET /backend/account/token_plan/remains_percent` | A plan's used shares, no amounts |
+| `openrouter.ai` | `GET /api/v1/key` | This key's own cap and spend, not the account's credits |
+
+The two plan addresses refuse a pay-as-you-go key whose model calls work, so a refusal there
+means "tells this key nothing". Such Sources, and those of other vendors, are listed in
+`unsupported`. Any other host is asked once, without the key, what it is: sub2api refuses a
+keyless `GET /v1/usage` with 401 and the code `API_KEY_REQUIRED`; new-api and one-api state a
+`quota_per_unit` in `GET /api/status`. A host that is no known relay is asked again after
+seven days, or once Avibe knows another relay. An address whose host name is not
 ASCII is never asked: libraries disagree on the domain it names.
 
 The adapter reads the key and sends it only to the host in the credential's own stored
 address, follows no redirect, and returns parsed figures. No key, address or upstream text
 is in an error, a log line or an answer. A relay's keys are read one after another; a 429,
 a 5xx or a lost connection ends the round for that host.
+
+On new-api the key's own quota comes from `GET /api/usage/token/`, with the user's wallet when
+the key may see it. That address shares its rate limit with sign-ins, so such a relay is read
+every ten minutes at most, or every two minutes per key, forced or not. one-api and older
+new-api answer the billing pair `/v1/dashboard/billing/subscription` and `/usage` instead. It
+is reported as the key's cap; where an administrator made it speak of the account, nothing in
+the answer says so.
 
 Keys on one relay that report the same balance are one entry with several `source_ids`. A
 relay names no account, so this rests on the amounts alone: when they differ, the first key

@@ -63,7 +63,26 @@ const direct: BalanceAccount = {
   sources: [key({ source_id: 'src_deepseek', display_name: 'DeepSeek', vendor: 'deepseek', currency: null, today_spend: null, month_spend: null })],
 };
 
-const summary: BalanceSummary = { refresh_interval_seconds: 300, accounts: [wallet, direct], unsupported: ['src_xai'] };
+// A coding plan tells shares of its windows; OpenRouter tells this key's cap. Neither tells a balance.
+const plan: BalanceAccount = {
+  ...direct, id: 'bal_0000000000000003', host: 'open.bigmodel.cn', display_name: '智谱', balances: [],
+  sources: [key({
+    source_id: 'src_zhipu', display_name: '智谱', vendor: 'zhipuai', basis: 'plan', currency: null, today_spend: null, month_spend: null,
+    limits: [
+      { period: '5h', limit: null, used: null, remaining: null, used_pct: 38, resets_at: at(130) },
+      { period: '7d', limit: null, used: null, remaining: null, used_pct: 86, resets_at: at(60 * 70) },
+    ],
+  })],
+};
+const capped: BalanceAccount = {
+  ...direct, id: 'bal_0000000000000004', host: 'openrouter.ai', display_name: 'OpenRouter', balances: [],
+  sources: [key({
+    source_id: 'src_openrouter', display_name: 'OpenRouter', vendor: 'openrouter', basis: 'key_limit', expiry_known: true, today_spend: 1.2, month_spend: null,
+    limits: [{ period: '30d', limit: 100, used: 25.5, remaining: 74.5, used_pct: 25.5, resets_at: null }],
+  })],
+};
+
+const summary: BalanceSummary = { refresh_interval_seconds: 300, accounts: [wallet, direct, plan, capped], unsupported: ['src_xai'] };
 const balance: BalanceRead = { read: readyRegion(summary), summary, refreshing: false, failed: false, answered: null, refresh: async () => undefined };
 const models = (ids: string[]) => ids.map((id) => ({ id })) as Source['models'];
 const sources = [
@@ -79,9 +98,9 @@ const panel = 'mx-auto w-full max-w-lg rounded-xl border border-edge bg-popover 
 const relay = (account: BalanceAccount) => () => (
   <div className="p-6"><div className={panel}><RelayBalance account={account} balance={balance} sources={sources} onOpenSource={() => undefined} now={DESIGN_NOW} /></div></div>
 );
-const sourceBlocks = () => (
+const sourceBlocks = (ids: string[]) => () => (
   <div className="flex flex-col gap-6 p-6">
-    {['src_deepseek', 'src_xai'].map((id) => (
+    {ids.map((id) => (
       <div key={id} className="mx-auto w-full max-w-[720px] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-3">
         <SourceBalance sourceId={id} balance={balance} readMonth={month} onOpenUsage={() => undefined} now={DESIGN_NOW} />
       </div>
@@ -105,7 +124,8 @@ const designFrames = frames([
   ...both('relay-limits', '密钥有限额', 640, relay(limits)),
   ...both('relay-stale', '没查到', 640, relay(stale)),
   ...both('relay-mixed', '一把密钥被拒', 640, relay(mixed)),
-  ...both('direct', '直连的供应商', 420, sourceBlocks),
+  ...both('direct', '直连的供应商', 420, sourceBlocks(['src_deepseek', 'src_xai'])),
+  ...both('direct-limits', '直连的供应商只报限额', 720, sourceBlocks(['src_zhipu', 'src_openrouter'])),
   detail('detail', 1280, 860),
   detail('detail-phone', 390, 844),
   detail('detail-phone-short', 375, 667),

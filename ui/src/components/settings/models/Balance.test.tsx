@@ -196,6 +196,20 @@ describe('SourceBalance', () => {
     expect(openUsage).toHaveBeenCalled();
   });
 
+  it('a plan that tells only shares shows them without amounts, and no word of a balance', async () => {
+    const account = relay({
+      kind: 'direct', host: 'open.bigmodel.cn', display_name: 'Zhipu', balances: [],
+      sources: [key({ basis: 'plan', currency: null, today_spend: null, month_spend: null, limits: [
+        { period: '5h', limit: null, used: null, remaining: null, used_pct: 30, resets_at: at(60) },
+      ] })],
+    });
+    const { container } = wrap(<SourceBalance sourceId="src_a" balance={balanceRead(summaryOf(account))} now={NOW} readMonth={month([])} />);
+    expect(screen.getByText('70% 剩余')).toBeTruthy();
+    expect(screen.getByText('1 小时后重置')).toBeTruthy();
+    await screen.findByText(/近 30 天用了约 \$0/);
+    expect(container.textContent).not.toMatch(/余额|共 |不限/);
+  });
+
   it('an empty second currency is left out, and does not make a full balance look low', async () => {
     const account = relay({
       kind: 'direct', host: 'api.deepseek.com', display_name: 'DeepSeek',

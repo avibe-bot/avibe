@@ -44,7 +44,8 @@ from .state_file import write_state_document
 logger = logging.getLogger(__name__)
 
 BalanceFailure = Literal["refused", "rate_limited", "unsupported", "unavailable", "malformed"]
-RelaySite = Literal["sub2api"]
+RelaySite = Literal["sub2api", "new-api"]
+RELAY_SITES: Final[tuple[str, ...]] = ("sub2api", "new-api")
 
 BALANCE_REFRESH_INTERVAL: Final = timedelta(minutes=5)
 BALANCE_FORCED_REFRESH_INTERVAL: Final = timedelta(seconds=30)
@@ -61,6 +62,9 @@ _PACE_MIN_SPAN: Final = timedelta(days=1)
 _SAMPLE_SPACING: Final = timedelta(minutes=55)
 # A host that is no relay may become one; ask again after this long.
 _NOT_A_RELAY_RECHECK: Final = timedelta(days=7)
+# new-api counts a balance read with sign-ins: 20 in 20 minutes per caller address.
+_NEW_API_INTERVAL: Final = timedelta(minutes=10)
+_NEW_API_INTERVAL_PER_KEY: Final = timedelta(minutes=2)
 _CACHE_VERSION: Final = 1
 _MAX_CACHE_BYTES: Final = 2 * 1024 * 1024
 _MAX_ROWS: Final = 64
@@ -70,9 +74,17 @@ _CURRENCY: Final = re.compile(r"[A-Z]{3}")
 _UNCLEAR_AUTHORITY: Final = re.compile(r"[\\%@\s\x00-\x1f\x7f]")
 _LONG_FRACTION: Final = re.compile(r"(\.\d{6})\d+")
 
-# Vendors whose official API tells an ordinary key its account balance.
+# Vendors whose official API tells an ordinary key its balance, its plan or its own cap.
 DIRECT_BALANCE_ROOTS: Final[Mapping[str, tuple[str, str]]] = {
     "api.deepseek.com": ("deepseek", "https://api.deepseek.com"),
+    "api.moonshot.cn": ("moonshot-cny", "https://api.moonshot.cn"),
+    "api.moonshot.ai": ("moonshot-usd", "https://api.moonshot.ai"),
+    "open.bigmodel.cn": ("zhipu", "https://open.bigmodel.cn"),
+    "api.z.ai": ("zhipu", "https://api.z.ai"),
+    "api.minimax.cn": ("minimax", "https://api.minimax.cn"),
+    "api.minimaxi.com": ("minimax", "https://api.minimaxi.com"),
+    "api.minimax.io": ("minimax", "https://api.minimax.io"),
+    "openrouter.ai": ("openrouter", "https://openrouter.ai"),
 }
 _LIMIT_SECONDS: Final[Mapping[str, int]] = {"5h": 5 * 3600, "1d": 86400, "7d": 7 * 86400}
 
@@ -166,6 +178,17 @@ def is_sub2api_refusal(status: int, body: bytes) -> bool:
     return isinstance(payload, dict) and payload.items() >= _SUB2API_REFUSAL.items()
 
 
+def is_new_api_status(status: int, body: bytes) -> bool:
+    """Whether a keyless `GET /api/status` is that of new-api or the one-api it grew from."""
+
+    if status != 200:
+        return False
+    try:
+        return _quota_unit(_object(_load(body).get("data"))) is not None
+    except BalanceError:
+        return False
+
+
 # ── Parsers ─────────────────────────────────────────────────────────────────
 
 
@@ -206,6 +229,45 @@ def _limit(period: str, limit: object, used: object, resets_at: Optional[datetim
         "remaining": round(max(0.0, cap - spent), 8),
         "used_pct": _percent(spent / cap * 100),
         "resets_at": _iso(resets_at) if resets_at is not None else None,
+    }
+
+
+def _share(period: str, used_pct: object, resets_at: Optional[datetime]) -> Optional[dict[str, Any]]:
+    """A limit told only as a share of it: no amounts."""
+
+    share = _money(used_pct)
+    if share is None:
+        return None
+    return {
+        "period": period, "limit": None, "used": None, "remaining": None,
+        "used_pct": _percent(share), "resets_at": _iso(resets_at) if resets_at is not None else None,
+    }
+
+
+def _cap(period: str, limit: float, used: float) -> Optional[dict[str, Any]]:
+    """A limit that is known to be one: a cap of zero is nothing left, not "unlimited"."""
+
+    if limit > 0:
+        return _limit(period, limit, used, None)
+    return {"period": period, "limit": 0.0, "used": max(0.0, used), "remaining": 0.0, "used_pct": 100.0, "resets_at": None}
+
+
+def _unix(value: object, *, per_second: int = 1) -> Optional[datetime]:
+    number = _number(value)
+    if number is None or number <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(number / per_second, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _reading(basis: str, **figures: Any) -> dict[str, Any]:
+    """The figures a host told; what is not named here it did not tell."""
+
+    return {
+        "basis": basis, "balances": [], "limits": [], "expires_at": None, "expiry_known": False,
+        "currency": None, "today_spend": None, "month_spend": None, **figures,
     }
 
 
@@ -315,18 +377,231 @@ def parse_deepseek(body: object, *, now: datetime) -> dict[str, Any]:
     }
 
 
-BALANCE_PATHS: Final[Mapping[str, str]] = {"sub2api": "/v1/usage", "deepseek": "/user/balance"}
-_PARSERS: Final[Mapping[str, Callable[..., dict[str, Any]]]] = {
-    "sub2api": parse_sub2api,
-    "deepseek": parse_deepseek,
+def parse_moonshot(body: object, *, now: datetime, currency: str) -> dict[str, Any]:
+    """Parse Moonshot's `GET /v1/users/me/balance`; the host decides the currency, the answer does not name it."""
+
+    data = _object(_load(body).get("data"))
+    amount = _money(data.get("available_balance"))
+    if amount is None:
+        raise BalanceError("malformed")
+    return _reading("balance", balances=[{
+        "currency": currency, "amount": amount,
+        "topped_up": _money(data.get("cash_balance")), "granted": _money(data.get("voucher_balance")),
+    }])
+
+
+_ZHIPU_PERIODS: Final[Mapping[object, str]] = {3: "5h", 6: "7d"}
+
+
+def parse_zhipu(body: object, *, now: datetime) -> dict[str, Any]:
+    """Parse the coding plan's usage at Zhipu and Z.ai: shares of its windows.
+
+    A key without a plan is refused here although its model calls work, and with
+    HTTP 200. So any answer without windows means "tells this key nothing".
+    """
+
+    rows = _rows(_object(_load(body).get("data")).get("limits"))
+    for kind in ("TOKENS_LIMIT", "CREDIT_LIMIT"):
+        limits: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            unit = row.get("unit")
+            period = _ZHIPU_PERIODS.get(unit) if type(unit) is int else None
+            if period is None or not row.items() >= {"type": kind}.items():
+                continue
+            limit = _share(period, row.get("percentage"), _unix(row.get("nextResetTime"), per_second=1000))
+            if limit is not None:
+                limits.setdefault(period, limit)
+        if limits:
+            return _reading("plan", limits=list(limits.values()))
+    raise BalanceError("unsupported")
+
+
+_MINIMAX_NO_LIMIT: Final = 3
+_PERCENT_TEXT: Final = re.compile(r"(\d{1,6}(?:\.\d{1,6})?)%?")
+
+
+def _percent_text(value: object) -> Optional[float]:
+    match = _PERCENT_TEXT.fullmatch(value.strip()) if isinstance(value, str) and len(value) <= 20 else None
+    return float(match[1]) if match else None
+
+
+def parse_minimax(body: object, *, now: datetime) -> dict[str, Any]:
+    """Parse MiniMax's plan usage. A pay-as-you-go key is refused here although its model calls work."""
+
+    limits = []
+    for pool in _rows(_load(body).get("model_remains")):
+        if pool.get("model_name") != "general":
+            continue
+        for period, name, end in (("5h", "current_interval", "end_time"), ("7d", "current_weekly", "weekly_end_time")):
+            if pool.get(f"{name}_status") == _MINIMAX_NO_LIMIT:
+                continue
+            used, total = _percent_text(pool.get(f"{name}_used_percent")), _percent_text(pool.get(f"{name}_total_percent"))
+            if used is not None and total:
+                limits.append(_share(period, used / total * 100, _unix(pool.get(end), per_second=1000)))
+        break
+    if not limits:
+        raise BalanceError("unsupported")
+    return _reading("plan", limits=[limit for limit in limits if limit is not None])
+
+
+_OPENROUTER_PERIODS: Final[Mapping[object, str]] = {"daily": "1d", "weekly": "7d", "monthly": "30d", None: "total"}
+
+
+def parse_openrouter(body: object, *, now: datetime) -> dict[str, Any]:
+    """Parse OpenRouter's `GET /api/v1/key`: this key's own cap and spend. The account's credits need another key."""
+
+    data = _object(_load(body).get("data"))
+    spent, cap, left = (_money(data.get(name)) for name in ("usage", "limit", "limit_remaining"))
+    if spent is None or "limit" not in data:
+        raise BalanceError("malformed")
+    reset = data.get("limit_reset")
+    period = _OPENROUTER_PERIODS.get(reset) if reset is None or isinstance(reset, str) else None
+    limit = None
+    if data["limit"] is None:
+        limit = _limit("total", None, spent, None)
+    elif cap is not None and left is not None and period is not None:
+        limit = _cap(period, cap, cap - left)
+    expires = _time(data.get("expires_at"))
+    return _reading(
+        "key_limit", limits=[limit] if limit is not None else [], currency="USD",
+        expires_at=_iso(expires) if expires is not None else None,
+        expiry_known=expires is not None or ("expires_at" in data and data["expires_at"] is None),
+        # Its month is the calendar's, not the last 30 days.
+        today_spend=_money(data.get("usage_daily")),
+    )
+
+
+# ── new-api, and the one-api it grew from ───────────────────────────────────
+
+
+def _quota_unit(status: Mapping[str, Any]) -> Optional[float]:
+    """How many of the relay's own units make one dollar."""
+
+    unit = _number(status.get("quota_per_unit"))
+    return unit if unit is not None and unit > 0 else None
+
+
+def parse_new_api_token(body: object, status: Mapping[str, Any]) -> dict[str, Any]:
+    """Parse new-api's `GET /api/usage/token/`: the key's own quota, and its user's wallet if the key may see it."""
+
+    data, unit = _object(_load(body).get("data")), _quota_unit(status)
+    left, used = _number(data.get("total_available")), _number(data.get("total_used"))
+    unlimited = data.get("unlimited_quota")
+    if unit is None or left is None or used is None or not isinstance(unlimited, bool):
+        raise BalanceError("malformed")
+    wallet = _number(_object(data.get("user_quota")).get("total_available"))
+    limit = None
+    if not unlimited:
+        limit = _cap("total", (left + used) / unit, used / unit)
+    elif wallet is None:
+        limit = _limit("total", None, used / unit, None)
+    ends = _unix(data.get("expires_at"))
+    amount = _money(wallet / unit) if wallet is not None else None
+    return _reading(
+        "balance" if amount is not None else "key_limit",
+        balances=[{"currency": "USD", "amount": amount, "topped_up": None, "granted": None}] if amount is not None else [],
+        limits=[limit] if limit is not None else [], currency="USD",
+        expires_at=_iso(ends) if ends is not None else None,
+        expiry_known=ends is not None or data.get("expires_at") == 0,
+    )
+
+
+# What both relays answer for a key without a cap.
+_ONE_API_UNLIMITED: Final = 100_000_000
+
+
+def parse_one_api_billing(subscription: object, usage: object, status: Mapping[str, Any]) -> dict[str, Any]:
+    """Parse the OpenAI-style billing pair of one-api and older new-api: a key's cap and what it used.
+
+    An administrator can make them speak of the account instead, and nothing in
+    the answer says so.
+    """
+
+    bill = _load(subscription)
+    cap, spent = _money(bill.get("hard_limit_usd")), _money(_load(usage).get("total_usage"))
+    unit = _quota_unit(status)
+    if cap is None or spent is None or unit is None:
+        raise BalanceError("malformed")
+    spent /= 100
+    unlimited = cap == _ONE_API_UNLIMITED
+    if status.get("display_in_currency") is False:
+        # Shown in the relay's own units, under a name that says dollars.
+        cap, spent = cap / unit, spent / unit
+    if not unlimited and cap - spent <= 0:
+        # The relay refuses a spent key before it answers here, so this is not a key's cap.
+        raise BalanceError("malformed")
+    ends = _unix(bill.get("access_until"))
+    limit = _limit("total", None if unlimited else cap, spent, None)
+    return _reading(
+        "key_limit", limits=[limit] if limit is not None else [],
+        currency="CNY" if status.get("quota_display_type") == "CNY" else "USD",
+        expires_at=_iso(ends) if ends is not None else None, expiry_known=ends is not None,
+    )
+
+
+# ── Asking ──────────────────────────────────────────────────────────────────
+
+# How a request names the key: the Authorization header's value, or None to send none.
+BEARER: Final = "Bearer {key}"
+BARE: Final = "{key}"
+
+# One GET below the Source's own root. Answers the body of a 200; raises BalanceError otherwise.
+Ask = Callable[[str, Optional[str]], Awaitable[bytes]]
+
+
+async def _read_one(ask: Ask, path: str, parser: Callable[..., dict[str, Any]], now: datetime, **facts: Any) -> dict[str, Any]:
+    return parser(await ask(path, BEARER), now=now, **facts)
+
+
+async def _read_plan(ask: Ask, path: str, form: str, parser: Callable[..., dict[str, Any]], now: datetime) -> dict[str, Any]:
+    """Read an address that serves plan keys only: it refuses a good pay-as-you-go key too."""
+
+    try:
+        return parser(await ask(path, form), now=now)
+    except BalanceError as exc:
+        if exc.reason == "refused":
+            raise BalanceError("unsupported") from None
+        raise
+
+
+async def _read_new_api(ask: Ask, now: datetime) -> dict[str, Any]:
+    status = _object(_load(await ask("/api/status", None)).get("data"))
+    try:
+        return parse_new_api_token(await ask("/api/usage/token/", BEARER), status)
+    except BalanceError as exc:
+        if exc.reason not in ("unsupported", "malformed"):
+            raise
+    # one-api and older new-api have no such address, or answer it with their web page.
+    return parse_one_api_billing(
+        await ask("/v1/dashboard/billing/subscription", BEARER), await ask("/v1/dashboard/billing/usage", BEARER), status,
+    )
+
+
+_READERS: Final[Mapping[str, Callable[[Ask, datetime], Awaitable[dict[str, Any]]]]] = {
+    "sub2api": lambda ask, now: _read_one(ask, "/v1/usage", parse_sub2api, now),
+    "new-api": _read_new_api,
+    "deepseek": lambda ask, now: _read_one(ask, "/user/balance", parse_deepseek, now),
+    "moonshot-cny": lambda ask, now: _read_one(ask, "/v1/users/me/balance", parse_moonshot, now, currency="CNY"),
+    "moonshot-usd": lambda ask, now: _read_one(ask, "/v1/users/me/balance", parse_moonshot, now, currency="USD"),
+    "zhipu": lambda ask, now: _read_plan(ask, "/api/monitor/usage/quota/limit", BARE, parse_zhipu, now),
+    "minimax": lambda ask, now: _read_plan(ask, "/backend/account/token_plan/remains_percent", BEARER, parse_minimax, now),
+    "openrouter": lambda ask, now: _read_one(ask, "/api/v1/key", parse_openrouter, now),
 }
 
 
-def parse_balance(site: str, body: object, *, now: datetime) -> dict[str, Any]:
-    parser = _PARSERS.get(site)
-    if parser is None:
+async def read_balance(site: str, ask: Ask, *, now: datetime) -> dict[str, Any]:
+    reader = _READERS.get(site)
+    if reader is None:
         raise BalanceError("unsupported")
-    return parser(body, now=now)
+    return await reader(ask, now)
+
+
+async def recognize_site(probe: Callable[[str], Awaitable[tuple[int, bytes]]]) -> Optional[str]:
+    """Which known relay answers, from requests without a key."""
+
+    if is_sub2api_refusal(*await probe("/v1/usage")):
+        return "sub2api"
+    return "new-api" if is_new_api_status(*await probe("/api/status")) else None
 
 
 # ── How long it lasts ───────────────────────────────────────────────────────
@@ -356,11 +631,11 @@ def balance_pace(samples: Sequence[Sample]) -> tuple[Optional[float], Optional[f
 def _spent(figures: Mapping[str, Any], now: datetime) -> tuple[bool, Optional[str]]:
     """Whether nothing is left, and when that ends (None when only a person can end it, or unknown)."""
 
-    if figures["basis"] == "balance":
-        return all(row["amount"] <= 0 for row in figures["balances"]), None
+    if figures["balances"] and all(row["amount"] <= 0 for row in figures["balances"]):
+        return True, None
     ends = [
         limit["resets_at"] for limit in figures["limits"]
-        if limit["remaining"] is not None and limit["remaining"] <= 0
+        if (limit["remaining"] <= 0 if limit["remaining"] is not None else (limit["used_pct"] or 0) >= 100)
         and ((end := _moment(limit["resets_at"])) is None or end > now)
     ]
     return bool(ends), None if None in ends else max(ends, default=None)
@@ -601,6 +876,9 @@ class BalanceBook:
         account = self._accounts.setdefault(group.key, _Account())
         if account.task is not None and not account.task.done():
             return account.task
+        site = self._sites.get(group.key)
+        if site is not None and site[0] == "new-api":
+            interval = max(interval, _NEW_API_INTERVAL, _NEW_API_INTERVAL_PER_KEY * len(group.refs))
         now = self._now()
         # A wait longer than any we set means the clock was set back; it is over.
         if self._closed or (
@@ -780,6 +1058,10 @@ class BalanceBook:
             if group.target.kind == "relay" and group.key not in self._sites and not account.readings:
                 # Not reached yet, so not known to be a relay at all.
                 continue
+            if group.target.kind == "direct" and not account.readings and set(account.failures.values()) == {"unsupported"}:
+                # The vendor tells some keys, and not this one.
+                refused.extend(ref.source_id for ref in group.refs)
+                continue
             if account.readings or account.failures:
                 accounts.append(self._account_payload(group, account))
         payload: dict[str, Any] = {
@@ -860,6 +1142,7 @@ class BalanceBook:
     def _document(self) -> dict[str, Any]:
         return {
             "version": _CACHE_VERSION,
+            "relays": list(RELAY_SITES),
             "sites": {key: [site, _iso(at)] for key, (site, at) in self._sites.items()},
             "accounts": {
                 key: {
@@ -916,9 +1199,12 @@ class BalanceBook:
             if type(document["version"]) is not int or document["version"] != _CACHE_VERSION:
                 raise ValueError("unknown version")
             accounts = {str(key): self._load_account(item) for key, item in document["accounts"].items()}
+            # "No known relay" holds only for the relays known when it was written.
+            same = document.get("relays") == list(RELAY_SITES)
             sites = {
-                str(key): (site if site in _PARSERS else None, _stored_time(at))
+                str(key): (site if site in RELAY_SITES else None, _stored_time(at))
                 for key, (site, at) in document["sites"].items()
+                if same or site in RELAY_SITES
             }
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
             logger.warning("Model Hub balance file is unreadable; starting over: %s", type(exc).__name__)
@@ -934,8 +1220,7 @@ class BalanceBook:
             for amount in figures["balances"]:
                 _stored_number(amount["amount"])
             for limit in figures["limits"]:
-                _stored_number(limit["used"])
-                for name in ("limit", "remaining", "used_pct"):
+                for name in ("limit", "used", "remaining", "used_pct"):
                     if limit[name] is not None:
                         _stored_number(limit[name])
                 _moment(limit["resets_at"])
