@@ -1422,6 +1422,14 @@ pre,
   inherits: false;
   initial-value: 0px;
 }
+/* Typed length custom property animated by src/lib/transcriptMotion.ts for live rewrite swaps
+   via `transform: translateY(var(--transcript-rewrite-y, 0px))`, keeping vertical travel on
+   the same main-thread frame clock as the travelling outline box's width/height. */
+@property --transcript-rewrite-y {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
 .motion-disclose-leaving { pointer-events: none; }
 .motion-disclose-chrome-out {
   pointer-events: none;
