@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.engine import Connection
 
 from core.agent_input import RETRY_HARNESS_SOURCE, format_harness_time
@@ -108,6 +108,36 @@ def _retained_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, A
     return retained
 
 
+def work_finished_since(conn: Connection, turn: dict[str, Any]) -> bool:
+    """Follow this Turn's own work, not a report carried beside it."""
+    from storage import quota_continuations
+
+    def root(row):
+        return (deliveries.turn_carry(row) or {}).get("original_id", row["id"])
+
+    sid, line = turn["session_id"], {turn["id"]}
+    inputs = {row["id"]: root(row) for row in deliveries.deliveries_for_turn(conn, turn["id"])}
+    own = inputs.get(turn["initial_delivery_id"])
+    for row in conn.execute(text("""
+        SELECT later.id AS tid, later.terminal_outcome, d.id, d.delivery_history_json
+        FROM session_turns AS source CROSS JOIN session_turns AS later NOT INDEXED
+        CROSS JOIN message_deliveries AS d ON d.turn_id=later.id
+        WHERE source.id=:tid AND later.rowid > source.rowid AND later.session_id=:sid
+        AND later.state='terminal' ORDER BY later.rowid
+    """), {"tid": turn["id"], "sid": sid}).mappings():
+        if root(row) == own or any(cut["cut_turn_id"] in line for cut in quota_continuations.cuts(row)):
+            line.add(row["tid"])
+            if row["terminal_outcome"] == "completed":
+                break
+    else:
+        return False
+    # A press must still be able to wake a waiting sibling of the completed input.
+    return not any(root(row) in inputs.values() for row in conn.execute(
+        select(message_deliveries.c.id, message_deliveries.c.delivery_history_json).where(
+            message_deliveries.c.session_id == sid, message_deliveries.c.state.in_(("queued", "reserved")),
+        )).mappings())
+
+
 def _validate_boundary(
     conn: Connection,
     notice: dict[str, Any],
@@ -158,7 +188,7 @@ def _validate_boundary(
     latest = (
         turn_id if source_created is not None and conn.execute(newer_work).first() is None else None
     )
-    if latest != turn_id:
+    if latest != turn_id or work_finished_since(conn, turn):
         raise RetryUnavailable("retry_stale")
     if turn["state"] != "terminal":
         raise RetryUnavailable("retry_busy")

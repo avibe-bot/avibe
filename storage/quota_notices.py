@@ -47,7 +47,7 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row, *, plain: b
         return None
     projected = _projection(conn, sid)
     if not projected or row["id"] != projected[0]:
-        text = plain_text(conn, sid, row["id"], metadata) if plain else None
+        text = plain_text(conn, sid, row["id"], metadata, content) if plain else None
         if text:
             content["text"] = text
         return text
@@ -58,7 +58,7 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row, *, plain: b
     return text
 
 
-def plain_text(conn: Connection, sid: str, mid: str, metadata: Row) -> str | None:
+def plain_text(conn: Connection, sid: str, mid: str, metadata: Row, content: Row | None = None) -> str | None:
     """Display only: a proven cut that reserved a wait, on its own failure line."""
     if metadata.get("event") != "backend_failure" or not metadata.get("turn_id") or metadata.get("detached"):
         return None
@@ -69,6 +69,14 @@ def plain_text(conn: Connection, sid: str, mid: str, metadata: Row) -> str | Non
         cut = deliveries._json_object(turn["terminal_evidence_json"]).get("ending") or {}
         if (cut.get("cause") == "quota_cut" and cut.get("turn_id") == turn["id"] and cut.get("quota_delivery_id")
                 and cut.get("at") == turn["terminal_at"] and mid in _notice_ids(conn, turn)):
+            if content is not None:
+                try:
+                    from core.backend_failure_retry import work_finished_since
+
+                    if work_finished_since(conn, turn):
+                        content["retry_done"] = True
+                except Exception:
+                    logger.warning("Could not check completion for Message=%s", mid)
             return t("modelHub.recovery.quota", cut.get("notice_language", "en"), source=cut["source_label"])
     except Exception:
         logger.warning("Could not read quota ending for Message=%s", mid)
