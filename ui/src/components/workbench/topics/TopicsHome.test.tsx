@@ -25,6 +25,9 @@ import type { TopicGroup, TopicPlace, TopicRowData, TopicUnread } from '@/lib/to
 import { ProjectsPage } from '../ProjectsPage';
 import { TopicsPlacePage } from './TopicsPlacePage';
 
+vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
+  useUnsavedChangesActionGuard: () => () => ({ runNavigation: (go: () => void) => go() }),
+}));
 vi.mock('@/context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({ unreadBySession: {} }),
 }));

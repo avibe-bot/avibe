@@ -561,8 +561,8 @@ def test_claude_terminated_process_cleans_up_and_reports_signal_diagnostic() -> 
     assert cleanup_calls[0][2] == "process_terminated"
     _, message = controller.im_client.sent_messages[0]
     assert message == (
-        "ERR:Claude Code process terminated (SIGABRT (signal 6)); "
-        "the session was reset. Please try your message again."
+        "ERR:Claude Code quit unexpectedly (SIGABRT (signal 6)). "
+        "It may not remember what was said before; please send your message again."
     )
     diagnostic = handler.claude_error_diagnostic(
         composite_key,

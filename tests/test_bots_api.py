@@ -226,11 +226,13 @@ def test_the_bot_lifecycle_over_http(client, tmp_path):
         "role": "The user's main Bot and first point of contact.",
         "agent_name": "main",
         "hide_details": True,
+        "created_at": main["created_at"],
         "last_user_message_at": None,
         "line": None, "line_set_at": None, "last_turn_failed": False, "last_turn_error": None,
         "rooms": {"groups": 0, "direct": 0},
     }
     assert main == expected_main
+    assert main["created_at"].endswith("Z")
     assert listed.content == json.dumps(
         {"ok": True, "bots": [expected_main], "limit": {"count": 0, "max": 8}}, separators=(",", ":"),
     ).encode()

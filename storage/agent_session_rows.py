@@ -33,7 +33,20 @@ JSON_VALUE_PREFIX = "__json__:"
 #:
 #: There is no CHECK constraint on the column, so this set IS the vocabulary — every
 #: writer validates against it in Python.
-SESSION_VISIBILITIES = frozenset({"foreground", "background", "system"})
+SESSION_VISIBILITIES = frozenset({"foreground", "background", "system", "topic"})
+TOPIC_NOT_RUNNABLE = "topic_not_runnable"
+
+
+def is_partner_topic(session_id: Any) -> bool:
+    """Reserved namespace, including at doors without an open database."""
+    sid = str(session_id or "").strip()
+    return len(sid) == 13 and sid.startswith("top") and all(c in SESSION_ID_ALPHABET for c in sid[3:])
+
+
+def require_runnable_session(session_id: Any) -> None:
+    if is_partner_topic(session_id):
+        raise ValueError(TOPIC_NOT_RUNNABLE)
+
 
 #: The subset a CALLER may choose. ``system`` is deliberately excluded: it is a runtime
 #: classification, not a user preference, so ``PATCH /api/sessions/<id>`` and
@@ -679,10 +692,11 @@ def create_agent_session_row(
         raise ValueError(f"cannot create agent session without workdir for scope_id={scope_id!r}")
 
     visibility_value = str(visibility or "").strip()
-    if visibility_value not in SESSION_VISIBILITIES:
+    if visibility_value not in SESSION_VISIBILITIES or visibility_value == "topic":
         raise ValueError(f"invalid session visibility: {visibility!r}")
 
     row_id = str(session_id or new_session_id(conn))
+    require_runnable_session(row_id)
     anchor = str(session_anchor) if session_anchor is not None else row_id
     now_value = now or utc_now_iso()
     backend = str(agent_backend or "")
@@ -775,6 +789,7 @@ def get_or_create_agent_session_row(
        needs reclaiming here.
     """
 
+    require_runnable_session(session_anchor)
     anchor = str(session_anchor) if session_anchor is not None else None
     backend = str(agent_backend or "")
 

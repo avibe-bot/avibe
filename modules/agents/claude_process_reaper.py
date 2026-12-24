@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -460,7 +461,7 @@ def _signal_pid(pid: int, sig: int, logger: logging.Logger) -> bool:
         os.kill(pid, sig)
         return True
     except ProcessLookupError:
-        return True
+        return False
     except Exception:
         logger.debug("Failed to signal Claude duplicate pid=%s signal=%s", pid, sig, exc_info=True)
         return False
@@ -588,6 +589,7 @@ async def _reap_pid_set(
     *,
     terminate_timeout: float,
     logger: logging.Logger,
+    on_signal: Callable[[int], None] | None = None,
 ) -> int:
     """SIGTERM a set of pids, wait briefly, then SIGKILL the survivors.
 
@@ -597,7 +599,8 @@ async def _reap_pid_set(
         return 0
 
     for pid in sorted(target_pids):
-        _signal_pid(pid, signal.SIGTERM, logger)
+        if _signal_pid(pid, signal.SIGTERM, logger) and on_signal:
+            on_signal(pid)
 
     deadline = asyncio.get_running_loop().time() + terminate_timeout
     remaining = set(target_pids)
@@ -612,7 +615,8 @@ async def _reap_pid_set(
                 remaining.discard(pid)
 
     for pid in sorted(remaining):
-        _signal_pid(pid, KILL_SIGNAL, logger)
+        if _signal_pid(pid, KILL_SIGNAL, logger) and on_signal:
+            on_signal(pid)
 
     return len(target_pids)
 

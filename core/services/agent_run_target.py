@@ -31,6 +31,7 @@ from config.v2_settings import BotRoute, make_thread_native_id
 from modules.im import MessageContext
 from modules.agents.catalog import AGENT_BACKENDS
 from storage.agent_session_rows import (
+    require_runnable_session,
     SESSION_PROJECT_BASE_METADATA_KEY,
     create_agent_session_row,
     get_or_create_agent_session_row,
@@ -115,6 +116,8 @@ def resolve_agent_run_target(
     4. Global/process cwd fallback with a warning.
     """
 
+    require_runnable_session(base_session_id)
+    require_runnable_session(_target_id(context, _target_payload(context)))
     cached = _cached_target(
         context,
         base_session_id=base_session_id,
@@ -352,6 +355,7 @@ def _cached_target(
     cached = payload.get("agent_run_target")
     if not isinstance(cached, dict):
         return None
+    require_runnable_session(cached.get("agent_session_id"))
     if base_session_id and cached.get("session_anchor") != base_session_id:
         return None
     if cached.get("source") != source:

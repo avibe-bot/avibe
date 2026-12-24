@@ -26,13 +26,13 @@ def _call(engine, ref, text=None, *, session=SID):
     return room_operation(args, SimpleNamespace(caller_env=env, stores=stores))
 
 
-def _start(engine, *, platform='avibe', metadata=None):
+def _start(engine, *, platform='avibe', metadata=None, did='wake'):
     with engine.begin() as conn:
         snapshot = deliveries.message_snapshot(scope_id=None, session_id=SID, platform=platform, author='harness',
                                                source='harness', message_type='harness', text='wake', metadata=metadata or {})
-        deliveries.insert_delivery(conn, delivery_id='wake', session_id=SID, state='queued', priority='p1',
+        deliveries.insert_delivery(conn, delivery_id=did, session_id=SID, state='queued', priority='p1',
                                    snapshot=snapshot, dispatch_text='wake')
-        return _accept(conn, ['wake'])
+        return _accept(conn, [did])
 
 
 @pytest.fixture
@@ -61,7 +61,8 @@ async def test_command_serializes_rewrites_and_replays_only_the_matching_receipt
     assert answers[winner] == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=False)
     assert answers[1-winner]['code'] == 'stale' and answers[1-winner]['current_ref'] == f'{mid}@2'
     row = _row(engine, mid)
-    assert row['content_text'] == row['content']['text'] == ('first', 'second')[winner]
+    assert row['content_text'] == ('first', 'second')[winner]
+    assert 'text' not in row['content']
     assert row['content'].get('quick_replies') == (['new'], None)[winner]
     for key in ('id', 'created_at', 'context_seq', 'delivered_at', 'read_at', 'metadata_json'):
         assert row[key] == before[key]
@@ -78,7 +79,7 @@ async def test_withdrawal_consumes_unread_once_and_no_command_reopens_it(live):
     result = _call(engine, f'{mid}@1')
     assert result == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=True)
     after = _row(engine, mid)
-    assert after['content_text'] == after['content']['text'] == ''
+    assert after['content_text'] == '' and 'text' not in after['content']
     assert after['read_at'] and after['content']['withdrawn'] and after['content']['revised_at']
     assert not after['content'].get('quick_replies')
     assert _call(engine, f'{mid}@1') == {**result, 'changed': False, 'replayed': True}
@@ -99,6 +100,32 @@ async def test_owner_reservation_beats_new_edit_but_not_replay(live, queue):
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT state,newer_revision FROM message_revision_splits WHERE delivery_id=?',
                                     (queue[0],)).one() == ('pending', 2)
+
+
+async def test_controller_follows_topic_switch_written_by_another_engine(bot):
+    from storage.db import create_sqlite_engine
+
+    engine = get_cached_sqlite_engine()
+    ui = create_sqlite_engine()
+    try:
+        assert ui is not engine
+        await persist_agent_message_async(bot, 'result', 'while off', final_reply=True)
+        _put(ui, True)
+        row = await persist_agent_message_async(bot, 'result', 'original', final_reply=True)
+        ref = row['id'] + '@1'
+        assert _head(engine)['message_id'] == row['id']
+        turn = _start(engine, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+        on = await _start_facts(engine, turn)
+        assert on.room_ref == ref
+        _put(ui, False)
+        off = await _start_facts(engine, turn)
+        assert off.room_ref is None and ref not in off.render('wake', None)
+        await persist_agent_message_async(bot, 'result', 'while off again', final_reply=True)
+        _put(ui, True)
+        assert (await _start_facts(engine, turn)).room_ref is None
+        assert _call(engine, ref, 'too late')['code'] == 'superseded'
+    finally:
+        ui.dispose()
 
 
 @pytest.mark.parametrize('case', ['idle', 'other', 'missing', 'im', 'nested', 'off', 'generation', 'later'])
@@ -164,7 +191,7 @@ async def test_only_current_stored_harness_delivery_can_offer_and_probes_are_bou
     with monkeypatch.context() as patch:
         def lost(*args):
             raise RuntimeError('optional read')
-        patch.setattr(message_revisions, '_settings', lost)
+        patch.setattr(message_revisions, 'writer_generation', lost)
         assert (await manager._steer_input_metadata(claimed)).room_ref is None
     assert _call(engine, f'{mid}@2')['withdrawn']
     assert (await manager._steer_input_metadata(claimed)).room_ref is None
@@ -221,7 +248,7 @@ async def test_person_input_suppresses_the_offer_even_when_the_head_is_live(live
     assert (await _manager()._steer_input_metadata(claimed)).room_ref is None
 
 
-@pytest.mark.parametrize('kind', ['queued', 'member', 'im', 'merged_im', 'topic', 'comment', 'button', 'harness'])
+@pytest.mark.parametrize('kind', ['queued', 'member', 'im', 'merged_im', 'topic', 'partner_topic', 'comment', 'button', 'harness'])
 async def test_next_task_after_silent_turn_respects_people_below_the_result(live, bot, queue, kind):
     """A new Turn has no person or IM route of its own. Acceptance order, not submission, settles the display."""
     from core.im_input import admit_room_input
@@ -243,12 +270,20 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
             deliveries.insert_delivery(conn, delivery_id='first', session_id=SID, state='queued', priority='p1',
                                        snapshot=snapshot, dispatch_text='first')
             ids.append('first')
+        if kind == 'partner_topic':
+            from core.topics import admit_owner_input
+            ids.append(admit_owner_input(conn, SID, 'top23456789ab', 'avibe::channel::top23456789ab',
+                                         'private', 'external', 'words')['id'])
         if kind in ('im', 'merged_im', 'topic'):
             topic = kind == 'topic'
             origin = {'platform': 'avibe' if topic else 'slack', 'sender_id': 'owner' if topic else 'member',
                       'room': 'channel', 'message_id': 'external', 'role': 'admin', 'is_reply': False, 'body_chars': 5}
             ids.append(admit_room_input(conn, SID, origin, 'external', 'words', 'room', owner_topic=topic).delivery['id'])
         turn = _accept(conn, ids)
+        if kind == 'partner_topic':
+            from storage import message_revisions
+            assert not message_revisions.web_only(conn, SID, turn, require_input=True)
+            assert not message_revisions.offer(conn, SID, turn)
         assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
                                            evidence_kind='terminal_result')['changed']
     assert _head(engine)['message_id'] == mid and not _head(engine)['freeze_delivery_id']
@@ -256,7 +291,7 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
     ref = f'{mid}@1'
     offer = (await _start_facts(engine, task)).room_ref
     result = _call(engine, ref, 'new')
-    if kind == 'harness':
+    if kind in ('harness', 'partner_topic'):
         assert offer == ref and result['changed']
     else:
         assert (offer, result.get('code')) == (None, 'superseded')
@@ -354,17 +389,38 @@ def _activate(conn, trial):
     return accepted
 
 
+@pytest.mark.parametrize('text', ['replacement', None], ids=['rewrite', 'withdraw'])
+async def test_pending_quota_notice_is_not_an_editable_reply(live, text):
+    from storage import messages_service, quota_continuations as quota
+    from tests.test_quota_continuation import _evidence
+
+    engine, mid = live
+    turn = _start(engine)
+    with engine.begin() as conn:
+        deliveries.terminalize_turn(conn, turn, outcome='failed', settled_by='result',
+                                    evidence_kind='terminal_result', evidence=_evidence(backend='vibey'))
+        notice = messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author='agent',
+            source='agent', message_type='notify', text='failed', metadata={
+                'event': 'backend_failure', 'turn_id': turn, 'failure_id': f'turn:{turn}'})
+        wait = quota.pending(conn, SID)
+        assert wait and wait['state'] == 'queued'
+
+    _start(engine, did='other-task')
+    assert _call(engine, f'{mid}@1', text)['changed']
+    assert _call(engine, f"{notice['id']}@1", text)['code'] == 'inactive'
+    with engine.connect() as conn:
+        assert quota.pending(conn, SID) == wait
+        ending = messages_service.get_message(conn, notice['id'], session_id=SID)
+        assert ending['content']['quota_continuation']['id'] == wait['id']
+        assert 'revision' not in ending['content']
+
+
 @pytest.mark.parametrize('im,cuts', [(True, 1), (True, 2), (False, 1), (False, 2), (False, 9)])
 async def test_quota_cut_inherits_the_input_route_for_offer_command_and_receipt(live, bot, im, cuts):
     """A quota fact has no IM label. Recuts must follow the cut, not just the latest fact."""
-    from storage.models import state_meta
-
     engine, mid = live
     turn = _start(engine, metadata={'scheduled_provenance': {'platform_specific': (
         {'im_origin': {'platform': 'slack'}} if im else {'task_trigger_kind': 'task'})}})
-    with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key='experimental.quota_auto_continue', value_json='{"enabled":true}',
-                                                updated_at=deliveries.turn_now_iso()))
     for _ in range(cuts):
         with engine.begin() as conn:
             turn = _continue(conn, turn)
@@ -385,13 +441,9 @@ async def test_quota_cut_inherits_the_input_route_for_offer_command_and_receipt(
 @pytest.mark.parametrize('damage', ['missing', 'malformed'])
 async def test_unverifiable_quota_path_is_never_web_authority(live, damage):
     """A missing or unreadable edge cannot leave a continuation holding Web authority."""
-    from storage.models import state_meta
-
     engine, mid = live
     turn = _start(engine)
     with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key='experimental.quota_auto_continue', value_json='{"enabled":true}',
-                                                updated_at=deliveries.turn_now_iso()))
         trial = _continue(conn, turn)
         accepted = _activate(conn, trial)
         history = json.loads(accepted['delivery_history_json'])
@@ -406,13 +458,9 @@ async def test_unverifiable_quota_path_is_never_web_authority(live, damage):
 @pytest.mark.parametrize('path', ['cycle', 'direct_first', 'direct_last'])
 async def test_check_each_reachable_web_turn_once(live, path):
     """A joined wait can name both an earlier cut and a re-cut of it, in either order."""
-    from storage.models import state_meta
-
     engine, mid = live
     root = _start(engine)
     with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key='experimental.quota_auto_continue', value_json='{"enabled":true}',
-                                                updated_at=deliveries.turn_now_iso()))
         via = _continue(conn, root)
         _activate(conn, via)
         trial = _continue(conn, via)
@@ -524,9 +572,10 @@ async def test_reply_setting_at_command_time_controls_button_parsing(live):
         payload = new_request('room.rewrite', args).to_payload()
         payload['caller_env'] = {'AVIBE_SESSION_ID': SID}
         assert (await handle_control_request(controller, payload))['payload']['changed']
-        content = _row(engine, mid)['content']
-        assert content['text'] == ('question' if enabled else text)
-        assert content.get('quick_replies') == (['yes'] if enabled else None)
+        row = _row(engine, mid)
+        assert row['content_text'] == ('question' if enabled else text)
+        assert 'text' not in row['content']
+        assert row['content'].get('quick_replies') == (['yes'] if enabled else None)
 
 
 @pytest.mark.parametrize('text', ['\t\x00\x01\x7f\u200b\u200e\u2066 ', '<silent>hidden</silent>\n---\n[yes]'])
