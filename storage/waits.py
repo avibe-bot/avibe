@@ -70,7 +70,7 @@ def _lifecycle(flying):
     # Only this list treats an unmarked completed once cycle as terminal. It
     # isn't proof of retirement for a supervisor or a resume decision.
     legacy = and_(d.definition_type == "watch", func.coalesce(func.nullif(d.mode, ""), "once") == "once",
-                  d.last_finished_at.is_not(None), state == "paused")
+                  func.nullif(d.last_finished_at, "").is_not(None), state == "paused")
     return case((legacy, "finished"), else_=state)
 
 
@@ -78,17 +78,20 @@ def add_wait_detail(store, row: dict | None) -> None:
     if row:
         with store.engine.connect() as conn, bg._sqlite_read_snapshot(conn):
             key = row["id"]
-            row["owner"] = _owners(conn, [key], _bots(conn))[key]
-            state = conn.scalar(select(_lifecycle(None)).where(d.id == key))
-            row["wait_group"] = "waiting" if state == "running" else state
+            row["owner"] = _owners(conn, [key], _bots(conn)).get(
+                key, dict(session_id=None, title=None, handle=None, deleted=False))
+        state = row["lifecycle_state"]
+        if state == "paused" and row.get("mode") == "once" and row.get("last_finished_at"):
+            state = "finished"
+        row["wait_group"] = "waiting" if state == "running" else state
 
 
 def _self_paused():
     meta = case((func.json_valid(d.metadata_json), d.metadata_json), else_="{}")
     return or_(
-        and_(d.definition_type == "scheduled", func.coalesce(d.session_id, "") == "",
+        and_(d.definition_type == "scheduled", func.trim(func.coalesce(bg.definition_binding_column(d.session_id), "")) == "",
              func.json_extract(meta, "$.orphaned_task_owner.reason_code") == bg.TASK_OWNER_UNAVAILABLE_REASON_CODE,
-             func.json_extract(meta, "$.orphaned_task_owner.owner_session_id") != ""),
+             func.trim(func.json_extract(meta, "$.orphaned_task_owner.owner_session_id")) != ""),
         and_(d.definition_type == "watch", func.json_extract(meta, "$.watch_circuit_breaker.status") == "tripped"),
     )
 
@@ -145,9 +148,11 @@ def _active(store, conn, live, *, full):
 def _history_order():
     run = agent_runs.c
     ended = select(case((run.source_kind == "scheduler", run.completed_at))).where(
-        run.id == d.last_run_id, run.definition_id == d.id).scalar_subquery()
-    return func.coalesce(case((d.definition_type == "watch", d.last_finished_at),
-                              (d.retirement_reason == bg.TASK_RETIREMENT_SCHEDULE_CONSUMED, ended)), d.retired_at)
+        run.id == d.last_run_id, run.definition_id == d.id, func.json_valid(run.metadata_json) == 1,
+        *bg.task_schedule_generation_matches_definition()).scalar_subquery()
+    return func.coalesce(case((d.definition_type == "watch", func.nullif(d.last_finished_at, "")),
+                              (d.retirement_reason == bg.TASK_RETIREMENT_SCHEDULE_CONSUMED, func.nullif(ended, ""))),
+                         d.retired_at)
 
 
 def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None,
@@ -156,7 +161,8 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
         flying = bg._in_flight_definition_ids(conn)
         state = _lifecycle(flying)
         filters = [d.deleted_at.is_(None), d.definition_type.in_(("scheduled", "watch"))]
-        bots = _bots(conn) if page else {}
+        bots = _bots(conn) if page or query else {}
+        total = None
         if owner:
             filters.append(or_(
                 and_(d.definition_type == "scheduled", bg.scheduled_definition_owned_by_session_expression(owner)),
@@ -166,12 +172,19 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
             filters.append(_matches(store, query, bots))
         if owner or query:
             # Evaluate the full-text and provenance predicates only once per snapshot.
-            matches = conn.scalars(select(d.id).where(*filters))
+            matches = conn.scalars(select(d.id).where(*filters)).all()
+            total = len(matches)
+            if not total:
+                if page is None:
+                    return {"ok": True, "counts": dict(waiting=0, problem=0)}
+                return dict(ok=True, counts=dict.fromkeys(GROUPS, 0), total=0, page=page.page,
+                            limit=page.limit, has_more=False, waits=[])
             filters = [_in_ids(matches)]
-        records = select(run_definitions, state.label("lifecycle_state")).where(*filters)
+        projection = select(run_definitions, state.label("lifecycle_state"))
+        records = projection.where(*filters)
         live = records.where(state.in_(("waiting", "running")))
         if flying is not None:
-            live = live.where(or_(d.enabled == 1, d.id.in_(flying)))
+            live = live.where(or_(d.enabled != 0, d.id.in_(flying)))
         active, waiting, failed = _active(store, conn, live, full=page is not None and group == "waiting")
         stopped = select(d.id).where(*filters, d.enabled == 0, d.retired_at.is_(None),
                                      state == "paused", _self_paused())
@@ -181,7 +194,8 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
         if page is None:
             return {"ok": True, "counts": counts}
         paused = conn.scalar(select(func.count()).where(*filters, d.enabled == 0, state == "paused"))
-        total = conn.scalar(select(func.count()).where(*filters))
+        if total is None:
+            total = conn.scalar(select(func.count()).where(*filters))
         counts.update(paused=paused, finished=total - paused - waiting)
         first = page.offset
         if group == "waiting":
@@ -191,7 +205,7 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
             order = _history_order() if group == "finished" else d.updated_at
             stmt = records.with_only_columns(d.id).where(_in_ids(problems) if group == "problem" else state == group)
             keys = conn.scalars(stmt.order_by(func.julianday(order).desc(), d.id).offset(first).limit(page.limit)).all()
-            batch = conn.execute(records.where(d.id.in_(keys))).mappings().all()
+            batch = conn.execute(projection.where(d.id.in_(keys))).mappings().all()
             indexed = {r["id"]: r for r in _enrich(store, conn, batch)}
             rows = [indexed[key] for key in keys]
         owners = _owners(conn, [r["id"] for r in rows], bots)

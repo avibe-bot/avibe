@@ -257,6 +257,7 @@ def harness_task_run(task_id: str):
             return jsonify({"ok": False, "code": "task_not_found"}), 404
         task = ScheduledTask.from_dict(row)
         busy = False
+        # get_definition_record already masks stale create_per_run bindings.
         if task.session_id and not task.has_command:
             with store.engine.connect() as conn:
                 busy = conn.scalar(select(agent_sessions.c.agent_status).where(
@@ -267,7 +268,7 @@ def harness_task_run(task_id: str):
         except ValueError as exc:
             # The guard lives in the enqueue transaction. A paused Task is
             # refused; a retired one-shot can still be run by hand.
-            if str(exc) == f"definition '{task_id}' is disabled":
+            if str(exc) == f"definition '{task.id.strip()}' is disabled":
                 return jsonify({"ok": False, "code": "task_paused"}), 409
             if not store.get_definition_record("scheduled", task_id):
                 return jsonify({"ok": False, "code": "task_not_found"}), 404

@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from storage.background import SQLiteBackgroundTaskStore
-from storage.models import agent_runs, agent_sessions
+from storage.models import agent_runs, agent_sessions, run_definitions
 from tests.test_harness_single_definition_api import _seed_harness_definitions
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import ui_server
@@ -54,6 +54,10 @@ def test_problem_overlaps_only_failing_waiters_and_self_pauses(waits):
     store.upsert_scheduled_task({**task, "id": "manual"})
     store.upsert_scheduled_task({**task, "id": "orphan", "session_id": None, "metadata": {
         "orphaned_task_owner": {"reason_code": "task_owner_session_unavailable", "owner_session_id": "gone"}}})
+    # Legacy create-per-run rows can retain a binding which is no longer effective.
+    with store.engine.begin() as conn:
+        conn.execute(run_definitions.update().where(run_definitions.c.id == "orphan").values(
+            session_id=sid, session_policy="create_per_run"))
     store.upsert_watch(definition(id="burst", mode="forever", enabled=False,
                             metadata={"watch_circuit_breaker": {"status": "tripped"}}))
     store.upsert_watch(definition(id="broken", mode="forever", enabled=True, last_exit_code=1))
@@ -83,7 +87,11 @@ def test_old_once_is_finished_only_in_waits_and_order_is_by_end_not_edit(waits):
     store.upsert_watch(definition(id="once", enabled=False, mode="once", last_exit_code=1,
                             last_finished_at="2025-12-31T23:30:00-05:00"))
     store.upsert_watch(definition(id="never", enabled=False, mode="once"))
-    store.upsert_scheduled_task(definition(id="past", enabled=False, schedule_type="at", retired_at="2026-01-01T00:00:00Z"))
+    store.upsert_scheduled_task(definition(id="past", enabled=False, schedule_type="at", retired_at="2026-01-01T00:00:00Z",
+                                           retirement_reason="schedule_consumed", last_run_id="obsolete"))
+    # A scheduler Run from an earlier generation is not the end of this schedule.
+    store.enqueue_run(dict(id="obsolete", request_type="scheduled", source_kind="scheduler", definition_id="past",
+                           status="failed", created_at="2026-02-01", completed_at="2026-02-02"))
     assert ids(page(client, group="finished")) == ["once", "past"]
     assert page(client, group="finished")["waits"][0]["lifecycle_state"] == "finished"
     assert ids(page(client, group="paused")) == ["never"]
@@ -149,7 +157,10 @@ def test_each_run_press_enqueues_without_rearming_or_consuming_the_schedule(wait
     at = "2099-01-01T01:00:00Z"
     store.upsert_scheduled_task(definition(id="paused", enabled=False, session_id=sid, schedule_type="at", run_at=at))
     store.upsert_scheduled_task(definition(id="command", enabled=True, shell_command="true", schedule_type="at", run_at=at))
+    store.upsert_scheduled_task(definition(id="separate", enabled=True, schedule_type="at", run_at=at))
     with store.engine.begin() as conn:
+        conn.execute(run_definitions.update().where(run_definitions.c.id == "separate").values(
+            session_id=sid, session_policy="create_per_run"))
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(agent_status="running"))
 
     def run(key):
@@ -158,6 +169,9 @@ def test_each_run_press_enqueues_without_rearming_or_consuming_the_schedule(wait
     assert run("watch-live")["code"] == "not_a_task"
     assert run("absent")["code"] == "task_not_found"
     assert run("command")["queued"] is False
+    assert run("separate")["queued"] is False
+    # Pin the enqueue guard through its API translation: a wording change
+    # must not silently turn this into the generic task_run_refused code.
     assert run("paused")["code"] == "task_paused"
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(run, ["task-live", "task-live"]))
