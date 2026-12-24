@@ -1955,6 +1955,137 @@ def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
     assert restarted.request_store.get_run(held.id)["status"] == "succeeded"
 
 
+@pytest.fixture
+def switched_launcher(tmp_path, monkeypatch):
+    """Two managed installs and the absolute link published by POSIX activation."""
+    from functools import cache
+    from core import scheduled_restart
+    from vibe import upgrade
+
+    if os.name == "nt":
+        pytest.skip("Windows does not publish this launcher")
+    _command_task_env(tmp_path, monkeypatch)
+    old, new = (upgrade.atomic_uv_install_root() / name for name in ("old", "new"))
+    for generation in (old, new):
+        export = generation / "bin" / "vibe"
+        export.parent.mkdir(parents=True)
+        export.touch(mode=0o755)
+        os.utime(export, (1, 1))  # Only the switch is recent, not the package.
+    link = tmp_path / "vibe"
+    link.symlink_to(new / "bin" / "vibe")
+    monkeypatch.setenv("VIBE_CURRENT_EXECUTABLE", str(link))
+    # Prime a process-local cache from an actual managed interpreter layout.
+    generation = cache(upgrade.current_generation)
+    with monkeypatch.context() as proc:
+        proc.setattr(sys, "prefix", str(old / "uv" / "tools" / "avibe-os"))
+        assert generation() == old
+    monkeypatch.setattr(scheduled_restart, "_running_generation", generation, raising=False)
+    return link, new
+
+
+@pytest.mark.parametrize("release", ["new_service", "published", "expired"])
+def test_hfr_513_switch_holds_clock_runs_once(tmp_path, monkeypatch, switched_launcher, release):
+    """A restart-only fence lets both kinds start against the old service before publication."""
+    from core import scheduled_restart
+    from storage.harness_delivery import late_task_hints
+    from vibe import runtime
+
+    link, new = switched_launcher
+    sent = []
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), sent)
+    command = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    agent = service.store.add_task(
+        session_key="slack::channel::C123", prompt="send digest", schedule_type="cron", cron="* * * * *", timezone_name="UTC",
+    )
+    evidence = tmp_path / "evidence"
+    for task in (command, agent):
+        asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    assert not sent and not evidence.exists()
+    ids = [r.id for r in service.request_store.list_pending()]
+    assert len(ids) == 2
+    for task in (command, agent):
+        asyncio.run(service._run_task(task.id))
+    asyncio.run(_drain_requests_settled(service))
+    held = service.request_store.list_pending()
+    assert [r.id for r in held] == ids
+    assert all("held_for_restart" not in r.metadata for r in held)
+    if release == "published":
+        path = runtime.get_restart_status_path()
+        runtime.write_json(path, {"state": "scheduled", "job_id": "restart"})
+        os.utime(link, (1, 1), follow_symlinks=False)
+        asyncio.run(_drain_requests_settled(service))
+        assert [r.id for r in service.request_store.list_pending()] == ids
+        runtime.write_json(path, {"state": "succeeded"})
+    if release == "expired":
+        os.utime(link, (1, 1), follow_symlinks=False)
+    else:
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: new)
+        service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), sent)
+        service.recover_processing_requests()
+    asyncio.run(_drain_requests_settled(service))
+    asyncio.run(_drain_requests_settled(service))
+    assert len(sent) == 1 and evidence.read_text().splitlines() == ["fired"]
+    store = service.request_store
+    assert {r["id"]: r["status"] for r in store.list_runs()} == dict.fromkeys(ids, "succeeded")
+    assert all(store.sqlite_backend.owed_failure_notice(key) is None for key in ids)
+    with store.sqlite_backend.engine.connect() as conn:
+        assert len(late_task_hints(conn, ids)) == (2 if release == "published" else 0)
+
+
+@pytest.mark.parametrize("case", ["old", "same", "missing", "unreadable", "dangling", "unmanaged", "desktop"])
+def test_hfr_513_no_hold_without_a_fresh_managed_switch(tmp_path, monkeypatch, switched_launcher, case):
+    """A timestamp, broken launcher or unrelated installation alone must not stop clock work."""
+    from core import scheduled_restart
+
+    link, new = switched_launcher
+    if case == "old":
+        stamp = time.time() - 301
+        os.utime(link, (stamp, stamp), follow_symlinks=False)
+    elif case == "same":
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: new)
+    elif case == "missing":
+        link.unlink()
+    elif case == "unreadable":
+        readlink = Path.readlink
+
+        def denied(path):
+            if path == link:
+                raise PermissionError
+            return readlink(path)
+
+        monkeypatch.setattr(Path, "readlink", denied)
+    elif case == "dangling":
+        link.readlink().unlink()
+    elif case == "unmanaged":
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: None)
+    elif case == "desktop":
+        monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), [])
+    task = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    assert (tmp_path / "evidence").read_text().splitlines() == ["fired"]
+
+
+def test_hfr_513_switch_after_claim_only_requeues_the_clock_run(tmp_path, switched_launcher):
+    """A check at scan alone misses activation before the final start, and manual work must pass."""
+    link, new = switched_launcher
+    link.unlink()
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), [])
+    task = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    store = service.request_store
+    queued = store.enqueue_task_run(task.id, source_kind="scheduler", task=task)
+    claimed = store.claim(queued.id)
+    link.symlink_to(new / "bin" / "vibe")
+    asyncio.run(service._execute_claimed_request(claimed))
+    held, = store.list_pending()
+    assert held.id == queued.id and "held_for_restart" not in held.metadata
+    manual = store.enqueue_task_run(task.id, task=task)
+    asyncio.run(_drain_requests_settled(service))
+    assert store.get_run(manual.id)["status"] == "succeeded"
+    assert store.get_run(queued.id)["status"] == "queued"
+    assert (tmp_path / "evidence").read_text().splitlines() == ["fired"]
+
+
 def test_hfr_513_restart_after_claim_requeues_command_without_interrupting_running_work(tmp_path, monkeypatch):
     """HFR-513: a plan can land after the scan and claim but before execution is committed."""
     from vibe import runtime
