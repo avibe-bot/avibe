@@ -387,6 +387,7 @@ fn spawn_windows_update_helper(
     std::fs::write(script, include_str!("update_windows.ps1")).map_err(|e| e.to_string())?;
     std::fs::write(request, serde_json::to_vec(payload).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Command::new(windows_powershell_path()?)
+        .current_dir(std::env::temp_dir())
         .creation_flags(0x08000000) // CREATE_NO_WINDOW; errors use the native dialog.
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)
@@ -477,6 +478,7 @@ pub(crate) fn verify_rollback_backup(backup: &Path, expected_version: &str) -> b
         "$b.SignerCertificate.Thumbprint -ine $c.SignerCertificate.Thumbprint){exit 1}}",
     );
     let Ok(mut child) = Command::new(powershell)
+        .current_dir(std::env::temp_dir())
         .creation_flags(0x08000000)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env(

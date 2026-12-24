@@ -45,8 +45,22 @@ function Move-AvibeDirRetry([string]$Source, [string]$Destination, [int]$Retries
     }
 }
 
+function Release-AvibeDirectoryCwd([string[]]$ProtectedDirs) {
+    $cwd = [Environment]::CurrentDirectory.TrimEnd('\')
+    foreach ($dir in $ProtectedDirs) {
+        if ([string]::IsNullOrEmpty($dir)) { continue }
+        $norm = $dir.TrimEnd('\')
+        if ($cwd.Equals($norm, [StringComparison]::OrdinalIgnoreCase) -or
+            $cwd.StartsWith($norm + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            [Environment]::CurrentDirectory = [IO.Path]::GetTempPath()
+            return
+        }
+    }
+}
+
 function Invoke-AvibeSwapDirectory([string]$InstallDir, [string]$SourceDir, [string]$DisplacedDir) {
     if (-not (Test-AvibeRealDirectory $SourceDir)) { throw 'Swap source is not a real directory' }
+    Release-AvibeDirectoryCwd @($InstallDir, $SourceDir, $DisplacedDir)
     Remove-AvibePathNoFollow $DisplacedDir
     $displaced = $false
     if ([IO.Directory]::Exists($InstallDir)) {
@@ -217,6 +231,7 @@ foreach ($name in @('directory', 'executable', 'installer', 'staging', 'backup',
     }
 }
 $action = if ($requestData.PSObject.Properties['action']) { [string]$requestData.action } else { 'install' }
+[Environment]::CurrentDirectory = [IO.Path]::GetTempPath()
 try {
     if ($action -eq 'rollback') {
         Invoke-AvibeRollback $requestData

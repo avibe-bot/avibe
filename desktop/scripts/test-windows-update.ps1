@@ -194,15 +194,22 @@ public class Installer {
     }
     $fwdAppProc = $fixtureProcesses[$fixtureProcesses.Count - 1]
     # Now roll back from B (3.1.2) -> A (3.1.1) via the real script entry point,
-    # passing the live B process PID so Wait-Process waits for B to release app.exe.
+    # passing the live B process PID so Wait-Process waits for B to release app.exe,
+    # and starting with process CWD inside $rbDir to prove the helper releases $INSTDIR before R4.
     $backReqPath = Join-Path $root 'rb-back-request.json'
     [pscustomobject]@{
         action='rollback'; directory=$rbDir; staging=$rbBackStage; executable=(Join-Path $rbDir 'app.exe');
         backup=$rbBackup; version='3.1.1'; pid=$fwdAppProc.Id; errorTitle='Avibe'; errorMessage='Rollback failed'
     } | ConvertTo-Json | Set-Content -LiteralPath $backReqPath -Encoding UTF8
-    & {
-        function Add-Type { throw 'Rollback entry attempted a failure dialog' }
-        & "$PSScriptRoot/../src-tauri/src/update_windows.ps1" -Request $backReqPath
+    $savedCwd = [Environment]::CurrentDirectory
+    try {
+        [Environment]::CurrentDirectory = $rbDir
+        & {
+            function Add-Type { throw 'Rollback entry attempted a failure dialog' }
+            & "$PSScriptRoot/../src-tauri/src/update_windows.ps1" -Request $backReqPath
+        }
+    } finally {
+        [Environment]::CurrentDirectory = $savedCwd
     }
     if (-not $fwdAppProc.WaitForExit(5000)) { throw 'Rollback did not wait for previous target app process to exit' }
     if (Test-Path -LiteralPath $rbBackStage) { throw 'Rollback did not delete staging dir' }
