@@ -80,6 +80,7 @@ const mocks = vi.hoisted(() => ({
   openProfile: vi.fn(),
   setHideDetails: vi.fn().mockResolvedValue(true),
   resetDialog: {
+    moduleLoaded: false,
     mounts: 0,
     unmounts: 0,
     openStates: [] as boolean[],
@@ -168,6 +169,7 @@ vi.mock('./Composer', () => ({
 
 vi.mock('./ResetConversationDialog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./ResetConversationDialog')>();
+  mocks.resetDialog.moduleLoaded = true;
   function TrackedResetConversationDialog(props: ComponentProps<typeof actual.ResetConversationDialog>) {
     mocks.resetDialog.openStates.push(props.open);
     useEffect(() => {
@@ -515,13 +517,24 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
     // Dormant before first open: lazy dialog is not mounted.
     expect(mocks.resetDialog.mounts).toBe(0);
 
-    // Hover/focus on the ⋯ trigger preloads without mounting the dialog.
+    // Hover/focus on the ⋯ trigger preloads the chunk without mounting the dialog.
     const menuTrigger = screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0];
     fireEvent.mouseEnter(menuTrigger);
+    await waitFor(() => {
+      expect(mocks.resetDialog.moduleLoaded).toBe(true);
+    }, { timeout: 5_000 });
+    // Drain the lazyPage preload `.then()` microtasks so the preloaded component
+    // is cached before verifying dormancy and opening inside an awaited act.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     expect(mocks.resetDialog.mounts).toBe(0);
 
     fireEvent.click(menuTrigger);
-    fireEvent.click(await screen.findByText('bots.conversation.reset'));
+    const resetItem = await screen.findByText('bots.conversation.reset');
+    await act(async () => {
+      fireEvent.click(resetItem);
+    });
 
     const cancelButton = await screen.findByRole('button', { name: 'common.cancel' });
     expect(mocks.resetDialog.mounts).toBe(1);
