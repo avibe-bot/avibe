@@ -1925,7 +1925,7 @@ def _bot_ending_predicate():
 
     # Pin the unread index by Bot Session before inspecting the private marker.
     return and_(messages.c.type == NOTIFY_TYPE, messages.c.author == "agent", messages.c.read_at.is_(None),
-                current_bot_session_predicate(messages.c.session_id),
+                current_bot_session_predicate(messages.c.session_id, topics=False),
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
 

@@ -61,7 +61,7 @@ def send(engine, sid, context, payload, reader, author, language):
             row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=mid)
             if not row or row['session_id'] != sid:
                 raise Refused('message_unavailable')
-            return dict(row, duplicate=True), old
+            return dict(row, duplicate=True, _draft=deliveries.get_draft_state(conn, sid)), old
         if answer:
             target_row = messages_service.get_message(conn, answer.request_id, session_id=sid)
             options = (target_row or {}).get('content', {}).get('quick_replies') or []
@@ -83,7 +83,16 @@ def send(engine, sid, context, payload, reader, author, language):
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(
             title=title, last_active_at=now, updated_at=now, agent_status='running',
             metadata_json=func.json_set(agent_sessions.c.metadata_json, path, func.json(json.dumps([row['id'], language])))))
+        if not answer and payload.get('keep_draft') is not True:
+            deliveries.set_draft(conn, sid, None)
+            row['_draft_advanced'] = True
+        row['_draft'] = deliveries.get_draft_state(conn, sid)
         return row, delivery
+
+
+def turn_state(running):
+    # The topic has no Turn. Its pending answers own the running mark.
+    return {'foreground': 'running' if running else 'idle', 'native_turn_started': running, 'in_flight': running}
 
 
 def project_pending(conn, sid, rows):
@@ -103,7 +112,7 @@ def project_pending(conn, sid, rows):
 
 
 def publish_accepted(engine, mid):
-    """Clear the waiting mark for each input of a just-committed batch."""
+    """Clear the waiting mark after acceptance (possibly merged) or retirement."""
     from core import message_mirror
 
     try:
@@ -165,7 +174,7 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     for did in match:
         del pending[did]
     status = 'running' if pending else 'idle'
-    changes = {'agent_status': status, 'metadata_json': json.dumps(meta)}
+    update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
     if not silent:
         parsed = process_reply(text, include_quick_replies=True)
@@ -177,8 +186,8 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
             author_id=agent, author_name=handle, message_type='error' if error else 'result',
             text=body, content=buttons, native_message_id=native)
-        changes.update(last_active_at=row['created_at'], updated_at=row['created_at'])
-    conn.execute(agent_sessions.update().where(c.id == sid).values(**changes))
+        update = update.values(last_active_at=row['created_at'], updated_at=row['created_at'])
+    conn.execute(update)
     return sid, status, row
 
 
@@ -189,7 +198,8 @@ def reply(conn, call, sid, receipt, text, reply_to):
     if reply_to and not conn.scalar(select(messages.c.id).where(messages.c.session_id == sid,
                                                                 messages.c.native_message_id == reply_to)):
         raise Refused('unknown_reply_to')
-    change = _answer(conn, sid, call.session_id, addressed(rows).get(sid, ()), text, native=receipt['message_id'])
+    inputs = {did for did in addressed(rows).get(sid, ()) if (_heard(conn, did) or call.response_seq) < call.response_seq}
+    change = _answer(conn, sid, call.session_id, inputs, text, native=receipt['message_id'])
     if not change:
         raise Refused('not_bound')
     return change
@@ -202,7 +212,8 @@ def _defer(conn, change):
 
 def retire(conn, row):
     if sid := origin(row):
-        _defer(conn, _answer(conn, sid, row['session_id'], [row['id']], '', failed=True))
+        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True):
+            _defer(conn, (*change, row['id']))
 
 
 def _said(conn, turn):
@@ -248,7 +259,9 @@ def settle(conn, turn, rows):
 def publish(engine, change):
     from core import message_mirror
 
-    sid, status, row = change
+    sid, status, row, *retired = change
+    for did in retired:
+        publish_accepted(engine, did)
     message_mirror._publish_event('session.status', {'session_id': sid, 'agent_status': status})
     if not row:
         return

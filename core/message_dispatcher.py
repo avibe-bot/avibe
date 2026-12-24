@@ -3082,6 +3082,10 @@ class ConsolidatedMessageDispatcher:
             return False
         # The committed response is already classified in its writer. Otherwise
         # use one indexed Turn probe, invalidated by any accepted steer.
+        from core.tool_activity import SOURCE_KEY
+        source = output.metadata.get(SOURCE_KEY)
+        if isinstance(source, dict) and str(source.get('response_id') or '').startswith(deliveries.TOPIC_INPUT):
+            return True
         if output.persisted_row_id:
             return output.persisted_row_id.startswith(deliveries.TOPIC_INPUT)
         tid = spec.get('turn_token')
