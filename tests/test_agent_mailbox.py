@@ -78,6 +78,22 @@ def out(db, **kwargs):
     return box(db, ALICE, 'outbox.list', **kwargs)['items']
 
 
+def test_upgrade_preserves_waiting_body_and_original_number_through_rollback(db):
+    from pathlib import Path
+
+    from alembic import command
+
+    from storage import migrations
+
+    kept = keep(db, 'after update')
+    path = Path(db.url.database)
+    db.dispose()
+    command.downgrade(migrations.alembic_config(path), '20261223_0138')
+    migrations.run_migrations(path, revision='20261224_0141')
+    assert box(db)['unread'] == 1
+    assert read(db, ALICE+'/'+str(kept['number']))['items'][0]['text'] == 'after update'
+
+
 def test_kept_never_wakes_and_receiver_cannot_search_or_preview(db):
     assert keep(db) == dict(ok=True, number=1, kept=True)
     assert box(db) == dict(ok=True, unread=1, senders=[dict(address=ALICE, count=1, since=START.isoformat())])
@@ -304,7 +320,9 @@ def push(db, key, *, status='queued', delivery=None, history=None, end=None, sen
     with db.begin() as conn:
         if delivery:
             insert_delivery(conn, delivery_id=key, session_id=receiver, priority='p3', state=delivery,
-                            snapshot={}, dispatch_text='prompt '+key, history_event=history)
+                            snapshot=dict(session_id=receiver, author='user', type='text', platform='avibe',
+                                          content_text='prompt '+key, content_json='{}', metadata_json='{}'),
+                            dispatch_text='prompt '+key, history_event=history)
         number = enqueue_message_run(conn, values)
         conn.exec_driver_sql('UPDATE agent_runs SET delivery_id=?,completed_at=? WHERE id=?',
                              (key if delivery else None, end, key))
@@ -318,21 +336,25 @@ def test_push_handoff_evidence_not_run_success_or_current_queue_alone(db, clock)
     push(db, 'carry', delivery='queued', history={'kind': 'turn_carry'})
     push(db, 'lost', delivery='queued', history={'kind': 'start', 'outcome': 'restart_replayed'})
     push(db, 'done', status='succeeded', end=START.isoformat())
-    assert [i['state'] for i in out(db)] == ['waiting', 'waiting', 'not_delivered']
+    assert [i['state'] for i in out(db)] == ['waiting', 'waiting', 'not_delivered', 'not_certain']
     assert [i['number'] for i in box(db, all=True)['items']] == [4, 5, 6]
+    assert read(db, ALICE+'/5')['items'][0]['text'] == 'prompt lost'
     assert read(db, ALICE+'/2')['code'] == 'not_to_you'
     assert read(db, ALICE+'/6')['items'][0]['text'] == 'prompt done'
     assert withdraw(db)['code'] == 'not_later'
-    clock(8)
+    clock(7)
     assert len(out(db)) == 2 and len(out(db, all=True)) == 6
+    assert out(db, q='prompt') == out(db, all=True)
+    assert out(db, q='lost')[0]['state'] == 'not_certain'
+    assert out(db, q='done')[0]['state'] == 'delivered'
     now = clock(40)
     with db.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_runs SET status='canceled',completed_at=? WHERE id='live'", (now.isoformat(),))
-    assert not out(db, all=True)
+    assert not out(db, all=True) and not out(db, q='prompt')
     assert not out(db)  # even a recent cancellation cannot bring back a push sent over 30 days ago
 
 
-@pytest.mark.parametrize('outcome,expected', [('steer_unconfirmed', 'delivered'), ('not_written', 'not_delivered')])
+@pytest.mark.parametrize('outcome,expected', [('steer_unconfirmed', 'not_certain'), ('not_written', 'not_delivered')])
 def test_retired_delivery_needs_history_to_distinguish_lost_ack_from_rejection(db, outcome, expected):
     from storage.message_deliveries import record_definitive_attempt
 
@@ -341,7 +363,7 @@ def test_retired_delivery_needs_history_to_distinguish_lost_ack_from_rejection(d
         assert record_definitive_attempt(conn, 'retiring', expected_version=1, expected_states=['queued'],
                                          next_state='retired', outcome=outcome)
     assert out(db, all=True)[0]['state'] == expected
-    assert bool(box(db, all=True)['items']) == (expected == 'delivered')
+    assert bool(box(db, all=True)['items']) == (expected == 'not_certain')
 
 
 def test_history_names_for_main_read_removed_and_cli_origins(db, tmp_path):
@@ -377,13 +399,13 @@ def test_history_outcomes_require_proof_before_declaring_non_delivery(db):
     }
     assert {s.value for s in SteerOutcome} <= set(negative['steer'] + possible['steer'])
     expected = {}
-    for cases, state in ((negative, 'not_delivered'), (possible, 'delivered')):
+    for cases, state in ((negative, 'not_delivered'), (possible, 'not_certain')):
         for kind, outcomes in cases.items():
             for outcome in outcomes:
                 key = kind+'-'+outcome
                 push(db, key, delivery='queued', status='failed', end=START.isoformat(),
                      history=dict(kind=kind, outcome=outcome, attempt_id=key))
-                expected['prompt '+key] = state
+                expected['prompt '+key] = 'delivered' if outcome == 'accepted' else state
     assert {i['text']: i['state'] for i in out(db, all=True)} == expected
 
 
@@ -400,7 +422,7 @@ def test_attempt_closure_proves_only_its_own_negative(db):
             lost = mark_attempt_unknown(conn, key, expected_version=steer['version'], receipt={})
             assert record_definitive_attempt(conn, key, expected_version=lost['version'], expected_states=['reconciling_steer'],
                                              outcome='not_active', next_state='queued')
-    assert [i['state'] for i in out(db, all=True)] == ['waiting', 'delivered']
+    assert [i['state'] for i in out(db, all=True)] == ['waiting', 'not_certain']
     assert [i['number'] for i in box(db, all=True)['items']] == [2]
 
 
@@ -413,8 +435,9 @@ def test_failed_outbox_age_uses_z_completion_or_send_time(db, clock):
     assert [i['number'] for i in out(db)] == [2]
 
 
-def test_only_confirmed_push_answers_change_both_parent_views(db):
-    from storage.message_deliveries import insert_turn, mark_attempt_receipt, open_steer_attempt
+@pytest.mark.parametrize('terminal', ['failed', 'canceled'])
+def test_only_confirmed_push_answers_change_both_parent_views(db, terminal):
+    from storage.message_deliveries import insert_turn, mark_attempt_receipt, materialize_steer_acceptance, open_steer_attempt
 
     keep(db)
     read(db)
@@ -427,6 +450,12 @@ def test_only_confirmed_push_answers_change_both_parent_views(db):
         insert_turn(conn, turn_id='a', session_id=ALICE, initial_delivery_id='queued', state='active', backend='vibey')
         receipt = open_steer_attempt(conn, 'running', expected_version=1, turn_id='a', attempt_id='a1', expected_native_turn_id='n')
         assert mark_attempt_receipt(conn, 'running', expected_version=receipt['version'], outcome='accepted', receipt={})
+    assert box(db, all=True)['items'][0]['state'] == out(db, all=True)[0]['state'] == 'answered'
+    with db.begin() as conn:
+        accepted, = materialize_steer_acceptance(conn, leader_delivery_id='running', expected_attempt_id='a1',
+                                                 turn_id='a', evidence={})
+        assert accepted['state'] == 'accepted'
+        conn.exec_driver_sql("UPDATE agent_runs SET status=? WHERE id='running'", (terminal,))
     assert box(db, all=True)['items'][0]['state'] == out(db, all=True)[0]['state'] == 'answered'
     keep(db)
     read(db)

@@ -8,6 +8,27 @@ from storage.db import create_sqlite_engine
 from storage.models import agent_sessions
 
 
+def test_unknown_address_lists_only_authorized_visible_handles(tmp_path, sqlite_schema_db_factory):
+    from core.send_address import unknown_address
+    from storage.agent_session_rows import create_agent_session_row
+    from vibe.authorization import AuthorizationContext
+
+    db = create_sqlite_engine(sqlite_schema_db_factory(tmp_path / 'bots.sqlite'))
+    try:
+        with db.begin() as conn:
+            for handle in ('zed', 'hidden', 'alice'):
+                conn.exec_driver_sql('INSERT INTO agents(id,name,normalized_name,backend,enabled,source,metadata_json,created_at,updated_at) '
+                                     "VALUES (?,?,?,'vibey',?,'user',json_object('bot',json_object('handle',?)),'now','now')",
+                                     (handle, handle, handle, handle != 'hidden', handle))
+                create_agent_session_row(conn, session_id='ses_'+handle, session_anchor=handle, agent_id=handle, scope_id=None,
+                                         metadata={'kind':'bot'}, agent_backend='vibey', workdir=str(tmp_path))
+            member = AuthorizationContext(instance_role='member', is_remote=True)
+            assert unknown_address(conn, authorization_context=member) == dict(ok=False, code='unknown_address', bots=['alice', 'zed'])
+            assert unknown_address(conn, authorization_context=AuthorizationContext(is_remote=True))['bots'] == []
+    finally:
+        db.dispose()
+
+
 @pytest.mark.parametrize("handle", ["sesame", "sesr3l8q5w2n7"])
 def test_session_exact_match_wins_even_for_a_valid_bot_handle(tmp_path, sqlite_schema_db_factory, handle):
     db = create_sqlite_engine(sqlite_schema_db_factory(tmp_path / "addresses.sqlite"))

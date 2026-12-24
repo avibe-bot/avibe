@@ -98,16 +98,16 @@ _OPEN = """m.created_at>=:earliest AND (m.held_state IN ('waiting','not_delivere
     OR (m.created_at>=:month AND r.status!='succeeded' AND (r.completed_at IS NULL OR r.completed_at>=:week)))"""
 
 
-def _unwritten(history):
+def _attempt_evidence(history):
     # Only a definitive negative settles an attempt. Start close events have
     # no attempt id (the Turn, not the Delivery, owns it); steers retain theirs.
     unresolved, start = set(), None
     for event in json.loads(history or '{}').get('events', []):
         if not isinstance(event, dict):
-            return False
+            return 'not_certain'
         kind, outcome = event.get('kind'), event.get('outcome')
         if kind == 'turn_carry' or outcome == 'accepted':
-            return False
+            return 'delivered'
         if kind == 'admission' or not outcome and kind not in ('start', 'steer'):
             continue
         attempt = event.get('attempt_id')
@@ -126,18 +126,21 @@ def _unwritten(history):
             unresolved.discard((kind, attempt))
         else:
             unresolved.add((kind, attempt))
-    return not unresolved
+    return 'not_certain' if unresolved else None
 
 
 def _push(row):
+    if row.status == 'succeeded' or 'accepted' in (row.delivery, row.start_receipt_outcome, row.current_receipt_outcome):
+        return 'delivered'
+    if evidence := _attempt_evidence(row.delivery_history_json):
+        return evidence
     if (row.delivery in (None, 'reserved', 'queued', 'pending_steer', 'interrupt_waiting', 'retired')
-            and row.start_receipt_outcome in (None, 'not_written') and row.current_receipt_outcome is None
-            and _unwritten(row.delivery_history_json)):
+            and row.start_receipt_outcome in (None, 'not_written') and row.current_receipt_outcome is None):
         if row.status in ('failed', 'canceled'):
             return 'not_delivered'
         if row.status in ('pending', 'queued', 'running', 'processing'):
             return 'waiting'
-    return 'delivered'
+    return 'not_certain'
 
 
 def _rows(conn, sid, incoming, where, now, *, number=None, body=False):
@@ -152,8 +155,7 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False):
             EXISTS(SELECT 1 FROM agent_sessions WHERE id=substr(m.{peer}_session_id,5)) AS shadowed,
             EXISTS(SELECT 1 FROM agent_messages a LEFT JOIN agent_runs ar ON ar.id=a.run_id
               LEFT JOIN message_deliveries ad ON ad.id=ar.delivery_id WHERE a.answers=m.number AND
-              (ar.status='succeeded' OR (ar.status IN ('running','processing') AND
-                (ad.state='accepted' OR ad.current_receipt_outcome='accepted')) OR a.held_state='read'
+              (ar.status='succeeded' OR ad.state='accepted' OR ad.current_receipt_outcome='accepted' OR a.held_state='read'
                 OR (:incoming AND a.held_state='waiting' AND a.body_until>:now))) AS answered,
             r.status, r.completed_at, d.state AS delivery, d.delivery_history_json, d.current_receipt_outcome,
             t.start_receipt_outcome, CASE WHEN m.run_id IS NOT NULL THEN r.prompt
@@ -173,7 +175,8 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False):
 def _state(row, now, *, incoming):
     if row.held_state == 'waiting' and (row.body_until <= now.isoformat() or not incoming and row.peer_status != 'active'):
         return 'not_delivered'
-    return row.held_state or _push(row)
+    state = row.held_state or _push(row)
+    return 'delivered' if incoming and state == 'not_certain' else state
 
 
 def _matches(row, name, address):
@@ -183,7 +186,8 @@ def _matches(row, name, address):
 def list_box(conn, sid, *, incoming, address, q, all_rows, now) -> dict:
     words = (q or '').casefold().split()
     search = incoming and bool(words)
-    summary = incoming and not all_rows and not search
+    all_rows = all_rows or bool(words)
+    summary = incoming and not all_rows
     if incoming:
         where = "m.held_state='waiting'" if summary else _HISTORY
     else:
@@ -202,7 +206,7 @@ def list_box(conn, sid, *, incoming, address, q, all_rows, now) -> dict:
             state = 'unread' if state == 'waiting' else 'read'
         elif not all_rows and state != 'waiting':
             end = row.completed_at or row.settled_at or row.body_until or row.created_at
-            if state != 'not_delivered' or _utc_instant(end) <= now-_WEEK:
+            if state not in ('not_delivered', 'not_certain') or _utc_instant(end) <= now-_WEEK:
                 continue
         content = row.content if incoming or row.run_id or row.peer_status == 'active' else None
         if words:

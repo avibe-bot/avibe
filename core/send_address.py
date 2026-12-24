@@ -52,6 +52,14 @@ def parse_address(value: str) -> SendAddress:
     return SendAddress(name, int(suffix))
 
 
+def unknown_address(conn: Connection, *, authorization_context) -> dict:
+    """Same refusal for a missing or inaccessible target. Only expose public roster handles."""
+    from core.bots import list_visible_bots_in
+
+    bots = sorted(b.handle for b in list_visible_bots_in(conn)) if authorization_context.can_read_instance else []
+    return {"ok": False, "code": "unknown_address", "bots": bots}
+
+
 def send_arguments(arguments: dict) -> tuple[str, dict]:
     """Strict IPC shape before filling the shared Agent Run defaults.
 
