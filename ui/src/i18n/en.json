@@ -6472,7 +6472,21 @@
     "removeFailed": "Could not remove this Bot",
     "removeConfirm": {
       "title": "Remove {{name}} from Bots?",
-      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off."
+      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off.",
+      "stops": {
+        "waits_one": "The {{count}} Task or Watch it set stops",
+        "waits_other": "The {{count}} Tasks and Watches it set stop",
+        "waitsOnly": "{{waits}}.",
+        "waitsAndRooms": "{{waits}}, and no one answers any more in {{where}}.",
+        "roomsOnly": "No one answers any more in {{where}}.",
+        "groups_one": "{{count}} group",
+        "groups_other": "{{count}} groups",
+        "direct_one": "{{count}} direct chat",
+        "direct_other": "{{count}} direct chats",
+        "groupsAndDirect": "{{groups}} and {{direct}}",
+        "commands_one": "{{count}} running command will be stopped and will not start again.",
+        "commands_other": "{{count}} running commands will be stopped and will not start again."
+      }
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {

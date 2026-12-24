@@ -6472,7 +6472,21 @@
     "removeFailed": "未能移出这个伙伴",
     "removeConfirm": {
       "title": "把{{name}}移出伙伴？",
-      "body": "对话和记忆都会保留，它回到 Agents 列表里；之后重新设为伙伴，就能接着聊。"
+      "body": "对话和记忆都会保留，它回到 Agents 列表里；之后重新设为伙伴，就能接着聊。",
+      "stops": {
+        "waits_one": "它约的 {{count}} 件定时和等待会停下",
+        "waits_other": "它约的 {{count}} 件定时和等待会停下",
+        "waitsOnly": "{{waits}}。",
+        "waitsAndRooms": "{{waits}}，{{where}}里不再有人回答。",
+        "roomsOnly": "{{where}}里不再有人回答。",
+        "groups_one": "{{count}} 个群",
+        "groups_other": "{{count}} 个群",
+        "direct_one": "{{count}} 个私聊",
+        "direct_other": "{{count}} 个私聊",
+        "groupsAndDirect": "{{groups}}和 {{direct}}",
+        "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
+        "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
+      }
     },
     "notForDefaultAgent": "它是默认 Agent，先把默认换成别的 Agent 才能设为伙伴。",
     "menu": {

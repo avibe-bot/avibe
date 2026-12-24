@@ -9,6 +9,7 @@ import {
   parseBotTurnError,
   type Bot,
   type BotEmojiAvatarInput,
+  type BotRemovalCounts,
 } from '../../bots';
 import type { CustomAssistant, TrialProgressEvent, TrialResult } from '../../customAssistants';
 import { mcpPath } from '../../mcpPath';
@@ -53,12 +54,12 @@ export function createBotsAgentsApi(transport: ApiTransport) {
   // The Bot routes answer a refusal with a coded, already-localized body
   // (``_bot_error_response``). Read it here and reject with it, without the global
   // toast: the dialog that asked shows the refusal in place.
-  const botRequest = async (path: string, init: RequestInit): Promise<Record<string, unknown>> => {
+  const botRequest = async (path: string, init: RequestInit, writes = true): Promise<Record<string, unknown>> => {
     const { res, payloadJson } = await requestJson<Record<string, unknown>>(
       path,
       init,
       path,
-      { handleError: false },
+      { handleError: false, clearCache: writes },
     );
     if (!res.ok || payloadJson?.ok === false) {
       const parsed = payloadJson && typeof payloadJson === 'object'
@@ -233,6 +234,20 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     })),
+    /** What stops with the Bot. An older server or a failed read throws: nothing is known then. */
+    getBotRemovalCounts: async (handle: string): Promise<BotRemovalCounts> => {
+      const { counts } = await botRequest(`/api/bots/${encodeURIComponent(handle)}/remove-preview`, { cache: 'no-store' }, false) as { counts?: Record<string, unknown> };
+      if (!counts || typeof counts !== 'object') throw new ApiError('The server returned no counts', 0, null);
+      const read = (key: string) => (typeof counts[key] === 'number' ? counts[key] : 0);
+      // The server counts a Watch on a running command among the Watches; it ends for good, the others pause.
+      const stoppedCommands = read('stopped_commands');
+      return {
+        waits: Math.max(0, read('tasks') + read('watches') - stoppedCommands),
+        stoppedCommands,
+        groups: read('groups'),
+        direct: read('direct'),
+      };
+    },
     removeBot: async (handle: string): Promise<void> => {
       await botRequest(`/api/bots/${encodeURIComponent(handle)}`, { method: 'DELETE' });
     },

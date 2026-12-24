@@ -299,6 +299,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'getBackendRuntime',
   'getBindCodes',
   'getBotCard',
+  'getBotRemovalCounts',
   'getCachedSessionDraft',
   'getClaudeAuth',
   'getCodexAuth',
