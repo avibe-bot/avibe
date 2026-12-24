@@ -2414,6 +2414,8 @@
         "title": "余额",
         "relay": "中转站",
         "thisKey": "这把密钥",
+        "keyOf": "{{name}} 的密钥",
+        "plan": "套餐",
         "relaySources": "用这个中转站的来源",
         "models_one": "{{model}}",
         "models_other": "{{model}} 等 {{count}} 个",
@@ -2433,6 +2435,9 @@
           "amountDays_other": "余额 {{amount}}，约够 {{count}} 天。",
           "amountUnderADay": "余额 {{amount}}，不够一天。",
           "stale": "没查到余额，下面是 {{ago}}的数字。",
+          "amountOld": "余额 {{amount}}，{{ago}}的数字。",
+          "limit": "{{name}} {{left}}。",
+          "limitClock": "{{name}} {{left}}，{{clock}}。",
           "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。",
           "limitsOnlyOne": "中转站只报了这把密钥的限额，没有报余额。",
           "nothing": "中转站没有报余额。"
@@ -2452,6 +2457,8 @@
           "left": "{{pct}}% 剩余",
           "spent": "已用完",
           "unlimited": "不限，已用 {{used}}",
+          "spentInline": "已用完",
+          "unlimitedInline": "不限，已用 {{used}}",
           "back": "{{time}} 恢复",
           "resets": "{{time}} 重置",
           "tomorrow": "明天 {{time}}"
@@ -4512,7 +4519,7 @@
     },
     "balance": {
       "error": {
-        "refused": "供应商拒绝了这把密钥",
+        "refused": "这把密钥被拒绝了",
         "rate_limited": "查询次数有限，稍后会再查",
         "unsupported": "供应商没有说这把密钥还剩多少",
         "unavailable": "暂时查不到还剩多少",
@@ -6952,6 +6959,72 @@
       "weekdaySeparator": "、"
     }
   },
+  "waits": {
+    "title": "定时和等待",
+    "subtitle": "伙伴和会话约好的事：到点叫醒，或等一件事发生。",
+    "emptyAll": "还没有约过什么。要约，直接告诉一位伙伴。",
+    "kind": {
+      "task": "定时",
+      "watch": "等一件事"
+    },
+    "group": {
+      "problem": "出了问题"
+    },
+    "row": {
+      "lastRunFailed": "上次运行失败",
+      "repeatedFailures": "连续失败"
+    },
+    "duration": {
+      "seconds": "{{value}} 秒",
+      "minutes": "{{value}} 分钟",
+      "hours": "{{value}} 小时",
+      "days": "{{value}} 天"
+    },
+    "when": {
+      "dateTime": "{{month}} 月 {{day}} 日 {{time}}",
+      "yearDateTime": "{{year}} 年 {{month}} 月 {{day}} 日 {{time}}"
+    },
+    "runsRow": "运行记录",
+    "ownerFilter": {
+      "chip": "仅看：{{name}}",
+      "clear": "清除筛选"
+    },
+    "createDialog": {
+      "kindLabel": "创建哪一种"
+    },
+    "backToContacts": "通讯录",
+    "loadErrorInitial": "暂时读不到列表。",
+    "loadError": "暂时读不到列表，先显示上次读到的内容。",
+    "open": {
+      "loadError": "暂时读不到这一件的详情。",
+      "notFound": "找不到这一件，可能已经删除。",
+      "when": "什么时候",
+      "scheduleWithZone": "{{schedule}}（{{timezone}}）",
+      "owner": "是谁的",
+      "lastRuns": "最近几次",
+      "noRuns": "还没有跑过",
+      "runsLoadError": "暂时读不到最近几次运行记录。",
+      "runOk": "成了",
+      "runFailed": "没成",
+      "why": "为什么停了，或者失败",
+      "consecutiveFailures": "连续失败 {{count}} 次。",
+      "lastExitCodeSentence": "最近退出码 {{code}}。",
+      "more": "更多",
+      "id": "编号",
+      "expand": "展开全部",
+      "collapse": "收起"
+    },
+    "action": {
+      "pause": "暂停",
+      "resume": "继续",
+      "runNow": "现在跑一次",
+      "runningNow": "正在启动…",
+      "runStarted": "已经开始跑了。",
+      "runQueued": "它的主人正在忙，这一次排在后面。",
+      "runFailed": "这次没能启动，请再试一次。",
+      "retry": "重试"
+    }
+  },
   "chat": {
     "browserHandover": {
       "online": "浏览器交出 · 在线",
@@ -7217,6 +7290,12 @@
     "quotaContinuation": {
       "cancel": "不用继续",
       "cancelFailed": "没能取消，可以再点一次。"
+    },
+    "quotaNotice": {
+      "plain": "{{source}} 额度已用完。",
+      "plainReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复。",
+      "waiting": "{{source}} 额度已用完，恢复后自动继续。",
+      "waitingReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复，届时自动继续。"
     },
     "collapse": "收起",
     "harnessGroup": {
@@ -10704,6 +10783,41 @@
         "cancel": "不关",
         "failed": "没有关上，再试一次。"
       }
+    }
+  },
+  "contacts": {
+    "title": "通讯录",
+    "friends": "好友",
+    "none": "没有",
+    "list": {
+      "loadFailed": "暂时读不到名单，稍后会再试。"
+    },
+    "header": {
+      "nothingNew": "没有新的事。",
+      "problemWaits_one": "{{count}} 个定时出了问题。",
+      "problemWaits_other": "{{count}} 个定时出了问题。"
+    },
+    "partner": {
+      "lastTurnFailed": "上一轮出错了"
+    },
+    "waitsRow": {
+      "label": "定时和等待",
+      "problem": "{{count}} 个出了问题"
+    },
+    "card": {
+      "openConversation": "打开对话",
+      "settings": "它的设置",
+      "doing": "现在在做",
+      "writtenByItself": "它自己写的",
+      "writtenByItselfWithTime": "它自己写的 · {{time}}",
+      "interrupt": "什么事可以打断它",
+      "interruptEmpty": "它还没有写。想让它写一句，直接告诉它。",
+      "interruptHint": "别的伙伴给它发消息时，会看到这句话。你的话总是马上到。想改，直接告诉它。",
+      "waits": "在等什么",
+      "allWaits": "全部 {{count}} 件",
+      "runningSessions": "正在跑的会话",
+      "loadFailed": "暂时读不到名片，稍后再试。",
+      "notFound": "通讯录里没有这位伙伴。"
     }
   }
 }

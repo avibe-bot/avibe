@@ -1866,9 +1866,8 @@ def _deliver_inbox_push(payload, attempt):
                     raw_body: str | None = None
                     if payload.get("message_id"):
                         stored = conn.execute(
-                            select(messages.c.content_text, messages.c.type, messages.c.session_id).where(
-                                messages.c.id == payload["message_id"]
-                            )
+                            select(messages.c.content_text, messages.c.type, messages.c.session_id, messages.c.metadata_json)
+                            .where(messages.c.id == payload["message_id"])
                         ).first()
                         if stored:
                             raw_body = stored.content_text
@@ -1877,8 +1876,9 @@ def _deliver_inbox_push(payload, attempt):
                                 # debounce, without scheduling another push on update.
                                 from storage import quota_notices
 
-                                projection = quota_notices.text_by_id(conn, stored.session_id)
-                                raw_body = projection.get(payload["message_id"], raw_body)
+                                raw_body = quota_notices.push_text(
+                                    conn, stored.session_id, payload["message_id"], stored.metadata_json
+                                ) or raw_body
                     if not isinstance(raw_body, str) or not raw_body.strip():
                         raw_body = str(payload.get("body") or "")
                     from core.mention_resolution import render_plain_mentions_in_conn

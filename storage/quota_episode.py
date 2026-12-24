@@ -541,6 +541,13 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
             conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic"))
             _forget(conn, tid, mid)
             return None
+        if waiting_for is None:
+            ending = store._json_object(turn["terminal_evidence_json"]).get("ending") or {}
+            if (ending.get("cause") == "quota_cut" and ending.get("turn_id") == tid
+                    and ending.get("quota_delivery_id") and ending.get("at") == turn["terminal_at"]):
+                body = quota_notices.send_plain_text(ending) or body
+            else:
+                body = quota_notices.send_plain_text(store._json_object(row["metadata_json"]).get("quota_notice")) or body
         _put_due(conn, tid, {**due, "attempts": attempts + 1, "moved": not same, "owner": waiting_for})
         return body
 

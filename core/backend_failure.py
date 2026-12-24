@@ -243,7 +243,7 @@ def _model_hub_failure(
         if not isinstance(projection, TurnOutcomeProjectionInput):
             continue
         return (
-            render_turn_outcome_copy(projection, _controller_language(controller)),
+            render_turn_outcome_copy(projection, _controller_language(controller), include_reset_time=False),
             projection.local_error_detail,
             projection,
         )
@@ -489,13 +489,31 @@ async def emit_backend_failure(
     backend_name = str(backend or "backend").strip() or "backend"
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
     hub_failure = _model_hub_failure(controller, context, request, backend_name)
+    terminal = _terminal_output(request, output)
+    if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
+            and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
+        # The backend measured the silence; the Hub only knows that its answer ended.
+        hub_failure = (None, *hub_failure[1:])
     if hub_failure is not None and hub_failure[0] is not None:
         visible = hub_failure[0]
-    terminal = _terminal_output(request, output)
     if hub_failure is not None and hub_failure[1] and not getattr(controller, "shutdown_requested", False):
         terminal = replace(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
         )
+    if (
+        hub_failure is not None
+        and hub_failure[0] is not None
+        and hub_failure[2].quota_notice is not None
+        and not getattr(controller, "shutdown_requested", False)
+    ):
+        quota_notice = hub_failure[2].quota_notice
+        quota_meta: dict[str, Any] = {
+            "source": quota_notice.source,
+            "language": _controller_language(controller),
+        }
+        if quota_notice.reset_at is not None:
+            quota_meta["reset_at"] = quota_notice.reset_at.isoformat()
+        terminal = replace(terminal, metadata={**terminal.metadata, "quota_notice": quota_meta})
 
     dispatcher_start = not notify_conversation and _dispatcher_owns_failed_start(context, request)
     dispatcher_owned = dispatcher_start or (not notify_conversation and await dispatcher_owns_failure(context, request))

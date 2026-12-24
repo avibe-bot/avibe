@@ -26,6 +26,7 @@ from core.scheduled_tasks_models import (
 )
 from storage.background_definitions import DefinitionReceipt
 from storage.background import (
+    BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
     DefinitionWriteConflict,
     DefinitionWriteExpectation,
@@ -499,6 +500,7 @@ class ScheduledTaskStore:
         ensure_harness_definition_write(user_context)
         ensure_agent_name_access(agent_name, user_context=user_context)
         metadata = metadata_with_resource_user_context(metadata, user_context)
+        DefinitionWriteExpectation().preserve_bot_state(metadata)
         task = ScheduledTask(
             id=uuid4().hex[:12],
             name=name,
@@ -564,6 +566,8 @@ class ScheduledTaskStore:
             )
         expect = self._read_state(task)
         task.enabled = enabled
+        task.metadata = dict(task.metadata or {})
+        task.metadata.pop(BOT_PAUSE, None)
         if not enabled and task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
             task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
         task.updated_at = _utc_now_iso()
@@ -696,6 +700,7 @@ class ScheduledTaskStore:
             metadata if metadata is not None else task.metadata,
             user_context,
         )
+        expect.preserve_bot_state(task.metadata)
         if schedule_changed:
             task.metadata.pop(TASK_PAUSED_AFTER_CONSUMPTION, None)
         task.updated_at = _utc_now_iso()
