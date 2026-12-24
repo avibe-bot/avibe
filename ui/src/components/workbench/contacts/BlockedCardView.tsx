@@ -1,0 +1,130 @@
+// Blocked request entry card (`spec-contacts.md` scene 拉黑 #1 and #3 only;
+// #2 and #4 do not exist in the first version because letters of a blocked stranger do not arrive).
+import { useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Ban, ChevronLeft } from 'lucide-react';
+
+import { Button } from '@/components/ui/button';
+import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsApi';
+import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
+import { cn } from '@/lib/utils';
+
+import { ContactsGroup } from './contactsPrimitives';
+import { formatFriendsRefusal, formatShortLocalDate } from './friendsModel';
+
+export interface BlockedCardViewProps {
+  entry: LetterBlockedEntry | null;
+  pending?: boolean;
+  onUnblock?: (id: string) => Promise<FriendsActionResult<void>>;
+  onBack?: () => void;
+}
+
+export function BlockedCardView({
+  entry,
+  pending = false,
+  onUnblock,
+  onBack,
+}: BlockedCardViewProps) {
+  const { t, i18n } = useTranslation();
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  if (!entry) {
+    return (
+      <div className="flex w-full flex-col gap-5">
+        {onBack ? <BackButton onBack={onBack} /> : null}
+        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
+          {t('contacts.mailFriends.blocked.notFound')}
+        </div>
+      </div>
+    );
+  }
+
+  const displayName = entry.name?.trim() || entry.address;
+  const monoTitle = !entry.name?.trim();
+  const date = formatShortLocalDate(entry.at, i18n.language);
+  const subtitle = date
+    ? t('contacts.mailFriends.blocked.subtitle', { date })
+    : t('contacts.mailFriends.blocked.subtitlePlain');
+
+  const handleUnblock = async () => {
+    if (!onUnblock || pending) return;
+    setActionError(null);
+    const res = await onUnblock(entry.id);
+    if (!res.ok) {
+      setActionError(formatFriendsRefusal(res.refusal, t, i18n.language));
+    }
+  };
+
+  return (
+    <div className="flex w-full flex-col gap-5">
+      {onBack ? <BackButton onBack={onBack} /> : null}
+
+      <div className="flex items-center gap-3.5">
+        <span
+          aria-hidden="true"
+          className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-muted/60"
+        >
+          <Ban className="size-6" />
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <h2
+            className={cn(
+              'truncate font-bold leading-tight text-muted',
+              monoTitle ? 'font-mono text-lg' : 'text-xl',
+            )}
+          >
+            {displayName}
+          </h2>
+          <span className="truncate text-sm text-muted">{subtitle}</span>
+        </div>
+      </div>
+
+      <ContactsGroup>
+        <div className="flex items-center gap-3 px-3.5 py-2.5">
+          <span className="w-20 shrink-0 text-xs text-muted">
+            {t('contacts.mailFriends.card.addressLabel')}
+          </span>
+          <span className="min-w-0 flex-1 break-all font-mono text-sm leading-relaxed text-muted">
+            {entry.address}
+          </span>
+        </div>
+      </ContactsGroup>
+
+      {onUnblock ? (
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={pending}
+            onClick={() => void handleUnblock()}
+          >
+            {pending
+              ? t('contacts.mailFriends.blocked.unblocking')
+              : t('contacts.mailFriends.blocked.unblock')}
+          </Button>
+        </div>
+      ) : null}
+
+      {actionError ? (
+        <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
+          {actionError}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function BackButton({ onBack }: { onBack: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      onClick={onBack}
+      className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
+    >
+      <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
+      <span>{t('contacts.title')}</span>
+    </button>
+  );
+}
