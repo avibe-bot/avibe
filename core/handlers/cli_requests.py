@@ -150,6 +150,8 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
 
 
 def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[str, Any]) -> Namespace:
+    if path[0] in ('inbox', 'outbox'):
+        return Namespace(**arguments)  # exact schema checked by execute_box
     if path[0] == 'room':
         # The caller already read the file. A controller never receives a path.
         required = {'command', 'room_command', 'ref'}
@@ -442,6 +444,7 @@ async def handle_control_request(
             address, arguments = send_arguments(request.arguments)
             args = _agent_run_arguments(arguments)
             args.send_address = address
+            args.later = request.arguments.get('later', False)
         elif request.operation == "agent.run":
             args = _agent_run_arguments(request.arguments)
     except ValueError as exc:
@@ -490,6 +493,10 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
                     stores=stores,
                     home=getattr(args, "invocation_home", None),
                 )
+                if path[0] in ('inbox', 'outbox'):
+                    from core.handlers.agent_mailbox import execute_box
+
+                    return result(execute_box(request.operation, args, invocation)), None
                 outcome = cli._SERVICE_COMMANDS[request.operation](args, invocation)
                 if callable(outcome):
                     return None, (authority, outcome)

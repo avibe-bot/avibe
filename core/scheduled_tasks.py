@@ -5318,7 +5318,8 @@ class ScheduledTaskService:
                 session_id=callback_session_id,
                 message=terminal_message,
                 source_actor=f"{run_id}{AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER}{status}",
-                source_session_id=str(run.get("session_id") or "").strip() or None,
+                # Withdrawal is the author's own action, not an answer from the receiver.
+                source_session_id=None if (run_metadata or {}).get('withdrawn') else str(run.get("session_id") or "").strip() or None,
                 parent_run_id=run_id or None,
                 metadata=callback_metadata,
             )

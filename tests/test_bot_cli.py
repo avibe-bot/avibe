@@ -171,6 +171,42 @@ def test_send_and_agent_run_share_numbered_admission(home, monkeypatch, flag, ta
             assert cli._run_payload(run, brief=brief)["number"] == response["number"]
 
 
+def test_control_keeps_without_enqueue_and_guards_numbered_answers(home, monkeypatch):
+    from core.bots import BotService
+    from core.control_requests import new_request
+    from vibe.internal_client import control_request_sync
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bots.create_bot(display_name='Receiver', handle='receiver')
+
+    def submit(op, **fields):
+        return control_request_sync(new_request(op, fields).to_payload())['payload']
+
+    body = dict(message='hold', no_reply=False, later=True)
+    assert submit('message.send', address='receiver', **body)['code'] == 'needs_session'
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
+    assert submit('message.send', address='receiver', queue=False, **body)['code'] == 'invalid_control_request'
+    kept = submit('message.send', address='receiver', **body)
+    assert kept['kept'] and 'run' not in kept
+    n = kept['number']
+    with scheduled_tasks.TaskExecutionStore().sqlite_backend.engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT id FROM agent_runs').first()
+    send = dict(message='push', queue=True, no_reply=False)
+    first = submit('message.send', address='receiver', **send)
+    assert [r['number'] for r in first['waiting']] == [n]
+    k = first['run']['number']
+    assert [r['number'] for r in submit('agent.run', bot='receiver', **send)['run']['waiting']] == [n, k]
+    assert submit('outbox.withdraw', number=k)['already'] is False
+    assert submit('outbox.list', address=None, q=None, all=True)['items'][1]['state'] == 'withdrawn'
+    monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_receiver')
+    assert submit('inbox.list', address=None, q=None, all=False)['unread'] == 1
+    assert submit('message.send', address=f'main/{n}', **send)['code'] == 'unread_answer'
+    assert submit('message.send', address=f'main/{k}', **send)['code'] == 'wrong_answer'
+    assert submit('inbox.read', address=f'main/{n}')['items'][0]['text'] == 'hold'
+    assert submit('message.send', address=f'main/{n}', **send)['run']['number'] > k
+
+
 def test_send_lost_confirmation_never_refuses_an_admitted_run(home, monkeypatch):
     from core.bots import BotService
     from core.control_requests import new_request

@@ -3043,6 +3043,8 @@ def _delete_agent_session_rows(
                 .where(message_deliveries.c.session_id == session_id)
                 .limit(1)
             ).first()
+            or conn.exec_driver_sql('SELECT 1 FROM agent_messages WHERE sender_session_id=? OR receiver_session_id=? LIMIT 1',
+                                    (session_id, session_id)).first()
         )
         # A message-less return or intermediate fork can still own the
         # boundary/ancestry of another Session. Preserve that link like history.
