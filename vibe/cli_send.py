@@ -37,7 +37,7 @@ def _error(line: str) -> int:
 
 
 def _refusal(code: str, name: str, number: str | int | None, error: str) -> int:
-    if code in {"unknown_address", "bot_not_found"}:
+    if code in {"unknown_address", "bot_not_found", "session_not_found"}:
         error = f'there is no Bot or Session "{name}" here. `vibe who --all` lists them.'
     elif code == "archived":
         error = f"{name} is archived."
@@ -69,7 +69,7 @@ def _uncertain(address: SendAddress) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    from core.control_requests import ADMISSION_SECONDS, new_request
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
     from vibe import cli, internal_client
 
     try:
@@ -96,7 +96,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         "address": args.address, "message": message, "queue": args.when == "next", "no_reply": args.no_reply,
     })
     try:
-        response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + 5)
+        response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
     except internal_client.InternalServerUnavailable:
         return _error("Not sent: the Avibe service is not running.")
     except internal_client.InternalServerTimeout:

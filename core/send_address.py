@@ -42,8 +42,9 @@ class AddressError(ValueError):
 def parse_address(value: str) -> SendAddress:
     """Also used to split explicit --bot/--session-id targets without changing their kind."""
     name, slash, suffix = value.strip().partition("/")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name.isdecimal() or name.startswith("top_"):
-        raise AddressError("foreign_address", name)
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name.isdecimal()
+            or name.startswith("top_") or (slash and not suffix)):
+        raise AddressError("foreign_address", value)
     if not slash:
         return SendAddress(name)
     if not re.fullmatch(r"[1-9][0-9]{0,18}", suffix) or int(suffix) >= 2**63:

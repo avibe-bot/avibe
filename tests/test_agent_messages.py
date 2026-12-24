@@ -71,6 +71,8 @@ def test_only_exact_reverse_endpoints_can_answer(engine):
         ("ses_alice", "sesbob", "agent", 1), ("sesfork", "ses_alice", "agent", 1),
         ("sesbob", "sesother", "agent", 1), ("sesbob", "ses_alice", "cli", 1),
         ("sesbob", "ses_alice", "agent", 45), ("sesbob", "ses_alice", "agent", True),
+        ("sesbob", "ses_alice", "agent", "1"), ("sesbob", "ses_alice", "agent", 0),
+        ("sesbob", "ses_alice", "agent", -1),
     ]:
         with pytest.raises(WrongAnswer):
             _send(engine, "bad", sender, receiver, kind=kind, answers=number)
@@ -78,6 +80,9 @@ def test_only_exact_reverse_endpoints_can_answer(engine):
         assert conn.exec_driver_sql("SELECT id FROM agent_runs").all() == [("a",)]
         assert conn.exec_driver_sql("SELECT run_id FROM agent_messages").all() == [("a",)]
     _send(engine, "ok", "sesbob", "ses_alice", answers=1, no_reply=True)
+    cli_number = _send(engine, "from-cli", kind="cli")
+    with pytest.raises(WrongAnswer):
+        _send(engine, "to-cli", "sesbob", "ses_alice", answers=cli_number)
 
 
 @pytest.mark.parametrize("fail_at", ["agent_messages", "agent_runs", "commit"])
