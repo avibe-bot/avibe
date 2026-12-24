@@ -2597,9 +2597,7 @@ class Controller:
     # Main run method
     @property
     def service_lock_safe_to_release(self) -> bool:
-        from core import browser_channel_runtime
-
-        return bool(getattr(self, "_service_lock_safe_to_release", False)) and browser_channel_runtime.finished()
+        return bool(getattr(self, "_service_lock_safe_to_release", False))
 
     @property
     def shutdown_requested(self) -> bool:

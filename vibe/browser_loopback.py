@@ -7,12 +7,12 @@ import socket
 from contextlib import contextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Interface, IPv4Network
-from threading import Event, Thread
+from threading import Thread
 
 import uvicorn
 
 from config import V2Config
-from core import browser_channel_runtime, device_channel_release
+from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from vibe.browser_channel_identity import register_browser_identity
 from vibe.browser_lan_addresses import LanCandidate, lan_interfaces
@@ -72,7 +72,7 @@ def _configured_interfaces() -> list[IPv4Interface]:
     return []
 
 
-async def _serve(stopped: asyncio.Event):
+async def _serve(stopped: asyncio.Event, generation):
     bindings: dict[tuple[str, int], IPv4Network | None] = {}
     config = uvicorn.Config(
         create_local_browser_app(bindings), lifespan="off", proxy_headers=False, ws="none",
@@ -100,9 +100,8 @@ async def _serve(stopped: asyncio.Event):
             leased = leased or bool(candidates)
             try:
                 fields = {"lan_candidates": candidates} if candidates is not None else {}
-                if await browser_channel_runtime.run_sync(device_channel_release.browser_account_channel_available):
-                    await browser_channel_runtime.run_sync(register_browser_identity, loopback_port=port, **fields)
-                    leased = bool(candidates)
+                await asyncio.to_thread(register_browser_identity, generation=generation, loopback_port=port, **fields)
+                leased = bool(candidates)
             except MobileError:
                 logger.debug("Browser channel local registration unavailable")
             try:
@@ -113,7 +112,7 @@ async def _serve(stopped: asyncio.Event):
     publisher = asyncio.create_task(publish())
     try:
         while not stopped.is_set():
-            eligible = {str(item.ip): item.network for item in await browser_channel_runtime.run_sync(_configured_interfaces)}
+            eligible = {str(item.ip): item.network for item in await asyncio.to_thread(_configured_interfaces)}
             if stopped.is_set():
                 break
             for host, listener in tuple(lans.items()):
@@ -160,12 +159,13 @@ def serving_browser_loopback():
         yield
         return
 
+    generation = device_channel_release.browser_account_loaded_generation()
     loop = asyncio.new_event_loop()
     stopped = asyncio.Event()
 
     def run():
         try:
-            loop.run_until_complete(_serve(stopped))
+            loop.run_until_complete(_serve(stopped, generation))
         finally:
             loop.run_until_complete(loop.shutdown_default_executor())
             loop.close()
@@ -180,41 +180,4 @@ def serving_browser_loopback():
                 loop.call_soon_threadsafe(stopped.set)
             except RuntimeError:
                 pass  # The listener exited and closed its loop first.
-        serving.join()
-
-
-@contextmanager
-def serving_browser_ui_owner():
-    """New UI may serve settings while old UI retains browser ownership."""
-    from config.paths import get_sqlite_state_path
-    from storage.lock import MigrationFileLock, MigrationLockTimeout
-
-    stop = Event()
-    lock_path = get_sqlite_state_path().resolve().with_name("browser-ui-owner.lock")
-
-    def serve():
-        while not stop.is_set():
-            try:
-                with MigrationFileLock(lock_path, timeout_seconds=0):
-                    if stop.is_set():
-                        return
-                    # Acquire only after the predecessor joined browser work.
-                    owner = browser_channel_runtime.start_owner("ui")
-                    try:
-                        with serving_browser_loopback():
-                            stop.wait()
-                            browser_channel_runtime.stop_owner(owner)
-                    finally:
-                        browser_channel_runtime.stop_owner(owner)
-                        browser_channel_runtime.join_owner(owner)
-                    return
-            except MigrationLockTimeout:
-                stop.wait(.1)
-
-    worker = Thread(target=serve, name="browser-ui-owner", daemon=False)
-    worker.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        worker.join()
+        serving.join(timeout=6)

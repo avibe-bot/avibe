@@ -1739,34 +1739,35 @@ def health_sync(
         return False
 
 
-def _browser_generation_headers(headers):
-    from core import browser_channel_runtime, device_channel_release
-
-    loaded = device_channel_release.browser_account_loaded_generation()
-    if isinstance(loaded, str) and browser_channel_runtime.owner("ui"):
-        return {**headers, "X-Avibe-Browser-Generation": loaded}
+def _browser_generation_headers(headers, generation):
+    if isinstance(generation, str):
+        return {**headers, "X-Avibe-Browser-Generation": generation}
     return headers
 
 
-async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[str, Any]:
+async def browser_channel_request(
+    operation: str, data: dict[str, Any], *, generation: str | bool | None = None,
+) -> dict[str, Any]:
     """Use the same authenticated, instance-fenced IPC as other controller calls."""
     endpoint = await _resolve_endpoint_async(None)
     # A snapshot can wait for the original handover before its transport timer starts.
     seconds = 25.0 if operation == "agent" and data.get("verb") == "snapshot" else 20.0
     async with httpx.AsyncClient(
-        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers),
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers, generation),
         timeout=httpx.Timeout(seconds, connect=5.0),
     ) as client:
         response = await client.post(f"/internal/browser-channel/{operation}", json=data)
         return _browser_channel_response(response, endpoint)
 
 
-async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
+async def browser_channel_events(
+    ticket: str, *, generation: str | bool | None = None,
+) -> AsyncIterator[dict[str, Any]]:
     from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
 
     endpoint = await _resolve_endpoint_async(None)
     async with httpx.AsyncClient(
-        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers),
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers, generation),
         timeout=httpx.Timeout(None, connect=5.0),
     ) as client:
         async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket}) as response:

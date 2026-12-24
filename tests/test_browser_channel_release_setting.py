@@ -13,7 +13,7 @@ from starlette.testclient import TestClient
 
 from config import V2Config, paths
 from config.v2_config import RemoteAccessConfig
-from core import browser_channel_runtime, device_channel_release, internal_server
+from core import device_channel_release, internal_server
 from storage import browser_channel_lifecycle as lifecycle
 from storage.device_channel_registry import settings_writer
 from storage.importer import ensure_sqlite_state
@@ -25,8 +25,7 @@ from vibe.ui_browser_channel_routes import SOCKET_PATH, TICKET_PATH
 SETTING = "/api/settings/browser-extension"
 IPC_PATH = "/internal/browser-channel/{operation}"
 OWNER = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
-CONTROLLER = "1" * 32
-UI = "2" * 32
+_SHIPPED_RELEASE_READY = setting.release_ready
 
 
 @pytest.fixture(autouse=True)
@@ -35,9 +34,8 @@ def isolated_startup(monkeypatch, tmp_path):
     monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
     monkeypatch.setattr(ui_server.app.router, "routes", ui_server.app.router.routes.copy())
     monkeypatch.setattr(setting, "release_ready", lambda: True)
-    monkeypatch.setattr(browser_channel_runtime, "owner", lambda role: UI if role == "ui" else CONTROLLER)
     monkeypatch.setattr(internal_client, "health_identity", AsyncMock(return_value={
-        "browser_account_loaded_generation": False, "browser_account_owner": CONTROLLER,
+        "browser_account_loaded_generation": False,
     }))
     _save_config(tmp_path, paired=True)
     ensure_sqlite_state()
@@ -83,16 +81,27 @@ def test_saved_on_with_missing_or_wrong_peer_generation(monkeypatch):
     client = ui_server.app.test_client()
     cases = (
         (None, "unknown"),
-        ({"browser_account_owner": CONTROLLER}, "unknown"),
-        ({"browser_account_owner": CONTROLLER, "browser_account_loaded_generation": "3" * 32}, "restart_required"),
-        ({"browser_account_loaded_generation": transition.id}, "unknown"),
-        ({"browser_account_owner": CONTROLLER, "browser_account_loaded_generation": transition.id}, "applied"),
+        ({}, "unknown"),
+        ({"browser_account_loaded_generation": "3" * 32}, "restart_required"),
+        ({"browser_account_loaded_generation": transition.id}, "applied"),
     )
     for health, expected in cases:
         internal_client.health_identity.return_value = health
         response = client.get(SETTING)
         assert response.get_json() == {"enabled": True, "activation": expected, "can_enable": True, "decision_id": transition.id}
         assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("missing", ["decision", "scope"])
+def test_account_operation_requires_explicit_authority(missing):
+    chosen = setting.save_choice(True, OWNER).transition
+    device_channel_release.configure_browser_channel_at_startup()
+    supplied = {"decision": chosen, "scope": chosen.scope}
+    del supplied[missing]
+    with pytest.raises(TypeError, match=missing):
+        with device_channel_release.browser_operation_writer(**supplied):
+            pytest.fail("An incomplete call opened a browser writer")
+
 
 
 def test_tab_help_follows_the_saved_owner_setting(monkeypatch, capsys):
@@ -134,7 +143,7 @@ def test_invalid_scope_pauses_without_certifying_a_close(damage):
         bad = V2Config.load()
         bad.remote_access.vibe_cloud.instance_id = ""
         bad.save()
-    assert not device_channel_release.browser_account_channel_available()
+    assert not device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
     assert lifecycle.read() == transition
     response = ui_server.app.test_client().get(SETTING)
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
@@ -143,7 +152,35 @@ def test_invalid_scope_pauses_without_certifying_a_close(damage):
     assert view["blocked"] in {"config", "unpaired"}
     path.write_bytes(saved)
     assert setting.read_choice().enabled
-    assert device_channel_release.browser_account_channel_available()
+    assert device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
+
+
+def test_shipped_release_rejects_first_enable_and_never_starts_browser_publishers(monkeypatch):
+    from vibe import browser_channel_identity, browser_loopback, remote_access
+    from vibe.ui_browser_account_channel import EXTENSION_ORIGINS_ENV
+
+    monkeypatch.setattr(setting, "release_ready", _SHIPPED_RELEASE_READY)
+    client = ui_server.app.test_client()
+    assert not client.get(SETTING).get_json()["can_enable"]
+    refused = client.put(SETTING, json={"enabled": True}, headers=csrf_headers(client))
+    assert refused.status_code == 409 and refused.get_json()["code"] == "browser_channel_release_not_ready"
+    assert lifecycle.read() is None
+
+    registered, listeners = [], []
+    normal_status = Mock()
+    monkeypatch.setattr(remote_access, "report_runtime_status", normal_status)
+    monkeypatch.setattr(browser_channel_identity, "register_browser_identity", lambda **kw: registered.append(kw))
+    monkeypatch.setattr(browser_loopback, "_serve", lambda *args: listeners.append(args))
+    monkeypatch.setenv(EXTENSION_ORIGINS_ENV, "chrome-extension://" + "a" * 32)
+    device_channel_release.configure_browser_channel_at_startup()
+    assert device_channel_release.browser_account_loaded_generation() is False
+    with browser_loopback.serving_browser_loopback():
+        assert not browser_loopback.local_browser_channel_enabled()
+    remote_access._report_runtime_status_async(event="heartbeat")
+    remote_access.drain_runtime_status_reports(timeout_seconds=3)
+    normal_status.assert_called_once()
+    assert not registered and not listeners
+
 
 
 def test_release_not_ready_does_not_hide_close(monkeypatch):
@@ -167,19 +204,19 @@ def test_close_applies_immediately_and_each_open_requires_its_own_generation():
     initial = setting.save_choice(True, OWNER).transition
     device_channel_release.configure_browser_channel_at_startup()
     close_one = setting.save_choice(False, OWNER, expected_decision=initial.id).transition
-    assert not device_channel_release.browser_account_channel_available()
+    assert not device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
     assert setting.save_choice(False, OWNER).transition == close_one
     open_again = setting.save_choice(True, OWNER).transition
     with pytest.raises(setting.DecisionChanged):
         setting.save_choice(False, OWNER, expected_decision=initial.id)
     assert lifecycle.read() == open_again
-    assert not device_channel_release.browser_account_channel_available()
+    assert not device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
     device_channel_release.configure_browser_channel_at_startup()
-    assert device_channel_release.browser_account_channel_available()
+    assert device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
     close_two = setting.save_choice(False, OWNER, expected_decision=open_again.id).transition
     assert len({initial.id, close_one.id, open_again.id, close_two.id}) == 4
     assert lifecycle.read() == close_two and close_two.phase == "off"
-    assert not device_channel_release.browser_account_channel_available()
+    assert not device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
 
 
 def test_historical_retirement_does_not_touch_current_decision():
@@ -233,8 +270,8 @@ def test_direct_loopback_can_close_a_saved_decision_with_malformed_config():
     assert lifecycle.read().phase == "off"
 
 
-@pytest.mark.parametrize("ingress", ["local_proxy", "lan_setup"])
-def test_non_loopback_local_owner_cannot_close_the_recorded_decision(ingress, monkeypatch):
+@pytest.mark.parametrize("ingress", ["local_proxy", "lan_setup", "docker"])
+def test_owner_who_can_read_the_switch_can_close_it_at_each_local_ingress(ingress, monkeypatch):
     chosen = setting.save_choice(True, OWNER).transition
     config = V2Config.load()
     if ingress == "lan_setup":
@@ -244,13 +281,20 @@ def test_non_loopback_local_owner_cannot_close_the_recorded_decision(ingress, mo
         _mock_interface(monkeypatch, host, 24)
         base_url = origin = f"http://{host}"
         forwarded = {}
-    else:
+    elif ingress == "local_proxy":
         peer = "192.168.70.20"
         monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, peer)
         base_url = "http://127.0.0.1"
         origin = "https://workbench.example.test"
         config.ui.trusted_public_origins = [origin]
         forwarded = {"X-Forwarded-Host": "workbench.example.test", "X-Forwarded-Proto": "https"}
+    else:
+        peer = "172.18.0.1"
+        base_url = origin = "http://127.0.0.1"
+        forwarded = {}
+        monkeypatch.setenv("VIBE_REMOTE_ALLOW_DOCKER_LOOPBACK_PEERS", "1")
+        monkeypatch.setenv("VIBE_REMOTE_DOCKER_LOOPBACK_BIND_HOST", "127.0.0.1")
+        monkeypatch.setenv("VIBE_REMOTE_DOCKER_LOOPBACK_PEER_IPS", peer)
     config.save()
     client = TestClient(ui_server.app, base_url=base_url, client=(peer, 54678))
     csrf = client.get("/api/csrf-token", headers=forwarded)
@@ -259,13 +303,18 @@ def test_non_loopback_local_owner_cannot_close_the_recorded_decision(ingress, mo
     current = client.get(SETTING, headers=forwarded)
     assert current.status_code == 200, current.text
     assert current.json()["decision_id"] == chosen.id
+    headers = {**forwarded, "Origin": origin, "X-Vibe-CSRF-Token": token, "Cookie": f"vibe_csrf_token={token}"}
+    before = paths.get_config_path().read_bytes()
+    refused = client.put(SETTING, json={"enabled": False, "decision_id": "forged"}, headers=headers)
+    assert refused.status_code == 409 and refused.json()["code"] == "browser_channel_decision_changed"
+    assert lifecycle.read() == chosen
     response = client.put(
         SETTING, json={"enabled": False, "decision_id": chosen.id},
-        headers={**forwarded, "Origin": origin, "X-Vibe-CSRF-Token": token,
-                 "Cookie": f"vibe_csrf_token={token}"},
+        headers=headers,
     )
-    assert response.status_code == 403 and response.json() == {"ok": False, "code": "not_owner"}
-    assert lifecycle.read() == chosen
+    assert response.status_code == 200 and response.json()["closure"] == "closed"
+    assert lifecycle.read().phase == "off" and lifecycle.read().scope == chosen.scope
+    assert paths.get_config_path().read_bytes() == before
 
 
 def test_paused_and_unpaired_config_keeps_known_off_available_without_repair():

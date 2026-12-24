@@ -87,9 +87,10 @@ _STATUS_HEARTBEAT_LOCK = threading.Lock()
 _STATUS_HEARTBEAT_STARTED = False
 _STATUS_REPORT_LOCK = threading.Lock()
 _STATUS_REPORT_THREADS: set[threading.Thread] = set()
-_STATUS_REPORT_PENDING: tuple[V2Config | None, str, str | None] | None = None
+_StatusReport = tuple[V2Config | None, str, str | None, str | bool | None]
+_STATUS_REPORT_PENDING: _StatusReport | None = None
 # Opt-in changes must not be coalesced away by a heartbeat or an ABA toggle.
-_DIRECT_STATUS_REPORT_PENDING: deque[tuple[V2Config | None, str, str | None]] = deque()
+_DIRECT_STATUS_REPORT_PENDING: deque[_StatusReport] = deque()
 _STATUS_REPORT_ATEXIT_REGISTERED = False
 _ACTIVE_HOSTNAMES_LOCK = threading.Lock()
 _ACTIVE_HOSTNAMES_CACHE: tuple[Path, str, frozenset[str], float | None] | None = None
@@ -3289,7 +3290,11 @@ def drain_runtime_status_reports(timeout_seconds: float = STATUS_REPORT_DRAIN_SE
 
 
 def _report_runtime_status_async(config: V2Config | None = None, event: str = "heartbeat", last_error: str | None = None) -> None:
+    from core.device_channel_release import browser_account_loaded_generation
+
     global _STATUS_REPORT_ATEXIT_REGISTERED, _STATUS_REPORT_PENDING
+    # Keep this event's generation before placing it on the shared worker.
+    generation = browser_account_loaded_generation() if event in {"heartbeat", "pair", "start"} else None
     holder: dict[str, threading.Thread] = {}
 
     def worker() -> None:
@@ -3306,7 +3311,7 @@ def _report_runtime_status_async(config: V2Config | None = None, event: str = "h
                     if thread is not None:
                         _STATUS_REPORT_THREADS.discard(thread)
                     return
-            pending_config, pending_event, pending_error = pending
+            pending_config, pending_event, pending_error, browser_generation = pending
             try:
                 # Transition snapshots must preserve an explicit false across
                 # ABA. Ordinary observations instead read current disk state:
@@ -3317,23 +3322,20 @@ def _report_runtime_status_async(config: V2Config | None = None, event: str = "h
                 report_runtime_status(pending_config, event=pending_event, last_error=pending_error)
             except Exception:
                 logger.debug("Tunnel runtime status report failed", exc_info=True)
-            if pending_event in {"heartbeat", "pair", "start"}:
-                from core.device_channel_release import browser_account_channel_enabled
+            if browser_generation:
+                from core.mobile_health_contract import MobileError
+                from vibe.browser_channel_identity import register_browser_identity
 
-                if browser_account_channel_enabled():
-                    from core.mobile_health_contract import MobileError
-                    from vibe.browser_channel_identity import register_browser_identity
-
-                    try:
-                        register_browser_identity()
-                    except MobileError:
-                        logger.debug("Browser channel registration unavailable")
+                try:
+                    register_browser_identity(generation=browser_generation)
+                except MobileError:
+                    logger.debug("Browser channel registration unavailable")
 
     with _STATUS_REPORT_LOCK:
         if event in {"direct_paths_enabled", "direct_paths_disabled"}:
-            _DIRECT_STATUS_REPORT_PENDING.append((config, event, last_error))
+            _DIRECT_STATUS_REPORT_PENDING.append((config, event, last_error, generation))
         else:
-            _STATUS_REPORT_PENDING = (config, event, last_error)
+            _STATUS_REPORT_PENDING = (config, event, last_error, generation)
         if any(thread.is_alive() for thread in _STATUS_REPORT_THREADS):
             return
         try:

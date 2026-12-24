@@ -38,11 +38,12 @@ class BrowserRegistrationChanged(Exception):
 
 def refresh_browser_account(
     admission: Admission, binding_id: str, key_version: int, receipt_id: str, account_session_id: str,
+    *, generation: str | bool | None,
 ) -> AuthorizationContext | None:
     """Read authority only. None means the account service definitively denied it."""
     from vibe.browser_channel_identity import load_registered_browser_identity
 
-    device_channel_release.require_browser_account_channel()
+    device_channel_release.require_browser_account_channel(generation=generation)
     registration = load_registered_browser_identity()
     if registration.binding_id != binding_id:
         raise MobileError("invalid_link", 403)
@@ -68,9 +69,8 @@ def refresh_browser_account(
 
 
 def install_browser_link(
-    registration: RegisteredBrowserIdentity, assertion: str, challenge: str, digest: str,
+    registration: RegisteredBrowserIdentity, assertion: str, challenge: str, digest: str, *, decision,
 ) -> None:
-    decision = device_channel_release.capture_browser_decision()
     guard = _decision_guard(decision, registration)
     proof = verify_browser_link_assertion(
         registration, assertion, challenge=challenge, digest=digest,
@@ -89,8 +89,7 @@ def install_browser_link(
         browser_account_links.install(db, owner, evidence, now)
 
 
-def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: str) -> BrowserAccountAdmission:
-    decision = device_channel_release.capture_browser_decision()
+def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: str, *, decision) -> BrowserAccountAdmission:
     guard = _decision_guard(decision, registration)
     require_current_registration(registration)
     observation = devices._live_observation(guard=guard)

@@ -23,7 +23,7 @@ import uvicorn
 
 from config.paths import get_sqlite_state_path
 from config.v2_config import V2Config
-from core import browser_channel_runtime, device_channel_release
+from core import device_channel_release
 from core.browser_channel_ipc import register_browser_channel_ipc
 from core.caller_context import CallerContext
 from core.handlers import devices
@@ -82,24 +82,24 @@ class RestartableBrowserController:
         async with self._client() as client:
             return (await client.post("/fixture", json=data)).raise_for_status().json()
 
-    async def request(self, operation, data):
+    async def request(self, operation, data, *, generation=None):
         async with self._client() as client:
             reply = await client.post(f"/internal/browser-channel/{operation}", json=data,
-                                      headers=self._browser_headers())
+                                      headers=self._browser_headers(generation))
             return internal_client._browser_channel_response(reply, SimpleNamespace(descriptor=None))
 
-    async def events(self, ticket):
+    async def events(self, ticket, *, generation=None):
         async with self._client() as client:
             async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket},
-                                     headers=self._browser_headers(), timeout=None) as reply:
+                                     headers=self._browser_headers(generation), timeout=None) as reply:
                 async for line in reply.aiter_lines():
                     yield json.loads(line)
 
-    def _browser_headers(self):
+    def _browser_headers(self, generation):
         if self.instance_setting:
             from vibe.browser_channel_setting import read_choice
 
-            return {"X-Avibe-Browser-Generation": read_choice().transition.id}
+            return {"X-Avibe-Browser-Generation": generation or read_choice().transition.id}
         return {}
 
     def _client(self):
@@ -115,8 +115,7 @@ def child(path, session_id, test_root, claims):
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
     if claims["instance_setting"]:
         device_channel_release.configure_browser_channel_at_startup()
-        browser_channel_runtime.start_owner("controller")
-        assert device_channel_release.browser_account_channel_available()
+        assert device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
     else:
         device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
     browser_channel_identity._KEY_VERSION = claims["key_version"]

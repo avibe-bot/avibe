@@ -137,11 +137,9 @@ def chat_access_refusal(instance_id: str | None, binding: str | None) -> str | N
     return None
 
 
-def _turn_off(db, previous, expected_decision, *, remote_scope=None):
+def _turn_off(db, previous, expected_decision):
     if previous is None or previous.phase == "off":
         return SavedChoice(False, previous)
-    if remote_scope is not None and previous.scope != remote_scope:
-        raise OwnerRequired
     if previous.id != expected_decision:
         raise DecisionChanged
     decision = lifecycle.save(db, previous, previous.scope, enabled=False)
@@ -155,7 +153,7 @@ def save_choice(enabled: bool, authority, *, expected_binding: str | None = None
 
     if not authority.can_change_owner_machine_settings:
         raise OwnerRequired
-    if not enabled and not authority.is_remote:
+    if not enabled:
         # The saved decision is enough authority to close only its own grants.
         # Never consult a damaged config or publish a replacement pairing here.
         with registry.settings_writer() as db:
@@ -166,9 +164,7 @@ def save_choice(enabled: bool, authority, *, expected_binding: str | None = None
             raise OwnerRequired
         with registry.settings_writer() as db:
             previous = _visible_decision(db)
-            scope = _verified_scope(db, config, previous if enabled else None)
-            if not enabled:
-                return _turn_off(db, previous, expected_decision, remote_scope=scope)
+            scope = _verified_scope(db, config, previous)
             if previous is not None and previous.phase == "on":
                 return SavedChoice(True, previous, can_enable=release_ready())
             if not release_ready():

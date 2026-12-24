@@ -12,7 +12,6 @@ SHIPS_BROWSER_ACCOUNT_CHANNEL = False
 # Product release gate for first enable. It never bypasses the owner's decision.
 SHIPS_BROWSER_EXTENSION_READY = False
 _browser_account_generation: str | bool | None = None
-_LOADED = object()
 
 
 def saved_browser_account_channel() -> bool | None:
@@ -44,28 +43,35 @@ def browser_account_loaded_generation() -> str | bool | None:
     return True if SHIPS_BROWSER_ACCOUNT_CHANNEL else _browser_account_generation
 
 
-def browser_account_channel_state(*, db=None) -> bool | None:
-    """Check the live durable decision against the locally loaded generation."""
-    if SHIPS_BROWSER_ACCOUNT_CHANNEL:
+def _read_live_decision(generation, *, db=None):
+    from vibe.browser_channel_setting import read_choice
+
+    choice = read_choice(db=db)
+    return choice.transition if choice.enabled and choice.transition.id == generation else None
+
+
+def browser_account_channel_state(*, generation: str | bool | None, db=None) -> bool | None:
+    """Compare one admitted generation with one durable read."""
+    if generation is None or generation is False:
+        return generation
+    if generation != browser_account_loaded_generation():
+        return False
+    if generation is True:  # Isolated, forced-on fixtures only.
         return True
-    if not _browser_account_generation:
-        return False if _browser_account_generation is False else None
-    from vibe.browser_channel_setting import STORAGE_ERRORS, read_choice
+    from vibe.browser_channel_setting import STORAGE_ERRORS
 
     try:
-        choice = read_choice(db=db)
-        return bool(choice.enabled and choice.transition.id == _browser_account_generation)
+        return _read_live_decision(generation, db=db) is not None
     except STORAGE_ERRORS:
         return None
 
 
-def browser_account_channel_available(*, db=None) -> bool:
-    return browser_account_channel_state(db=db) is True
+def browser_account_channel_available(*, generation: str | bool | None, db=None) -> bool:
+    return browser_account_channel_state(generation=generation, db=db) is True
 
 
-def require_browser_account_channel(*, db=None, generation=None) -> None:
-    if (generation is not None and generation != browser_account_loaded_generation()
-            or not browser_account_channel_available(db=db)):
+def require_browser_account_channel(*, generation: str | bool | None, db=None) -> None:
+    if not browser_account_channel_available(generation=generation, db=db):
         _unavailable()
 
 
@@ -75,44 +81,48 @@ def _unavailable():
     raise MobileError("authorization_unavailable", 503)
 
 
-def capture_browser_decision():
-    """Bind delayed work to the actual loaded decision, including its scope."""
-    if SHIPS_BROWSER_ACCOUNT_CHANNEL:
+def capture_browser_decision(*, generation: str | bool | None, db=None):
+    """Bind delayed work to the supplied generation, including its scope."""
+    if not generation or generation != browser_account_loaded_generation():
+        _unavailable()
+    if generation is True:
         return None
-    from vibe.browser_channel_setting import STORAGE_ERRORS, read_choice
+    from vibe.browser_channel_setting import STORAGE_ERRORS
 
     try:
-        choice = read_choice()
-        if choice.enabled and choice.transition.id == _browser_account_generation:
-            return choice.transition
+        if decision := _read_live_decision(generation, db=db):
+            return decision
     except STORAGE_ERRORS:
         pass
     _unavailable()
 
 
-def check_browser_writer(db, decision, *, scope=None, live=True):
+def check_browser_writer(db, decision, *, scope, live=True):
     """Check captured authority inside the writer that will apply the effect."""
-    if not SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if decision is None and SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        return
+    if decision is None or decision.phase != "on" or scope != decision.scope:
+        _unavailable()
+    if live:
+        current = capture_browser_decision(generation=decision.id, db=db)
+    else:
         from storage import browser_channel_lifecycle as lifecycle
 
-        if (decision is None or decision.phase != "on" or decision.id != _browser_account_generation
-                or (scope is not None and scope != decision.scope) or lifecycle.read(db) != decision):
+        if decision.id != browser_account_loaded_generation():
             _unavailable()
-    if live:
-        require_browser_account_channel(db=db)
+        current = lifecycle.read(db)
+    if current != decision:
+        _unavailable()
 
 
 @contextmanager
-def browser_operation_writer(*, account=True, captured=_LOADED, scope=None):
+def browser_operation_writer(*, decision, scope, account=True):
     """The one writer entry for browser operations, apart from offline settlement."""
     from storage.device_channel_registry import settings_writer
 
     with settings_writer() as db:
         if account:
-            if captured is _LOADED:
-                require_browser_account_channel(db=db)
-            else:
-                check_browser_writer(db, captured, scope=scope)
+            check_browser_writer(db, decision, scope=scope)
         yield db
 
 

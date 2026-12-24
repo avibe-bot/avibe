@@ -19,7 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from config.atomic_io import open_snapshot, write_atomic
 from config.paths import get_state_dir
 from config.v2_config import V2Config, config_file_lock
-from core import browser_channel_runtime, device_channel_release
+from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry
 from storage.db import get_cached_sqlite_engine
@@ -71,7 +71,7 @@ class RegisteredBrowserIdentity:
         return hashlib.sha256(custody.decode_field(self.public_key, 32)).hexdigest()
 
     async def respond(self, flight1: bytes) -> custody.BrowserHandshake:
-        return await browser_channel_runtime.run_sync(self._respond, flight1)
+        return await asyncio.to_thread(self._respond, flight1)
 
     def _respond(self, flight1: bytes) -> custody.BrowserHandshake:
         require_current_registration(self)
@@ -218,18 +218,19 @@ def load_registered_browser_identity() -> RegisteredBrowserIdentity:
 
 
 def register_browser_identity(
-    *, loopback_port: int | None = None, lan_candidates: list[LanCandidate] | None = None,
+    *, generation: str | bool | None, loopback_port: int | None = None,
+    lan_candidates: list[LanCandidate] | None = None,
 ) -> RegisteredBrowserIdentity:
     """Serialize both publisher entry points without holding the config lock over the PUT."""
-    if not device_channel_release.browser_account_channel_enabled():
+    if not generation:
         raise MobileError("not_found", 404)
+    decision = device_channel_release.capture_browser_decision(generation=generation)
     lock = MigrationFileLock(get_state_dir() / "browser-channel-registration.lock", timeout_seconds=10)
     try:
         if lan_candidates is not None:
             _validate_lan_candidates(lan_candidates)
-        with browser_channel_runtime.work(), lock:
-            device_channel_release.require_browser_account_channel()
-            return _register_browser_identity(loopback_port, lan_candidates)
+        with lock:
+            return _register_browser_identity(loopback_port, lan_candidates, decision=decision, generation=generation)
     except (OSError, ValueError, RuntimeError, MigrationLockTimeout):
         raise _state_unavailable() from None
 
@@ -251,15 +252,17 @@ def _validate_lan_candidates(candidates: list[LanCandidate]) -> None:
 
 
 def _register_browser_identity(
-    loopback_port: int | None, lan_candidates: list[LanCandidate] | None,
+    loopback_port: int | None, lan_candidates: list[LanCandidate] | None, *, decision, generation,
 ) -> RegisteredBrowserIdentity:
     from vibe.remote_access import BackendRequestError, _device_json_request
 
+    scope = decision.scope if decision is not None else None
+
     def require_current_scope(*, db=None):
         if db is None:
-            device_channel_release.require_browser_account_channel(generation=decision.id if decision else None)
+            device_channel_release.require_browser_account_channel(generation=generation)
         else:
-            device_channel_release.check_browser_writer(db, decision)
+            device_channel_release.check_browser_writer(db, decision, scope=scope)
         try:
             if _scope(V2Config.load(recover=False), db=db) == expected:
                 return
@@ -274,7 +277,7 @@ def _register_browser_identity(
         from storage import browser_channel_lifecycle as lifecycle
         from vibe.remote_access import device_binding
 
-        device_channel_release.check_browser_writer(db, decision, live=False)
+        device_channel_release.check_browser_writer(db, decision, scope=scope, live=False)
         current = V2Config.load(recover=False)
         cloud = current.remote_access.vibe_cloud
         pinned = (pairing_epoch(current), cloud.public_url, cloud.issuer, cloud.jwks_uri, cloud.instance_kind)
@@ -285,13 +288,10 @@ def _register_browser_identity(
         if _read_key() == snapshot and "receipt_id" in active:
             _write_key({name: active[name] for name in ("pairing_epoch", "public_key", "sealed_key")})
 
-    from storage import browser_channel_lifecycle as lifecycle
-
     with config_file_lock(), device_channel_registry.settings_writer() as db:
-        device_channel_release.require_browser_account_channel(db=db)
+        device_channel_release.check_browser_writer(db, decision, scope=scope)
         config = V2Config.load(recover=False)
         expected = _scope(config, db=db)
-        decision = lifecycle.read(db)
         epoch = expected[0]
         state = _read_key()
         active = state["active"] if state else None

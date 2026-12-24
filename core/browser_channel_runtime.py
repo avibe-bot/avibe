@@ -1,132 +1,23 @@
-"""Process ownership and lifetime tracking for protected browser work."""
+"""Live decision fences for protected browser responses."""
 
 import asyncio
-from contextlib import contextmanager
-from contextvars import copy_context
 from dataclasses import dataclass
-import secrets
-from threading import Condition
 
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
-
-_gate = Condition()
-_owner: str | None = None
-_role: str | None = None
-_accepting = False
-_workers: set[object] = set()
-
-
-def start_owner(role: str) -> str:
-    global _owner, _role, _accepting
-    with _gate:
-        if _owner is not None or _workers:
-            raise RuntimeError("Browser workers still own the previous runtime")
-        _owner, _role, _accepting = secrets.token_hex(16), role, True
-        return _owner
-
-
-def owner(role: str) -> str | None:
-    with _gate:
-        return _owner if _accepting and _role == role else None
-
-
-def stop_owner(incarnation: str | None = None) -> None:
-    global _accepting
-    with _gate:
-        if incarnation is None or incarnation == _owner:
-            _accepting = False
-
-
-def finished() -> bool:
-    with _gate:
-        return not _workers
-
-
-def unowned() -> bool:
-    with _gate:
-        return _owner is None and not _workers
-
-
-def join_owner(incarnation: str, *, wait: bool = True) -> bool:
-    """Release only the stopped incarnation, after its actual work has joined."""
-    global _owner, _role
-    with _gate:
-        if wait:
-            _gate.wait_for(lambda: not _workers or _owner != incarnation)
-        if _owner != incarnation or _accepting or _workers:
-            return False
-        _owner = _role = None
-        _gate.notify_all()
-        return True
-
-
-def _reserve():
-    done = object()
-    _workers.add(done)
-    return done
-
-
-def _release(done):
-    with _gate:
-        _workers.remove(done)
-        _gate.notify_all()
-
-
-@contextmanager
-def work(*, expected_role: str | None = None):
-    with _gate:
-        if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and (
-            not _accepting or (expected_role is not None and _role != expected_role)
-        ):
-            raise MobileError("authorization_unavailable", 503)
-        done = _reserve()
-    try:
-        yield
-    finally:
-        _release(done)
-
-
-async def run_sync(function, /, *args, **kwargs):
-    """Register before submission; only the executor thread releases the reservation."""
-    loop = asyncio.get_running_loop()
-    context = copy_context()
-    with _gate:
-        if _owner is not None and not _accepting:
-            raise MobileError("authorization_unavailable", 503)
-        done = _reserve()
-
-    def run():
-        try:
-            return context.run(function, *args, **kwargs)
-        finally:
-            _release(done)
-
-    try:
-        worker = loop.run_in_executor(None, run)
-    except BaseException:
-        _release(done)
-        raise
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        # Consume a late error without reviving the cancelled request. The
-        # independent reservation still blocks service-lock release.
-        worker.add_done_callback(lambda task: None if task.cancelled() else task.exception())
-        raise
 
 
 class ProtectedOutput:
     """Fence output before handing it to ASGI; admitted bytes may still be in flight."""
 
-    def __init__(self, send):
+    def __init__(self, send, *, generation):
         self._send = send
-        self.generation = device_channel_release.browser_account_loaded_generation()
+        self.generation = generation
         self.started = False
 
     async def send(self, message):
         if message["type"] == "http.response.start" or message.get("body"):
-            await run_sync(device_channel_release.require_browser_account_channel, generation=self.generation)
+            await asyncio.to_thread(device_channel_release.require_browser_account_channel, generation=self.generation)
         if message["type"] == "http.response.start":
             # The fence may terminate a reply after its headers; do not
             # promise a byte count that publishing the payload would violate.
@@ -153,21 +44,25 @@ _REPLACED_REPRESENTATION_HEADERS = {
 class AccountProjection:
     """One request's authorization evidence and explicitly public refusal."""
 
+    generation: str | bool | None
     audience: tuple[str | None, str | None] | None = None
-    refusal: MobileError | None = None
+    refusal: tuple[int, dict[str, str | bool]] | None = None
 
-    def reject(self, code: str, status: int):
+    def reject(self, code: str, status: int, *, field: str = "code"):
         from starlette.responses import JSONResponse
 
-        self.refusal = MobileError(code, status)
-        return JSONResponse({"code": code}, status_code=status)
+        payload = {field: code}
+        if field != "code":
+            payload = {"ok": False, **payload}
+        self.refusal = status, payload
+        return JSONResponse(payload, status_code=status)
 
 
 class AccountOutput:
-    """Keep the final ASGI send, not only the route function, inside its owner."""
+    """Keep the final ASGI send bound to the admitted browser decision."""
 
-    def __init__(self, app, *, path, role, path_filter=None, refusal_code=None):
-        self.app, self.path, self.role = app, path, role
+    def __init__(self, app, *, path, path_filter=None, refusal_code=None):
+        self.app, self.path = app, path
         self.path_filter = path_filter
         self.refusal_code = refusal_code
 
@@ -175,18 +70,18 @@ class AccountOutput:
         if (scope["type"] != "http" or not scope["path"].startswith(self.path)
                 or (self.path_filter is not None and not self.path_filter(scope["path"]))):
             return await self.app(scope, receive, send)
-        projection = AccountProjection() if self.refusal_code is not None else None
+        generation = device_channel_release.browser_account_loaded_generation()
+        projection = AccountProjection(generation) if self.refusal_code is not None else None
         if projection is not None:
             # Copying the ASGI scope for a trusted proxy must keep this single
             # slot shared by the inner route and the outer response fence.
             scope = {**scope, ACCOUNT_PROJECTION: projection}
-        fenced = (device_channel_release.browser_account_channel_enabled()
-                  and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL)
+        fenced = isinstance(generation, str)
         if not fenced and projection is None:
             return await self.app(scope, receive, send)
         from starlette.responses import JSONResponse
 
-        output = ProtectedOutput(send)
+        output = ProtectedOutput(send, generation=generation)
         refusal_sent = False
 
         async def checked_send(message):
@@ -200,8 +95,8 @@ class AccountOutput:
                     # availability failures, even after an access generation ends.
                     refusal_sent = True
                     refusal = projection.refusal
-                    code = refusal.code if refusal and status == refusal.status else "browser_handover_request_refused"
-                    safe = JSONResponse({"code": code}, status_code=status)
+                    payload = refusal[1] if refusal and status == refusal[0] else {"code": "browser_handover_request_refused"}
+                    safe = JSONResponse(payload, status_code=status)
                     # Publish only the exact typed body or the fixed refusal.
                     # Discard the app's byte stream, including trailers.
                     permits_body = status >= 200 and status != 304
@@ -220,10 +115,9 @@ class AccountOutput:
         if not fenced:
             return await self.app(scope, receive, checked_send)
         try:
-            with work(expected_role=self.role):
-                if self.refusal_code is None:
-                    await run_sync(device_channel_release.require_browser_account_channel, generation=output.generation)
-                await self.app(scope, receive, checked_send if projection is not None else output.send)
+            if projection is None:
+                await asyncio.to_thread(device_channel_release.require_browser_account_channel, generation=output.generation)
+            await self.app(scope, receive, checked_send if projection is not None else output.send)
         except MobileError as error:
             if not output.started:
                 code = error.code

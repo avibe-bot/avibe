@@ -92,7 +92,7 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
     monkeypatch.setattr(custody, "provision", unexpected_helper)
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
     with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
-        identity.register_browser_identity()
+        identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
     assert path.read_bytes() == original
     with gate.admitted("reset"), config_file_lock():
         reset._seal(config)

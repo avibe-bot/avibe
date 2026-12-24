@@ -333,7 +333,6 @@ def main():
     observe_service_startup()
     configure_service_gc()
     lock_acquired = False
-    browser_owner = None
     macos_session_diagnostics = None
     controller = None
     shutdown_intent = None
@@ -387,10 +386,7 @@ def main():
             except Exception as exc:
                 _record_database_disk_full(exc, logger)
                 raise
-            from core import browser_channel_runtime
-
             device_channel_release.configure_browser_channel_at_startup()
-            browser_owner = browser_channel_runtime.start_owner("controller")
             _relocate_home_stores(config)
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",
@@ -473,19 +469,9 @@ def main():
                 shutdown_diagnostics.phase("logging_drain_return")
             finally:
                 try:
-                    from core import browser_channel_runtime
-
-                    if browser_owner is not None:
-                        browser_channel_runtime.stop_owner(browser_owner)
-                    controller_done = bool(
+                    lock_safe = bool(
                         controller is None
                         or getattr(controller, "service_lock_safe_to_release", True)
-                    )
-                    # Keep the service lock and its owner if a publisher outlived
-                    # Controller cleanup. A drained embedded main() can run again.
-                    lock_safe = controller_done and (
-                        browser_channel_runtime.join_owner(browser_owner, wait=False)
-                        if browser_owner is not None else browser_channel_runtime.unowned()
                     )
                     if lock_acquired and lock_safe:
                         if device_channel_release.SHIPS_V1:

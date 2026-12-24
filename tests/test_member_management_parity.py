@@ -343,11 +343,10 @@ def test_remote_browser_extension_setting_preserves_owner_boundary(management_ht
     from vibe import browser_channel_setting
 
     monkeypatch.setattr(browser_channel_setting, "release_ready", lambda: True)
-    from core import browser_channel_runtime, device_channel_release
+    from core import device_channel_release
 
     monkeypatch.setattr(device_channel_release, "_browser_account_generation", False)
-    monkeypatch.setattr(browser_channel_runtime, "owner", lambda role: role)
-    health = AsyncMock(return_value={"browser_account_loaded_generation": False, "browser_account_owner": "controller"})
+    health = AsyncMock(return_value={"browser_account_loaded_generation": False})
     monkeypatch.setattr(internal_client, "health_identity", health)
     request = management_http(role, access_source=access_source)
     route = "/api/settings/browser-extension"
@@ -372,6 +371,40 @@ def test_remote_browser_extension_setting_preserves_owner_boundary(management_ht
         assert request("PUT", route, payload=close, csrf=True).get_json()["closure"] == "closed"
     else:
         assert paths.get_config_path().read_bytes() == before
+
+
+@pytest.mark.parametrize("blocked", ["config", "pairing_changed"])
+def test_current_remote_owner_can_close_the_saved_browser_decision(management_http, monkeypatch, blocked):
+    from storage import browser_channel_lifecycle as lifecycle
+    from vibe import browser_channel_setting as setting
+    from vibe.authorization import instance_owner_context
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    request = management_http("owner")
+    path = paths.get_config_path()
+    current_config = path.read_bytes()
+    if blocked == "pairing_changed":
+        former = V2Config.load()
+        former.remote_access.vibe_cloud.session_secret = "synthetic-former-binding"
+        former.save()
+    chosen = setting.save_choice(True, instance_owner_context()).transition
+    if blocked == "pairing_changed":
+        path.write_bytes(current_config)
+    else:
+        damaged = json.loads(current_config)
+        damaged["runtime"]["skill_observability_enabled"] = "invalid"
+        path.write_text(json.dumps(damaged))
+    route = "/api/settings/browser-extension"
+    view = request("GET", route).get_json()
+    assert view["enabled"] and view["blocked"] == blocked and view["decision_id"] == chosen.id
+    before = path.read_bytes()
+    for name, csrf, expected in (("forged", True, 409), (chosen.id, False, 403)):
+        assert request("PUT", route, payload={"enabled": False, "decision_id": name}, csrf=csrf).status_code == expected
+        assert lifecycle.read() == chosen
+    closed = request("PUT", route, payload={"enabled": False, "decision_id": chosen.id})
+    assert closed.status_code == 200 and closed.get_json()["closure"] == "closed"
+    assert lifecycle.read().phase == "off" and lifecycle.read().scope == chosen.scope
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("role", ["member", "owner"])

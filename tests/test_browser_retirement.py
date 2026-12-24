@@ -51,6 +51,10 @@ def _publisher(monkeypatch, reply=None):
     }))
 
 
+def _register_identity():
+    return identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
+
+
 def _closed(call, *args):
     with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
         call(*args)
@@ -69,8 +73,8 @@ def _start_pair():
 def test_T1_committed_retirement_excludes_old_receipt_before_replay(pairing_host, synthetic_custody, monkeypatch):
     prior = _start_pair()
     _publisher(monkeypatch)
-    old = identity.register_browser_identity()
-    transport = transport_module._HttpTransport(old, "https://fixture.test")
+    old = _register_identity()
+    transport = transport_module._HttpTransport(old, "https://fixture.test", generation=True)
     peer = NoiseInitiator(custody.decode_field(old.public_key, 32))
     asyncio.run(transport.accept(peer.write_handshake()))
     with monkeypatch.context() as patch:
@@ -84,7 +88,7 @@ def test_T1_committed_retirement_excludes_old_receipt_before_replay(pairing_host
     with monkeypatch.context() as patch:
         _refuse_helper(patch)
         _closed(identity.load_registered_browser_identity)
-        _closed(identity.register_browser_identity)
+        _closed(_register_identity)
         _closed(identity.require_current_registration, old)
         _closed(old._respond, bytes(48))
         assert not identity.registration_allows(prior, old.binding_id, old.receipt_id)
@@ -92,13 +96,13 @@ def test_T1_committed_retirement_excludes_old_receipt_before_replay(pairing_host
             asyncio.run(transport.require_live())
         assert transport.closed and transport.downlink.statistics().current_buffer_used == 0
     assert remote_access.pair("", "")["ok"]
-    assert identity.register_browser_identity().public_key != old.public_key
+    assert _register_identity().public_key != old.public_key
 
 
 def test_T2_failure_after_epoch_insert_rolls_back_the_entire_fence(pairing_host, synthetic_custody, monkeypatch):
     prior = _start_pair()
     _publisher(monkeypatch)
-    old = identity.register_browser_identity()
+    old = _register_identity()
     rollback_key = _epoch(prior)
     engine = get_cached_sqlite_engine()
 
@@ -129,7 +133,7 @@ def _old_reset(config, phase):
 
 def _assert_restore_is_closed(config):
     config.save()
-    _closed(identity.register_browser_identity)
+    _closed(_register_identity)
 
 
 @pytest.mark.parametrize("damaged", [False, True])
@@ -218,22 +222,22 @@ def test_T5_reset_discards_opaque_slot_and_fences_same_epoch_variations(paired_r
 def test_T6_same_epoch_pairing_and_nondestructive_changes_stay_eligible(pairing_host, synthetic_custody, monkeypatch):
     config = _start_pair()
     _publisher(monkeypatch)
-    public = identity.register_browser_identity().public_key
+    public = _register_identity().public_key
     epoch_key = _epoch(config)
     config.remote_access.vibe_cloud.enabled = False
     config.remote_access.vibe_cloud.session_secret = "fixture off rotation"
     config.save()
-    _closed(identity.register_browser_identity)
+    _closed(_register_identity)
     config.remote_access.vibe_cloud.enabled = True
     config.remote_access.vibe_cloud.public_url = "https://renamed.avibe.bot"
     config.remote_access.vibe_cloud.instance_kind = "organization"
     config.save()
-    assert identity.register_browser_identity().public_key == public
+    assert _register_identity().public_key == public
     # Redeem a different code for the same device secret and issuer identity.
     assert remote_access.pair("key_same_epoch", "https://backend.test/")["ok"]
     current = V2Config.load()
     assert _epoch(current) == epoch_key and not _retired(epoch_key) and not _retired(_binding(current))
-    assert identity.register_browser_identity().public_key == public
+    assert _register_identity().public_key == public
 
 
 @pytest.mark.parametrize("denial", ["invalid_credential", "ineligible"])
@@ -244,7 +248,7 @@ def test_T6_hosted_denial_reopens_same_receipt_without_retirement(paired_reset_b
     config.remote_access.vibe_cloud.enabled = True
     config.save()
     _publisher(monkeypatch)
-    prior = identity.register_browser_identity()
+    prior = _register_identity()
     with gate.admitted("reset"), config_file_lock():
         record = reset._seal(config)
         reset._save({**record, "schema": 2, "operation": "5b81d74b-ad22-42b3-9c20-f3eb2c2d11b9",
@@ -252,7 +256,7 @@ def test_T6_hosted_denial_reopens_same_receipt_without_retirement(paired_reset_b
     _closed(identity.load_registered_browser_identity)
     assert reset.resume()["reason_code"] == denial
     assert not _retired(_binding(config)) and not _retired(_epoch(config))
-    assert identity.register_browser_identity().receipt_id == prior.receipt_id
+    assert _register_identity().receipt_id == prior.receipt_id
 
 
 @pytest.mark.parametrize("blocked", ["hosted", "off"])
@@ -278,11 +282,11 @@ def test_T7_409_revokes_the_original_receipt_during_temporary_block(account_sock
 
         with monkeypatch.context() as patch:
             _publisher(patch, answer)
-            _closed(identity.register_browser_identity)
+            _closed(_register_identity)
         gate.reset_intent_path().unlink(missing_ok=True)
         configured.save()
         _closed(identity.load_registered_browser_identity)
-        renewed = identity.register_browser_identity()
+        renewed = _register_identity()
         assert renewed.static_key == old.static_key and renewed.receipt_id != old.receipt_id
         with pytest.raises(MobileError):
             state.client.portal.call(state.service.attach, ticket)
@@ -293,7 +297,7 @@ def test_T7_409_revokes_the_original_receipt_during_temporary_block(account_sock
 @pytest.mark.parametrize("replace", [False, True])
 def test_T8_409_does_not_clear_a_replaced_or_deleted_slot(paired_config, monkeypatch, replace):
     _publisher(monkeypatch)
-    identity.register_browser_identity()
+    _register_identity()
     before = identity._read_key()["active"]
     after = {**before, "binding_id": "replacement"} if replace else None
 
@@ -305,30 +309,30 @@ def test_T8_409_does_not_clear_a_replaced_or_deleted_slot(paired_config, monkeyp
         raise remote_access.BackendRequestError(409, {"error": "pairing_changed"})
 
     _publisher(monkeypatch, answer)
-    _closed(identity.register_browser_identity)
+    _closed(_register_identity)
     assert identity._read_key() == ({"active": after} if replace else None)
 
 
 def test_T9_success_with_different_binding_during_block_clears_only_old_receipt(paired_config, monkeypatch):
     _publisher(monkeypatch)
-    old = identity.register_browser_identity()
+    old = _register_identity()
 
     def answer(*args, **kwargs):
         gate.reset_intent_path().write_text(json.dumps({"phase": "cloud"}))
         return {"binding_id": "changed", "key_version": 1}
 
     _publisher(monkeypatch, answer)
-    _closed(identity.register_browser_identity)
+    _closed(_register_identity)
     gate.reset_intent_path().unlink()
     _closed(identity.load_registered_browser_identity)
     _publisher(monkeypatch, lambda *args, **kwargs: {"binding_id": "changed", "key_version": 1})
-    renewed = identity.register_browser_identity()
+    renewed = _register_identity()
     assert renewed.binding_id == "changed" and renewed.static_key == old.static_key and renewed.receipt_id != old.receipt_id
 
 
 def test_T10_failed_clear_retries_a_409_without_installing_a_receipt(paired_config, monkeypatch):
     _publisher(monkeypatch)
-    old = identity.register_browser_identity()
+    old = _register_identity()
     before = identity._key_path().read_bytes()
 
     def refuse(*args, **kwargs):
@@ -340,20 +344,20 @@ def test_T10_failed_clear_retries_a_409_without_installing_a_receipt(paired_conf
             raise OSError("fixture disk unavailable")
 
         patch.setattr(identity, "write_atomic", unwritable)
-        _closed(identity.register_browser_identity)
+        _closed(_register_identity)
         assert identity._key_path().read_bytes() == before
         assert identity.load_registered_browser_identity().receipt_id == old.receipt_id
         _publisher(patch, lambda *args, **kwargs: {"binding_id": "changed", "key_version": 1})
-        _closed(identity.register_browser_identity)
+        _closed(_register_identity)
         assert identity._key_path().read_bytes() == before
-    _closed(identity.register_browser_identity)
+    _closed(_register_identity)
     _closed(identity.load_registered_browser_identity)
 
 
 @pytest.mark.parametrize("failure", ["busy", "missing-table"])
 def test_T11_retirement_query_failure_denies_every_browser_entry(paired_config, monkeypatch, failure):
     _publisher(monkeypatch)
-    old = identity.register_browser_identity()
+    old = _register_identity()
     engine = get_cached_sqlite_engine(read_only=True, binding_read=True)
 
     def fail_lookup(conn, cursor, sql, parameters, context, many):
@@ -368,7 +372,7 @@ def test_T11_retirement_query_failure_denies_every_browser_entry(paired_config, 
     try:
         _refuse_helper(monkeypatch)
         _closed(identity.load_registered_browser_identity)
-        _closed(identity.register_browser_identity)
+        _closed(_register_identity)
         _closed(identity.require_current_registration, old)
         _closed(old._respond, bytes(48))
         assert not identity.registration_allows(paired_config, old.binding_id, old.receipt_id)
@@ -443,7 +447,7 @@ def test_pairing_retirement_ends_account_grants_even_while_browser_access_is_off
             hold_id=hold_id, definition_id="fixture-successor", reference="{}",
         ))
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
-    assert not device_channel_release.browser_account_channel_available()
+    assert not device_channel_release.browser_account_channel_available(generation=device_channel_release.browser_account_loaded_generation())
     device_registry.retire_binding(connection.admission.owner.binding, now=1)
     assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
     with settings_writer() as db:

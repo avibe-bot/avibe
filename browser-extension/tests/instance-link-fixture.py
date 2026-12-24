@@ -27,7 +27,7 @@ from fastapi import Request, Response
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from config.v2_config import V2Config
-from core import browser_channel_runtime, device_channel_release
+from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import settings_writer
 from storage import projects_service, workbench_sessions_service
@@ -73,18 +73,10 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
         monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
         device_channel_release.configure_browser_channel_at_startup()
         assert device_channel_release.browser_account_channel_enabled()
-        # The fixture starts with both roles on one loop; its later Controller
-        # child loads the same saved decision in its own process.
-        work = browser_channel_runtime.work
-        monkeypatch.setattr(browser_channel_runtime, "_owner", "1" * 32)
-        monkeypatch.setattr(browser_channel_runtime, "_accepting", True)
-        monkeypatch.setattr(browser_channel_runtime, "work", lambda **_: work())
-        monkeypatch.setattr(browser_channel_runtime, "owner", lambda role: {
-            "ui": "1" * 32, "controller": "2" * 32,
-        }.get(role))
+        monkeypatch.setattr(account_socket.service, "generation", generation)
 
         async def health():
-            return {"browser_account_owner": "2" * 32, "browser_account_loaded_generation": generation}
+            return {"browser_account_loaded_generation": generation}
 
         monkeypatch.setattr(internal_client, "health_identity", health)
     lan_fixture = staging and os.environ.get("AVIBE_LINK_FIXTURE_LAN") == "1"
@@ -185,7 +177,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
     original_request = internal_client.browser_channel_request
     original_events = internal_client.browser_channel_events
 
-    async def controller_request(operation, data):
+    async def controller_request(operation, data, *, generation=None):
         nonlocal race_on_ticket, registration_race
         call = child.request if child is not None else original_request
         if race_on_ticket and operation == "account-ticket":
@@ -195,15 +187,15 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
             state.claims["key_version"] = next_version
             monkeypatch.setattr(browser_channel_identity, "_KEY_VERSION", next_version)
             try:
-                return await call(operation, data)
+                return await call(operation, data, generation=generation)
             except MobileError as error:
                 registration_race = {"stream_version": data["key_version"], "current_version": next_version, "code": error.code}
                 raise
-        return await call(operation, data)
+        return await call(operation, data, generation=generation)
 
-    async def controller_events(ticket):
+    async def controller_events(ticket, *, generation=None):
         call = child.events if child is not None else original_events
-        async with aclosing(call(ticket)) as stream:
+        async with aclosing(call(ticket, generation=generation)) as stream:
             async for frame in stream:
                 yield frame
 
@@ -238,7 +230,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
         config = V2Config.load()
         config.remote_access.vibe_cloud.public_url = instance_origin
         config.save()
-        assert browser_channel_identity.register_browser_identity().public_key == encode(state.key)
+        assert browser_channel_identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation()).public_key == encode(state.key)
         claims = state.claims
 
         async def fixture(request):
