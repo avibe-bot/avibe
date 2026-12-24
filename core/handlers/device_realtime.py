@@ -85,7 +85,7 @@ class RealtimeSession:
         if self.socket is not None and not self.socket.closed:
             return
         await self.close()
-        runtime = AudioAsrService(self.config)._runtime_config()
+        runtime = await AudioAsrService(self.config).runtime_config(require_asr=False)
         if runtime is None:
             raise ValueError("voice_unavailable")
         url = runtime.base_url.rstrip("/") + "/v1/voice/conversations"

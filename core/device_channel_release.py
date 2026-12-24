@@ -165,7 +165,7 @@ def start_browser_controller() -> ControllerLifetime | None:
     generation = browser_account_loaded_generation()
     if not isinstance(generation, str):
         return None
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from storage import browser_channel_lifecycle as lifecycle
     from storage.device_channel_registry import settings_writer
 

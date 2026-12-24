@@ -5,13 +5,14 @@ from sqlite3 import Error as SQLiteError
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import browser_channel_lifecycle as lifecycle, device_channel_registry as registry
 from storage import browser_publication
 from storage.db import get_cached_sqlite_engine
 from vibe.binding_admission import OperationBusy
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock
 
 STORAGE_ERRORS = (OSError, ValueError, RuntimeError, SQLiteError, SQLAlchemyError, MobileError, OperationBusy)
 
@@ -65,6 +66,8 @@ def _scope(config):
 
     try:
         return paired_scope(config)
+    except RemoteCredentialUnavailable:
+        raise PairingUnavailable("paused") from None
     except MobileError:
         code = "paused" if config.remote_access.vibe_cloud.instance_id else "unpaired"
         raise PairingUnavailable(code) from None
@@ -168,10 +171,14 @@ def save_choice(enabled: bool, authority, *, expected_binding: str | None = None
         # Never consult a damaged config or publish a replacement pairing here.
         with registry.settings_writer() as db:
             return _turn_off(db, lifecycle.read(db), expected_decision)
-    with admitted("publication"), config_file_lock():
+    with remote_config_lock(before_lock=lambda: admitted("publication")):
         config = _trusted_config()
-        if authority.is_remote and (not expected_binding or expected_binding != device_binding(config)):
-            raise OwnerRequired
+        if authority.is_remote:
+            try:
+                if not expected_binding or expected_binding != device_binding(config):
+                    raise OwnerRequired
+            except RemoteCredentialUnavailable:
+                raise PairingUnavailable("paused") from None
         with registry.settings_writer() as db:
             previous = _visible_decision(db)
             scope = _verified_scope(db, config, previous)

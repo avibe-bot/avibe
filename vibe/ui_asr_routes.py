@@ -123,12 +123,12 @@ async def asr_transcribe():
     mime = (payload.get("mime") or "audio/webm").strip()
 
     try:
-        config = settings_service.load_config()
+        config = await asyncio.to_thread(settings_service.load_config)
     except Exception:
         ui_server.logger.warning("asr_transcribe: failed to load config", exc_info=True)
         return jsonify({"error": "config_unavailable"}), 503
     service = AudioAsrService(config)
-    if not service.is_available():
+    if not await asyncio.to_thread(service.is_available):
         return jsonify({"error": "asr_unavailable"}), 400
     consent_user_key = ui_server._voice_consent_user_key()
     if await asyncio.to_thread(ui_server._voice_consent_for, consent_user_key) != "granted":

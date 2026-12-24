@@ -1,4 +1,5 @@
 """Credential isolation, successor proof and cold-cache writer regressions."""
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -11,6 +12,122 @@ from config.v2_config import CONFIG_LOCK, V2Config, config_file_lock, config_fil
 from tests.test_remote_system_credentials import paired, seal  # noqa: F401
 from tests.test_system_secrets import SLACK, custody  # noqa: F401
 from vibe import api, binding_reset, remote_access as remote, restart_supervisor as supervisor, system_secrets as system
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('consumer', ['attachments', 'dictation', 'realtime', 'device', 'status', 'http'])
+async def test_voice_cold_custody_runs_off_loop(paired, monkeypatch, consumer):
+    from core.audio_asr import AudioAsrService, AudioAsrUnavailableError
+    from core.handlers.device_realtime import RealtimeSession
+    from core.handlers.device_voice import cloud_audio, handle_device_voice
+    from vibe import ui_asr_routes, ui_server
+
+    config = seal(paired)
+    config.audio_asr.enabled = True
+    loop_thread = threading.get_ident()
+    opened = []
+
+    def unavailable(items):
+        opened.append(threading.get_ident())
+        return [dict(key=item['key'], ok=False, code='avault_unavailable') for item in items]
+
+    monkeypatch.setattr(system, '_unseal', unavailable)
+    system.invalidate_remote_access_cache()
+    service = AudioAsrService(config)
+    if consumer == 'attachments':
+        from modules.im.base import FileAttachment
+
+        voice = FileAttachment(name='voice.ogg', mimetype='audio/ogg', local_path='voice.ogg')
+        assert await service.transcribe_attachments([voice]) == []
+    elif consumer == 'dictation':
+        with pytest.raises(AudioAsrUnavailableError):
+            await service.transcribe_voice_segment(None, dictation_id='test', sequence=0, overlap_ms=0,
+                                                   final=True, finalize_only=True, receipts=[], before='', after='')
+    elif consumer == 'realtime':
+        with pytest.raises(ValueError, match='voice_unavailable'):
+            await RealtimeSession(config, '')._connect()
+    elif consumer == 'device':
+        with pytest.raises(ValueError, match='voice_unavailable'):
+            await cloud_audio(config, 'transcribe', '')
+    elif consumer == 'status':
+        request = SimpleNamespace(expired=False, caller_env={}, arguments={'action': 'status'})
+        result = await handle_device_voice(SimpleNamespace(config=config), request)
+        assert result['payload']['asr_available'] is False
+    else:
+        with ui_server.app.test_request_context('/api/asr/transcribe', method='POST', json={'finalize_only': True}):
+            response, status = await ui_asr_routes.asr_transcribe()
+        assert status == 400 and b'asr_unavailable' in response.body
+    assert opened and loop_thread not in opened
+
+
+@pytest.fixture
+def browser_owner(monkeypatch):
+    from core import device_channel_release
+    from storage.importer import ensure_sqlite_state
+    from vibe import browser_channel_setting as setting
+
+    ensure_sqlite_state()
+    monkeypatch.setattr(device_channel_release, '_browser_account_generation', None)
+    monkeypatch.setattr(setting, 'release_ready', lambda: True)
+    return SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+
+
+def test_browser_enable_pins_before_admission(paired, browser_owner, monkeypatch):
+    from vibe import binding_admission, browser_channel_setting as setting
+
+    expected = remote.device_binding(paired)
+    seal(paired)
+    system.invalidate_remote_access_cache()
+    events = []
+    unseal, admitted = system._unseal, binding_admission.admitted
+
+    def opening(items):
+        assert not config_file_locked()
+        events.append('open')
+        return unseal(items)
+
+    @contextmanager
+    def admission(operation):
+        events.append(operation)
+        with admitted(operation):
+            system.invalidate_remote_access_cache()
+            yield
+
+    monkeypatch.setattr(system, '_unseal', opening)
+    monkeypatch.setattr(binding_admission, 'admitted', admission)
+    browser_owner.is_remote = True
+    result = setting.save_choice(True, browser_owner, expected_binding=expected)
+    assert result.enabled and result.transition.scope[1] == expected
+    assert events == ['open', 'publication']
+
+
+def test_browser_controller_reopens_cold_pairing(paired, browser_owner):
+    from core import device_channel_release
+    from vibe import browser_channel_setting as setting
+
+    decision = setting.save_choice(True, browser_owner).transition
+    device_channel_release.configure_browser_channel_at_startup()
+    seal(paired)
+    system.invalidate_remote_access_cache()
+    assert device_channel_release.start_browser_controller().decision == decision
+
+
+@pytest.mark.parametrize('reason', ['keychain_authorization_required', 'avault_unavailable', 'corrupt_envelope'])
+def test_browser_custody_pauses_instead_of_config_repair(paired, browser_owner, monkeypatch, reason):
+    from vibe import browser_channel_setting as setting
+
+    decision = setting.save_choice(True, browser_owner).transition
+    sealed = seal(paired)
+    system.invalidate_remote_access_cache()
+    monkeypatch.setattr(system, '_unseal', lambda items: [dict(key=i['key'], ok=False, code=reason) for i in items])
+    with pytest.raises(setting.PairingUnavailable, match='paused'):
+        setting._scope(sealed)
+    choice = setting.read_settings()
+    assert choice.enabled and choice.blocked == 'paused' and choice.transition == decision
+    for is_remote in (False, True):
+        browser_owner.is_remote = is_remote
+        with pytest.raises(setting.PairingUnavailable, match='paused'):
+            setting.save_choice(True, browser_owner, expected_binding=decision.scope[1])
 
 
 def test_remote_damage_preserves_healthy_slack(paired, custody):

@@ -221,8 +221,8 @@ async def cloud_audio(config, action: str, value: str) -> dict:
     from core.audio_asr import AudioAsrService
 
     asr = AudioAsrService(config)
-    runtime = asr._runtime_config()
-    if runtime is None or (action == "transcribe" and not asr.is_available()):
+    runtime = await asr.runtime_config(require_asr=action == "transcribe")
+    if runtime is None:
         raise ValueError("voice_unavailable")
     if action == "transcribe":
         if len(value) > (MAX_AUDIO_BYTES * 4 // 3 + 4):
@@ -318,7 +318,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             from core.audio_asr import AudioAsrService
 
             chat = getattr(controller, "device_chat", None)
-            payload = {"asr_available": AudioAsrService(controller.config).is_available(),
+            payload = {"asr_available": await run_sync(AudioAsrService(controller.config).is_available),
                        "tts_available": "requires_cloud_capability", "bot": chat.active.bot_handle if chat and chat.active else None,
                        "execution_policy": "device_voice_chat_v2",
                        "conversation_id": chat.active.id if chat and chat.active else None}
