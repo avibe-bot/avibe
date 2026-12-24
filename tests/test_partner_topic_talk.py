@@ -239,7 +239,8 @@ async def test_task_made_from_topic_and_its_own_wake(talk):
 
 
 @pytest.mark.asyncio
-async def test_late_settlement_keeps_the_private_answer_out(talk, management_http):
+@pytest.mark.parametrize('recovery', ['startup', 'sweep'])
+async def test_late_settlement_keeps_the_private_answer_out(talk, management_http, recovery):
     from types import SimpleNamespace
     from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
     from storage.models import agent_runs
@@ -259,9 +260,10 @@ async def test_late_settlement_keeps_the_private_answer_out(talk, management_htt
     gate.controller.scheduled_task_service = ScheduledTaskService(
         controller=SimpleNamespace(platform_settings_managers={}, agent_service=None),
         store=ScheduledTaskStore(), request_store=TaskExecutionStore())
-    with engine.connect() as conn:
-        turn = store.get_turn(conn, tid)
-    gate._settle_agent_run_ids_from_terminal_turn([rid], turn)
+    if recovery == 'startup':
+        await gate.recover_durable_delivery_state(service_restart=True)
+    else:
+        gate._reconcile_terminal_agent_runs()
     with engine.connect() as conn:
         state, result = conn.execute(select(agent_runs.c.status, agent_runs.c.result_text).where(
             agent_runs.c.id == rid)).one()

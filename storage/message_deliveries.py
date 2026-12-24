@@ -3976,7 +3976,7 @@ def recoverable_terminal_turn_agent_run_owners(
             CROSS JOIN message_deliveries d ON d.id = candidate_deliveries.delivery_id
             WHERE +d.state = 'accepted'
         )
-        SELECT t.id AS turn_id, t.terminal_outcome, t.settled_by, t.terminal_evidence_kind,
+        SELECT t.id AS turn_id, t.initial_delivery_id, t.terminal_outcome, t.settled_by, t.terminal_evidence_kind,
                t.terminal_evidence_json, t.terminal_at, agent_runs.id AS run_id
         FROM recoverable_turns
         CROSS JOIN session_turns t ON t.id = recoverable_turns.turn_id
@@ -3996,6 +3996,8 @@ def recoverable_terminal_turn_agent_run_owners(
             (
                 {
                     "id": turn_id,
+                    # Settlement keeps a private topic answer out of the Run by its start.
+                    "initial_delivery_id": row["initial_delivery_id"],
                     "terminal_outcome": row["terminal_outcome"],
                     "settled_by": row["settled_by"],
                     "terminal_evidence_kind": row["terminal_evidence_kind"],
