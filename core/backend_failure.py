@@ -489,9 +489,13 @@ async def emit_backend_failure(
     backend_name = str(backend or "backend").strip() or "backend"
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
     hub_failure = _model_hub_failure(controller, context, request, backend_name)
+    terminal = _terminal_output(request, output)
+    if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
+            and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
+        # The backend measured the silence; the Hub only knows that its answer ended.
+        hub_failure = (None, *hub_failure[1:])
     if hub_failure is not None and hub_failure[0] is not None:
         visible = hub_failure[0]
-    terminal = _terminal_output(request, output)
     if hub_failure is not None and hub_failure[1] and not getattr(controller, "shutdown_requested", False):
         terminal = replace(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
