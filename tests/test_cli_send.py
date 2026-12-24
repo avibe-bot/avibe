@@ -1,0 +1,414 @@
+"""Pin PR 1 vibe send protocol, CLI registration, and numbered Harness headers."""
+
+from datetime import datetime, timezone
+import errno
+import io
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from core.agent_input import (
+    HARNESS_SOURCE_FIELDS,
+    AgentInputMetadata,
+    harness_hint,
+    harness_label,
+    harness_source,
+)
+from core.control_requests import failure, result
+from vibe import cli, internal_client
+from vibe.cli_send import add_send_parser, cmd_send
+
+
+@pytest.fixture
+def invoke(monkeypatch, capsys):
+    parser = cli.build_parser()
+    submit = Mock()
+    monkeypatch.setattr(internal_client, "control_request_sync", submit)
+
+    def run(*argv, stdin="brief\n"):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin) if isinstance(stdin, str) else stdin)
+        code = cmd_send(parser.parse_args(["send", *argv]))
+        out, err = capsys.readouterr()
+        assert not (out if code else err)
+        return code, (err if code else out)
+
+    return run, submit
+
+
+def test_stdin_materialized_with_only_send_fields(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"id": "other", "number": 50415}})
+    assert run("product/50414", "--when", "next", "--no-reply") == (0, "Sent to product as 50415, answering 50414.\n")
+    submit.assert_called_once()
+    request = submit.call_args.args[0]
+    assert request["operation"] == "message.send"
+    assert request["arguments"] == dict(address="product/50414", queue=True, no_reply=True, message="brief\n")
+
+
+def test_utf8_file_is_not_a_service_path(invoke, tmp_path):
+    run, submit = invoke
+    path = tmp_path / "brief"
+    path.write_text("  café\n", encoding="utf-8")
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product", "--text-file", str(path)) == (0, "Sent to product as 50415.\n")
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
+
+
+def test_dash_reads_stdin_as_utf8_verbatim(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    raw = io.TextIOWrapper(io.BytesIO("  café\n".encode("utf-8")), encoding="ascii")
+    assert run("product", "--text-file", "-", stdin=raw) == (0, "Sent to product as 50415.\n")
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (["product"], "there is no text. Give it on standard input or with --text-file."),
+    (["product", "qa-bot"], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
+    (["product", "do this"], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
+    (["product", "The", "build", "is", "done."], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
+    (["slack::channel::C0A1B2"], 'vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.'),
+])
+def test_local_refusals_are_never_submitted(invoke, argv, expected):
+    run, submit = invoke
+    assert run(*argv, stdin="  ") == (1, f"Not sent: {expected}\n")
+    submit.assert_not_called()
+
+
+def test_input_forms_refuse_locally_without_submission(invoke, tmp_path):
+    run, submit = invoke
+    no_text = "Not sent: there is no text. Give it on standard input or with --text-file.\n"
+
+    class _Tty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    class _ClosedFd:
+        def isatty(self) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+
+    closed = io.StringIO("hi")
+    closed.close()
+    empty_file = tmp_path / "empty"
+    empty_file.write_text(" \n", encoding="utf-8")
+    bad_utf8 = tmp_path / "bad"
+    bad_utf8.write_bytes(b"\xff")
+
+    cases = [
+        (("product",), _Tty("ignored"), no_text),
+        (("product", "--text-file", "-"), _Tty("ignored"), no_text),
+        (("product",), None, no_text),
+        (("product",), closed, no_text),
+        (("product",), _ClosedFd(), no_text),
+        (("product",), "", no_text),
+        (("product", "--text-file", ""), "brief\n", no_text),
+        (("product", "--text-file", str(empty_file)), "brief\n", no_text),
+        (("product", "--text-file", str(tmp_path / "missing")), "brief\n", "Not sent: the file cannot be read: No such file or directory.\n"),
+        (("product",), io.TextIOWrapper(io.BytesIO(b"\xff")), "Not sent: the text is not UTF-8.\n"),
+        (("product", "--text-file", str(bad_utf8)), "brief\n", "Not sent: the text is not UTF-8.\n"),
+    ]
+    for argv, stdin, expected in cases:
+        assert run(*argv, stdin=stdin) == (1, expected)
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("address, code, bots, expected", [
+    ("prodcut", "bot_not_found", ["main", "money", "product", "woodpecker"],
+     'there is no Bot or Session "prodcut" here. The Bots are main, money, product, woodpecker; a Session goes by its id.'),
+    ("prodcut", "bot_not_found", [], 'there is no Bot or Session "prodcut" here. A Session goes by its id.'),
+    ("Product", "unknown_address", ["product"],
+     'there is no Bot or Session "Product" here. The Bots are product; a Session goes by its id.'),
+    ("sesr3l8q5w2n7", "session_not_found", [], 'there is no Bot or Session "sesr3l8q5w2n7" here. A Session goes by its id.'),
+    ("sesr3l8q5w2n7", "archived", None, "sesr3l8q5w2n7 is archived."),
+    ("product/50414", "wrong_answer", None, "50414 is not a message from product to you. The header of a message shows the address to answer."),
+    ("product", "unsupported_operation", None, "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."),
+    ("product", "role_required", None, "Owner only."),
+])
+def test_service_refusals_preserve_the_decision(invoke, address, code, bots, expected):
+    run, submit = invoke
+    res = failure(code, "Owner only.")
+    if bots is not None:
+        res["payload"]["bots"] = bots
+    submit.return_value = res
+    assert run(address) == (1, f"Not sent: {expected}\n")
+    submit.assert_called_once()
+
+
+def test_unreachable_is_not_a_timeout(invoke):
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerUnavailable
+    assert run("product") == (1, "Not sent: the Avibe service is not running.\n")
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("address", ["sesame", "sesr3l8q5w2n7/14", "Product"])
+def test_timeout_reports_uncertainty_without_retry(invoke, address):
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerTimeout
+    assert run(address) == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
+    )
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("response", [
+    failure("timeout", "lost", execution="execution_unknown"),
+    result({"ok": False}),
+    result({"ok": True, "run": {"id": "r1"}}),
+    result({"ok": True, "run": {"number": 0}}),
+    result({"ok": True, "run": {"number": True}}),
+])
+def test_unclear_service_answers_report_uncertainty_once(invoke, response):
+    run, submit = invoke
+    submit.return_value = response
+    assert run("product") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
+    )
+    submit.assert_called_once()
+
+
+def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
+    assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as help_exit:
+        parser.parse_args(["send", "--help"])
+    assert help_exit.value.code == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert out == (
+        "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n"
+        "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
+        "  ADDRESS            product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+        "  --text-file FILE   read the text from a UTF-8 file instead\n"
+        "  --no-reply         no answer and no read receipt wanted\n"
+        "  --when {now,next}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended\n"
+        "example:\n"
+        "  vibe send product <<'MSG_END'\n"
+        "  The build is done.\n"
+        "  MSG_END\n"
+    )
+    with pytest.raises(SystemExit) as err_exit:
+        parser.parse_args(["send"])
+    assert err_exit.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert json.loads(err)["usage"] == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"
+
+    # PR 1 does not expose --when later.
+    with pytest.raises(SystemExit) as later_exit:
+        parser.parse_args(["send", "product", "--when", "later"])
+    assert later_exit.value.code == 2
+    capsys.readouterr()
+
+    called = Mock(return_value=0)
+    monkeypatch.setattr("vibe.cli_send.cmd_send", called)
+    args = parser.parse_args(["send", "product"])
+    with pytest.raises(SystemExit) as dispatch_exit:
+        cli._dispatch_parsed_command(parser, args)
+    assert dispatch_exit.value.code == 0
+    called.assert_called_once_with(args)
+
+
+@pytest.mark.parametrize("spec, expected_header", [
+    (
+        {"task_trigger_kind": "agent_run", "task_execution_id": "run1", "source_kind": "agent",
+         "source_actor": "ses_product", "message_sender": "product", "message_number": 50414},
+        "[Harness: message from product/50414]",
+    ),
+    (
+        {"task_trigger_kind": "agent_run", "task_execution_id": "run2", "source_kind": "agent",
+         "source_actor": "sesr3l8q5w2n7", "message_sender": "sesr3l8q5w2n7", "message_number": 50414},
+        "[Harness: message from sesr3l8q5w2n7/50414]",
+    ),
+    (
+        {"task_trigger_kind": "agent_run", "task_execution_id": "run3", "source_kind": "agent",
+         "source_actor": "ses_product", "message_sender": "product", "message_number": 50414, "answers": 50412},
+        "[Harness: message from product/50414, answers your 50412]",
+    ),
+    (
+        {"task_trigger_kind": "agent_run", "task_execution_id": "run4", "source_kind": "cli",
+         "message_number": 50414},
+        "[Harness: message 50414 from the CLI]",
+    ),
+    # A shadowed Bot's canonical address is its Session id, not the handle.
+    (
+        {"task_trigger_kind": "agent_run", "task_execution_id": "run5", "source_kind": "agent",
+         "source_actor": "ses_product", "message_sender": "ses_product", "message_number": 50414},
+        "[Harness: message from ses_product/50414]",
+    ),
+    # Unnumbered messages keep the released agent-run wording.
+    (
+        {"task_trigger_kind": "agent_run", "task_execution_id": "abc123", "source_kind": "agent",
+         "source_actor": "ses_product"},
+        "[Harness: agent run abc123 from @<bot:product>]",
+    ),
+    (
+        {"task_trigger_kind": "agent_run", "task_execution_id": "abc123", "source_kind": "cli"},
+        "[Harness: agent run abc123 from the CLI]",
+    ),
+    # Other Harness labels stay unchanged.
+    (
+        {"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "delegation-idle:run1",
+         "source_session_id": "ses_product", "message_number": 50414},
+        "[Harness: read receipt from @<bot:product>]",
+    ),
+    (
+        {"task_trigger_kind": "scheduled", "task_definition_id": "task1", "task_definition_name": "Daily"},
+        '[Harness: Task task1 "Daily"]',
+    ),
+    (
+        {"task_trigger_kind": "watch", "task_definition_id": "watch1", "task_definition_name": "PR"},
+        '[Harness: Watch watch1 "PR"]',
+    ),
+    (
+        {"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "vault:req1"},
+        "[Harness: Vault request req1]",
+    ),
+    (
+        {"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "run1:notice:failed",
+         "parent_run_id": "run1", "source_session_id": "sesr3l8q5w2n7"},
+        "[Harness: agent run run1 did not complete in #<sesr3l8q5w2n7>]",
+    ),
+])
+def test_numbered_headers_and_existing_labels_match_words(spec, expected_header):
+    rendered = AgentInputMetadata(harness_source=harness_source(spec)).render(
+        "The build is done.", SimpleNamespace(include_time_info=False, include_user_info=False),
+    )
+    assert rendered == f"{expected_header}\nThe build is done."
+
+
+def test_merged_numbered_headers_keep_fields_and_report_hint():
+    for key in ("message_number", "answers", "message_sender"):
+        assert key in HARNESS_SOURCE_FIELDS
+
+    first = {
+        "task_trigger_kind": "agent_run", "task_execution_id": "r1", "source_kind": "agent",
+        "source_actor": "ses_product", "message_sender": "product", "message_number": 50414,
+    }
+    second = {
+        "task_trigger_kind": "agent_run", "task_execution_id": "r2", "source_kind": "agent",
+        "source_actor": "sesr3l8q5w2n7", "message_sender": "sesr3l8q5w2n7", "message_number": 50415, "answers": 50412,
+    }
+    third = {
+        "task_trigger_kind": "agent_run", "task_execution_id": "r3", "source_kind": "cli",
+        "message_number": 50416,
+    }
+    kept = [{k: s[k] for k in HARNESS_SOURCE_FIELDS if s.get(k) is not None} for s in (first, second, third)]
+    label = harness_label({"harness_sources": [harness_source(s) for s in kept]})
+    hint = harness_hint(kept[0], receiver="ses_target")
+    now = datetime(2026, 12, 24, 1, 12, 0, tzinfo=timezone.utc)
+    rendered = AgentInputMetadata(harness_source=label, harness_hints=(hint,)).render(
+        "The build is done.", SimpleNamespace(include_time_info=True, include_user_info=False), now=now,
+    )
+    assert rendered.splitlines()[0] == (
+        "[Harness: message from product/50414; "
+        "message from sesr3l8q5w2n7/50415, answers your 50412; "
+        "message 50416 from the CLI]"
+    )
+    assert rendered.splitlines()[1] == (
+        "[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
+        "not for progress. Report to @<bot:product> with `vibe agent run --bot product --message-file - <<'MSG_END'`.]"
+    )
+
+
+def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
+    """Real command and header output for PR 1 copy review (run with pytest -s to print)."""
+    run, submit = invoke
+    captured: list[tuple[str, str]] = []
+
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    _, out = run("product")
+    captured.append(("sent", out.rstrip("\n")))
+
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    _, out = run("product/50414")
+    captured.append(("answering", out.rstrip("\n")))
+
+    res = failure("unknown_address", "")
+    res["payload"]["bots"] = ["main", "money", "product", "woodpecker"]
+    submit.return_value = res
+    _, err = run("prodcut")
+    captured.append(("unknown_with_bots", err.rstrip("\n")))
+
+    res = failure("unknown_address", "")
+    res["payload"]["bots"] = []
+    submit.return_value = res
+    _, err = run("prodcut")
+    captured.append(("unknown_no_bots", err.rstrip("\n")))
+
+    for label, addr, code in [
+        ("archived", "sesr3l8q5w2n7", "archived"),
+        ("wrong_answer", "product/50414", "wrong_answer"),
+        ("old_service", "product", "unsupported_operation"),
+    ]:
+        submit.return_value = failure(code, "fallback")
+        _, err = run(addr)
+        captured.append((label, err.rstrip("\n")))
+
+    _, err = run("slack::channel::C0A1B2")
+    captured.append(("foreign", err.rstrip("\n")))
+    _, err = run("product", "extra")
+    captured.append(("extra", err.rstrip("\n")))
+    _, err = run("product", stdin=" ")
+    captured.append(("empty", err.rstrip("\n")))
+    _, err = run("product", "--text-file", str(tmp_path / "missing"))
+    captured.append(("unreadable", err.rstrip("\n")))
+    _, err = run("product", stdin=io.TextIOWrapper(io.BytesIO(b"\xff")))
+    captured.append(("non_utf8", err.rstrip("\n")))
+
+    submit.side_effect = internal_client.InternalServerUnavailable
+    _, err = run("product")
+    captured.append(("service_away", err.rstrip("\n")))
+    submit.side_effect = internal_client.InternalServerTimeout
+    _, err = run("product")
+    captured.append(("uncertain", err.rstrip("\n")))
+
+    for label, spec in [
+        ("header_bot", {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "product", "message_number": 50414}),
+        ("header_session", {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "sesr3l8q5w2n7", "message_number": 50414}),
+        ("header_answer", {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "product", "message_number": 50414, "answers": 50412}),
+        ("header_cli", {"task_trigger_kind": "agent_run", "source_kind": "cli", "message_number": 50414}),
+    ]:
+        line = AgentInputMetadata(harness_source=harness_source(spec)).render(
+            "x", SimpleNamespace(include_time_info=False, include_user_info=False),
+        ).splitlines()[0]
+        captured.append((label, line))
+
+    parser = cli.VibeArgumentParser(prog="vibe")
+    add_send_parser(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit):
+        parser.parse_args(["send", "--help"])
+    captured.append(("help", capsys.readouterr().out.rstrip("\n")))
+
+    expected = dict(captured)
+    assert expected["sent"] == "Sent to product as 50415."
+    assert expected["answering"] == "Sent to product as 50415, answering 50414."
+    assert expected["unknown_with_bots"] == 'Not sent: there is no Bot or Session "prodcut" here. The Bots are main, money, product, woodpecker; a Session goes by its id.'
+    assert expected["unknown_no_bots"] == 'Not sent: there is no Bot or Session "prodcut" here. A Session goes by its id.'
+    assert expected["archived"] == "Not sent: sesr3l8q5w2n7 is archived."
+    assert expected["wrong_answer"] == "Not sent: 50414 is not a message from product to you. The header of a message shows the address to answer."
+    assert expected["old_service"] == "Not sent: the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."
+    assert expected["foreign"] == 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.'
+    assert expected["extra"] == "Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file."
+    assert expected["empty"] == "Not sent: there is no text. Give it on standard input or with --text-file."
+    assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
+    assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
+    assert expected["service_away"] == "Not sent: the Avibe service is not running."
+    assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
+    assert expected["header_bot"] == "[Harness: message from product/50414]"
+    assert expected["header_session"] == "[Harness: message from sesr3l8q5w2n7/50414]"
+    assert expected["header_answer"] == "[Harness: message from product/50414, answers your 50412]"
+    assert expected["header_cli"] == "[Harness: message 50414 from the CLI]"
+    assert expected["help"].startswith("usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n")
+    for name, text in captured:
+        print(f"=== {name} ===\n{text}")

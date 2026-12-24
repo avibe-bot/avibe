@@ -193,7 +193,7 @@ instance Owner.
 
 ### Changes run in the service
 
-`vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
+`vibe send`, `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
 `vibe watch add|update|pause|resume|remove`, `vibe session update|send-now`,
 `vibe session queue remove`, and `vibe runs cancel` hand the parsed command to
 the running Avibe service, which checks the caller and applies it. Reading
@@ -1181,6 +1181,45 @@ read live at fire time, so `/setcwd` on that conversation relocates the job —
 and every other command records the directory you ran `vibe task add` from. For
 a message task `--cwd` still places the Session it creates, and is still refused
 for one that already exists.
+
+### `vibe send`
+
+Send a numbered message to an existing Bot or Session of this Avibe. The message
+text comes from standard input (prefer a quoted heredoc `<<'MSG_END'`) or
+`--text-file FILE` (`-` reads standard input). Nothing goes behind the address
+on the command line.
+
+This command needs the running service; see
+[Changes run in the service](#changes-run-in-the-service). Use `vibe agent run`
+to create or fork a Session or to wait with `--sync`.
+
+```bash
+vibe send product <<'MSG_END'
+The build is done.
+MSG_END
+vibe send product/50414 --when next <<'MSG_END'
+Merged and verified.
+MSG_END
+vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
+```
+
+- `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
+  `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
+  sent to your Session. An existing Session id shadows a Bot handle of the same
+  spelling.
+- `--when now` (default) joins the running Turn or starts one; `--when next`
+  queues the message behind the running Turn.
+- `--no-reply` marks informational messages: no answer and no read receipt are
+  wanted.
+- On success, stdout prints one line (`Sent to product as 50415.` or
+  `Sent to product as 50415, answering 50414.`). Refusals (`Not sent: ...`) and
+  uncertain outcomes (`Not certain: ...`, exit 1, never retried blindly) print
+  one line on stderr.
+- The receiver sees `[Harness: message from product/50414]`,
+  `[Harness: message from sesr3l8q5w2n7/50414]`,
+  `[Harness: message from product/50414, answers your 50412]`, or
+  `[Harness: message 50414 from the CLI]`; several messages merged into one Turn
+  list their labels separated by `; `.
 
 ### `vibe agent run`
 
