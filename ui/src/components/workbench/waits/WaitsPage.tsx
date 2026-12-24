@@ -215,6 +215,7 @@ function WaitsPageContent() {
   const clickReleaseTimerRef = useRef<number | null>(null);
   const deferredRowsRef = useRef<ListSnapshot | null>(null);
   const coalesceTimerRef = useRef<number | null>(null);
+  const pendingIncludeOpenedRef = useRef(false);
 
   const scopeKey = `${group}\0${ownerParam ?? ''}\0${debouncedSearch}`;
   const scopeKeyRef = useLatestRef(scopeKey);
@@ -361,9 +362,13 @@ function WaitsPageContent() {
   }, [armPointerIdleRelease]);
 
   const onListPointerMove = useCallback(() => {
-    if (pointerInsideRef.current) {
-      armPointerIdleRelease();
+    if (clickReleaseTimerRef.current !== null) {
+      window.clearTimeout(clickReleaseTimerRef.current);
+      clickReleaseTimerRef.current = null;
     }
+    // Re-arm the row hold when pointer movement resumes inside the list after idle release.
+    pointerInsideRef.current = true;
+    armPointerIdleRelease();
   }, [armPointerIdleRelease]);
 
   const onListPointerLeave = useCallback(() => {
@@ -731,6 +736,9 @@ function WaitsPageContent() {
   const scheduleCoalescedRefresh = useCallback(
     (includeOpened: boolean) => {
       if (document.visibilityState === 'hidden') return;
+      // Accumulate detail refresh requirement across coalesced calls so an arriving event
+      // upgrades a pending list-only trailing refresh to also refresh the opened item.
+      if (includeOpened) pendingIncludeOpenedRef.current = true;
       if (coalesceTimerRef.current !== null) return;
       // Clamp backward clock jumps (e.g. NTP step) so the wait is never negative
       // and never exceeds EVENT_MIN_INTERVAL_MS.
@@ -741,6 +749,8 @@ function WaitsPageContent() {
       );
       coalesceTimerRef.current = window.setTimeout(() => {
         coalesceTimerRef.current = null;
+        const shouldRefreshOpened = pendingIncludeOpenedRef.current;
+        pendingIncludeOpenedRef.current = false;
         if (document.visibilityState === 'hidden') return;
         lastEventRefreshAtRef.current = Date.now();
         if (inFlightRefreshCountRef.current > 0) {
@@ -748,7 +758,7 @@ function WaitsPageContent() {
         } else {
           void fetchListRef.current({ background: true });
         }
-        if (selectionRef.current && includeOpened) {
+        if (selectionRef.current && shouldRefreshOpened) {
           void fetchOpenedRef.current(selectionRef.current);
         }
       }, delay);
@@ -944,6 +954,13 @@ function WaitsPageContent() {
     const currentGroup = openedWaitGroup(openedItem, openedKind);
     if (currentGroup === 'finished') return;
     if (openedKind === 'watch' && openedItem.lifecycle_state === 'running') return;
+    const isConsumedOneShotTask =
+      openedKind === 'task' &&
+      Boolean(openedItem.retired_at) &&
+      !openedItem.next_run_at &&
+      ((openedItem as HarnessTask).schedule_type === 'at' ||
+        (!(openedItem as HarnessTask).cron && Boolean((openedItem as HarnessTask).run_at)));
+    if (isConsumedOneShotTask) return;
     const isPaused =
       currentGroup === 'paused' ||
       (openedKind === 'task' && openedItem.enabled === false) ||

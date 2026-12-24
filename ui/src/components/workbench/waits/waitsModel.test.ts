@@ -436,6 +436,27 @@ describe('waitsModel opened item formatting', () => {
     expect(pausedWhileRunningTask.whenLines.join(' ')).toContain('运行中');
     expect(pausedWhileRunningTask.pauseAction).toBe('resume');
     expect(pausedWhileRunningTask.canRunNow).toBe(false);
+
+    // Consumed one-shot Task whose scheduled fire is currently executing (`enabled: false` + `retired_at` set):
+    // never offers 「继续」 (schedule is already used up), still shows 「运行中」, and allows manual 「现在跑一次」.
+    const consumedRunningOneShot = formatOpenedWait(
+      makeTask({
+        schedule_type: 'at',
+        cron: null,
+        run_at: localIso(2026, 12, 24, 14, 0),
+        next_run_at: null,
+        retired_at: localIso(2026, 12, 24, 14, 0),
+        enabled: false,
+        wait_group: 'waiting',
+        lifecycle_state: 'running',
+      }),
+      'task',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(consumedRunningOneShot.whenLines.join(' ')).toContain('运行中');
+    expect(consumedRunningOneShot.pauseAction).toBeNull();
+    expect(consumedRunningOneShot.canRunNow).toBe(true);
   });
 
   it('hides run-now on paused tasks and watches, but allows run-now on waiting and finished one-time tasks', () => {

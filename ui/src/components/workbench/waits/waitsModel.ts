@@ -1002,10 +1002,19 @@ export function formatOpenedWait(
   } = opts;
   const waitGroup = openedWaitGroup(item, kind);
   const isRunning = item.lifecycle_state === 'running';
+  // A one-time Task whose single scheduled fire is executing already has `enabled: false`
+  // and `retired_at` set; it is consumed (not paused), so 「继续」 must never be offered.
+  const isConsumedOneShotTask =
+    kind === 'task' &&
+    Boolean(item.retired_at) &&
+    !item.next_run_at &&
+    ((item as HarnessTask).schedule_type === 'at' ||
+      (!(item as HarnessTask).cron && Boolean((item as HarnessTask).run_at)));
   const isSchedulingPaused =
-    waitGroup === 'paused' ||
-    (kind === 'task' && waitGroup !== 'finished' && item.enabled === false) ||
-    (waitGroup === 'problem' && item.enabled === false);
+    !isConsumedOneShotTask &&
+    (waitGroup === 'paused' ||
+      (kind === 'task' && waitGroup !== 'finished' && item.enabled === false) ||
+      (waitGroup === 'problem' && item.enabled === false));
   const isPausedForDisplay = !isRunning && isSchedulingPaused;
   const isCommandTask = kind === 'task' && taskIsCommand(item);
   const name = definitionRowTitle(
@@ -1040,17 +1049,18 @@ export function formatOpenedWait(
   const recentRuns = runs.slice(0, 5).map((run) => formatRecentRun(run, t, now));
   const why = formatOpenedWhy(item, kind, waitGroup, t);
   // A wait that fired and is currently being worked on cannot be paused meaningfully.
+  // A consumed one-shot Task whose scheduled fire is executing also cannot be resumed.
   // A running cron Task whose schedule was paused (`enabled === false`) still shows
   // 「运行中」 while offering 「继续」 and hiding 「现在跑一次」 (409 task_paused).
   const pauseAction: 'pause' | 'resume' | null =
-    waitGroup === 'finished' || (kind === 'watch' && isRunning)
+    waitGroup === 'finished' || isConsumedOneShotTask || (kind === 'watch' && isRunning)
       ? null
       : isSchedulingPaused
         ? 'resume'
         : 'pause';
   const resumeBlocked = kind === 'task' && Boolean((item as HarnessTask).resume_blocked);
   // Run now is only on Tasks, and refused by the server (409 task_paused) while disabled.
-  // An ended one-time Task may still be run by hand.
+  // An ended/consumed one-time Task may still be run by hand.
   const canRunNow = kind === 'task' && !isSchedulingPaused;
   const more = formatOpenedMore(item, kind, rawOwner, agent, effortMenus, t);
 
