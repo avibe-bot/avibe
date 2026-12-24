@@ -20,7 +20,7 @@ from core.read_attribution import track_read_op
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage import quota_waits
-from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id
+from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id, is_partner_topic
 from storage.messages_service import normalize_transcript_text
 from core.services import who_digest
 
@@ -165,6 +165,8 @@ class WhoNotFound(ValueError):
 
 
 def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+    if is_partner_topic(session_id):
+        raise WhoNotFound(session_id)
     if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, can_read=True):
         raise WhoNotFound(f"No Session {session_id}.")
     if line is not None:
@@ -272,6 +274,11 @@ class Roster:
         self._hidden_bots = None
 
     def hidden(self, sid):
+        if is_partner_topic(sid):
+            from storage.project_access_service import can_read_partner_topic
+            from vibe.authorization import default_authorization_context
+
+            return not can_read_partner_topic(self.conn, default_authorization_context())
         # A retained Bot conversation is hidden, not an ordinary background lane.
         # Only Bot-namespace candidates outside the current catalog need this lookup.
         if not is_bot_session_id(sid) or sid in self.bots:
@@ -1244,7 +1251,7 @@ class Roster:
         activity = {
             r["id"]: r["last_active_at"]
             for r in self.query(
-                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND last_active_at>=? "
+                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
                 "ORDER BY last_active_at DESC LIMIT ?",
                 cutoff,
                 COUNT_WINDOW + 1,
@@ -1292,6 +1299,14 @@ class Roster:
 
     def _snapshot(self, *, session_id, handle, all_rows):
         if session_id is not None:
+            if is_partner_topic(session_id):
+                from storage.workbench_sessions_service import get_active_session
+
+                try:
+                    topic = get_active_session(self.conn, session_id)
+                except (LookupError, PermissionError):
+                    raise WhoNotFound(session_id) from None
+                return {"session": dict(self.detail(session_id), partner=topic["partner"])}
             return {"session": self.detail(session_id)}
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
@@ -1448,7 +1463,7 @@ class Roster:
         if self.caller and caller:
             if caller["project_id"]:
                 for r in self.query(
-                    "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' "
+                    "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' AND visibility!='topic' "
                     "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
                     caller["project_id"],
                     _stamp(self.now - timedelta(hours=1)),

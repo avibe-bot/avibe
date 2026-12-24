@@ -1099,6 +1099,9 @@ def insert_turn(
     dispatch_text: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    from storage.agent_session_rows import require_runnable_session
+
+    require_runnable_session(session_id)
     timestamp = now or turn_now_iso()
     has_started = state in {"starting", "active"}
     resolved_attempt_id = start_attempt_id or new_attempt_id() if has_started else None
@@ -1168,6 +1171,9 @@ def insert_delivery(
 ) -> dict[str, Any]:
     from core import device_channel_release
 
+    from storage.agent_session_rows import require_runnable_session
+
+    require_runnable_session(session_id)
     # Waiting custody needs subsecond order even if the browser routes did
     # not start. Keep the released timestamp shape for unrelated submissions.
     from storage.browser_handover_receipts import parked_wait_exists
