@@ -54,7 +54,6 @@ def test_notice_before_terminal_is_projected_after_commit_and_plain_after_stop(m
     clock = Mock(wraps=datetime)
     monkeypatch.setattr("storage.quota_notices.datetime", clock)
     clock.now.return_value = boundary - timedelta(microseconds=1)
-    reset = boundary.astimezone()
     instant = "2033-07-07T03:05:00Z"
     _cut(gate, turn, notice_language=language, reset_at=instant if trusted else None,
          stream_started=True, model_output_possible=True)
@@ -64,23 +63,32 @@ def test_notice_before_terminal_is_projected_after_commit_and_plain_after_stop(m
         owner = quota.pending(conn, SID)
         stored = conn.execute(select(messages.c.content_text, messages.c.content_json).where(messages.c.id == original["id"])).one()
         assert stored.content_text == "original failure" and "quota_continuation" not in json.loads(stored.content_json)
+        assert "quota_notice" not in json.loads(stored.content_json)
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn, "source": "Fixture", "since": quota.cuts(owner)[-1]["at"]}
+    notice_field = {"source": "Fixture", "waiting": True}
     if trusted:
         field["reset_at"] = instant
+        notice_field["reset_at"] = instant
     assert live["content"]["quota_continuation"] == field
+    assert live["content"]["quota_notice"] == notice_field
     key = "modelHub.recovery.quota_continue" + ("_reset" if trusted else "")
-    expected = t(key, language, source="Fixture", month=reset.month if language == "zh" else reset.strftime("%b"),
-                 day=reset.day, time=reset.strftime("%H:%M"))
+    duration = t("modelHub.recovery.quota_duration_few_minutes", language)
+    expected = t(key, language, source="Fixture", duration=duration)
+    untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
     assert live["text"] == live["content"]["text"] == expected and expected != key
     if trusted:
         with other.connect() as conn:
-            assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
+            # Inbox preview and Find stay without a time even while reset_at is future.
+            assert messages_service.get_inbox_session(conn, SID)["preview_text"] == untimed
+            assert messages_service.find_in_session(conn, session_id=SID, query=untimed)["total"] == 1
+            assert messages_service.find_in_session(conn, session_id=SID, query=duration)["total"] == 0
         field.pop("reset_at")
-        untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
+        notice_field.pop("reset_at")
         for now in (boundary, boundary + timedelta(hours=1)):
             clock.now.return_value = now
             current = _read(other, original)
             assert current["content"]["quota_continuation"] == field
+            assert current["content"]["quota_notice"] == notice_field
             assert current["text"] == current["content"]["text"] == untimed
             with other.connect() as conn:
                 assert messages_service.get_inbox_session(conn, SID)["preview_text"] == untimed
@@ -90,6 +98,7 @@ def test_notice_before_terminal_is_projected_after_commit_and_plain_after_stop(m
     plain = t("modelHub.recovery.quota", language, source="Fixture")
     assert updates[-1]["text"] == updates[-1]["content"]["text"] == plain != original["text"]
     assert "quota_continuation" not in updates[-1]["content"]
+    assert updates[-1]["content"]["quota_notice"] == {"source": "Fixture", "waiting": False}
 
 
 def test_elapsed_reset_with_real_clock_keeps_the_pending_notice_and_preview(managers, updates):
@@ -305,3 +314,114 @@ def test_only_the_linked_failure_is_projected_and_lookups_are_by_turn(managers, 
     assert "quota_continuation" not in _read(engine, unrelated)["content"]
     assert _read(engine, unrelated)["text"] == "original failure"
     assert plans and all("SEARCH messages USING INDEX ix_messages_turn_id" in plan for plan in plans), plans
+
+
+@pytest.mark.parametrize("delta,zh_dur,en_dur", [
+    (timedelta(minutes=4), "几分钟后", "in a few minutes"),
+    (timedelta(minutes=20), "约 20 分钟后", "in about 20 minutes"),
+    (timedelta(minutes=59), "约 1 小时后", "in about an hour"),
+    (timedelta(hours=1), "约 1 小时后", "in about an hour"),
+    (timedelta(hours=1, minutes=10), "约 2 小时后", "in about 2 hours"),
+    (timedelta(hours=23, minutes=30), "约 1 天后", "in about a day"),
+    (timedelta(days=1), "约 1 天后", "in about a day"),
+    (timedelta(days=3), "约 3 天后", "in about 3 days"),
+])
+def test_relative_reset_duration_rounds_up_in_both_languages_and_utc_server(monkeypatch, delta, zh_dur, en_dur):
+    """Push and room sentences always report rounded-up relative duration, never server clock time."""
+    import time as time_mod
+
+    from core.handlers.model_hub.provenance import (
+        QuotaNotice,
+        TurnOutcomeProjectionInput,
+        render_turn_outcome_copy,
+    )
+    from storage import quota_notices
+
+    now = datetime(2026, 12, 25, 2, 0, tzinfo=timezone.utc)
+    reset_at = now + delta
+    projection = TurnOutcomeProjectionInput(
+        outcome="exhausted",
+        discriminator="final_supply_state",
+        quota_notice=QuotaNotice(source="Claude", reset_at=reset_at),
+    )
+    # Run under UTC server timezone to verify no clock time leaks in either surface.
+    monkeypatch.setenv("TZ", "UTC")
+    if hasattr(time_mod, "tzset"):
+        time_mod.tzset()
+    try:
+        assert render_turn_outcome_copy(projection, "zh", now=now) == f"Claude 额度已用完，{zh_dur}恢复。"
+        assert render_turn_outcome_copy(projection, "en", now=now) == f"Claude quota used up. Back {en_dur}."
+        assert quota_notices.waiting_text({"source_label": "Claude", "notice_language": "zh"}, reset_at, now=now) == (
+            f"Claude 额度已用完，{zh_dur}恢复，届时自动继续。"
+        )
+        assert quota_notices.waiting_text({"source_label": "Claude", "notice_language": "en"}, reset_at, now=now) == (
+            f"Claude quota used up. Back {en_dur}; this Session continues by itself then."
+        )
+    finally:
+        monkeypatch.undo()
+        if hasattr(time_mod, "tzset"):
+            time_mod.tzset()
+
+
+def test_past_or_missing_reset_and_plain_quota_notice_fields_for_page(managers, updates, monkeypatch):
+    """Plain quota notices expose future reset_at for the page while keeping Inbox preview and Find timeless."""
+    from core.handlers.model_hub.provenance import (
+        QuotaNotice,
+        TurnOutcomeProjectionInput,
+        render_turn_outcome_copy,
+    )
+
+    now = datetime(2026, 12, 25, 2, 0, tzinfo=timezone.utc)
+    for bad_reset in (None, now, now - timedelta(minutes=5)):
+        proj = TurnOutcomeProjectionInput(
+            outcome="exhausted",
+            discriminator="final_supply_state",
+            quota_notice=QuotaNotice(source="Claude", reset_at=bad_reset),
+        )
+        assert render_turn_outcome_copy(proj, "zh", now=now) == "Claude 额度已用完。"
+        assert render_turn_outcome_copy(proj, "en", now=now) == "Claude quota used up."
+
+    gate, _, engine, other, _ = managers
+    boundary = datetime(2033, 7, 7, 3, 5, tzinfo=timezone.utc)
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr("storage.quota_notices.datetime", clock)
+    clock.now.return_value = boundary - timedelta(hours=1, minutes=10)
+    instant = "2033-07-07T03:05:00Z"
+
+    # Canceled wait while reset_at is still future: plain line carries reset_at for the page; preview/find stay untimed.
+    turn, _ = asyncio.run(_activate(gate))
+    original = _notice(engine, turn)
+    _cut(gate, turn, notice_language="zh", reset_at=instant, stream_started=True, model_output_possible=True)
+    assert asyncio.run(gate.cancel(SID))["ok"]
+    canceled = _read(other, original)
+    assert canceled["text"] == "Fixture 额度已用完。"
+    assert "quota_continuation" not in canceled["content"]
+    assert canceled["content"]["quota_notice"] == {"source": "Fixture", "waiting": False, "reset_at": instant}
+    with other.connect() as conn:
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == "Fixture 额度已用完。"
+        assert messages_service.find_in_session(conn, session_id=SID, query="Fixture 额度已用完。")["total"] == 1
+
+    # Non-wait plain quota failure (metadata from emit_backend_failure, stored relative text for push):
+    with engine.begin() as conn:
+        plain_row = messages_service.append(
+            conn, session_id=SID, scope_id=None, platform="avibe", author="agent", source="agent",
+            message_type="notify", text="Team 额度已用完，约 2 小时后恢复。",
+            metadata={
+                "event": "backend_failure",
+                "failure_id": "turn:no-wait",
+                "quota_notice": {"source": "Team", "language": "zh", "reset_at": instant},
+            },
+        )
+    assert plain_row["text"] == "Team 额度已用完。"
+    assert plain_row["content"]["quota_notice"] == {"source": "Team", "waiting": False, "reset_at": instant}
+    assert "quota_notice" not in plain_row["metadata"]
+    with other.connect() as conn:
+        stored_text = conn.execute(select(messages.c.content_text).where(messages.c.id == plain_row["id"])).scalar_one()
+        assert stored_text == "Team 额度已用完，约 2 小时后恢复。"
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == "Team 额度已用完。"
+        assert messages_service.find_in_session(conn, session_id=SID, query="2 小时")["total"] == 0
+        assert messages_service.find_in_session(conn, session_id=SID, query="Team 额度已用完。")["total"] == 1
+    # Once reset_at passes, page field drops reset_at too.
+    clock.now.return_value = boundary
+    expired = _read(other, plain_row)
+    assert expired["content"]["quota_notice"] == {"source": "Team", "waiting": False}

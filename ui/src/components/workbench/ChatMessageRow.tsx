@@ -18,6 +18,7 @@ import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../l
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
 import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
+import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
 import { resultFooterParts } from '../../lib/resultFooter';
 import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
 import { AnnotationMessage } from './AnnotationMessage';
@@ -382,7 +383,7 @@ const MessageRowInner = memo(function MessageRowInner({
   followingTailRef,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
@@ -683,6 +684,7 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
+    const notifyBody = formatQuotaNoticeBody(message, t, i18n.language) ?? resultPresentation.body;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -694,11 +696,11 @@ const MessageRowInner = memo(function MessageRowInner({
                 {vaultStatusKey && (
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
-                {resultPresentation.body && (
+                {notifyBody && (
                   <span className="font-normal text-gold-ink/80">
                     {' · '}
                     {findQuery
-                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                      ? splitTextForFind(notifyBody, findQuery, findActiveOccurrence).map((part, idx) =>
                           part.kind === 'plain' ? (
                             <Fragment key={idx}>{part.text}</Fragment>
                           ) : (
@@ -715,7 +717,7 @@ const MessageRowInner = memo(function MessageRowInner({
                             </mark>
                           ),
                         )
-                      : resultPresentation.body}
+                      : notifyBody}
                   </span>
                 )}
               </span>

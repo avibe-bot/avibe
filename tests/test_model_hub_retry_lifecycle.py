@@ -763,10 +763,10 @@ def test_failure_persistence_error_keeps_temporary_admission_and_original_termin
 
 @pytest.mark.parametrize("code,detail,expected,expected_zh", [
     ("rate_limit_error", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h46m40s.",
-     "Team quota used up. Expected back Dec 18, 00:05.", "Team 额度已用完，预计 12 月 18 日 00:05 恢复。"),
+     "Team quota used up. Back in about 3 days.", "Team 额度已用完，约 3 天后恢复。"),
     ("rate_limit_error", "Individual quota reached. Resets in 59h99m40s.", "Team quota used up.", "Team 额度已用完。"),
-    ("usage_limit_reached", "private provider text", "Team quota used up. Expected back Dec 15, 13:18.",
-     "Team 额度已用完，预计 12 月 15 日 13:18 恢复。"),
+    ("usage_limit_reached", "private provider text", "Team quota used up. Back in about an hour.",
+     "Team 额度已用完，约 1 小时后恢复。"),
     ("insufficient_quota", "private provider text", "Team quota used up.", "Team 额度已用完。"),
     ("rate_limit_error", "Too many requests. Resets in 59h46m40s.", RECOVERY_EXHAUSTED_MESSAGE, None),
 ])
@@ -801,8 +801,8 @@ async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, mon
                     assert ending["message"] == expected
                 if expected_zh:
                     projection = gateway.correlation.terminal_projection("turn_lifecycle", backend="codex")
-                    assert render_turn_outcome_copy(projection, "zh") == expected_zh
-                    assert render_turn_outcome_copy(projection, "en") == expected
+                    assert render_turn_outcome_copy(projection, "zh", now=service.now()) == expected_zh
+                    assert render_turn_outcome_copy(projection, "en", now=service.now()) == expected
             clock.advance(10)
     assert len(calls) == 1 and clock.delays == []
     state = service.store.load().sources[0].state_for("shared-model")

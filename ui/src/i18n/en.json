@@ -7213,6 +7213,12 @@
       "cancel": "Don't continue",
       "cancelFailed": "Couldn't cancel. You can try again."
     },
+    "quotaNotice": {
+      "plain": "{{source}} quota used up.",
+      "plainReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}.",
+      "waiting": "{{source}} quota used up. This Session continues by itself when it is back.",
+      "waitingReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}; this Session continues by itself then."
+    },
     "collapse": "Collapse",
     "harnessGroup": {
       "count": "{{count}} Harness messages",

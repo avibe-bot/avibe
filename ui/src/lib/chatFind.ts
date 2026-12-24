@@ -487,6 +487,7 @@ const renderedBlocksCache = new WeakMap<WorkbenchMessage, { key: string; blocks:
 function visibleTranscriptBlocks(
   message: WorkbenchMessage,
   showHarnessMessages: boolean,
+  resolveNotifyBody?: (message: WorkbenchMessage) => string | null,
 ): string[] {
   const row = chatRowKind(message);
   if (row.kind === 'harness' && (!showHarnessMessages || isRetryInput(message))) return [];
@@ -494,10 +495,13 @@ function visibleTranscriptBlocks(
   if (row.kind === 'notify' && message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return [];
   }
+  if (row.kind === 'notify') {
+    const body = resolveNotifyBody?.(message) ?? resultFooterParts(message).body;
+    return body ? [body] : [];
+  }
   const footerParts = resultFooterParts(message);
   const body = footerParts.body;
   if (!body) return [];
-  if (row.kind === 'notify') return [body];
 
   const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
   const cached = renderedBlocksCache.get(message);
@@ -591,17 +595,23 @@ export function buildLocalFindMatches(
   messages: readonly WorkbenchMessage[],
   query: string,
   showHarnessMessages: boolean,
+  resolveNotifyBody?: (message: WorkbenchMessage) => string | null,
 ): FindMessageMatch[] {
   if (!query.trim()) return [];
   const lowerQuery = query.toLowerCase();
   const matches: FindMessageMatch[] = [];
   for (const message of messages) {
-    const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
-    const cached = renderedBlocksCache.get(message);
-    if (!cached || cached.key !== cacheKey) {
-      if (!canRawTextMatchQuery(message.text, lowerQuery)) continue;
+    const notifyOverride = resolveNotifyBody?.(message);
+    if (notifyOverride !== undefined && notifyOverride !== null) {
+      if (!canRawTextMatchQuery(notifyOverride, lowerQuery)) continue;
+    } else {
+      const cacheKey = `${showHarnessMessages ? 1 : 0}:${message.text}`;
+      const cached = renderedBlocksCache.get(message);
+      if (!cached || cached.key !== cacheKey) {
+        if (!canRawTextMatchQuery(message.text, lowerQuery)) continue;
+      }
     }
-    const blocks = visibleTranscriptBlocks(message, showHarnessMessages);
+    const blocks = visibleTranscriptBlocks(message, showHarnessMessages, resolveNotifyBody);
     let count = 0;
     for (const block of blocks) {
       count += countSubstringMatches(block, lowerQuery);

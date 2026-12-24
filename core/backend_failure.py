@@ -242,8 +242,10 @@ def _model_hub_failure(
         projection = project(turn_id.strip(), backend=backend)
         if not isinstance(projection, TurnOutcomeProjectionInput):
             continue
+        now_fn = getattr(gateway, "_now", None)
+        now = now_fn() if callable(now_fn) else None
         return (
-            render_turn_outcome_copy(projection, _controller_language(controller)),
+            render_turn_outcome_copy(projection, _controller_language(controller), now=now),
             projection.local_error_detail,
             projection,
         )
@@ -496,6 +498,23 @@ async def emit_backend_failure(
         terminal = replace(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
         )
+    if (
+        hub_failure is not None
+        and hub_failure[0] is not None
+        and hub_failure[2].quota_notice is not None
+        and not getattr(controller, "shutdown_requested", False)
+        and resolve_context_platform(
+            routed_delivery_context(context), fallback_platform=getattr(controller, "primary_platform", None),
+        ) == "avibe"
+    ):
+        quota_notice = hub_failure[2].quota_notice
+        quota_meta: dict[str, Any] = {
+            "source": quota_notice.source,
+            "language": _controller_language(controller),
+        }
+        if quota_notice.reset_at is not None:
+            quota_meta["reset_at"] = quota_notice.reset_at.isoformat()
+        terminal = replace(terminal, metadata={**terminal.metadata, "quota_notice": quota_meta})
 
     dispatcher_start = not notify_conversation and _dispatcher_owns_failed_start(context, request)
     dispatcher_owned = dispatcher_start or (not notify_conversation and await dispatcher_owns_failure(context, request))
