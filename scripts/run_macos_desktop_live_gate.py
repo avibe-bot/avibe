@@ -113,6 +113,24 @@ def _local_request(method: str, path: str, payload: dict[str, Any] | None = None
         conn.close()
 
 
+def _classify_case_cmd(cmd: str, app_bins: set[str]) -> tuple[str, str | None]:
+    m = re.search(r"trees\.noindex/([^/\s]+)/([^/\s]+)", cmd)
+    role = (
+        "desktop_app" if (any(b in cmd for b in app_bins) and "WebKit" not in cmd)
+        else "runtime_ui" if (m and "vibe.ui_server" in cmd and "run_ui_server" in cmd)
+        else "runtime_service" if (m and ("service_main.py" in cmd or re.search(r"(?:^|\s|/)main\.py(?:\s|$)", cmd)))
+        else "other"
+    )
+    return role, (f"{m.group(1)}/{m.group(2)}" if m else None)
+
+
+def _sanitize_case_text(text: str, case_root: Path, limit: int = 240) -> str:
+    out = text
+    for root in sorted({str(case_root.resolve()), str(case_root)}, key=len, reverse=True):
+        out = out.replace(root, "<case_root>")
+    return out[:limit]
+
+
 def _ps_case(case_root: Path) -> list[dict[str, Any]]:
     roots = {str(case_root), str(case_root.resolve())}
     app_bins = {f"{r}/Applications/Avibe.app/Contents/MacOS/avibe-desktop" for r in roots}
@@ -125,15 +143,217 @@ def _ps_case(case_root: Path) -> list[dict[str, Any]]:
         pid, cmd = int(parts[0]), parts[3]
         if pid == os.getpid() or not any(r in cmd for r in roots):
             continue
-        m = re.search(r"trees\.noindex/([^/\s]+)/([^/\s]+)", cmd)
-        role = (
-            "desktop_app" if (any(b in cmd for b in app_bins) and "WebKit" not in cmd)
-            else "runtime_ui" if (m and "vibe.ui_server" in cmd and "run_ui_server" in cmd)
-            else "runtime_service" if (m and ("service_main.py" in cmd or re.search(r"(?:^|\s|/)main\.py(?:\s|$)", cmd)))
-            else "other"
-        )
-        rows.append({"pid": pid, "role": role, "runtime_slot": f"{m.group(1)}/{m.group(2)}" if m else None})
+        role, slot = _classify_case_cmd(cmd, app_bins)
+        rows.append({"pid": pid, "role": role, "runtime_slot": slot})
     return rows
+
+
+def _ps_diag(case_root: Path) -> list[dict[str, Any]]:
+    roots = {str(case_root), str(case_root.resolve())}
+    app_bins = {f"{r}/Applications/Avibe.app/Contents/MacOS/avibe-desktop" for r in roots}
+    try:
+        cp = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,pgid=,etime=,lstart=,command="],
+            env={**os.environ, "LC_ALL": "C"},
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = cp.stdout.decode("utf-8", errors="replace") if cp.returncode == 0 else ""
+    rows: list[dict[str, Any]] = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 9)
+        if len(parts) < 10 or not all(p.isdigit() for p in parts[:3]):
+            continue
+        pid, ppid, etime, lstart, cmd = int(parts[0]), int(parts[1]), parts[3], " ".join(parts[4:9]), parts[9]
+        if pid == os.getpid() or not any(r in cmd for r in roots):
+            continue
+        role, slot = _classify_case_cmd(cmd, app_bins)
+        rows.append({
+            "pid": pid,
+            "ppid": ppid,
+            "etime": etime,
+            "lstart": lstart,
+            "role": role,
+            "runtime_slot": slot,
+            "command": _sanitize_case_text(cmd, case_root, 240),
+        })
+    return rows
+
+
+def _bootstrap_log_tail(home: Path, case_root: Path, max_lines: int = 40) -> list[str]:
+    log_path = home / BOOTSTRAP_LOG_REL
+    if not log_path.is_file():
+        return []
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [_sanitize_case_text(line, case_root, 300) for line in lines[-max_lines:]]
+
+
+def _read_quarantine_xattr(path: Path) -> str | None:
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        cp = subprocess.run(["/usr/bin/xattr", "-p", "com.apple.quarantine", str(path)], capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if cp.returncode != 0:
+        return None
+    return cp.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _sample_pid_head(pid: int, max_lines: int = 40) -> str | None:
+    try:
+        cp = subprocess.run(["/usr/bin/sample", str(pid), "1", "1"], capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"sample_error:{type(exc).__name__}"
+    if cp.returncode != 0:
+        err = cp.stderr.decode("utf-8", errors="replace").strip()
+        return f"sample_rc={cp.returncode}:{err[:200]}"
+    lines = cp.stdout.decode("utf-8", errors="replace").splitlines()
+    start = next((idx for idx, line in enumerate(lines) if line.startswith("Call graph:")), 0)
+    return "\n".join(lines[start : start + max_lines])[:2400]
+
+
+def _rollback_timeout_diag(sub_root: Path, app_dest: Path, home: Path) -> dict[str, Any]:
+    details = _ps_diag(sub_root)
+    app_pids = [r["pid"] for r in details if r["role"] == "desktop_app"][:2]
+    return {
+        "process_details": details,
+        "bootstrap_log_tail": _bootstrap_log_tail(home, sub_root, 40),
+        "windows": _window_snapshot(),
+        "app_quarantine": _read_quarantine_xattr(app_dest),
+        "backup_quarantine": _read_quarantine_xattr(app_dest.parent / ROLLBACK_BACKUP_NAME),
+        "desktop_samples": {str(pid): _sample_pid_head(pid) for pid in app_pids},
+    }
+
+
+def _wait_pid_exit(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not base.pid_alive(pid):
+            return True
+        time.sleep(0.25)
+    return not base.pid_alive(pid)
+
+
+def _probe_open_once(app_dest: Path, desktop_env: dict[str, str], timeout: float = 10.0) -> dict[str, Any]:
+    proc = subprocess.Popen(
+        ["/usr/bin/open", "-n", "-g", str(app_dest)],
+        env=desktop_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        _, stderr = proc.communicate(timeout=timeout)
+        return {"result": "ok" if proc.returncode == 0 else f"rc={proc.returncode}", "stderr": stderr.decode("utf-8", errors="replace").strip()[:200]}
+    except subprocess.TimeoutExpired:
+        win = _window_snapshot()
+        proc.kill()
+        try:
+            proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return {"result": "timeout", "windows_during_open": win}
+
+
+def _probe_manual_recovery_after_hang(
+    orig: dict[str, Any],
+    sub_root: Path,
+    home: Path,
+    avibe_home: Path,
+    desktop_env: dict[str, str],
+    sentinel: dict[str, str],
+    owned_pids: set[int],
+    process_details: list[dict[str, Any]],
+) -> dict[str, Any]:
+    probe: dict[str, Any] = {}
+    try:
+        hung_apps = [r["pid"] for r in process_details if r["role"] == "desktop_app"]
+        hung_app_set = set(hung_apps)
+        child_others = [r["pid"] for r in process_details if r["role"] == "other" and r["runtime_slot"] is None and r["ppid"] in hung_app_set]
+        probe["hung_app_pids"] = hung_apps
+        probe["child_other_pids"] = child_others
+        if not hung_apps:
+            return probe
+        hung_pid = hung_apps[0]
+        try:
+            probe["normal_quit_trigger"] = _osascript(_QUIT_TRIGGER_OSA, str(hung_pid), step="hang_normal_quit")
+        except GateError as err:
+            probe["normal_quit_trigger"] = f"error:{err.code}"
+        if not _wait_pid_exit(hung_pid, 2.0):
+            try:
+                probe["normal_quit_dialog"] = _osascript(_QUIT_CLICK_OSA, str(hung_pid), "Keep Runtime running", step="hang_normal_quit_click")
+            except GateError as err:
+                probe["normal_quit_dialog"] = f"error:{err.code}"
+        probe["normal_quit_exited"] = _wait_pid_exit(hung_pid, 6.0)
+        if not probe["normal_quit_exited"]:
+            _kill_quiet(hung_pid, 15)
+            probe["sigterm_exited"] = _wait_pid_exit(hung_pid, 5.0)
+        if base.pid_alive(hung_pid):
+            _kill_quiet(hung_pid, 9)
+            probe["sigkill_exited"] = _wait_pid_exit(hung_pid, 5.0)
+        if base.pid_alive(hung_pid):
+            probe["hung_pid_survived_sigkill"] = True
+            probe["reopen_rc17_ok"] = False
+            return probe
+        for extra_pid in hung_apps[1:]:
+            _kill_quiet(extra_pid, 9)
+            _wait_pid_exit(extra_pid, 3.0)
+        time.sleep(1.0)
+        still_other = [pid for pid in child_others if base.pid_alive(pid)]
+        probe["child_other_still_alive_after_app_kill"] = still_other
+        for cpid in still_other:
+            _kill_quiet(cpid, 9)
+            _wait_pid_exit(cpid, 2.0)
+
+        app_dest = orig["app"]
+        probe["open_untouched"] = _probe_open_once(app_dest, desktop_env, timeout=10.0)
+        open_spawned: list[int] = []
+        if probe["open_untouched"]["result"] == "ok":
+            open_wait = time.monotonic() + 5.0
+            while time.monotonic() < open_wait and not open_spawned:
+                open_spawned = [r["pid"] for r in _ps_case(sub_root) if r["role"] == "desktop_app"]
+                if not open_spawned:
+                    time.sleep(0.5)
+        else:
+            open_spawned = [r["pid"] for r in _ps_case(sub_root) if r["role"] == "desktop_app"]
+        for spid in open_spawned:
+            owned_pids.add(spid)
+
+        if open_spawned:
+            rec_pid = open_spawned[0]
+            deadline = time.monotonic() + 90.0
+            while time.monotonic() < deadline:
+                st, ready = rc8._probe_ready_status(timeout=2.0)
+                ver = intel_smoke.local_json("/api/version")
+                if st == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == orig["runtime_id"] and intel_smoke.local_json("/health").get("status") == "ok" and ver.get("managed_by") == "desktop" and ver.get("current") == orig["spec"].package_version:
+                    break
+                time.sleep(1.0)
+            else:
+                raise GateError("manual_recovery_open_ready_timeout", "product_failure")
+            if sum(1 for n in rc8._wait_for_workbench_ax(rec_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
+                raise GateError("manual_recovery_workbench_not_hydrated", "product_failure")
+            probe["reopen_method"] = "open"
+        else:
+            rec_proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, "_manual_recovery")
+            rec_pid = rec_proc.pid
+            probe["reopen_method"] = "direct_binary"
+        ps_rec = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], rec_pid)
+        owned_pids.update((ps_rec["app"], ps_rec["service"], ps_rec["ui"]))
+        probe["cleanup_after_reopen"] = assert_rollback_cleanup(app_dest, home, expect_rolled_back=True)
+        probe["sentinel_preserved"] = _verify_sentinel(avibe_home, sentinel)
+        probe["service_running"] = True
+        probe["reopen_rc17_ok"] = True
+    except Exception as exc:
+        probe["reopen_rc17_ok"] = False
+        probe["probe_error"] = f"{type(exc).__name__}:{str(exc)[:300]}"
+    return probe
 
 
 def evaluate_single_runtime(rows: list[dict[str, Any]], expected_slot_prefix: str, expected_app_pid: int | None = None) -> dict[str, Any]:
@@ -715,7 +935,22 @@ def _run_rollback_way_back_row(
                     break
             time.sleep(0.15 if kill_target_service else 1.5)
         else:
-            raise GateError(f"{row_name}_did_not_roll_back", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "target_app_pids": sorted(target_app_pids), "killed_target_services": sorted(killed_target_services), "processes": _ps_case(sub_root)})
+            bundle_ver_fail = _bundle_short_version(app_dest)
+            rec_fail = _read_json(home / UPDATE_ROLLBACK_REL)
+            diag = _rollback_timeout_diag(sub_root, app_dest, home)
+            detail: dict[str, Any] = {
+                "bundle_version": bundle_ver_fail,
+                "record": rec_fail,
+                "target_app_pids": sorted(target_app_pids),
+                "killed_target_services": sorted(killed_target_services),
+                "processes": _ps_case(sub_root),
+                **diag,
+            }
+            if kill_target_service and bundle_ver_fail == prev_spec.desktop_version and isinstance(rec_fail, dict) and rec_fail.get("state") == "rolled_back":
+                detail["manual_recovery_probe"] = _probe_manual_recovery_after_hang(
+                    orig, sub_root, home, avibe_home, desktop_env, sentinel, owned_pids, diag["process_details"]
+                )
+            raise GateError(f"{row_name}_did_not_roll_back", "product_failure", detail)
         if not saw_target_bundle or not target_app_pids:
             raise GateError(f"{row_name}_target_bundle_never_observed", "product_failure", {"saw_target_bundle": saw_target_bundle, "target_app_pids": sorted(target_app_pids)})
         if kill_target_service and len(killed_target_services) < 2:
@@ -964,7 +1199,8 @@ def _run_rollback_quit_during_wait_row(
                     break
             time.sleep(1.5)
         else:
-            raise GateError("quit_wait_next_start_did_not_roll_back", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "target_app_pids": sorted(target_app_pids), "processes": _ps_case(sub_root)})
+            diag = _rollback_timeout_diag(sub_root, app_dest, home)
+            raise GateError("quit_wait_next_start_did_not_roll_back", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "target_app_pids": sorted(target_app_pids), "processes": _ps_case(sub_root), **diag})
         intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
         restored_sha = base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop")
         if restored_sha != orig["binary_sha256"]:

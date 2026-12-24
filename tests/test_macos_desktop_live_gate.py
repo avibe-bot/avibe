@@ -303,3 +303,119 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
     assert verdict["result"]["rows"]["way_back_complete"]["error_code"] == "row1_boom"
     assert verdict["result"]["rows"]["refused_port_occupied"]["error_code"] == "RuntimeError"
     assert verdict["result"]["rows"]["quit_during_30s_wait"]["status"] == "pass"
+
+
+def test_rollback_timeout_diagnostics_parse_ps_log_tail_and_quarantine(tmp_path: Path) -> None:
+    sub_root = tmp_path / "row-launched-stop"
+    app_dest = sub_root / "Applications/Avibe.app"
+    app_dest.mkdir(parents=True)
+    home = sub_root / "h"
+    log_path = home / gate.BOOTSTRAP_LOG_REL
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text("\n".join(f"line-{i} {sub_root}/Applications/Avibe.app" for i in range(60)) + "\n", encoding="utf-8")
+
+    ps_stdout = (
+        f"13645 1 13645 05:10 Fri Dec 25 06:34:20 2026 {sub_root}/Applications/Avibe.app/Contents/MacOS/avibe-desktop\n"
+        f"15503 13645 13645 04:40 Fri Dec 25 06:35:03 2026 /usr/bin/open -n -g {sub_root}/Applications/Avibe.app --args\n"
+        f"99999 1 99999 00:01 Fri Dec 25 06:35:04 2026 /usr/bin/unrelated\n"
+    ).encode("utf-8")
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, ps_stdout, b"")
+        if cmd[0] == "/usr/bin/xattr":
+            return subprocess.CompletedProcess(cmd, 0, b"0081;694c8a10;Safari;\n", b"")
+        if cmd[0] == "/usr/bin/sample":
+            return subprocess.CompletedProcess(cmd, 0, b"Header\nCall graph:\n  1000 main\n", b"")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    with (
+        mock.patch.object(gate.subprocess, "run", side_effect=fake_run),
+        mock.patch.object(gate, "_window_snapshot", return_value="CoreServicesUIAgent(500):[Avibe];"),
+    ):
+        diag = gate._rollback_timeout_diag(sub_root, app_dest, home)
+
+    assert len(diag["process_details"]) == 2
+    app_row, open_row = diag["process_details"]
+    assert app_row == {
+        "pid": 13645,
+        "ppid": 1,
+        "etime": "05:10",
+        "lstart": "Fri Dec 25 06:34:20 2026",
+        "role": "desktop_app",
+        "runtime_slot": None,
+        "command": "<case_root>/Applications/Avibe.app/Contents/MacOS/avibe-desktop",
+    }
+    assert open_row["pid"] == 15503
+    assert open_row["ppid"] == 13645
+    assert open_row["role"] == "other"
+    assert open_row["runtime_slot"] is None
+    assert open_row["command"] == "/usr/bin/open -n -g <case_root>/Applications/Avibe.app --args"
+    assert len(diag["bootstrap_log_tail"]) == 40
+    assert diag["bootstrap_log_tail"][0] == "line-20 <case_root>/Applications/Avibe.app"
+    assert diag["bootstrap_log_tail"][-1] == "line-59 <case_root>/Applications/Avibe.app"
+    assert diag["windows"] == "CoreServicesUIAgent(500):[Avibe];"
+    assert diag["app_quarantine"] == "0081;694c8a10;Safari;"
+    assert diag["backup_quarantine"] is None
+    assert diag["desktop_samples"]["13645"] == "Call graph:\n  1000 main"
+
+
+def test_probe_manual_recovery_after_hang_records_normal_forced_quit_and_reopen(tmp_path: Path) -> None:
+    sub_root = tmp_path / "row"
+    app_dest = sub_root / "Applications/Avibe.app"
+    app_dest.mkdir(parents=True)
+    home = sub_root / "h"
+    avibe_home = home / ".avibe"
+    orig = {"app": app_dest, "binary": app_dest / "Contents/MacOS/avibe-desktop", "slot_prefix": "3.2.15rc17/abc", "runtime_id": "abc", "spec": gate.parse_release_tag("gh-v3.2.15rc17")}
+    details = [
+        {"pid": 13645, "ppid": 1, "role": "desktop_app", "runtime_slot": None},
+        {"pid": 15503, "ppid": 13645, "role": "other", "runtime_slot": None},
+    ]
+    alive = {13645, 15503}
+    killed: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        if sig == 9:
+            alive.discard(pid)
+
+    rec_proc = mock.Mock(pid=20001)
+    owned: set[int] = set()
+    with (
+        mock.patch.object(gate, "_osascript", return_value="keystroke_cmd_q"),
+        mock.patch.object(gate, "_kill_quiet", side_effect=fake_kill),
+        mock.patch.object(gate.base, "pid_alive", side_effect=lambda p: p in alive),
+        mock.patch.object(gate, "_wait_pid_exit", side_effect=lambda p, _t: p not in alive),
+        mock.patch.object(gate.time, "sleep"),
+        mock.patch.object(gate, "_probe_open_once", return_value={"result": "timeout", "windows_during_open": "CoreServicesUIAgent"}),
+        mock.patch.object(gate, "_ps_case", side_effect=[[], [{"pid": 20001, "role": "desktop_app", "runtime_slot": None}, {"pid": 20002, "role": "runtime_service", "runtime_slot": "3.2.15rc17/abc"}, {"pid": 20003, "role": "runtime_ui", "runtime_slot": "3.2.15rc17/abc"}]]),
+        mock.patch.object(gate, "_launch_and_hydrate", return_value=rec_proc),
+        mock.patch.object(gate, "assert_rollback_cleanup", return_value={"backup_exists": False, "staging_dirs": [], "record_exists": True, "record": {"state": "rolled_back"}}),
+        mock.patch.object(gate, "_verify_sentinel", return_value={"file_ok": True, "api_ok": True, "sqlite_ok": True}),
+    ):
+        probe = gate._probe_manual_recovery_after_hang(orig, sub_root, home, avibe_home, {}, {"session_id": "s1", "title": "t1", "file_sha256": "00"}, owned, details)
+
+    assert probe["normal_quit_exited"] is False
+    assert probe["sigterm_exited"] is False
+    assert probe["sigkill_exited"] is True
+    assert probe["child_other_still_alive_after_app_kill"] == [15503]
+    assert probe["open_untouched"]["result"] == "timeout"
+    assert probe["reopen_method"] == "direct_binary"
+    assert probe["reopen_rc17_ok"] is True
+    assert probe["service_running"] is True
+    assert probe["sentinel_preserved"] == {"file_ok": True, "api_ok": True, "sqlite_ok": True}
+    assert killed == [(13645, 15), (13645, 9), (15503, 9)]
+    assert owned == {20001, 20002, 20003}
+
+    # If SIGKILL somehow fails to terminate the hung PID, abort without misidentifying it as rc17.
+    with (
+        mock.patch.object(gate, "_osascript", return_value="keystroke_cmd_q"),
+        mock.patch.object(gate, "_kill_quiet"),
+        mock.patch.object(gate.base, "pid_alive", return_value=True),
+        mock.patch.object(gate, "_wait_pid_exit", return_value=False),
+        mock.patch.object(gate, "_probe_open_once") as open_mock,
+    ):
+        stuck = gate._probe_manual_recovery_after_hang(orig, sub_root, home, avibe_home, {}, {"session_id": "s1", "title": "t1", "file_sha256": "00"}, set(), details)
+    assert stuck["hung_pid_survived_sigkill"] is True
+    assert stuck["reopen_rc17_ok"] is False
+    assert open_mock.call_count == 0
