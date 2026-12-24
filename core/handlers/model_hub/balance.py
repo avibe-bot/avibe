@@ -1144,6 +1144,7 @@ class BalanceBook:
             "granted": balance.granted,
             "daily_fall": daily_fall,
             "days_left": days_left,
+            "pace_days": round((samples[-1][0] - samples[0][0]) / timedelta(days=1), 1) if daily_fall is not None else None,
             "state": "stale" if all(sid in account.failures for sid in balance.source_ids) else "ok",
             "fetched_at": _iso(balance.fetched_at),
             "source_ids": balance.source_ids,

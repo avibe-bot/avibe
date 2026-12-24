@@ -168,6 +168,10 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
     runs = quota_callers.candidates(conn, accepted)
     if not accepted or runs is None:
         return None
+    if all(row["id"].startswith(store.TOPIC_INPUT) for row in accepted):
+        # The answer is the owner's alone. A continuation would go on in the
+        # shared chat; the topic has its failure sentence instead.
+        return None
     payloads = [store.execution_delivery_payload(conn, row) for row in accepted]
     first = payloads[0]
     if not first["message_id"] or not first["platform"]:
@@ -298,8 +302,9 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
     later = conn.scalar(text("""SELECT 1 FROM session_turns AS cut
         CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
         WHERE cut.id=:tid AND later.rowid > cut.rowid AND later.session_id=:sid
+        AND later.initial_delivery_id NOT LIKE :topic
         AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.terminal_outcome IS NOT NULL) LIMIT 1
-    """), {"tid": turn["id"], "sid": owner["session_id"], "claim": not for_notice})
+    """), {"tid": turn["id"], "sid": owner["session_id"], "claim": not for_notice, "topic": store.TOPIC_INPUT + "%"})
     return None if later else (turn, cut)
 
 
