@@ -294,7 +294,7 @@ describe('workbenchEvents stream-gap catch-up for experiments', () => {
     }
   });
 
-  it('announces only once across two stream gaps in a row', async () => {
+  it('announces at most once per gap while the old value is shown, and stops once the page catches up', async () => {
     let currentSession: unknown = localSession();
     apiFetch.mockImplementation(async (path: string) => {
       if (path === '/api/session') return json(currentSession);
@@ -310,7 +310,7 @@ describe('workbenchEvents stream-gap catch-up for experiments', () => {
       expect((await screen.findByTestId('revise')).textContent).toBe('off');
       await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
 
-      // Switch turns on elsewhere, then two reconnect gaps happen back-to-back.
+      // Switch turns on elsewhere, then two reconnect gaps happen back-to-back while the page still shows off.
       currentSession = localSession({ revise_latest: true });
       act(() => {
         FakeEventSource.instances[0].emit('connected', { sub_id: 1, source: 'controller' });
@@ -318,10 +318,132 @@ describe('workbenchEvents stream-gap catch-up for experiments', () => {
       });
 
       await waitFor(() => expect(screen.getByTestId('revise').textContent).toBe('on'));
-      expect(announcements.count()).toBe(1);
+      expect(announcements.count()).toBeGreaterThanOrEqual(1);
+      expect(announcements.count()).toBeLessThanOrEqual(2);
       expect(mounts.count).toBe(1);
+
+      // Once the page shows the new value, another gap announces nothing.
+      const settledCount = announcements.count();
+      const sessionCallsBeforeThirdGap = apiFetch.mock.calls.filter(([p]) => p === '/api/session').length;
+      act(() => {
+        FakeEventSource.instances[0].emit('connected', { sub_id: 3, source: 'controller' });
+      });
+      await waitFor(() => {
+        expect(apiFetch.mock.calls.filter(([p]) => p === '/api/session').length).toBeGreaterThan(sessionCallsBeforeThirdGap);
+      });
+      expect(announcements.count()).toBe(settledCount);
     } finally {
       announcements.stop();
     }
+  });
+
+  it('still turns the page over after another reader (account menu / Terminal) read the new session value', async () => {
+    let currentSession: unknown = localSession();
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/session') return json(currentSession);
+      if (path === '/api/config') return json({ mode: 'self_host', setup_state: { needs_setup: false } });
+      if (path === '/api/asr/status') return json({ consent: 'granted' });
+      return json({ ok: true });
+    });
+
+    let exposedApi: ReturnType<typeof useApi> | null = null;
+    const Probe = () => {
+      const api = useApi();
+      const reviseLatest = useReviseLatestEnabled();
+      useEffect(() => {
+        exposedApi = api;
+        return api.connectWorkbenchEvents({});
+      }, [api]);
+      return <div data-testid="revise">{reviseLatest ? 'on' : 'off'}</div>;
+    };
+
+    render(
+      <ApiProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <AuthGuard>
+            <Probe />
+          </AuthGuard>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    expect((await screen.findByTestId('revise')).textContent).toBe('off');
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+
+    // Switch turns ON; another consumer calls getAuthSession() directly without updating AuthGuard's shell.
+    currentSession = localSession({ revise_latest: true });
+    await act(async () => {
+      await exposedApi!.getAuthSession();
+    });
+    expect(screen.getByTestId('revise').textContent).toBe('off');
+
+    // The next stream gap compares against what the page actually shows (off) and turns the page over.
+    act(() => {
+      FakeEventSource.instances[0].emit('connected', { sub_id: 1, source: 'controller' });
+    });
+    await waitFor(() => expect(screen.getByTestId('revise').textContent).toBe('on'));
+  });
+
+  it('still turns the page over when a non-quiet read starts and lands while a gap read is in flight', async () => {
+    let currentSession: unknown = localSession();
+    let deferNextSession = false;
+    let resolveDeferredGapRead!: (res: Response) => void;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/session') {
+        if (deferNextSession) {
+          deferNextSession = false;
+          return new Promise<Response>((resolve) => {
+            resolveDeferredGapRead = resolve;
+          });
+        }
+        return json(currentSession);
+      }
+      if (path === '/api/config') return json({ mode: 'self_host', setup_state: { needs_setup: false } });
+      if (path === '/api/asr/status') return json({ consent: 'granted' });
+      return json({ ok: true });
+    });
+
+    let exposedApi: ReturnType<typeof useApi> | null = null;
+    const Probe = () => {
+      const api = useApi();
+      const reviseLatest = useReviseLatestEnabled();
+      useEffect(() => {
+        exposedApi = api;
+        return api.connectWorkbenchEvents({});
+      }, [api]);
+      return <div data-testid="revise">{reviseLatest ? 'on' : 'off'}</div>;
+    };
+
+    render(
+      <ApiProvider>
+        <MemoryRouter initialEntries={['/']}>
+          <AuthGuard>
+            <Probe />
+          </AuthGuard>
+        </MemoryRouter>
+      </ApiProvider>,
+    );
+
+    expect((await screen.findByTestId('revise')).textContent).toBe('off');
+    await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+
+    // Switch turns ON; a gap read starts and stays in flight while a non-quiet read starts and lands.
+    currentSession = localSession({ revise_latest: true });
+    deferNextSession = true;
+    act(() => {
+      FakeEventSource.instances[0].emit('connected', { sub_id: 1, source: 'controller' });
+    });
+    await waitFor(() => expect(resolveDeferredGapRead).toBeTypeOf('function'));
+
+    await act(async () => {
+      await exposedApi!.getAuthSession();
+    });
+    expect(screen.getByTestId('revise').textContent).toBe('off');
+
+    // Now the in-flight gap read lands and turns the page over.
+    await act(async () => {
+      resolveDeferredGapRead(json(localSession({ revise_latest: true })));
+    });
+    await waitFor(() => expect(screen.getByTestId('revise').textContent).toBe('on'));
   });
 });

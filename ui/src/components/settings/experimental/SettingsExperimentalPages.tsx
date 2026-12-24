@@ -191,6 +191,7 @@ function useExperimentalToggleSetting(
   const mutationChain = useRef<Promise<void>>(Promise.resolve());
   const pendingMutations = useRef(0);
   const mutated = useRef(false);
+  const eventAppliedRef = useRef(false);
   const notifyingSelfRef = useRef(false);
   const eventReadControllerRef = useRef<AbortController | null>(null);
   const eventReadEpochRef = useRef(0);
@@ -210,13 +211,13 @@ function useExperimentalToggleSetting(
     const controller = new AbortController();
     api.get(controller.signal).then(
       (next) => {
-        if (!liveRef.current || mutated.current || controller.signal.aborted) return;
+        if (!liveRef.current || mutated.current || eventAppliedRef.current || controller.signal.aborted) return;
         enabledRef.current = next.enabled;
         setEnabledState(next.enabled);
         setErrorKind(null);
       },
       () => {
-        if (liveRef.current && !mutated.current && !controller.signal.aborted) setErrorKind('load');
+        if (liveRef.current && !mutated.current && !eventAppliedRef.current && !controller.signal.aborted) setErrorKind('load');
       },
     );
     return () => {
@@ -244,6 +245,7 @@ function useExperimentalToggleSetting(
             return;
           }
           const changed = enabledRef.current !== next.enabled;
+          eventAppliedRef.current = true;
           enabledRef.current = next.enabled;
           setEnabledState(next.enabled);
           if (changed) setErrorKind(null);

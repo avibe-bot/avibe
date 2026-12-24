@@ -397,4 +397,38 @@ describe('Settings › Experimental › Rewrite the last message unclear saves a
     });
     expect(toggle.getAttribute('aria-checked')).toBe('true');
   });
+
+  it('does not let a slow initial mount GET overwrite a newer value brought by an event', async () => {
+    const server = createServer(false);
+    let resolveMountGet!: (response: Response) => void;
+    let getCount = 0;
+    server.setOnGet(() => {
+      getCount += 1;
+      if (getCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveMountGet = resolve;
+        });
+      }
+      return answer({ enabled: true });
+    });
+    server.install();
+
+    await renderExperimental('en', 'owner');
+    const toggle = screen.getByRole('switch', { name: 'Rewrite the last message' }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+    await waitFor(() => expect(getCount).toBe(1));
+
+    // An event arrives before the initial mount GET finishes and brings `true`.
+    act(() => {
+      announceExperimentsChanged();
+    });
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+
+    // The slow initial mount GET finally returns stale `false`: ignored.
+    await act(async () => {
+      resolveMountGet(answer({ enabled: false }));
+    });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+  });
 });
