@@ -1,4 +1,5 @@
 """A topic is a private transcript; its Bot's one Session owns every Turn."""
+import asyncio
 import json
 from unittest.mock import Mock
 
@@ -15,7 +16,7 @@ from storage import message_deliveries as store, topic_list_setting
 from storage.background import run_update_event_transaction
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, messages, message_deliveries
-from tests.agent_core.fakes import assistant
+from tests.agent_core.fakes import assistant, user
 from tests.test_avibe_rooms import reply
 from tests.test_partner_topics import partner, management_http, _assert_inert  # noqa: F401
 from tests.test_vibey_agent import _Harness, _as_agent, _context, published  # noqa: F401
@@ -373,7 +374,9 @@ async def test_direct_input_joining_topic_turn_keeps_the_main_reply(talk, manage
         assert not store.topic_only(conn, tid)
     assert (await reply(engine, 'avibe::channel::' + sid, 'PrivateAnswer', turn=tid))['ok']
     from storage.agent_transcript import SQLiteTranscriptStore
-    await SQLiteTranscriptStore(engine).append_response('ses_main', assistant('DirectAnswer'), final=True, turn_id=tid)
+    transcript = SQLiteTranscriptStore(engine)
+    await transcript.consume_input('ses_main', direct['id'], user('direct'))
+    await transcript.append_response('ses_main', assistant('DirectAnswer'), final=True, turn_id=tid)
     assert end(engine, tid)
     assert history(engine, sid)[1] == ('result', 'PrivateAnswer')
     for read in (owner, management_http('member')):
@@ -434,3 +437,146 @@ def test_waiting_is_a_read_projection_of_unaccepted_inputs_only(talk, published)
         assert [row.get('delivery_pending') for row in page] == [None, True]
     assert end(engine, tid)
     assert status(owner, sid) == 'running'
+
+
+async def _start_topic(gate, engine, sid, delivery):
+    from tests.test_session_delivery_fsm import _context
+    from core.handlers.im_delivery import deliver_bot_input
+
+    await deliver_bot_input(gate, delivery)
+    with engine.connect() as conn:
+        turn = store.active_turn(conn, sid)
+        row = store.initial_deliveries_for_turn(conn, turn["id"])[0]
+        spec_extra = store.scheduled_delivery_provenance(store.delivery_payload(row))["platform_specific"]
+    context = _context(sid)
+    spec = context.platform_specific
+    spec["agent_session_target"].update(agent_backend="vibey", id=sid)
+    spec.update(spec_extra)
+    spec.update(agent_backend="vibey", delivery_id=row["id"], turn_token=turn["id"], agent_runtime_turn_token="rt-" + turn["id"])
+    await gate.schedule_native_start(context, backend="vibey", runtime_key="base", runtime_turn_id="rt-" + turn["id"])
+    with engine.connect() as conn:
+        assert store.get_turn(conn, turn["id"])["state"] == "active"
+    return context, turn["id"]
+
+
+@pytest.mark.asyncio
+async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(talk, management_http):
+    from storage import quota_continuations as quota
+    from tests.test_quota_episode import _manager, _fail, _accept
+
+    engine, owner, wakes = talk
+    main = "ses_main"
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == main).values(agent_backend="vibey", model="fixture-model"))
+    gate = _manager(engine)
+    sid = create(owner, "main")
+    send(owner, sid, "PrivateQuestion")
+    context, tid = await _start_topic(gate, engine, main, wakes[0])
+    await _fail(gate, context, 0)
+    with engine.connect() as conn:
+        wait = quota.pending(conn, main)
+    if not wait:
+        got = management_http("member")("GET", "/api/sessions/ses_main/messages")
+        assert got.status_code == 200 and not got.get_json()["messages"]
+        assert status(owner, sid) == "idle" and history(engine, sid)[1][0] == "error"
+        return
+    from storage.agent_transcript import SQLiteTranscriptStore
+    context, trial = await _accept(gate, main)
+    await SQLiteTranscriptStore(engine).append_response(main, assistant("PrivateAnswer to your question"), final=True, turn_id=trial)
+    gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
+                                   evidence={"result_text": "PrivateAnswer to your question"})
+    got = management_http("member")("GET", "/api/sessions/ses_main/messages")
+    assert got.status_code == 200 and "PrivateAnswer" not in got.text
+    assert wait is None
+
+
+@pytest.mark.asyncio
+async def test_a_wait_of_the_main_chat_survives_a_topic_that_is_cut_too(talk, management_http):
+    from storage import quota_continuations as quota
+    from tests.test_quota_episode import _manager, _fail, _accept
+
+    engine, owner, wakes = talk
+    main = "ses_main"
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == main).values(agent_backend="vibey", model="fixture-model"))
+    gate = _manager(engine)
+    context, first = await _accept(gate, main, "public question")
+    await _fail(gate, context, 0)
+    with engine.connect() as conn:
+        before = quota.pending(conn, main)
+        assert before and quota.current_ending(conn, before)
+    sid = create(owner, "main")
+    send(owner, sid, "PrivateQuestion")
+    context, tid = await _start_topic(gate, engine, main, wakes[0])
+    await _fail(gate, context, 1)
+    with engine.connect() as conn:
+        after = quota.pending(conn, main)
+        assert after and quota.current_ending(conn, after)
+    assert after["id"] == before["id"] and quota.latest_cut_turn_id(after) == first
+    # The route is back: the main chat's own question goes on, in the main chat, and carries nothing of the topic.
+    context, trial = await _accept(gate, main)
+    with engine.connect() as conn:
+        assert "PrivateQuestion" not in store.get_turn(conn, trial)["dispatch_text"]
+    assert trial != tid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["during the private answer", "during the narration before a tool"])
+async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, management_http, tmp_path, published, when):
+    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
+
+    engine, owner, wakes = talk
+    bot, bots = partner
+    sid = create(owner)
+    send(owner, sid, "Zebrafink question")
+    delivery, = wakes
+    tid = start(engine, wakes)
+    writing, go = asyncio.Event(), asyncio.Event()
+    private = "Zebrafink is the private answer. " * 10
+    calls = () if when.startswith("during the private") else (ToolCallBlock("c1", "echo", {}),)
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant(private, calls=calls))], [Done(assistant("Public answer for the member"))]], session_id=bot.session_id)
+    h.controller.vibe_agent_store = bots.store
+    real = h.provider.stream
+    first = [True]
+    def stream(*a, **k):
+        inner = real(*a, **k)
+        async def gen():
+            if first[0]:
+                first[0] = False
+                writing.set()
+                await go.wait()
+            async for e in inner:
+                yield e
+        return gen()
+    h.provider.stream = stream
+    context = _context("avibe", bot.session_id, turn_id=tid, delivery_id=delivery["id"])
+    context.platform_specific.update(store.scheduled_delivery_provenance(store.delivery_payload(delivery))["platform_specific"])
+    body = delivery["dispatch_text"]
+    request = AgentRequest(context=context, message=body, user_message=body, working_path=str(bot.directory),
+                           base_session_id=bot.session_id, composite_session_id=bot.session_id,
+                           session_key="avibe::" + bot.session_id, vibe_agent_model="test-model")
+    request = _as_agent(request, bot.agent)
+    running = asyncio.create_task(h.agent.handle_message(request))
+    await asyncio.wait_for(writing.wait(), 5)
+    native = h.controller.started[0]
+    h._turns = 1
+    with engine.begin() as conn:
+        d = store.insert_delivery(conn, delivery_id=store.new_delivery_id(), session_id=bot.session_id, priority="p1", state="queued",
+            snapshot=store.message_snapshot(scope_id=None, session_id=bot.session_id, platform="avibe", author="user", source="user", text="What time is it?"),
+            dispatch_text="What time is it?")
+        assert store.open_steer_attempt(conn, d["id"], expected_version=int(d["version"]), turn_id=tid, attempt_id="att", expected_native_turn_id=native)
+    receipt = await h.agent.steer_active_turn(SteerRequest(bot.session_id, tid, native, "What time is it?", attempt_id="att"),
+                                              ActiveSteerTarget("runtime", tid, context, request, h.agent))
+    assert receipt.outcome is SteerOutcome.ACCEPTED, receipt
+    h.accept_steer(d["id"], "att", tid)
+    go.set()
+    await asyncio.wait_for(running, 10)
+    with run_update_event_transaction(engine) as conn:
+        store.terminalize_turn(conn, tid, outcome="completed", settled_by="done", evidence_kind="result", evidence=h.controller.terminal_evidence[-1])
+    assert history(engine, sid)[1][1].startswith("Zebrafink" if when.startswith("during the private") else "Public")
+    member = management_http("member")
+    seen = member("GET", f"/api/sessions/{bot.session_id}/messages")
+    acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
+    assert seen.status_code == acts.status_code == 200
+    assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
+    assert "Public answer for the member" in seen.text

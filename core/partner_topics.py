@@ -2,14 +2,14 @@
 import json
 import logging
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 
 from core import topics, message_answers
 from core.im_reply import Refused
 from storage import message_deliveries as deliveries, messages_service, project_access_service as access
 from storage import topic_list, workbench_sessions_service as sessions
 from storage.agent_session_rows import is_bot_session, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import agent_sessions, messages, message_deliveries
+from storage.models import MESSAGE_TURN_ID_SQL, agent_sessions, messages, message_deliveries
 
 PENDING = 'partner_topic_publications'
 
@@ -205,6 +205,20 @@ def retire(conn, row):
         _defer(conn, _answer(conn, sid, row['session_id'], [row['id']], '', failed=True))
 
 
+def _said(conn, turn):
+    """The last answer written before anything of the shared chat joined: the Turn's end speaks to that chat."""
+    m = messages.c
+    return conn.execute(select(m.content_text, m.context_seq).where(
+        m.session_id == turn['session_id'], m.id.like(deliveries.TOPIC_INPUT + '%'),
+        literal_column(MESSAGE_TURN_ID_SQL) == turn['id'],
+        func.json_extract(m.metadata_json, '$.topic_answer') == 1).order_by(m.context_seq.desc()).limit(1)).first()
+
+
+def _heard(conn, did):
+    return conn.scalar(select(messages.c.context_seq).join(
+        message_deliveries, message_deliveries.c.message_id == messages.c.id).where(message_deliveries.c.id == did))
+
+
 def settle(conn, turn, rows):
     rooms = addressed(rows)
     if not rooms:
@@ -222,7 +236,11 @@ def settle(conn, turn, rows):
             if inputs.difference(json.loads(pending or '{}')):
                 silent = False
                 break
+    said = None if deliveries.topic_only(conn, turn['id']) else _said(conn, turn)
     for sid, inputs in rooms.items():
+        if said and (heard := {did for did in inputs if (_heard(conn, did) or said.context_seq) < said.context_seq}):
+            _defer(conn, _answer(conn, sid, turn['session_id'], heard, said.content_text))
+            inputs = inputs - heard
         _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
                              buttons=facts.get('topic_buttons')))
 

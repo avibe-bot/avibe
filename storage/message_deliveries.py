@@ -4293,12 +4293,16 @@ def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | N
     )
 
 
-def topic_only(conn, turn_id):
-    ids = conn.scalars(select(message_deliveries.c.id).where(
-        message_deliveries.c.turn_id == turn_id, message_deliveries.c.state == 'accepted')).all()
+def topic_only(conn, turn_id, *, read=False):
+    """``read``: only what the model had in its context. A steer accepted while a
+    response is being written opens the Turn for the next one, not for this one."""
+    ids = select(message_deliveries.c.id).where(
+        message_deliveries.c.turn_id == turn_id, message_deliveries.c.state == 'accepted')
+    if read:
+        ids = ids.join(messages, messages.c.id == message_deliveries.c.message_id).where(messages.c.context_seq.is_not(None))
     # Callers have established a topic start. Before acceptance, including
     # start failure and recovery, no shared input has opened this Turn.
-    return all(mid.startswith(TOPIC_INPUT) for mid in ids)
+    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids))
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:

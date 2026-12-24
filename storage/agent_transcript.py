@@ -521,8 +521,10 @@ class SQLiteTranscriptStore:
             stored_model = session_cache.compact_payload(conn, session_id, model)
             # Keep the model's response for recall and crash recovery, never
             # commit a visible (even briefly unread) copy in the shared chat.
-            private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id)
+            private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
             kind = 'assistant' if private else resolved_type
+            if private and kind != resolved_type:
+                row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
             row = messages_service.append(
                 conn,
                 scope_id=origin.scope_id,
