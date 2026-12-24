@@ -469,6 +469,7 @@ describe('SidebarTopics (desktop sidebar)', () => {
 
     const restEnd = row.querySelector('[data-topic-rest-end]') as HTMLElement;
     const ellipsisBtn = within(row).getByRole('button', { name: 'workbench.sessionActions' });
+    expect(restEnd.className).toContain('pointer-events-none');
     expect(restEnd.className).toContain('group-hover/sess:opacity-0');
     expect(restEnd.className).not.toContain(' opacity-0');
     expect(ellipsisBtn.className).toContain('opacity-0');

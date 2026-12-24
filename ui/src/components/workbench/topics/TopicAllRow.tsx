@@ -31,8 +31,8 @@ export function TopicAllRow({
         'relative flex items-center justify-center gap-1 rounded-lg px-3 py-2.5 text-scope-body font-medium text-cyan-ink transition-colors hover:bg-cyan/5',
       )}
     >
-      <span>{t('topics.all', { count: total })}</span>
-      <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+      <span className="pointer-events-none">{t('topics.all', { count: total })}</span>
+      <ChevronRight className="pointer-events-none size-3.5 shrink-0" aria-hidden="true" />
       <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center">
         <TopicCount count={unread} />
       </span>

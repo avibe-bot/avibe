@@ -256,10 +256,10 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
         onClick={handleOpenClick}
         className="flex min-w-0 flex-1 select-none items-center gap-2 text-left [-webkit-touch-callout:none] focus-visible:outline-none"
       >
-        <TopicFace topic={topic} size={18} dotWell="bg-sidebar" />
+        <TopicFace topic={topic} size={18} dotWell="bg-sidebar" className="pointer-events-none" />
         <span
           className={clsx(
-            'min-w-0 flex-1 truncate text-scope-body',
+            'pointer-events-none min-w-0 flex-1 truncate text-scope-body',
             active ? 'font-semibold text-foreground' : 'font-medium text-foreground',
           )}
         >
@@ -269,7 +269,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
         {topic.context_edited === true && (
           <span
             data-session-context-edited=""
-            className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1 py-px text-[9.5px] font-medium leading-tight text-gold-ink"
+            className="pointer-events-none shrink-0 rounded border border-gold/35 bg-gold/10 px-1 py-px text-[9.5px] font-medium leading-tight text-gold-ink"
           >
             {t('chat.contextEditedShortBadge')}
           </span>
@@ -278,7 +278,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
           <span
             data-topic-rest-end=""
             className={clsx(
-              'flex shrink-0 items-center gap-1.5 transition-opacity duration-150',
+              'pointer-events-none flex shrink-0 items-center gap-1.5 transition-opacity duration-150',
               // Keep layout width fixed and keep text in the accessibility tree while ⋯ overlays
               // the same slot on fine-pointer hover, keyboard focus, or an open menu.
               showEllipsis && 'group-hover/sess:opacity-0 group-focus-within/sess:opacity-0 pointer-coarse:group-hover/sess:opacity-100 pointer-coarse:group-focus-within/sess:opacity-100',

@@ -95,7 +95,12 @@ describe('TopicRow (phone)', () => {
     expect(screen.getByText('Design notes for spring release')).toBeTruthy();
     expect(screen.getByText('Drafted the three milestone options for review.')).toBeTruthy();
     // sorted_at is 2 minutes ago (not last_active_at from Dec 1).
-    expect(screen.getByText('2m ago')).toBeTruthy();
+    const timeEl = screen.getByText('2m ago');
+    expect(timeEl).toBeTruthy();
+    // Everything inside the link is pointer-events-none so Presence replacing the timestamp
+    // with an unread badge never orphans a touch target in real browsers.
+    expect(timeEl.closest('.pointer-events-none')).toBeTruthy();
+    expect(link.firstElementChild?.className).toContain('pointer-events-none');
     expect(link.getAttribute('aria-label')).toContain('Design notes for spring release');
     expect(link.getAttribute('aria-label')).toContain('Vibey');
     expect(link.getAttribute('aria-label')).toContain('workbench.sessionStatus.running');

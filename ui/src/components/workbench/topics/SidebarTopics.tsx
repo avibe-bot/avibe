@@ -201,11 +201,11 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
             className="project-drag-header flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
             {open ? (
-              <FolderOpen className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
+              <FolderOpen className="project-drag-icon pointer-events-none size-3.5 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder className="project-drag-icon size-3.5 shrink-0 text-muted" />
+              <Folder className="project-drag-icon pointer-events-none size-3.5 shrink-0 text-muted" />
             )}
-            <span className="flex-1 truncate text-scope-body font-medium text-foreground">
+            <span className="pointer-events-none flex-1 truncate text-scope-body font-medium text-foreground">
               {project.display_name}
             </span>
           </button>
@@ -318,7 +318,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
               </button>
             )}
             {/* Closed (or loading/errored open) Project carries its total unread at the right edge. */}
-            <TopicCount count={headerUnread} />
+            <TopicCount count={headerUnread} className="pointer-events-none" />
           </>
         )}
       </div>
@@ -364,9 +364,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
               data-flip-id={`more:${project.id}`}
               className={clsx(SIDEBAR_ALL_ROW_CLASS, 'pl-[52px]')}
             >
-              <span>{t('topics.all', { count: Math.max(total, shownRows.length) })}</span>
-              <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
-              <span className="ml-auto flex items-center">
+              <span className="pointer-events-none">{t('topics.all', { count: Math.max(total, shownRows.length) })}</span>
+              <ChevronRight className="pointer-events-none size-3 shrink-0" aria-hidden="true" />
+              <span className="pointer-events-none ml-auto flex items-center">
                 <TopicCount count={beyondUnread} />
               </span>
             </Link>
@@ -629,8 +629,8 @@ export function SidebarTopics({
             aria-controls="workbench-topic-list"
             onClick={() => setTopicsOpen(!topicsOpen)}
           >
-            <span className="truncate">{t('topics.title')}</span>
-            <TopicCount count={foldedUnread} />
+            <span className="pointer-events-none truncate">{t('topics.title')}</span>
+            <TopicCount count={foldedUnread} className="pointer-events-none" />
           </button>
           <div className="flex items-center gap-0.5">
             <Button
@@ -723,9 +723,9 @@ export function SidebarTopics({
                           data-flip-id="more:root"
                           className={clsx(SIDEBAR_ALL_ROW_CLASS, 'pl-9')}
                         >
-                          <span>{t('topics.all', { count: Math.max(held.root.total, rootRows.length) })}</span>
-                          <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
-                          <span className="ml-auto flex items-center">
+                          <span className="pointer-events-none">{t('topics.all', { count: Math.max(held.root.total, rootRows.length) })}</span>
+                          <ChevronRight className="pointer-events-none size-3 shrink-0" aria-hidden="true" />
+                          <span className="pointer-events-none ml-auto flex items-center">
                             <TopicCount count={rootBeyondUnread} />
                           </span>
                         </Link>

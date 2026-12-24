@@ -219,12 +219,12 @@ export const TopicGroup = memo(function TopicGroup({
             className="project-drag-header flex min-w-0 flex-1 items-center gap-2.5 px-4 py-3.5 text-left"
           >
             {open ? (
-              <FolderOpen className="project-drag-icon size-4 shrink-0 text-cyan-ink" />
+              <FolderOpen className="project-drag-icon pointer-events-none size-4 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder className="project-drag-icon size-4 shrink-0 text-muted" />
+              <Folder className="project-drag-icon pointer-events-none size-4 shrink-0 text-muted" />
             )}
-            <span className="min-w-0 flex-1 truncate text-sm font-semibold">{project.display_name}</span>
-            <TopicCount count={headerUnread} />
+            <span className="pointer-events-none min-w-0 flex-1 truncate text-sm font-semibold">{project.display_name}</span>
+            <TopicCount count={headerUnread} className="pointer-events-none" />
           </button>
           {(canChat || canManageProjects) && (
             <Popover open={menuOpen} onOpenChange={setMenuOpen}>

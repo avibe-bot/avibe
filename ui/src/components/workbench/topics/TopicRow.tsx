@@ -255,8 +255,8 @@ export const TopicRow = memo(function TopicRow({
         'press press-surface flex min-h-[3.375rem] min-w-0 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left [-webkit-touch-callout:none] hover:bg-wash active:bg-wash-press',
       )}
     >
-      <TopicFace topic={topic} size={24} />
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+      <TopicFace topic={topic} size={24} className="pointer-events-none" />
+      <span className="pointer-events-none flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
             {displayTitle}
