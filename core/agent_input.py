@@ -159,6 +159,8 @@ HARNESS_SOURCE_FIELDS = (
     "message_number",
     "answers",
     "message_sender",
+    "failed_message_number",
+    "failed_message_target",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -274,8 +276,13 @@ def harness_source(spec: Mapping[str, Any]) -> str:
         parts = ["Vault request", _token(actor[len("vault:") :])]
     elif trigger == "agent_run" and source_kind == "callback" and _NOTICE_ACTOR_MARKER in actor:
         # A run that asked for no callback still tells its sender when it did not complete.
-        parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
-        parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
+        failed = spec.get("failed_message_number")
+        if type(failed) is int and failed > 0:
+            target = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
+            parts = ["your message", str(failed), f"to {target}" if target else "", "did not complete"]
+        else:
+            parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
+            parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
     elif trigger == "agent_run" and source_kind == "callback":
         # A terminal callback's actor is ``<run>:terminal:<status>``; the run is the parent.
         parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])

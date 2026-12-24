@@ -3,7 +3,6 @@
 from datetime import datetime, timezone
 import errno
 import io
-import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -73,11 +72,27 @@ def test_dash_reads_stdin_as_utf8_verbatim(invoke):
     (["product", "do this"], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
     (["product", "The", "build", "is", "done."], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
     (["slack::channel::C0A1B2"], 'vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.'),
+    (["ann@example.com"], 'vibe send reaches Bots and Sessions of this Avibe. "ann@example.com" is neither.'),
+    (["top_01KD"], 'vibe send reaches Bots and Sessions of this Avibe. "top_01KD" is neither.'),
 ])
 def test_local_refusals_are_never_submitted(invoke, argv, expected):
     run, submit = invoke
     assert run(*argv, stdin="  ") == (1, f"Not sent: {expected}\n")
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize("address", ["@<bot:product>", "@product", "#<sesabc1234567>", "产品伙伴"])
+def test_unknown_address_forms_query_service_for_scoped_roster(invoke, address):
+    run, submit = invoke
+    res = failure("unknown_address", "")
+    res["payload"]["bots"] = ["main", "product"]
+    submit.return_value = res
+    assert run(address) == (
+        1,
+        f'Not sent: there is no Bot or Session "{address}" here. The Bots are main, product; a Session goes by its id.\n',
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"]["address"] == address
 
 
 def test_input_forms_refuse_locally_without_submission(invoke, tmp_path):
@@ -130,6 +145,8 @@ def test_input_forms_refuse_locally_without_submission(invoke, tmp_path):
     ("sesr3l8q5w2n7", "archived", None, "sesr3l8q5w2n7 is archived."),
     ("product/50414", "wrong_answer", None, "50414 is not a message from product to you. The header of a message shows the address to answer."),
     ("product", "unsupported_operation", None, "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."),
+    ("product", "deadline_expired", None, "the service was too busy to take it in time."),
+    ("product", "service_unavailable", None, "the Avibe service did not accept the request."),
     ("product", "role_required", None, "Owner only."),
 ])
 def test_service_refusals_preserve_the_decision(invoke, address, code, bots, expected):
@@ -191,6 +208,9 @@ def test_unclear_service_answers_report_uncertainty_once(invoke, response):
 def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
+    send_parser = next(a.choices["send"] for a in parser._actions if hasattr(a, "choices") and "send" in a.choices)
+    assert send_parser.format_usage().strip() == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"
+
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
     assert help_exit.value.code == 0
@@ -208,18 +228,23 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         "  The build is done.\n"
         "  MSG_END\n"
     )
-    with pytest.raises(SystemExit) as err_exit:
-        parser.parse_args(["send"])
-    assert err_exit.value.code == 2
-    out, err = capsys.readouterr()
-    assert out == ""
-    assert json.loads(err)["usage"] == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"
-
-    # PR 1 does not expose --when later.
-    with pytest.raises(SystemExit) as later_exit:
-        parser.parse_args(["send", "product", "--when", "later"])
-    assert later_exit.value.code == 2
-    capsys.readouterr()
+    for bad_argv in (
+        ["send"],
+        ["send", "product", "--when", "later"],
+        ["send", "product", "--text-file"],
+        ["send", "--bot", "product"],
+        ["send", "product", "--message-file", "-"],
+        ["send", "product", "--queue"],
+        ["send", "product", "--sync"],
+        ["send", "product", "-m", "hi"],
+    ):
+        with pytest.raises(SystemExit) as err_exit:
+            parser.parse_args(bad_argv)
+        assert err_exit.value.code == 2
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert err.startswith("Not sent: ") and err.endswith(". See `vibe send --help`.\n")
+        assert len(err.splitlines()) == 1 and not err.lstrip().startswith("{")
 
     called = Mock(return_value=0)
     monkeypatch.setattr("vibe.cli_send.cmd_send", called)
@@ -290,6 +315,18 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
          "parent_run_id": "run1", "source_session_id": "sesr3l8q5w2n7"},
         "[Harness: agent run run1 did not complete in #<sesr3l8q5w2n7>]",
     ),
+    (
+        {"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "run1:notice:failed",
+         "parent_run_id": "run1", "source_session_id": "ses_product",
+         "failed_message_number": 50415, "failed_message_target": "product"},
+        "[Harness: your message 50415 to product did not complete]",
+    ),
+    (
+        {"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "run1:notice:failed",
+         "parent_run_id": "run1", "source_session_id": "sesr3l8q5w2n7",
+         "failed_message_number": 50415, "failed_message_target": "sesr3l8q5w2n7"},
+        "[Harness: your message 50415 to sesr3l8q5w2n7 did not complete]",
+    ),
 ])
 def test_numbered_headers_and_existing_labels_match_words(spec, expected_header):
     rendered = AgentInputMetadata(harness_source=harness_source(spec)).render(
@@ -299,7 +336,7 @@ def test_numbered_headers_and_existing_labels_match_words(spec, expected_header)
 
 
 def test_merged_numbered_headers_keep_fields_and_report_hint():
-    for key in ("message_number", "answers", "message_sender"):
+    for key in ("message_number", "answers", "message_sender", "failed_message_number", "failed_message_target"):
         assert key in HARNESS_SOURCE_FIELDS
 
     first = {
@@ -361,6 +398,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
         ("archived", "sesr3l8q5w2n7", "archived", "fallback"),
         ("wrong_answer", "product/50414", "wrong_answer", "fallback"),
         ("old_service", "product", "unsupported_operation", "fallback"),
+        ("deadline_expired", "product", "deadline_expired", "Control request expired before execution"),
+        ("service_rejected", "product", "service_unavailable", "The service did not accept this control request"),
         ("fallback_refusal", "product", "role_required", "Owner only."),
     ]:
         submit.return_value = failure(code, msg)
@@ -390,6 +429,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
         ("header_session", {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "sesr3l8q5w2n7", "message_number": 50414}),
         ("header_answer", {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "product", "message_number": 50414, "answers": 50412}),
         ("header_cli", {"task_trigger_kind": "agent_run", "source_kind": "cli", "message_number": 50414}),
+        ("header_failed", {"task_trigger_kind": "agent_run", "source_kind": "callback", "source_actor": "run1:notice:failed",
+                           "parent_run_id": "run1", "failed_message_number": 50415, "failed_message_target": "product"}),
     ]:
         line = AgentInputMetadata(harness_source=harness_source(spec)).render(
             "x", SimpleNamespace(include_time_info=False, include_user_info=False),
@@ -408,6 +449,15 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
 
     parser = cli.VibeArgumentParser(prog="vibe")
     add_send_parser(parser.add_subparsers(dest="command"))
+    for label, bad_argv in [
+        ("parse_missing_address", ["send"]),
+        ("parse_unknown_flag", ["send", "--bot", "product"]),
+        ("parse_bad_when", ["send", "product", "--when", "later"]),
+    ]:
+        with pytest.raises(SystemExit) as parse_err:
+            parser.parse_args(bad_argv)
+        assert parse_err.value.code == 2
+        captured.append((label, capsys.readouterr().err.rstrip("\n")))
     with pytest.raises(SystemExit):
         parser.parse_args(["send", "--help"])
     captured.append(("help", capsys.readouterr().out.rstrip("\n")))
@@ -420,6 +470,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     assert expected["archived"] == "Not sent: sesr3l8q5w2n7 is archived."
     assert expected["wrong_answer"] == "Not sent: 50414 is not a message from product to you. The header of a message shows the address to answer."
     assert expected["old_service"] == "Not sent: the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."
+    assert expected["deadline_expired"] == "Not sent: the service was too busy to take it in time."
+    assert expected["service_rejected"] == "Not sent: the Avibe service did not accept the request."
     assert expected["fallback_refusal"] == "Not sent: Owner only."
     assert expected["foreign"] == 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.'
     assert expected["extra"] == "Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file."
@@ -432,11 +484,16 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     assert expected["header_session"] == "[Harness: message from sesr3l8q5w2n7/50414]"
     assert expected["header_answer"] == "[Harness: message from product/50414, answers your 50412]"
     assert expected["header_cli"] == "[Harness: message 50414 from the CLI]"
+    assert expected["header_failed"] == "[Harness: your message 50415 to product did not complete]"
     assert expected["header_merged"] == (
         "[Harness: message from product/50414; "
         "message from sesr3l8q5w2n7/50415, answers your 50412; "
         "message 50416 from the CLI]"
     )
+    assert expected["parse_missing_address"] == "Not sent: the following arguments are required: address. See `vibe send --help`."
+    assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
+    assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'later'")
+    assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
     assert expected["help"].startswith("usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")

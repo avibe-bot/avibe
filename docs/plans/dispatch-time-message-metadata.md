@@ -39,6 +39,7 @@ and a restart that recovers the batch renders the same line. The sources are:
 | Numbered message from a Session (`vibe send` / `vibe agent run`) | `[Harness: message from <session id>/<number>]` |
 | Numbered answer to a prior message | `[Harness: message from <sender>/<number>, answers your <answered>]` |
 | Numbered message outside an Agent shell | `[Harness: message <number> from the CLI]` |
+| Failure notice for a numbered message | `[Harness: your message <number> to <target> did not complete]` |
 | Unnumbered `vibe agent run` from an Agent shell | `[Harness: agent run <run id> from #<caller session>]` |
 | Unnumbered `vibe agent run` outside an Agent shell | `[Harness: agent run <run id> from the CLI]` |
 | Callback of a finished run | `[Harness: callback of run <run id> from #<run's session>]` |

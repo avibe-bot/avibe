@@ -203,7 +203,8 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
   write offline or start the service. `execution: not_executed` means nothing
   was applied: `service_unavailable` when no service answered, and
   `unsupported_operation` from a running service too old for the command. Start
-  or update the service explicitly, then try again.
+  or update the service explicitly, then try again. `vibe send` prints one
+  sentence instead.
 - `execution_unknown` means the change may have been applied, but its answer
   was lost. Inspect the result first (`vibe runs list`, `vibe task show`,
   `vibe watch show`, `vibe session get`); do not retry blindly.
@@ -1213,8 +1214,8 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   wanted.
 - On success, stdout prints one line (`Sent to product as 50415.` or
   `Sent to product as 50415, answering 50414.`). Refusals (`Not sent: ...`) and
-  uncertain outcomes (`Not certain: ...`, exit 1, never retried blindly) print
-  one line on stderr.
+  uncertain outcomes (`Not certain: ...`, exit 1; it may have been sent, so check
+  before you send it again) print one line on stderr.
 - The receiver sees `[Harness: message from product/50414]`,
   `[Harness: message from sesr3l8q5w2n7/50414]`,
   `[Harness: message from product/50414, answers your 50412]`, or
@@ -1299,7 +1300,7 @@ The values the new Session will run on (each override over the default it
 would otherwise keep) are checked against the same menu `vibe session models`
 shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
-The command prints one `run` object: its `id`, `status`, `run_type`,
+The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
 `no_reply` is included when set. `--sync` replaces this with the finished run
 record; historical callback fields remain readable in stored records.

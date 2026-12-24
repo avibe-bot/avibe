@@ -271,6 +271,7 @@ class VibeArgumentParser(argparse.ArgumentParser):
         self.error_help_command = kwargs.pop("error_help_command", None)
         self.error_hint = kwargs.pop("error_hint", None)
         self.exact_help = kwargs.pop("exact_help", None)
+        self.plain_error = kwargs.pop("plain_error", None)
         super().__init__(*args, **kwargs)
 
     def format_help(self):
@@ -319,17 +320,26 @@ class VibeArgumentParser(argparse.ArgumentParser):
         # argparse reports leftover unknown flags on the root parser rather
         # than this leaf; generation promises a stable, actionable help hint.
         previous_help = self.error_help_command
+        previous_plain = self.plain_error
         if self.prog == "vibe" and parsed_args[:2] == ["vault", "generate"]:
             self.error_help_command = "vibe vault generate --help"
+        if self.prog == "vibe" and parsed_args[:1] == ["send"]:
+            self.plain_error = "Not sent: {message}. See `vibe send --help`."
         try:
             parsed = super().parse_args(parsed_args, namespace)
         finally:
             self.error_help_command = previous_help
+            self.plain_error = previous_plain
         if lifted_attribute is not None:
             setattr(parsed, lifted_attribute, lifted_command)
         return parsed
 
     def error(self, message):
+        if self.plain_error is not None:
+            from vibe.cli_send import _safe
+
+            reason = _safe(" ".join(message.splitlines())).rstrip(".")
+            self.exit(2, self.plain_error.format(message=reason) + "\n")
         payload = {
             "schema_version": 1,
             "ok": False,

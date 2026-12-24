@@ -21,9 +21,13 @@ example:
 """
 
 
+_PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
+
+
 def add_send_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser("send", help="Send a message to a Bot or Session",
-                                   usage=_HELP.splitlines()[0].removeprefix("usage: "), exact_help=_HELP, allow_abbrev=False)
+                                   usage=_HELP.splitlines()[0].removeprefix("usage: "), exact_help=_HELP,
+                                   plain_error=_PARSE_ERROR, allow_abbrev=False)
     parser.add_argument("address")
     parser.add_argument("extra", nargs="*")
     parser.add_argument("--text-file", metavar="FILE")
@@ -56,6 +60,8 @@ def refusal_text(code: str, name: str, number: str | int | None, error: str = ""
             "foreign_address": f'vibe send reaches Bots and Sessions of this Avibe. "{name}" is neither.',
             "empty_message": "there is no text. Give it on standard input or with --text-file.",
             "unsupported_operation": "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`.",
+            "deadline_expired": "the service was too busy to take it in time.",
+            "service_unavailable": "the Avibe service did not accept the request.",
         }.get(code)
     )
     return text if text is not None else error if isinstance(error, str) and error.strip() else None
@@ -92,13 +98,15 @@ def _read_text(text_file: str | None) -> str | int:
 
 def cmd_send(args: argparse.Namespace) -> int:
     from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
-    from core.send_address import AddressError, parse_address
+    from core.send_address import AddressError, SendAddress, parse_address
     from vibe import internal_client
 
     try:
         address = parse_address(args.address)
     except AddressError as exc:
-        return _refusal(exc.code, exc.name, exc.suffix, "")
+        if exc.code != "unknown_address":
+            return _refusal(exc.code, exc.name, exc.suffix, "")
+        address = SendAddress(exc.name)
     if args.extra:
         return _error("Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file.")
     if isinstance(message := _read_text(args.text_file), int):
