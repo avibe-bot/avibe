@@ -919,6 +919,9 @@ class SessionTurnManager:
     ) -> None:
         self.controller = controller
         self._build_context = build_context
+        self._quota_room_sends: set[str] = set()
+        self._room_marks: dict[str, tuple[str, str]] = {}
+        self._room_stops: dict[object, tuple[str, float]] = {}
         self._engine: Engine | None = None
         self._queued_outage_probes: dict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Task[bool]] = {}
         self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
@@ -7891,11 +7894,64 @@ class SessionTurnManager:
             await self._release_pending_quota(pending)
             return {"defer_queue_resume": True}
 
+    def _room_stopping(self, sid: str) -> bool:
+        return any(owner == sid and until > time.monotonic() for owner, until in self._room_stops.values())
+
+    def _schedule_quota_room(self, sid: str, effect: dict[str, Any]) -> None:
+        self.controller._schedule_controller_callback(self._send_quota_room, sid, effect)
+
+    async def _send_quota_room(self, sid: str, effect: dict[str, Any]) -> None:
+        from modules.im.base import MessageContext
+        from storage import quota_episode
+
+        mid = effect["mid"]
+        if mid in self._quota_room_sends:
+            return
+        self._quota_room_sends.add(mid)
+        try:
+            engine = self._sqlite_engine()
+            if mid in self._room_marks:
+                await self._run_off_loop(partial(quota_episode.finish_room, engine, sid, effect, *self._room_marks[mid]))
+                self._room_marks.pop(mid, None)
+                return
+            platform, channel, thread, *direct = effect["room"]
+            # claim_room verifies the original address. Only an unthreaded
+            # Slack DM may reopen for the same person.
+            exact = platform == "discord" or (platform == "slack" and (not direct or bool(thread)))
+            context = MessageContext(
+                user_id=direct[0] if direct else "workbench", channel_id=channel, platform=platform, thread_id=thread or None,
+                platform_specific={"agent_session_id": sid, "is_dm": bool(direct), "exact_room": exact},
+            )
+            # The ordinary getter may fall back to a different platform.
+            client = self.controller.im_clients.get(platform)
+            if client is None or self._room_stopping(sid):
+                return
+            body = await self._run_off_loop(lambda: quota_episode.claim_room(engine, sid, effect))
+            if body is None:
+                return
+            if self._room_stopping(sid):
+                await self._run_off_loop(lambda: quota_episode.finish_room(engine, sid, effect, body, None, deferred=True))
+                return
+            try:
+                native_id = await client.send_message(context, body, parse_mode="markdown")
+            except Exception:
+                native_id = None
+            if native_id:
+                self._room_marks[mid] = body, native_id
+            await self._run_off_loop(lambda: quota_episode.finish_room(engine, sid, effect, body, native_id))
+            self._room_marks.pop(mid, None)
+        except Exception:
+            logger.warning("Quota room hand-over deferred for Message=%s", mid)
+        finally:
+            self._quota_room_sends.discard(mid)
+
     async def _release_pending_quota(self, pending: _PendingDurableTerminal) -> None:
         from storage import quota_episode
 
         if pending.is_delivered_outcome and pending.result is None:
-            await self._run_off_loop(lambda: quota_episode.recover(self._sqlite_engine(), pending.turn_id))
+            await self._run_off_loop(lambda: quota_episode.recover(
+                self._sqlite_engine(), pending.turn_id, schedule_room=self._schedule_quota_room,
+            ))
 
     def _flush_late_carry_notices(self, conn: Connection, session_id: str) -> bool:
         """What a receipt accepted after its Turn ended owes, in the same transaction.
@@ -9356,7 +9412,7 @@ class SessionTurnManager:
             from storage import quota_episode
 
             try:
-                quota_episode.publish(self._sqlite_engine(), session_id, effect)
+                quota_episode.publish(self._sqlite_engine(), session_id, effect, schedule_room=self._schedule_quota_room)
             except Exception:
                 logger.warning("Could not publish quota receipt for Turn=%s", turn_id)
         return _TerminalizeTxResult(
@@ -11230,6 +11286,7 @@ class SessionTurnManager:
 
             self._quota_due_cursor = quota_episode.drain(
                 self._sqlite_engine(), getattr(self, "_quota_due_cursor", ""), self.TERMINAL_WRITE_RETRY_SECONDS + 1,
+                schedule_room=self._schedule_quota_room,
             )
         page_limit = max(1, int(limit))
         with self._sqlite_engine().connect() as conn:
@@ -15046,6 +15103,9 @@ class SessionTurnManager:
                     if target.wait_id:
                         self._early_stop_waits[target.wait_id] = tid
                     target.task = asyncio.create_task(self._record_early_stop(session_id, target), name=f"stop:{tid}")
+                    # An accepted Stop may return before its retirement writer.
+                    self._room_stops[target.task] = session_id, time.monotonic() + 60
+                    target.task.add_done_callback(lambda task: self._room_stops.pop(task, None))
             finally:
                 self._signaling_stops.pop(tid, None)
         if not stopped:
@@ -15053,6 +15113,22 @@ class SessionTurnManager:
         return target
 
     async def cancel(
+        self, session_id: str, *, _pinned: _EarlyStop | None = None, agent_run_id: str | None = None,
+        suppress_callback: bool = False, reset_turn_id: str | None = None, person_stop: bool = False,
+        stopped_by: str | None = None,
+    ) -> dict:
+        # An IM line cannot be corrected after delivery. Defer only the send,
+        # never the interrupt, including overlapping presses and exceptions.
+        press = object()
+        self._room_stops[press] = session_id, time.monotonic() + 60
+        try:
+            return await self._cancel(session_id, _pinned=_pinned, agent_run_id=agent_run_id,
+                                      suppress_callback=suppress_callback, reset_turn_id=reset_turn_id,
+                                      person_stop=person_stop, stopped_by=stopped_by)
+        finally:
+            self._room_stops.pop(press, None)
+
+    async def _cancel(
         self,
         session_id: str,
         *,

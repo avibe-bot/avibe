@@ -1327,12 +1327,13 @@ def turn_last_reply(conn: Connection, turn_id: str) -> str | None:
     ).scalar_one_or_none()
 
 
-def turn_has_native_output(conn: Connection, turn_id: str) -> bool:
+def turn_has_native_output(conn: Connection, turn_id: str, *, include_boundary: bool = True) -> bool:
     """A Vibey tool can leave only a context result, not a mirrored tool trace."""
     return turn_last_reply(conn, turn_id) is not None or conn.execute(
         select(agent_events.c.id).where(
             agent_events.c.turn_id == turn_id,
-            agent_events.c.event_type.in_(("tool_call", "tool_result", "silent_terminal")),
+            agent_events.c.event_type.in_(("tool_call", "tool_result", "silent_terminal") if include_boundary
+                                          else ("tool_call", "tool_result")),
         ).limit(1)
     ).first() is not None or conn.execute(
         select(messages.c.id).where(

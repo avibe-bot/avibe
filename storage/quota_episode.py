@@ -8,7 +8,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import literal_column, select, text, update
+from sqlalchemy import func, literal_column, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
@@ -71,7 +71,34 @@ def try_stage(conn: Connection, row: Row) -> Row | None:
         return None
 
 
-def stage(conn: Connection, row: Row) -> Row | None:
+def matches_room(conn: Connection, sid: str, room: list[str]) -> bool | None:
+    """False means a moved public room; None forbids even the original address."""
+    from core.scheduled_tasks_models import resolve_session_id_target, UnresolvableSessionTarget
+
+    try:
+        target = resolve_session_id_target(sid, _serving_conn=conn)
+    except UnresolvableSessionTarget:
+        return None
+    key = target.session_key
+    if target.visibility != "foreground" or key.platform != room[0]:
+        return None
+    if key.scope_type == "channel" and len(room) == 3:
+        return [key.scope_id, key.thread_id or ""] == room[1:]
+    if key.scope_type != "user" or len(room) != 4 or key.scope_id != room[3] or (key.thread_id or "") != room[2]:
+        return None
+    # Like _build_session_context, resolve the bound chat rather than using
+    # the user ID as a Slack channel. Only the original address is eligible.
+    from storage.models import scope_settings
+
+    settings = conn.execute(select(scope_settings.c.enabled, scope_settings.c.settings_json)
+                            .where(scope_settings.c.scope_id == target.scope_id)).first()
+    if not settings or not settings.enabled:
+        return None
+    bound = str(json.loads(settings.settings_json).get("dm_chat_id") or "").strip()
+    return True if (bound or key.scope_id) == room[1] else None
+
+
+def stage(conn: Connection, row: Row, *, room: list[str] | None = None) -> Row | None:
     """Keep the mirror receipt, but don't publish a speculative failure and then retract it.
 
     Only the live dispatcher can request staging. The Turn carries the exact Message
@@ -81,9 +108,13 @@ def stage(conn: Connection, row: Row) -> Row | None:
     if not meta.get("failure_id") or meta.get("detached") or meta.get("event") != "backend_failure":
         return None
     turn = store.get_turn(conn, meta["turn_id"])
-    if not turn or turn["session_id"] != row["session_id"]:
+    if (not turn or turn["session_id"] != row["session_id"]
+            or (room and (not isinstance(meta["failure_id"], str) or (meta["failure_id"].startswith("turn:")
+                          and meta["failure_id"] != f"turn:{turn['id']}")))):
         return None
     evidence = json.loads(turn["terminal_evidence_json"])
+    if room and turn["state"] != "active":
+        return None
     if turn["state"] == "terminal":
         from storage import quota_continuations as quota, quota_notices
 
@@ -103,7 +134,14 @@ def stage(conn: Connection, row: Row) -> Row | None:
         # A resumed Vibey attempt supersedes its uncommitted failure.
         conn.execute(update(messages).where(messages.c.id == previous, messages.c.session_id == row["session_id"],
                                             messages.c.type == "quota_pending").values(type="quota_diagnostic"))
-    _put_due(conn, turn["id"], {"sid": row["session_id"], "mid": row["id"]})
+    due = {"sid": row["session_id"], "mid": row["id"]}
+    if room:
+        evidence["quota_notice_room"] = True
+        due["effect"] = {"room": room, "due": turn["id"], "mid": row["id"], "failure": meta["failure_id"],
+                         "expires": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
+    else:
+        evidence.pop("quota_notice_room", None)
+    _put_due(conn, turn["id"], due)
     evidence["quota_notice"] = row["id"]
     store.save_quota_notice_evidence(conn, turn, evidence)
     if conn.execute(update(messages).where(messages.c.id == row["id"]).values(type="quota_pending")).rowcount != 1:
@@ -111,10 +149,11 @@ def stage(conn: Connection, row: Row) -> Row | None:
     return {}
 
 
-def _progress(conn: Connection, turn: Row, cut: Row) -> bool:
+def _progress(conn: Connection, turn: Row, cut: Row, *, room: bool = False) -> bool:
+    # Every silent IM ending has a boundary trace, even an empty quota cut.
     return bool(cut.get("reply") or cut.get("tool_calls") or cut.get("tool_results")
                 or cut.get("model_output_possible") or cut.get("stream_started")
-                or store.turn_has_native_output(conn, turn["id"])
+                or store.turn_has_native_output(conn, turn["id"], include_boundary=not room)
                 # A mirrored partial answer need not be part of native context.
                 or conn.scalar(select(messages.c.id).where(
                     literal_column(MESSAGE_TURN_ID_SQL) == turn["id"], messages.c.author == "agent",
@@ -197,16 +236,25 @@ def saved_progress(engine: Engine, spec: Row, sid: str) -> bool:
                 if not receipt or receipt.get("progress") == initial:
                     return False
                 effect = {"consumed": initial}
-                if not receipt.get("label"):
+                if not receipt.get("room") and not receipt.get("label"):
                     receipt["label"] = effect["label"] = _promote(conn, initial)
                 receipt["progress"] = initial
                 _save(conn, sid, receipt)
+        if receipt.get("room"):
+            return False
         publish(engine, sid, effect)
         return True
     except Exception:
         # The output already committed. Never retry it or suppress its publication.
         logger.warning("Could not project quota progress for Session=%s", sid)
         return False
+
+
+def _empty_trial(conn: Connection, turn: Row, inputs: list[Row], cut: Row, progress: bool) -> bool:
+    return (turn["initial_delivery_id"].startswith("~quota_") and not progress
+            and cut.get("model_output_possible") is False
+            and all(row.get("turn_role") == "initial" for row in inputs)
+            and not store.turn_has_unresolved_steer(conn, turn["id"]))
 
 
 def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: bool) -> Row:
@@ -229,9 +277,7 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
         result["label"] = receipt["label"]
     # A person's own Turn or steer always needs an answer. Only an exact
     # automatic re-cut with positive evidence of no progress can disappear.
-    quiet = (staged and not first and trial and not progress and cut.get("model_output_possible") is False
-             and all(row.get("turn_role") == "initial" for row in inputs)
-             and not store.turn_has_unresolved_steer(conn, turn["id"]))
+    quiet = staged and not first and _empty_trial(conn, turn, inputs, cut, progress)
     if quiet:
         if conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic")).rowcount != 1:
             raise RuntimeError("missing diagnostic")
@@ -336,7 +382,8 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
     """Run after the authoritative terminal CAS. A failed decision releases the original notice."""
     from storage import quota_notices
 
-    staged = store._json_object(before["terminal_evidence_json"]).get("quota_notice")
+    previous = store._json_object(before["terminal_evidence_json"])
+    staged = previous.get("quota_notice")
     sid, tid = turn["session_id"], turn["id"]
     initial = turn.get("initial_delivery_id") or ""
     trial = initial.startswith("~quota_")
@@ -361,6 +408,16 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
             conn.execute(update(messages).where(messages.c.id == staged, messages.c.session_id == sid,
                                                 messages.c.type == "quota_pending").values(type="quota_diagnostic"))
             _forget(conn, tid, staged)
+        elif previous.get("quota_notice_room"):
+            # Recovery may already have acknowledged this message. Never
+            # promote an IM row via the Web path, even on a failed lookup.
+            try:
+                with optional_step(conn):
+                    effect = _due(conn, tid).get("effect", {})
+                return effect if effect.get("mid") == staged and effect.get("room") else {}
+            except StepFailed:
+                logger.warning("Quota room hand-over deferred for Turn=%s", tid)
+                return {}
         else:
             released = _release(conn, sid, staged)
             if not released:
@@ -419,7 +476,103 @@ def _record_effect(conn: Connection, turn: Row, effect: Row) -> Row:
     return effect
 
 
-def recover(engine: Engine, tid: str, *, observed: str | None = None) -> None:
+def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
+    """Commit one send attempt before transport; never infer delivery from a claim."""
+    from storage import quota_continuations as quota, quota_notices
+    from storage.agent_session_rows import try_reserve_write_lock
+
+    tid, mid, room = effect["due"], effect["mid"], effect["room"]
+    with engine.begin() as conn:
+        if not try_reserve_write_lock(conn):
+            return None
+        due = _due(conn, tid)
+        if due.get("sid") != sid or due.get("effect") != effect:
+            return None
+        turn = store.get_turn(conn, tid)
+        row = conn.execute(select(messages).where(messages.c.id == mid, messages.c.session_id == sid,
+                                                   messages.c.type == "quota_pending")).mappings().first()
+        if (not turn or turn["session_id"] != sid or not row or row["platform"] != room[0]
+                or (row["parent_native_message_id"] or "") != room[2]
+                or store._json_object(row["metadata_json"]).get("turn_id") != tid
+                or store._json_object(row["metadata_json"]).get("failure_id") != effect["failure"]):
+            _forget(conn, tid, mid)
+            return None
+        attempts = due.get("attempts", 0)
+        same = matches_room(conn, sid, room)
+        discard = same is None or attempts >= (2 if same else 1) or turn["terminal_outcome"] == "completed"
+        body = row["content_text"]
+        waiting_for = None
+        if same and not discard:
+            try:
+                with optional_step(conn):
+                    owner = quota.pending(conn, sid)
+                    linked = quota.current_ending(conn, owner, for_notice=True) if owner else None
+                    if linked and linked[0]["id"] == tid:
+                        cut = linked[1]
+                        body = quota_notices.waiting_text(cut, quota_notices.future_reset(cut))
+                        waiting_for = owner["id"]
+                        receipt = _read(conn, sid)
+                        evidence = store._json_object(turn["terminal_evidence_json"])
+                        notification = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
+                        told = receipt.get("room")
+                        same_recipient = told == room
+                        # Only an unthreaded Slack DM can reopen for the same person.
+                        if room[0] == "slack" and len(room) == 4 and not room[2] and isinstance(told, list):
+                            same_recipient = told[:1] == room[:1] and told[2:] == room[2:]
+                        if (not attempts and notification.get("failure_id") == effect["failure"]
+                                and same_recipient and receipt.get("push") == "told"):
+                            progress = (receipt.get("progress") == turn["initial_delivery_id"]
+                                        or _progress(conn, turn, cut, room=True))
+                            inputs = store.deliveries_for_turn(conn, tid)
+                            discard = _empty_trial(conn, turn, inputs, cut, progress)
+                            if discard and receipt.get("owner") == turn["initial_delivery_id"]:
+                                # A silent trial replaces the wait the room already heard about.
+                                _save(conn, sid, {**receipt, "owner": waiting_for})
+                            elif (not progress and cut.get("model_output_possible") is False
+                                  and receipt.get("owner") == waiting_for and _automatic_dispatch(conn, turn, inputs)):
+                                discard = True
+            except StepFailed:
+                logger.warning("Quota wait unavailable for Turn=%s", tid)
+                body, discard, waiting_for = row["content_text"], False, None
+        if discard:
+            conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic"))
+            _forget(conn, tid, mid)
+            return None
+        _put_due(conn, tid, {**due, "attempts": attempts + 1, "moved": not same, "owner": waiting_for})
+        return body
+
+
+def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str | None, *,
+                deferred: bool = False) -> None:
+    """Only a returned platform ID can turn this pending line into proof."""
+    from storage.agent_session_rows import reserve_write_lock
+
+    tid, mid = effect["due"], effect["mid"]
+    with engine.begin() as conn:
+        reserve_write_lock(conn)
+        due = _due(conn, tid)
+        if due.get("sid") != sid or due.get("effect") != effect:
+            return
+        if deferred:
+            return _put_due(conn, tid, {**due, "attempts": due["attempts"] - 1})
+        if not native_id and not due.get("moved") and due["attempts"] < 2:
+            return
+        values = {"type": "quota_diagnostic"}
+        if native_id:
+            values.update(type="notify", native_message_id=str(native_id),
+                          metadata_json=func.json_set(messages.c.metadata_json, "$.room_sent_text", body))
+        changed = conn.execute(update(messages).where(messages.c.id == mid, messages.c.session_id == sid,
+                                                       messages.c.type == "quota_pending").values(**values))
+        _forget(conn, tid, mid)
+        if native_id and changed.rowcount and not due.get("moved"):
+            turn = store.get_turn(conn, tid)
+            stamp = turn["terminal_at"] or turn["created_at"]
+            if not conn.scalar(text(_COMPLETED_SINCE), {"sid": sid, "cut": stamp, "current": tid}):
+                _save(conn, sid, {"first": mid, "anchor": mid, "cut": stamp, "push": "told",
+                                  "room": effect["room"], "owner": due.get("owner")})
+
+
+def recover(engine: Engine, tid: str, *, observed: str | None = None, schedule_room=None) -> None:
     """One post-failure attempt. Never replay the terminal write or wait for a busy writer."""
     from storage.agent_session_rows import try_reserve_write_lock
 
@@ -459,17 +612,27 @@ def recover(engine: Engine, tid: str, *, observed: str | None = None) -> None:
                     effect = {"notice": released, "push": True}
                     logger.warning("Could not attach recovered quota receipt for Turn=%s", tid)
                 effect = _record_effect(conn, turn, effect)
+            elif effect.get("room"):
+                from storage import quota_continuations as quota
+
+                if (datetime.now(timezone.utc) >= datetime.fromisoformat(effect["expires"])
+                        and not quota.pending(conn, sid)):
+                    conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "quota_pending")
+                                 .values(type="quota_diagnostic"))
+                    _forget(conn, tid, mid)
+                    return
+                conn.execute(update(state_meta).where(state_meta.c.key == key).values(updated_at=store.turn_now_iso()))
             elif effect.get("expires") and datetime.now(timezone.utc) >= datetime.fromisoformat(effect["expires"]):
                 _forget(conn, tid, mid)
                 return
             else:
                 conn.execute(update(state_meta).where(state_meta.c.key == key).values(updated_at=store.turn_now_iso()))
-        publish(engine, sid, effect)
+        publish(engine, sid, effect, schedule_room=schedule_room)
     except Exception:
         logger.warning("Quota notice still owed for Turn=%s", tid)
 
 
-def drain(engine: Engine, cursor: str, grace: float) -> str:
+def drain(engine: Engine, cursor: str, grace: float, *, schedule_room=None) -> str:
     """Bound each existing Session recovery sweep, including Sessions still active."""
     try:
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=grace)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -479,18 +642,22 @@ def drain(engine: Engine, cursor: str, grace: float) -> str:
             ).order_by(state_meta.c.key).limit(16)).all()
         for key, observed in page:
             if observed <= cutoff:
-                recover(engine, key.split(":", 1)[1], observed=observed)
+                recover(engine, key.split(":", 1)[1], observed=observed, schedule_room=schedule_room)
         return page[-1].key if len(page) == 16 else ""
     except Exception:
         logger.warning("Could not scan pending quota notices")
         return cursor
 
 
-def publish(engine: Engine, sid: str, effect: Row) -> None:
+def publish(engine: Engine, sid: str, effect: Row, *, schedule_room=None) -> None:
     from core.message_mirror import _publish_event, _publish_session_message
     from core.web_push_notifications import maybe_notify_inbox_message
     from storage import messages_service, quota_notices
 
+    if effect.get("room"):
+        if schedule_room:
+            schedule_room(sid, effect)
+        return
     if effect.get("consumed"):
         quota_notices.publish(engine, effect["consumed"])
     if effect.get("joined"):

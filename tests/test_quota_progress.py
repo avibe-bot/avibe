@@ -46,10 +46,15 @@ async def test_first_saved_progress_changes_live_anchor_and_reload_before_end(ep
     # Even when the provider has no output evidence, the trial was productive.
     await _fail(gate, context, 1)
     assert len(_notices(engine, sid)) == 2
+    second, = set(_notices(engine, sid)) - {anchor}
     context, tid = await _accept(gate, sid)
+    assert any(r["id"] == second and "continues by itself" in r["text"] for r in _rows(engine, sid))
+    events.clear()
     await message_mirror.persist_agent_message_async(context, kind, "another attempt", metadata={"turn_id": tid})
+    assert any(name == "message.updated" and r["id"] == second and r["text"] == "quota failure" for name, r in events)
+    assert any(r["id"] == second and r["text"] == "quota failure" for r in _rows(engine, sid))
     assert [r["id"] for r in _rows(engine, sid) if r["type"] == "harness"] == [live[0]]
-    assert [r["id"] for name, r in events if name == "message.new" and r["type"] == "harness"] == [live[0]]
+    assert not any(name == "message.new" and r["type"] == "harness" for name, r in events)
 
 
 @pytest.mark.asyncio

@@ -3796,6 +3796,26 @@ class ConsolidatedMessageDispatcher:
             # sidecar to the body it finalizes.
             notify_text = materialize_citations(text, citations)
             im_notify_text = await self._resolve_im_mentions(target_context, notify_text)
+            stage = False
+            if ((not persists_without_delivery or decision.web_push)
+                    and (output_metadata or {}).get("event") == "backend_failure"):
+                spec = context.platform_specific or {}
+                registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
+                try:
+                    if registry and spec.get("turn_token"):
+                        cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
+                        stage = cut is not None and cut.cause == "quota_exhausted"
+                except Exception:
+                    logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
+            if stage and not persists_without_delivery:
+                # Pending is not a transport receipt. Leave delivery evidence
+                # empty; only the terminal hand-over may call the room told.
+                pending = await persist_agent_message(
+                    target_context, "notify", im_notify_text, metadata=output_metadata,
+                    presentation=decision, stage_quota=True,
+                )
+                if pending and pending.get("quota_staged"):
+                    return None
             try:
                 message_id = await im_client.send_message(
                     target_context, im_notify_text, parse_mode=parse_mode
@@ -3814,17 +3834,6 @@ class ConsolidatedMessageDispatcher:
             # Mirror accepted IM sends and always try to save Web notifications.
             if persists_without_delivery or message_id is not None:
                 persist_errors: list[BaseException] = []
-                stage = False
-                if (target_context.platform == "avibe" and decision.web_push
-                        and (output_metadata or {}).get("event") == "backend_failure"):
-                    spec = context.platform_specific or {}
-                    registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
-                    try:
-                        if registry and spec.get("turn_token"):
-                            cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
-                            stage = cut is not None and cut.cause == "quota_exhausted"
-                    except Exception:
-                        logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
                 persisted_notify = await persist_agent_message(
                     target_context,
                     "notify",
@@ -3834,7 +3843,7 @@ class ConsolidatedMessageDispatcher:
                     error_sink=persist_errors,
                     citations=citations,
                     presentation=decision,
-                    **({"stage_quota": True} if stage else {}),
+                    **({"stage_quota": True} if stage and persists_without_delivery else {}),
                 )
                 if delivery is not None:
                     delivery.persisted_row = persisted_notify

@@ -937,6 +937,15 @@ def _persist_agent_message_attempt(
                 # survives reload because it lives on the row, not in the delivery.
                 if citation_rows:
                     content = {**(content or {}), "citations": citation_rows}
+                room = None
+                if stage_quota and context.platform != "avibe":
+                    from storage import quota_episode
+
+                    room = [context.platform, context.channel_id, context.thread_id or ""]
+                    if (context.platform_specific or {}).get("is_dm"):
+                        room.append(context.user_id)
+                    if suppress_delivery or not session_id or not quota_episode.matches_room(conn, session_id, room):
+                        return None
                 identity = _author_identity(context, session_row)
                 metadata = {**identity, **(metadata or {})}
                 if existing_row_id:
@@ -1045,6 +1054,11 @@ def _persist_agent_message_attempt(
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
+                if room:
+                    if not appended_row or quota_episode.stage(conn, appended_row, room=room) is None:
+                        # Roll back the speculative mirror before direct delivery.
+                        raise RuntimeError("Room quota staging unavailable")
+                    return _MirrorCommit({**appended_row, "quota_staged": True})
                 if appended_row is not None and context.platform == "avibe" and session_id and not suppress_delivery:
                     if stage_quota:
                         from storage import quota_episode

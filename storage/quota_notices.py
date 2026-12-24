@@ -101,15 +101,19 @@ def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
         return None
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
              "source": cut["source_label"], "since": cut["at"]}
-    language = cut.get("notice_language", "en")
-    if reset := future_reset(cut):
+    reset = future_reset(cut)
+    if reset:
         field["reset_at"] = cut["reset_at"]
+    return ids[0], waiting_text(cut, reset), {} if running else field
+
+
+def waiting_text(cut: Row, reset: datetime | None) -> str:
+    language = cut.get("notice_language", "en")
+    if reset:
         local = reset.astimezone()
-        text = t("modelHub.recovery.quota_continue_reset", language, source=field["source"],
+        return t("modelHub.recovery.quota_continue_reset", language, source=cut["source_label"],
                  month=local.month if language == "zh" else local.strftime("%b"), day=local.day, time=local.strftime("%H:%M"))
-    else:
-        text = t("modelHub.recovery.quota_continue", language, source=field["source"])
-    return ids[0], text, {} if running else field
+    return t("modelHub.recovery.quota_continue", language, source=cut["source_label"])
 
 
 def refresh_new(engine: Engine, row: Row) -> Row:
