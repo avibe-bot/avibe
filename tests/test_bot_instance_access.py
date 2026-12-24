@@ -101,9 +101,11 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert [row["handle"] for row in data["bots"]] == ["main", "visible"]
     if role != "owner":
         assert set(data) == {"ok", "bots"}
-        assert all(set(row) == {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status",
-                                "line", "line_set_at", "last_turn_failed", "last_turn_error", "rooms"}
-                   for row in data["bots"])
+        keys = {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status",
+                "line", "line_set_at", "last_turn_failed", "last_turn_error"}
+        if role == "member":
+            keys.add("rooms")
+        assert all(set(row) == keys for row in data["bots"])
         assert all(row["agent_status"] == "idle" for row in data["bots"])
     else:
         assert data["bots"][1]["role"] == "Private duties" and data["limit"]["count"] == 1
@@ -214,6 +216,7 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
     card = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
     rows = call(client, "GET", "/api/bots").get_json()["bots"]
     for row in (card, next(r for r in rows if r["handle"] == "visible")):
+        assert ("rooms" in row) == (role != "viewer")
         assert row["line"] == "preparing" and row["line_set_at"]
         assert row["last_turn_failed"] is True
         assert row["last_turn_error"] == {"text": "Backend interrupted", "at": turn["terminal_at"]}
@@ -235,6 +238,41 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
             terminal_outcome="canceled" if role == "viewer" else "completed"))
     after = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
     assert after["last_turn_failed"] is False and after["last_turn_error"] is None
+
+
+def test_roster_and_card_require_the_same_chat_read_as_messages(installed_state, monkeypatch):
+    """A name in the roster must not authorize the Session's line or last Turn."""
+    from datetime import datetime, timezone
+    from core.services.who import set_line
+    from storage import project_access_service as access
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+
+    with create_sqlite_engine().begin() as conn:
+        for sid in ("ses_main", "ses_visible"):
+            set_line(conn, sid, sid + " activity", datetime.now(timezone.utc))
+        seed_failed_notice(conn, session_id="ses_visible")
+    original = access.bot_conversation_roles
+
+    def deny_one(conn, context, ids):
+        roles = original(conn, context, ids)
+        roles.pop("ses_visible", None)
+        return roles
+
+    monkeypatch.setattr(access, "bot_conversation_roles", deny_one)
+    reader = signed_client(installed_state, "viewer")
+    assert call(reader, "GET", "/api/sessions/ses_visible/messages").status_code == 404
+    assert call(reader, "GET", "/api/sessions/ses_main/messages").status_code == 200
+    rows = call(reader, "GET", "/api/bots").get_json()["bots"]
+    by_handle = {row["handle"]: row for row in rows}
+    assert by_handle["visible"]["display_name"] == "Visible"
+    private = {"line", "line_set_at", "last_turn_failed", "last_turn_error"}
+    for handle in ("main", "visible"):
+        card = call(reader, "GET", f"/api/bots/{handle}/card").get_json()["card"]
+        for row in (by_handle[handle], card):
+            if handle == "main":
+                assert row["line"] == "ses_main activity"
+            else:
+                assert private.isdisjoint(row)
 
 
 def test_last_failed_turn_without_a_notice_seeks_only_its_messages(installed_state):

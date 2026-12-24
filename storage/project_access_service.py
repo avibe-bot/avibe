@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config.json_time import utc_now_iso_z
-from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
+from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id, visible_bot_session_ids
 from storage.models import (
     agent_sessions,
     project_access_bindings,
@@ -379,6 +379,17 @@ def filter_accessible_projects(
     ]
 
 
+def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids: Sequence[str]) -> dict[str, str]:
+    """One conversation read boundary for individual chats and batched roster facts."""
+    if not ids or not context.can_read_instance:
+        return {}
+    if len(ids) == 1:
+        sid = ids[0]
+        return {sid: context.instance_role} if visible_bot_session_agent_id(conn, sid) is not None else {}
+    visible = visible_bot_session_ids(conn)
+    return {sid: context.instance_role for sid in ids if sid in visible}
+
+
 def get_effective_session_role(
     conn: Connection,
     context: AuthorizationContext,
@@ -387,9 +398,7 @@ def get_effective_session_role(
     bot_conversation: bool = False,
 ) -> str | None:
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
-        if context.can_read_instance and visible_bot_session_agent_id(conn, session_id) is not None:
-            return context.instance_role
-        return None
+        return bot_conversation_roles(conn, context, [session_id]).get(session_id)
     project_id = get_session_project_id(conn, session_id)
     if project_id is None:
         if context.is_instance_owner:

@@ -234,7 +234,7 @@ def bots_list():
                 rows = [bot.to_payload() for bot in bots]
             from vibe.ui_bot_card import add_roster_facts
 
-            add_roster_facts(conn, rows)
+            add_roster_facts(conn, rows, context)
             for bot, row in zip(bots, rows, strict=True):
                 if wait := holds.get(bot.session_id):
                     row.update(agent_status="waiting_for_quota", waiting_for_quota=wait)

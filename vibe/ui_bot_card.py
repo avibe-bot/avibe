@@ -8,7 +8,7 @@ from sqlalchemy import func, literal_column, select
 
 from core.bots import BotService
 from core.im_reply import bound_room_counts
-from storage import context_visibility, message_deliveries, quota_waits
+from storage import context_visibility, message_deliveries, project_access_service, quota_waits
 from storage.db import get_cached_sqlite_engine
 from storage.models import (
     MESSAGE_TURN_ID_SQL, agent_runs, agent_sessions, messages, session_turns, session_who_lines,
@@ -38,8 +38,17 @@ def _failure(conn, sid, turn_id, at):
     return {"code": "turn_failed", "at": at}
 
 
-def add_roster_facts(conn, rows: list[dict]) -> None:
-    """Only called with BotService.roster rows, i.e. active conversations visible to this reader."""
+def add_roster_facts(conn, rows: list[dict], context) -> None:
+    """Require chat read for activity and instance management for bindings."""
+    roles = project_access_service.bot_conversation_roles(conn, context, [row["session_id"] for row in rows])
+    _add_activity(conn, [row for row in rows if project_access_service.role_allows(roles.get(row["session_id"]), "viewer")])
+    if context.can_manage_instance:
+        rooms = bound_room_counts(conn, [row["handle"] for row in rows])
+        for row in rows:
+            row["rooms"] = rooms[row["handle"]]
+
+
+def _add_activity(conn, rows):
     if not rows:
         return
     s, w, t = agent_sessions.c, session_who_lines.c, session_turns.c
@@ -54,13 +63,12 @@ def add_roster_facts(conn, rows: list[dict]) -> None:
     # membership here; bots_list separately fences wait details by subject.
     failed = [sid for sid, values in facts.items() if values[3] == "failed"]
     pending = quota_waits.visible_heads(conn, failed) if failed else {}
-    rooms = bound_room_counts(conn, [row["handle"] for row in rows])
     for row in rows:
         sid = row["session_id"]
         line, stamp, turn, outcome, at = facts.get(sid, (None,) * 5)
         error = _failure(conn, sid, turn, at) if outcome == "failed" and sid not in pending else None
         row.update(line=line, line_set_at=stamp, last_turn_failed=error is not None,
-                   last_turn_error=error, rooms=rooms[row["handle"]])
+                   last_turn_error=error)
 
 
 def _running(conn, sid, agents):
@@ -89,7 +97,7 @@ def _card(handle, context, agents):
         if not bot:
             return None
         card = {"handle": handle, "session_id": bot.session_id, "when": None}
-        add_roster_facts(conn, [card])
+        add_roster_facts(conn, [card], context)
         if context.is_instance_owner:
             card["directory"] = str(bot.directory)
         if context.can_manage_instance:
