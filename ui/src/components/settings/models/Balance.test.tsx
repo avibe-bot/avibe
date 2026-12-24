@@ -40,7 +40,7 @@ const summaryOf = (account: BalanceAccount, unsupported: string[] = []): Balance
   refresh_interval_seconds: 300, accounts: [account], unsupported,
 });
 const balanceRead = (summary: BalanceSummary, over: Partial<BalanceRead> = {}): BalanceRead => ({
-  read: readyRegion(summary), summary, refreshing: false, failed: false, refresh: vi.fn(async () => undefined), ...over,
+  read: readyRegion(summary), summary, refreshing: false, failed: false, answered: null, refresh: vi.fn(async () => undefined), ...over,
 });
 const wrap = (node: React.ReactNode) => render(<I18nextProvider i18n={i18n}>{node}</I18nextProvider>);
 const showRelay = (account: BalanceAccount, over: Partial<BalanceRead> = {}, onOpenSource = vi.fn()) => {
@@ -120,6 +120,41 @@ describe('RelayBalance', () => {
     expect(read.refresh).toHaveBeenCalledTimes(1);
   });
 
+  it('one key that answers does not make the wallet of a refused one new', () => {
+    const { read } = showRelay(relay({
+      balances: [wallet({ state: 'stale', fetched_at: at(-3 * 24 * 60) })],
+      sources: [
+        key({ state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-3 * 24 * 60), today_spend: 6 }),
+        key({ source_id: 'src_b', display_name: 'Key B', basis: 'key_limit', limits: [
+          { period: '1d', limit: 10, used: 10, remaining: 0, used_pct: 100, resets_at: at(-1) },
+        ] }),
+      ],
+    }));
+    expect(screen.getByText('没查到余额，下面是 3 天前的数字。')).toBeTruthy();
+    expect(screen.getByText('3 天前读的')).toBeTruthy();
+    expect(screen.getByText('$128.40')).toBeTruthy();
+    const refused = screen.getByRole('button', { name: /Key A/ });
+    expect(within(refused).getByText('供应商拒绝了这把密钥')).toBeTruthy();
+    expect(within(refused).queryByText('今天 $6.00')).toBeNull();
+    // A limit whose reset has passed says that, not the amount it had before.
+    expect(screen.getByText('已重置，等待刷新')).toBeTruthy();
+    expect(screen.queryByText('已用 $10.00，共 $10.00')).toBeNull();
+    expect(read.refresh).not.toHaveBeenCalled();
+  });
+
+  it('a relay whose only key is refused says so beside its old figures', () => {
+    showRelay(relay({
+      state: 'stale', error_key: 'models.balance.error.refused', balances: [wallet({ state: 'stale' })],
+      sources: [key({ state: 'stale', error_key: 'models.balance.error.refused' })],
+    }));
+    expect(screen.getByText('供应商拒绝了这把密钥')).toBeTruthy();
+  });
+
+  it('a relay that tells neither a balance nor a limit says only that', () => {
+    showRelay(relay({ balances: [], sources: [key({ basis: 'plan' })] }));
+    expect(screen.getByText('中转站没有报余额。')).toBeTruthy();
+  });
+
   it('a key with limits shows each one and no wallet; one refused key says so on its own row', () => {
     showRelay(relay({
       balances: [],
@@ -153,7 +188,7 @@ describe('SourceBalance', () => {
     wrap(<SourceBalance sourceId="src_a" balance={balanceRead(summaryOf(account))} now={NOW} onOpenUsage={openUsage}
       readMonth={month([{ source_id: 'src_a', api_cost_usd: 118.2, excluded_tokens: 5 }])} />);
     expect(screen.getByText(/余额 ¥86.40，约够 2 天。/)).toBeTruthy();
-    expect(screen.getByText('近 7 天平均每天掉 ¥38.40。')).toBeTruthy();
+    expect(screen.getByText('最近平均每天掉 ¥38.40。')).toBeTruthy();
     expect(screen.getByText('¥80.00')).toBeTruthy();
     expect(screen.getByText('¥6.40')).toBeTruthy();
     const used = await screen.findByRole('button', { name: /近 30 天用了约 \$118.20（按标价估，不是账单）.*部分用量暂无价格/ });
@@ -161,10 +196,44 @@ describe('SourceBalance', () => {
     expect(openUsage).toHaveBeenCalled();
   });
 
+  it('an empty second currency is left out, and does not make a full balance look low', async () => {
+    const account = relay({
+      kind: 'direct', host: 'api.deepseek.com', display_name: 'DeepSeek',
+      balances: [wallet({ currency: 'CNY', amount: 86.4, days_left: null, daily_fall: null }), wallet({ currency: 'USD', amount: 0, days_left: null, daily_fall: null })],
+    });
+    wrap(<SourceBalance sourceId="src_a" balance={balanceRead(summaryOf(account))} now={NOW} readMonth={month([])} />);
+    expect(screen.getByText('余额 ¥86.40。').className).toContain('text-foreground');
+    await screen.findByText(/近 30 天用了约/);
+  });
+
+  it('a refused key and a read that never arrived both say so', async () => {
+    const account = relay({
+      kind: 'direct', state: 'stale', error_key: 'models.balance.error.refused', balances: [wallet({ state: 'stale' })],
+      sources: [key({ state: 'stale', error_key: 'models.balance.error.refused' })],
+    });
+    const view = wrap(<SourceBalance sourceId="src_a" balance={balanceRead(summaryOf(account))} now={NOW} readMonth={month([])} />);
+    expect(screen.getByText('供应商拒绝了这把密钥')).toBeTruthy();
+    await screen.findByText(/近 30 天用了约/);
+    view.unmount();
+    const read = { ...balanceRead(summaryOf(account)), summary: null, failed: true };
+    wrap(<SourceBalance sourceId="src_a" balance={read} readMonth={month([])} />);
+    expect(screen.getByText('暂时读不到余额')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
+    expect(read.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ api_cost_usd: 42.75, api_cost_lower_bound: true, excluded_tokens: 9 }, '近 30 天至少用了 $42.75（按标价估，不是账单）', true],
+    [{ api_cost_usd: 0, api_cost_lower_bound: true, excluded_tokens: 9 }, '近 30 天的用量暂无价格。', false],
+  ])('use without a price: %j', async (row, text, partly) => {
+    wrap(<SourceBalance sourceId="src_x" balance={balanceRead(summaryOf(relay(), ['src_x']))} readMonth={month([{ source_id: 'src_x', ...row }])} />);
+    expect((await screen.findByText(new RegExp(text.replace(/[$.()（）]/g, '\\$&')))).textContent?.includes('部分用量暂无价格')).toBe(partly);
+  });
+
   it('a vendor that tells no balance says only that; an unknown source and a relay key say nothing', async () => {
     const read = balanceRead(summaryOf(relay(), ['src_x']));
     const view = wrap(<SourceBalance sourceId="src_x" balance={read} readMonth={month([])} />);
-    expect(screen.getByText('这个供应商不提供余额查询。')).toBeTruthy();
+    expect(screen.getByText('Avibe 查不到这个供应商的余额。')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '重新查询' })).toBeNull();
     expect(await screen.findByText(/近 30 天用了约 \$0/)).toBeTruthy();
     view.unmount();
@@ -191,6 +260,20 @@ describe('useBalance', () => {
     expect(result.current.summary?.pending).toBeUndefined();
     await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000); });
     expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it('a new topic is read for at once, and answered only by that read', async () => {
+    let land: (summary: BalanceSummary) => void = () => undefined;
+    const get = vi.spyOn(modelsApi, 'getBalance').mockResolvedValueOnce(summaryOf(relay()))
+      .mockReturnValueOnce(new Promise((resolve) => { land = resolve; }));
+    const { rerender, result } = renderHook(({ topic }) => useBalance(true, topic), { initialProps: { topic: null as string | null } });
+    await waitFor(() => expect(result.current.summary).not.toBeNull());
+    rerender({ topic: 'bal_new' });
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(result.current.answered).toBeNull();
+    await act(async () => { land(summaryOf(relay({ id: 'bal_new' }))); });
+    expect(result.current.answered).toBe('bal_new');
+    expect(result.current.summary?.accounts[0].id).toBe('bal_new');
   });
 
   it('keeps the figures while it asks again and when that fails', async () => {

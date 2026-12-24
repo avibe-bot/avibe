@@ -2420,9 +2420,11 @@
         "models_other": "{{model}} 等 {{count}} 个",
         "today": "今天 {{amount}}",
         "month": "近 30 天 {{amount}}",
-        "unsupported": "这个供应商不提供余额查询。",
-        "dailyFall": "近 7 天平均每天掉 {{amount}}。",
+        "unsupported": "Avibe 查不到这个供应商的余额。",
+        "dailyFall": "最近平均每天掉 {{amount}}。",
         "monthAtList": "近 30 天用了约 {{amount}}（按标价估，不是账单）",
+        "monthAtLeast": "近 30 天至少用了 {{amount}}（按标价估，不是账单）",
+        "monthNoPrice": "近 30 天的用量暂无价格。",
         "partlyUnpriced": "部分用量暂无价格。",
         "state": {
           "amount": "余额 {{amount}}。",
@@ -2430,7 +2432,9 @@
           "amountDays_other": "余额 {{amount}}，约够 {{count}} 天。",
           "amountUnderADay": "余额 {{amount}}，不够一天。",
           "stale": "没查到余额，下面是 {{ago}}的数字。",
-          "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。"
+          "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。",
+          "limitsOnlyOne": "中转站只报了这把密钥的限额，没有报余额。",
+          "nothing": "中转站没有报余额。"
         },
         "part": {
           "total": "总余额",

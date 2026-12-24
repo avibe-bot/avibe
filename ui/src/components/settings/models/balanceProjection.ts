@@ -25,11 +25,28 @@ export const balanceIsLow = (balance: AccountBalance): boolean => (
   balance.amount <= 0 || (balance.days_left !== null && balance.days_left < BALANCE_LOW_DAYS)
 );
 
+/**
+ * The balances worth naming. An account asked directly may hold a second, empty
+ * currency, which says nothing beside a full one; an empty wallet on a relay does.
+ */
+export const shownBalances = (account: BalanceAccount): AccountBalance[] => (
+  account.kind === 'direct' && account.balances.some((item) => item.amount > 0)
+    ? account.balances.filter((item) => item.amount !== 0)
+    : account.balances
+);
+
+/** The ones read at the last try. One key's answer does not make another wallet's old figure new. */
+export const freshBalances = (account: BalanceAccount): AccountBalance[] => shownBalances(account).filter((item) => item.state === 'ok');
+
+/** A key the host turned away, whatever became of the others: only a person can mend that. */
+export const keyRefused = (source: BalanceSource): boolean => source.state !== 'ok' && source.error_key === 'models.balance.error.refused';
+
+export const limitWasReset = (limit: BalanceLimit, now: number): boolean => limit.resets_at !== null && Date.parse(limit.resets_at) <= now;
+
 /** What is left of a limit, in whole percent; a reset that has passed gave it back. Null is unlimited. */
 export function limitLeftPct(limit: BalanceLimit, now: number): number | null {
   if (limit.used_pct === null) return null;
-  const resetsAt = limit.resets_at === null ? NaN : Date.parse(limit.resets_at);
-  if (resetsAt <= now) return 100;
+  if (limitWasReset(limit, now)) return 100;
   if (limit.used_pct >= 100) return 0;
   return Math.max(1, Math.round(100 - limit.used_pct));
 }

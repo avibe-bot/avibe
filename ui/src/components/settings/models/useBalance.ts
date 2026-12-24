@@ -18,30 +18,41 @@ export type BalanceRead = {
   /** The last read, asked for or not, did not arrive. */
   failed: boolean;
   refresh: () => Promise<void>;
+  /** The `topic` whose own read has come back, whatever it said. */
+  answered: string | null;
 };
 
 /**
  * The balances, read only while something on screen shows them, every five
  * minutes while the page is visible. The server decides when a host is asked;
- * a read here is served from its last figures until one is due.
+ * a read here is served from its last figures until one is due. A new `topic`
+ * reads at once, because the figures at hand may be older than it.
  */
-export function useBalance(active: boolean): BalanceRead {
+export function useBalance(active: boolean, topic: string | null = null): BalanceRead {
   const [read, setRead] = React.useState<RegionRead<BalanceSummary>>(loadingRegion);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [answered, setAnswered] = React.useState<string | null>(null);
   const rereads = React.useRef(0);
   const [authority] = React.useState(() => createLatestAsyncAuthority<RegionRead<BalanceSummary>>((incoming) => {
     setRead((previous) => settleRegionRead(previous, incoming));
   }));
   const load = React.useCallback(async (force: boolean) => {
     setRead(beginRegionRead);
-    await authority.run(() => readRegion(() => (force ? modelsApi.refreshBalance() : modelsApi.getBalance())));
+    return authority.run(() => readRegion(() => (force ? modelsApi.refreshBalance() : modelsApi.getBalance())));
   }, [authority]);
 
   React.useEffect(() => {
     if (!active) return undefined;
-    rereads.current = 0;
-    return startVisibleTicker(() => { void load(false); }, BALANCE_POLL_MS);
-  }, [active, load]);
+    let current = true;
+    const stop = startVisibleTicker(() => {
+      rereads.current = 0;
+      void load(false).then(() => { if (current) setAnswered(topic); });
+    }, BALANCE_POLL_MS);
+    return () => {
+      current = false;
+      stop();
+    };
+  }, [active, load, topic]);
 
   const pending = foldRegionRead(read, {
     loading: () => false, unread: () => false, degraded: () => false, ready: (data) => (data.pending?.length ?? 0) > 0,
@@ -76,5 +87,6 @@ export function useBalance(active: boolean): BalanceRead {
       loading: () => false, unread: () => true, ready: () => false, degraded: (_data, cause) => cause === 'read_failed',
     }),
     refresh,
+    answered,
   };
 }

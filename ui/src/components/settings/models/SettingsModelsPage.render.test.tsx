@@ -580,7 +580,7 @@ describe('SettingsModelsPage surface branches', () => {
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/settings/models'));
     if (role === 'tab') {
       expect((await screen.findByRole('tab', { name })).getAttribute('aria-selected')).toBe('true');
-      expect(scrolled).toHaveBeenCalledWith('src_retained');
+      await waitFor(() => expect(scrolled).toHaveBeenCalledWith('src_retained'));
       expect(balance).not.toHaveBeenCalled();
     } else if (role === 'dialog') {
       const dialog = await screen.findByRole('dialog', { name });

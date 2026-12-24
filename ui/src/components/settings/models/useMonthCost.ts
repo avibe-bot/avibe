@@ -4,7 +4,7 @@ import type { UsageReport } from './types';
 
 export type MonthCost = { usd: number; lowerBound: boolean; excluded: boolean };
 
-/** What 30 days of a source's use cost at list price; null while unknown or unpriced. */
+/** What 30 days of a source's use cost at list price; null while unknown. */
 export function useMonthCost(sourceId: string, read: () => Promise<UsageReport>): MonthCost | null {
   const [known, setKnown] = React.useState<{ sourceId: string; cost: MonthCost } | null>(null);
   React.useEffect(() => {

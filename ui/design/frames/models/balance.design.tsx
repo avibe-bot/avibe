@@ -46,6 +46,15 @@ const stale: BalanceAccount = {
   balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-180) })),
   sources: wallet.sources.map((source) => ({ ...source, state: 'stale' as const, error_key: 'models.balance.error.unavailable', fetched_at: at(-180) })),
 };
+// One key was refused days ago, another still answers: the old wallet keeps its own age.
+const mixed: BalanceAccount = {
+  ...wallet,
+  balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-60 * 24 * 3), source_ids: ['src_claude'] })),
+  sources: [
+    { ...claude, state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-60 * 24 * 3) },
+    { ...gpt, basis: 'key_limit', expiry_known: true, limits: [{ period: '1d', limit: 20, used: 1.4, remaining: 18.6, used_pct: 7, resets_at: null }] },
+  ],
+};
 const direct: BalanceAccount = {
   ...wallet, id: 'bal_0000000000000002', kind: 'direct', host: 'api.deepseek.com', display_name: 'DeepSeek',
   balances: [{
@@ -55,7 +64,7 @@ const direct: BalanceAccount = {
 };
 
 const summary: BalanceSummary = { refresh_interval_seconds: 300, accounts: [wallet, direct], unsupported: ['src_xai'] };
-const balance: BalanceRead = { read: readyRegion(summary), summary, refreshing: false, failed: false, refresh: async () => undefined };
+const balance: BalanceRead = { read: readyRegion(summary), summary, refreshing: false, failed: false, answered: null, refresh: async () => undefined };
 const models = (ids: string[]) => ids.map((id) => ({ id })) as Source['models'];
 const sources = [
   { id: 'src_claude', models: models(['claude-opus-5-6', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-haiku-5']) },
@@ -63,7 +72,7 @@ const sources = [
   { id: 'src_grok', models: models(['grok-5']) },
 ] as Source[];
 const month = async () => ({
-  sources: [{ source_id: 'src_deepseek', api_cost_usd: 118.2, excluded_tokens: 0 }, { source_id: 'src_xai', api_cost_usd: 42.75, excluded_tokens: 1200 }],
+  sources: [{ source_id: 'src_deepseek', api_cost_usd: 118.2, excluded_tokens: 0 }, { source_id: 'src_xai', api_cost_usd: 42.75, api_cost_lower_bound: true, excluded_tokens: 1200 }],
 }) as unknown as UsageReport;
 
 const panel = 'mx-auto w-full max-w-lg rounded-xl border border-edge bg-popover p-6 shadow-elevation-3';
@@ -95,9 +104,11 @@ const designFrames = frames([
   ...both('relay', '中转站', 560, relay(wallet)),
   ...both('relay-limits', '密钥有限额', 640, relay(limits)),
   ...both('relay-stale', '没查到', 640, relay(stale)),
+  ...both('relay-mixed', '一把密钥被拒', 640, relay(mixed)),
   ...both('direct', '直连的供应商', 420, sourceBlocks),
   detail('detail', 1280, 860),
   detail('detail-phone', 390, 844),
+  detail('detail-phone-short', 375, 667),
 ]);
 
 export default designFrames;

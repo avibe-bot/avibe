@@ -2420,9 +2420,11 @@
         "models_other": "{{model}} and others, {{count}} in all",
         "today": "today {{amount}}",
         "month": "30 days {{amount}}",
-        "unsupported": "This provider does not report a balance.",
-        "dailyFall": "It fell {{amount}} a day on average over the last 7 days.",
+        "unsupported": "Avibe can't check this provider's balance.",
+        "dailyFall": "It has been falling {{amount}} a day on average.",
         "monthAtList": "Used in 30 days: about {{amount}} (at list price, not a bill)",
+        "monthAtLeast": "Used in 30 days: at least {{amount}} (at list price, not a bill)",
+        "monthNoPrice": "Usage in the last 30 days has no price yet.",
         "partlyUnpriced": "Some usage has no price yet.",
         "state": {
           "amount": "{{amount}} left.",
@@ -2430,7 +2432,9 @@
           "amountDays_other": "{{amount}} left, enough for about {{count}} days.",
           "amountUnderADay": "{{amount}} left, enough for less than a day.",
           "stale": "The balance could not be read. These figures are from {{ago}}.",
-          "limitsOnly": "The relay reports the limits of these keys, not a balance."
+          "limitsOnly": "The relay reports the limits of these keys, not a balance.",
+          "limitsOnlyOne": "The relay reports the limits of this key, not a balance.",
+          "nothing": "The relay does not report a balance."
         },
         "part": {
           "total": "Total",
