@@ -49,7 +49,7 @@ const topic = (running: boolean) => chatFixtures({
 const newTopic = phoneShell('/topics/new', <NewTopicPage />);
 const phone = { width: 390, height: 844, status: 'shipped' as const };
 
-export default frames([
+const designFrames = frames([
   { name: 'phone-with-whom', title: '手机 · 加号：和谁聊', ...phone, route: '/projects', fixtures: workbenchFixtures(api, shell), click: ['[data-topics-plus]'], render: phoneShell('/projects', <ProjectsPage />) },
   { name: 'phone-new-partner', title: '手机 · 点了头像之后：头像和名字，输入框已经就绪', ...phone, route: `/topics/new?with=${partner.handle}`, fixtures: chatFixtures({ api, extra: shell }), render: newTopic },
   { name: 'phone-new-temporary', title: '手机 · 临时 Agent 的那一页：只有模型在它本来的地方', ...phone, route: '/topics/new', fixtures: chatFixtures({ api, extra: shell }), render: newTopic },
@@ -62,3 +62,5 @@ export default frames([
     render: () => <SidebarColumn><WorkbenchSidebar /></SidebarColumn>,
   },
 ]);
+
+export default designFrames;
