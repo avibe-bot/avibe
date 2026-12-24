@@ -2350,10 +2350,6 @@ class Controller:
                 raise workbench_sessions_service.ReservedSessionError(raw_session_id)
 
         async def retire_session_resources() -> None:
-            agents = getattr(getattr(self, "agent_service", None), "agents", {})
-            digests = getattr(agents.get("vibey"), "digests", None)
-            if digests is not None:
-                digests.forget(raw_session_id)
             js_kernels = getattr(self, "computer_js_kernels", None)
             if js_kernels is not None:
                 js_kernels.discard_session(raw_session_id)
@@ -3433,10 +3429,6 @@ class Controller:
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.
                 for backend, agent in list(getattr(self.agent_service, "agents", {}).items()):
-                    if backend == "vibey":
-                        sent = getattr(getattr(agent, "digests", None), "sent", None)
-                        if sent is not None:
-                            sent.prune_expired()
                     if configured_id(backend):
                         # A single ownership scan handles both idle and superseded transports.
                         try:
