@@ -83,3 +83,39 @@ export function dismissSoftKeyboard(): boolean {
 export function isTouchCapableDevice(): boolean {
   return isTouchDevice;
 }
+
+let carrier: HTMLInputElement | null = null;
+
+function dropCarrier(): void {
+  carrier?.remove();
+  carrier = null;
+}
+
+/** Raise the on-screen keyboard within a tap that leads to a page whose own field is not there
+ *  yet: iOS raises it for no focus outside the tap. An unseen field holds it until the page calls
+ *  `takeCarriedKeyboard`, or for a while if none does. Does nothing without a touch screen. */
+export function carrySoftKeyboard(): void {
+  if (!isTouchDevice || typeof document === 'undefined') return;
+  dropCarrier();
+  const field = document.createElement('input');
+  field.type = 'text';
+  field.tabIndex = -1;
+  field.setAttribute('aria-hidden', 'true');
+  // 16px: a smaller font makes iOS zoom in on focus.
+  field.style.cssText = 'position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px;pointer-events:none';
+  document.body.append(field);
+  carrier = field;
+  field.focus({ preventScroll: true });
+  setTimeout(() => {
+    if (carrier === field) dropCarrier();
+  }, 15_000);
+}
+
+/** Hand a carried keyboard to the page's field: `focus` runs while the keyboard is still held.
+ *  Returns false, and runs nothing, when none was carried. */
+export function takeCarriedKeyboard(focus: () => void): boolean {
+  if (!carrier) return false;
+  focus();
+  dropCarrier();
+  return true;
+}

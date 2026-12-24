@@ -6408,6 +6408,7 @@ def test_ui_model_hub_rpc_preserves_structured_guard_data():
             entry.get("exercises", [entry.get("exercise")])[0]["path"],
         )
         for entry in API_RESPONSE_ROUTES
+        if entry["path"] != "/api/models/bots"  # Roster stays readable; see test_model_hub_bot_supply.
     ],
 )
 def test_disabled_model_hub_rest_surface_returns_feature_disabled_without_runtime_work(

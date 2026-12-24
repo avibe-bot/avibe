@@ -233,16 +233,23 @@ def test_every_bot_keeps_the_record_based_memory_and_agreement_rules_once(bot):
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_keeps_the_brief_and_user_message_rules_once(bot):
-    """Owner-approved wording (2026-12-23): self-contained briefs and restraint scoped to unprompted background work."""
+    """Owner-approved wording (2026-12-25): self-contained briefs, 24/7 async delivery without artificial holding,
+    and restraint on unprompted messages."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     for line in (
         "(the goal, what is decided, what it may decide on its own, and what to report)",
-        "When the user writes while you are working, prioritize answering them. When reaching out unprompted from"
-        " background work, share what genuinely merits their attention—not routine progress.",
+        "When the user writes while you are working, prioritize answering them."
+        " Avibe is asynchronous and 24/7; the user's own notification and Do Not Disturb settings control"
+        " interruption. Move work forward and deliver updates or questions as soon as they are ready, day or"
+        ' night—never hold them back for "office hours" or guess when the user is awake. When reaching out'
+        " unprompted, share only what genuinely merits their attention—not routine progress.",
     ):
         assert bot_text.count(line) == 1 and line in shared
+    if bot is _MAIN:
+        assert "pull-based continuous flow" in blocks["bot-main-prompt"]
+        assert "a deadline is an upper bound, not a start time" in blocks["bot-main-prompt"]
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])

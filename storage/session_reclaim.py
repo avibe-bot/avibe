@@ -441,6 +441,10 @@ def reclaim_bound_definitions(
                 mode,
             )
             continue
+        if changed and row["definition_type"] == "scheduled":
+            from storage.task_clock import remove_cron_clock
+
+            remove_cron_clock(conn, row["id"])
         for name in counters:
             summary[name] += 1
         if changed and ledger is not None:

@@ -31,6 +31,7 @@ import { AgentGraphTriggerDetail } from './AgentGraphTriggerDetail';
 import { AgentGraphOrphanStrip } from './AgentGraphOrphanStrip';
 import { AgentGraphSearch } from './AgentGraphSearch';
 import { type GraphPayload, reconcileGraphPayload, reconcileOrphans } from './agentGraphPerf';
+import { endRunningAgentFailureToastKey, endRunningAgentSuccessToastKey } from './agentGraphEndToast';
 
 const MemoAgentGraphCanvas = memo(AgentGraphCanvas);
 const MemoAgentGraphMobileList = memo(AgentGraphMobileList);
@@ -412,13 +413,16 @@ export const AgentGraphTab: React.FC = () => {
           pid: orphan.pid,
         });
         if (result.ok) {
-          showToast(t('agents.running.endedToast'), 'success');
+          showToast(t(endRunningAgentSuccessToastKey(result)), 'success');
           void fetchGraphRef.current(true);
         } else {
-          showToast(t('agents.running.endFailedToast', { error: result.error || 'failed' }), 'error');
+          const code = result.error || (result.unreachable ? 'unreachable' : 'failed');
+          console.warn('[AgentGraph] endRunningAgent failed:', code);
+          showToast(t(endRunningAgentFailureToastKey(true)), 'error');
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err), 'error');
+        console.warn('[AgentGraph] endRunningAgent request failed:', err);
+        showToast(t(endRunningAgentFailureToastKey(true)), 'error');
       }
     },
     [api, showToast, t, fetchGraphRef],

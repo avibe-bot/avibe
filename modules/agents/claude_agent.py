@@ -169,6 +169,7 @@ class ClaudeAgent(BaseAgent):
         # result. Under the runtime turn gate there is normally one active entry;
         # the list shape remains for defensive cleanup of older queued state.
         self._pending_reactions: dict[str, list[tuple[str, str]]] = {}
+        self._stop_interrupts: dict[str, asyncio.Future] = {}
         self._pending_requests: dict[str, list[AgentRequest]] = {}
         self._steering_locks: dict[str, asyncio.Lock] = {}
         self._steering_generations: dict[str, int] = {}
@@ -457,15 +458,60 @@ class ClaudeAgent(BaseAgent):
                 logger.debug("claude: failed to build error diagnostic", exc_info=True)
         return str(error)
 
+    async def _prove_claude_resume(self, request, client) -> dict | None:
+        """Only the failed main process's committed binding can authorize a continuation."""
+        code = get_claude_client_returncode(client)
+        if code is None or request is None or getattr(client, "_vibe_intentional_teardown", False):
+            return None
+        client._vibe_claude_resumable = False
+        native = getattr(client, "_vibe_native_session_id", None)
+        sid = self._reserved_agent_session_id(request.context)
+        if (not isinstance(native, str) or not native.strip() or not sid
+                or getattr(client, "_vibe_agent_session_id", None) != sid
+                or self._uses_namespaced_backend_session(request.context, subagent_name=getattr(request, "subagent_name", None))):
+            return None
+
+        def matches():
+            from sqlalchemy import select
+            from storage.db import get_cached_sqlite_engine
+            from storage.models import agent_sessions as rows
+
+            with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                return conn.execute(select(rows.c.native_session_id).where(
+                    rows.c.id == sid, rows.c.status == "active", rows.c.agent_backend == "claude",
+                )).scalar_one_or_none() == native
+
+        try:
+            async with asyncio.timeout(0.25):
+                await self.controller.flush_session_bind(sid)  # Shields the bind itself.
+                if await asyncio.to_thread(matches):
+                    client._vibe_claude_resumable = True
+                    return {"native": native, "code": code}
+        except Exception:
+            logger.debug("Could not verify Claude resume binding", exc_info=True)
+        return None
+
     def _translate_error(self, key: str, **kwargs) -> str:
-        translator = getattr(self.session_handler, "_t", None) or getattr(self.controller, "_t", None)
-        if callable(translator):
+        for owner in (getattr(self, "session_handler", None), getattr(self, "controller", None)):
             try:
-                return str(translator(key, **kwargs))
+                translator = getattr(owner, "_t", None)
+                if callable(translator):
+                    translated = translator(key, **kwargs)
+                    if isinstance(translated, str) and translated:
+                        return translated
             except Exception:
                 logger.debug("claude: failed to translate error notify", exc_info=True)
-        lang = getattr(getattr(self.controller, "config", None), "language", "en")
+        try:
+            config = getattr(getattr(self, "controller", None), "config", None)
+            raw_lang = getattr(config, "language", "en")
+            lang = raw_lang if isinstance(raw_lang, str) and raw_lang else "en"
+        except Exception:
+            logger.debug("claude: failed to look up language for error notify", exc_info=True)
+            lang = "en"
         return str(i18n_t(key, lang, **kwargs))
+
+    def _interrupt_failed_notice(self) -> str:
+        return self._translate_error("error.claudeInterruptFailed")
 
     def _format_error_notify(
         self,
@@ -497,7 +543,12 @@ class ClaudeAgent(BaseAgent):
         if returncode is not None:
             reason_key, reason_values = claude_process_exit_reason_i18n(returncode)
             reason = self._translate_error(reason_key, **reason_values)
-            message = self._translate_error("error.claudeProcessTerminated", reason=reason)
+            key = (
+                "error.claudeProcessTerminatedRetryable"
+                if getattr(client, "_vibe_claude_resumable", None) is True
+                else "error.claudeProcessTerminatedUnproved"
+            )
+            message = self._translate_error(key, reason=reason)
             resource_failure = getattr(client, "_vibe_resource_failure", None)
             if resource_failure is not None:
                 if getattr(resource_failure, "kind", None) == "pids":
@@ -760,6 +811,7 @@ class ClaudeAgent(BaseAgent):
             self._remove_pending_request(runtime_session_key, request)
             self._mark_session_idle_if_no_pending_requests(runtime_session_key)
             await self._remove_ack_reaction(request)
+            await self._prove_claude_resume(request, client)
             error_notify = self._format_error_notify(
                 e,
                 composite_key=runtime_session_key,
@@ -852,6 +904,7 @@ class ClaudeAgent(BaseAgent):
                         request,
                         diagnostic,
                         contained=contained is True,
+                        client=client,
                     )
             finally:
                 # Stop owns a prewrite rejection's terminal settlement. Keep the
@@ -925,6 +978,7 @@ class ClaudeAgent(BaseAgent):
         diagnostic: Optional[str],
         *,
         contained: bool,
+        client: Any,
     ) -> None:
         """Settle a turn whose backend produced no terminal result.
 
@@ -962,11 +1016,13 @@ class ClaudeAgent(BaseAgent):
         machine-readable cause; the footer only has to stop claiming success.
         """
 
+        # A forced Stop must carry joined inputs just like an accepted interrupt.
+        stopped = contained and getattr(client, "_vibe_intentional_teardown", None) == "stopped"
         await emit_output(
             self.controller,
             context,
             TurnEnd(
-                outcome=TurnOutcome.TEARDOWN if contained else TurnOutcome.FAILED,
+                outcome=TurnOutcome.STOPPED if stopped else TurnOutcome.TEARDOWN if contained else TurnOutcome.FAILED,
                 silent=True,
                 terminal_error=None if contained else diagnostic,
                 output=terminal_output_for(request),
@@ -1035,6 +1091,11 @@ class ClaudeAgent(BaseAgent):
                 sessions_to_clear.append(composite_id)
 
         for composite_id in sessions_to_clear:
+            # A clear retires this process itself. Release its interrupt's steering
+            # lock, leaving Stop to claim the pending request and settle it once.
+            interrupting = self._stop_interrupts.get(composite_id)
+            if interrupting and interrupting.cancel():
+                self._stop_interrupts.pop(composite_id)
             await self._cleanup_runtime_session(
                 composite_id,
                 reason="session_clear",
@@ -1981,10 +2042,14 @@ class ClaudeAgent(BaseAgent):
             return False
 
         client = self.claude_sessions[composite_key]
+        payload = getattr(request.context, "platform_specific", None) or {}
+        caller_answers = payload.get("suppress_stop_no_active_notice") and not payload.get("report_interrupt_failure")
         if not hasattr(client, "interrupt"):
             request.stop_failure_reason = "unsupported"
+            if caller_answers or get_claude_client_returncode(client) is not None:
+                return False
             await emit_output(
-                self.controller, request.context, Notice("⚠️ This Claude session cannot be interrupted; consider /new.")
+                self.controller, request.context, Notice(self._interrupt_failed_notice())
             )
             return False
 
@@ -2001,7 +2066,16 @@ class ClaudeAgent(BaseAgent):
                     return False
                 self._steering_closing_keys().add(composite_key)
                 try:
-                    await client.interrupt()
+                    interrupting = asyncio.ensure_future(client.interrupt())
+                    self._stop_interrupts[composite_key] = interrupting
+                    try:
+                        # Only clear_sessions taking over this interrupt is a Stop.
+                        # Cancellation of our caller still propagates through gather.
+                        await asyncio.gather(interrupting, return_exceptions=True)
+                        if not interrupting.cancelled() or composite_key in self._stop_interrupts:
+                            interrupting.result()
+                    finally:
+                        self._stop_interrupts.pop(composite_key, None)
                 except Exception:
                     self._steering_closing_keys().discard(composite_key)
                     self._ambiguous_interrupt_keys().add(composite_key)
@@ -2019,8 +2093,10 @@ class ClaudeAgent(BaseAgent):
         except Exception as err:
             request.stop_failure_reason = "interrupt_failed"
             logger.error(f"Failed to interrupt Claude session {composite_key}: {err}")
+            if caller_answers or get_claude_client_returncode(client) is not None:
+                return False
             await emit_output(
-                self.controller, request.context, Notice("⚠️ Failed to interrupt Claude session. Please try /new.")
+                self.controller, request.context, Notice(self._interrupt_failed_notice())
             )
             return False
 
@@ -2046,11 +2122,15 @@ class ClaudeAgent(BaseAgent):
 
         self._suppress_receiver_runtime_release.add(composite_key)
         try:
-            self._mark_session_idle_if_no_pending_requests(composite_key)
-            await self._cleanup_runtime_session(
-                composite_key,
-                reason="user_stop",
-            )
+            # /new may have closed this client meanwhile; the key can already
+            # belong to the next conversation.
+            if self.claude_sessions.get(composite_key) is client:
+                self._mark_session_idle_if_no_pending_requests(composite_key)
+                await self._cleanup_runtime_session(
+                    composite_key,
+                    expected_client=client,
+                    reason="user_stop",
+                )
         except Exception as err:
             logger.error("Failed to clean up stopped Claude session %s: %s", composite_key, err, exc_info=True)
             self._release_service_runtime_turn(request.context)
@@ -3349,6 +3429,7 @@ class ClaudeAgent(BaseAgent):
                 eof_error,
                 client=client,
             )
+            exit_fact = await self._prove_claude_resume(pending_request, client)
             error_notify = self._format_error_notify(
                 eof_error,
                 composite_key=composite_key,
@@ -3412,7 +3493,8 @@ class ClaudeAgent(BaseAgent):
                                 context,
                                 "notify",
                                 error_notify,
-                                metadata=notification.metadata,
+                                metadata=({**notification.provenance(context), "claude_process_exited": exit_fact}
+                                          if exit_fact else notification.metadata),
                                 native_message_id=notification.idempotency_key,
                             )
                         except Exception:
@@ -3449,6 +3531,7 @@ class ClaudeAgent(BaseAgent):
                 pending_request,
                 diagnostic,
                 contained=contained,
+                client=client,
             )
         finally:
             self._release_service_runtime_turn(context)
@@ -3616,6 +3699,7 @@ class ClaudeAgent(BaseAgent):
                 )
                 self._refresh_activity_provenance_barrier(composite_key)
                 return
+            exit_fact = await self._prove_claude_resume(pending_request, errored_client)
             error_notify = self._format_error_notify(
                 error,
                 composite_key=composite_key,
@@ -3692,7 +3776,8 @@ class ClaudeAgent(BaseAgent):
                             context,
                             "notify",
                             error_notify,
-                            metadata=notification.metadata,
+                            metadata=({**notification.provenance(context), "claude_process_exited": exit_fact}
+                                      if exit_fact else notification.metadata),
                             native_message_id=notification.idempotency_key,
                         )
                     except Exception:
@@ -3705,6 +3790,7 @@ class ClaudeAgent(BaseAgent):
                     pending_request,
                     diagnostic,
                     contained=contained is True,
+                    client=errored_client,
                 )
         finally:
             if not retain_runtime_turn:

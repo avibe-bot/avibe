@@ -1185,6 +1185,8 @@ export type AccountBalance = {
   /** From the balance's own falls over at most seven days; null before a day of readings. */
   daily_fall: number | null;
   days_left: number | null;
+  /** How many days of readings the two above rest on; absent from an older server. */
+  pace_days?: number | null;
   state: 'ok' | 'stale';
   fetched_at: string;
   source_ids: string[];
@@ -1192,10 +1194,11 @@ export type AccountBalance = {
 
 export type BalanceLimit = {
   period: '5h' | '1d' | '7d' | '30d' | 'total';
-  /** Null means unlimited. */
+  /** Null without such a limit, or when the host tells only the share used. */
   limit: number | null;
-  used: number;
+  used: number | null;
   remaining: number | null;
+  /** Null means unlimited. */
   used_pct: number | null;
   resets_at: string | null;
 };

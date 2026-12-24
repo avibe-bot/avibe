@@ -166,6 +166,36 @@ def test_native_message_identity_is_scoped_to_conversation(isolated_state):
     )
 
 
+def test_message_text_is_stored_once_without_losing_rich_or_legacy_content(isolated_state):
+    engine = create_sqlite_engine(isolated_state / "state" / "vibe.sqlite")
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, "ses-text")
+        for text, rich, plain, stored in (
+            ("direct", "direct", "direct", {}),
+            (None, "inferred", "inferred", {}),
+            ("", "", "", {}),
+            ("plain", "different", "plain", {"text": "different"}),
+            ("plain", None, "plain", {"text": None}),
+        ):
+            content = {"text": rich, "attachments": [{"name": "note"}]}
+            row = messages_service.append(conn, scope_id=scope, session_id="ses-text", platform="avibe",
+                                          author="user", text=text, content=content)
+            raw = conn.execute(select(messages.c.content_text, messages.c.content_json).where(
+                messages.c.id == row["id"]
+            )).one()
+            assert raw.content_text == plain
+            assert json.loads(raw.content_json) == {**stored, "attachments": [{"name": "note"}]}
+            assert row["content"] == content == {"text": rich, "attachments": [{"name": "note"}]}
+            reread = messages_service.get_message(conn, row["id"])
+            assert reread["text"] == row["text"] == plain
+            assert reread["content"] == content
+        conn.execute(messages.update().where(messages.c.id == row["id"]).values(
+            content_text=None, content_json='{"text":"legacy"}',
+        ))
+        assert messages_service.get_message(conn, row["id"])["text"] == "legacy"
+
+
 def test_native_message_lookup_returns_canonical_result_payload(isolated_state):
     engine = create_sqlite_engine(isolated_state / "state" / "vibe.sqlite")
     with engine.begin() as conn:
@@ -1028,7 +1058,8 @@ def test_delivery_snapshot_preserves_accepted_message_identity(
     assert snapshot["type"] == expected
 
 
-def test_show_annotation_reservation_flushes_as_annotation(isolated_state):
+@pytest.mark.parametrize("released_receipt", [False, True])
+def test_show_annotation_reservation_flushes_as_annotation(isolated_state, released_receipt):
     engine = create_sqlite_engine()
     legacy_prompt = (
         "[show-annotation] comment\n\nLegacy body\n\n"
@@ -1077,11 +1108,23 @@ def test_show_annotation_reservation_flushes_as_annotation(isolated_state):
             runtime_turn_id="annotation-runtime-turn",
             native_turn_id="annotation-native-turn",
         ) is not None
-        message_deliveries.materialize_start_acceptance(
+        if released_receipt:
+            # Replay a claimed Delivery whose Message was already stored by the old writer.
+            created = messages_service.canonical_message_timestamp(delivery["submitted_at"])
+            original = json.dumps({"text": legacy_prompt}, separators=(",", ":"))
+            conn.execute(messages.insert().values(
+                id=queued["id"], session_id="ses_legacy_annotation", scope_id=scope_id, platform="avibe",
+                author="harness", source="harness", author_name="show_annotation", type="annotation",
+                content_text=legacy_prompt, content_json=original, metadata_json="{}", created_at=created, updated_at=created,
+            ))
+        accepted, = message_deliveries.materialize_start_acceptance(
             conn,
             turn_id=turn_id,
             evidence={"kind": "native_start"},
         )
+        assert accepted["state"] == "accepted" and accepted["message_id"] == queued["id"]
+        raw = conn.scalar(select(messages.c.content_json).where(messages.c.id == queued["id"]))
+        assert raw == (original if released_receipt else "{}")
         visible = messages_service.get_message(conn, queued["id"])
 
     assert visible is not None
@@ -2738,15 +2781,15 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
     plan = [step for steps in plans for step in steps]
     expected_index = "ix_messages_unread_scope" if reader == "scope_counts" else "ix_messages_unread_session"
     unread_steps = [step for step in plan if expected_index in step]
-    assert len(unread_steps) == (1 if reader == "scope_counts" else 2), plan
+    assert len(unread_steps) == (1 if reader == "scope_counts" else 3), plan
     catalog = unread_steps[0]
     assert f"COVERING INDEX {expected_index} (" in catalog, catalog
     prefix = "platform=? AND type=? AND author=? AND read_at=?"
     assert all(prefix in step for step in unread_steps), unread_steps
-    # The extra JSON test can inspect only pending notices in the one reserved
-    # Session, never every ordinary notify or all communication history.
+    # Both metadata checks must seek a reserved or current Bot Session,
+    # never every ordinary notify or all communication history.
     if reader != "scope_counts":
-        assert "session_id=?" in unread_steps[1], unread_steps[1]
+        assert all("session_id=?" in step for step in unread_steps[1:]), unread_steps
     if reader == "single":
         # Publishers read on a plain connection: fetching the preview separately
         # from its count lets a concurrent commit produce a torn realtime card.

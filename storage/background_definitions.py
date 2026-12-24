@@ -20,6 +20,7 @@ from storage.definition_invalidation import DefinitionWriter
 from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
 from storage.models import agent_runs, agent_sessions, command_failure_incidents, run_definitions
 from storage.pagination import PageRequest, PageResult
+from storage.task_clock import remove_cron_clock, reset_cron_clock
 
 if TYPE_CHECKING:
     from storage.background import DefinitionWriteExpectation
@@ -182,6 +183,7 @@ class _BackgroundDefinitionsMixin:
         expected_schedule_generation: Optional[dict[str, str]] = None,
         expected_terminal_run_id: Optional[str] = None,
         retry_busy: bool = False,
+        reset_clock: bool = True,
         receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """Write a whole scheduled-task row. ``False`` means the write was REFUSED.
@@ -196,6 +198,7 @@ class _BackgroundDefinitionsMixin:
         def write():
             return self._upsert_definition(
                 self._scheduled_task_values(payload),
+                reset_clock=reset_clock,
                 receipt=receipt,
                 expect=expect,
                 definition_type="scheduled task",
@@ -252,6 +255,7 @@ class _BackgroundDefinitionsMixin:
                         metadata_json=_without_bot_pause(run_definitions.c.metadata_json))
             )
             if result.rowcount:
+                remove_cron_clock(conn, definition_id)
                 conn.execute(command_failure_incidents.delete().where(command_failure_incidents.c.definition_id == definition_id))
                 _reconcile_browser_successors(conn, definition_id)
             return bool(result.rowcount)
@@ -335,6 +339,11 @@ class _BackgroundDefinitionsMixin:
                 stmt = stmt.where(run_definitions.c.definition_type == definition_type)
             result = conn.execute(stmt)
             if result.rowcount:
+                if (enabled and current is not None and not current["enabled"]
+                        and current["definition_type"] == "scheduled" and current["schedule_type"] == "cron"):
+                    reset_cron_clock(conn, definition_id)
+                elif not enabled and definition_type != "watch":
+                    remove_cron_clock(conn, definition_id)
                 _reconcile_browser_successors(conn, definition_id)
             return bool(result.rowcount)
 
@@ -588,6 +597,7 @@ class _BackgroundDefinitionsMixin:
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         extra_predicates: Sequence[Any] = (),
+        reset_clock: bool = False,
         receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """The one full-row ``run_definitions`` write, guarded once for both types."""
@@ -618,6 +628,11 @@ class _BackgroundDefinitionsMixin:
                 extra_predicates=extra_predicates,
             )
             if written:
+                if reset_clock:
+                    if values["schedule_type"] == "cron" and values["enabled"]:
+                        reset_cron_clock(conn, values["id"])
+                    elif expect is not None:
+                        remove_cron_clock(conn, values["id"])
                 _reconcile_browser_successors(conn, values["id"])
                 if receipt is not None:
                     receipt.capture(conn, values["id"])

@@ -303,6 +303,8 @@ class Bot:
             "role": self.role,
             "agent_name": self.agent.name,
             "hide_details": self.hide_details,
+            # The order Bots were added in, for a pick whose faces never move.
+            "created_at": canonical_message_timestamp(self.agent.created_at),
             "last_user_message_at": self.last_user_message_at,
         }
 
