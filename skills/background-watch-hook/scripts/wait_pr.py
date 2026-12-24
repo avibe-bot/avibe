@@ -2774,11 +2774,14 @@ def main() -> int:
     )
     # Release worker+waiter memory between polls when running under a supervisor
     # that supports poll-wait delays, with durable on-disk cursors and no finite
-    # in-process timeout or one-off catch-up/replay flags.
+    # in-process timeout, pinned --sha, or one-off catch-up/replay flags.
+    # Pinned --sha watches reject head mismatches at startup, so keeping them in
+    # process preserves pr_head reporting when a push lands mid-wait.
     stateless_poll = (
         two_phase
         and args.state_file is not None
         and args.timeout == 0
+        and not args.sha
         and not args.catch_up
         and not args.seed_state
         and not has_explicit_since

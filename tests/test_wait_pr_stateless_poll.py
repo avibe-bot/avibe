@@ -173,7 +173,7 @@ class _FakeGitHubPRServer:
                 "head": {"sha": self.head_sha},
                 "html_url": "https://github.com/avibe-bot/avibe/pull/77",
             }
-            tag = f'W/"pr-{self.pr_state}-{self.merged_at}"'
+            tag = f'W/"pr-{self.pr_state}-{self.merged_at}-{self.head_sha}"'
         elif "/pulls?state=all" in url:
             payload, tag = list(self.pull_requests), f'W/"repo-prs-{len(self.pull_requests)}"'
         else:
@@ -356,11 +356,15 @@ def test_stateless_poll_stays_off_for_standalone_or_finite_timeout(tmp_path: Pat
         POLL_WAIT_ENV: "1",
     }
     clock = [0.0]
+    sleeps = 0
 
     def fake_monotonic() -> float:
         return clock[0]
 
     def fake_sleep(seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        assert sleeps <= 5, "unexpected infinite polling loop"
         clock[0] += max(seconds, 10.0)
 
     with (
@@ -381,6 +385,48 @@ def test_stateless_poll_stays_off_for_standalone_or_finite_timeout(tmp_path: Pat
         )
     assert code == 124, err
     assert out == ""
+    assert POLL_WAIT_PREFIX not in err
+
+
+def test_stateless_poll_excludes_pinned_sha_so_push_still_reports_pr_head(tmp_path: Path) -> None:
+    """Pinned --sha watches must stay resident so a push delivers pr_head instead of startup exit 2."""
+    module = _load_wait_pr()
+    server = _FakeGitHubPRServer()
+    state_file = tmp_path / "pr-77-pinned-sha.json"
+    pinned_sha = server.head_sha
+    seed_env = {"GH_TOKEN": "test-token", "AVIBE_WATCH_ID": "", POLL_WAIT_ENV: ""}
+    common_args = [
+        "--repo", "avibe-bot/avibe",
+        "--pr", "77",
+        "--sha", pinned_sha,
+        "--workflow", "lint",
+        "--state-file", str(state_file),
+        "--interval", "30",
+        "--timeout", "0",
+    ]
+    code, _, err = _run_wait_pr(module, server, [*common_args, "--seed-state"], seed_env)
+    assert code == 0, err
+
+    managed_env = {
+        "GH_TOKEN": "test-token",
+        "AVIBE_WATCH_ID": "wpinned12345",
+        "AVIBE_WATCH_LAST_DELIVERY": "",
+        POLL_WAIT_ENV: "1",
+    }
+
+    sleeps = 0
+
+    def push_during_sleep(_seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        assert sleeps <= 3, "unexpected infinite polling loop"
+        server.head_sha = "b" * 40
+
+    with patch.object(module.time, "sleep", side_effect=push_during_sleep):
+        code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+
+    assert code == 0, err
+    assert f"pr_head #77 {pinned_sha[:12]} -> {'b' * 12}" in out
     assert POLL_WAIT_PREFIX not in err
 
 
