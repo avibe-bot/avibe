@@ -1293,7 +1293,9 @@ export const SettingsModelsPage: React.FC<{
   const balanceHeadingRef = React.useRef<HTMLHeadingElement>(null);
   const selectedIsKey = selectedSourceId !== null
     && sources.some((source) => source.id === selectedSourceId && source.kind === 'api_key' && source.protocol !== 'search');
-  const balance = useBalance(requestedBalanceId !== null || balanceAccountId !== null || selectedIsKey, requestedBalanceId ?? balanceAccountId);
+  // Whichever of the two is on screen, a relay or a key's own detail; another one is read for at once.
+  const balanceTopic = requestedBalanceId ?? balanceAccountId ?? (selectedIsKey ? selectedSourceId : null);
+  const balance = useBalance(balanceTopic !== null, balanceTopic);
   const balanceAccount = balance.summary?.accounts.find((account) => account.id === balanceAccountId) ?? null;
   const requestedBalanceKnown = requestedBalanceId !== null
     && (balance.summary?.accounts.some((account) => account.id === requestedBalanceId) ?? false);

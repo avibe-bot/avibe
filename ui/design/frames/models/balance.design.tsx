@@ -104,7 +104,7 @@ const relay = (account: BalanceAccount) => () => (
 const sourceBlocks = (ids: string[]) => () => (
   <div className="flex flex-col gap-6 p-6">
     {ids.map((id) => (
-      <div key={id} className="mx-auto w-full max-w-[720px] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-3">
+      <div key={id} className="mx-auto w-full max-w-2xl overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-3">
         <SourceBalance sourceId={id} balance={balance} readMonth={readMonth} onOpenUsage={() => undefined} now={DESIGN_NOW} />
       </div>
     ))}

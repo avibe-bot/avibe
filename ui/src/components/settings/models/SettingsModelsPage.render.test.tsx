@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
@@ -591,6 +591,32 @@ describe('SettingsModelsPage surface branches', () => {
     } else {
       expect(screen.queryByRole('dialog')).toBeNull();
     }
+  });
+
+  it('a key\'s detail that takes the place of another one is read for at once', async () => {
+    const other: Source = { ...retainedSource, id: 'src_other', display_name: 'Other source' };
+    vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource, other]);
+    vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([takeoverAgent]);
+    vi.spyOn(modelsApi, 'getRuntimeStatus').mockResolvedValue(runtime);
+    vi.spyOn(modelsApi, 'listEvents').mockResolvedValue([]);
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(takeoverAgent);
+    const balance = vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({ refresh_interval_seconds: 300, accounts: [], unsupported: [] });
+    render(
+      <ToastProvider>
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={['/settings/models?source=src_retained']}>
+            <SettingsModelsRoute />
+            <Link to="/settings/models?source=src_other">to the other</Link>
+          </MemoryRouter>
+        </I18nextProvider>
+      </ToastProvider>,
+    );
+    await screen.findByRole('dialog', { name: retainedSource.display_name });
+    await waitFor(() => expect(balance).toHaveBeenCalledTimes(1));
+    // The open dialog takes the pointer away from the page, not the address.
+    fireEvent.click(screen.getByText('to the other'));
+    await screen.findByRole('dialog', { name: 'Other source' });
+    await waitFor(() => expect(balance).toHaveBeenCalledTimes(2));
   });
 
   it.each([['from another tab', true], ['on the open tab', false]])('an account address %s waits for a quota read newer than itself', async (_where, leaves) => {

@@ -851,6 +851,86 @@ async def test_new_api_is_read_no_oftener_than_its_sign_in_limit_allows():
 
 
 @pytest.mark.asyncio
+async def test_nothing_shortens_the_rest_of_a_relay_that_counts_reads_with_sign_ins(tmp_path):
+    """MH-BALANCE-010: a new key, a removed account, an unreadable round, a forced read or a restart would block the user's own sign-in."""
+
+    path, host, reads = tmp_path / "balances.json", _Host(site="new-api"), []
+    fails = False
+
+    async def fetch(ref, site, _root):
+        reads.append(ref.source_id)
+        if fails:
+            raise BalanceError("malformed")
+        # Every key another wallet, so each asks for a second look.
+        wallet = {"total_available": 500_000 * (1 + int(ref.source_id[4:]))}
+        return (await _read(site, _new_api({**TOKEN, "user_quota": wallet})))[0]
+
+    host.fetch = fetch
+    refs = [_ref(f"src_{index}") for index in range(12)]
+    book = host.book(path)
+    summary = _checked(await book.summary(refs, force=True))
+    assert len(reads) == 10
+    # The two that did not get their turn say so, and come first next time.
+    assert [row["error_key"] for row in summary["accounts"][0]["sources"][-2:]] == ["models.balance.error.rate_limited"] * 2
+
+    host.now += timedelta(minutes=20)
+    await book.summary(refs)
+    assert len(reads) == 20 and set(reads[10:12]) == {"src_10", "src_11"}
+
+    host.now += timedelta(minutes=19)
+    for changed in (refs[:3], [*refs[:3], _ref("src_20", generation="g2")], [], refs):
+        await book.summary(changed, force=True)
+        await host.book(path).summary(changed, force=True)
+    assert len(reads) == 20
+
+    host.now += timedelta(minutes=1)
+    fails = True
+    await host.book(path).summary(refs, force=True)
+    assert len(reads) == 30
+    host.now += timedelta(minutes=5)
+    await host.book(path).summary(refs, force=True)
+    assert len(reads) == 30
+
+
+@pytest.mark.parametrize(("token", "unit"), [
+    # Divided by a tiny unit these are infinite, which no JSON answer can carry.
+    ({"total_available": -1e100, "total_used": 1e100}, 1e-300),
+    ({"unlimited_quota": True, "user_quota": {"total_available": 1e300}}, 1e-300),
+    # Too large to be read is not "unlimited", and a negative use is not "nothing left".
+    ({"total_available": 1e15, "total_used": 0}, 1),
+    ({"total_available": 500_000, "total_used": -1_000_000}, 500_000),
+])
+@pytest.mark.asyncio
+async def test_a_relays_odd_numbers_are_malformed_never_a_figure(token, unit):
+    """MH-BALANCE-010"""
+    # Unreadable here, the relay is asked the older way, which this one does not know.
+    with pytest.raises(BalanceError) as caught:
+        await _read("new-api", _new_api({**TOKEN, **token}, {**NEW_API, "quota_per_unit": unit}))
+    assert caught.value.reason == "unsupported"
+
+
+@pytest.mark.parametrize(("hard_limit", "total_usage", "unit", "raw"), [
+    (0, -200, 500_000, False), (-5, -800, 500_000, False), (5e11, 0, 0.1, True),
+])
+@pytest.mark.asyncio
+async def test_a_finite_cap_never_reads_as_unlimited(hard_limit, total_usage, unit, raw):
+    """MH-BALANCE-010"""
+    status = {**ONE_API, "quota_per_unit": unit, "display_in_currency": not raw}
+    with pytest.raises(BalanceError) as caught:
+        await _read("new-api", _one_api(hard_limit, total_usage, status))
+    assert caught.value.reason == "malformed"
+
+
+@pytest.mark.asyncio
+async def test_an_odd_share_is_clamped_and_an_odd_expiry_is_unknown():
+    pool = {**MINIMAX["model_remains"][0], "current_interval_used_percent": "100000%", "current_interval_total_percent": "0.000001%"}
+    reading, _asked = await _read("minimax", {"/backend/account/token_plan/remains_percent": {**MINIMAX, "model_remains": [pool]}})
+    assert reading["limits"][0]["used_pct"] == 100.0
+    reading, _asked = await _read("new-api", _new_api({**TOKEN, "expires_at": False}))
+    assert reading["expiry_known"] is False
+
+
+@pytest.mark.asyncio
 async def test_a_host_that_was_no_relay_is_asked_again_once_we_know_more_relays(tmp_path):
     path = tmp_path / "balances.json"
     host = _Host(site=None)

@@ -2405,6 +2405,9 @@ scenarios:
       - tests/test_model_hub_balance.py::test_new_api_reports_the_keys_quota_and_its_wallet_only_when_told
       - tests/test_model_hub_balance.py::test_one_api_reports_a_cap_in_the_currency_it_shows
       - tests/test_model_hub_balance.py::test_new_api_is_read_no_oftener_than_its_sign_in_limit_allows
+      - tests/test_model_hub_balance.py::test_nothing_shortens_the_rest_of_a_relay_that_counts_reads_with_sign_ins
+      - tests/test_model_hub_balance.py::test_a_relays_odd_numbers_are_malformed_never_a_figure
+      - tests/test_model_hub_balance.py::test_a_finite_cap_never_reads_as_unlimited
   - id: MH-BALANCE-011
     name: A plan that tells only shares is shown without amounts, and a key without a plan is told nothing rather than called bad
     status: covered

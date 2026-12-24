@@ -62,9 +62,10 @@ _PACE_MIN_SPAN: Final = timedelta(days=1)
 _SAMPLE_SPACING: Final = timedelta(minutes=55)
 # A host that is no relay may become one; ask again after this long.
 _NOT_A_RELAY_RECHECK: Final = timedelta(days=7)
-# new-api counts a balance read with sign-ins: 20 in 20 minutes per caller address.
-_NEW_API_INTERVAL: Final = timedelta(minutes=10)
-_NEW_API_INTERVAL_PER_KEY: Final = timedelta(minutes=2)
+# new-api counts a balance read with sign-ins: 20 in 20 minutes per caller address. We take about half.
+_NEW_API_ROUND: Final = 10
+_NEW_API_REST: Final = timedelta(minutes=10)
+_NEW_API_REST_PER_READ: Final = timedelta(minutes=2)
 _CACHE_VERSION: Final = 1
 _MAX_CACHE_BYTES: Final = 2 * 1024 * 1024
 _MAX_ROWS: Final = 64
@@ -235,21 +236,24 @@ def _limit(period: str, limit: object, used: object, resets_at: Optional[datetim
 def _share(period: str, used_pct: object, resets_at: Optional[datetime]) -> Optional[dict[str, Any]]:
     """A limit told only as a share of it: no amounts."""
 
-    share = _money(used_pct)
+    share = _percent(used_pct)
     if share is None:
         return None
     return {
         "period": period, "limit": None, "used": None, "remaining": None,
-        "used_pct": _percent(share), "resets_at": _iso(resets_at) if resets_at is not None else None,
+        "used_pct": share, "resets_at": _iso(resets_at) if resets_at is not None else None,
     }
 
 
 def _cap(period: str, limit: float, used: float) -> Optional[dict[str, Any]]:
-    """A limit that is known to be one: a cap of zero is nothing left, not "unlimited"."""
+    """A limit that is known to be one: a cap of zero is nothing left, and an unreadable one is not "unlimited"."""
 
-    if limit > 0:
-        return _limit(period, limit, used, None)
-    return {"period": period, "limit": 0.0, "used": max(0.0, used), "remaining": 0.0, "used_pct": 100.0, "resets_at": None}
+    cap, spent = _money(limit), _money(used)
+    if cap is None or spent is None or spent < 0:
+        raise BalanceError("malformed")
+    if cap > 0:
+        return _limit(period, cap, spent, None)
+    return {"period": period, "limit": 0.0, "used": spent, "remaining": 0.0, "used_pct": 100.0, "resets_at": None}
 
 
 def _unix(value: object, *, per_second: int = 1) -> Optional[datetime]:
@@ -439,9 +443,10 @@ def parse_minimax(body: object, *, now: datetime) -> dict[str, Any]:
             if used is not None and total:
                 limits.append(_share(period, used / total * 100, _unix(pool.get(end), per_second=1000)))
         break
+    limits = [limit for limit in limits if limit is not None]
     if not limits:
         raise BalanceError("unsupported")
-    return _reading("plan", limits=[limit for limit in limits if limit is not None])
+    return _reading("plan", limits=limits)
 
 
 _OPENROUTER_PERIODS: Final[Mapping[object, str]] = {"daily": "1d", "weekly": "7d", "monthly": "30d", None: "total"}
@@ -487,22 +492,25 @@ def parse_new_api_token(body: object, status: Mapping[str, Any]) -> dict[str, An
     data, unit = _object(_load(body).get("data")), _quota_unit(status)
     left, used = _number(data.get("total_available")), _number(data.get("total_used"))
     unlimited = data.get("unlimited_quota")
-    if unit is None or left is None or used is None or not isinstance(unlimited, bool):
+    if unit is None or left is None or used is None or used < 0 or not isinstance(unlimited, bool):
         raise BalanceError("malformed")
     wallet = _number(_object(data.get("user_quota")).get("total_available"))
+    amount = _money(wallet / unit) if wallet is not None else None
+    if wallet is not None and amount is None:
+        raise BalanceError("malformed")
     limit = None
     if not unlimited:
         limit = _cap("total", (left + used) / unit, used / unit)
     elif wallet is None:
         limit = _limit("total", None, used / unit, None)
-    ends = _unix(data.get("expires_at"))
-    amount = _money(wallet / unit) if wallet is not None else None
+    expires = data.get("expires_at")
+    ends = _unix(expires)
     return _reading(
         "balance" if amount is not None else "key_limit",
         balances=[{"currency": "USD", "amount": amount, "topped_up": None, "granted": None}] if amount is not None else [],
         limits=[limit] if limit is not None else [], currency="USD",
         expires_at=_iso(ends) if ends is not None else None,
-        expiry_known=ends is not None or data.get("expires_at") == 0,
+        expiry_known=ends is not None or (type(expires) is int and expires == 0),
     )
 
 
@@ -520,18 +528,18 @@ def parse_one_api_billing(subscription: object, usage: object, status: Mapping[s
     bill = _load(subscription)
     cap, spent = _money(bill.get("hard_limit_usd")), _money(_load(usage).get("total_usage"))
     unit = _quota_unit(status)
-    if cap is None or spent is None or unit is None:
+    if cap is None or spent is None or spent < 0 or unit is None:
         raise BalanceError("malformed")
     spent /= 100
     unlimited = cap == _ONE_API_UNLIMITED
     if status.get("display_in_currency") is False:
         # Shown in the relay's own units, under a name that says dollars.
         cap, spent = cap / unit, spent / unit
-    if not unlimited and cap - spent <= 0:
+    if not unlimited and (cap <= 0 or cap <= spent):
         # The relay refuses a spent key before it answers here, so this is not a key's cap.
         raise BalanceError("malformed")
     ends = _unix(bill.get("access_until"))
-    limit = _limit("total", None if unlimited else cap, spent, None)
+    limit = _limit("total", None, spent, None) if unlimited else _cap("total", cap, spent)
     return _reading(
         "key_limit", limits=[limit] if limit is not None else [],
         currency="CNY" if status.get("quota_display_type") == "CNY" else "USD",
@@ -729,6 +737,9 @@ class BalanceBook:
         self._accounts: dict[str, _Account] = {}
         # What each relay address turned out to be, by its account key: a site, or None for no known relay.
         self._sites: dict[str, tuple[Optional[str], datetime]] = {}
+        # When a relay that counts our reads with sign-ins may be read again. Kept apart from the
+        # account, and in the file, so that no new key, forced read or restart shortens it.
+        self._rests: dict[str, datetime] = {}
         # Sources that served a request after their last reading, whatever it said.
         self._served: set[str] = set()
         self._slots = asyncio.Semaphore(BALANCE_MAX_CONCURRENT_ACCOUNTS)
@@ -803,7 +814,7 @@ class BalanceBook:
     async def _prepare(self, refs: Sequence[BalanceSourceRef]) -> tuple[list[_Group], list[str]]:
         async with self._load_lock:
             if not self._loaded:
-                self._accounts, self._sites = await asyncio.to_thread(self._load)
+                self._accounts, self._sites, self._rests = await asyncio.to_thread(self._load)
                 self._loaded = True
         official = self._official_hosts()
         members: dict[str, tuple[BalanceTarget, list[BalanceSourceRef]]] = {}
@@ -876,10 +887,10 @@ class BalanceBook:
         account = self._accounts.setdefault(group.key, _Account())
         if account.task is not None and not account.task.done():
             return account.task
-        site = self._sites.get(group.key)
-        if site is not None and site[0] == "new-api":
-            interval = max(interval, _NEW_API_INTERVAL, _NEW_API_INTERVAL_PER_KEY * len(group.refs))
         now = self._now()
+        rest = self._rests.get(group.key)
+        if rest is not None and timedelta(0) < rest - now <= _NEW_API_REST_PER_READ * _NEW_API_ROUND:
+            return None
         # A wait longer than any we set means the clock was set back; it is over.
         if self._closed or (
             account.cooldown_until is not None
@@ -937,8 +948,19 @@ class BalanceBook:
         fresh: dict[str, _Reading] = {}
         failures: dict[str, BalanceFailure] = {}
         host_wide: Optional[BalanceError] = None
+        refs = group.refs
+        may_ask_twice = True
+        if site == "new-api":
+            # The keys read longest ago first; what is over waits for the next round.
+            read_at = {sid: reading.fetched_at for sid, reading in account.readings.items()}
+            never = datetime.min.replace(tzinfo=timezone.utc)
+            refs = tuple(sorted(refs, key=lambda ref: read_at.get(ref.source_id, never)))
+            failures = {ref.source_id: "rate_limited" for ref in refs[_NEW_API_ROUND:]}
+            refs = refs[:_NEW_API_ROUND]
+            may_ask_twice = len(refs) < _NEW_API_ROUND
+            self._rests[group.key] = self._now() + max(_NEW_API_REST, _NEW_API_REST_PER_READ * (len(refs) + may_ask_twice))
         # One key after another: a relay sums each key's log to answer.
-        for ref in group.refs:
+        for ref in refs:
             if host_wide is not None:
                 failures[ref.source_id] = host_wide.reason
                 continue
@@ -950,7 +972,9 @@ class BalanceBook:
         if group.target.kind == "relay" and not fresh and set(failures.values()) <= {"unsupported", "malformed"}:
             # The host no longer answers like the relay it was: ask what it is next time.
             self._sites.pop(group.key, None)
-        amounts, host_wide = await self._same_wallets(group, account, site, fresh, host_wide)
+        amounts, host_wide = await self._same_wallets(
+            group, account, site, fresh, host_wide, rereads=len(refs) if site != "new-api" else int(may_ask_twice),
+        )
         account.readings.update(fresh)
         self._served.difference_update(fresh)
         account.failures = failures
@@ -965,6 +989,7 @@ class BalanceBook:
 
     async def _same_wallets(
         self, group: _Group, account: _Account, site: str, fresh: dict[str, _Reading], host_wide: Optional[BalanceError],
+        *, rereads: int,
     ) -> tuple[list[tuple[dict[str, Any], datetime, list[str]]], Optional[BalanceError]]:
         """Put the keys that reported one wallet's balance together.
 
@@ -990,7 +1015,8 @@ class BalanceBook:
             before: set[str] = set()
             again: Optional[_Reading] = None
             if any(row["amount"] != low for _sid, row in waiting[1:]):
-                if host_wide is None:
+                if host_wide is None and rereads > 0:
+                    rereads -= 1
                     try:
                         again = await self._figures(order[lead_id], site, group.target.root)
                     except BalanceError as exc:
@@ -1143,6 +1169,7 @@ class BalanceBook:
         return {
             "version": _CACHE_VERSION,
             "relays": list(RELAY_SITES),
+            "rests": {key: _iso(until) for key, until in self._rests.items() if until > self._now()},
             "sites": {key: [site, _iso(at)] for key, (site, at) in self._sites.items()},
             "accounts": {
                 key: {
@@ -1183,14 +1210,14 @@ class BalanceBook:
             except OSError as exc:
                 logger.warning("Model Hub balance file write failed: %s", type(exc).__name__)
 
-    def _load(self) -> tuple[dict[str, _Account], dict[str, tuple[Optional[str], datetime]]]:
+    def _load(self) -> tuple[dict[str, _Account], dict[str, tuple[Optional[str], datetime]], dict[str, datetime]]:
         """Read the last-good figures; anything unreadable is simply read again."""
 
         assert self._cache_path is not None
         try:
             raw = _read_cache_bytes(self._cache_path, limit=_MAX_CACHE_BYTES)
             if raw is None:
-                return {}, {}
+                return {}, {}, {}
             if len(raw) > _MAX_CACHE_BYTES:
                 raise ValueError("too large")
             document = json.loads(raw, parse_constant=_not_json)
@@ -1206,10 +1233,11 @@ class BalanceBook:
                 for key, (site, at) in document["sites"].items()
                 if same or site in RELAY_SITES
             }
+            rests = {str(key): _stored_time(until) for key, until in document.get("rests", {}).items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
             logger.warning("Model Hub balance file is unreadable; starting over: %s", type(exc).__name__)
-            return {}, {}
-        return accounts, sites
+            return {}, {}, {}
+        return accounts, sites, rests
 
     @staticmethod
     def _load_account(item: Mapping[str, Any]) -> _Account:
