@@ -153,27 +153,29 @@ describe.each([
   {
     lng: 'zh' as const,
     title: '话题',
+    use: '启用话题',
     summary: '实验中：会话和项目合成一个列表。',
-    description: '关掉后回到现在的界面，内容都保留。',
+    description: '关掉后回到原来的界面，内容都保留。',
     badgeOn: '已开启',
     badgeOff: '关闭',
     saveFailed: '没能保存话题设置，请重试。',
-    loadFailed: '读取话题设置失败，请重试。',
+    loadFailed: '没能读取话题设置。',
     retryLabel: '重试',
   },
   {
     lng: 'en' as const,
     title: 'Topics',
+    use: 'Use Topics',
     summary: 'Experimental: sessions and projects in one list.',
-    description: "Turning it off brings back today's interface. Everything is kept.",
+    description: 'Turning it off brings back the previous interface. Everything is kept.',
     badgeOn: 'On',
     badgeOff: 'Off',
-    saveFailed: "Couldn't save topics setting. Try again.",
-    loadFailed: 'Could not load topics setting. Try again.',
+    saveFailed: "Couldn't save the Topics setting. Try again.",
+    loadFailed: "Couldn't load the Topics setting.",
     retryLabel: 'Retry',
   },
 ])('Settings › Experimental › Topics ($lng)', ({
-  lng, title, summary, description, badgeOn, badgeOff, saveFailed, loadFailed, retryLabel,
+  lng, title, use, summary, description, badgeOn, badgeOff, saveFailed, loadFailed, retryLabel,
 }) => {
   it('renders the owner-only row without a switch, with on/off badge and exact copy, and zero extra requests on the list', async () => {
     const server = createTopicSettingServer(false);
@@ -225,11 +227,12 @@ describe.each([
     try {
       await renderView({ lng, role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
       await screen.findByRole('heading', { name: title, level: 1 });
+      expect(screen.getByText(use)).toBeTruthy();
       expect(screen.getByText(summary)).toBeTruthy();
       expect(screen.getByText(description)).toBeTruthy();
       expect(server.getInits[0]?.cache).toBe('no-store');
 
-      const toggle = screen.getByRole('switch', { name: title }) as HTMLButtonElement;
+      const toggle = screen.getByRole('switch', { name: use }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
       expect(toggle.getAttribute('aria-checked')).toBe('false');
       expect(toggle.getAttribute('aria-busy')).toBeNull();
@@ -277,7 +280,7 @@ describe.each([
     await renderView({ lng, role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain(loadFailed);
-    const toggle = screen.getByRole('switch', { name: title }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: use }) as HTMLButtonElement;
     expect(toggle.disabled).toBe(true);
 
     const retryButton = within(alert).getByRole('button', { name: retryLabel });
@@ -303,7 +306,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
 
     try {
       await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-      const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+      const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
 
       fireEvent.click(toggle);
@@ -348,7 +351,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
 
     try {
       await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-      const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+      const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
 
       fireEvent.click(toggle);
@@ -382,7 +385,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
 
     try {
       await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-      const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+      const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
 
       fireEvent.click(toggle);
@@ -413,7 +416,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
 
     try {
       await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-      const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+      const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
 
       fireEvent.click(toggle);
@@ -446,7 +449,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     server.install();
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
 
     fireEvent.click(toggle);
@@ -474,7 +477,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     server.install();
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
 
     vi.useFakeTimers();
@@ -501,7 +504,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     expect(capturedSignal?.aborted).toBe(true);
     expect(toggle.getAttribute('aria-busy')).toBeNull();
     expect(toggle.getAttribute('aria-checked')).toBe('false');
-    expect(screen.getByRole('alert').textContent).toContain("Couldn't save topics setting");
+    expect(screen.getByRole('alert').textContent).toContain("Couldn't save the Topics setting");
 
     // Server later finishes committing ON and emits experiments.changed -> page follows it.
     server.enabled = true;
@@ -522,7 +525,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
     await screen.findByRole('alert');
-    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     expect(toggle.disabled).toBe(true);
 
     // Server comes back while user is away; returning the page to the front recovers automatically.
@@ -548,7 +551,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     server.install();
 
     const view = await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     expect(toggle.getAttribute('aria-checked')).toBe('false');
 
@@ -570,7 +573,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
 
     try {
       await renderView({ lng: 'zh', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: true });
-      const toggle = screen.getByRole('switch', { name: '话题' }) as HTMLButtonElement;
+      const toggle = screen.getByRole('switch', { name: '启用话题' }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
       expect(toggle.getAttribute('aria-checked')).toBe('true');
 
@@ -596,7 +599,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     server.install();
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     expect(toggle.getAttribute('aria-checked')).toBe('false');
 
@@ -619,7 +622,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     server.install();
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     expect(toggle.disabled).toBe(true);
     expect(getCalls).toBe(1);
 
@@ -628,7 +631,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
       announceExperimentsChanged();
     });
     const alert = await screen.findByRole('alert');
-    expect(alert.textContent).toContain('Could not load topics setting. Try again.');
+    expect(alert.textContent).toContain("Couldn't load the Topics setting.");
     const retryButton = within(alert).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
     expect(retryButton.disabled).toBe(false);
     expect(toggle.disabled).toBe(true);
@@ -660,7 +663,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
 
     try {
       await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-      const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+      const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
 
       fireEvent.click(toggle);
@@ -695,7 +698,7 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     server.install();
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
 
     const wrapper = toggle.parentElement!;

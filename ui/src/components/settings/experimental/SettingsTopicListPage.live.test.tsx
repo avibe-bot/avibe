@@ -117,7 +117,7 @@ describe('SettingsTopicListPage live changeover through AuthGuard', () => {
     );
 
     expect((await screen.findByTestId('live-mode')).textContent).toBe('projects');
-    const toggle = screen.getByRole('switch', { name: 'settings.experimental.topicList.title' }) as HTMLButtonElement;
+    const toggle = screen.getByRole('switch', { name: 'settings.experimental.topicList.use' }) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     expect(mounts).toBe(1);
 

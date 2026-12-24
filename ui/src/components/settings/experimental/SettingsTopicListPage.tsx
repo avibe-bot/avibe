@@ -321,7 +321,7 @@ const TopicListOwnerPage: React.FC = () => {
       >
         <SettingsPanel
           variant="preference"
-          title={t('settings.experimental.topicList.title')}
+          title={t('settings.experimental.topicList.use')}
           description={t('settings.experimental.topicList.description')}
           actions={(
             // The busy sign stands beside the switch and takes no room, so the switch never moves under
@@ -334,7 +334,7 @@ const TopicListOwnerPage: React.FC = () => {
                 onCheckedChange={handleToggle}
                 disabled={confirmed === null}
                 aria-busy={saving || undefined}
-                label={t('settings.experimental.topicList.title')}
+                label={t('settings.experimental.topicList.use')}
               />
               {saving && (
                 <span className="pointer-events-none absolute inset-y-0 left-full ml-2 flex animate-skeleton-reveal items-center motion-reduce:animate-none sm:left-auto sm:right-full sm:ml-0 sm:mr-2">

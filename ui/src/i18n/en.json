@@ -3789,11 +3789,12 @@
       "topicList": {
         "title": "Topics",
         "summary": "Experimental: sessions and projects in one list.",
-        "description": "Turning it off brings back today's interface. Everything is kept.",
+        "use": "Use Topics",
+        "description": "Turning it off brings back the previous interface. Everything is kept.",
         "badgeOn": "On",
         "badgeOff": "Off",
-        "loadFailed": "Could not load topics setting. Try again.",
-        "saveFailed": "Couldn't save topics setting. Try again."
+        "loadFailed": "Couldn't load the Topics setting.",
+        "saveFailed": "Couldn't save the Topics setting. Try again."
       },
       "contextRewrite": {
         "title": "Context rewrite",

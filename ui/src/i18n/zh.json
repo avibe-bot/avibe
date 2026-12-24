@@ -3789,10 +3789,11 @@
       "topicList": {
         "title": "话题",
         "summary": "实验中：会话和项目合成一个列表。",
-        "description": "关掉后回到现在的界面，内容都保留。",
+        "use": "启用话题",
+        "description": "关掉后回到原来的界面，内容都保留。",
         "badgeOn": "已开启",
         "badgeOff": "关闭",
-        "loadFailed": "读取话题设置失败，请重试。",
+        "loadFailed": "没能读取话题设置。",
         "saveFailed": "没能保存话题设置，请重试。"
       },
       "contextRewrite": {
