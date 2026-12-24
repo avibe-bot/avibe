@@ -49,7 +49,12 @@ import { RouteSurfaceActivityBoundary } from './RouteSurfaceActivityBoundary';
 import { MobileBrandHeader, type ShellNavItem } from './MobileChrome';
 import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { useViewportHeightVar } from '../lib/useViewportHeightVar';
-import { APP_SHELL_SCROLL_ID, forgetMobileProjectsListUnlessPreserved } from '../lib/mobileProjectsListMemory';
+import {
+  APP_SHELL_SCROLL_ID,
+  forgetMobileProjectsListUnlessPreserved,
+  isWorkbenchTabPath,
+} from '../lib/mobileProjectsListMemory';
+import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
 import { useLatestRef } from '../lib/useLatestRef';
 import { useNativeOuterScrollLock } from '../lib/useNativeOuterScrollLock';
@@ -499,6 +504,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
+  const topicListEnabled = useTopicListEnabled();
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -765,7 +771,12 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // across the four capability pages.
   const workbenchTabs: ShellNavItem[] = [
     { to: '/inbox', label: t('nav.inbox'), icon: Inbox, badge: totalUnread + pendingVaultRequests.requests.length + pendingDeviceRequests.requests.length },
-    { to: '/projects', label: t('nav.workbench'), icon: FolderTree },
+    {
+      to: '/projects',
+      label: t('nav.workbench'),
+      icon: FolderTree,
+      match: (p: string) => isWorkbenchTabPath(p, topicListEnabled),
+    },
     ...(capabilities.can_use_agents || capabilities.can_use_skills || capabilities.can_use_vault_secrets ? [{
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
       label: t('nav.capabilities'),
