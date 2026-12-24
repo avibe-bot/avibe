@@ -30,6 +30,20 @@ _INSERT = text("""
 """)
 
 
+def reserve_number(conn: Connection) -> int:
+    """Allocate in the caller's transaction for a record stored elsewhere.
+
+    Only the AUTOINCREMENT high-water mark survives. A rollback undoes the
+    allocation together with the caller's record; never publish before commit.
+    """
+    number = conn.exec_driver_sql(
+        "INSERT INTO agent_messages(receiver_session_id, wished, reply_wanted, created_at) "
+        "VALUES ('', '', 0, '')"
+    ).lastrowid
+    conn.exec_driver_sql("DELETE FROM agent_messages WHERE number=?", (number,))
+    return number
+
+
 def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
     """Replace the ordinary upsert inside enqueue_run's run_update_event_transaction.
 
@@ -38,12 +52,14 @@ def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
     A failed Run insert must propagate out of that same transaction.
     """
     source = values.get("source_kind")
-    if values["run_type"] != "agent_run" or source not in ("agent", "cli") or not values.get("session_id"):
+    sender = values.get("source_actor") if source == "agent" else None
+    # A scheduler-originated Run can carry the legacy 'agent' kind without a caller.
+    if (values["run_type"] != "agent_run" or source not in ("agent", "cli")
+            or not values.get("session_id") or (source == "agent" and not sender)):
         enqueue_run_in_connection(conn, values)
         return None
 
-    sender = values.get("source_actor") if source == "agent" else None
-    if not values["id"] or (source == "agent" and not sender):
+    if not values["id"]:
         raise ValueError("invalid_message_identity")
     metadata = json.loads(values["metadata_json"])
     answers = metadata.get("answers")

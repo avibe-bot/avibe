@@ -211,6 +211,25 @@ def test_member_send_masks_unknown_private_and_view_only_destinations(home, monk
         assert send(address) == dict(ok=False, code='unknown_address', bots=[]), address
 
 
+@pytest.mark.parametrize('suffix', ['', '/17'])
+def test_topic_cannot_fall_through_to_a_bot_or_enqueue(home, suffix):
+    from core.control_requests import new_request
+    from storage.agent_session_rows import create_agent_session_row, is_partner_topic
+    from vibe.internal_client import control_request_sync
+
+    topic = 'top23456789ab'
+    assert is_partner_topic(topic)
+    store = scheduled_tasks.TaskExecutionStore()
+    with store.sqlite_backend.engine.begin() as conn:
+        create_agent_session_row(conn, session_id=topic, session_anchor=topic, agent_backend='vibey',
+                                 scope_id=None, workdir=str(home))
+    request = new_request('message.send', dict(address=topic + suffix, message='hello', queue=False, no_reply=False))
+    assert control_request_sync(request.to_payload())['payload']['code'] == 'unknown_address'
+    with store.sqlite_backend.engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT number FROM agent_messages').all()
+        assert not conn.exec_driver_sql('SELECT id FROM agent_runs WHERE session_id=?', (topic,)).all()
+
+
 def test_help_examples_parse_against_the_real_cli():
     """The examples in ``vibe bot --help`` and ``vibe agent run --help`` are live callers."""
     examples = re.findall(r"^\s+(vibe (?:bot|agent run) .+)$", cli._bot_examples_text() + cli._agent_run_examples_text(), re.M)

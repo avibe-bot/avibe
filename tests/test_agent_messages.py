@@ -10,7 +10,7 @@ from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from storage import migrations
-from storage.agent_messages import WrongAnswer, enqueue_message_run
+from storage.agent_messages import WrongAnswer, enqueue_message_run, reserve_number
 from storage.background import SQLiteBackgroundTaskStore
 from storage.background_turn_runs import run_update_event_transaction
 from storage.db import create_sqlite_engine
@@ -56,14 +56,36 @@ def test_one_counter_and_record_per_run_not_per_prompt(engine):
         assert json.loads(runs[1].metadata_json)["answers"] == 1
 
 
+def test_reserved_numbers_share_one_counter_without_creating_messages(engine):
+    first = _send(engine, "first")
+    with engine.begin() as conn:
+        reserved = reserve_number(conn)
+        assert conn.exec_driver_sql("SELECT number FROM agent_messages").scalars().all() == [first]
+    with pytest.raises(RuntimeError, match="abort letter"):
+        with engine.begin() as conn:
+            unpublished = reserve_number(conn)
+            raise RuntimeError("abort letter")
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT seq FROM sqlite_sequence WHERE name='agent_messages'").scalar_one() == reserved
+        second = reserve_number(conn)
+    assert unpublished == second
+    last = _send(engine, "last")
+    assert first < reserved < second < last
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT number FROM agent_messages ORDER BY number").scalars().all() == [first, last]
+        assert conn.exec_driver_sql("SELECT id FROM agent_runs ORDER BY id").scalars().all() == ["first", "last"]
+        assert not conn.exec_driver_sql("SELECT number FROM agent_message_bodies").all()
+
+
 def test_only_direct_messages_numbered(engine):
     for kind in ("callback", "harness_failure_report"):
         assert _send(engine, kind, kind=kind) is None
     for trigger in ("watch", "scheduled", "hook_send", "task_escalation"):
         assert _send(engine, trigger, run_type=trigger) is None
+    assert _send(engine, "legacy", sender=None) is None
     assert _send(engine, "first") == 1
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT count(*) FROM agent_runs").scalar() == 7
+        assert conn.exec_driver_sql("SELECT count(*) FROM agent_runs").scalar() == 8
 
 
 def test_only_exact_reverse_endpoints_can_answer(engine):
@@ -151,7 +173,7 @@ def test_numbering_is_one_extra_statement_with_bounded_seeks(engine):
 
 def test_predecessor_writes_and_high_water_survive_upgrade_and_rollback(tmp_path):
     path = tmp_path / "upgrade.sqlite"
-    parent, revision = "20261224_0139", "20261225_0140"
+    parent, revision = "20261225_0140", "20261225_0141"
     migrations.run_migrations(path, revision=parent)
 
     def old_writer(key):

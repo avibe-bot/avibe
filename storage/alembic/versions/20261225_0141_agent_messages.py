@@ -3,8 +3,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "20261225_0140"
-down_revision = "20261224_0139"
+revision = "20261225_0141"
+down_revision = "20261225_0140"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"
@@ -34,15 +34,15 @@ def upgrade() -> None:
     op.create_table("session_message_when", sa.Column("session_id", sa.String(), primary_key=True),
                     sa.Column("line", sa.Text(), nullable=False), sa.Column("set_at", sa.String(), nullable=False),
                     if_not_exists=True)
-    for name, columns, predicate in (
-        ("in", ["receiver_session_id", "held_state", "created_at"], None),
-        ("out", ["sender_session_id", "created_at"], None),
-        ("pair", ["sender_session_id", "receiver_session_id", "created_at"], None),
-        ("answer", ["answers"], "answers IS NOT NULL"),
-        ("expire", ["body_until"], "body_until IS NOT NULL"),
-    ):
-        op.create_index(f"ix_agent_messages_{name}", "agent_messages", columns, if_not_exists=True,
-                        sqlite_where=sa.text(predicate) if predicate else None)
+    op.create_index("ix_agent_messages_in", "agent_messages", ["receiver_session_id", "held_state", "created_at"],
+                    if_not_exists=True)
+    op.create_index("ix_agent_messages_out", "agent_messages", ["sender_session_id", "created_at"], if_not_exists=True)
+    op.create_index("ix_agent_messages_pair", "agent_messages", ["sender_session_id", "receiver_session_id", "created_at"],
+                    if_not_exists=True)
+    op.create_index("ix_agent_messages_answer", "agent_messages", ["answers"],
+                    sqlite_where=sa.text("answers IS NOT NULL"), if_not_exists=True)
+    op.create_index("ix_agent_messages_expire", "agent_messages", ["body_until"],
+                    sqlite_where=sa.text("body_until IS NOT NULL"), if_not_exists=True)
 
 
 def downgrade() -> None:

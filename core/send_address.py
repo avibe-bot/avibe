@@ -20,7 +20,11 @@ class SendAddress:
         from sqlalchemy import select
 
         from core.bots import is_valid_handle
+        from storage.agent_session_rows import is_partner_topic
         from storage.models import agent_sessions
+
+        if is_partner_topic(self.name):
+            raise AddressError("unknown_address", self.name)
 
         # Even an archived or inaccessible Session shadows a handle. Never
         # reroute on a refusal, or let a new Bot intercept its messages.
