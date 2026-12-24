@@ -2295,6 +2295,19 @@ pre,
   -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
   mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent);
 }
+/* Desktop sidebar topic row without resting right-edge marks: fade the title's right edge
+   behind the hover/focus/open ⋯ trigger instead of painting a backdrop over the row ground. */
+@media (hover: hover) and (pointer: fine) {
+  .group\/sess:hover .topic-row-title-hover-fade,
+  .group\/sess:focus-within .topic-row-title-hover-fade {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+    mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+  }
+}
+.topic-row-title-hover-fade[data-menu-open='true'] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+  mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent calc(100% - 14px));
+}
 
 /* Loading without a spinner (ui/design: system/skeleton/*). A list that knows
    nothing yet draws skeleton blocks the size of its rows; the `skeleton-shimmer`

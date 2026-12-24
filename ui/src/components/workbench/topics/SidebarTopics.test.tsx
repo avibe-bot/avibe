@@ -476,6 +476,9 @@ describe('SidebarTopics (desktop sidebar)', () => {
     expect(restEnd.className).not.toContain(' opacity-0');
     expect(ellipsisBtn.className).toContain('opacity-0');
     expect(ellipsisBtn.className).toContain('group-hover/sess:opacity-100');
+    expect(ellipsisBtn.className).not.toContain('bg-sidebar');
+    // Row with resting pin/unread does NOT apply the title right-edge fade mask.
+    expect(row.querySelector('.topic-row-title-hover-fade')).toBeNull();
 
     // 2. Menu open: ⋯ is visible (opacity-100) while rest marks (number + pin) are visually hidden (opacity-0)
     //    yet the unread count stays in the DOM for screen readers.
@@ -486,6 +489,56 @@ describe('SidebarTopics (desktop sidebar)', () => {
     expect(ellipsisOpen.className.split(/\s+/)).toContain('opacity-100');
     expect(restEndOpen.querySelector('[data-unread-count]')?.textContent).toBe('3');
     view.unmount();
+
+    // Plain row (no pin, no unread) fades its title under ⋯ on fine-pointer hover/focus/open menu;
+    // a solo context-edited row puts its badge inside [data-topic-rest-end] to yield to ⋯,
+    // while a context-edited row with pin/unread keeps the badge visible outside [data-topic-rest-end].
+    const plainTopic = makeTopic('plain_1', null, 1, { pinned: false });
+    const editedSoloTopic = makeTopic('edited_solo', null, 2, { pinned: false, context_edited: true });
+    const editedUnreadTopic = makeTopic('edited_unread', null, 3, { pinned: false, context_edited: true });
+    const plainStore: TopicListStore = {
+      ...topicStore,
+      group: (place) =>
+        place === null
+          ? { rows: [plainTopic, editedSoloTopic, editedUnreadTopic], total: 3, hasMore: false, loading: false, loadingMore: false, error: false }
+          : { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+    };
+    const plainView = render(
+      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider value={plainStore}>
+              <TopicUnreadContext.Provider value={makeUnread({ byId: { edited_unread: 2 } })}>
+                <MemoryRouter initialEntries={['/']}>
+                  <SidebarTopics onTopicMenu={onTopicMenu} activeMenuSessionId="plain_1" />
+                </MemoryRouter>
+              </TopicUnreadContext.Provider>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+    const plainRow = document.querySelector('[data-topic="plain_1"]') as HTMLElement;
+    const fadedTitle = plainRow.querySelector('.topic-row-title-hover-fade');
+    expect(fadedTitle).toBeTruthy();
+    expect(fadedTitle?.getAttribute('data-menu-open')).toBe('true');
+
+    const editedSoloRow = document.querySelector('[data-topic="edited_solo"]') as HTMLElement;
+    expect(editedSoloRow.querySelector('[data-topic-rest-end] [data-session-context-edited]')).toBeTruthy();
+    expect(editedSoloRow.querySelector('.topic-row-title-hover-fade')).toBeNull();
+
+    const editedUnreadRow = document.querySelector('[data-topic="edited_unread"]') as HTMLElement;
+    expect(editedUnreadRow.querySelector('[data-session-context-edited]')).toBeTruthy();
+    expect(editedUnreadRow.querySelector('[data-topic-rest-end] [data-session-context-edited]')).toBeNull();
+    plainView.unmount();
 
     // 3. Coarse pointer (iPad / touch): no ⋯ button at all; unread count stays visible.
     const origMatchMedia = window.matchMedia;
