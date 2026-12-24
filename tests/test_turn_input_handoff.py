@@ -344,6 +344,69 @@ def _complete(conn, turn_id):
                            evidence_kind="terminal_result")
 
 
+def test_claude_clear_takes_over_unanswered_stop_and_carries_the_report(managers):
+    from types import SimpleNamespace
+
+    from core.session_turns import Turn
+    from modules.agents.claude_agent import ClaudeAgent
+    from tests.test_claude_agent_sessions import _StubController
+
+    manager, _, engine, _, _ = managers
+    turn_id, ctx = asyncio.run(_activate(manager))
+    report = _merge(manager, "joined report")
+    _run(engine, "report", report)
+    key = "wechat_o9:/tmp/work"
+    controller = _StubController()
+    agent = ClaudeAgent(controller)
+    entered = asyncio.Event()
+
+    async def interrupt():
+        entered.set()
+        await asyncio.Event().wait()
+
+    async def signal(context):
+        request = SimpleNamespace(context=context, composite_session_id=key, stop_failure_reason=None)
+        handled = await agent.handle_stop(request)
+        context.platform_specific["stop_failure_reason"] = request.stop_failure_reason
+        return handled
+
+    async def emit(context, kind, text, **options):
+        manager.on_terminal_result(context, is_error=False, settled_by=options["output"].settled_by)
+        manager.on_terminal_delivery_complete(context)
+
+    controller.emit_agent_message = AsyncMock(side_effect=emit)
+    client = controller.claude_sessions[key] = SimpleNamespace(interrupt=interrupt, disconnect=AsyncMock())
+    agent._pending_requests[key] = [SimpleNamespace(context=ctx)]
+    agent._remove_ack_reaction = AsyncMock()
+    agent._remove_specific_pending_reaction = AsyncMock()
+    manager.controller.command_handler.handle_stop = signal
+
+    async def exercise():
+        holder = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight["ses_fsm"] = Turn(task=holder, context=ctx, logical_turn_id=turn_id)
+        stopping = asyncio.create_task(manager.cancel("ses_fsm", person_stop=True, wait_for_interrupt=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert await asyncio.wait_for(agent.clear_sessions("wechat-user"), 2) == 1
+            result = await asyncio.wait_for(stopping, 2)
+            assert result["ok"] and not result.get("joined_existing_interrupt")
+            await manager._join_session_terminal("ses_fsm")
+        finally:
+            stopping.cancel()
+            holder.cancel()
+            await asyncio.gather(stopping, holder, return_exceptions=True)
+            manager.in_flight.pop("ses_fsm", None)
+
+    asyncio.run(exercise())
+    client.disconnect.assert_awaited_once()
+    controller.emit_agent_message.assert_awaited_once()
+    call = controller.emit_agent_message.await_args
+    assert (call.args[1], call.kwargs["level"], call.kwargs["output"].settled_by) == ("result", "silent", "stopped")
+    with engine.connect() as conn:
+        assert store.get_turn(conn, turn_id)["settled_by"] == "stopped"
+        assert _run_delivery(conn, "report") == report + "~carry"
+
+
 def test_a_stopped_turn_carries_what_other_sessions_sent_and_nothing_else(managers):
     manager, _, engine, _, _ = managers
     turn_id, _ = asyncio.run(_activate(manager, text="selected work"))

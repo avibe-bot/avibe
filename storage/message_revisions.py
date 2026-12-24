@@ -375,8 +375,7 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         INSERT INTO message_revisions(message_id,revision,author_session_id,author_agent_id,at,display_json)
         VALUES (?,1,?,?,?,?)
     ''', (mid, sid, author, row['updated_at'], json.dumps(display)))
-    # The receipt just wrote both text columns. Tag the same display in this
-    # transaction without serializing a public projection over the model.
+    # Tag the stored display without serializing a public projection over the model.
     conn.exec_driver_sql('''
         UPDATE messages SET content_json=json_set(content_json,'$.revision',1,'$.revised_at',NULL,'$.withdrawn',json('false'))
         WHERE id=? AND session_id=?
@@ -473,11 +472,12 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
                                      json.dumps(receipt) if op_key else None)))
     body = {**display, **{key: previous[key] for key in ('model', 'seen_revision') if key in previous}}
     body.pop('frozen_from', None)
+    text = body.pop('text', '') or ''
     consumed = withdrawn and row[2] is None
     checked(conn.exec_driver_sql('''UPDATE messages SET content_text=?,content_json=?,updated_at=?,
             read_at=CASE WHEN ? THEN ? ELSE read_at END
         WHERE id=? AND session_id=? AND json_extract(content_json,'$.revision')=?''',
-        (body.get('text') or '', json.dumps(body), now, consumed, now, mid, sid, current)))
+        (text, json.dumps(body), now, consumed, now, mid, sid, current)))
     checked(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
         WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
         (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))

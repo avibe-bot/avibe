@@ -23,6 +23,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import event, select
@@ -620,20 +621,27 @@ async def test_direct_tool_finished_fallback_coalesces_writes_for_non_hosted_and
         assert herr_step["ended_at"] is not None
 
 
+@pytest.mark.parametrize(
+    ("platform", "show_activity", "suppressed", "streaming"),
+    [("avibe", True, False, True), ("avibe", False, False, False),
+     ("avibe", True, True, False), ("telegram", True, False, False)],
+)
 async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_archived(
-    shared_engine, session, tmp_path, published, monkeypatch
+    shared_engine, session, tmp_path, published, monkeypatch, platform, show_activity, suppressed, streaming,
 ):
-    """Read-only ``publish_tool_projection(facts=None)`` opens a write tx ONLY when
-    ``needs_session_agent_activity_touch`` is True (stale active session), and 0 write tx
-    when freshly ranked or archived."""
+    """Only project for live subscribers or to establish whether a stale session has a visible step."""
     engine = shared_engine
-    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
+    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: show_activity)
     store = await _init_store(engine)
+    text_only = await store.append_response(SESSION, assistant("no tools"), final=False, metadata=_mark())
     response = await store.append_response(
         SESSION, assistant("", calls=(ToolCallBlock("c1", "echo", {}),)), final=False, metadata=_mark(),
     )
-    harness = _Harness(engine, tmp_path, "avibe", [])
+    harness = _Harness(engine, tmp_path, platform, [])
     request = harness.request("rank check")
+    request.context.platform_specific["suppress_delivery"] = suppressed
+    project = Mock(wraps=tool_activity_service.response_steps)
+    monkeypatch.setattr(tool_activity_service, "response_steps", project)
 
     # Stale active session -> needs touch -> 1 commit + session.activity event
     stale = _stale_iso()
@@ -644,8 +652,15 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
             .values(status="active", last_active_at=stale, updated_at=stale)
         )
         assert needs_session_agent_activity_touch(conn, SESSION) is True
+        scope_id = conn.execute(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == SESSION)).scalar_one()
 
     published.clear()
+    with _WriteCounter(engine) as empty_counter:
+        for row_id, call_id in [("missing", None), (text_only.row_id, None), (response.row_id, "other")]:
+            await harness.controller.message_dispatcher.publish_tool_projection(request.context, row_id, call_id=call_id)
+    assert empty_counter.commits == 0
+    assert published == []
+
     with _WriteCounter(engine) as stale_counter:
         await harness.controller.message_dispatcher.publish_tool_projection(
             request.context, response.row_id, call_id="c1",
@@ -653,12 +668,15 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
     assert stale_counter.commits == 1
     assert stale_counter.dirty_commits == 1
     assert stale_counter.update_agent_sessions == 1
-    assert any(topic == "session.activity" for topic, _ in published)
+    rank_event = {"session_id": SESSION, "scope_id": scope_id, "event": "agent_activity"}
+    assert [p for t, p in published if t == "session.activity"] == ([rank_event] if platform == "avibe" else [])
+    assert [p["type"] for t, p in published if t == "message.new"] == (["tool_call"] if streaming else [])
 
     # Immediately after (within 60s) -> needs touch is False -> 0 commits
     with engine.connect() as conn:
         assert needs_session_agent_activity_touch(conn, SESSION) is False
 
+    project.reset_mock()
     published.clear()
     with _WriteCounter(engine) as fresh_counter:
         await harness.controller.message_dispatcher.publish_tool_projection(
@@ -667,7 +685,8 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
     assert fresh_counter.commits == 0
     assert fresh_counter.dirty_commits == 0
     assert fresh_counter.update_agent_sessions == 0
-    assert not any(topic == "session.activity" for topic, _ in published)
+    assert project.call_count == int(streaming)
+    assert [topic for topic, _ in published] == (["message.new"] if streaming else [])
 
     # Archived stale session -> never touched -> 0 commits
     with engine.begin() as conn:
@@ -678,6 +697,7 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
         )
         assert needs_session_agent_activity_touch(conn, SESSION) is False
 
+    project.reset_mock()
     published.clear()
     with _WriteCounter(engine) as archived_counter:
         await harness.controller.message_dispatcher.publish_tool_projection(
@@ -685,7 +705,8 @@ async def test_read_only_projection_ranks_stale_session_once_and_skips_fresh_or_
         )
     assert archived_counter.commits == 0
     assert archived_counter.update_agent_sessions == 0
-    assert not any(topic == "session.activity" for topic, _ in published)
+    assert project.call_count == int(streaming)
+    assert [topic for topic, _ in published] == (["message.new"] if streaming else [])
 
 
 async def test_cancelled_tool_before_commit_projects_interrupted_on_terminal_turn(

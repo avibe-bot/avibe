@@ -169,6 +169,7 @@ class ClaudeAgent(BaseAgent):
         # result. Under the runtime turn gate there is normally one active entry;
         # the list shape remains for defensive cleanup of older queued state.
         self._pending_reactions: dict[str, list[tuple[str, str]]] = {}
+        self._stop_interrupts: dict[str, asyncio.Future] = {}
         self._pending_requests: dict[str, list[AgentRequest]] = {}
         self._steering_locks: dict[str, asyncio.Lock] = {}
         self._steering_generations: dict[str, int] = {}
@@ -1090,6 +1091,11 @@ class ClaudeAgent(BaseAgent):
                 sessions_to_clear.append(composite_id)
 
         for composite_id in sessions_to_clear:
+            # A clear retires this process itself. Release its interrupt's steering
+            # lock, leaving Stop to claim the pending request and settle it once.
+            interrupting = self._stop_interrupts.get(composite_id)
+            if interrupting and interrupting.cancel():
+                self._stop_interrupts.pop(composite_id)
             await self._cleanup_runtime_session(
                 composite_id,
                 reason="session_clear",
@@ -2060,7 +2066,16 @@ class ClaudeAgent(BaseAgent):
                     return False
                 self._steering_closing_keys().add(composite_key)
                 try:
-                    await client.interrupt()
+                    interrupting = asyncio.ensure_future(client.interrupt())
+                    self._stop_interrupts[composite_key] = interrupting
+                    try:
+                        # Only clear_sessions taking over this interrupt is a Stop.
+                        # Cancellation of our caller still propagates through gather.
+                        await asyncio.gather(interrupting, return_exceptions=True)
+                        if not interrupting.cancelled() or composite_key in self._stop_interrupts:
+                            interrupting.result()
+                    finally:
+                        self._stop_interrupts.pop(composite_key, None)
                 except Exception:
                     self._steering_closing_keys().discard(composite_key)
                     self._ambiguous_interrupt_keys().add(composite_key)
@@ -2107,11 +2122,15 @@ class ClaudeAgent(BaseAgent):
 
         self._suppress_receiver_runtime_release.add(composite_key)
         try:
-            self._mark_session_idle_if_no_pending_requests(composite_key)
-            await self._cleanup_runtime_session(
-                composite_key,
-                reason="user_stop",
-            )
+            # /new may have closed this client meanwhile; the key can already
+            # belong to the next conversation.
+            if self.claude_sessions.get(composite_key) is client:
+                self._mark_session_idle_if_no_pending_requests(composite_key)
+                await self._cleanup_runtime_session(
+                    composite_key,
+                    expected_client=client,
+                    reason="user_stop",
+                )
         except Exception as err:
             logger.error("Failed to clean up stopped Claude session %s: %s", composite_key, err, exc_info=True)
             self._release_service_runtime_turn(request.context)
