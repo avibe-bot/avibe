@@ -412,7 +412,10 @@ export const AgentGraphTab: React.FC = () => {
           pid: orphan.pid,
         });
         if (result.ok) {
-          showToast(t('agents.running.endedToast'), 'success');
+          showToast(
+            t(result.quota_wait_remains ? 'agents.running.endedQuotaWaitToast' : 'agents.running.endedToast'),
+            'success',
+          );
           void fetchGraphRef.current(true);
         } else {
           showToast(t('agents.running.endFailedToast', { error: result.error || 'failed' }), 'error');

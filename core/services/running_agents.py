@@ -328,7 +328,8 @@ def _collect_vibey(controller: "Controller") -> list[dict[str, Any]]:
 
 def _antigravity_session_id(session: Any) -> Optional[str]:
     # On a subagent's first Turn, the process is bound to a separate native
-    # Session. Only the request knows the person's pinned Stop target.
+    # Session. Keep the person's pinned Session across turn completion so both
+    # active Stop and idle Disconnect target where the quota wait lives.
     turn = session.active_turn
     if turn is not None and not turn.settled:
         from core.agent_session_context import resolve_context_agent_session_target
@@ -337,7 +338,7 @@ def _antigravity_session_id(session: Any) -> Optional[str]:
         target = resolve_context_agent_session_target(context)
         if target and target.get("id"):
             return target["id"]
-    return getattr(session, "agent_session_id", None) or None
+    return getattr(session, "pinned_agent_session_id", None) or getattr(session, "agent_session_id", None) or None
 
 
 def _collect_antigravity(controller: "Controller", now: float) -> list[dict[str, Any]]:
@@ -1443,6 +1444,39 @@ def _resolve_live_state(
     return None
 
 
+async def _quota_wait_remains(controller: "Controller", session_id: Optional[str]) -> bool:
+    """Report whether an active, non-superseded Model Hub quota wait stays behind
+    after an idle Disconnect and can still continue on its managed route."""
+    if not session_id:
+        return False
+    manager = getattr(controller, "session_turns", None)
+    can_continue = getattr(manager, "can_continue_after_stop", None)
+    get_engine = getattr(manager, "_sqlite_engine", None)
+    if manager is None or not callable(can_continue) or not callable(get_engine):
+        return False
+    from storage import quota_continuations as quota
+
+    def _ending_still_live() -> bool:
+        with get_engine().connect() as conn:
+            owner = quota.pending(conn, session_id)
+            return owner is not None and quota.current_ending(conn, owner, for_notice=True) is not None
+
+    run_off_loop = getattr(manager, "_run_off_loop", None)
+    try:
+        if await can_continue(session_id) is not True:
+            return False
+        if callable(run_off_loop):
+            live_ending = await run_off_loop(_ending_still_live)
+        else:
+            live_ending = await asyncio.to_thread(_ending_still_live)
+        if not live_ending:
+            return False
+        return await quota.selected_route(controller, session_id) is not None
+    except Exception:  # noqa: BLE001
+        logger.warning("end: quota wait could not be verified after Disconnect")
+        return False
+
+
 async def _continuation_cleared(manager: Any, session_id: str) -> bool:
     """A wait can be accepted while the adapter is tearing down its runtime."""
     try:
@@ -1640,8 +1674,18 @@ async def end_running_agent(
 
     hold = getattr(getattr(controller, "session_turns", None), "hold_queue_during_end", None)
     if hold and session_id:
-        return await hold(session_id, end, active=state == "active", row=(backend, base, composite_key))
-    return await end()
+        result = await hold(session_id, end, active=state == "active", row=(backend, base, composite_key))
+    else:
+        result = await end()
+    if (
+        state != "active"
+        and isinstance(result, dict)
+        and result.get("ok")
+        and result.get("action") == "ended"
+        and await _quota_wait_remains(controller, clicked_session_id or session_id)
+    ):
+        return {**result, "quota_wait_remains": True}
+    return result
 
 
 HARNESS_OWNERSHIP_CANDIDATE_LIMIT = 101
