@@ -1012,7 +1012,10 @@ def test_update_visibility_sugar_rejects_conflicts(visibility_args, capsys):
 
 
 def test_update_visibility_and_make_standalone_keeps_workdir(monkeypatch, tmp_path, capsys):
+    from storage.models import agent_events
+
     engine = _setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "sescaller")
     original_scope_id = _seed(engine, "sesaaa", title="Old")
     posted: dict = {}
     monkeypatch.setattr(
@@ -1058,6 +1061,10 @@ def test_update_visibility_and_make_standalone_keeps_workdir(monkeypatch, tmp_pa
         anchor = conn.execute(
             agent_sessions.select().where(agent_sessions.c.id == "sesaaa")
         ).mappings().one()["session_anchor"]
+        move = conn.execute(agent_events.select().where(
+            agent_events.c.session_id == "sesaaa", agent_events.c.event_type == "topic_moved",
+        )).one()
+    assert move.source == "agent" and json.loads(move.content_json)["actor"] == "agent:sescaller"
     assert anchor == "anc_sesaaa"  # Moving a Workbench chat keeps the live client key.
 
 

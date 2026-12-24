@@ -5999,6 +5999,7 @@ _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
 _REVISE_LATEST_SETTING = "/api/settings/experimental/revise-latest"
+_TOPIC_LIST_SETTING = "/api/settings/experimental/topic-list"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
@@ -6180,9 +6181,35 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING, _TOPIC_LIST_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
+
+
+@app.get(_TOPIC_LIST_SETTING, include_in_schema=False)
+@app.put(_TOPIC_LIST_SETTING, include_in_schema=False)
+async def topic_list_setting_route(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage import topic_list_setting
+        from vibe.sse_broker import broker
+
+        context = _request_authorization_context()
+        if not context or not context.is_instance_owner:
+            return jsonify({"code": "not_owner"}), 403
+        try:
+            if request.method == "GET":
+                value = await _session_db(lambda: _projects_engine().connect(), topic_list_setting.enabled)
+                return jsonify({"enabled": value})
+            result = await asyncio.to_thread(topic_list_setting.apply, _projects_engine(), request.json)
+        except topic_list_setting.InvalidSetting:
+            return jsonify({"code": "invalid_payload"}), 400
+        except Exception:
+            logger.warning("Topic list setting unavailable", exc_info=True)
+            return jsonify({"code": "unavailable"}), 503
+        broker.publish("experiments.changed", {"topic_list": result["enabled"]})
+        return jsonify(result)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_REVISE_LATEST_SETTING, include_in_schema=False)
@@ -11268,14 +11295,17 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
-    from storage import message_revisions
+    from storage import message_revisions, topic_list_setting
 
     flags = {'revise_latest': False}
-    if not context.has_role('member'):
+    if not context.can_read_instance:
         return flags
     try:
         with _projects_engine().connect() as conn:
-            flags['revise_latest'] = message_revisions.enabled(conn)
+            if context.has_role('member'):
+                flags['revise_latest'] = message_revisions.enabled(conn)
+            if topic_list_setting.enabled(conn):
+                flags['topic_list'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -12362,6 +12392,38 @@ def _project_to_scope_id(project_id: str) -> str:
     return f"avibe::project::{project_id}"
 
 
+@app.get("/api/topic-list", include_in_schema=False)
+@app.get("/api/topic-list/page", include_in_schema=False)
+@app.get("/api/topic-list/row/{session_id}", include_in_schema=False)
+async def topic_list_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+        sid = starlette_request.path_params.get("session_id")
+
+        def read(conn):
+            # SQLite's legacy transaction mode doesn't BEGIN on SELECT. Pin
+            # permission checks, sort keys, counts and message bodies together.
+            conn.exec_driver_sql("BEGIN")
+            if sid is not None:
+                return topic_list.read_row(conn, context, sid)
+            if starlette_request.url.path.endswith("/page"):
+                return topic_list.snapshot(conn, context, place=args.get("place", ""),
+                                           limit=args.get("limit", "30"), cursor=args.get("cursor"))
+            return topic_list.snapshot(conn, context, opened=args.getlist("open"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions", methods=["GET"])
 def sessions_list():
     from core.services import sessions as workbench_sessions_service
@@ -13322,6 +13384,18 @@ def _publish_session_update_activity(
 
     previous_scope_id = previous_session.get("scope_id")
     current_scope_id = session.get("scope_id")
+    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") == "foreground":
+        from storage import project_access_service as access, topic_list_setting
+
+        if topic_list_setting.events_enabled(_projects_engine()) and all(
+            scope is None or access.project_id_from_scope_id(scope) for scope in (previous_scope_id, current_scope_id)
+        ):
+            broker.publish("session.activity", {
+                "event": "moved", "session_id": session_id,
+                "project_id": access.project_id_from_scope_id(current_scope_id),
+                "previous_project_id": access.project_id_from_scope_id(previous_scope_id),
+            })
+            return
     placement_changed = (
         previous_scope_id != current_scope_id
         or previous_session.get("visibility") != session.get("visibility")
@@ -13361,11 +13435,27 @@ def _publish_session_update_activity(
 async def sessions_update(session_id: str):
     from core.services import sessions as workbench_sessions_service
     from core.vibe_agents import AgentIsBotError
+    from storage import topic_list, topic_list_setting
     from storage.workbench_sessions_service import BOT_SESSION_UPDATABLE_FIELDS
     from vibe import internal_client
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    if isinstance(payload, dict) and "project_id" in payload:
+        context = _request_authorization_context()
+
+        def move():
+            binding = position_snapshot()
+            with _projects_engine().begin() as conn:
+                return topic_list.move(conn, context, session_id, payload, binding)
+
+        try:
+            result, event = await asyncio.to_thread(move)
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+        if event is not None:
+            broker.publish("session.activity", event)
+        return jsonify(result)
     updatable = {
         key: payload[key]
         for key in (
@@ -13445,6 +13535,10 @@ async def sessions_update(session_id: str):
             from storage.agent_session_rows import reserve_write_lock
 
             reserve_write_lock(conn)
+            if "scope_id" in updatable and topic_list_setting.enabled(conn):
+                # The old raw scope edit must not bypass shared confirmation.
+                # CLI scope moves use the storage service, not this web route.
+                raise topic_list.ListError(400, "invalid_payload")
             if identity_requested and (updatable.get("agent_id") or updatable.get("agent_name")):
                 identity = workbench_sessions_service.require_enabled_agent_identity(
                     conn,
@@ -13471,6 +13565,8 @@ async def sessions_update(session_id: str):
 
     try:
         session, previous_session = await asyncio.to_thread(commit_update)
+    except topic_list.ListError as exc:
+        return jsonify({"code": exc.code}), exc.status
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
     except workbench_sessions_service.SessionArchivedError:
@@ -16039,7 +16135,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
             data is not None
             and data.get("user_key") == _notification_user_key_for_context(context)
         )
-    if event_type == "bots.changed":
+    if event_type in {"bots.changed", "experiments.changed"}:
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
@@ -16309,6 +16405,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             unread_by_session,
             bot_session_ids=current_bot_session_ids(conn),
         )
+        from storage import topic_list, topic_list_setting
+
+        if topic_list_setting.events_enabled(engine):
+            try:
+                data["unread_projects"] = topic_list.unread_places(conn, unread_by_session)
+            except Exception:
+                logger.debug("Topic unread projection unavailable", exc_info=True)
         current_badge_total = notification_badge_total(
             unread_by_category,
             get_notification_preferences(_notification_user_key_for_context(context)),
@@ -16333,9 +16436,52 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
+    from storage import topic_list, topic_list_setting
+
+    # A transient read error at stream startup must not disable projection
+    # until reconnect. Retry on the worker only, never on the publisher loop.
+    if event_type in {"session.activity", "inbox.session.updated", "inbox.unread.changed"}:
+        try:
+            topic_list_setting.subscribe(_projects_engine())
+        except Exception:
+            logger.debug("Topic list setting unavailable at delivery", exc_info=True)
+    if event_type == "session.activity":
+        data = _workbench_event_data(payload)
+        if data and data.get("event") == "moved":
+            from storage import project_access_service
+
+            if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
+                return None
+            moved = {"event": "moved", "session_id": data["session_id"]}
+            with _projects_engine().connect() as conn:
+                for key in ("previous_project_id", "project_id"):
+                    pid = data.get(key)
+                    if context.can_manage_instance or (pid and project_access_service.can_read_project(conn, context, pid)):
+                        moved[key] = pid
+            if len(moved) == 2:
+                return None
+            return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
-    return _workbench_event_payload_for_context(context, event_type, payload)
+    projected = _workbench_event_payload_for_context(context, event_type, payload)
+    if (not projected or not context or event_type not in {"session.activity", "inbox.session.updated"}
+            or not topic_list_setting.events_enabled(_projects_engine())):
+        return projected
+    data = _workbench_event_data(projected)
+    if not data:
+        return projected
+    try:
+        with _projects_engine().connect() as conn:
+            fields = topic_list.activity_fields(
+                conn, context, data.get("session_id"), answer=event_type == "inbox.session.updated",
+                archived=data.get("event") == "archived",
+            )
+    except Exception:
+        logger.debug("Topic projection unavailable", exc_info=True)
+        return projected
+    if not fields:
+        return projected
+    return json.dumps({**json.loads(projected), "data": {**data, **fields}}, separators=(",", ":"))
 
 
 @app.route("/api/events", methods=["GET"])
@@ -16367,6 +16513,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     from vibe.authorization import can_receive_workbench_event
     from vibe.inbox_bridge import is_bridge_connected
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
+
+    from storage import topic_list_setting
+    try:
+        await asyncio.to_thread(lambda: topic_list_setting.subscribe(_projects_engine()))
+    except Exception:
+        logger.debug("Topic list setting unavailable at subscription", exc_info=True)
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
     authorization_context = getattr(g, "authorization_context", None)
