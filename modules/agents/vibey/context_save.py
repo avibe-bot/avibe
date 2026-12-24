@@ -71,7 +71,7 @@ def _public_text(message, old_message, lead):
 
 def _display_copy(sid, lead, value, now, old, home):
     user = lead['kind'] == 'input'
-    data = {'text': value}
+    data = {}
     if old:
         content = json.loads(old.content_json)
         if 'attachments' in content:

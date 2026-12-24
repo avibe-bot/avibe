@@ -368,14 +368,11 @@ applies them:
   turn's error, and the adapter logs the failure; the user sees none of it.
 - Framing: the now, the mind, the memo, and each carried skill are shown later inside the summary's frame (§7),
   where the `<` of the frame's own tags in them is escaped; the block's tags never reach it (above).
-- A sentence the model writes outside the block (its looking back, or why it rewrote a section of its mind, §11) is
-  kept only in the audit row, never in the context: reshaping the mind is silent.
-- The turn's messages, read from the attempt ledger (§10, invariant 4) with every failed or retried attempt's
-  partial and its usage, and the turn's tool results, are recorded once per checkpoint turn, on every exit but an
-  abort (§10, invariant 4), outcome included, as the side turn's audit row (`agent_events.event_type = 'fork_turn'`,
-  `visibility = 'audit'`, no `context_seq`; shape `ForkTurn` with `purpose: checkpoint` and `detail: {reason,
-  mode}`; C-10 F7), never as context. A repair's follow-up is one of those messages, between the two replies, and the
-  row's `repair` names the problem it named.
+- The attempt ledger holds the turn's messages, including failed partials, tool results, repair follow-ups and
+  text outside the checkpoint block. These stay in memory, never in the context or a new SQLite audit.
+- Each checkpoint turn records usage, outcome and any `repair` problem once on every exit but an abort
+  (§10, invariant 4), as a `fork_turn` audit (`visibility = 'audit'`, no `context_seq`; shape `ForkTurn` with
+  `purpose: checkpoint` and `detail: {reason, mode}`; C-10 F7).
 
 ## 7. Checkpoint row and projection
 
@@ -766,8 +763,8 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
    optional `ModelResponse.cache`; attempt/side-turn audits keep `cache`/`cache_attempts` and the latest per-route
    `cache_state`. These diagnostics do not alter the C-9 response-end clock or canonical Usage.
    The cancelled run scope admits no further store write, so an aborted call's
-   unaudited attempts are not kept. It is the one place that usage is kept. A checkpoint attempt's partials and
-   usage are kept in its side turn's `fork_turn` audit row (§6, C-10 F7), written by the same rule: once, on every
+   unaudited attempts are not kept. It is the one place that usage is kept. A checkpoint attempt's
+   usage is kept in its side turn's `fork_turn` audit row (§6, C-10 F7), written by the same rule: once, on every
    exit but an abort, whichever step ends it (compose, provider, admission, the host's state or hint, building the
    row, commit). A failed request or a host failure after the model answered is a failed checkpoint, counted by the
    run's bound; an engine error building the row, or a failed commit, ends the run with nothing landed (invariant 3).

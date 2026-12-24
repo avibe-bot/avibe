@@ -70,6 +70,7 @@ function createTopicSettingServer(initial = false) {
       if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
       if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
+      if (path === '/api/settings/experimental/revise-latest') return answer({ enabled: false });
       if (path === '/api/settings/experimental/voicebox') {
         return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
       }

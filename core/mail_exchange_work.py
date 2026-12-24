@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import time
@@ -13,7 +14,7 @@ from sqlalchemy import select
 from config.v2_config import V2Config
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane, RuntimeWorkSupervisor
 from storage.models import state_meta
-from storage.state_switches import _enabled
+from core.mail_names import letters_released, open_generation
 
 if TYPE_CHECKING:
     from core.mail_exchange import MailExchange
@@ -46,6 +47,20 @@ def _links() -> frozenset | None:
         return None
 
 
+def binding_tag(origin: str, instance: str) -> str:
+    return hashlib.sha256(f"{origin}\0{instance}".encode()).hexdigest()
+
+
+def registration_known(conn, config: V2Config, label: str) -> bool:
+    credentials = config.remote_access.vibe_cloud.runtime_credentials()
+    if not credentials:
+        return False
+    raw = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
+    data = read_marker(raw)
+    return bool(data.get("withdraw") and not data.get("deleting") and data.get("registered_label") == label
+                and data.get("binding") == binding_tag(*credentials[:2]))
+
+
 def read_marker(raw: str | None) -> dict:
     """Ignore future fields. An unreadable obligation is not evidence of Off."""
     if raw is None:
@@ -68,6 +83,7 @@ class ExchangeWork:
         self.stopped = False
         self._hint = self._handled = None
         self._due = 0.0
+        self._generation: str | None = None
         self._resume_pending = self._links_pending = False
         self._last_idle = 0.0
         self._sample: tuple[float, float] | None = None
@@ -102,12 +118,21 @@ class ExchangeWork:
     def scan(self, *, limit, occupied, cursor):
         if self.stopped or occupied:
             return [], False
-        if self.service is None:
-            with self.engine.connect() as conn:
-                settings = dict(conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(
-                    state_meta.c.key.in_(("experimental.mailbox", "mail.exchange")))).all())
-            if not _enabled(settings.get("experimental.mailbox")) and not read_marker(settings.get("mail.exchange")).get("withdraw"):
+        with self.engine.connect() as conn:
+            if not letters_released(conn):
+                self.service = None
+                self._generation = None
                 return [], False
+            generation = open_generation(conn)
+            if generation != self._generation:
+                self._generation = generation
+                self._due = 0.0
+                self._resume_pending = True
+            if self.service is None and generation is None:
+                marker = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
+                if not read_marker(marker).get("withdraw"):
+                    return [], False
+        if self.service is None:
             # The lightweight network snapshot doesn't load any slot. A later
             # pairing is picked up by the supervisor's ordinary reconciliation.
             try:
@@ -144,7 +169,9 @@ class ExchangeWork:
         if self.service.state == State.OFF:
             self.service = self._sample = self._links = None
             self._due = 0
-            return None
+            # A reopen can arrive while withdrawal still owns the lane.
+            with self.engine.connect() as conn:
+                return 1 if letters_released(conn) and open_generation(conn) is not None else None
         self._due = suspend_elapsed() + min(30, delay)
         return min(_SAMPLE, delay)
 

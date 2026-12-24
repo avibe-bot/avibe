@@ -21,6 +21,7 @@ from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.balance import (
     BALANCE_FORCED_REFRESH_INTERVAL,
     BALANCE_REFRESH_INTERVAL,
+    DIRECT_BALANCE_ROOTS,
     BalanceBook,
     BalanceError,
     BalanceSourceRef,
@@ -29,6 +30,8 @@ from core.handlers.model_hub.balance import (
     is_sub2api_refusal,
     parse_deepseek,
     parse_sub2api,
+    read_balance,
+    recognize_site,
 )
 from core.handlers.model_hub.service import ModelHubError
 from tests.test_model_hub_account_refresh import SOURCE_ID, _capped, _request
@@ -125,6 +128,12 @@ def _checked(summary: dict) -> dict:
     ("http://192.168.1.4:8080/v1", ("relay", "http://192.168.1.4:8080", None)),
     ("http://[::1]:8080", ("relay", "http://[::1]:8080", None)),
     ("https://api.deepseek.com/v1", ("direct", "https://api.deepseek.com", "deepseek")),
+    ("https://api.moonshot.cn/v1", ("direct", "https://api.moonshot.cn", "moonshot-cny")),
+    ("https://api.moonshot.ai/v1", ("direct", "https://api.moonshot.ai", "moonshot-usd")),
+    ("https://open.bigmodel.cn/api/coding/paas/v4", ("direct", "https://open.bigmodel.cn", "zhipu")),
+    ("https://api.z.ai/api/anthropic", ("direct", "https://api.z.ai", "zhipu")),
+    ("https://api.minimax.cn/anthropic", ("direct", "https://api.minimax.cn", "minimax")),
+    ("https://openrouter.ai/api/v1", ("direct", "https://openrouter.ai", "openrouter")),
     ("https://api.openai.com/v1", None),
     ("https://api.x.ai/v1", None),
     # Another spelling of an official host is still that host, and never a relay.
@@ -562,7 +571,7 @@ async def test_deepseek_is_asked_at_its_balance_address(adapter, store, monkeypa
     ref = store.store_api_key(KEY, vendor="deepseek", protocol="openai_chat", base_url=None)
     reading = await adapter.api_key_balance(ref, "deepseek", "https://api.deepseek.com")
     assert reading["balances"] == [{"currency": "CNY", "amount": 86.4, "topped_up": None, "granted": None}]
-    assert asked == [("https://api.deepseek.com/user/balance", KEY)]
+    assert asked == [("https://api.deepseek.com/user/balance", f"Bearer {KEY}")]
 
 
 @pytest.mark.parametrize(("status", "body", "headers", "reason", "host_wide"), [
@@ -599,6 +608,407 @@ async def test_an_unreachable_host_is_unavailable(adapter, store, unused_tcp_por
         await adapter.recognize_relay(root)
     assert (caught.value.reason, caught.value.host_wide) == ("unavailable", True)
     assert str(unused_tcp_port) not in str(caught.value)
+
+
+# ── Other relays and vendors ────────────────────────────────────────────────
+
+# Shaped after each host's source or documentation; every value is made up.
+NEW_API = {"quota_per_unit": 500_000, "display_in_currency": True, "quota_display_type": "USD"}
+ONE_API = {"quota_per_unit": 500_000, "display_in_currency": True}
+TOKEN = {"object": "token_usage", "total_granted": 5_000_000, "total_used": 1_000_000, "total_available": 4_000_000,
+         "unlimited_quota": False, "expires_at": 0}
+MOONSHOT = {"code": 0, "data": {"available_balance": 49.5, "voucher_balance": 46.5, "cash_balance": 3.0}, "status": True}
+ZHIPU = {"code": 200, "success": True, "data": {"limits": [
+    {"type": "TIME_LIMIT", "unit": 5, "number": 1, "percentage": 4},
+    {"type": "CREDIT_LIMIT", "unit": 3, "percentage": 99},
+    {"type": "TOKENS_LIMIT", "unit": 6, "percentage": 70, "nextResetTime": 1798459200000},
+    {"type": "TOKENS_LIMIT", "unit": 3, "percentage": 20},
+]}}
+MINIMAX = {"base_resp": {"status_code": 0}, "model_remains": [{
+    "model_name": "general", "current_interval_used_percent": "8%", "current_interval_total_percent": "100%",
+    "current_interval_status": 1, "end_time": 1798113600000, "current_weekly_used_percent": "75%",
+    "current_weekly_total_percent": "150%", "current_weekly_status": 1, "weekly_end_time": 1798459200000,
+}]}
+OPENROUTER = {"data": {"limit": 100, "limit_remaining": 74.5, "limit_reset": "monthly", "usage": 325.5, "usage_daily": 1.5,
+                       "usage_monthly": 25.5, "expires_at": "2027-12-31T23:59:59Z"}}
+
+
+async def _read(site, answers):
+    """A reading from the bodies a host gives, and what it was asked with."""
+
+    asked = []
+
+    async def ask(path, form):
+        asked.append((path, form))
+        answer = answers.get(path, BalanceError("unsupported"))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+
+    return await read_balance(site, ask, now=NOW), asked
+
+
+def _limits(reading):
+    return [(row["period"], row["limit"], row["used"], row["remaining"], row["used_pct"]) for row in reading["limits"]]
+
+
+def _new_api(token, status=NEW_API):
+    return {"/api/status": {"success": True, "data": status}, "/api/usage/token/": {"code": True, "data": token}}
+
+
+def _one_api(hard_limit, total_usage, status=ONE_API, **bill):
+    return {
+        "/api/status": {"success": True, "data": status},
+        # A relay without the newer address answers it with its web page.
+        "/api/usage/token/": b"<!doctype html>",
+        "/v1/dashboard/billing/subscription": {"object": "billing_subscription", "hard_limit_usd": hard_limit, "access_until": 0, **bill},
+        "/v1/dashboard/billing/usage": {"object": "list", "total_usage": total_usage},
+    }
+
+
+@pytest.mark.parametrize(("usage", "status", "expected"), [
+    ((401, b'{"code":"API_KEY_REQUIRED"}'), None, "sub2api"),
+    ((404, b""), (200, json.dumps({"data": NEW_API}).encode()), "new-api"),
+    ((200, b"<!doctype html>"), (200, json.dumps({"data": ONE_API}).encode()), "new-api"),
+    ((404, b""), (200, b'{"data":{"quota_per_unit":0}}'), None),
+    ((404, b""), (200, b'{"status":"ok"}'), None),
+    ((404, b""), (200, b"[]"), None),
+    ((404, b""), (404, json.dumps({"data": NEW_API}).encode()), None),
+])
+@pytest.mark.asyncio
+async def test_a_relay_is_known_by_what_it_says_without_a_key(usage, status, expected):
+    answers = {"/v1/usage": usage, "/api/status": status}
+
+    async def probe(path):
+        return answers[path]
+
+    assert await recognize_site(probe) == expected
+
+
+@pytest.mark.asyncio
+async def test_new_api_reports_the_keys_quota_and_its_wallet_only_when_told():
+    """MH-BALANCE-010"""
+    reading, asked = await _read("new-api", _new_api(TOKEN))
+    assert asked == [("/api/status", None), ("/api/usage/token/", "Bearer {key}")]
+    assert (reading["basis"], reading["balances"], reading["expiry_known"]) == ("key_limit", [], True)
+    assert _limits(reading) == [("total", 10.0, 2.0, 8.0, 20.0)]
+
+    wallet, _asked = await _read("new-api", _new_api({**TOKEN, "user_quota": {"total_available": 64_200_000}, "expires_at": 1798459200}))
+    assert (wallet["basis"], wallet["balances"][0]["amount"]) == ("balance", 128.4)
+    assert _limits(wallet) == [("total", 10.0, 2.0, 8.0, 20.0)] and wallet["expires_at"].startswith("2026-12-28")
+
+    unlimited, _asked = await _read("new-api", _new_api({**TOKEN, "unlimited_quota": True, "total_available": -5}))
+    assert _limits(unlimited) == [("total", None, 2.0, None, None)]
+    # A key that was given nothing is empty, not unlimited.
+    empty, _asked = await _read("new-api", _new_api({**TOKEN, "total_available": 0, "total_used": 0}))
+    assert _limits(empty) == [("total", 0.0, 0.0, 0.0, 100.0)]
+
+
+@pytest.mark.parametrize(("answers", "currency", "limits"), [
+    (_one_api(10, 200), "USD", [("total", 10.0, 2.0, 8.0, 20.0)]),
+    (_one_api(100_000_000, 200), "USD", [("total", None, 2.0, None, None)]),
+    (_one_api(5_000_000, 100_000_000, {**ONE_API, "display_in_currency": False}), "USD", [("total", 10.0, 2.0, 8.0, 20.0)]),
+    (_one_api(73, 1460, {**NEW_API, "quota_display_type": "CNY"}), "CNY", [("total", 73.0, 14.6, 58.4, 20.0)]),
+])
+@pytest.mark.asyncio
+async def test_one_api_reports_a_cap_in_the_currency_it_shows(answers, currency, limits):
+    """MH-BALANCE-010"""
+    reading, _asked = await _read("new-api", answers)
+    assert (reading["basis"], reading["currency"], reading["expiry_known"]) == ("key_limit", currency, False)
+    assert _limits(reading) == limits
+
+
+@pytest.mark.asyncio
+async def test_one_api_is_not_asked_further_when_the_relay_refuses_or_fails():
+    for reason in ("refused", "rate_limited", "unavailable"):
+        with pytest.raises(BalanceError) as caught:
+            await _read("new-api", {**_one_api(10, 200), "/api/usage/token/": BalanceError(reason)})
+        assert caught.value.reason == reason
+    # The error of one-api comes with HTTP 200, and more used than given is no key's cap.
+    for bill in ({"hard_limit_usd": None}, {"hard_limit_usd": 1}):
+        with pytest.raises(BalanceError) as caught:
+            await _read("new-api", _one_api(0, 200, **bill))
+        assert caught.value.reason == "malformed"
+
+
+@pytest.mark.parametrize(("site", "currency"), [("moonshot-cny", "CNY"), ("moonshot-usd", "USD")])
+@pytest.mark.asyncio
+async def test_moonshot_is_in_the_currency_of_its_host(site, currency):
+    reading, asked = await _read(site, {"/v1/users/me/balance": MOONSHOT})
+    assert asked == [("/v1/users/me/balance", "Bearer {key}")]
+    assert reading["balances"] == [{"currency": currency, "amount": 49.5, "topped_up": 3.0, "granted": 46.5}]
+
+
+@pytest.mark.asyncio
+async def test_a_plan_tells_shares_of_its_windows_and_no_amounts():
+    """MH-BALANCE-011"""
+    zhipu, asked = await _read("zhipu", {"/api/monitor/usage/quota/limit": ZHIPU})
+    assert asked == [("/api/monitor/usage/quota/limit", "{key}")]
+    assert _limits(zhipu) == [("7d", None, None, None, 70.0), ("5h", None, None, None, 20.0)]
+    assert [row["resets_at"] is None for row in zhipu["limits"]] == [False, True]
+
+    minimax, _asked = await _read("minimax", {"/backend/account/token_plan/remains_percent": MINIMAX})
+    assert _limits(minimax) == [("5h", None, None, None, 8.0), ("7d", None, None, None, 50.0)]
+    no_week = {**MINIMAX, "model_remains": [{**MINIMAX["model_remains"][0], "current_weekly_status": 3}]}
+    minimax, _asked = await _read("minimax", {"/backend/account/token_plan/remains_percent": no_week})
+    assert [row["period"] for row in minimax["limits"]] == ["5h"]
+
+
+@pytest.mark.parametrize(("site", "path", "answer"), [
+    ("zhipu", "/api/monitor/usage/quota/limit", {"code": 1001, "msg": "no", "success": False}),
+    ("zhipu", "/api/monitor/usage/quota/limit", {"code": 200, "data": {}}),
+    ("zhipu", "/api/monitor/usage/quota/limit", BalanceError("refused")),
+    ("minimax", "/backend/account/token_plan/remains_percent", {"base_resp": {"status_code": 1016}}),
+    ("minimax", "/backend/account/token_plan/remains_percent", BalanceError("refused")),
+])
+@pytest.mark.asyncio
+async def test_a_key_without_a_plan_is_told_nothing_not_called_bad(site, path, answer):
+    """MH-BALANCE-011"""
+    with pytest.raises(BalanceError) as caught:
+        await _read(site, {path: answer})
+    assert caught.value.reason == "unsupported"
+
+
+@pytest.mark.parametrize(("over", "expected"), [
+    ({}, [("30d", 100.0, 25.5, 74.5, 25.5)]),
+    ({"limit_reset": None, "limit_remaining": 0}, [("total", 100.0, 100.0, 0.0, 100.0)]),
+    ({"limit": None, "limit_remaining": None, "limit_reset": None}, [("total", None, 325.5, None, None)]),
+    ({"limit": 0, "limit_remaining": 0, "limit_reset": None}, [("total", 0.0, 0.0, 0.0, 100.0)]),
+    # A window we do not know is left out rather than misnamed.
+    ({"limit_reset": "yearly"}, []),
+])
+@pytest.mark.asyncio
+async def test_openrouter_reports_the_keys_own_cap(over, expected):
+    reading, _asked = await _read("openrouter", {"/api/v1/key": {"data": {**OPENROUTER["data"], **over}}})
+    assert _limits(reading) == expected
+    assert (reading["basis"], reading["today_spend"], reading["month_spend"]) == ("key_limit", 1.5, None)
+    assert reading["expires_at"].startswith("2027-12-31")
+
+
+@pytest.mark.parametrize("site", sorted({"new-api", *(site for site, _root in DIRECT_BALANCE_ROOTS.values())}))
+@pytest.mark.parametrize("body", [b"[]", b"{}", b'{"data":[]}', b'{"data":{"limits":[1],"limit":"x"},"model_remains":[1]}', b"\xff"])
+@pytest.mark.asyncio
+async def test_no_reader_makes_a_figure_of_an_unreadable_answer(site, body):
+    class Any(dict):
+        def get(self, _path, _default=None):
+            return body
+
+    with pytest.raises(BalanceError) as caught:
+        await _read(site, Any())
+    assert caught.value.reason in {"malformed", "unsupported"}
+
+
+@pytest.mark.asyncio
+async def test_a_plan_without_amounts_is_kept_reported_and_known_as_spent(tmp_path):
+    """MH-BALANCE-011"""
+    host = _Host()
+    ref = _ref("src_a", "https://open.bigmodel.cn/api/paas/v4")
+    used = 40
+
+    async def fetch(_ref_, site, _root):
+        if used is None:
+            raise BalanceError("unsupported")
+        return (await _read(site, {"/api/monitor/usage/quota/limit": {"data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "percentage": used, "nextResetTime": 1798459200000}]}}}))[0]
+
+    host.fetch = fetch
+    book = host.book(tmp_path / "balances.json")
+    assert _checked(await book.summary([ref]))["accounts"][0]["sources"][0]["limits"][0]["used_pct"] == 40.0
+    assert book.exhausted_sources() == {}
+    again = host.book(tmp_path / "balances.json")
+    used = 100
+    host.now += BALANCE_REFRESH_INTERVAL
+    account = _checked(await again.summary([ref]))["accounts"][0]
+    assert (account["state"], account["balances"]) == ("ok", [])
+    assert list(again.exhausted_sources()) == ["src_a"]
+    # A plan that ended leaves nothing behind that would read as full after its reset.
+    used = None
+    host.now += BALANCE_REFRESH_INTERVAL
+    summary = _checked(await again.summary([ref]))
+    assert (summary["accounts"], summary["unsupported"], again.exhausted_sources()) == ([], ["src_a"], {})
+    # Another key of the same vendor without a plan is told nothing: listed, not shown as a fault.
+    summary = _checked(await host.book().summary([ref]))
+    assert (summary["accounts"], summary["unsupported"]) == ([], ["src_a"])
+
+
+@pytest.mark.asyncio
+async def test_new_api_is_read_no_oftener_than_its_sign_in_limit_allows():
+    """MH-BALANCE-010"""
+    host = _Host(site="new-api")
+    reads = 0
+
+    async def fetch(_ref_, site, _root):
+        nonlocal reads
+        reads += 1
+        return (await _read(site, _new_api({**TOKEN, "user_quota": {"total_available": 500_000}})))[0]
+
+    host.fetch = fetch
+    refs, book = [_ref(f"src_{index}") for index in range(3)], host.book()
+    await book.summary(refs, force=True)
+    assert reads == 3
+    host.now += timedelta(minutes=9)
+    await book.summary(refs, force=True)
+    assert reads == 3
+    host.now += timedelta(minutes=1)
+    await book.summary(refs)
+    assert reads == 6
+
+
+@pytest.mark.asyncio
+async def test_nothing_shortens_the_rest_of_a_relay_that_counts_reads_with_sign_ins(tmp_path):
+    """MH-BALANCE-010: a new key, a removed account, an unreadable round, a forced read or a restart would block the user's own sign-in."""
+
+    path, host, reads = tmp_path / "balances.json", _Host(site="new-api"), []
+    fails = False
+
+    async def fetch(ref, site, _root):
+        reads.append(ref.source_id)
+        # A slow relay: the rest counts from the end of the round.
+        host.now += timedelta(seconds=30)
+        if fails:
+            raise BalanceError("malformed")
+        # Every key another wallet, so each asks for a second look.
+        wallet = {"total_available": 500_000 * (1 + int(ref.source_id[4:]))}
+        return (await _read(site, _new_api({**TOKEN, "user_quota": wallet})))[0]
+
+    host.fetch = fetch
+    refs = [_ref(f"src_{index}") for index in range(12)]
+    book = host.book(path)
+    summary = _checked(await book.summary(refs, force=True))
+    assert len(reads) == 10
+    # The two that did not get their turn say so, and come first next time.
+    assert [row["error_key"] for row in summary["accounts"][0]["sources"][-2:]] == ["models.balance.error.rate_limited"] * 2
+
+    host.now += timedelta(minutes=20)
+    await book.summary(refs)
+    assert len(reads) == 20 and set(reads[10:12]) == {"src_10", "src_11"}
+
+    host.now += timedelta(minutes=19)
+    for changed in (refs[:3], [*refs[:3], _ref("src_20", generation="g2")], [], refs):
+        await book.summary(changed, force=True)
+        await host.book(path).summary(changed, force=True)
+    assert len(reads) == 20
+
+    host.now += timedelta(minutes=1)
+    fails = True
+    await host.book(path).summary(refs, force=True)
+    assert len(reads) == 30
+    host.now += timedelta(minutes=5)
+    await host.book(path).summary(refs, force=True)
+    assert len(reads) == 30
+
+
+@pytest.mark.asyncio
+async def test_refused_keys_do_not_keep_the_others_from_their_turn():
+    """MH-BALANCE-010"""
+    host, reads = _Host(site="new-api"), []
+
+    async def fetch(ref, site, _root):
+        reads.append(ref.source_id)
+        if ref.source_id != "src_10":
+            raise BalanceError("refused")
+        return (await _read(site, _new_api(TOKEN)))[0]
+
+    host.fetch = fetch
+    refs, book = [_ref(f"src_{index}") for index in range(11)], host.book()
+    await book.summary(refs)
+    assert "src_10" not in reads
+    host.now += timedelta(minutes=20)
+    summary = _checked(await book.summary(refs))
+    assert reads[10] == "src_10" and summary["accounts"][0]["sources"][10]["state"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_restart_in_the_middle_of_a_round_keeps_the_rest(tmp_path):
+    """MH-BALANCE-010"""
+    path, host, reads = tmp_path / "balances.json", _Host(site="new-api"), []
+    asked = asyncio.Event()
+
+    async def fetch(ref, _site, _root):
+        reads.append(ref.source_id)
+        asked.set()
+        await asyncio.Event().wait()
+
+    host.fetch = fetch
+    book = host.book(path)
+    reading = asyncio.create_task(book.summary([_ref("src_0")]))
+    await asked.wait()
+    await book.close()
+    await reading
+    await host.book(path).summary([_ref("src_0")], force=True)
+    assert reads == ["src_0"]
+
+
+@pytest.mark.parametrize(("token", "unit"), [
+    # Divided by a tiny unit these are infinite, which no JSON answer can carry.
+    ({"total_available": -1e100, "total_used": 1e100}, 1e-300),
+    ({"unlimited_quota": True, "user_quota": {"total_available": 1e300}}, 1e-300),
+    # Too large to be read is not "unlimited", and a negative use is not "nothing left".
+    ({"total_available": 1e15, "total_used": 0}, 1),
+    ({"total_available": 500_000, "total_used": -1_000_000}, 500_000),
+])
+@pytest.mark.asyncio
+async def test_a_relays_odd_numbers_are_malformed_never_a_figure(token, unit):
+    """MH-BALANCE-010"""
+    # Unreadable here, the relay is asked the older way, which this one does not know.
+    with pytest.raises(BalanceError) as caught:
+        await _read("new-api", _new_api({**TOKEN, **token}, {**NEW_API, "quota_per_unit": unit}))
+    assert caught.value.reason == "unsupported"
+
+
+@pytest.mark.parametrize(("hard_limit", "total_usage", "unit", "raw"), [
+    (0, -200, 500_000, False), (-5, -800, 500_000, False), (5e11, 0, 0.1, True),
+])
+@pytest.mark.asyncio
+async def test_a_finite_cap_never_reads_as_unlimited(hard_limit, total_usage, unit, raw):
+    """MH-BALANCE-010"""
+    status = {**ONE_API, "quota_per_unit": unit, "display_in_currency": not raw}
+    with pytest.raises(BalanceError) as caught:
+        await _read("new-api", _one_api(hard_limit, total_usage, status))
+    assert caught.value.reason == "malformed"
+
+
+@pytest.mark.asyncio
+async def test_an_odd_share_is_clamped_and_an_odd_expiry_is_unknown():
+    pool = {**MINIMAX["model_remains"][0], "current_interval_used_percent": "100000%", "current_interval_total_percent": "0.000001%"}
+    reading, _asked = await _read("minimax", {"/backend/account/token_plan/remains_percent": {**MINIMAX, "model_remains": [pool]}})
+    assert reading["limits"][0]["used_pct"] == 100.0
+    reading, _asked = await _read("new-api", _new_api({**TOKEN, "expires_at": False}))
+    assert reading["expiry_known"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_was_no_relay_is_asked_again_once_we_know_more_relays(tmp_path):
+    path = tmp_path / "balances.json"
+    host = _Host(site=None)
+    await host.book(path).summary([_ref("src_a")])
+    await host.book(path).summary([_ref("src_a")])
+    assert len(host.recognized) == 1
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["relays"] = ["sub2api"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    await host.book(path).summary([_ref("src_a")])
+    assert len(host.recognized) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_adapter_names_the_key_as_each_vendor_wants_it(adapter, store, monkeypatch):
+    """MH-BALANCE-001"""
+    asked = []
+
+    async def get(url, authorization):
+        asked.append((url, authorization))
+        return 200, {}, json.dumps(ZHIPU if "bigmodel" in url else MOONSHOT).encode()
+
+    monkeypatch.setattr(runtime_adapter_module, "_balance_get", get)
+    zhipu = store.store_api_key(KEY, vendor="zhipuai", protocol="openai_chat", base_url="https://open.bigmodel.cn/api/paas/v4")
+    await adapter.api_key_balance(zhipu, "zhipu", "https://open.bigmodel.cn")
+    kimi = store.store_api_key(KEY, vendor="kimi", protocol="openai_chat", base_url=None)
+    await adapter.api_key_balance(kimi, "moonshot-cny", "https://api.moonshot.cn")
+    assert asked == [
+        ("https://open.bigmodel.cn/api/monitor/usage/quota/limit", KEY),
+        ("https://api.moonshot.cn/v1/users/me/balance", f"Bearer {KEY}"),
+    ]
 
 
 # ── The service: a report, and an hourly clock ──────────────────────────────

@@ -3868,6 +3868,12 @@
         "loadFailed": "Couldn't load the Topics setting.",
         "saveFailed": "Couldn't save the Topics setting. Try again."
       },
+      "reviseLatest": {
+        "title": "Rewrite the last message",
+        "description": "Experimental: until you reply, a Bot can rewrite its last message instead of sending another.",
+        "loadFailed": "Couldn't load the setting for Rewrite the last message. Try again.",
+        "saveFailed": "Couldn't save the setting for Rewrite the last message. Try again."
+      },
       "contextRewrite": {
         "title": "Context rewrite",
         "description": "Experimental: inspect and rewrite a Vibey session's conversation context (delete, edit, or insert messages); system prompts stay read-only.",
@@ -4510,10 +4516,10 @@
     "balance": {
       "error": {
         "refused": "The provider refused this key",
-        "rate_limited": "The provider is limiting balance reads",
-        "unsupported": "The provider doesn't report a balance for this key",
-        "unavailable": "Balance unavailable right now",
-        "malformed": "The provider returned an unreadable balance"
+        "rate_limited": "Checks are limited. This will be checked again later.",
+        "unsupported": "The provider doesn't report what is left for this key",
+        "unavailable": "Can't check what is left right now",
+        "malformed": "The provider returned unreadable data"
       }
     }
   },
@@ -6256,7 +6262,9 @@
       "endOrphan": "Kill process",
       "confirmEnd": "Confirm",
       "endedToast": "Ended",
-      "endFailedToast": "Couldn't end ({{error}})",
+      "endedQuotaWaitToast": "Disconnected. It continues by itself when the quota returns.",
+      "stopUnconfirmedToast": "Couldn't confirm that it stopped. You can press again.",
+      "endFailedToast": "It didn't stop. Try again.",
       "pidShared": "(shared)"
     },
     "graph": {
@@ -6364,6 +6372,7 @@
         "cancelRun": "Cancel run",
         "movedForeground": "Moved to foreground",
         "movedBackground": "Moved to background",
+        "visibilityChangeFailed": "That didn't change. Try again.",
         "endGone": "This session is no longer live."
       }
     },
@@ -10396,6 +10405,7 @@
       "lostRemote": "Remote access ends at once on every device, and signed-in devices are signed out.",
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
+      "lostLetters": "All mailboxes close, and friends have to be added again. The letters stay on this computer.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",
@@ -10403,6 +10413,7 @@
       "kept": "The workspaces and conversations on this computer stay.",
       "wayBack": "To use it again, press Turn on remote access.",
       "lostHealthNamed": "Health data synced to {{computer}} is cleared; reconnect Health on the iPhone afterwards.",
+      "lostLettersNamed": "All mailboxes close, and friends have to be added again. The letters stay on {{computer}}.",
       "nameKeptNamed": "{{host}} stays with your account until {{date}}; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on {{computer}} or another computer.",

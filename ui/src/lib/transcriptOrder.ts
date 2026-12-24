@@ -125,7 +125,10 @@ export const mergeById = (
     const inc = incomingById.get(m.id);
     if (!inc) return m;
     if (isWorkbenchClaimedDelivery(m)) return inc;
-    if (revisionOf(inc) !== null) {
+    if (
+      revisionOf(inc) !== null
+      || (revisionOf(m) === null && inc.withdrawn === true && m.withdrawn !== true)
+    ) {
       return mergeReadRow(m, inc, {
         patchProvenance: patchReadProvenance,
         preserveOnReplace: preserveProvenanceOnReplacement,

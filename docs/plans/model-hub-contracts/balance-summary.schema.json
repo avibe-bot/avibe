@@ -241,7 +241,7 @@
             "plan",
             null
           ],
-          "description": "What the key was told: its wallet, its own limits, or its plan. A key with limits is told nothing of the wallet behind it."
+          "description": "What the key was told: its wallet, its own limits, or its plan. A key told its wallet may have a limit of its own beside it; any other key with limits is told nothing of the wallet behind it."
         },
         "limits": {
           "type": "array",
@@ -309,10 +309,14 @@
             "number",
             "null"
           ],
-          "description": "Null means unlimited."
+          "description": "Null when the key has no such limit, or when the host tells only the share used."
         },
         "used": {
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Null when the host tells only the share used."
         },
         "remaining": {
           "type": [
@@ -326,7 +330,8 @@
             "null"
           ],
           "minimum": 0,
-          "maximum": 100
+          "maximum": 100,
+          "description": "Null means unlimited."
         },
         "resets_at": {
           "type": [

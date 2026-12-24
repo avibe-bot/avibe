@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -1097,12 +1098,32 @@ def _remove_legacy_lease_files(directory: Path) -> None:
             )
 
 
+def _has_non_finite_number(value: Any) -> bool:
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, bool):
+            continue
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                return True
+        elif isinstance(current, Mapping):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return False
+
+
 def _validate_input(tool_name: str, arguments: Mapping[str, Any]) -> None:
     if tool_name in DESKTOP_TOOLS:
         required = {"session", "frame_id", "action"} if tool_name == DESKTOP_INPUT else {"session"}
         if set(arguments) != required or (
             tool_name == DESKTOP_INPUT
-            and (not isinstance(arguments.get("frame_id"), str) or not isinstance(arguments.get("action"), dict))
+            and (
+                not isinstance(arguments.get("frame_id"), str)
+                or not isinstance(arguments.get("action"), dict)
+                or _has_non_finite_number(arguments["action"])
+            )
         ):
             raise ComputerServerError("invalid_arguments", "Desktop input requires an observation frame and a typed action.")
         return
@@ -1506,9 +1527,6 @@ class ComputerUseServer:
         # one of its fields.
         if not session_cli_arguments_allowed(name, arguments):
             return _error_result("invalid_arguments", dispatched=False)
-        action = arguments.get("action") if name == DESKTOP_INPUT else None
-        if isinstance(action, dict) and action.get("kind") == "drag":
-            return _error_result("desktop_drag_unsupported", dispatched=False)
         parsed_handle = None
         if handle_descriptor is not _NO_SCRIPT_HANDLE:
             try:
