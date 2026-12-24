@@ -217,6 +217,7 @@ export function AccountApp() {
   const [returningLocal, setReturningLocal] = useState(false);
   const [enrollNotice, setEnrollNotice] = useState<{ generation: number } | null>(null);
   const epoch = useRef(0);
+  const signOutTicket = useRef(0);
   const requestBusy = useRef(false);
   // Synchronous eligibility spans the request and direct result before React
   // commits material. Native still owns authoritative invalidation/cleanup.
@@ -299,7 +300,6 @@ export function AccountApp() {
     epoch.current += 1;
     setCompletedSignIn(null);
     setSignOutRetryable(null);
-    setSigningOut(false);
     setReturningLocal(false);
     setEnrollNotice(null);
     const ticket = epoch.current;
@@ -356,7 +356,6 @@ export function AccountApp() {
     recoveryProtection.current = null;
     setCompletedSignIn(null);
     setSignOutRetryable(null);
-    if (type !== 'sign_out') setSigningOut(false);
     if (type !== 'return_local') setReturningLocal(false);
     setEnrollNotice(null);
     setMaterial(null);
@@ -420,6 +419,7 @@ export function AccountApp() {
   }, [leave, exitClaim, popover, claimDocument, view]);
   const requestSignOut = useCallback((intent?: SignOutIntent) => {
     setSignOutRetryable(null);
+    const signOutId = ++signOutTicket.current;
     setSigningOut(true);
     const startingGeneration = intent?.generation ?? state?.generation ?? 0;
     const signedInAccount = state?.account.identity?.id;
@@ -459,7 +459,7 @@ export function AccountApp() {
         const retryOutcome = await retry;
         if (isRetryableStale(retryOutcome, retryGeneration)) setSignOutRetryable(retryOutcome.state.generation);
       } finally {
-        if (ticket === epoch.current) setSigningOut(false);
+        if (signOutId === signOutTicket.current) setSigningOut(false);
       }
     })();
   }, [leave, send, state?.generation, state?.account.identity?.id]);
@@ -486,9 +486,21 @@ export function AccountApp() {
     setReturningLocal(true);
     const promise = leave('return_local');
     const ticket = epoch.current;
-    void promise.finally(() => {
-      if (ticket === epoch.current) setReturningLocal(false);
-    });
+    void (async () => {
+      try {
+        const reply = await promise;
+        if (ticket !== epoch.current) return;
+        if (reply && 'kind' in reply) {
+          setSelection({ id: 'local', generation: reply.generation, error: reply.code });
+        } else if (reply && !reply.ok) {
+          setSelection(reply.error.code === 'stale_generation'
+            ? null
+            : { id: 'local', generation: reply.state.generation, error: reply.error.code });
+        }
+      } finally {
+        if (ticket === epoch.current) setReturningLocal(false);
+      }
+    })();
   };
   const instances = () => {
     if (recoveryProtection.current) return;

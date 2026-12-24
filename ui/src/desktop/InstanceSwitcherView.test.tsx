@@ -140,11 +140,17 @@ it.each([{ busy: true }, { pendingId: 'studio' }])('keeps inline sign-out disabl
 });
 
 it('shows Opening, gold dot, spinner and mask on This device when pendingId is local', () => {
-  view(onRemote('remote_connected', [studio]), { pendingId: 'local' });
+  view(onRemote('remote_unreachable', [studio]), { pendingId: 'local' });
   expect(tone('local')).toBe('connecting');
   const localRow = document.querySelector('[data-instance-id="local"]')!;
   expect(localRow.querySelector('[role="status"]')!.textContent).toBe(en.desktopAccount.opening);
   expect(localRow.querySelector('svg.animate-spin')!.getAttribute('class')).toContain('text-gold-ink');
   expect(document.querySelector('[data-instance-mask]')).toBeTruthy();
   expect(document.querySelector('[data-instance-list]')!.getAttribute('aria-busy')).toBe('true');
+  expect(screen.getByRole('button', { name: en.desktopAccount.backLocal }).hasAttribute('disabled')).toBe(true);
+});
+
+it('keeps Back to this device enabled while another remote instance is pending', () => {
+  view(onRemote('remote_unreachable', [studio]), { pendingId: 'studio' });
+  expect(screen.getByRole('button', { name: en.desktopAccount.backLocal }).hasAttribute('disabled')).toBe(false);
 });

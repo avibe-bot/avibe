@@ -53,7 +53,8 @@ export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, 
     const opening = pendingId === 'local';
     return <InstanceRow key="local" id="local" name={state.local.slug ?? t('desktopClient.thisDevice')}
       detail={thisComputer && localItem?.host ? `${localItem.host} · ${t('desktopClient.thisDevice')}` : localItem?.host ?? (state.local.slug ? t('desktopClient.thisDevice') : '')} relationship="owner" selected={selected}
-      opening={opening} dot={selected ? currentDot(opening) : catalogDot(opening, localItem?.available ? true : undefined)} disabled={blocked} onClick={selected ? onCancel : onLocal} />;
+      opening={opening} dot={selected ? currentDot(opening) : catalogDot(opening, localItem?.available ? true : undefined)} disabled={blocked}
+      error={failure?.instanceId === 'local' ? failure.message : null} onClick={selected && failure?.instanceId !== 'local' ? onCancel : onLocal} />;
   };
   const local = (selected: boolean) => thisComputer
     ? <div key="local" data-this-computer className={cn(thisComputer.dim && '[&_[data-instance-row]]:opacity-60')}>{localRow(selected)}{thisComputer.line}</div>
@@ -70,7 +71,7 @@ export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, 
     <div className="mb-6 flex items-center justify-between gap-4"><h1 className="text-2xl font-semibold tracking-tight">{t('desktopAccount.instancesTitle')}</h1>
       <Button variant="ghost" size="icon" aria-label={t('desktopAccount.refreshInstances')} disabled={blocked} onClick={onRefresh}><RefreshCw className={cn('size-4', state.catalog.status === 'loading' && 'animate-spin')} /></Button>
     </div>
-    {unreachable && <div role="alert" className="mb-5 text-sm text-destructive-ink"><p className="break-words font-medium [overflow-wrap:anywhere]">{t('desktopAccount.unreachable', { name: current.name })}</p><p className="mt-2 text-muted">{t('desktopAccount.offlineInstructions')}</p><Button variant="outline" className="mt-3" disabled={blocked} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button></div>}
+    {unreachable && <div role="alert" className="mb-5 text-sm text-destructive-ink"><p className="break-words font-medium [overflow-wrap:anywhere]">{t('desktopAccount.unreachable', { name: current.name })}</p><p className="mt-2 text-muted">{t('desktopAccount.offlineInstructions')}</p><Button variant="outline" className="mt-3" disabled={pendingId === 'local'} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button></div>}
     <div data-instance-list aria-busy={!!pendingId} className="relative space-y-6">
       <section aria-label={t('desktopAccount.currentlyUsing')}><h2 className="mb-2 text-sm font-medium text-muted">{t('desktopAccount.currentlyUsing')}</h2>
         <div className="overflow-hidden rounded-xl border border-mint/40 bg-surface">

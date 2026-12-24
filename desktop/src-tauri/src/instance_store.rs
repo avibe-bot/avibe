@@ -228,10 +228,8 @@ fn sweep_entries(entries: Vec<std::path::PathBuf>, timeout: Duration) {
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() && !is_reparse_or_symlink(&meta) => {
                 if let Err(error) = remove_path_within(&path, timeout) {
-                    eprintln!(
-                        "desktop stale instance store cleanup skipped {}: {error}",
-                        path.display()
-                    );
+                    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+                    eprintln!("desktop stale instance store cleanup skipped {name}: {error}");
                 }
             }
             _ => {}
@@ -249,7 +247,12 @@ pub(crate) fn sweep_stale_stores_on_startup(root: std::path::PathBuf) {
     if stale.is_empty() {
         return;
     }
-    std::thread::spawn(move || sweep_entries(stale, DIRECTORY_REMOVE_TIMEOUT));
+    if let Err(error) = std::thread::Builder::new()
+        .name("instance-store-sweep".into())
+        .spawn(move || sweep_entries(stale, DIRECTORY_REMOVE_TIMEOUT))
+    {
+        eprintln!("desktop stale instance store cleanup thread unavailable: {error}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -371,6 +374,49 @@ mod tests {
         assert!(!real_child.exists());
         assert!(linked_child.symlink_metadata().is_ok());
         assert!(external.join("keep.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_sweep_ignores_junction_root_and_junction_children() {
+        let base = tempfile::tempdir().unwrap();
+        let external = base.path().join("outside");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("keep.txt"), b"precious").unwrap();
+
+        let make_junction = |link: &std::path::Path, target: &std::path::Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        };
+
+        // 1. Junction root must never be traversed or deleted.
+        let linked_root = base.path().join("linked-stores");
+        make_junction(&linked_root, &external);
+        assert!(collect_stale_store_entries(&linked_root).is_empty());
+        assert!(external.join("keep.txt").exists());
+
+        // 2. Junction child inside real root must be skipped; sibling real dir removed.
+        let real_root = base.path().join(INSTANCE_STORES_DIR);
+        std::fs::create_dir_all(&real_root).unwrap();
+        let linked_child = real_root.join(".tmpJunction");
+        make_junction(&linked_child, &external);
+        let real_child = real_root.join(".tmpReal");
+        std::fs::create_dir_all(&real_child).unwrap();
+
+        let stale = collect_stale_store_entries(&real_root);
+        assert_eq!(stale, vec![real_child.clone()]);
+        sweep_entries(stale, Duration::from_secs(1));
+        assert!(!real_child.exists());
+        assert!(linked_child.symlink_metadata().is_ok());
+        assert!(external.join("keep.txt").exists());
+
+        let _ = std::fs::remove_dir(&linked_child);
+        let _ = std::fs::remove_dir(&linked_root);
     }
 
     #[test]
