@@ -1153,7 +1153,7 @@
     },
     "stop": {
       "noActiveSession": "此频道没有要停止的活动会话。",
-      "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里发送「stop」。",
+      "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
       "waitCanceled": "已停止，额度恢复后不会自动继续。"
     }
   },

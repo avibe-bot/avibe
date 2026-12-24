@@ -21,12 +21,12 @@ _EXPECTED_SLACK_SLASH = {
     "en": (
         "ℹ️ No active session to stop for this channel. "
         "Slack doesn't say which thread /stop was typed in; "
-        'to stop work in a thread, send "stop" in that thread.'
+        'to stop work in a thread, mention Avibe there with "stop".'
     ),
     "zh": (
         "ℹ️ 此频道没有要停止的活动会话。"
         "Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；"
-        "要停止线程里的工作，请在那里发送「stop」。"
+        "要停止线程里的工作，请在那里 @Avibe 并写上「stop」。"
     ),
 }
 _EXPECTED_PLAIN = {
@@ -276,3 +276,66 @@ async def test_slack_slash_stop_failure_bot_room_and_suppressed_unchanged(monkey
 def test_existing_no_active_session_copy_is_unchanged():
     assert get_translator("en")("command.stop.noActiveSession") == "No active session to stop for this channel."
     assert get_translator("zh")("command.stop.noActiveSession") == "此频道没有要停止的活动会话。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel_id", "event_type", "require_mention"),
+    [
+        ("C123", "app_mention", True),
+        ("C123", "app_mention", False),
+        ("D123", "message", True),
+    ],
+    ids=["channel_require_mention_on", "channel_require_mention_off", "dm_thread"],
+)
+async def test_slack_mention_stop_in_thread_reaches_inline_stop(
+    monkeypatch, channel_id, event_type, require_mention
+):
+    from tests.test_slack_dm_mentions import _OfflineWebClient
+
+    monkeypatch.setattr("modules.im.slack.AsyncWebClient", _OfflineWebClient)
+    monkeypatch.setattr("core.handlers.message_handler.bound_bot_handle", lambda *_a, **_k: None)
+
+    agent_stop = AsyncMock(return_value=True)
+    msg_handler = MessageHandler.__new__(MessageHandler)
+    msg_handler.controller = SimpleNamespace(
+        config=SimpleNamespace(platform="slack"),
+        session_turns=None,
+        agent_service=SimpleNamespace(handle_stop=agent_stop),
+        agent_auth_service=SimpleNamespace(maybe_consume_setup_reply=AsyncMock(return_value=False)),
+        resolve_agent_for_context=lambda _ctx: "claude",
+    )
+    msg_handler.session_handler = SimpleNamespace(
+        get_session_info=lambda ctx: (f"slack_{ctx.thread_id}", "/tmp", f"slack_{ctx.thread_id}:/tmp"),
+    )
+    msg_handler._get_session_key = Mock(return_value=f"slack::{channel_id}")
+    msg_handler._get_settings_manager = Mock(return_value=None)
+    msg_handler._claim_native_human_event = Mock(return_value=True)
+    msg_handler._t = lambda key, **kwargs: get_translator("en")(key, **kwargs)
+    msg_handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=AsyncMock())
+
+    bot = SlackBot(SlackConfig(bot_token="xoxb-test", app_token="xapp-test", require_mention=require_mention))
+    bot.web_client = _OfflineWebClient(token="xoxb-test")
+    bot._bot_user_id = "U_BOT"
+    bot.check_authorization = Mock(return_value=AuthResult(allowed=True))
+    bot._is_dm_channel = AsyncMock(return_value=channel_id.startswith("D"))
+    bot.register_callbacks(on_message=msg_handler.handle_user_message, on_command={})
+
+    payload = {
+        "team_id": "T1",
+        "authorizations": [{"user_id": "U_BOT"}],
+        "event": {
+            "type": event_type,
+            "channel": channel_id,
+            "user": "U1",
+            "text": "<@U_BOT> stop",
+            "thread_ts": "1710000000.000100",
+            "ts": "1710000000.000200",
+        },
+    }
+    await bot._handle_event(payload)
+
+    agent_stop.assert_awaited_once()
+    req = agent_stop.await_args.args[1]
+    assert req.context.channel_id == channel_id
+    assert req.context.thread_id == "1710000000.000100"
