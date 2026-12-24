@@ -11,6 +11,8 @@ import { ConfirmDialog } from '../../ui/confirm-dialog';
 
 /** How long the button waits for the counts, so that it does not move under a finger. */
 const COUNTS_WAIT_MS = 2_000;
+/** What appears late is seen before it can be confirmed. */
+const READ_BEAT_MS = 400;
 
 /** The sentences on what stops; whatever is zero is left out. */
 function whatStops(t: TFunction, { waits, stoppedCommands, groups, direct }: BotRemovalCounts): string[] {
@@ -46,11 +48,17 @@ export const RemoveBotDialog: React.FC<{
   const name = displayName(bot);
   // undefined: not answered yet; null: the server cannot say, and the question stands without it.
   const [counts, setCounts] = useState<BotRemovalCounts | null | undefined>(undefined);
-  // Every opening asks anew.
-  const [askedOpen, setAskedOpen] = useState(open);
-  if (askedOpen !== open) {
-    setAskedOpen(open);
-    if (open) setCounts(undefined);
+  const [readable, setReadable] = useState(false);
+  // Every opening asks anew, and so does another Bot.
+  const question = open ? bot.handle : null;
+  const [asked, setAsked] = useState(question);
+  if (asked !== question) {
+    setAsked(question);
+    // Closing keeps the numbers: the sheet fades out as it was read.
+    if (question) {
+      setCounts(undefined);
+      setReadable(false);
+    }
   }
   useEffect(() => {
     if (!open) return;
@@ -69,6 +77,13 @@ export const RemoveBotDialog: React.FC<{
     };
   }, [api, bot.handle, open]);
   const stops = counts ? whatStops(t, counts) : [];
+  const answered = counts !== undefined;
+  const beat = stops.length > 0 ? READ_BEAT_MS : 0;
+  useEffect(() => {
+    if (!question || !answered) return;
+    const timer = setTimeout(() => setReadable(true), beat);
+    return () => clearTimeout(timer);
+  }, [question, answered, beat]);
   return (
     <ConfirmDialog
       open={open}
@@ -77,7 +92,7 @@ export const RemoveBotDialog: React.FC<{
       title={t('bots.removeConfirm.title', { name })}
       description={t('bots.removeConfirm.body')}
       confirmLabel={t('bots.menu.remove')}
-      confirmDisabled={counts === undefined}
+      confirmDisabled={!readable}
       onConfirm={async () => {
         try {
           await api.removeBot(bot.handle);

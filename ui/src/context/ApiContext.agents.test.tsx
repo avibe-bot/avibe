@@ -116,13 +116,15 @@ describe('ApiProvider agent detail transport', () => {
     expect(showToast).toHaveBeenCalledTimes(1);
   });
 
-  it('reads what stops with a Bot: Tasks and Watches together, the commands among them apart', async () => {
+  it('reads what stops with a Bot: Tasks and Watches together, without the commands counted by themselves', async () => {
     render(<ApiProvider><CaptureApi /></ApiProvider>);
     await waitFor(() => expect(capturedApi).not.toBeNull());
 
     apiFetch.mockResolvedValueOnce(response({ ok: true, counts: { tasks: 11, watches: 3, stopped_commands: 1, groups: 2, direct: 1 } }));
-    await expect(capturedApi!.getBotRemovalCounts('cso')).resolves.toEqual({ waits: 14, stoppedCommands: 1, groups: 2, direct: 1 });
+    await expect(capturedApi!.getBotRemovalCounts('cso')).resolves.toEqual({ waits: 13, stoppedCommands: 1, groups: 2, direct: 1 });
     expect(apiFetch.mock.calls.at(-1)?.[0]).toBe('/api/bots/cso/remove-preview');
+    apiFetch.mockResolvedValueOnce(response({ ok: true }));
+    await expect(capturedApi!.getBotRemovalCounts('cso')).rejects.toThrow();
 
     apiFetch.mockResolvedValueOnce(response({ ok: false, code: 'bot_unavailable', message: 'gone' }, 404));
     await expect(capturedApi!.getBotRemovalCounts('cso')).rejects.toMatchObject({ code: 'bot_unavailable' });

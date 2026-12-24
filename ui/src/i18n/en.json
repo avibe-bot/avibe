@@ -6477,8 +6477,8 @@
         "direct_one": "{{count}} direct chat",
         "direct_other": "{{count}} direct chats",
         "groupsAndDirect": "{{groups}} and {{direct}}",
-        "commands_one": "{{count}} running command is being stopped and will not start again.",
-        "commands_other": "{{count}} running commands are being stopped and will not start again."
+        "commands_one": "{{count}} running command will be stopped and will not start again.",
+        "commands_other": "{{count}} running commands will be stopped and will not start again."
       }
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",

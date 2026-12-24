@@ -3644,7 +3644,9 @@ describe('AgentsPage Bots and Agents', () => {
     expect(within(dialog).getByText('bots.removeConfirm.title:{"name":"Security lead"}')).toBeTruthy();
     expect(within(dialog).getByText('bots.removeConfirm.body')).toBeTruthy();
     expect(api.removeBot).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'bots.menu.remove' }));
+    const confirm = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'bots.menu.remove' });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('cso'));
     expect(bots.afterWrite).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

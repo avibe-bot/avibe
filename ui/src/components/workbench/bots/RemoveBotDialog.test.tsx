@@ -52,7 +52,7 @@ describe('the question before a Bot is removed', () => {
     await ask('en');
     await waitFor(() => expect(stops()).toEqual([
       'The 1 Task or Watch it set stops, and no one answers any more in 1 group and 2 direct chats.',
-      '1 running command is being stopped and will not start again.',
+      '1 running command will be stopped and will not start again.',
     ]));
   });
 
@@ -64,6 +64,11 @@ describe('the question before a Bot is removed', () => {
     expect(api.removeBot).not.toHaveBeenCalled();
 
     await act(async () => answer({ ...none, waits: 2 }));
+    // What has just appeared under his finger is not confirmed by it.
+    expect(stops()).toHaveLength(1);
+    fireEvent.click(confirm());
+    expect(api.removeBot).not.toHaveBeenCalled();
+    await waitFor(() => expect(confirm().disabled).toBe(false));
     fireEvent.click(confirm());
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('cso'));
   });
@@ -81,6 +86,19 @@ describe('the question before a Bot is removed', () => {
     await ask();
     expect(confirm().disabled).toBe(true);
     act(() => { vi.advanceTimersByTime(2_000); });
+    act(() => { vi.advanceTimersByTime(1); });
     expect(confirm().disabled).toBe(false);
+  });
+
+  it('never shows one Bot’s numbers under the name of another', async () => {
+    api.getBotRemovalCounts.mockResolvedValueOnce({ ...none, waits: 14 }).mockReturnValueOnce(new Promise(() => {}));
+    const view = await ask();
+    await waitFor(() => expect(confirm().disabled).toBe(false));
+    const i18n = createInstance();
+    await i18n.init({ lng: 'zh', resources: { zh: { translation: zh } }, interpolation: { escapeValue: false } });
+    view.rerender(<I18nextProvider i18n={i18n}><RemoveBotDialog bot={{ handle: 'product', display_name: 'Product' } as Bot} open onOpenChange={vi.fn()} /></I18nextProvider>);
+    expect(screen.getByText('把Product移出伙伴？')).toBeTruthy();
+    expect(stops()).toEqual([]);
+    expect(confirm().disabled).toBe(true);
   });
 });
