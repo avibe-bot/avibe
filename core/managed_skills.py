@@ -87,6 +87,7 @@ class ManagedSkill:
     requires: str = ""
     requires_switch: str | None = None
     switch_db_path: Path | None = None
+    mailbox_session: str | None = None
 
 
 @dataclass
@@ -900,6 +901,7 @@ def resolve_skills(
     cwd: str | Path | None = None,
     *,
     project_base: str | Path | None = None,
+    mailbox_session: str | None = None,
     home: str | Path | None = None,
     avibe_home: str | Path | None = None,
     codex_home: str | Path | None = None,
@@ -1037,6 +1039,12 @@ def resolve_skills(
     enabled = _enabled_switches(keys, db_path)
     winners: dict[str, ManagedSkill] = {}
     for candidate in candidates:
+        if candidate.name == "use-mail" and candidate.priority[0] == 0:
+            session = os.environ.get("AVIBE_SESSION_ID", "") if mailbox_session is None else mailbox_session
+            path = resolved_avibe_home / "state/vibe.sqlite" if avibe_home is not None else paths.get_sqlite_state_path()
+            if not _has_mailbox(session, path):
+                continue
+            candidate = replace(candidate, mailbox_session=session, switch_db_path=path)
         if candidate.requires_switch is not None:
             if candidate.requires_switch not in enabled:
                 continue
@@ -1045,6 +1053,23 @@ def resolve_skills(
         if current is None or candidate.priority < current.priority:
             winners[candidate.name] = candidate
     return sorted((_with_availability(skill) for skill in winners.values()), key=lambda skill: skill.name)
+
+
+def _has_mailbox(session: str, path: Path | None) -> bool:
+    if not session or path is None:
+        return False
+    try:
+        from core.bots import bot_handle_for_session_id
+        from core.mail_names import writer
+        from storage.db import get_cached_sqlite_engine
+
+        bot = bot_handle_for_session_id(session)
+        if not bot or not path.is_file():
+            return False
+        with get_cached_sqlite_engine(path, read_only=True).connect() as conn:
+            return writer(conn, bot) is not None
+    except Exception:
+        return False
 
 
 def _enabled_switches(keys: set[str], db_path: Path | None) -> set[str]:
@@ -1302,6 +1327,8 @@ def load_skill(
             return None
         # The selected catalog may predate a switch change. Never return a
         # stale body or fall through to a different, unadvertised candidate.
+        if winner.mailbox_session is not None and not _has_mailbox(winner.mailbox_session, winner.switch_db_path):
+            return None
         if loaded.requires_switch is not None and not _enabled_switches({loaded.requires_switch}, winner.switch_db_path):
             return None
         if not _directory_path_still_matches(winner.directory, identity) or not _source_directory_still_matches(

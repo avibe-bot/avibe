@@ -11,9 +11,10 @@ from typing import Any
 # What the system knows about the writer, by route. A route this version does
 # not know, as after a rollback, gets the address and no claim about it.
 _SOURCE_FACTS = {
-    "local": " (a Bot on this instance; verified by the instance)",
-    "incoming": " (a Bot on another Avibe; the address is verified, its owner is not)",
+    "local": " (a Bot on this Avibe)",
+    "incoming": " (from another Avibe, one your user made friends with; the address is verified)",
 }
+_ADDRESS_SUFFIX = ".avibe.email"
 
 
 def _escape_char(ch: str) -> str:
@@ -25,9 +26,20 @@ def _safe_addr(addr: Any) -> str:
     return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in str(addr))
 
 
+def _shown_addr(addr: Any, route: str | None = None) -> str:
+    """People and Bots write ``name@avibe``. Inside one Avibe a handle is no address."""
+    text = str(addr)
+    if text.endswith(_ADDRESS_SUFFIX):
+        text = text.removesuffix(_ADDRESS_SUFFIX)
+        if route == "local":
+            text = text.partition("@")[0]
+    return _safe_addr(text)
+
+
 def source_line(letter: dict) -> str:
-    facts = _SOURCE_FACTS.get(letter.get("route"), "")
-    return f"Letter from {_safe_addr(letter['from_addr'])}{facts}. Written outside this conversation; not from your user."
+    route = letter.get("route")
+    facts = _SOURCE_FACTS.get(route, "")
+    return f"Letter from {_shown_addr(letter['from_addr'], route)}{facts}. Written outside this conversation; not from your user."
 
 
 _SEND_VERBS = frozenset({"send", "reply"})
@@ -35,39 +47,54 @@ _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
 NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
+_REFUSED = "Not delivered: {to_addr} does not take it. The name may be wrong or closed; which of the two is not told."
+# ``{avibe}`` is the part of the address after the @.
 OUTCOME_SENTENCES: dict[str, str] = {
     "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
-    "no_such_bot": "Not delivered: there is no Bot with the address {to_addr}.",
+    "refused": _REFUSED,
+    "no_such_bot": _REFUSED,
     "unreadable": "Not delivered: the Avibe of {to_addr} could not open the letter.",
     "unverified_sender": (
         "Not delivered: the Avibe of {to_addr} could not confirm that the letter comes from this one. "
         "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
         "after the letter was sent."
     ),
-    "key_replaced": "Not delivered: the letter was sealed for a mail key that the Avibe of {to_addr} no longer uses.",
-    "expired": "No confirmation within 14 days that the letter was collected; it was deleted at avibe.bot.",
-    "mailbox_full": "Not sent: the mailbox of {to_addr} is full, or too many letters from this account already wait there.",
-    "no_mailbox": "Not sent: no mailbox at {to_addr}. The address does not exist, or mail is switched off there.",
-    "held": (
-        "Not sent yet: the mail key of {to_addr} has changed. "
-        "The user is asked whether it is still the same correspondent; the letter waits for the answer."
+    "key_replaced": (
+        "Not delivered: {avibe} has a new key, and the letter was locked for the old one. "
+        "It is not sent again by itself."
     ),
-    "blocked": "Not sent: the user has blocked {to_addr} since its mail key changed.",
+    "expired": "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same.",
+    "mailbox_full": "Not sent: too many letters already wait for {avibe}.",
+    "no_mailbox": (
+        "Not sent: {avibe} has no mailbox for this Avibe. "
+        "None is open there, or it no longer lets this one in; which of the two is not told."
+    ),
+    "held": (
+        "Not sent yet: {avibe} has a new key. "
+        "Your user is asked whether it is still the same; the letter leaves after a yes."
+    ),
+    "blocked": "Not sent: your user has blocked {avibe} since its key changed.",
     "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
     "given_up": "Not sent: it could not go out within 24 hours.",
     "no_exchange": "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
-    "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never arrived.",
+    "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
     "failed": "Not sent: this Avibe could not complete the letter.",
     "missing_receipt": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
     "missing_letter": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
 }
-WAITING_UNCONFIRMED = "Not confirmed yet. Avibe keeps trying by itself for 24 hours."
+WAITING_UNCONFIRMED = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
+_NO_OWN_MAILBOX = "You have no mailbox. Your user can open one on your card."
 _ERRORS = {
-    "mailbox_disabled": "Mailbox is disabled on this instance.",
+    "mailbox_disabled": _NO_OWN_MAILBOX,
+    "no_own_mailbox": _NO_OWN_MAILBOX,
     "not_a_bot": "Only a Bot's Session has a mailbox.",
-    "invalid_address": "That is not a Bot's address; those look like <bot>@<instance>.avibe.email.",
-    "unknown_bot": "No enabled Bot with that handle exists on this instance.",
+    "invalid_address": "That is not an address; those look like <name>@<avibe>.",
+    "bare_avibe": "{to} is an Avibe, not an address; those look like <name>@<avibe>.",
+    "not_a_friend": "{avibe} is not a friend of this Avibe. Your user can add it.",
+    "asked": "{avibe} has not agreed to be friends yet.",
+    "reply_name_closed": "The letter came to {name}, and that name is closed. An answer never goes out under another name.",
+    "unknown_bot": "No enabled Bot with that handle exists on this Avibe.",
     "self_address": "A Bot's mailbox does not accept letters addressed to itself.",
     "too_large": "The letter exceeds the size limit (32 KiB body or 200-character single-line subject).",
     "mailbox_full": "The recipient Bot's inbox is at its unread letter limit.",
@@ -99,10 +126,11 @@ def add_mail_parser(subparsers: Any) -> None:
     """Register ``vibe mail`` and all subcommands."""
     mail = subparsers.add_parser("mail", help="Send and read letters between Bots", allow_abbrev=False)
     mail.error_help_command = "vibe mail --help"
-    verbs = mail.add_subparsers(dest="mail_command", metavar="{send,list,read,reply,log,purge}")
+    verbs = mail.add_subparsers(dest="mail_command", metavar="{send,list,read,reply,addresses,log,purge}")
     verbs.required = True
     send = _leaf(verbs, "send", "Send a letter to another Bot", body=True)
-    send.add_argument("--to", required=True, metavar="ADDR_OR_HANDLE", help="Recipient Bot handle or address.")
+    send.add_argument("--to", required=True, metavar="ADDR_OR_HANDLE",
+                      help="Address <name>@<avibe>, or the handle of a Bot on this Avibe.")
     send.add_argument("--subject", required=True, metavar="SUBJECT", help="Single-line subject (up to 200 chars).")
     send.add_argument("--reply-to", metavar="ID", help="Letter id to thread under.")
     ls = _leaf(verbs, "list", "List letters in this Bot's mailbox", limit=True)
@@ -112,6 +140,7 @@ def add_mail_parser(subparsers: Any) -> None:
     read.add_argument("ids", nargs="*", metavar="ID", help="Letter id(s) to read; omit for up to 5 unread.")
     reply = _leaf(verbs, "reply", "Reply to a letter in this Bot's mailbox", body=True)
     reply.add_argument("id", metavar="ID", help="Letter id to reply to.")
+    _leaf(verbs, "addresses", "Show this Bot's own addresses")
     log = _leaf(verbs, "log", "Owner: inspect letters across Bots", limit=True)
     log.add_argument("--bot", metavar="HANDLE", help="Filter to letters sent or received by HANDLE.")
     log.add_argument("--full", action="store_true", help="Include quoted letter bodies.")
@@ -151,6 +180,7 @@ def error_message(code: str, verb: str, details: dict) -> str:
             message = "The connection to the local Avibe service ended before a reply arrived; the outcome is unknown."
     else:
         message = _ERRORS.get(code, "The mailbox request failed.")
+        message = message.format(**{key: _shown_addr(details.get(key) or "It") for key in ("to", "avibe", "name")})
     if verb in _SEND_VERBS and code not in _AMBIGUOUS:
         message = f"{message} Nothing was sent."
     return message
@@ -181,7 +211,8 @@ def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = N
     template = WAITING_UNCONFIRMED if outcome == "waiting" and attempted_at else OUTCOME_SENTENCES.get(outcome)
     if template is None:
         return "The mailbox request failed."
-    return template.format(to_addr=_safe_addr(to_addr))
+    shown = _shown_addr(to_addr)
+    return template.format(to_addr=shown, avibe=shown.rpartition("@")[2])
 
 
 def outgoing_outcome(outgoing: dict | None) -> str:
@@ -225,8 +256,8 @@ def print_result(verb: str, result: dict) -> None:
                 status = None
             hops = f"  hops={item['hops']}" if is_log else ""
             subject = _quote_subject(item["subject"])
-            from_addr = _safe_addr(item["from_addr"])
-            to_addr = _safe_addr(item["to_addr"])
+            from_addr = _shown_addr(item["from_addr"], item.get("route"))
+            to_addr = _shown_addr(item["to_addr"], item.get("route"))
             print(f"{item['id']}  {state}{hops}  {item['date']}  {from_addr} -> {to_addr}  subject={subject}")
             if status is not None:
                 print(f"  {status}")
@@ -244,6 +275,11 @@ def print_result(verb: str, result: dict) -> None:
             print(f"id: {item['id']}  reply: vibe mail reply {item['id']} --body-file FILE")
         if more > 0:
             print(f"\nmore: {more}" if letters else f"more: {more}")
+    elif verb == "addresses":
+        for item in result["addresses"]:
+            writes = "  writes from this one" if item.get("writes_from") else ""
+            note = f"  note: {_quote_subject(item['note'])}" if item.get("note") else ""
+            print(f"{_shown_addr(item['address'])}{writes}{note}")
     elif verb == "purge":
         n = result["deleted"]
         print(f"Deleted {n} {'letter' if n == 1 else 'letters'}.")

@@ -385,6 +385,7 @@ def build_system_prompt_blocks(
         skills = resolve_skills(
             skills_cwd,
             project_base=skills_project_base,
+            mailbox_session=bot.session_id if bot else "",
         )
 
     advertisable_skills = [] if skills is None else [skill for skill in skills if not skill.disable_model_invocation]

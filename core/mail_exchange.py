@@ -11,6 +11,7 @@ import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
+from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
@@ -22,14 +23,16 @@ from config.paths import get_state_dir
 from config.v2_config import V2Config, config_file_lock
 from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
-from core.mail_exchange_work import read_marker
+from core.inbox_events import publish_mailboxes_updated
+from core.mail_exchange_work import binding_tag, read_marker
 from core.mail_peer import Opened, PeerMailStore, Wait
 from core.mail_pins import Binding, Peer
 from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Row
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
+from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
-from storage.state_switches import _enabled
+from core.mail_names import open_generation
 from vibe import mail_custody as custody, mail_identity as identity, runtime
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
@@ -51,6 +54,7 @@ class State(str, Enum):
 
 class Outcome(str, Enum):
     ACCEPTED = "accepted"
+    REFUSED = "refused"
     NO_SUCH_BOT = "no_such_bot"
     UNREADABLE = "unreadable"
     UNVERIFIED_SENDER = "unverified_sender"
@@ -88,8 +92,6 @@ class _Pause(Exception):
 
 _SUBMIT_WAIT = 30
 _SUBMIT_BUDGET = 95  # Shared by lock wait, registration, lookup and one send.
-_SWITCH = "experimental.mailbox"
-_SWITCH_ROW = select(state_meta.c.value_json, state_meta.c.updated_at).filter_by(key=_SWITCH)
 _MARKER = "mail.exchange"
 _TTL = timedelta(hours=24)
 _SLOW = {State.ABSENT: 3600, State.REBIND: 900, State.OWNER: 900, State.AUTH: 600,
@@ -132,10 +134,11 @@ class _Marker:
     rejected: str = ""
     deleting: str = ""
     collecting: bool = False
+    registered_label: str = ""
 
     @classmethod
     def read(cls, engine, binding):
-        tag = hashlib.sha256(f"{binding.backend_origin}\0{binding.local_instance_id}".encode()).hexdigest()
+        tag = binding_tag(binding.backend_origin, binding.local_instance_id)
         with engine.connect() as conn:
             raw = conn.scalar(select(state_meta.c.value_json).filter_by(key=_MARKER))
         data = read_marker(raw)
@@ -143,6 +146,7 @@ class _Marker:
         if data.get("binding", tag) == tag:
             saved.withdraw = data.get("withdraw", False)
             saved.collecting = data.get("collecting") is True
+            saved.registered_label = data.get("registered_label", "")
             for attr in ("rejected", "deleting"):
                 value = data.get(attr)
                 if isinstance(value, str) and len(value) == 64:
@@ -217,8 +221,8 @@ class _Round:
         self.author: str | None = None
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
-            self.switch = conn.execute(_SWITCH_ROW).first()
-            self.enabled = bool(self.switch and _enabled(self.switch.value_json))
+            self.generation = open_generation(conn)
+            self.enabled = self.generation is not None
         self.check()
 
     def check(self) -> None:
@@ -235,7 +239,7 @@ class _Round:
             if (live.runtime_credentials() != cloud.runtime_credentials() or live.session_secret != cloud.session_secret
                     or live.public_url != cloud.public_url):
                 raise _Pause(State.UNPAIRED)
-            if self.switch != conn.execute(_SWITCH_ROW).first():
+            if self.generation != open_generation(conn):
                 raise _Pause(State.RETRY)
             if self.snapshot:
                 # We already checked the live pairing and epoch under the same
@@ -249,7 +253,7 @@ class _Round:
 
     def commit(self, operation: Callable, *args, **kwargs):
         # Reset and pairing publication take the same lock. Store writers
-        # independently recheck the live switch under their SQLite reservation.
+        # independently recheck the open mailbox under their SQLite reservation.
         with config_file_lock():
             self.check()
             return operation(*args, **kwargs)
@@ -297,6 +301,8 @@ class _Round:
     def _remember(self, *, withdraw: bool) -> None:
         if self.marker.withdraw != withdraw or self.marker.absent_until or self.marker.deleting:
             self.marker.withdraw = withdraw
+            if not withdraw:
+                self.marker.registered_label = ""
             self.marker.deleting = ""
             self.marker.absent_until = 0
             self.commit(self.marker.save, self.engine)
@@ -419,7 +425,7 @@ class _Round:
         if not pending.sealed and not pending.rows:
             self.exchange.in_hand = None
 
-    def _receive(self, row: Row, directory: dict):
+    def _receive(self, row: Row):
         if wait := self.commit(self.store.reserve_open, row.id):
             return wait
         self.check()
@@ -428,22 +434,11 @@ class _Round:
             raise custody.MailCustodyError(authorization_required=opened.authorization_required)
         if isinstance(opened, custody.MailOpenRejected):
             return self.commit(self.store.reject_unreadable, recipient_key_id=row.key_id, relay_row_id=row.id)
-        sender = opened.sender_id
-        if opened.kind == 1 and sender not in directory:
-            try:
-                directory[sender] = self.relay.lookup(instance_id=sender)
-            except RelayError as exc:
-                if exc.code != Failure.NO_MAILBOX:
-                    directory[sender] = exc.code
-                    raise
-                directory[sender] = None
-        if isinstance(directory.get(sender), Failure):
-            raise RelayError(directory[sender])
-        facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, sender, opened.sender_seal_key,
+        facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
                        opened.sender_sign_key, opened.sender_key_id)
         sealed = row.letter["sealed"]
         return self.commit(self.store.receive, facts, opened.content, relay_row_id=row.id,
-                           sealed=custody.decode_field(sealed, len(sealed) * 3 // 4), directory=directory.get(sender))
+                           sealed=custody.decode_field(sealed, len(sealed) * 3 // 4))
 
     def pull(self) -> None:
         service = self.exchange
@@ -472,10 +467,9 @@ class _Round:
         if not pending or pending.revision != self.snapshot.revision:
             self.exchange.in_hand = None
             return
-        directory = {}
 
         def decide_one(row: Row) -> None:
-            result = self._receive(row, directory)
+            result = self._receive(row)
             if isinstance(result, Wait):
                 if self.store.open_budget():
                     return  # Local capacity, keep the original lease for refill.
@@ -586,8 +580,10 @@ class _Round:
         try:
             peer = (self.relay.lookup(instance_id=self.author) if address is None
                     else self.relay.lookup(label=address.label))
-            if self.author and peer.instance_id != self.author:
-                raise MailError("not_found")
+            if peer.instance_id != self.author:
+                if reply_to:
+                    raise MailError("not_found")
+                raise MailError("not_a_friend", avibe=address.label)
             self.validate_target(peer)
             result = self.enqueue(session_id, peer, subject, body, reply_to)
         except (RelayError, MailError, LookupError, custody.MailCustodyError) as exc:
@@ -611,7 +607,7 @@ class _Round:
 
         def before_write(request_deadline: float) -> None:
             nonlocal dispatch
-            dispatch = self.commit(self.store.attempting, letter_id, waiting_since=status.waiting_since)
+            dispatch = self.commit(self.store.attempting, letter_id, waiting_since=status.waiting_since, peer=peer)
             if dispatch is None:
                 raise _NotWaiting
             if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
@@ -727,6 +723,10 @@ class _Round:
         if service.label != self.label:
             self.commit(self.store.remember_address)
             service.label = self.label
+        if self.marker.registered_label != self.label:
+            self.marker.registered_label = self.label
+            self.commit(self.marker.save, self.engine)
+            publish_mailboxes_updated()
         service.address_until = _now() + 3600
 
     def outbox(self) -> None:
@@ -772,7 +772,11 @@ class MailExchange:
     """One controller generation. SQLite owns decisions, the key file owns candidates."""
 
     def __init__(self, engine: Engine):
-        self.engine = engine
+        # Decisions must be durable before a disposition crosses the network.
+        # Use the instance's existing FULL pool, never change a shared connection.
+        database = engine.url.database
+        self.engine = (get_cached_sqlite_engine(Path(database), synchronous_full=True)
+                       if database and database != ":memory:" else engine)
         self.stop = RelayStop()
         self.submitting = threading.Event()
         self._submit_lock = threading.Lock()
@@ -800,7 +804,7 @@ class MailExchange:
 
     def _cycle(self, submit=None, *, wake=False, deadline=None) -> Result | None:
         round_ = _Round(self, deadline)
-        scope = (round_.scope, round_.switch, round_.label)
+        scope = (round_.scope, round_.generation, round_.label)
         if self._scope != scope:
             self._scope = scope
             self.active = self.label = None
@@ -891,7 +895,7 @@ class MailExchange:
         end = started + _SUBMIT_BUDGET
         destination = str(address) if address is not None else None
         try:
-            MailStore(self.engine).caller(session_id)
+            MailStore(self.engine).require_writer(session_id)
             with self._submit_lock:
                 self._submitters += 1
                 self.submitting.set()

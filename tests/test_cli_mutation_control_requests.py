@@ -50,6 +50,7 @@ _ARGV = {
     "topic.read": ["topic", "read", "top_1", "--seq", "2", "--json"],
     "mail.send": ["mail", "send", "--to", "bob", "--subject", "hello", "--body", "hi", "--json"],
     "mail.reply": ["mail", "reply", "letter", "--body", "hi", "--json"],
+    "mail.addresses": ["mail", "addresses", "--json"],
     "mail.list": ["mail", "list", "--json"],
     "mail.read": ["mail", "read", "a", "b", "--json"],
     "mail.log": ["mail", "log", "--json"],

@@ -24,7 +24,7 @@ _DEADLINE = 20
 _PULL_DEADLINE = 100
 _CONNECTING = threading.BoundedSemaphore(1)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-Refusal = Literal["no_such_bot", "unreadable", "unverified_sender"]
+Refusal = Literal["refused", "unreadable"]
 
 
 class Failure(str, Enum):
@@ -456,7 +456,7 @@ class Relay:
             _exact(item, "id", "letter_id", "reason")
             row_id = _uuid(item["id"])
             _require(row_id not in seen and item["reason"] in (
-                "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"))
+                "refused", "unreadable", "expired", "key_replaced"))
             seen.add(row_id)
             notes.append(Note(row_id, _uuid(item["letter_id"]), item["reason"]))
         return notes

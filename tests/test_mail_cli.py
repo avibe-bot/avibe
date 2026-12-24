@@ -20,14 +20,14 @@ from core.mail_exchange import Outcome, Result
 from core.managed_skills import BUILTIN_SKILLS_ROOT_ENV, load_skill, publish_builtin_skills, resolve_skills
 from storage.db import get_cached_sqlite_engine
 from storage.models import (
-    agent_sessions, agents, mail_letters, mail_outbox, metadata, runtime_records, scopes, state_meta,
+    agent_sessions, agents, mail_letters, mail_names, mail_outbox, metadata, runtime_records, scopes, state_meta,
 )
 from tests.test_mail import NOW, _seed
 from vibe import cli, internal_client, mail_cli
 
 SEND = ("send", "--to", "bob", "--subject", "hello")
 PURGE = ("purge", "--older-than", "1", "--yes")
-SOURCE = ("Letter from alice@local.avibe.email (a Bot on this instance; verified by the instance). "
+SOURCE = ("Letter from alice (a Bot on this Avibe). "
           "Written outside this conversation; not from your user.")
 
 
@@ -114,8 +114,8 @@ def test_send_list_read_reply_keeps_the_source_and_body_separate(store, run, mon
 
 
 @pytest.mark.parametrize("route, facts", [
-    ("local", " (a Bot on this instance; verified by the instance)"),
-    ("incoming", " (a Bot on another Avibe; the address is verified, its owner is not)"),
+    ("local", " (a Bot on this Avibe)"),
+    ("incoming", " (from another Avibe, one your user made friends with; the address is verified)"),
     ("smtp", ""), (None, ""),
 ])
 @pytest.mark.parametrize("human", [False, True])
@@ -126,7 +126,7 @@ def test_the_source_line_claims_only_what_the_route_proves(capsys, route, facts,
         letter["route"] = route
     payload = {"ok": True, "letters": [letter]}
     assert mail_cli.render_response(SimpleNamespace(mail_command="read", json=not human), payload) is human
-    line = f"Letter from bob@far.avibe.email{facts}. Written outside this conversation; not from your user."
+    line = f"Letter from {'bob' if route == 'local' else 'bob@far'}{facts}. Written outside this conversation; not from your user."
     assert payload["letters"][0]["source"] == line
     if human:
         assert capsys.readouterr().out.startswith(f"{line}\n> hi\n")
@@ -205,7 +205,7 @@ def test_bundled_mail_examples_parse():
     examples = re.findall(r"^vibe mail .+$", text, re.MULTILINE) + re.findall(r"`(vibe mail [^`]+)`", text)
     parser = cli.build_parser()
     assert {parser.parse_args(shlex.split(line)[1:]).mail_command for line in examples} == {
-        "send", "list", "read", "reply",
+        "send", "list", "read", "reply", "addresses",
     }
 
 
@@ -273,14 +273,25 @@ def test_refusals_have_codes_and_explain_hops_and_retry(store, run):
     assert len(store.log()) == 13
 
 
-def test_switch_is_live_for_the_builtin_catalog_load_and_all_controller_operations(store, run, tmp_path, monkeypatch):
+def test_builtin_catalog_and_addresses_follow_only_the_calling_bot(store, run, tmp_path, monkeypatch):
     catalog = publish_builtin_skills(source_root=Path(__file__).parents[1] / "skills", destination_root=tmp_path / "skills")
     monkeypatch.setenv(BUILTIN_SKILLS_ROOT_ENV, str(catalog))
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_alice")
     assert load_skill("use-mail", tmp_path) is not None
+    selected = resolve_skills(tmp_path, mailbox_session="ses_alice")
+    assert "use-mail" in {s.name for s in selected}
+    assert "use-mail" not in {s.name for s in resolve_skills(tmp_path, mailbox_session="")}
+    assert [a["name"] for a in run("ses_alice", "addresses")["addresses"]] == ["alice"]
+    with store.engine.begin() as conn:
+        conn.execute(mail_names.update().filter_by(bot="alice").values(closed_at=NOW.isoformat()))
+    assert run("ses_alice", "addresses")["addresses"] == []
+    assert load_skill("use-mail", tmp_path, resolved_skills=selected) is None
+    assert "use-mail" in {s.name for s in resolve_skills(tmp_path, mailbox_session="ses_bob")}
+    assert "use-mail" not in {s.name for s in resolve_skills(tmp_path, mailbox_session="ses_alice")}
     other = resolve_skills(tmp_path, avibe_home=tmp_path / "other", builtin_catalog_root=catalog)
     assert "use-mail" not in {s.name for s in other}
     with store.engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+        conn.execute(mail_names.update().values(closed_at="now"))
     assert "use-mail" not in {s.name for s in resolve_skills(tmp_path)}
     assert load_skill("use-mail", tmp_path) is None
     local = tmp_path / ".agents/skills/use-mail/SKILL.md"
@@ -288,7 +299,7 @@ def test_switch_is_live_for_the_builtin_catalog_load_and_all_controller_operatio
     local.write_text("---\nname: use-mail\ndescription: Project mail\n---\nLocal body\n")
     assert load_skill("use-mail", tmp_path).body == "Local body\n"
     for argv in ((*SEND, "--body", "test"), ("list",), ("read",), ("reply", "x", "--body", "test"), ("log",), PURGE):
-        run(None, *argv, error="mailbox_disabled")
+        run(None, *argv, error="mailbox_disabled" if argv[0] in ("log", "purge") else "not_a_bot")
     with store.engine.connect() as conn:
         assert not conn.execute(select(mail_letters)).first()
 
@@ -318,7 +329,7 @@ class _FakeExchange:
 def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
     to_addr, stamp = "bob@other.avibe.email", "2026-12-23T00:00:00+00:00"
     unsent = "Not sent yet. Avibe keeps trying by itself for 24 hours."
-    unconfirmed = "Not confirmed yet. Avibe keeps trying by itself for 24 hours."
+    unconfirmed = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
     for attempted_at, want in ((None, unsent), (stamp, unconfirmed)):
         sent = {"ok": True, "outcome": "waiting", "to_addr": to_addr, "attempted_at": attempted_at}
         assert mail_cli.render_response(SimpleNamespace(mail_command="send", json=True), sent) is False
@@ -337,35 +348,49 @@ def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
 def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, run, in_process_cli_control):
     expected = {
         Outcome.ACCEPTED: (
-            "Accepted for bob@other.avibe.email. You are not told when it is collected or read; "
+            "Accepted for bob@other. You are not told when it is collected or read; "
             "`vibe mail list --sent` shows a failure once it is known."
         ),
-        Outcome.NO_SUCH_BOT: "Not delivered: there is no Bot with the address bob@other.avibe.email.",
-        Outcome.UNREADABLE: "Not delivered: the Avibe of bob@other.avibe.email could not open the letter.",
+        Outcome.NO_SUCH_BOT: (
+            "Not delivered: bob@other does not take it. "
+            "The name may be wrong or closed; which of the two is not told."
+        ),
+        Outcome.UNREADABLE: "Not delivered: the Avibe of bob@other could not open the letter.",
         Outcome.UNVERIFIED_SENDER: (
-            "Not delivered: the Avibe of bob@other.avibe.email could not confirm that the letter comes from this one. "
+            "Not delivered: the Avibe of bob@other could not confirm that the letter comes from this one. "
             "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
             "after the letter was sent."
         ),
-        Outcome.KEY_REPLACED: "Not delivered: the letter was sealed for a mail key that the Avibe of bob@other.avibe.email no longer uses.",
-        Outcome.EXPIRED: "No confirmation within 14 days that the letter was collected; it was deleted at avibe.bot.",
-        Outcome.MAILBOX_FULL: "Not sent: the mailbox of bob@other.avibe.email is full, or too many letters from this account already wait there.",
-        Outcome.NO_MAILBOX: "Not sent: no mailbox at bob@other.avibe.email. The address does not exist, or mail is switched off there.",
-        Outcome.HELD: (
-            "Not sent yet: the mail key of bob@other.avibe.email has changed. "
-            "The user is asked whether it is still the same correspondent; the letter waits for the answer."
+        Outcome.KEY_REPLACED: (
+            "Not delivered: other has a new key, and the letter was locked for the old one. "
+            "It is not sent again by itself."
         ),
-        Outcome.BLOCKED: "Not sent: the user has blocked bob@other.avibe.email since its mail key changed.",
+        Outcome.EXPIRED: (
+            "Not confirmed within 14 days; the letter was deleted at avibe.bot. It may have arrived all the same."
+        ),
+        Outcome.MAILBOX_FULL: "Not sent: too many letters already wait for other.",
+        Outcome.NO_MAILBOX: (
+            "Not sent: other has no mailbox for this Avibe. "
+            "None is open there, or it no longer lets this one in; which of the two is not told."
+        ),
+        Outcome.HELD: (
+            "Not sent yet: other has a new key. "
+            "Your user is asked whether it is still the same; the letter leaves after a yes."
+        ),
+        Outcome.BLOCKED: "Not sent: your user has blocked other since its key changed.",
         Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for 24 hours.",
         Outcome.GIVEN_UP: "Not sent: it could not go out within 24 hours.",
         Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
-        Outcome.NOT_CONFIRMED: "Not confirmed: the letter to bob@other.avibe.email may have been sent; avibe.bot's answer never arrived.",
+        Outcome.NOT_CONFIRMED: (
+            "Not confirmed: the letter to bob@other may have been sent; avibe.bot's answer never came."
+        ),
         Outcome.FAILED: "Not sent: this Avibe could not complete the letter.",
         Outcome.UNAVAILABLE: "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
     }
     # Fails whenever a new Outcome member is added without a sentence.
     missing = [member for member in Outcome if member.value not in mail_cli.OUTCOME_SENTENCES]
     assert not missing, f"Outcome members missing sentences: {missing}"
+    expected[Outcome.REFUSED] = expected[Outcome.NO_SUCH_BOT]
     assert set(expected) == set(Outcome)
 
     non_errors = {Outcome.ACCEPTED, Outcome.WAITING, Outcome.HELD}
@@ -402,7 +427,7 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
 
     # Handle and own addresses (including ASCII uppercase in @-addresses) stay local.
     for addr in ("bob", "bob@here.avibe.email", "bob@local.avibe.email", "Bob@HERE.avibe.email",
-                 "bob@LOCAL.AVIBE.EMAIL", "here.avibe.email", "local.avibe.email"):
+                 "bob@LOCAL.AVIBE.EMAIL"):
         human = run("ses_alice", "send", "--to", addr, "--subject", "hi", "--body", "local", human=True)
         lines = human.splitlines()
         assert len(lines) == 3 and lines[0].startswith("id: ") and lines[1].startswith("message_id: ") and lines[2] == "hops: 0"
@@ -413,7 +438,7 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     assert not exchange.calls
 
     # Foreign domains, malformed @-addresses, and Kelvin sign (U+212A) are refused as invalid_address.
-    bad_sentence = "That is not a Bot's address; those look like <bot>@<instance>.avibe.email. Nothing was sent."
+    bad_sentence = "That is not an address; those look like <name>@<avibe>. Nothing was sent."
     for bad in ("bob@example.org", "bob@other.avibe.email.extra", "bob@avibe.email", "@other.avibe.email",
                 "bob-@other.avibe.email", "a@b@other.avibe.email", "bob@.avibe.email", "bob@other.avibe.email\n",
                 "bob\u202e@other.avibe.email", "bob@\u212a.avibe.email", "\u212abob@other.avibe.email"):
@@ -421,13 +446,17 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
         assert err["error"] == bad_sentence
     assert not exchange.calls
 
+    for domain in ("other.avibe.email", "HERE.AVIBE.EMAIL", "local.avibe.email"):
+        run("ses_alice", "send", "--to", domain, "--subject", "hi", "--body", "no", error="bare_avibe")
+    assert not exchange.calls
+
     # Remote addresses (including ASCII uppercase) route through exchange.send with lowercase Address.
     for raw, want_bot in (("bob@other.avibe.email", "bob"), ("Bob@Other.avibe.email", "bob"),
-                          ("BOB@OTHER.AVIBE.EMAIL", "bob"), ("other.avibe.email", "main")):
+                          ("BOB@OTHER.AVIBE.EMAIL", "bob"), ("bob@other", "bob")):
         res = run("ses_alice", "send", "--to", raw, "--subject", "hi", "--body", "peer")
         assert res["outcome"] == "accepted" and res["to_addr"] == f"{want_bot}@other.avibe.email"
     assert [call[1] for call in exchange.calls] == [
-        Address("bob", "other"), Address("bob", "other"), Address("bob", "other"), Address("main", "other"),
+        Address("bob", "other"), Address("bob", "other"), Address("bob", "other"), Address("bob", "other"),
     ]
 
     # Reply to an incoming peer letter passes address=None and reads Result.to_addr (even after a rename).
@@ -452,13 +481,13 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     in_process_cli_control.mail_exchange = renamed_exchange
     replied_human = run("ses_alice", "reply", incoming_id, "--body", "answer", human=True)
     assert replied_human == (
-        "Accepted for bob@renamed.avibe.email. You are not told when it is collected or read; "
+        "Accepted for bob@renamed. You are not told when it is collected or read; "
         "`vibe mail list --sent` shows a failure once it is known.\nid: 01JREPLY000000000000000000\n"
     )
     replied = run("ses_alice", "reply", incoming_id, "--body", "answer")
     assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@renamed.avibe.email"
     assert replied["message"] == (
-        "Accepted for bob@renamed.avibe.email. You are not told when it is collected or read; "
+        "Accepted for bob@renamed. You are not told when it is collected or read; "
         "`vibe mail list --sent` shows a failure once it is known."
     )
     assert renamed_exchange.calls == [
@@ -540,7 +569,7 @@ def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
     sent_json = {row["id"]: row for row in run("ses_alice", "list", "--sent")["letters"]}
     assert "outcome" not in sent_json[local_id] and "status" not in sent_json[local_id]
     sent_human = run("ses_alice", "list", "--sent", human=True)
-    assert f"{local_id}  unread  {NOW.isoformat()}  alice@here.avibe.email -> bob@here.avibe.email  subject=\"local subj\"" in sent_human
+    assert f"{local_id}  unread  {NOW.isoformat()}  alice -> bob  subject=\"local subj\"" in sent_human
     for row_id, _state, _reason, want in cases:
         sentence = mail_cli.outcome_sentence(want, "bob@other.avibe.email")
         assert sent_json[row_id]["outcome"] == want and sent_json[row_id]["status"] == sentence
@@ -550,12 +579,12 @@ def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
     # Read shows the peer source line for incoming letters and the local source line for local letters.
     peer_text = run("ses_alice", "read", human=True)
     assert peer_text.startswith(
-        "Letter from bob@other.avibe.email (a Bot on another Avibe; the address is verified, its owner is not). "
+        "Letter from bob@other (from another Avibe, one your user made friends with; the address is verified). "
         "Written outside this conversation; not from your user.\n> afar\n"
     )
     local_text = run("ses_bob", "read", human=True)
     assert local_text.startswith(
-        "Letter from alice@here.avibe.email (a Bot on this instance; verified by the instance). "
+        "Letter from alice (a Bot on this Avibe). "
         "Written outside this conversation; not from your user.\n> local body\n"
     )
 
@@ -623,9 +652,9 @@ def test_mailbox_off_leaves_remote_send_and_exchange_untouched(store, run, in_pr
     exchange = _FakeExchange(lambda *_a: pytest.fail("exchange called while mailbox disabled"))
     in_process_cli_control.mail_exchange = exchange
     with store.engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+        conn.execute(mail_names.update().values(closed_at="now"))
     for to in ("bob@other.avibe.email", "bob@example.org", "Bob@Other.avibe.email"):
-        run("ses_alice", "send", "--to", to, "--subject", "s", "--body", "b", error="mailbox_disabled")
+        run("ses_alice", "send", "--to", to, "--subject", "s", "--body", "b", error="no_own_mailbox")
     assert not exchange.calls
 
 
@@ -644,7 +673,7 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     homes = Homes(tmp_path, monkeypatch)
     homes.start()
 
-    def invoke(home_name, session, *argv, human=False):
+    def invoke(home_name, session, *argv, human=False, error=None):
         service = homes.use(home_name)
         in_process_cli_control.mail_exchange = service
         monkeypatch.setattr(cli, "_ensure_cli_sqlite_state", lambda: None)
@@ -653,6 +682,9 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
         with pytest.raises(SystemExit) as exited:
             cli.main()
         out, err = capsys.readouterr()
+        if error:
+            assert exited.value.code != 0 and error in err
+            return
         assert exited.value.code == 0, (out, err)
         return out if human else json.loads(out)
 
@@ -668,7 +700,7 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     incoming = invoke("Two", "ses_bob", "read")["letters"][0]
     incoming_id = incoming["id"]
     assert incoming["source"] == (
-        "Letter from alice@one.avibe.email (a Bot on another Avibe; the address is verified, its owner is not). "
+        "Letter from alice@one (from another Avibe, one your user made friends with; the address is verified). "
         "Written outside this conversation; not from your user."
     )
 
@@ -679,27 +711,23 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     homes.relay.devices["Three"] = homes.relay.registered["Three"] = "dev-three"
     reply_human = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "still you", human=True)
     want_renamed = (
-        "Accepted for alice@one-renamed.avibe.email. "
+        "Accepted for alice@one-renamed. "
         "You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known."
     )
     assert reply_human.startswith(want_renamed + "\nid: ")
     assert [row.to for row in homes.relay.rows.values()] == ["One"]
 
-    # 2. send --to the old address (which now belongs to Three) is held, never delivered to Three.
+    # 2. The new owner of the old address is not a friend. Nothing may go to it.
     calls_before = homes.relay.calls["send"]
-    want_held_old = (
-        "Not sent yet: the mail key of alice@one.avibe.email has changed. "
-        "The user is asked whether it is still the same correspondent; the letter waits for the answer."
-    )
-    held_old = invoke("Two", "ses_bob", "send", "--to", "alice@one.avibe.email", "--subject", "hi", "--body", "secret", human=True)
-    assert held_old.startswith(want_held_old + "\nid: ")
+    invoke("Two", "ses_bob", "send", "--to", "alice@one.avibe.email", "--subject", "hi", "--body", "secret",
+           human=True, error="not_a_friend")
     assert homes.relay.calls["send"] == calls_before
 
     # 3. Author (One) has a new key: reply is held and the Bot reads the held sentence with One's address.
     homes.relay.keys["One"] = fresh_peer("One", "one-renamed")
     want_held_new = (
-        "Not sent yet: the mail key of alice@one-renamed.avibe.email has changed. "
-        "The user is asked whether it is still the same correspondent; the letter waits for the answer."
+        "Not sent yet: one-renamed has a new key. "
+        "Your user is asked whether it is still the same; the letter leaves after a yes."
     )
     held_reply = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation", human=True)
     assert held_reply.startswith(want_held_new + "\nid: ")
@@ -707,7 +735,7 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     assert held_reply_json["outcome"] == "held" and held_reply_json["message"] == want_held_new
     assert homes.relay.calls["send"] == calls_before
     sent_list = invoke("Two", "ses_bob", "list", "--sent", human=True)
-    assert f"\n  {want_held_old}\n" in sent_list and f"\n  {want_held_new}\n" in sent_list
+    assert f"\n  {want_held_new}\n" in sent_list
 
 
 def test_body_escapes_cc_controls_but_keeps_newlines_tabs_and_cf_joiners(store, run):
@@ -1013,3 +1041,27 @@ async def test_remote_send_queue_budget_rejects_expired_waiters_and_admits_brief
     finally:
         release_blockers.set()
         stores.close()
+
+
+def test_own_addresses_and_refusals_before_sending_read_as_facts(capsys):
+    args = SimpleNamespace(mail_command="addresses", json=False)
+    assert mail_cli.render_response(args, {"ok": True, "addresses": [
+        {"name": "nailaobao", "address": "nailaobao@alex.avibe.email", "writes_from": True, "note": None},
+        {"name": "jobs", "address": "jobs@alex", "writes_from": False, "note": "careers\u2028page"},
+    ]})
+    assert capsys.readouterr().out == (
+        'nailaobao@alex  writes from this one\n'
+        'jobs@alex  note: "careers\\u2028page"\n'
+    )
+    nothing = "Nothing was sent."
+    for code, details, want in (
+        ("not_a_friend", {"avibe": "harbor"}, f"harbor is not a friend of this Avibe. Your user can add it. {nothing}"),
+        ("asked", {"avibe": "harbor"}, f"harbor has not agreed to be friends yet. {nothing}"),
+        ("bare_avibe", {"to": "harbor.avibe.email"},
+         f"harbor is an Avibe, not an address; those look like <name>@<avibe>. {nothing}"),
+        ("reply_name_closed", {"name": "jobs@alex.avibe.email"},
+         f"The letter came to jobs@alex, and that name is closed. An answer never goes out under another name. {nothing}"),
+        ("no_own_mailbox", {}, f"You have no mailbox. Your user can open one on your card. {nothing}"),
+    ):
+        assert mail_cli.error_message(code, "send", details) == want
+    assert mail_cli.error_message("bare_avibe", "send", {"to": "x\n{name}"}).startswith("x\\n{name} is an Avibe")

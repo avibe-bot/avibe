@@ -35,6 +35,19 @@ def check_name(name: str) -> None:
         raise Refused("name_reserved", 422)
 
 
+def open_generation(conn: Connection) -> str | None:
+    """One covering index seek. Even an immediate close/reopen changes the fence."""
+    return conn.scalar(select(names.c.generation).filter_by(closed_at=None).limit(1))
+
+
+def writer(conn: Connection, bot: str) -> str | None:
+    return conn.scalar(select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).limit(1))
+
+
+def recipient(conn: Connection, name: str) -> str | None:
+    return conn.scalar(select(names.c.bot).filter_by(name=name, closed_at=None))
+
+
 def _until(closed: str) -> str:
     return (datetime.fromisoformat(closed) + _KEEP).isoformat()
 
@@ -120,9 +133,9 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
         raise Refused("changed")
     now = datetime.now(timezone.utc)
     active = names.update().filter_by(bot=bot, closed_at=None)
-    writer = conn.scalar(select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True))
+    current = writer(conn, bot)
     if action == "open":
-        if writer:
+        if current:
             raise Refused("changed")
         # Reclaiming the last writer can leave only secondary names. Choose
         # the oldest remaining one, never a name now owned by another Bot.
@@ -137,13 +150,13 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
             raise Refused("changed")
         else:
             _claim(conn, bot, name, note, True, now)
-    elif not writer:
+    elif not current:
         raise Refused("changed")
     elif action == "add":
         primary = data.get("writes_from", False)
         _claim(conn, bot, name, note, primary, now)
         if primary:
-            conn.execute(active.where(names.c.name == writer).values(writes_from=False))
+            conn.execute(active.where(names.c.name == current).values(writes_from=False))
     elif action == "close" and name is None:
         close_mailbox(conn, bot, now)
     else:
@@ -156,7 +169,7 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
         if action == "change":
             primary = data.get("writes_from", row.writes_from)
             if primary and not row.writes_from:
-                conn.execute(active.where(names.c.name == writer).values(writes_from=False))
+                conn.execute(active.where(names.c.name == current).values(writes_from=False))
             note = data.get("note", row.note)
             if "new_name" not in data:
                 conn.execute(active.where(names.c.name == name).values(note=note, writes_from=primary))

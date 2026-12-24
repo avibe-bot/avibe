@@ -1,0 +1,123 @@
+"""Signed content, writer identity and admission at the storing boundary."""
+
+from dataclasses import replace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import event, select
+
+from core import mail_names
+from core.mail import Address, MailError
+from core.mail_content import build_content, parse_content
+from core.mail_peer import Decision
+from storage.models import mail_friends, mail_names as names, mail_outbox
+from tests.test_mail_peer import (
+    BOB, HEADER, REQUEST, ROTATED, _frame, _opened, _receive, client as client, clients as clients,
+)
+
+
+def test_only_v2_closed_frames_with_the_corresponding_payload():
+    # These frames come from the content contract, not a round trip through our writer.
+    request = HEADER | {"type": "request", "receipt": None, "subject": "名" * 64}
+    receipt = HEADER | {"type": "receipt", "letter": str(uuid4()), "subject": ""}
+    for header, body in ((request, "界" * 100), (receipt, ""), (HEADER, "text")):
+        parsed = parse_content(_frame(header, body.encode()), letter_id=REQUEST)
+        assert parsed.body == body and parsed.type == header["type"]
+        assert parse_content(build_content(parsed), letter_id=REQUEST) == parsed
+    for header, body in ((request, "a\t"), (request, "x" * 101), (request | {"subject": "a" * 65}, ""),
+                         (request | {"request": str(uuid4())}, ""), (request | {"receipt": "A" * 43}, ""),
+                         (receipt, "x"), (receipt | {"letter": None}, ""), (receipt | {"subject": "x"}, ""),
+                         (receipt | {"thread_id": "reply"}, ""), (request | {"hops": 1}, ""),
+                         (HEADER | {"v": 1}, ""), (HEADER | {"from_bot": "bob"}, "")):
+        with pytest.raises(ValueError):
+            parse_content(_frame(header, body.encode()), letter_id=REQUEST)
+
+
+def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
+    alias = "7" + "-" * 30 + "9"
+    with client.store.engine.begin() as conn:
+        mail_names.edit(conn, "add", {"bot": "alice", "name": alias})
+        mail_names.edit(conn, "add", {"bot": "alice", "name": "desk", "writes_from": True})
+    parent = _receive(client, to=alias, from_avibe="elsewhere", **{"from": "other-desk"})
+    assert parent.arrival.to_bot == "alice" and parent.arrival.to_addr == alias + "@here.avibe.email"
+    assert parent.arrival.from_addr == "other-desk@there.avibe.email"
+    new = client.queue("ses_alice", BOB, "other-desk", "", "")
+    answer = client.queue("ses_alice", BOB, "other-desk", "", "", reply_to=parent.row_id)
+    receipts = set()
+    for item, name in ((new, "desk"), (answer, alias)):
+        data = client.prepare(item.letter_id, BOB)
+        assert data == client.prepare(item.letter_id, BOB) and b"alice" not in data
+        value = parse_content(data, letter_id=item.letter_id)
+        assert (value.from_name, value.to_name, value.from_avibe) == (name, "other-desk", "here")
+        assert value.request == REQUEST and len(value.receipt) == 43
+        receipts.add(value.receipt)
+    assert len(receipts) == 2
+    with client.store.engine.begin() as conn:
+        mail_names.edit(conn, "close", {"bot": "alice", "name": alias})
+    with pytest.raises(MailError, match="reply_name_closed") as exc:
+        client.preflight("ses_alice", None, "", "", reply_to=parent.row_id)
+    assert exc.value.details == {"name": alias}
+    assert client.attempting(answer.letter_id) is None
+    assert client.status(answer.letter_id).reason == "given_up"
+    assert client.attempting(new.letter_id) is not None
+    for name in (alias, "never-here"):
+        assert _receive(client, to=name) == Decision("refused", "refused")
+    with client.store.engine.begin() as conn:
+        conn.execute(names.update().filter_by(name=alias).values(bot="bob", closed_at=None))
+    with pytest.raises(MailError, match="reply_name_closed"):
+        client.queue("ses_alice", BOB, "other-desk", "", "", reply_to=parent.row_id)
+
+
+def test_only_the_named_request_from_the_asked_pair_can_accept_and_store(client):
+    engine = client.store.engine
+    peer = mail_friends.c.instance_id == BOB.instance_id
+    with engine.begin() as conn:
+        conn.execute(mail_friends.update().where(peer).values(state="asked"))
+    with pytest.raises(MailError, match="asked"):
+        client.preflight("ses_alice", Address("bob", "there"), "", "")
+    assert _receive(client, ROTATED) == Decision("refused", "unreadable")
+    assert _receive(client, request=str(uuid4())) == Decision("refused", "refused")
+    assert _receive(client, to="absent") == Decision("refused", "refused")
+    opened = _opened()
+
+    def interrupt(conn, cursor, stmt, *args):
+        if stmt.startswith("INSERT INTO mail_decisions"):
+            raise RuntimeError("interrupted")
+
+    event.listen(engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _receive(client, opened=opened)
+    finally:
+        event.remove(engine, "before_cursor_execute", interrupt)
+    with engine.connect() as conn:
+        assert conn.scalar(select(mail_friends.c.state).where(peer)) == "asked"
+    assert not client.store.log()
+    saved = _receive(client, opened=opened)
+    assert saved.arrival and saved.receipt == HEADER["receipt"]
+    with engine.begin() as conn:
+        assert conn.scalar(select(mail_friends.c.state).where(peer)) == "friend"
+        conn.execute(mail_friends.delete().where(peer))
+    replay = _receive(client, opened=replace(opened, recipient_key_id="next"), receipt="B" * 42 + "A")
+    assert replay == saved and not replay.arrival and len(client.store.log()) == 1
+    assert _receive(client) == Decision("refused", "refused")
+
+
+def test_dispatch_rechecks_the_friend_in_the_writer_transaction(client):
+    for state in ("paused", "ended", "stopped"):
+        key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+        assert client.prepare(key, BOB)
+        with client.store.engine.begin() as conn:
+            conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state=state))
+        assert client.attempting(key) is None
+        assert _receive(client) == Decision("refused", "refused")
+        with client.store.engine.begin() as conn:
+            conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state="friend"))
+    for attempted in (False, True):
+        key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+        if attempted:
+            client.attempting(key)
+        with client.store.engine.begin() as conn:
+            conn.execute(mail_outbox.update().filter_by(letter_id=key).values(receipt=None, request=None))
+        assert client.prepare(key, BOB) is None
+        assert client.status(key).reason == ("not_confirmed" if attempted else "given_up")

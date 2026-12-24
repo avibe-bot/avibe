@@ -23,9 +23,9 @@ from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest, SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 from storage import message_deliveries as deliveries
-from storage.models import agent_sessions, agents, message_deliveries, messages, runtime_records, session_turns, state_meta
+from storage.models import agent_sessions, agents, message_deliveries, messages, runtime_records, session_turns, mail_names
 from tests.test_mail import _at, _seed
-from tests.test_mail_peer import BINDING, BOB, HOME
+from tests.test_mail_peer import BINDING, BOB, HOME, _friend
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _rows, managers  # noqa: F401
 
 
@@ -34,6 +34,7 @@ def mailbox(managers):
     manager, _, engine, _, _ = managers
     with engine.begin() as conn:
         _seed(conn)
+        _friend(conn, BOB)
     return MailStore(engine, V2Config.default()), MailNoticeHandler(manager)
 
 
@@ -238,13 +239,13 @@ async def test_failure_claim_respects_off_and_unwritten_recovery_without_consumi
     _failed(client)
     store.create("ses_bob", "alice", "subject", "body")
     item, = _items(handler)  # One idle slot for both markers.
-    switch = state_meta.update().filter_by(key="experimental.mailbox")
+    switch = mail_names.update()
     with store.engine.begin() as conn:
-        conn.execute(switch.values(value_json='{"enabled":false}'))
+        conn.execute(switch.values(closed_at="now"))
     await handler.process(item)
     assert not _items(handler) and not _rows(store.engine)
     with store.engine.begin() as conn:
-        conn.execute(switch.values(value_json='{"enabled":true}'))
+        conn.execute(switch.values(closed_at=None))
     await handler.process(item)
     notice, = _rows(store.engine)
     assert notice["dispatch_text"] == mail_failure_notice_text(1)
@@ -677,7 +678,7 @@ async def test_eligibility_changes_after_preflight_before_writer_claim(mailbox, 
         assert request.reserve_when_idle is not None
         with store.engine.begin() as conn:
             if change == "off":
-                conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+                conn.execute(mail_names.update().values(closed_at="now"))
             else:
                 # Keep the Session active: the writer must check the Bot itself.
                 conn.execute(agents.update().where(agents.c.id == "bob").values(archived_at="t"))
@@ -709,7 +710,7 @@ async def test_stale_scan_cannot_install_callback_while_ineligible(mailbox, reas
     item, = _items(handler)
     with store.engine.begin() as conn:
         if reason == "off":
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+            conn.execute(mail_names.update().values(closed_at="now"))
         elif reason == "disabled":
             conn.execute(agents.update().where(agents.c.id == "bob").values(enabled=0))
         elif reason == "archived":
@@ -837,7 +838,7 @@ async def test_ordinary_inputs_have_no_late_callback_or_mail_io_with_switch_off(
     store, handler = mailbox
     manager = handler.manager
     with store.engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+        conn.execute(mail_names.update().values(closed_at="now"))
     with pytest.raises(MailError, match="mailbox_disabled"):
         _send(store)
     assert not _items(handler)

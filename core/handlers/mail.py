@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy.engine import Engine
 
 from config.v2_config import V2Config
-from core import mail_notice
+from core import mail_names, mail_notice
 from core.bots import is_valid_handle
 from core.mail import (
     _LABEL,
@@ -27,7 +27,6 @@ from core.mail import (
     MailStore,
     instance_label,
 )
-from core.vibe_agents import MAIN_BOT_HANDLE
 from vibe.mail_cli import NON_ERROR_OUTCOMES
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -49,27 +48,26 @@ def _resolve_send_target(to: str, current_label: str) -> tuple[str, Address | No
     if "@" in to:
         normalized = to.translate(_ASCII_LOWER)
         bot, _, domain = normalized.partition("@")
-        if not domain.endswith(_SUFFIX):
-            raise MailError("invalid_address")
         label = domain.removesuffix(_SUFFIX)
-        if not _LABEL.fullmatch(label) or not is_valid_handle(bot):
+        if not _LABEL.fullmatch(label):
             raise MailError("invalid_address")
         if label in (current_label, "local"):
+            if not is_valid_handle(bot):
+                raise MailError("invalid_address")
             return str(Address(bot, label)), None
+        try:
+            mail_names.check_name(bot)
+        except mail_names.Refused:
+            raise MailError("invalid_address") from None
         return normalized, Address(bot, label)
-    if to.endswith(_SUFFIX):
-        label = to.removesuffix(_SUFFIX)
-        if label in (current_label, "local"):
-            return to, None
-        if _LABEL.fullmatch(label):
-            return to, Address(MAIN_BOT_HANDLE, label)
-        raise MailError("invalid_address")
+    if to.translate(_ASCII_LOWER).endswith(_SUFFIX):
+        raise MailError("bare_avibe", to=to)
     return to, None
 
 
 def _error_response(exc: Exception) -> dict:
     if isinstance(exc, MailError):
-        details = {}
+        details = dict(exc.details)
         if exc.retry_after is not None:
             details["retry_after"] = exc.retry_after
         if exc.hops is not None:
@@ -138,7 +136,12 @@ def _execute(
     send_executor: Any = None,
 ):
     verb = args.mail_command
-    bot = store.caller(session_id, owner=verb in {"log", "purge"})
+    if verb == "addresses":
+        return {"addresses": store.addresses(session_id)}
+    if verb in ("send", "reply"):
+        bot = store.require_writer(session_id)
+    else:
+        bot = store.caller(session_id, owner=verb in {"log", "purge"}, history=verb in ("list", "read"))
     if verb == "purge":
         # The argument decoder validates types, not argparse's required flags.
         if not args.yes or args.older_than <= 0:

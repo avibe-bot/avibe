@@ -6,6 +6,7 @@ from config.v2_config import V2Config, config_file_lock
 from core import mail_names
 from core.inbox_events import MAILBOXES_UPDATED_EVENT
 from core.mail import instance_label
+from core.mail_exchange_work import registration_known
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
@@ -59,8 +60,9 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
             with get_engine().begin() as conn:
                 if action == "list":
                     bots = mail_names.list_mailboxes(conn)
-                    return dict(available=True, avibe=instance_label(config), bots=bots,
-                                registering=any(bot["open"] for bot in bots))
+                    label = instance_label(config)
+                    return dict(available=True, avibe=label, bots=bots,
+                                registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
                 if action == "suggest":
                     return {"name": mail_names.suggest(conn, data["bot"])}
                 return mail_names.edit(conn, action, data)

@@ -33,8 +33,18 @@ ORIGIN = "https://example.test"
 BINDING = Binding(ORIGIN, HOME.instance_id)
 PRIVATE = [models.mail_changes, models.mail_pins, models.mail_addresses, models.mail_retired_keys, models.mail_peer_refs,
            models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions]
-HEADER = dict(v=1, from_bot="bob", to_bot="alice", subject="hi", date="2050-01-01T00:00:00Z", hops=0,
+REQUEST = "1d5894ab-1524-454c-a47f-43ec7c3bf431"
+HEADER = dict(v=2, type="letter", **{"from": "bob", "to": "alice"}, from_avibe="there",
+              request=REQUEST, receipt="A" * 43, letter=None, head=None, subject="hi", date="2050-01-01T00:00:00Z", hops=0,
               message_id="peer-1", in_reply_to=None, thread_id=None, content_type="text/plain; charset=utf-8", headers={})
+
+
+def _friend(conn, peer, binding=BINDING, state="friend"):
+    from dataclasses import asdict
+    from sqlalchemy.dialects.sqlite import insert
+
+    conn.execute(insert(models.mail_friends).values(**asdict(binding), **asdict(peer), request=REQUEST, state=state)
+                 .on_conflict_do_update(set_={**asdict(peer), "state": state}))
 
 
 def _owner(client):
@@ -50,9 +60,18 @@ def _opened(peer=BOB, letter_id=None, recipient=HOME):
     return Opened(recipient.key_id, letter_id or str(uuid4()), 1, peer.instance_id, *peer.keys())
 
 
+def _from_friend(client, peer=BOB, **options):
+    """Exercise the underlying pin/hold layer with an explicitly authorized pair."""
+    with client.store.engine.begin() as conn:
+        _friend(conn, peer, client.binding)
+    return _receive(client, peer, **options)
+
+
 def _receive(client, peer=BOB, *, opened=None, content=None, relay_row_id="row", **changes):
+    if "to_bot" in changes:
+        changes["to"] = changes.pop("to_bot")
     return client.receive(opened or _opened(peer), _frame(HEADER | changes) if content is None else content,
-                          sealed=b"opaque", directory=peer, relay_row_id=relay_row_id)
+                          sealed=b"opaque", relay_row_id=relay_row_id)
 
 
 @pytest.fixture
@@ -64,9 +83,12 @@ def clients(tmp_path, monkeypatch):
         engine = create_sqlite_engine(tmp_path / (peer.instance_id + ".sqlite"))
         engines.append(engine)
         models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
-                                                   models.mail_letters, models.runtime_records, *PRIVATE])
+                                                   models.mail_letters, models.runtime_records, models.mail_friends, *PRIVATE])
         with engine.begin() as conn:
             _seed(conn)
+            for other in (HOME, BOB, OTHER):
+                if other != peer:
+                    _friend(conn, other, Binding(ORIGIN, peer.instance_id))
         return PeerMailStore(MailStore(engine, V2Config.default()), Binding(ORIGIN, peer.instance_id), peer.label)
 
     try:
@@ -181,13 +203,13 @@ def test_same_letter_concurrent_then_purged_replays_every_decision(client, monke
     other = _receive(client, OTHER, opened=_opened(OTHER, opened.letter_id))
     assert other.action == "stored" and other.row_id != a.row_id
     changed, bad = _opened(ROTATED), _opened()
-    assert _receive(client, ROTATED, opened=changed) == Decision("held")
+    assert _receive(client, ROTATED, opened=changed) == Decision("refused", "unreadable")
     assert _receive(client, opened=bad, content=b"?") == Decision("refused", "unreadable")
     _at(monkeypatch, days=2)
     assert client.store.purge(1) == 2
     restart = PeerMailStore(client.store, BINDING, HOME.label)
     assert _receive(restart, opened=opened) == a
-    assert _receive(restart, ROTATED, opened=changed) == Decision("held")
+    assert _receive(restart, ROTATED, opened=changed) == Decision("refused", "unreadable")
     assert _receive(restart, opened=bad) == Decision("refused", "unreadable")
     assert not restart.store.log(full=True)
 
@@ -279,7 +301,7 @@ def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(clien
         for sql, params in statements.copy():
             if sql.startswith("SELECT") and any(t.name in sql for t in PRIVATE):
                 plans.extend(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
-    for name in ("ix_mail_decisions_arrivals", "ix_mail_open_limits_expiry", "ix_mail_outbox_state",
+    for name in ("ix_mail_decisions_sender", "ix_mail_decisions_letter", "ix_mail_open_limits_expiry", "ix_mail_outbox_state",
                  "ix_mail_peer_refs_wire", "ix_mail_held_ready", "ix_mail_outbox_accepted"):
         assert any(name in step for step in plans), plans
     assert not any("SCAN mail_" in step or "TEMP B-TREE" in step for step in plans), plans
@@ -290,7 +312,9 @@ def test_invalid_content_or_recipient_never_even_reads_pins(client, monkeypatch)
     sql = []
     event.listen(client.store.engine, "before_cursor_execute", lambda c, cur, stmt, *args: sql.append(stmt))
     for field, values in {
-        "v": [True, 1.0, 2, "1"], "to_bot": [False, "Bad"], "from_bot": [[], "bob-"],
+        "v": [True, 2.0, 1, "2"], "to": [False, "Bad"], "from": [[], "bob-", "abuse"],
+        "request": [1, "x", REQUEST.upper()], "receipt": [None, "a" * 43], "type": ["other", []],
+        "head": [False, {}], "letter": [REQUEST], "from_avibe": [False, "Bad"],
         "subject": [None, "\x00", "a\n", "\x9f", "\ud800", "界" * 201],
         "date": [1, "yesterday", "2020-02-30T00:00:00Z", "2026-01-01 00:00:00", "2020-01-01T00:00:00-05:00"],
         "hops": [-1, 7, True, 1.0, "0"], "message_id": [None, 2, "界", "\n", "x" * 256],
@@ -309,12 +333,13 @@ def test_invalid_content_or_recipient_never_even_reads_pins(client, monkeypatch)
                 _frame(data, b"\xff"), _frame(data, b"x" * 32769), _frame(data.ljust(16380), b"x" * 32769)):
         assert _receive(client, content=bad) == Decision("refused", "unreadable")
     for bot in ("missing", "disabled", "ops", "other"):
-        assert _receive(client, to_bot=bot) == Decision("refused", "no_such_bot")
+        assert _receive(client, to_bot=bot) == Decision("refused", "refused")
     for facts in (dict(sender_id="wrong"), dict(sender_seal_key="wrong"), dict(sender_sign_key="wrong"),
                   dict(sender_key_id="wrong"), dict(kind=2, sender_id="smtp.avibe.email", sender_seal_key=None)):
-        assert _receive(client, opened=replace(_opened(), **facts), content=b"?") == Decision("refused", "unverified_sender")
-    unknown = client.receive(_opened(), b"?", relay_row_id="row", sealed=b"?", directory=None)
-    assert unknown == Decision("refused", "unverified_sender")
+        reason = "refused" if facts.get("sender_id") == "wrong" else "unreadable"
+        assert _receive(client, opened=replace(_opened(), **facts), content=b"?") == Decision("refused", reason)
+    unknown = client.receive(_opened(), b"?", relay_row_id="row", sealed=b"?")
+    assert unknown == Decision("refused", "unreadable")
     assert not any(name in stmt for name in ("mail_pins", "mail_addresses", "mail_retired_keys") for stmt in sql)
     assert not client.store.log()
     assert _receive(client, content=_frame(data.ljust(16380), b"x" * 32768)).action == "stored"
@@ -327,11 +352,11 @@ def test_forged_identity_neither_spends_nor_probes_the_real_senders_budget(clien
         return _receive(client, BOB, opened=replace(_opened(OTHER), sender_id=BOB.instance_id))
 
     for _ in range(2):
-        assert forged() == Decision("refused", "unverified_sender")
+        assert forged() == Decision("refused", "unreadable")
     assert _receive(client).action == "stored"
-    assert _receive(client, to_bot="missing") == Decision("refused", "no_such_bot")
+    assert _receive(client, to_bot="missing") == Decision("refused", "refused")
     assert _receive(client) == Wait(NOW + timedelta(hours=1))
-    assert forged() == Decision("refused", "unverified_sender")
+    assert forged() == Decision("refused", "unreadable")
 
 
 def test_peer_arrivals_use_time_not_reads_or_local_pair_budget(client, monkeypatch):
@@ -384,11 +409,11 @@ def test_unread_ceiling_only_applies_to_local_mail(client, monkeypatch):
 
 
 def test_first_contact_rename_changed_keys_and_reassigned_address(client):
-    assert _receive(client).action == "stored"
-    assert _receive(client, replace(BOB, label="renamed")).action == "stored"
+    assert _from_friend(client).action == "stored"
+    assert _from_friend(client, replace(BOB, label="renamed")).action == "stored"
     reassigned = replace(OTHER, label=BOB.label)
-    assert _receive(client, reassigned).action == "held"
-    assert _receive(client, ROTATED).action == "held"
+    assert _from_friend(client, reassigned).action == "held"
+    assert _from_friend(client, ROTATED).action == "held"
     assert client.queue("ses_alice", reassigned, "bob", "", "").state == "held"
     assert not client.pending() and len(client.store.list_for("alice")) == 2
     with client.store._connection(write=True) as conn:
@@ -405,13 +430,13 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     owner.approve(replacement.instance_id, replacement.key_id, replacement.change.current.label, updated)
     for rollback in (BOB, replace(BOB, sign_key="new"), replace(BOB, seal_key="new"),
                      replace(BOB, seal_key="a1", sign_key="new"), replace(BOB, seal_key="new", sign_key="x3")):
-        assert _receive(client, rollback).action == "held"
+        assert _from_friend(client, rollback).action == "held"
         question = next(q for q in owner.questions() if q.change.current == rollback)
         with pytest.raises(MailError, match="retired_key"):
             owner.approve(question.instance_id, question.key_id, question.change.current.label, rollback)
     for binding in (Binding("https://other.test", HOME.instance_id), Binding(ORIGIN, "different")):
         other = PeerMailStore(client.store, binding, HOME.label)
-        assert _receive(other, BOB).action == "stored"
+        assert _from_friend(other, BOB).action == "stored"
 
 
 def test_outbox_changes_on_retry_and_late_failure_do_not_requeue(client):

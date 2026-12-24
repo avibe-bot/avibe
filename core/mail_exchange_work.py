@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TYPE_CHECKING
 
@@ -10,11 +11,25 @@ from sqlalchemy import select
 from config.v2_config import V2Config
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane, RuntimeWorkSupervisor
 from storage.models import state_meta
-from storage.state_switches import _enabled
+from core.mail_names import open_generation
 
 if TYPE_CHECKING:
     from core.mail_exchange import MailExchange
     from sqlalchemy.engine import Engine
+
+
+def binding_tag(origin: str, instance: str) -> str:
+    return hashlib.sha256(f"{origin}\0{instance}".encode()).hexdigest()
+
+
+def registration_known(conn, config: V2Config, label: str) -> bool:
+    credentials = config.remote_access.vibe_cloud.runtime_credentials()
+    if not credentials:
+        return False
+    raw = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
+    data = read_marker(raw)
+    return bool(data.get("withdraw") and not data.get("deleting") and data.get("registered_label") == label
+                and data.get("binding") == binding_tag(*credentials[:2]))
 
 
 def read_marker(raw: str | None) -> dict:
@@ -43,10 +58,10 @@ class ExchangeWork:
             return [], False
         if self.service is None:
             with self.engine.connect() as conn:
-                settings = dict(conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(
-                    state_meta.c.key.in_(("experimental.mailbox", "mail.exchange")))).all())
-            if not _enabled(settings.get("experimental.mailbox")) and not read_marker(settings.get("mail.exchange")).get("withdraw"):
-                return [], False
+                if open_generation(conn) is None:
+                    marker = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
+                    if not read_marker(marker).get("withdraw"):
+                        return [], False
             # The lightweight network snapshot doesn't load any slot. A later
             # pairing is picked up by the supervisor's ordinary reconciliation.
             try:
