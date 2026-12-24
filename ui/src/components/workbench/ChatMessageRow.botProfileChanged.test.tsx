@@ -120,7 +120,7 @@ describe('ChatMessageRow: bot_profile_changed quiet notice', () => {
       </I18nextProvider>,
     );
 
-    expect(screen.getByRole('button', { name: zh.chat.failureRetry.action })).toBeTruthy();
+    expect(screen.getByRole('button', { name: zh.common.retry })).toBeTruthy();
     expect(screen.getByText('一个会话换了头像')).toBeTruthy();
   });
 });
