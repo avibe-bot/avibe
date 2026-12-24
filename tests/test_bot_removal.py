@@ -7,7 +7,7 @@ from sqlalchemy import select
 from core.bots import BotService
 from storage import background as bg, task_clock as clock
 from storage.importer import ensure_sqlite_state
-from storage.models import agent_runs, agents, run_definitions as defs, task_clock
+from storage.models import agent_runs, agent_sessions, agents, run_definitions as defs, task_clock
 from storage.session_reclaim import RECLAIM_PAUSE, reclaim_bound_definitions
 
 
@@ -179,6 +179,69 @@ def test_deleted_agent_cannot_pass_its_pauses_to_a_replacement(bots):
     bots.store.create(name="alpha", backend="vibey")
     bots.set_bot("alpha", display_name="Replacement")
     assert not enabled(bots)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_return_repairs_permanent_session_before_consuming_mark(bots, monkeypatch, missing):
+    from core import bots as bot_module
+
+    add(bots, "recover")
+    bots.remove_bot("alpha")
+    with bots.engine.begin() as conn:
+        if missing:
+            conn.execute(agent_sessions.delete().where(agent_sessions.c.id == "ses_alpha"))
+        else:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_alpha").values(
+                status="archived", visibility="background", metadata_json='{"keep":1}'))
+    order = []
+    ensure = bots.ensure_home
+
+    def prepare(*args, **kwargs):
+        result = ensure(*args, **kwargs)
+        order.append("home")
+        return result
+
+    monkeypatch.setattr(bots, "ensure_home", prepare)
+    monkeypatch.setattr(bot_module, "publish_definitions_updated", lambda definition_type: order.append(definition_type))
+    bots.set_bot("alpha", display_name="Again")
+    assert order == ["home", "scheduled"]
+    assert enabled(bots) == {"recover"}
+    with bots.engine.connect() as conn:
+        session = conn.execute(select(agent_sessions).where(agent_sessions.c.id == "ses_alpha")).one()
+        assert (session.status, session.visibility) == ("active", "foreground")
+        if not missing:
+            assert json.loads(session.metadata_json)["keep"] == 1
+
+
+def test_removal_cancels_only_unstarted_runs_of_just_paused_definitions(bots):
+    add(bots, "owned", target=None, owner="ses_alpha", session_policy="create_per_run")
+    add(bots, "other", target="ses_beta")
+    store = bg.SQLiteBackgroundTaskStore()
+    now = clock.utc_now_iso()
+    try:
+        for key in ("queued", "claimed", "started", "handed", "other"):
+            assert store.enqueue_definition_run(dict(id=key, task_id="other" if key == "other" else "owned",
+                                                     source_kind="scheduler", run_type="scheduled", status="queued",
+                                                     created_at=now))
+        for key in ("claimed", "started"):
+            assert store.claim_pending_run(key, started_at=now)
+        assert store.mark_run_execution_started("started", pid=123)
+        from storage import message_deliveries as deliveries
+        with bots.engine.begin() as conn:
+            snapshot = deliveries.message_snapshot(scope_id=None, session_id="ses_alpha", platform="avibe",
+                                                   author="user", source="harness", text="already delivered")
+            deliveries.insert_delivery(conn, delivery_id="delivery", session_id="ses_alpha", priority="p3",
+                                       state="queued", snapshot=snapshot, dispatch_text="already delivered", now=now)
+            conn.execute(agent_runs.update().where(agent_runs.c.id == "handed").values(delivery_id="delivery"))
+        assert bots.remove_bot("alpha").removal_counts["tasks"] == 1
+        bots.set_bot("alpha", display_name="Again")
+        with bots.engine.connect() as conn:
+            assert dict(conn.execute(select(agent_runs.c.id, agent_runs.c.status)).all()) == {
+                "queued": "canceled", "claimed": "canceled", "started": "running", "handed": "queued", "other": "queued"}
+        assert not store.mark_run_execution_started("claimed", pid=124)
+        assert store.claim_pending_run("queued", started_at=now) is None
+    finally:
+        store.close()
 
 
 def test_failure_on_role_write_rolls_back_pauses(bots, monkeypatch):

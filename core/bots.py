@@ -825,13 +825,18 @@ class BotService:
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
             from storage.bot_removal import resume_removed_work
+            from storage.workbench_sessions_service import ensure_bot_session
 
+            if previous.get("pause_id"):
+                # Repair visibility before testing whether another removed Bot blocks the return.
+                ensure_bot_session(conn, session_id=bot_session_id(handle), agent={"id": agent.id, "name": agent.name},
+                                   workdir=str(bot_directory(handle)), title=name, authorization_context=context)
             changed = resume_removed_work(conn, agent.id, previous)
             # A Bot set again reconnects its conversation, and with it when the user last wrote there.
             bot = self._require_bot(conn, handle)
+        self.ensure_home(bot, authorization_context=context)
         for kind in changed:
             publish_definitions_updated(definition_type=kind)
-        self.ensure_home(bot, authorization_context=context)
         publish_bots_changed(bot.handle)
         return bot
 
@@ -886,10 +891,11 @@ class BotService:
     def remove_bot(self, handle: str, *, authorization_context: Any = None) -> Bot:
         """Drop the Bot role, keeping the Agent, the Session, and the directory (D4 ``remove``)."""
         from uuid import uuid4
+        from storage.background_turn_runs import run_update_event_transaction
         from storage.bot_removal import removal_counts
 
         context = require_instance_role(authorization_context, "owner")
-        with self.engine.begin() as conn:
+        with run_update_event_transaction(self.engine) as conn:
             reserve_write_lock(conn)
             bot = self._removable(conn, handle, context)
             record = dict(agent_bot_record(bot.agent) or {})

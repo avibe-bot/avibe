@@ -9,7 +9,7 @@ from sqlalchemy import case, func, select, update
 from storage import background as bg
 from storage.agent_session_rows import hidden_bot_session_ids
 from storage.background_definitions import _reconcile_browser_successors
-from storage.models import run_definitions as definitions
+from storage.models import agent_runs, run_definitions as definitions
 from storage.session_reclaim import BOT_PAUSE
 from storage.task_clock import remove_cron_clock, reset_cron_clock
 
@@ -44,6 +44,16 @@ def removal_counts(conn, bot, *, pause_id=None):
             conn.execute(update(definitions).where(d.id == row.id).values(**values))
             if row.schedule_type == "cron":
                 remove_cron_clock(conn, row.id)
+            # A claim without a PID is still revocable. A Delivery has its own owner.
+            r = agent_runs.c
+            now = values["updated_at"]
+            stopped = conn.execute(update(agent_runs).where(
+                r.definition_id == row.id, r.run_type.in_(bg.EXECUTION_RUN_TYPES),
+                r.status.in_(bg._status_query_values("queued") + bg._status_query_values("running")),
+                r.pid.is_(None), r.delivery_id.is_(None),
+            ).values(status="canceled", cancel_requested=1, cancel_requested_at=now, completed_at=now,
+                     updated_at=now).returning(agent_runs)).mappings().all()
+            bg._defer_run_rows_updated_from_connection(conn, stopped)
             _reconcile_browser_successors(conn, row.id)
     return counts
 
