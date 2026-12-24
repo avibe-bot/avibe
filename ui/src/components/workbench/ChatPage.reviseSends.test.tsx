@@ -1233,7 +1233,15 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     expect(lineCount()).toBe(1);
 
     let refuse!: (r: Response) => void;
-    mocks.apiFetch.mockImplementation(() => new Promise<Response>((resolve) => { refuse = resolve; }));
+    const defaultApiFetch = mocks.apiFetch.getMockImplementation()!;
+    mocks.apiFetch.mockImplementation((url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST' && String(url).includes('/messages')) {
+        return new Promise<Response>((resolve) => {
+          refuse = resolve;
+        });
+      }
+      return defaultApiFetch(url, init);
+    });
     let sent!: Promise<unknown>;
     act(() => {
       sent = Promise.resolve(mocks.composer!.onSend('My reply', [], [], undefined));

@@ -1679,6 +1679,12 @@ class Controller:
                 e,
                 exc_info=True,
             )
+        try:
+            start_balances = getattr(getattr(self, "model_hub_service", None), "start_balance_readings", None)
+            if callable(start_balances):
+                start_balances()
+        except Exception as e:
+            logger.error("Failed to start Model Hub balance readings: %s", e, exc_info=True)
 
         try:
             # Off the readiness path: on a first start the seed may wait for a

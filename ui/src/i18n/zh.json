@@ -4450,6 +4450,15 @@
         "unavailable": "暂时读不到额度",
         "malformed": "供应商返回的额度数据读不懂"
       }
+    },
+    "balance": {
+      "error": {
+        "refused": "供应商拒绝了这把密钥",
+        "rate_limited": "供应商暂时限制了余额查询",
+        "unsupported": "供应商没有提供这把密钥的余额",
+        "unavailable": "暂时读不到余额",
+        "malformed": "供应商返回的余额数据读不懂"
+      }
     }
   },
   "accessBlocked": {
