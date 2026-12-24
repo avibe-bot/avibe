@@ -2,7 +2,7 @@
 mod activity;
 mod control;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use avibe_runtime_host::bootstrap::{BootstrapTrigger, RuntimeHost};
 use avibe_runtime_host::update_control::ControlStatus;
 use avibe_runtime_host::{
@@ -631,7 +631,7 @@ fn settle_restarting_remote(app: &AppHandle, outcome: Settlement) {
     );
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn is_installing_update(state: &State) -> bool {
     matches!(state.phase, Phase::Downloading | Phase::Installing | Phase::Installed) || state.install.is_some()
 }
@@ -639,14 +639,17 @@ fn is_installing_update(state: &State) -> bool {
 pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
     settle_restarting_remote(app, Settlement::Completed);
     promote_startup_failed_remote_app(app, RemoteRequestPhase::Completed, None);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         let current = app.package_info().version.to_string();
-        use avibe_runtime_host::update_rollback::{cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
-        let (app_clone, store, app_parent) = (
+        use avibe_runtime_host::update_rollback::{
+            cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE, WINDOWS_FALLBACK_BACKUP_DIR_NAME,
+        };
+        let (app_clone, store, app_parent, fallback_dir) = (
             app.clone(),
             UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE)),
-            super::update_install::current_macos_app_parent(),
+            super::update_install::current_rollback_app_parent(),
+            cfg!(target_os = "windows").then(|| data_dir.join(WINDOWS_FALLBACK_BACKUP_DIR_NAME)),
         );
         drop(tokio::task::spawn_blocking(move || {
             let Ok(_fs_lock) = super::update_install::install_fs_lock().try_lock() else {
@@ -656,7 +659,7 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
                 .try_state::<Updater>()
                 .is_some_and(|u| is_installing_update(&u.state.lock().expect("updater state")))
             {
-                cleanup_on_ready(&store, &current, app_parent.as_deref());
+                cleanup_on_ready(&store, &current, app_parent.as_deref(), fallback_dir.as_deref());
             }
         }));
     }
@@ -668,7 +671,7 @@ pub(crate) fn on_bootstrap_failed(app: &AppHandle) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) async fn handle_launch_failure(
     app: &AppHandle,
     host: &std::sync::Arc<RuntimeHost>,
@@ -680,13 +683,13 @@ pub(crate) async fn handle_launch_failure(
         bootstrap::RollbackStopOutcome, check_bundle_database_compatibility_for_rollback, current_avibe_home,
         migration::DatabaseRevisionCheck, origin::LoopbackOrigin, stop_runtime_with_bundle,
     };
-    struct MacOps {
+    struct DesktopRollbackOps {
         app: AppHandle,
         host: std::sync::Arc<RuntimeHost>,
         origin: Option<LoopbackOrigin>,
         data_dir: PathBuf,
     }
-    impl RollbackOps for MacOps {
+    impl RollbackOps for DesktopRollbackOps {
         fn is_exiting(&self) -> bool {
             super::is_exiting(&self.app)
         }
@@ -700,10 +703,10 @@ pub(crate) async fn handle_launch_failure(
             })
         }
         fn check_old_bundle_and_db(&self, backup: &Path, version: &str) -> Option<DatabaseRevisionCheck> {
-            super::update_install::verify_macos_rollback_bundle(backup, version).then(|| {
+            super::update_install::verify_rollback_backup(backup, version).then(|| {
                 current_avibe_home().map_or(DatabaseRevisionCheck::Unavailable, |home| {
                     check_bundle_database_compatibility_for_rollback(
-                        &backup.join("Contents/Resources/runtime"),
+                        &super::update_install::rollback_runtime_dir(backup),
                         &self.data_dir.join("runtime"),
                         &self.data_dir.join("backends"),
                         &home,
@@ -712,7 +715,10 @@ pub(crate) async fn handle_launch_failure(
             })
         }
         fn stop_new_runtime(&self, allowed: Option<&str>, backup: &Path) -> RollbackStopOutcome {
-            let (old_rt, data) = (backup.join("Contents/Resources/runtime"), self.data_dir.clone());
+            let (old_rt, data) = (
+                super::update_install::rollback_runtime_dir(backup),
+                self.data_dir.clone(),
+            );
             let stop_old =
                 move |id: &str| stop_runtime_with_bundle(&old_rt, &data.join("runtime"), &data.join("backends"), id);
             tokio::runtime::Handle::current().block_on(self.host.stop_new_runtime_for_rollback(
@@ -728,8 +734,8 @@ pub(crate) async fn handle_launch_failure(
                 .map_or_else(|| self.data_dir.join("update-skipped.json"), |u| u.skipped_path.clone());
             persist_skipped_version(&path, bad_version)
         }
-        fn swap_and_launch_old(&self, backup: &Path, version: &str) -> Result<(), String> {
-            super::update_install::rollback_macos_and_restart(&self.app, backup, version, || {
+        fn swap_and_launch_old(&self, backup: &Path, version: &str) -> Result<SwapOutcome, String> {
+            super::update_install::rollback_and_restart(&self.app, backup, version, || {
                 settle_restarting_remote(&self.app, Settlement::Failed("rolled_back"));
                 promote_startup_failed_remote_app(&self.app, RemoteRequestPhase::Failed, Some("rolled_back"));
             })
@@ -744,20 +750,20 @@ pub(crate) async fn handle_launch_failure(
     let Ok(data_dir) = app.path().app_local_data_dir() else {
         return RollbackDecision::NotPending;
     };
-    let (current, app_parent, status_owned) = (
+    let (current, backup_path, status_owned) = (
         app.package_info().version.to_string(),
-        super::update_install::current_macos_app_parent(),
+        super::update_install::find_rollback_backup(&data_dir),
         status.clone(),
     );
     let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
-    let ops = MacOps {
+    let ops = DesktopRollbackOps {
         app: app.clone(),
         host: host.clone(),
         origin: LoopbackOrigin::parse(&status.origin).ok(),
         data_dir,
     };
     let decision = tokio::task::spawn_blocking(move || {
-        run_rollback_if_eligible(&store, &current, trigger, &status_owned, app_parent.as_deref(), &ops)
+        run_rollback_if_eligible(&store, &current, trigger, &status_owned, backup_path.as_deref(), &ops)
     })
     .await
     .unwrap_or(RollbackDecision::NotPending);

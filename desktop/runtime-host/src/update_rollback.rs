@@ -17,6 +17,11 @@ use crate::trampoline::atomic_write_bytes;
 pub const UPDATE_ROLLBACK_FILE: &str = "update-rollback.json";
 pub const UPDATE_ROLLBACK_SCHEMA_VERSION: u32 = 1;
 pub const MACOS_ROLLBACK_BACKUP_NAME: &str = ".avibe-rollback-previous.app";
+pub const WINDOWS_ROLLBACK_BACKUP_NAME: &str = ".avibe-rollback-previous";
+pub const WINDOWS_ROLLBACK_BACKUP_STAGING_NAME: &str = ".avibe-rollback-previous.staging";
+pub const WINDOWS_ROLLBACK_STAGE_NAME: &str = ".avibe-rollback-stage";
+pub const WINDOWS_ROLLBACK_DISPLACED_NAME: &str = ".avibe-rollback-displaced";
+pub const WINDOWS_FALLBACK_BACKUP_DIR_NAME: &str = "update-rollback";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,13 +119,22 @@ pub fn is_version_failure_eligible_for_rollback(status: &BootstrapStatus) -> boo
         )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapOutcome {
+    /// Replacement already completed in-process (macOS `renamex_np`).
+    Swapped,
+    /// Detached helper took ownership and will swap after exit (Windows); record
+    /// stays `swapping` until the restored previous app reaches `Ready`.
+    HandedOff,
+}
+
 pub trait RollbackOps {
     fn is_exiting(&self) -> bool;
     fn has_uncollected_launch(&self) -> bool;
     fn check_old_bundle_and_db(&self, backup_path: &Path, expected_version: &str) -> Option<DatabaseRevisionCheck>;
     fn stop_new_runtime(&self, allowed_from_runtime_id: Option<&str>, backup_path: &Path) -> RollbackStopOutcome;
     fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()>;
-    fn swap_and_launch_old(&self, backup_path: &Path, expected_version: &str) -> Result<(), String>;
+    fn swap_and_launch_old(&self, backup_path: &Path, expected_version: &str) -> Result<SwapOutcome, String>;
     fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
         f()
     }
@@ -150,7 +164,7 @@ pub fn run_rollback_if_eligible(
     current_version: &str,
     trigger: BootstrapTrigger,
     status: &BootstrapStatus,
-    app_parent: Option<&Path>,
+    backup_path: Option<&Path>,
     ops: &dyn RollbackOps,
 ) -> RollbackDecision {
     use {DatabaseRevisionCheck as Db, RollbackDecision as D, RollbackStopOutcome as Stop, UpdateRollbackState as S};
@@ -184,10 +198,10 @@ pub fn run_rollback_if_eligible(
             D::FailedStateWrite
         };
     }
-    let Some(backup) = app_parent.map(|p| p.join(MACOS_ROLLBACK_BACKUP_NAME)) else {
+    let Some(backup) = backup_path else {
         return D::RefusedBackupInvalid;
     };
-    let verify_old_bundle_and_db = || match ops.check_old_bundle_and_db(&backup, &rec.from_version) {
+    let verify_old_bundle_and_db = || match ops.check_old_bundle_and_db(backup, &rec.from_version) {
         None => Some(D::RefusedBackupInvalid),
         Some(Db::Compatible) => None,
         Some(Db::Ahead) => {
@@ -199,7 +213,7 @@ pub fn run_rollback_if_eligible(
     if let Some(refused) = verify_old_bundle_and_db() {
         return refused;
     }
-    match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), &backup) {
+    match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), backup) {
         Stop::Clear => {}
         Stop::NewRuntimeReady => return D::NewRuntimeReady,
         Stop::Occupied => return D::RefusedOccupied,
@@ -228,17 +242,26 @@ pub fn run_rollback_if_eligible(
         if store.write(&swapping).is_err() {
             return D::FailedSwap;
         }
-        let (next, decision) = if ops.swap_and_launch_old(&backup, &rec.from_version).is_ok() {
-            (S::RolledBack, D::RolledBack)
-        } else {
-            (S::RollbackFailed, D::FailedSwap)
-        };
-        let _ = store.write(&swapping.transition(next));
-        decision
+        match ops.swap_and_launch_old(backup, &rec.from_version) {
+            Ok(SwapOutcome::Swapped) => {
+                let _ = store.write(&swapping.transition(S::RolledBack));
+                D::RolledBack
+            }
+            Ok(SwapOutcome::HandedOff) => D::RolledBack,
+            Err(_) => {
+                let _ = store.write(&swapping.transition(S::RollbackFailed));
+                D::FailedSwap
+            }
+        }
     })
 }
 
-pub fn cleanup_on_ready(store: &UpdateRollbackStore, current_version: &str, app_parent_dir: Option<&Path>) {
+pub fn cleanup_on_ready(
+    store: &UpdateRollbackStore,
+    current_version: &str,
+    app_parent_dir: Option<&Path>,
+    fallback_backup_dir: Option<&Path>,
+) {
     use UpdateRollbackState as S;
     match store.read() {
         Ok(Some(rec)) if rec.state == S::Swapping && rec.from_version == current_version => {
@@ -256,13 +279,21 @@ pub fn cleanup_on_ready(store: &UpdateRollbackStore, current_version: &str, app_
         .flatten()
         .flatten()
     {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n == MACOS_ROLLBACK_BACKUP_NAME || n.starts_with(".avibe-update-"))
-        {
+        if entry.file_name().to_str().is_some_and(|n| {
+            matches!(
+                n,
+                MACOS_ROLLBACK_BACKUP_NAME
+                    | WINDOWS_ROLLBACK_BACKUP_NAME
+                    | WINDOWS_ROLLBACK_BACKUP_STAGING_NAME
+                    | WINDOWS_ROLLBACK_STAGE_NAME
+                    | WINDOWS_ROLLBACK_DISPLACED_NAME
+            ) || n.starts_with(".avibe-update-")
+        }) {
             let _ = remove_path_no_follow(&entry.path());
         }
+    }
+    if let Some(dir) = fallback_backup_dir {
+        let _ = remove_path_no_follow(dir);
     }
 }
 
@@ -345,7 +376,7 @@ mod tests {
         bundle_check: Option<DatabaseRevisionCheck>,
         bundle_check_after_stop: Option<Option<DatabaseRevisionCheck>>,
         skip_result: Result<(), io::ErrorKind>,
-        swap_result: Result<(), String>,
+        swap_result: Result<SwapOutcome, String>,
         concurrent_overwrite: Option<(UpdateRollbackStore, UpdateRollbackRecord)>,
         events: RefCell<Vec<String>>,
     }
@@ -360,7 +391,7 @@ mod tests {
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
                 bundle_check_after_stop: None,
                 skip_result: Ok(()),
-                swap_result: Ok(()),
+                swap_result: Ok(SwapOutcome::Swapped),
                 concurrent_overwrite: None,
                 events: RefCell::new(Vec::new()),
             }
@@ -404,7 +435,7 @@ mod tests {
             self.skip_result.map_err(io::Error::from)
         }
 
-        fn swap_and_launch_old(&self, _backup_path: &Path, expected_version: &str) -> Result<(), String> {
+        fn swap_and_launch_old(&self, _backup_path: &Path, expected_version: &str) -> Result<SwapOutcome, String> {
             self.events.borrow_mut().push(format!("swap:{expected_version}"));
             self.swap_result.clone()
         }
@@ -424,10 +455,25 @@ mod tests {
         fs::create_dir_all(&app_parent).unwrap();
 
         let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
+        let win_backup = app_parent.join(WINDOWS_ROLLBACK_BACKUP_NAME);
+        let win_staging = app_parent.join(WINDOWS_ROLLBACK_BACKUP_STAGING_NAME);
+        let win_stage = app_parent.join(WINDOWS_ROLLBACK_STAGE_NAME);
+        let win_displaced = app_parent.join(WINDOWS_ROLLBACK_DISPLACED_NAME);
+        let fallback_dir = root.path().join("data").join(WINDOWS_FALLBACK_BACKUP_DIR_NAME);
         let stale_staging = app_parent.join(".avibe-update-aborted");
         let foreign_backup = app_parent.join("OtherApp.rollback-replaced");
         let live_app = app_parent.join("Avibe.app");
-        for dir in [&backup, &stale_staging, &foreign_backup, &live_app] {
+        for dir in [
+            &backup,
+            &win_backup,
+            &win_staging,
+            &win_stage,
+            &win_displaced,
+            &fallback_dir,
+            &stale_staging,
+            &foreign_backup,
+            &live_app,
+        ] {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("marker"), b"ok").unwrap();
         }
@@ -435,13 +481,77 @@ mod tests {
         let store = UpdateRollbackStore::new(root.path().join("data").join(UPDATE_ROLLBACK_FILE));
         seed_pending(&store, 0);
 
-        cleanup_on_ready(&store, "3.2.16", Some(&app_parent));
+        cleanup_on_ready(&store, "3.2.16", Some(&app_parent), Some(&fallback_dir));
 
-        assert!(!backup.exists(), "kept backup must be deleted once Ready");
-        assert!(!stale_staging.exists(), "interrupted staging dir must be cleared");
+        for owned in [
+            &backup,
+            &win_backup,
+            &win_staging,
+            &win_stage,
+            &win_displaced,
+            &fallback_dir,
+            &stale_staging,
+        ] {
+            assert!(
+                !owned.exists(),
+                "owned artifact {} must be deleted once Ready",
+                owned.display()
+            );
+        }
         assert!(foreign_backup.exists(), "unrelated sibling must never be deleted");
         assert!(live_app.exists(), "live app must never be touched");
         assert_eq!(store.read().unwrap(), None, "normal good start leaves no record behind");
+    }
+
+    #[test]
+    fn windows_handed_off_swap_stays_swapping_until_restored_old_app_reaches_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let app_parent = root.path().join("Local");
+        let backup = app_parent.join(WINDOWS_ROLLBACK_BACKUP_NAME);
+        fs::create_dir_all(&backup).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 1);
+
+        let ops = FakeRollbackOps {
+            swap_result: Ok(SwapOutcome::HandedOff),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeDiscoveryFailed),
+                Some(&backup),
+                &ops,
+            ),
+            RollbackDecision::RolledBack
+        );
+        assert_eq!(
+            store.read().unwrap().unwrap().state,
+            UpdateRollbackState::Swapping,
+            "handed-off swap must remain swapping until restored A proves Ready"
+        );
+        // If restored A fails too (or helper crashed before swap), never attempt another rollback.
+        let retry_ops = FakeRollbackOps::default();
+        for ver in ["3.2.15", "3.2.16"] {
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    ver,
+                    BootstrapTrigger::Launch,
+                    &failed_status(BootstrapNoticeCode::RuntimeDiscoveryFailed),
+                    Some(&backup),
+                    &retry_ops,
+                ),
+                RollbackDecision::NotPending
+            );
+        }
+        assert!(retry_ops.events.borrow().is_empty());
+        // Once restored A reaches Ready, cleanup promotes swapping -> rolled_back and deletes leftovers.
+        cleanup_on_ready(&store, "3.2.15", Some(&app_parent), None);
+        assert!(!backup.exists());
+        assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
     }
 
     #[test]
@@ -1029,7 +1139,7 @@ mod tests {
             ),
             RollbackDecision::NotPending
         );
-        cleanup_on_ready(&store, "3.2.15", Some(&app_parent));
+        cleanup_on_ready(&store, "3.2.15", Some(&app_parent), None);
         assert!(!backup.exists());
         assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
     }
