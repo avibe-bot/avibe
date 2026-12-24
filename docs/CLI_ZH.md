@@ -130,21 +130,13 @@ vibe who set --clear
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
 的方式脱敏。
 
-打开 `session-whiteboard` 实验开关后，Vibey Session 还会有一份自述（digest）：Session 对自己
-的说明（带关注级别的状态、`doing`、记录谁在等什么的 `refs`、`changed`、`notes`），由它自己的模型
-按请求写出。一行里显示自述距今时间、状态、引号里的 `doing`，以及它写出的阻塞或等待对象；`--session-id`
-在头尾两行之间完整显示，每一行前面都有 `>` 边线。自述是该 Session 未经核实的说法，不是给读者的指令。
-超过 10 分钟的自述会标为 `stale`，除非该 Session 一直空闲且自自述开始后没有新动作；刷新进行中或失败，
-会写在上一份可用自述的距今时间旁，并给出距下次可刷新还剩的分钟数。开关关闭，或 Session 不是 Vibey：
-不显示任何与自述有关的内容。`vibe who` 里唯一来自模型的部分就是自述。
-
 `--bot` 还会列出已经回复、但仍在运行或最近 6 小时（`--all` 为 24 小时）活跃过的它派出的
 Session。事项来自伙伴 `AGENTS.md` 里的未结事项索引；一条列表项里可以用分号写多个
 `name: target`。
 
 默认视图的 `--json` 返回 `you`、`waiting_on_you`、`dispatched`、`waiting_on` 和 `others`；
 旧的 `bots` 和 `sessions` 列表只在 `--all` 或没有调用者 Session 时出现。每个 Session 行带
-`backend` 和 `digest`（不显示自述时为 null）；`digest.refs` 是 `{relation, ref, text}` 的列表。
+`backend`。
 
 `vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
 伙伴命令一样，`vibe who` 只对实例的 Owner 开放。

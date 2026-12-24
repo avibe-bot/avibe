@@ -2116,10 +2116,10 @@ def test_hfr_161_scheduler_only_enqueues_one_successor_behind_active_work(
 ) -> None:
     """HFR-161: scheduled work admits one queued successor through one request owner."""
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    session_id = _make_avibe_session(monkeypatch, tmp_path, agent_backend="codex")
     store = ScheduledTaskStore()
     task = store.add_task(
-        session_key="slack::channel::C123",
+        session_key="", session_id=session_id, session_policy="existing",
         prompt="send digest",
         schedule_type="cron",
         cron="0 * * * *",
@@ -2150,6 +2150,29 @@ def test_hfr_161_scheduler_only_enqueues_one_successor_behind_active_work(
         assert request_store.list_pending() == []
 
         assert request_store.mark_execution_started(claimed.id)
+        # A worker PID is not Turn acceptance and does not release the cron slot.
+        await service._run_task(task.id)
+        assert request_store.list_pending() == []
+        with request_store.sqlite_backend.engine.begin() as conn:
+            delivery = message_deliveries.enqueue_queued(
+                conn, scope_id=None, session_id=session_id, text=task.prompt,
+                author="harness", source="harness", message_type="harness",
+                native_message_id=f"agent_run:{claimed.id}",
+            )
+            assert background.attach_agent_run_delivery_in_connection(
+                conn, claimed.id, session_id=session_id, delivery_id=delivery["id"],
+            )
+            tid = message_deliveries.new_turn_id()
+            message_deliveries.claim_start_batch(
+                conn, turn_id=tid, session_id=session_id, backend="codex", deliveries=[delivery], dispatch_text=task.prompt,
+            )
+            assert message_deliveries.bind_native_start(
+                conn, tid, expected_version=message_deliveries.get_turn(conn, tid)["version"],
+                runtime_key="worker", runtime_turn_id="runtime", native_turn_id="native",
+            )
+            assert message_deliveries.materialize_start_acceptance(
+                conn, turn_id=tid, evidence={"kind": "native_acceptance"},
+            )
 
         await asyncio.gather(
             service._run_task(task.id),

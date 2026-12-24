@@ -169,8 +169,7 @@ shipped managed policy.
 The driver takes one visible WindowServer inventory with all layers and stores
 display geometry, input focus and a screenshot per active display. Desktop
 input uses single-use, session-owned frames. The driver checks a current
-WindowServer inventory against the observed target, corroborates pointer
-targets against the system accessibility hit test, and verifies the focused
+WindowServer inventory against the observed target and verifies the focused
 window for keys. Coordinates are local to one image and converted using that
 display's own geometry. The checked input path no longer blocks system
 consent, credential, Avibe, Settings, password, or browser surfaces, and it
@@ -183,11 +182,14 @@ cannot be identified in time is shown); every other window on screen is
 captured, except windows macOS cannot attribute to an app, which are left out
 of the image.
 Window capture and event delivery are separate system operations; the result
-does not claim that dispatch verified the intended UI effect. macOS scene/capture
-failures use `desktop_scene_unavailable`, while `desktop_unavailable` remains
-the Windows locked-or-unavailable-desktop refusal. Desktop drag requests
-return `desktop_drag_unsupported` before any input. The window-scoped drag
-tool is unchanged.
+does not claim that dispatch verified the intended UI effect. macOS
+scene/capture failures use `desktop_scene_unavailable`, while
+`desktop_unavailable` remains the Windows locked-or-unavailable-desktop refusal.
+Desktop drag requests map and verify both `from` and `to` across displays
+(allowing bare desktop at `to` only when both observed and live stacks agree),
+audit both endpoints, recheck live policy across drag steps, and release the
+mouse button via a pre-allocated release event and RAII drop guard once
+`mouseDown` has been posted. The window-scoped drag tool is unchanged.
 
 The future host integration must provide a managed ceiling listing both
 tools and the absolute `AVIBE_MAC_DESKTOP_CONTROL_POLICY` path. The file must
@@ -211,6 +213,23 @@ blockers. `0006-macos-dialog-continuation.patch` uses that evidence to check for
 dismissal on the original Space. Its private read returns only a clearance
 status. The script Controller owns the wait and must take a fresh observation
 of the original window afterward. Both patches apply only to macOS.
+
+`0008-macos-desktop-hit-test.patch` follows `0006` on macOS only. AppKit's
+`windowNumberAtPoint:belowWindowWithWindowNumber:` resolves each pointer
+recipient, not the first covering rectangle. Keep the complete capture stack:
+a shaped window can pass a click through at one point and take it at another.
+The live recipient must exist with identical metadata in the observed frame,
+and each observed cover at that point must still be unchanged and above it.
+A new intercepting window or dialog, a moved, resized, raised or closed window
+that changes the target, or a popup caught after the first read or cursor move
+refuses with `desktop_target_changed`. The frame records no historical hit
+mask: a pre-existing shaped window can change that mask before the first
+input check without changing WindowServer metadata. Only a negative-layer
+hit outside the live inventory can count as bare desktop for a drag end.
+An unknown hit fails closed. Both immediate reads and subsequent guards must
+agree on the audited window IDs. An initial mismatch stops before audit or
+input; a later change stops the next guarded press but cannot undo an audit,
+cursor movement or earlier press. Observation and event delivery are not atomic.
 
 Foreground delivery is the unpatched driver's own `delivery_mode:
 "foreground"` rung, and window activation is its `bring_to_front` tool. Both

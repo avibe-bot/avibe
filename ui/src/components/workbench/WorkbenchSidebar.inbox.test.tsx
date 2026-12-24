@@ -1,7 +1,8 @@
 /* @vitest-environment jsdom */
 
+import { useSyncExternalStore } from 'react';
 import { createInstance } from 'i18next';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -39,8 +40,26 @@ vi.mock('../../context/WorkbenchInboxContext', () => ({
     return inbox;
   },
 }));
+const capabilitiesSub = vi.hoisted(() => ({
+  version: 0,
+  listeners: new Set<() => void>(),
+}));
+const notifyCapabilities = () => {
+  capabilitiesSub.version += 1;
+  for (const listener of capabilitiesSub.listeners) listener();
+};
+
 vi.mock('../../context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities }),
+  useInstanceAuthorization: () => {
+    useSyncExternalStore(
+      (listener) => {
+        capabilitiesSub.listeners.add(listener);
+        return () => capabilitiesSub.listeners.delete(listener);
+      },
+      () => capabilitiesSub.version,
+    );
+    return { capabilities };
+  },
 }));
 vi.mock('../../context/WorkbenchProjectsContext', () => ({
   useWorkbenchProjectsTree: (options?: { active?: boolean }) => {
@@ -127,6 +146,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  capabilitiesSub.listeners.clear();
   vi.clearAllMocks();
 });
 
@@ -218,7 +238,7 @@ describe('Workbench sidebar inbox counter', () => {
   it('keeps Search in the Projects header, before New Project and without needing it', async () => {
     const user = userEvent.setup();
     const onOpenSearch = vi.fn();
-    const { rerender } = renderSidebar(true, onOpenSearch);
+    renderSidebar(true, onOpenSearch);
 
     const header = projectsToggle().parentElement!;
     expect(within(header).getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? button.textContent))
@@ -226,8 +246,10 @@ describe('Workbench sidebar inbox counter', () => {
 
     // Search is not a project-creation affordance: withholding creation must
     // take the add control away and leave the palette entry exactly where it is.
-    capabilities.can_use_files = false;
-    rerender(sidebarElement(true, onOpenSearch));
+    act(() => {
+      capabilities.can_use_files = false;
+      notifyCapabilities();
+    });
     expect(screen.queryByRole('button', { name: en.workbench.addProject })).toBeNull();
     await user.click(within(header).getByRole('button', { name: en.workbench.search.entry }));
     expect(onOpenSearch).toHaveBeenCalledOnce();

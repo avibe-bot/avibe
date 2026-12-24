@@ -1192,10 +1192,11 @@ export type AccountBalance = {
 
 export type BalanceLimit = {
   period: '5h' | '1d' | '7d' | '30d' | 'total';
-  /** Null means unlimited. */
+  /** Null without such a limit, or when the host tells only the share used. */
   limit: number | null;
-  used: number;
+  used: number | null;
   remaining: number | null;
+  /** Null means unlimited. */
   used_pct: number | null;
   resets_at: string | null;
 };
