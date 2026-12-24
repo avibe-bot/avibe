@@ -37,13 +37,17 @@ COMPUTER_USE_SCHEMA_VERSION = 1
 # Advertised by this Runtime: it approves the current shipped policy/snapshot
 # pair. A Desktop shell selects that pair only on this exact marker.
 COMPUTER_USE_TOOL_PROFILE = "session-display-v1"
-COMPUTER_USE_DESKTOP_PROFILE = "mac-desktop-control-v1"
-COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
+COMPUTER_USE_DESKTOP_PROFILE = "mac-desktop-control-v2"
+COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8"
+_DESKTOP_CONTROL_V1_SNAPSHOT_SHA256 = (
+    "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
+)
 # Frozen snapshot digests each released profile marker names. A Desktop shell
 # writes exactly these bytes to a Runtime that advertises the marker, so the
 # current snapshot may change only together with a new marker.
 COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS: Mapping[str, Mapping[str, str]] = {
     COMPUTER_USE_DESKTOP_PROFILE: {"macos": COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256},
+    "mac-desktop-control-v1": {"macos": _DESKTOP_CONTROL_V1_SNAPSHOT_SHA256},
     "session-display-v1": {
         "macos": "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4",
         "windows": "06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7",
@@ -121,6 +125,10 @@ COMPUTER_USE_AGENT_FORBIDDEN_TOOLS = frozenset({"set_agent_cursor_enabled"})
 # (for the oldest snapshot) window activation.
 COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS: Mapping[str, frozenset[str]] = {
     COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: frozenset((
+        *COMPUTER_USE_MACOS_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES,
+        "get_avibe_desktop_state", "avibe_desktop_input",
+    )),
+    _DESKTOP_CONTROL_V1_SNAPSHOT_SHA256: frozenset((
         *COMPUTER_USE_MACOS_TOOL_NAMES, *COMPUTER_USE_SESSION_DISPLAY_TOOL_NAMES,
         "get_avibe_desktop_state", "avibe_desktop_input",
     )),

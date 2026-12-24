@@ -5,6 +5,7 @@ import logging
 import re
 import secrets
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -49,6 +50,7 @@ from storage.agent_session_rows import (
     settle_backend_handoff_on_bind,
     reserve_write_lock,
     snapshot_scope_workdir,
+    try_reserve_write_lock,
 )
 from storage.configured_assistants import configured_id
 from storage.db import (
@@ -2060,8 +2062,16 @@ class SQLiteSessionsService:
                 ),
             )
 
-    def delete_active_poll(self, opencode_session_id: str) -> bool:
+    def delete_active_poll(self, opencode_session_id: str, *, stopped: bool = False) -> bool:
         with self.engine.begin() as conn:
+            if stopped:
+                # Off-loop: after a short hold leave cleanup to the poll sweep.
+                deadline = time.monotonic() + 0.15
+                while not try_reserve_write_lock(conn):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Stop poll cleanup still busy")
+                    time.sleep(min(0.01, remaining))
             result = conn.execute(
                 runtime_records.delete()
                 .where(runtime_records.c.record_type == "active_poll")

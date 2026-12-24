@@ -171,6 +171,8 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
     assert "`--queue` waits for the running Turn instead" in body
     assert "`vibe agent run --bot <bot> --message-file - <<'MSG_END'`" in body
     assert "`vibe who set - <<'MSG_END'`" in body
+    assert "Use `--at` only for real clock constraints" in body
+    assert "hand off on completion, or use a `Watch`" in body
     # The resident roster (core/prompts/harness-agents.md) owns the live Bot/Agent tables
     # and typed mentions; a copy here went stale once, without `--bot`.
     assert "### Agents" not in body
