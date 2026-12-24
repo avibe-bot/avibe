@@ -3393,5 +3393,20 @@ def _runtime_default_workdir() -> str | None:
         return None
 
 
+def root_chat_workdir() -> str:
+    """Use the direct-chat default, but never start new work in temporary storage."""
+    import tempfile
+
+    fallback = Path.home() / "work"
+    configured = _runtime_default_workdir()
+    if not configured:
+        return str(fallback)
+    path = Path(configured).resolve()
+    for root in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders", tempfile.gettempdir()):
+        if path.is_relative_to(Path(root).resolve()):
+            return str(fallback)
+    return configured
+
+
 def _new_session_workdir(conn: Connection, scope_id: str | None, explicit_workdir: str | None) -> str | None:
     return normalize_workdir(explicit_workdir) or snapshot_scope_workdir(conn, scope_id) or _runtime_default_workdir()

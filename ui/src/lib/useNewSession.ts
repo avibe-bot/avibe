@@ -24,6 +24,8 @@ interface UseNewSessionOptions {
   active?: boolean;
   /** Optional Project id to pre-select (e.g. ＋ on a Project row); falls back to most recent. */
   initialProjectId?: string | null;
+  /** Without a pick the chat stands in no Project, instead of the most recent one (NewTopicPage). Default false. */
+  allowNoProject?: boolean;
   /** Let an already-begun Send finish even after the page unmounts (NewTopicPage). Default false. */
   continueAfterUnmount?: boolean;
   /** Optional timeout (ms) applied ONLY to creating the session (ends as failed). */
@@ -61,7 +63,7 @@ export interface NewSessionState {
   sending: boolean;
   uncertainSessionId: string | null;
   selectedId: string | null;
-  setSelected: (id: string) => void;
+  setSelected: (id: string | null) => void;
   target: WorkbenchProject | null;
   needsProject: boolean;
   // The EFFECTIVE agent route (agent + model + effort): the user's pick, else
@@ -161,6 +163,7 @@ export function createLatestAgentProjectionLoader(
 export function useNewSession({
   active = true,
   initialProjectId = null,
+  allowNoProject = false,
   continueAfterUnmount = false,
   createTimeoutMs,
   postTimeoutMs,
@@ -250,7 +253,9 @@ export function useNewSession({
   );
   // The live list, not the last known one painted meanwhile: a create resolves
   // its project and pins that project's default route, so it waits for the server.
-  const loaded = projectsLoaded && agentProjectionLoaded;
+  // A chat in no Project needs no list of Projects.
+  const inNoProject = allowNoProject && selectedId === null;
+  const loaded = agentProjectionLoaded && (projectsLoaded || inNoProject);
 
   // Keep the authorized Agent projection live. Authorization changes clear the
   // API cache before this handler runs, so the refresh cannot retain a revoked
@@ -305,8 +310,10 @@ export function useNewSession({
 
   // selectedId is the explicit pick; fall back to the most-recent project so a
   // null or now-hidden selection still resolves a sane target.
-  const target = projects.find((p) => p.id === selectedId) ?? projects[0] ?? null;
-  const needsProject = loaded && !target;
+  // Where a chat may stand in no Project, nothing is chosen for the user: no pick
+  // means none, and a pick that is gone is a refusal, never another Project.
+  const target = projects.find((p) => p.id === selectedId) ?? (allowNoProject ? null : projects[0] ?? null);
+  const needsProject = loaded && !target && !allowNoProject;
 
   // Drop a stale pick when the selected project changes, so switching projects
   // falls back to the new project's default (React "adjust state while rendering
@@ -419,7 +426,8 @@ export function useNewSession({
           ? samePrincipal()
           : currentAttempt() && lifetime.current.active && lifetime.current.authorization === authorization;
       const files = attachments;
-      if (!stillAuthorized() || (!trimmed && files.length === 0) || sendingRef.current || !loaded || !target) return null;
+      if (!stillAuthorized() || (!trimmed && files.length === 0) || sendingRef.current || !loaded || (!target && !inNoProject)) return null;
+      const projectId = target?.id ?? null;
       sendingRef.current = true;
       setSending(true);
       setError(null);
@@ -440,14 +448,14 @@ export function useNewSession({
       if (routeForCreate.model) overrides.model = routeForCreate.model;
       if (routeForCreate.reasoning_effort) overrides.reasoning_effort = routeForCreate.reasoning_effort;
       if (speed === 'fast') overrides.speed = 'fast';
-      const selection = JSON.stringify([target.id, overrides]);
+      const selection = JSON.stringify([projectId, overrides]);
       try {
         let pending = pendingSessionRef.current;
         if (!pending || pending.selection !== selection) {
           let createTimer: ReturnType<typeof setTimeout> | null = null;
           let session: Awaited<ReturnType<typeof createSessionForProject>>;
           try {
-            const createPromise = createSessionForProject(target.id, overrides);
+            const createPromise = createSessionForProject(projectId, overrides);
             session = createTimeoutMs && createTimeoutMs > 0
               ? await Promise.race([
                   createPromise,
@@ -556,7 +564,7 @@ export function useNewSession({
         }
       }
     },
-    [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, createTimeoutMs, postTimeoutMs, onUncertainRef, onFailedRef],
+    [loaded, target, inNoProject, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, createTimeoutMs, postTimeoutMs, onUncertainRef, onFailedRef],
   );
 
   const clearUncertain = useCallback(() => {
@@ -574,7 +582,7 @@ export function useNewSession({
 
   // Surface a project-load failure (provider-level) when we have no list, plus any
   // create error raised here.
-  const visibleError = error ?? (!projectsLoaded && projectsError != null ? loadErrorText : null);
+  const visibleError = error ?? (!projectsLoaded && projectsError != null && !inNoProject ? loadErrorText : null);
 
   return {
     projects,

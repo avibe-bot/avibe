@@ -14,7 +14,6 @@ import { isSelectableAgent, liveBotAgentNames } from '@/lib/bots';
 import { desktopDragRegion } from '@/lib/desktopShell';
 import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
-import { canCreateLocalProject } from '@/lib/sessionInfo';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import type { UnsavedChangesActionAuthorization } from '@/lib/unsavedChangesRegistry';
 import { useIsDesktop } from '@/lib/useIsDesktop';
@@ -22,7 +21,6 @@ import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { useNewSession } from '@/lib/useNewSession';
 import { AgentRoutePicker } from '../AgentRoutePicker';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
-import { LazyNewProjectDialog } from '../LazyNewProjectDialog';
 import { NewTopicChips } from './NewTopicChips';
 import {
   beginNewTopicSend,
@@ -42,10 +40,6 @@ import {
 
 const NEW_TOPIC_POST_TIMEOUT_MS = 60_000;
 
-const preloadNewProjectDialog = () => {
-  void LazyNewProjectDialog.preload().catch(() => {});
-};
-
 interface PendingNavigation {
   sessionId: string;
   authorization: UnsavedChangesActionAuthorization | undefined;
@@ -55,8 +49,9 @@ interface PendingNavigation {
  * Full-page new-topic surface (ui/design: topics/one-list/phone-new-topic).
  *
  * The chat is created ONLY on the first explicit Send through the shared `useNewSession`
- * hook — never on opening the page — so changing Project before sending always creates
- * the chat in the final Project's folder. Once begun, a send finishes even if the user
+ * hook — never on opening the page. No Project is asked for: the topic stands at the top
+ * of the list, in none. Only a Project's own ＋ (`?project=`) puts it into that Project,
+ * named above the input by a mark that can be taken off. Once begun, a send finishes even if the user
  * leaves the page (clearing the draft on success, keeping words on failure, or recording
  * the uncertain chat link). After sending, replaces this history entry with `/chat/:id`
  * so Back returns to the list.
@@ -80,7 +75,6 @@ const NewTopicPageInner: React.FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const { bots, listed: botsListed } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
-  const canCreateProject = canCreateLocalProject(capabilities);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
   useIosKeyboardInset(surfaceRef);
@@ -118,6 +112,7 @@ const NewTopicPageInner: React.FC = () => {
   const ns = useNewSession({
     active: capabilities.can_chat,
     initialProjectId,
+    allowNoProject: true,
     continueAfterUnmount: true,
     createTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
     postTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
@@ -128,30 +123,15 @@ const NewTopicPageInner: React.FC = () => {
     onFailed: handleFailed,
   });
 
-  // Pin the target Project once Projects load so activity in another Project never
-  // swaps the chip under the user while they write, and if the pinned Project goes
-  // away (archived/revoked), hold Send until they explicitly pick another.
-  const [pinnedProjectId, setPinnedProjectId] = useState<string | null>(initialProjectId);
-  const [prevInitialProjectId, setPrevInitialProjectId] = useState<string | null>(initialProjectId);
-  if (prevInitialProjectId !== initialProjectId) {
-    setPrevInitialProjectId(initialProjectId);
-    setPinnedProjectId(initialProjectId);
-  }
-  if (pinnedProjectId === null && ns.loaded && ns.projects.length > 0) {
-    setPinnedProjectId(ns.projects[0].id);
-  }
+  // Only the Project whose ＋ opened this page, until its mark is taken off. One that
+  // is gone (archived, or no longer his) is no place either: the topic then stands in
+  // no Project, where fewer people can read it, never in another one.
+  const activeProject = ns.target;
+  const projectGone = ns.selectedId !== null && ns.loaded && activeProject === null;
+  const { setSelected } = ns;
   useEffect(() => {
-    if (pinnedProjectId && ns.selectedId !== pinnedProjectId) {
-      ns.setSelected(pinnedProjectId);
-    }
-  }, [ns, pinnedProjectId]);
-
-  const pinnedProject = useMemo(
-    () => (pinnedProjectId ? ns.projects.find((project) => project.id === pinnedProjectId) ?? null : null),
-    [ns.projects, pinnedProjectId],
-  );
-  const pinnedProjectMissing = ns.loaded && pinnedProjectId !== null && pinnedProject === null;
-  const activeProject = pinnedProjectMissing ? null : (pinnedProject ?? ns.target);
+    if (projectGone) setSelected(null);
+  }, [projectGone, setSelected]);
 
   const [draftSeed, setDraftSeed] = useState<{ version: number; text: string }>(() => ({
     version: draftResetVersion,
@@ -161,7 +141,6 @@ const NewTopicPageInner: React.FC = () => {
     setDraftSeed({ version: draftResetVersion, text: readNewTopicDraft() });
   }
   const initialDraft = draftSeed.text;
-  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation | null>(null);
   const sendingGuardRef = useRef(false);
   const navigationClaimRef = useRef<PendingNavigation | null>(null);
@@ -172,10 +151,6 @@ const NewTopicPageInner: React.FC = () => {
       currentRef.current.mounted = false;
     };
   }, [surfaceActive]);
-
-  useEffect(() => {
-    if (canCreateProject) preloadNewProjectDialog();
-  }, [canCreateProject]);
 
   // Complete navigation once the page owns the foreground (handles Settings
   // suspension mid-send identically to NewSessionSheet). `replace: true` ensures
@@ -254,14 +229,6 @@ const NewTopicPageInner: React.FC = () => {
     [ns],
   );
 
-  const handleSelectProject = useCallback(
-    (projectId: string) => {
-      setPinnedProjectId(projectId);
-      ns.setSelected(projectId);
-    },
-    [ns],
-  );
-
   const handleBack = useCallback(() => {
     const idx =
       typeof window !== 'undefined' && typeof window.history?.state?.idx === 'number'
@@ -311,19 +278,10 @@ const NewTopicPageInner: React.FC = () => {
       const hasPayload = trimmed.length > 0 || attachments.length > 0;
       if (!hasPayload) return false;
 
-      // Keep the draft in storage in case send fails (even after leaving) or the
-      // user detours through NewProjectDialog.
+      // Keep the draft in storage in case send fails, even after leaving.
       writeNewTopicDraft(text);
 
-      if (ns.needsProject && canCreateProject) {
-        setNewProjectOpen(true);
-        return false;
-      }
-
-      if (pinnedProjectMissing) return false;
-
-      const canCreate = ns.loaded && activeProject !== null && !ns.sending;
-      if (!canCreate) return false;
+      if (!ns.loaded || projectGone || ns.sending) return false;
 
       const authorization = authorizeRouteAction();
       if (authorization === null) return false;
@@ -359,13 +317,11 @@ const NewTopicPageInner: React.FC = () => {
       }
     },
     [
-      activeProject,
       activeUncertain,
       authorizeRouteAction,
-      canCreateProject,
       ns,
       pendingNavigation,
-      pinnedProjectMissing,
+      projectGone,
     ],
   );
 
@@ -474,11 +430,8 @@ const NewTopicPageInner: React.FC = () => {
             fallbackAgentLabel={fallbackAgentLabel}
             fallbackBackend={ns.agentRoute.agent_backend}
             onSelectAgent={handleSelectAgent}
-            projects={ns.projects}
-            selectedProject={activeProject}
-            emptyProjectLabel={pinnedProjectMissing ? t('topics.new.projectLabel') : undefined}
-            onSelectProject={handleSelectProject}
-            onNewProject={() => setNewProjectOpen(true)}
+            project={activeProject}
+            onRemoveProject={() => setSelected(null)}
             disabled={busySending}
           />
 
@@ -515,29 +468,11 @@ const NewTopicPageInner: React.FC = () => {
                 : t('voice.composer.toHere'),
             }}
             disabled={busySending || !ns.loaded}
-            sendDisabled={Boolean(activeUncertain) || pinnedProjectMissing}
+            sendDisabled={Boolean(activeUncertain) || projectGone}
             autoFocus
           />
-
-          {ns.needsProject ? (
-            <div className="px-2 text-[10.5px] text-gold-ink">
-              {t('workbench.home.noProjectForChat')}
-            </div>
-          ) : null}
         </div>
       </div>
-
-      {newProjectOpen && canCreateProject ? (
-        <LazyNewProjectDialog
-          initialPath={activeProject?.folder_path}
-          onClose={() => setNewProjectOpen(false)}
-          onCreated={(project) => {
-            setNewProjectOpen(false);
-            setPinnedProjectId(project.id);
-            ns.upsertSelectProject(project);
-          }}
-        />
-      ) : null}
     </div>
   );
 };

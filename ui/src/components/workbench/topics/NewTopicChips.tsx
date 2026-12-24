@@ -1,15 +1,13 @@
 import * as React from 'react';
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronDown, Folder, FolderPlus } from 'lucide-react';
+import { Check, ChevronDown, Folder, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { BackendAvatar } from '@/components/visual/BackendIcon';
 import type { VibeAgentBrief, WorkbenchProject } from '@/context/ApiContext';
-import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { agentDisplayLabel } from '@/lib/agentBackends';
-import { canCreateLocalProject } from '@/lib/sessionInfo';
 
 type Backend = Parameters<typeof BackendAvatar>[0]['backend'];
 
@@ -36,14 +34,9 @@ export interface NewTopicChipsProps {
   /** Fallback backend for the face circle when selectedAgent is null. */
   fallbackBackend?: string | null;
   onSelectAgent: (agent: VibeAgentBrief) => void;
-  /** Writable Projects in recent-first order. */
-  projects: readonly WorkbenchProject[];
-  /** Currently selected Project (last used, or pre-selected from a Project's ＋). */
-  selectedProject: WorkbenchProject | null;
-  /** Label shown on the Project chip when no Project is currently selected (e.g. pinned Project went away). */
-  emptyProjectLabel?: string;
-  onSelectProject: (projectId: string) => void;
-  onNewProject: () => void;
+  /** The Project whose ＋ opened this page; null when the topic stands in none. */
+  project: WorkbenchProject | null;
+  onRemoveProject: () => void;
   disabled?: boolean;
 }
 
@@ -54,9 +47,10 @@ const ITEM_CLASS =
   'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-row text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
 /**
- * Two chips right above the new-topic composer (ui/design: topics/one-list/phone-new-topic):
- * 1. Who answers (Agents only in this step)
- * 2. The Project it works in (last used, or the Project whose ＋ opened this page)
+ * What stands right above the new-topic composer (ui/design: topics/one-list/phone-new-topic):
+ * 1. Who answers (Agents only in this step), already chosen
+ * 2. Only from a Project's own ＋: that Project, a mark that can be taken off. No Project
+ *    is ever asked for.
  */
 export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
   agents,
@@ -64,20 +58,13 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
   fallbackAgentLabel,
   fallbackBackend,
   onSelectAgent,
-  projects,
-  selectedProject,
-  emptyProjectLabel,
-  onSelectProject,
-  onNewProject,
+  project,
+  onRemoveProject,
   disabled = false,
 }) => {
   const { t } = useTranslation();
-  const { capabilities } = useInstanceAuthorization();
-  const canCreateProject = canCreateLocalProject(capabilities);
   const [agentOpen, setAgentOpen] = useState(false);
-  const [projectOpen, setProjectOpen] = useState(false);
   const agentItemsRef = useRef<Array<HTMLButtonElement | null>>([]);
-  const projectItemsRef = useRef<Array<HTMLButtonElement | null>>([]);
 
   const removedLabel = t('common.removedAssistant');
   const activeAgentLabel = selectedAgent
@@ -161,110 +148,25 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
         </PopoverContent>
       </Popover>
 
-      {(projects.length > 0 || canCreateProject) ? (
-        <Popover open={projectOpen} onOpenChange={setProjectOpen}>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              data-new-topic-project-chip=""
-              disabled={disabled}
-              aria-label={t('topics.new.projectLabel')}
-              className={clsx(CHIP_CLASS, 'pl-2.5')}
-            >
-              <Folder className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-              <span className="truncate">
-                {selectedProject?.display_name ?? emptyProjectLabel ?? t('newSession.newProject')}
-              </span>
-              <ChevronDown className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-            </button>
-          </PopoverTrigger>
-          <PopoverContent
-            align="start"
-            side="top"
-            sideOffset={8}
-            className="max-h-[45vh] w-56 overflow-y-auto p-1"
+      {project ? (
+        <span
+          data-new-topic-project={project.id}
+          className="inline-flex h-8 min-w-0 max-w-[48%] items-center gap-1.5 rounded-full border border-edge bg-surface pl-2.5 pr-1 text-scope-sentence font-medium text-foreground shadow-elevation-0"
+        >
+          <Folder className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+          <span className="truncate">{project.display_name}</span>
+          <button
+            type="button"
+            data-new-topic-project-remove=""
+            disabled={disabled}
+            aria-label={t('topics.new.removeProject', { name: project.display_name })}
+            title={t('topics.new.removeProject', { name: project.display_name })}
+            onClick={onRemoveProject}
+            className="grid size-6 shrink-0 place-items-center rounded-full text-muted transition hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
           >
-            <div role="group" aria-label={t('topics.new.projectLabel')} className="flex flex-col">
-              {projects.map((project, index) => {
-                const selected = selectedProject?.id === project.id;
-                const totalItems = projects.length + (canCreateProject ? 1 : 0);
-                return (
-                  <button
-                    key={project.id}
-                    ref={(node) => {
-                      projectItemsRef.current[index] = node;
-                    }}
-                    type="button"
-                    data-new-topic-project-option={project.id}
-                    aria-current={selected ? 'true' : undefined}
-                    onClick={() => {
-                      onSelectProject(project.id);
-                      setProjectOpen(false);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'ArrowDown') {
-                        event.preventDefault();
-                        moveFocus(projectItemsRef, totalItems, index, 1);
-                      } else if (event.key === 'ArrowUp') {
-                        event.preventDefault();
-                        moveFocus(projectItemsRef, totalItems, index, -1);
-                      } else if (event.key === 'Home') {
-                        event.preventDefault();
-                        projectItemsRef.current[0]?.focus();
-                      } else if (event.key === 'End') {
-                        event.preventDefault();
-                        projectItemsRef.current[totalItems - 1]?.focus();
-                      }
-                    }}
-                    className={ITEM_CLASS}
-                  >
-                    <Folder className="size-4 shrink-0 text-muted" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">{project.display_name}</span>
-                    {selected ? <Check className="size-4 shrink-0 text-mint-ink" aria-hidden="true" /> : null}
-                  </button>
-                );
-              })}
-              {canCreateProject ? (
-                <button
-                  ref={(node) => {
-                    projectItemsRef.current[projects.length] = node;
-                  }}
-                  type="button"
-                  data-new-topic-new-project=""
-                  onClick={() => {
-                    setProjectOpen(false);
-                    onNewProject();
-                  }}
-                  onKeyDown={(event) => {
-                    const index = projects.length;
-                    const totalItems = projects.length + 1;
-                    if (event.key === 'ArrowDown') {
-                      event.preventDefault();
-                      moveFocus(projectItemsRef, totalItems, index, 1);
-                    } else if (event.key === 'ArrowUp') {
-                      event.preventDefault();
-                      moveFocus(projectItemsRef, totalItems, index, -1);
-                    } else if (event.key === 'Home') {
-                      event.preventDefault();
-                      projectItemsRef.current[0]?.focus();
-                    } else if (event.key === 'End') {
-                      event.preventDefault();
-                      projectItemsRef.current[totalItems - 1]?.focus();
-                    }
-                  }}
-                  className={clsx(
-                    ITEM_CLASS,
-                    projects.length > 0 && 'mt-1 border-t border-border pt-2',
-                    'text-muted hover:text-foreground',
-                  )}
-                >
-                  <FolderPlus className="size-4 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">{t('topics.plus.newProject')}</span>
-                </button>
-              ) : null}
-            </div>
-          </PopoverContent>
-        </Popover>
+            <X className="size-3.5" aria-hidden="true" />
+          </button>
+        </span>
       ) : null}
     </div>
   );

@@ -4510,10 +4510,10 @@
     "balance": {
       "error": {
         "refused": "The provider refused this key",
-        "rate_limited": "The provider is limiting balance reads",
-        "unsupported": "The provider doesn't report a balance for this key",
-        "unavailable": "Balance unavailable right now",
-        "malformed": "The provider returned an unreadable balance"
+        "rate_limited": "Checks are limited. This will be checked again later.",
+        "unsupported": "The provider doesn't report what is left for this key",
+        "unavailable": "Can't check what is left right now",
+        "malformed": "The provider returned unreadable data"
       }
     }
   },
@@ -10465,7 +10465,7 @@
     "new": {
       "title": "New topic",
       "whoLabel": "Choose agent",
-      "projectLabel": "Choose project"
+      "removeProject": "Keep it out of {{name}}"
     }
   },
   "letters": {
