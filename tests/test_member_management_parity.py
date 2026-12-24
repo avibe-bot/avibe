@@ -111,6 +111,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mcp/{name}/approve"),
     ("POST", "/api/mcp/{name}/configure"),
     ("DELETE", "/api/mcp/{name}"),
+    ("GET", "/api/settings/experimental/topic-list"),
+    ("PUT", "/api/settings/experimental/topic-list"),
     ("GET", "/api/settings/experimental/revise-latest"),
     ("PUT", "/api/settings/experimental/revise-latest"),
     ("GET", "/api/settings/experimental/session-whiteboard"),
@@ -412,7 +414,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only desktop control setting methods.
     # + 7 direct Owner topic methods.
     # + 2 Owner-only revise-latest setting methods.
-    assert len(endpoints) == 493
+    # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
+    assert len(endpoints) == 498
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
@@ -579,6 +582,9 @@ def test_complete_registered_api_management_inventory():
         "GET /api/web-push/live-activities/example": "viewer",
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
+        "GET /api/topic-list": "viewer",
+        "GET /api/topic-list/page": "viewer",
+        "GET /api/topic-list/row/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/media/example/thumb": "viewer",
         "GET /api/media/example/preview": "viewer",
