@@ -463,6 +463,7 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
         # A batch has one reply-policy hint. Never let an informational input
         # suppress an ordinary request (or inherit its instruction to report).
         str(spec.get("no_reply") is True),
+        str(spec.get('wake_topic_id') or ''),
     )
 
 
@@ -3981,6 +3982,9 @@ class SessionTurnManager:
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
         harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
+        from core.partner_topics import wake_topic
+
+        wake = delivery_store.delivery_admission_context(deliveries[0]) if wake_topic(deliveries) else None
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
@@ -4085,7 +4089,7 @@ class SessionTurnManager:
                 # One sender label per Delivery, in FIFO order: a merged batch of Agent
                 # Runs or callbacks shares a merge key but not a sender, and the leader's
                 # provenance alone would attribute every body to the first one.
-                "harness_sources": [harness_source(spec) for spec in harness_sources],
+                "harness_sources": [harness_source(spec, wake=wake) for spec in harness_sources],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
                 "late_input_hints": late_inputs,
