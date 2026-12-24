@@ -51,6 +51,8 @@ capabilities:
       - tests/scenario_harness/model_hub.py
     unit_or_contract_tests:
       - tests/test_model_hub_api.py
+      - tests/test_model_hub_balance.py
+      - ui/src/components/settings/models/Balance.test.tsx
       - tests/test_model_hub_engine_channel.py
       - tests/test_model_hub_engine_channel_client.py
       - tests/test_model_hub_engine_channel_producer.py

@@ -1723,7 +1723,7 @@ fn restore_symlink_atomic(_dest: &Path, _target: &Path) -> bool {
     false
 }
 
-fn atomic_write_bytes(
+pub fn atomic_write_bytes(
     dest: &Path,
     bytes: &[u8],
     append_newline: bool,

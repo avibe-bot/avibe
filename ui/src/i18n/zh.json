@@ -2410,6 +2410,62 @@
         "needs_action": "需要处理",
         "error": "需要处理"
       },
+      "balance": {
+        "title": "余额",
+        "relay": "中转站",
+        "describe": "这个中转站还剩多少、哪些供应商在用",
+        "thisKey": "这把密钥",
+        "relaySources": "用这个中转站的供应商",
+        "models_one": "{{model}}",
+        "models_other": "{{model}} 等 {{count}} 个",
+        "today": "今天 {{amount}}",
+        "month": "近 30 天 {{amount}}",
+        "unsupported": "Avibe 查不到这个供应商的余额。",
+        "dailyFall": "最近平均每天掉 {{amount}}。",
+        "monthAtList": "近 30 天用了约 {{amount}}（按标价估，不是账单）",
+        "monthAtLeast": "近 30 天至少用了 {{amount}}（按标价估，不是账单）",
+        "monthNoPrice": "近 30 天的用量暂无价格。",
+        "partlyUnpriced": "部分用量暂无价格。",
+        "state": {
+          "amount": "余额 {{amount}}。",
+          "amountDays_one": "余额 {{amount}}，约够 {{count}} 天。",
+          "amountDays_other": "余额 {{amount}}，约够 {{count}} 天。",
+          "amountUnderADay": "余额 {{amount}}，不够一天。",
+          "stale": "没查到余额，下面是 {{ago}}的数字。",
+          "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。",
+          "limitsOnlyOne": "中转站只报了这把密钥的限额，没有报余额。",
+          "nothing": "中转站没有报余额。"
+        },
+        "part": {
+          "total": "总余额",
+          "toppedUp": "充值的",
+          "granted": "赠送的"
+        },
+        "limit": {
+          "5h": "5 小时限额",
+          "1d": "每天限额",
+          "7d": "每周限额",
+          "30d": "每月限额",
+          "total": "总限额",
+          "left": "{{pct}}% 剩余",
+          "spent": "已用完",
+          "of": "已用 {{used}}，共 {{limit}}",
+          "unlimited": "不限，已用 {{used}}",
+          "back": "{{duration}}后恢复"
+        },
+        "expiry": {
+          "label": "到期",
+          "never": "不过期",
+          "past": "已到期",
+          "soon_one": "还有 {{count}} 天到期",
+          "soon_other": "还有 {{count}} 天到期"
+        },
+        "asked": {
+          "at": "{{ago}}读的",
+          "missed": "没查到，还是 {{ago}}的数字",
+          "again": "重新查询"
+        }
+      },
       "quota": {
         "title": "订阅额度",
         "header_one": "{{count}} 个已登录的订阅账号",
@@ -4449,6 +4505,15 @@
         "unsupported": "供应商没有提供这个账号的额度数据",
         "unavailable": "暂时读不到额度",
         "malformed": "供应商返回的额度数据读不懂"
+      }
+    },
+    "balance": {
+      "error": {
+        "refused": "供应商拒绝了这把密钥",
+        "rate_limited": "供应商暂时限制了余额查询",
+        "unsupported": "供应商没有提供这把密钥的余额",
+        "unavailable": "暂时读不到余额",
+        "malformed": "供应商返回的余额数据读不懂"
       }
     }
   },
@@ -10452,6 +10517,118 @@
       "title": "新话题",
       "whoLabel": "选择回答的 Agent",
       "projectLabel": "选择项目"
+    }
+  },
+  "letters": {
+    "mailbox": {
+      "sectionTitle": "邮箱",
+      "empty": {
+        "body": "它还没有邮箱。别的 Avibe 上的伙伴找不到它，它也不能给外面写信。",
+        "openAction": "开通邮箱"
+      },
+      "closed": {
+        "body": "邮箱已经关掉。收过的、寄过的信都还在，它照常能读。",
+        "reopenAction": "重新开通",
+        "reopenFailed": "没有重新开通，再试一次。"
+      },
+      "open": {
+        "title": "给{{partner}}开通邮箱",
+        "avibeLabel": "这台 Avibe 的名字",
+        "avibeHint": "地址的后一半，和这台 Avibe 的网址里是同一个名字。以后改它，网址和所有地址一起变。",
+        "renameAvibe": "改名字",
+        "noAvibeName": "还没有名字",
+        "unpaired": "这台 Avibe 还没有和 avibe.bot 配对，所以没有名字，别人找不到它。",
+        "pairAgain": "这台 Avibe 要重新配对一次才能用邮箱。",
+        "notOffered": "这台暂时不提供邮箱。",
+        "goPair": "去配对",
+        "nameLabel": "它的名字",
+        "namePlaceholder": "例如 zhushou",
+        "nameRule": "小写字母、数字、连字符，2 到 32 个。",
+        "wholeAddress": "整个地址",
+        "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
+        "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
+        "meansIsolated": "别的伙伴不受影响，各开各的。",
+        "submit": "开通",
+        "submitting": "正在开通…",
+        "footer": "只能和别的 Avibe 上的伙伴通信，不能和普通邮箱（Gmail 等）通信。",
+        "allowKeychain": "macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。",
+        "failed": "没有开通，再试一次。"
+      },
+      "nameError": {
+        "chars": "只能用小写字母、数字和连字符。",
+        "length": "2 到 32 个。",
+        "hyphen": "连字符不能在开头或结尾。",
+        "taken": "这个名字{{bot}}在用。",
+        "reserved": "这个名字留着，不能用。",
+        "kept": "这个名字还留给{{bot}}，到 {{date}}。"
+      },
+      "card": {
+        "writesFrom": "写信用这个",
+        "registering": "正在登记",
+        "deletedNote": "已删掉 · 30 天内只有它能拿回来",
+        "restore": "拿回来",
+        "restoreFailed": "没有拿回来，再试一次。",
+        "addName": "加一个名字",
+        "friendsOnlyNote": "只有好友能给它写信。",
+        "shareAddress": "分享地址",
+        "addressCopied": "已复制地址",
+        "selectToCopy": "已选中地址，按复制即可。",
+        "closeMailbox": "关掉邮箱",
+        "copyAddressAria": "复制 {{address}}",
+        "copiedAddressAria": "已复制 {{address}}",
+        "loadFailed": "没读到邮箱状态。",
+        "retry": "重试"
+      },
+      "addName": {
+        "title": "给{{partner}}加一个名字",
+        "nameLabel": "名字",
+        "namePlaceholder": "例如 zhaopin",
+        "noteLabel": "备注（可以不写）",
+        "notePlaceholder": "例如 招聘页上用",
+        "noteHint": "你和它都看得到，外面看不到。",
+        "submit": "加上",
+        "submitting": "正在加上…",
+        "failed": "没有加上，再试一次。",
+        "footer": "它主动写信还是用原来那个名字。写到这个名字的信，它从这个名字回。"
+      },
+      "nameDetail": {
+        "noteLabel": "备注",
+        "noNote": "没有备注",
+        "saveNote": "保存",
+        "cancelEdit": "取消",
+        "writesFromLabel": "写信用这个",
+        "writesFromOnlyName": "它只有这一个名字，写信就用它。",
+        "writesFromMustKeepOne": "总有一个开着：要先打开别的，才能关掉这个。",
+        "usedLabel": "谁在用",
+        "usedNone": "还没有人写过这个地址",
+        "usedCount_one": "{{count}} 位好友写过这个地址",
+        "usedCount_other": "{{count}} 位好友写过这个地址",
+        "cannotRename": "名字不能改。要换：加一个新的，再删掉旧的。",
+        "copy": "复制",
+        "copied": "已复制",
+        "deleteAction": "删掉这个名字",
+        "deleteConfirmTitle": "删掉 {{address}}？",
+        "deleteConfirmBody": "以后写到这个地址的信会被退回，和写错了地址一样。手里有这个地址的人不会收到通知。",
+        "deleteConfirmMustSwitch": "这是现在写信用的名字。请先在别的名字上打开「写信用这个」，再删掉它。",
+        "deleteConfirmLastName": "这是它唯一的名字。要关掉整个邮箱，请点「关掉邮箱」。",
+        "deleteConfirm": "删掉",
+        "deleteKeep": "不删",
+        "changeFailed": "没有改上，再试一次。",
+        "deleteFailed": "没有删掉，再试一次。"
+      },
+      "close": {
+        "title": "关掉{{partner}}的邮箱？",
+        "inbound": "写给它的信会被退回。对方看到的，和写错了地址一样。",
+        "outbound": "它不能再给外面写信。",
+        "outboundWithSent_one": "它不能再给外面写信。它寄出、对方还没取走的 {{count}} 封照常送到。",
+        "outboundWithSent_other": "它不能再给外面写信。它寄出、对方还没取走的 {{count}} 封照常送到。",
+        "keep": "收过的、寄过的信都留在这台电脑上，它照常能读。",
+        "reopen": "再开通时，原来的名字都回来。",
+        "lastWarning": "它是这台 Avibe 最后一个邮箱。关掉以后，这台 Avibe 在外面就查不到了。",
+        "confirm": "关掉",
+        "cancel": "不关",
+        "failed": "没有关上，再试一次。"
+      }
     }
   }
 }
