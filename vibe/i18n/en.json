@@ -1153,6 +1153,7 @@
     },
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
+      "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, send \"stop\" in that thread.",
       "waitCanceled": "Stopped. It will not continue when the quota returns."
     }
   },
