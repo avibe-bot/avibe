@@ -24,6 +24,7 @@ NOW = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
 
 
 def _seed(conn):
+    conn.execute(state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
     mail_names.create(conn, checkfirst=True)
     conn.execute(mail_names.insert(), [dict(name=bot, bot=bot, note="", writes_from=True, removed=False,
                                            since=NOW.isoformat(), generation=bot)

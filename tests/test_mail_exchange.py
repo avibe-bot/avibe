@@ -334,6 +334,77 @@ def test_unmatched_restore_never_replaces_or_refuses(homes):
     assert len(homes.received()) == 1 and not homes.relay.calls["refuse"]
 
 
+def test_preview_pause_restart_preserves_both_directions_and_withdrawal(homes):
+    from sqlalchemy import select
+
+    homes.start()
+    assert homes.send().outcome == Outcome.ACCEPTED
+    other = homes.use("Two")
+    homes.relay.losses["send"] = "before"
+    pending = other.send("ses_bob", Address("alice", "one"), "", "outbound")
+    assert pending.outcome == Outcome.WAITING
+    gate = models.state_meta
+    with other.engine.begin() as conn:
+        conn.execute(gate.delete().filter_by(key="letters.preview"))
+    calls, helper = homes.relay.calls.copy(), homes.pipes.calls.copy()
+    homes.relay.advance(300)
+    assert homes.tick("Two", restart=True) == State.OFF
+    work = ExchangeWork(other.engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None) == ([], False)
+    assert work.service is None and homes.relay.live("Two")
+    assert homes.relay.calls == calls and homes.pipes.calls == helper
+    with other.engine.begin() as conn:
+        assert not mail.mailbox_enabled(conn)
+        assert conn.scalar(select(models.mail_names.c.name).filter_by(bot="bob", closed_at=None))
+        assert conn.scalar(select(models.mail_outbox.c.state).filter_by(letter_id=pending.letter_id)) == "waiting"
+        assert not conn.scalar(select(models.mail_letters.c.id).filter_by(route="incoming"))
+        conn.execute(gate.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+    assert homes.tick("Two", restart=True) == State.READY
+    assert len(homes.received()) == 1 and homes.outcome("Two", pending.letter_id) == Outcome.ACCEPTED
+    assert homes.tick("One") == State.READY
+    assert MailStore(homes.use("One").engine).read_unread("alice", 1, "ses_alice")[0].body == "outbound"
+
+
+def test_pause_at_last_guard_does_not_send_or_withdraw(homes, monkeypatch):
+    homes.start()
+    engine = homes.use("One").engine
+    relay = homes.relay
+    seal = identity.seal_letter
+
+    def pause_after_sealing(*args, **kwargs):
+        sealed = seal(*args, **kwargs)
+        if kwargs["content"] != b"\0":
+            with engine.begin() as conn:
+                conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        return sealed
+
+    monkeypatch.setattr(identity, "seal_letter", pause_after_sealing)
+    pending = homes.send()
+    assert pending.outcome == Outcome.WAITING and not relay.calls["send"]
+    homes.switch_off("One")
+    calls = relay.calls.copy()
+    assert homes.tick("One", restart=True) == State.OFF
+    assert relay.calls == calls and relay.live("One")
+    with engine.begin() as conn:
+        conn.execute(models.state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+    assert homes.tick("One", restart=True) == State.OFF
+    assert relay.calls["delete"] == 1 and not relay.live("One")
+
+
+def test_no_preview_no_worker_or_key(homes):
+    from sqlalchemy import select
+
+    engine = homes.use("One").engine
+    with engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+    assert ExchangeWork(engine, None).scan(limit=1, occupied=set(), cursor=None) == ([], False)
+    assert homes.tick("One") == State.OFF
+    assert not identity.mail_key_path().exists() and not homes.pipes.calls and not homes.relay.calls
+    assert not (mail_exchange.get_state_dir() / "mail-exchange.lock").exists()
+    with engine.connect() as conn:
+        assert not conn.scalar(select(models.state_meta.c.key).where(models.state_meta.c.key.in_(("mail.exchange", "letters.preview"))))
+
+
 def test_off_scan_is_read_only_without_a_config_or_a_key(homes, monkeypatch):
     from sqlalchemy import event
 
@@ -356,9 +427,9 @@ def test_off_scan_is_read_only_without_a_config_or_a_key(homes, monkeypatch):
         assert work.scan(limit=1, occupied=set(), cursor=None) == ([], False)
     finally:
         event.remove(engine, "before_cursor_execute", collect)
-    assert len(statements) == 2 and all(sql.startswith("SELECT") for sql, _ in statements)
+    assert len(statements) == 3 and all(sql.startswith("SELECT") for sql, _ in statements)
     with engine.connect() as conn:
-        sql, args = statements[0]
+        sql, args = statements[1]
         plan = list(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args))
         assert any("SEARCH mail_names USING COVERING INDEX ix_mail_names_open" in row[3] for row in plan)
     assert not identity.mail_key_path().exists() and not homes.pipes.calls and not homes.relay.calls

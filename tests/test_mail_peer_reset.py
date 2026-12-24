@@ -26,6 +26,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     engine = get_cached_sqlite_engine()
     directory = ensure_bot_directory("main")
     with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
         mail_names.edit(conn, "open", {"bot": "main", "name": "desk"})
         mail_names.edit(conn, "add", {"bot": "main", "name": "side"})
         mail_names.edit(conn, "close", {"bot": "main", "name": "side"})

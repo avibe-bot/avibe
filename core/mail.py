@@ -49,7 +49,7 @@ class MailError(ValueError):
 
 def mailbox_enabled(conn: Connection) -> bool:
     try:
-        return mail_names.open_generation(conn) is not None
+        return mail_names.letters_released(conn) and mail_names.open_generation(conn) is not None
     except Exception:
         return False
 
@@ -311,14 +311,15 @@ class MailStore:
 
     @contextmanager
     def _connection(self, *, write: bool = False, history: bool = False) -> Iterator[Connection]:
+        allowed = mail_names.letters_released if history else mailbox_enabled
         with transaction(self.engine) as conn:
-            if not history and not mailbox_enabled(conn):
+            if not allowed(conn):
                 raise MailError("mailbox_disabled")
             if write:
                 # Off takes no writer slot. Recheck under the reservation before
                 # any decision about Bots, parentage, limits or read state.
                 reserve_write_lock(conn)
-                if not history and not mailbox_enabled(conn):
+                if not allowed(conn):
                     raise MailError("mailbox_disabled")
             yield conn
 
@@ -332,7 +333,7 @@ class MailStore:
             return _sender(conn, session_id)
 
     def addresses(self, session_id: str) -> list[dict]:
-        with self.engine.connect() as conn:
+        with self._connection(history=True) as conn:
             bot = _sender(conn, session_id)
             own = [r for r in mail_names.mailbox(conn, bot)["names"] if r["closed_at"] is None]
         if not own:
@@ -342,7 +343,7 @@ class MailStore:
                  "writes_from": row["writes_from"]} for row in own]
 
     def require_writer(self, session_id: str) -> str:
-        with self.engine.connect() as conn:
+        with self._connection(history=True) as conn:
             bot = _sender(conn, session_id)
             if not mail_names.writer(conn, bot):
                 raise MailError("no_own_mailbox")

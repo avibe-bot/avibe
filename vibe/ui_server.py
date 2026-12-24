@@ -11393,15 +11393,15 @@ def _session_experiments(context) -> dict[str, bool]:
     flags = {'revise_latest': False}
     if not context.can_read_instance:
         return flags
-    if mailboxes.LETTERS_RELEASED:
-        try:
-            _mail_owner(context)
-        except InstanceAuthorizationError:
-            pass
-        else:
-            flags['letters'] = True
     try:
         with _projects_engine().connect() as conn:
+            if mailboxes.letters_released(conn):
+                try:
+                    _mail_owner(context)
+                except InstanceAuthorizationError:
+                    pass
+                else:
+                    flags['letters'] = True
             if context.has_role('member'):
                 flags['revise_latest'] = message_revisions.enabled(conn)
             if topic_list_setting.enabled(conn):

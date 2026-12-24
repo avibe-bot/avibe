@@ -11,7 +11,7 @@ from sqlalchemy import select
 from config.v2_config import V2Config
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane, RuntimeWorkSupervisor
 from storage.models import state_meta
-from core.mail_names import open_generation
+from core.mail_names import letters_released, open_generation
 
 if TYPE_CHECKING:
     from core.mail_exchange import MailExchange
@@ -56,12 +56,15 @@ class ExchangeWork:
     def scan(self, *, limit, occupied, cursor):
         if self.stopped or occupied:
             return [], False
+        with self.engine.connect() as conn:
+            if not letters_released(conn):
+                self.service = None
+                return [], False
+            if self.service is None and open_generation(conn) is None:
+                marker = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
+                if not read_marker(marker).get("withdraw"):
+                    return [], False
         if self.service is None:
-            with self.engine.connect() as conn:
-                if open_generation(conn) is None:
-                    marker = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
-                    if not read_marker(marker).get("withdraw"):
-                        return [], False
             # The lightweight network snapshot doesn't load any slot. A later
             # pairing is picked up by the supervisor's ordinary reconciliation.
             try:

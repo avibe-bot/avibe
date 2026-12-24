@@ -30,9 +30,10 @@ from core.mail_pins import Binding, Peer
 from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Row
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
+from storage.agent_session_rows import reserve_write_lock
 from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
-from core.mail_names import open_generation
+from core.mail_names import letters_released, open_generation
 from vibe import mail_custody as custody, mail_identity as identity, runtime
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
@@ -158,6 +159,9 @@ class _Marker:
 
     def save(self, engine):
         with engine.begin() as conn:
+            reserve_write_lock(conn)
+            if not letters_released(conn):
+                raise _Pause(State.OFF)
             if not self.withdraw and not self.rejected and self.absent_until <= _now():
                 conn.execute(state_meta.delete().filter_by(key=_MARKER))
                 return
@@ -196,6 +200,9 @@ class _Round:
     def __init__(self, exchange: MailExchange, deadline: float | None = None):
         self.exchange = exchange
         self.engine = exchange.engine
+        with self.engine.connect() as conn:
+            if not letters_released(conn):
+                raise _Pause(State.OFF)
         self.config = V2Config.load(recover=False)
         cloud = self.config.remote_access.vibe_cloud
         credentials = cloud.runtime_credentials()
@@ -232,6 +239,8 @@ class _Round:
         if service.stop.is_set() or (service.requires_lease and not runtime.current_process_owns_service_instance()):
             raise _Pause(State.OFF)
         with config_file_lock(), self.engine.connect() as conn:
+            if not letters_released(conn):
+                raise _Pause(State.OFF)
             if reset_in_progress() or pairing_retired(conn, binding=self.scope.device_binding, epoch=self.scope.pairing_epoch):
                 raise _Pause(State.UNPAIRED)
             live = V2Config.read_network(recover=False).remote_access.vibe_cloud
@@ -872,6 +881,10 @@ class MailExchange:
     def tick(self, *, wake: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
         try:
+            with self.engine.connect() as conn:
+                if not letters_released(conn):
+                    self.state = State.OFF
+                    return 0
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
                 self._cycle(wake=wake)
         except MigrationLockTimeout:

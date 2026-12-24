@@ -12,7 +12,7 @@ from config.v2_config import V2Config
 from core import mail_names
 from core.bots import BotError, BotService, bot_directory
 from storage import migrations, models
-from storage.db import create_sqlite_engine
+from storage.db import create_sqlite_engine, get_cached_sqlite_engine
 from storage.migration_policy import classify_migration_source, startup_migration_problem
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from storage.state_switches import enabled_switches
@@ -121,6 +121,43 @@ def test_names_have_one_exact_spelling_and_no_implicit_handles():
         mail_names.check_name(name)
 
 
+def test_owner_mailbox_endpoints_refuse_without_preview_and_preserve_open_names(management_http):
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_kind = "personal"
+    config.save()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client)
+    engine = get_cached_sqlite_engine()
+    setting = models.state_meta
+    key = "letters.preview"
+
+    def unavailable():
+        assert "letters" not in client.get("/api/session").get_json()
+        assert client.get(ROOT).get_json() == {"available": False, "reason": "not_offered", "avibe": None, "bots": []}
+        for action in ("open", "add", "change", "close"):
+            response = client.request("POST", ROOT + "/" + action, json={"bot": "main", "name": "desk"}, headers=headers)
+            assert response.status_code == 409 and response.get_json() == {"error": "not_offered"}
+
+    unavailable()
+    with engine.begin() as conn:
+        assert not conn.scalar(select(setting.c.key).filter_by(key=key))
+        assert not conn.scalar(select(models.mail_names.c.name))
+        conn.execute(setting.insert().values(key=key, value_json='{"enabled":true}', updated_at="t"))
+    unavailable()
+    with engine.begin() as conn:
+        conn.execute(setting.update().filter_by(key=key).values(value_json="true"))
+    assert client.get("/api/session").get_json()["letters"]
+    result = client.request("POST", ROOT + "/open", json={"bot": "main", "name": "desk"}, headers=headers)
+    assert result.status_code == 200 and result.get_json()["open"]
+    with engine.begin() as conn:
+        conn.execute(setting.delete().filter_by(key=key))
+    unavailable()
+    with engine.connect() as conn:
+        assert mail_names.writer(conn, "main") == "desk"
+
+
 def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_kind = "personal"
@@ -136,7 +173,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     assert not call("GET", "/api/session").get_json().get("letters")
     assert call("GET", ROOT).get_json() == {"available": False, "reason": "not_offered", "avibe": None, "bots": []}
     assert call("POST", ROOT + "/open", payload={"bot": "main", "name": "desk"}).status_code == 409
-    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     assert call("GET", "/api/session").get_json()["letters"]
     assert call("GET", ROOT).get_json()["bots"] == [{"bot": "main", "open": False, "names": []}]
     assert call("GET", ROOT + "/suggest?bot=main").get_json()["name"] != "main"
@@ -174,7 +211,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
 
 
 def test_released_session_flag_needs_ownership_not_pairing(management_http, monkeypatch):
-    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_secret = ""
     config.save()
@@ -184,7 +221,7 @@ def test_released_session_flag_needs_ownership_not_pairing(management_http, monk
 
 
 def test_authorization_precedes_release_and_validation(management_http, monkeypatch):
-    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     for role, source in (("member", None), ("viewer", None), ("owner", "organization_group")):
         call = management_http(role, access_source=source)
         assert not call("GET", "/api/session").get_json().get("letters")
@@ -215,7 +252,7 @@ def test_owner_is_checked_before_parsing_the_body(management_http):
 
 
 def test_remote_organization_policy_wins_over_a_legacy_config(management_http, monkeypatch):
-    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     config = V2Config.load()
     cloud = config.remote_access.vibe_cloud
     cloud.instance_kind = ""
@@ -229,9 +266,9 @@ def test_settings_require_a_readable_config(management_http, monkeypatch, failur
     def fail(**kwargs):
         raise failure
 
-    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     monkeypatch.setattr(V2Config, "load", fail)
     owner = instance_owner_context()
-    assert mailboxes.request_mailbox(None, owner, "list", {}) == (
+    assert mailboxes.request_mailbox(get_cached_sqlite_engine, owner, "list", {}) == (
         {"available": False, "reason": code, "avibe": None, "bots": []}, 200)
-    assert mailboxes.request_mailbox(None, owner, "open", {}) == ({"error": code}, status)
+    assert mailboxes.request_mailbox(get_cached_sqlite_engine, owner, "open", {}) == ({"error": code}, status)

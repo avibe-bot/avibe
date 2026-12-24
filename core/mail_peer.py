@@ -23,6 +23,7 @@ from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, blocked, check_pin, remember_local, validate_peer
 from core.ulid import ulid
+from storage.agent_session_rows import reserve_write_lock
 from storage.models import (
     mail_decisions as decisions, mail_held as held, mail_letters as letters, mail_open_limits as limits,
     mail_friends as friends, mail_outbox as outbox, mail_peer_refs as refs,
@@ -557,6 +558,9 @@ class PeerMailStore:
         # the refusal uncertain. The first write matches this binding and try;
         # a reset which already retired the reservation leaves nothing to undo.
         with self.store.engine.begin() as conn:
+            reserve_write_lock(conn)
+            if not mail_names.letters_released(conn):
+                return
             scope = asdict(self.binding)
             note = dict(**scope, kind="note", entry_id=letter_id)
             expiry = (datetime.fromisoformat(dispatch.stamp) + timedelta(days=21)).isoformat()

@@ -7,14 +7,14 @@ from core import mail_names
 from core.inbox_events import MAILBOXES_UPDATED_EVENT
 from core.mail import instance_label
 from core.mail_exchange_work import registration_known
+from core.mail_names import letters_released
+from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
 )
 from vibe.binding_admission import reset_in_progress
 from vibe.sse_broker import broker
-
-LETTERS_RELEASED = False
 
 
 def authorize(context: AuthorizationContext, local: bool, headers) -> None:
@@ -27,8 +27,6 @@ def authorize(context: AuthorizationContext, local: bool, headers) -> None:
 
 
 def availability(context: AuthorizationContext, config: V2Config | None) -> str | None:
-    if not LETTERS_RELEASED:
-        return "not_offered"
     cloud = config.remote_access.vibe_cloud if config else None
     if context.is_remote and (not cloud or not cloud.instance_id or context.instance_id != cloud.instance_id):
         raise InstanceAuthorizationError("owner")
@@ -48,7 +46,9 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
     require_room_owner(context)
 
     def attempt():
-        with config_file_lock():
+        with config_file_lock(), get_engine().begin() as conn:
+            if not letters_released(conn):
+                raise mail_names.Refused("not_offered")
             try:
                 config = V2Config.load(recover=False, persist_migrations=False)
             except FileNotFoundError:
@@ -57,22 +57,22 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                 raise mail_names.Refused("later", 503) from None
             if error := availability(context, config):
                 raise mail_names.Refused(error)
-            with get_engine().begin() as conn:
-                if action == "list":
-                    bots = mail_names.list_mailboxes(conn)
-                    label = instance_label(config)
-                    return dict(available=True, avibe=label, bots=bots,
-                                registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
-                if action == "suggest":
-                    return {"name": mail_names.suggest(conn, data["bot"])}
-                return mail_names.edit(conn, action, data)
+            if action == "list":
+                bots = mail_names.list_mailboxes(conn)
+                label = instance_label(config)
+                return dict(available=True, avibe=label, bots=bots,
+                            registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
+            if action == "suggest":
+                return {"name": mail_names.suggest(conn, data["bot"])}
+            reserve_write_lock(conn)
+            if not letters_released(conn):
+                raise mail_names.Refused("not_offered")
+            return mail_names.edit(conn, action, data)
 
     def unavailable(reason):
         return {"available": False, "reason": reason, "avibe": None, "bots": []}, 200
 
     try:
-        if not LETTERS_RELEASED:
-            raise mail_names.Refused("not_offered")
         if action in ("list", "suggest"):
             return attempt(), 200
         result = retry_sqlite_write(attempt)

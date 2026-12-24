@@ -1060,14 +1060,14 @@ def _has_mailbox(session: str, path: Path | None) -> bool:
         return False
     try:
         from core.bots import bot_handle_for_session_id
-        from core.mail_names import writer
+        from core.mail_names import advertises_mail
         from storage.db import get_cached_sqlite_engine
 
         bot = bot_handle_for_session_id(session)
         if not bot or not path.is_file():
             return False
         with get_cached_sqlite_engine(path, read_only=True).connect() as conn:
-            return writer(conn, bot) is not None
+            return advertises_mail(conn, bot)
     except Exception:
         return False
 

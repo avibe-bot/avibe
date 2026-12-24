@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 
 from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_bots_in
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
-from storage.models import mail_names as names
+from storage.models import mail_names as names, state_meta
 
 _RESERVED = frozenset({"postmaster", "abuse", "mailer-daemon", "noreply"})
 _KEEP = timedelta(days=30)
@@ -33,6 +33,23 @@ def check_name(name: str) -> None:
         raise Refused("name_invalid", 422, rule="hyphen")
     if name in _RESERVED:
         raise Refused("name_reserved", 422)
+
+
+LETTERS_RELEASED = False
+
+
+def _preview():
+    return select(state_meta.c.key).filter_by(key="letters.preview", value_json="true").exists()
+
+
+def letters_released(conn: Connection) -> bool:
+    """Read only. Never create or import an instance override."""
+    return LETTERS_RELEASED or bool(conn.scalar(select(_preview())))
+
+
+def advertises_mail(conn: Connection, bot: str) -> bool:
+    own = select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).exists()
+    return bool(conn.scalar(select(own if LETTERS_RELEASED else _preview() & own)))
 
 
 def open_generation(conn: Connection) -> str | None:
