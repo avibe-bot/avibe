@@ -109,7 +109,9 @@ def _validate_response(
     endpoint: control_ipc.ControlIpcClientEndpoint,
 ) -> None:
     descriptor = endpoint.descriptor
-    if response.status_code == 401:
+    # A route may itself return a typed 401. Only the IPC challenge is a
+    # transport failure; preserve handler responses on earlier listeners too.
+    if response.status_code == 401 and response.headers.get("WWW-Authenticate", "").lower() == "bearer":
         raise InternalServerUnavailable("The controller is unreachable.")
     if descriptor is None:
         return
