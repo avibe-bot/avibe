@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import i18n from '@/i18n';
-import type { QuotaSummary, QuotaWindow, Source } from '@/components/settings/models/types';
-import type { BalanceAccount, BalanceSummary, ModelBotStatus, VibeAgentBrief } from '@/lib/apiClient/types';
+import type {
+  BalanceAccount,
+  BalanceSummary,
+  QuotaSummary,
+  QuotaWindow,
+  Source,
+} from '@/components/settings/models/types';
+import type { ModelBotStatus, VibeAgentBrief } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
 
 import {
@@ -523,7 +529,7 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
         {
           id: 'bal_ds',
           kind: 'direct',
-          host: null,
+          host: 'api.deepseek.com',
           display_name: 'DeepSeek',
           state: 'ok',
           error_key: null,
@@ -813,7 +819,83 @@ describe('intelligenceState — partner fallback, quota, balance, and gateway', 
     ]);
     // 9.7 floors to 9.
     expect(rows[0].lastsDays).toBe(9);
+    expect(rows[0].to).toBe('/settings/models?balance=bal_two');
     expect(rows[1].limit?.leftPct).toBe(62);
+    expect(rows[1].to).toBe('/settings/models?balance=bal_lim');
+  });
+
+  it('treats used_pct=null as unlimited and supports share-only plans (limit=null with numeric used_pct)', () => {
+    const shareOnlyPlan: BalanceAccount = {
+      id: 'bal_zhipu',
+      kind: 'direct',
+      host: 'open.bigmodel.cn',
+      display_name: 'Zhipu AI',
+      state: 'ok',
+      error_key: null,
+      fetched_at: localIso(0, 17, 50),
+      balances: [],
+      sources: [
+        {
+          source_id: 'src_zhipu',
+          display_name: 'Zhipu AI',
+          vendor: 'zhipuai',
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 17, 50),
+          basis: 'plan',
+          limits: [
+            // Unlimited (`used_pct: null`) must be ignored even when `limit` is numeric.
+            { period: '30d', limit: 100, used: 0, remaining: null, used_pct: null, resets_at: null },
+            // Share-only plan (`limit: null` + numeric `used_pct`): shows 65% left, no money.
+            { period: '5h', limit: null, used: 0, remaining: null, used_pct: 35, resets_at: localIso(0, 21, 0) },
+          ],
+          expires_at: null,
+          expiry_known: false,
+          today_spend: null,
+          month_spend: null,
+          currency: null,
+        },
+      ],
+    };
+    const unlimitedOnly: BalanceAccount = {
+      id: 'bal_unlim',
+      kind: 'relay',
+      host: 'unlimited.example.net',
+      display_name: null,
+      state: 'ok',
+      error_key: null,
+      fetched_at: localIso(0, 17, 50),
+      balances: [],
+      sources: [
+        {
+          source_id: 'src_u',
+          display_name: 'Unlimited',
+          vendor: 'openai',
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 17, 50),
+          basis: 'key_limit',
+          limits: [{ period: '30d', limit: null, used: 12, remaining: null, used_pct: null, resets_at: null }],
+          expires_at: null,
+          expiry_known: false,
+          today_spend: null,
+          month_spend: null,
+          currency: 'USD',
+        },
+      ],
+    };
+
+    expect(pickTightestBalanceLimit(unlimitedOnly.sources, NOW)).toBeNull();
+    const rows = deriveBalanceRows(
+      { refresh_interval_seconds: 300, accounts: [unlimitedOnly, shareOnlyPlan], unsupported: [], pending: [] },
+      NOW,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].id).toBe('bal_zhipu');
+    expect(rows[0].amounts).toEqual([]);
+    expect(rows[0].limit?.leftPct).toBe(65);
+    expect(rows[0].limit?.period).toBe('5h');
+    expect(rows[0].to).toBe('/settings/models?source=src_zhipu');
   });
 
   it('produces all four gateway sentences and treats cooldown as self-healing (not failing)', () => {

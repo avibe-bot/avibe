@@ -10,7 +10,6 @@ import type {
   BackendAuthTestResult,
   BackendRestartResult,
   BackendRuntimeInfo,
-  BalanceSummary,
   ClaudeAuthPayload,
   ClaudeAuthSaveResult,
   ClaudeAuthState,
@@ -22,7 +21,6 @@ import type {
   DependencyReadOptions,
   EngineOperationReceipt,
   InstallResult,
-  ModelBalanceReadResult,
   ModelBotsReadResult,
   ModelBotStatus,
   OAuthWebMutationResult,
@@ -370,25 +368,6 @@ export function createModelsApi(transport: ApiTransport) {
           throw new Error('Malformed /api/models/bots payload');
         }
         return { available: true, bots: payload.bots };
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) {
-          return { available: false };
-        }
-        throw error;
-      }
-    },
-    // Metered relay & direct provider balance (`GET /api/models/balance`).
-    // A 404 means the endpoint is not on the server yet: omit the balance section.
-    getModelBalance: async (signal?: AbortSignal): Promise<ModelBalanceReadResult> => {
-      try {
-        const payload = await getJson<{ ok?: boolean; balance?: BalanceSummary }>(
-          '/api/models/balance',
-          { handleError: false, signal },
-        );
-        if (payload?.ok === false || !payload?.balance || !Array.isArray(payload.balance.accounts)) {
-          throw new Error('Malformed /api/models/balance payload');
-        }
-        return { available: true, balance: payload.balance };
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) {
           return { available: false };

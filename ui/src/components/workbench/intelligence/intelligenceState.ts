@@ -1,6 +1,19 @@
 // Pure state derivations for the 智能 (Intelligence) page.
 // Zero React or DOM dependencies; every time-dependent calculation accepts `now`
 // so all scene variants and edge cases are deterministically unit-testable.
+import {
+  BALANCE_LOW_DAYS,
+  balanceDays,
+  limitLeftPct,
+  shownBalances,
+} from '@/components/settings/models/balanceProjection';
+import {
+  MODEL_HUB_ACCOUNT_PARAM,
+  MODEL_HUB_BALANCE_PARAM,
+  MODEL_HUB_SETTINGS_PATH,
+  MODEL_HUB_TAB_PARAM,
+  modelHubSourcePath,
+} from '@/components/settings/models/modelHubRoutes';
 import { modelSupplierCounts } from '@/components/settings/models/modelRows';
 import {
   DAY_MS,
@@ -11,6 +24,10 @@ import {
 } from '@/components/settings/models/quotaProjection';
 import { classifySourceStatus } from '@/components/settings/models/sourceStateClassification';
 import type {
+  BalanceAccount,
+  BalanceLimit,
+  BalanceSource,
+  BalanceSummary,
   QuotaSummary,
   QuotaWindow,
   ResolutionReason,
@@ -19,12 +36,6 @@ import type {
 } from '@/components/settings/models/types';
 import { isCustomEndpoint } from '@/components/settings/models/vendorMeta';
 import type {
-  BalanceAccount,
-  BalanceAccountKind,
-  BalanceLimit,
-  BalanceLimitPeriod,
-  BalanceSource,
-  BalanceSummary,
   ModelBotSourceRef,
   ModelBotStatus,
   VibeAgentBrief,
@@ -457,7 +468,7 @@ export function deriveQuotaRows(
     const cards = source.reset_cards?.cards.reduce((sum, card) => sum + card.count, 0) ?? 0;
     const tightest = pickTightestQuotaWindow(source.windows, now);
     const leftPct = tightest ? windowLeftPct(tightest, now) : 100;
-    const to = `/apps/models?tab=quota&account=${encodeURIComponent(source.source_id)}`;
+    const to = `${MODEL_HUB_SETTINGS_PATH}?${MODEL_HUB_TAB_PARAM}=quota&${MODEL_HUB_ACCOUNT_PARAM}=${encodeURIComponent(source.source_id)}`;
 
     if (source.state === 'auth_expired') {
       return {
@@ -558,14 +569,14 @@ export interface IntelligenceBalanceAmount {
 }
 
 export interface IntelligenceBalanceLimit {
-  period: BalanceLimitPeriod;
+  period: BalanceLimit['period'];
   leftPct: number;
   resets: ResetClock | null;
 }
 
 export interface IntelligenceBalanceRow {
   id: string;
-  kind: BalanceAccountKind;
+  kind: BalanceAccount['kind'];
   vendor: string | null;
   /** `null` for relay rows (view renders localized 「中转站」 / `Relay`); non-null for direct providers. */
   name: string | null;
@@ -597,20 +608,9 @@ export function formatCurrencyAmount(currency: string, amount: number): Intellig
   return { text: `${sign}${code} ${formattedNumber}`, negative };
 }
 
-function balanceLimitLeftPct(limit: BalanceLimit, now: number): number | null {
-  if (limit.limit === null) return null;
-  const resetAt = parseInstantMs(limit.resets_at);
-  if (resetAt !== null && resetAt <= now) return 100;
-  if (limit.used_pct !== null && Number.isFinite(limit.used_pct)) {
-    return Math.max(0, Math.min(100, Math.ceil(100 - limit.used_pct)));
-  }
-  if (limit.limit <= 0) return 0;
-  const remaining = limit.remaining ?? Math.max(0, limit.limit - limit.used);
-  return Math.max(0, Math.min(100, Math.ceil((remaining / limit.limit) * 100)));
-}
-
-/** Picks the tightest finite limit across a balance account's sources (`limit === null` means
- *  unlimited and has no bar, so it is ignored). */
+/** Picks the tightest finite limit across a balance account's sources using the
+ *  shared `limitLeftPct` authority (`used_pct: null` is unlimited and ignored;
+ *  `limit: null` with numeric `used_pct` is a share-only plan and shows % left). */
 export function pickTightestBalanceLimit(
   sources: readonly BalanceSource[],
   now: number,
@@ -619,7 +619,7 @@ export function pickTightestBalanceLimit(
   for (const source of sources) {
     if (source.state === 'error') continue;
     for (const limit of source.limits) {
-      const leftPct = balanceLimitLeftPct(limit, now);
+      const leftPct = limitLeftPct(limit, now);
       if (leftPct === null) continue;
       const resetAt = parseInstantMs(limit.resets_at);
       if (!best || leftPct < best.leftPct) {
@@ -647,7 +647,7 @@ function directAccountName(account: BalanceAccount): string {
   if (account.display_name?.trim()) return account.display_name.trim();
   const primary = account.sources[0];
   if (primary) return vendorDisplayName(primary.vendor, primary.display_name);
-  return account.host ?? account.id;
+  return account.host || account.id;
 }
 
 function balanceRowUrgency(row: IntelligenceBalanceRow): [number, number] {
@@ -656,7 +656,7 @@ function balanceRowUrgency(row: IntelligenceBalanceRow): [number, number] {
   }
   if (row.amounts.some((a) => a.negative)) return [0, -1];
   if (row.lastsDays !== null) {
-    return [row.lastsDays < 3 ? 1 : 3, row.lastsDays];
+    return [row.lastsDays < BALANCE_LOW_DAYS ? 1 : 3, row.lastsDays];
   }
   return [4, Infinity];
 }
@@ -675,13 +675,13 @@ export function deriveBalanceRows(
     const primarySource = account.sources[0] ?? null;
     const vendor = account.kind === 'direct' ? (primarySource?.vendor ?? null) : null;
     const name = account.kind === 'direct' ? directAccountName(account) : null;
-    const host = account.kind === 'relay' ? account.host : null;
+    const host = account.kind === 'relay' ? (account.host || null) : null;
     const to =
       account.kind === 'direct' && account.sources.length === 1
-        ? `/apps/models?source=${encodeURIComponent(account.sources[0].source_id)}`
-        : `/apps/models?balance=${encodeURIComponent(account.id)}`;
+        ? modelHubSourcePath(account.sources[0].source_id)
+        : `${MODEL_HUB_SETTINGS_PATH}?${MODEL_HUB_BALANCE_PARAM}=${encodeURIComponent(account.id)}`;
 
-    const readableBalances = account.balances.filter((entry) => entry.state !== 'error');
+    const readableBalances = shownBalances(account);
     if (readableBalances.length > 0) {
       const amounts = readableBalances.map((entry) =>
         formatCurrencyAmount(entry.currency, entry.amount),
@@ -694,11 +694,12 @@ export function deriveBalanceRows(
 
       let minDays: number | null = null;
       for (const entry of readableBalances) {
-        if (entry.days_left !== null && Number.isFinite(entry.days_left)) {
-          minDays = minDays === null ? entry.days_left : Math.min(minDays, entry.days_left);
+        const days = balanceDays(entry);
+        if (days !== null && Number.isFinite(days)) {
+          minDays = minDays === null ? days : Math.min(minDays, days);
         }
       }
-      const lastsDays = minDays !== null ? Math.max(0, Math.floor(minDays)) : null;
+      const lastsDays = minDays !== null ? Math.max(0, minDays) : null;
 
       rows.push({
         id: account.id,
@@ -744,7 +745,7 @@ export function deriveBalanceRows(
 // ── Low balance check for subtitle (3rd priority) ───────────────────────
 
 export interface UrgentLowBalance {
-  kind: BalanceAccountKind;
+  kind: BalanceAccount['kind'];
   /** Direct provider name; `null` for relay. */
   name: string | null;
   /** Floored whole days remaining (`0` means today, `1` or `2` means ~N days). */
@@ -764,13 +765,12 @@ export function findUrgentLowBalance(
   }
   if (activeSourceIds.size === 0) return null;
 
-  let best: { kind: BalanceAccountKind; name: string | null; rawDays: number } | null = null;
+  let best: { kind: BalanceAccount['kind']; name: string | null; rawDays: number } | null = null;
   for (const account of balanceSummary.accounts) {
     if (account.state === 'error') continue;
     for (const entry of account.balances) {
-      if (entry.state === 'error') continue;
       if (entry.days_left === null || !Number.isFinite(entry.days_left)) continue;
-      if (entry.days_left >= 3) continue;
+      if (entry.days_left >= BALANCE_LOW_DAYS) continue;
       if (!entry.source_ids.some((id) => activeSourceIds.has(id))) continue;
       if (!best || entry.days_left < best.rawDays) {
         best = {

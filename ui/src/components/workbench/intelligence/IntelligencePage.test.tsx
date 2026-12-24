@@ -5,12 +5,12 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
-import { modelsApi } from '@/components/settings/models/modelsApi';
-import type { QuotaSummary, Source } from '@/components/settings/models/types';
+import { ApiCallError, modelsApi } from '@/components/settings/models/modelsApi';
+import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
 import type { ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
-import type { BalanceSummary, ModelBotStatus } from '@/lib/apiClient/types';
+import type { ModelBotStatus } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
 import {
   DENIED_INSTANCE_CAPABILITIES,
@@ -125,7 +125,14 @@ const SAMPLE_BALANCE: BalanceSummary = {
 
 function LocationProbe() {
   const loc = useLocation();
-  return <div data-testid="location">{`${loc.pathname}${loc.search}`}</div>;
+  const hasOverlay = Boolean(
+    loc.state && typeof loc.state === 'object' && 'settingsOverlayContinuation' in loc.state,
+  );
+  return (
+    <div data-testid="location" data-overlay={hasOverlay ? 'true' : 'false'}>
+      {`${loc.pathname}${loc.search}`}
+    </div>
+  );
 }
 
 const VIEWER_CAPABILITIES: InstanceCapabilities = {
@@ -186,7 +193,6 @@ function renderPage(opts: {
 
   const api = {
     getModelBots: vi.fn().mockResolvedValue({ available: true, bots: SAMPLE_BOT_STATUSES }),
-    getModelBalance: vi.fn().mockResolvedValue({ available: true, balance: SAMPLE_BALANCE }),
     getRunningAgents: vi.fn().mockResolvedValue({
       ok: true,
       agents: [],
@@ -240,6 +246,7 @@ describe('IntelligencePage container', () => {
     await i18n.changeLanguage('zh');
     vi.spyOn(modelsApi, 'listSources').mockResolvedValue(SAMPLE_SOURCES);
     vi.spyOn(modelsApi, 'getQuota').mockResolvedValue(SAMPLE_QUOTA);
+    vi.spyOn(modelsApi, 'getBalance').mockResolvedValue(SAMPLE_BALANCE);
     vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   });
@@ -257,8 +264,8 @@ describe('IntelligencePage container', () => {
 
     expect(modelsApi.listSources).not.toHaveBeenCalled();
     expect(modelsApi.getQuota).not.toHaveBeenCalled();
+    expect(modelsApi.getBalance).not.toHaveBeenCalled();
     expect(api.getModelBots).not.toHaveBeenCalled();
-    expect(api.getModelBalance).not.toHaveBeenCalled();
     expect(api.getRunningAgents).not.toHaveBeenCalled();
     expect(api.listVibeAgents).not.toHaveBeenCalled();
 
@@ -272,10 +279,12 @@ describe('IntelligencePage container', () => {
   });
 
   it('degrades gracefully on 404 from /api/models/bots and /api/models/balance without claiming all well', async () => {
+    vi.mocked(modelsApi.getBalance).mockRejectedValue(
+      new ApiCallError('http_404', undefined, false, [], [], [], 404),
+    );
     renderPage({
       api: {
         getModelBots: vi.fn().mockResolvedValue({ available: false }),
-        getModelBalance: vi.fn().mockResolvedValue({ available: false }),
       },
     });
 
@@ -365,10 +374,10 @@ describe('IntelligencePage container', () => {
   it('does not poll while hidden and holds list order while pointer rests on partners', async () => {
     vi.useFakeTimers();
     const getModelBots = vi.fn().mockResolvedValue({ available: true, bots: SAMPLE_BOT_STATUSES });
-    const getModelBalance = vi.fn().mockResolvedValue({ available: true, balance: SAMPLE_BALANCE });
+    const getBalance = vi.mocked(modelsApi.getBalance);
 
     const { holdOrder, holdOrderRelease } = renderPage({
-      api: { getModelBots, getModelBalance },
+      api: { getModelBots },
     });
 
     await act(async () => {
@@ -376,7 +385,7 @@ describe('IntelligencePage container', () => {
       await Promise.resolve();
     });
     expect(getModelBots).toHaveBeenCalledTimes(1);
-    expect(getModelBalance).toHaveBeenCalledTimes(1);
+    expect(getBalance).toHaveBeenCalledTimes(1);
 
     // Hide the tab and advance past 60s -> zero extra polls.
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
@@ -388,7 +397,7 @@ describe('IntelligencePage container', () => {
       await Promise.resolve();
     });
     expect(getModelBots).toHaveBeenCalledTimes(1);
-    expect(getModelBalance).toHaveBeenCalledTimes(1);
+    expect(getBalance).toHaveBeenCalledTimes(1);
 
     // Become visible again -> reactivates with an immediate read (call 2), then polls after 60s (call 3).
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
@@ -397,14 +406,14 @@ describe('IntelligencePage container', () => {
       await Promise.resolve();
     });
     expect(getModelBots).toHaveBeenCalledTimes(2);
-    expect(getModelBalance).toHaveBeenCalledTimes(2);
+    expect(getBalance).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       vi.advanceTimersByTime(60_000);
       await Promise.resolve();
     });
     expect(getModelBots).toHaveBeenCalledTimes(3);
-    expect(getModelBalance).toHaveBeenCalledTimes(3);
+    expect(getBalance).toHaveBeenCalledTimes(3);
 
     // Pointer hold on partner list calls holdOrder and releases on leave.
     const partnersSection = document.querySelector('[data-partner="main"]')?.closest('section');
@@ -425,6 +434,19 @@ describe('IntelligencePage container', () => {
 
     fireEvent.click(screen.getByText('首席安全官').closest('button')!);
     expect(screen.getByTestId('location').textContent).toBe('/chat/ses_cso');
+  });
+
+  it('opens /settings/models with settingsOverlayContinuationState so closing returns to Intelligence', async () => {
+    renderPage();
+    await screen.findByText('模型网关');
+
+    fireEvent.click(document.querySelector('[data-door="gateway"]')!);
+    expect(screen.getByTestId('location').textContent).toBe('/settings/models');
+    expect(screen.getByTestId('location').getAttribute('data-overlay')).toBe('true');
+
+    fireEvent.click(document.querySelector('[data-balance="bal_1"]')!);
+    expect(screen.getByTestId('location').textContent).toBe('/settings/models?balance=bal_1');
+    expect(screen.getByTestId('location').getAttribute('data-overlay')).toBe('true');
   });
 
   it('shows unread text when running-agents controller is unreachable', async () => {

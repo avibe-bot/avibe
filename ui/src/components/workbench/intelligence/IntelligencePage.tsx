@@ -1,9 +1,10 @@
 // Container for 智能 (Intelligence): owns all reads, capability gates,
-// visibility-scoped polling, order holding, and navigation.
+// visibility-scoped polling, 5-second event coalescing, order holding, and navigation.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 
-import { modelsApi } from '@/components/settings/models/modelsApi';
+import { MODEL_HUB_SETTINGS_PATH } from '@/components/settings/models/modelHubRoutes';
+import { ApiCallError, modelsApi } from '@/components/settings/models/modelsApi';
 import {
   beginRegionRead,
   failRegionRead,
@@ -13,13 +14,14 @@ import {
   unreadRegion,
   type RegionRead,
 } from '@/components/settings/models/regionRead';
-import type { QuotaSummary, Source } from '@/components/settings/models/types';
+import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
 import { useApi } from '@/context/ApiContext';
 import { useBotOrderHold, useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import type { BalanceSummary, ModelBotStatus, VibeAgentBrief } from '@/lib/apiClient/types';
+import type { ModelBotStatus, VibeAgentBrief } from '@/lib/apiClient/types';
 import { botSessionPath, liveBotAgentNames } from '@/lib/bots';
 import { onPageReactivated } from '@/lib/pageActivity';
+import { settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useVisibleNow } from '@/lib/useVisibleNow';
 
@@ -34,6 +36,7 @@ import {
 import { IntelligencePageView } from './IntelligencePageView';
 
 const VISIBLE_POLL_MS = 60_000;
+const EVENT_COALESCE_MS = 5_000;
 const PENDING_REREAD_MS = 2_000;
 const MAX_PENDING_REREADS = 6;
 
@@ -59,6 +62,63 @@ function keepRowOrder<T extends { id: string }>(
   return [...rows].sort((a, b) => (place.get(a.id) ?? heldIds.length) - (place.get(b.id) ?? heldIds.length));
 }
 
+function isDocumentVisible(): boolean {
+  return typeof document === 'undefined' || document.visibilityState === 'visible';
+}
+
+/**
+ * Coalesces event-driven reads: at most one call per `windowMs`, the last event
+ * in a burst always followed by one trailing call, none while hidden, and one on
+ * returning visible if any event arrived while hidden.
+ */
+function createEventCoalescer(run: () => void, windowMs: number) {
+  let lastRunAt = -Infinity;
+  let pending = false;
+  let timer: number | undefined;
+
+  const fire = () => {
+    window.clearTimeout(timer);
+    timer = undefined;
+    pending = false;
+    lastRunAt = Date.now();
+    run();
+  };
+
+  const trigger = () => {
+    if (!isDocumentVisible()) {
+      pending = true;
+      return;
+    }
+    const elapsed = Date.now() - lastRunAt;
+    if (elapsed >= windowMs) {
+      fire();
+      return;
+    }
+    pending = true;
+    if (timer === undefined) {
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        if (!pending) return;
+        if (!isDocumentVisible()) return;
+        fire();
+      }, Math.max(0, windowMs - elapsed));
+    }
+  };
+
+  const flushIfPending = () => {
+    if (!pending || !isDocumentVisible()) return;
+    fire();
+  };
+
+  const dispose = () => {
+    window.clearTimeout(timer);
+    timer = undefined;
+    pending = false;
+  };
+
+  return { trigger, flushIfPending, dispose };
+}
+
 export function IntelligencePage({
   wide: wideOverride,
   topSlot,
@@ -68,6 +128,7 @@ export function IntelligencePage({
 }: IntelligencePageProps) {
   const api = useApi();
   const navigate = useNavigate();
+  const location = useLocation();
   const isDesktop = useIsDesktop();
   const wide = wideOverride ?? isDesktop;
   const now = useVisibleNow(30_000);
@@ -179,19 +240,19 @@ export function IntelligencePage({
     const seq = ++balanceSeqRef.current;
     setBalanceRead(beginRegionRead);
     try {
-      const result = await api.getModelBalance();
+      const summary = await modelsApi.getBalance();
       if (!aliveRef.current || seq !== balanceSeqRef.current) return;
-      if (!result.available) {
-        // 404: balance endpoint absent -> omit balance section cleanly.
+      setBalanceRead(readyRegion(summary));
+    } catch (error) {
+      if (!aliveRef.current || seq !== balanceSeqRef.current) return;
+      if (error instanceof ApiCallError && error.responseStatus === 404) {
+        // 404: balance endpoint absent on older server -> omit balance section cleanly.
         setBalanceRead(readyRegion(null));
         return;
       }
-      setBalanceRead(readyRegion(result.balance));
-    } catch {
-      if (!aliveRef.current || seq !== balanceSeqRef.current) return;
       setBalanceRead((prev) => failRegionRead(prev));
     }
-  }, [api, canReadModels]);
+  }, [canReadModels]);
 
   const readRunning = useCallback(async () => {
     if (!canReadRunning) return;
@@ -287,9 +348,9 @@ export function IntelligencePage({
     let timer: number | undefined;
     const arm = () => {
       window.clearTimeout(timer);
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!isDocumentVisible()) return;
       timer = window.setTimeout(() => {
-        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+        if (!isDocumentVisible()) return;
         void readModelBots();
         void readBalance();
         arm();
@@ -299,7 +360,7 @@ export function IntelligencePage({
     arm();
 
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
+      if (isDocumentVisible()) {
         arm();
       } else {
         window.clearTimeout(timer);
@@ -337,9 +398,9 @@ export function IntelligencePage({
       return undefined;
     }
     if (quotaPendingAttemptsRef.current >= MAX_PENDING_REREADS) return undefined;
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return undefined;
+    if (!isDocumentVisible()) return undefined;
     const timer = window.setTimeout(() => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!isDocumentVisible()) return;
       quotaPendingAttemptsRef.current += 1;
       void readQuota();
     }, PENDING_REREAD_MS);
@@ -359,44 +420,71 @@ export function IntelligencePage({
       return undefined;
     }
     if (balancePendingAttemptsRef.current >= MAX_PENDING_REREADS) return undefined;
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return undefined;
+    if (!isDocumentVisible()) return undefined;
     const timer = window.setTimeout(() => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!isDocumentVisible()) return;
       balancePendingAttemptsRef.current += 1;
       void readBalance();
     }, PENDING_REREAD_MS);
     return () => window.clearTimeout(timer);
   }, [canReadModels, balancePendingKey, balanceRead, readBalance]);
 
-  // ── Live workbench events for running count & templates ─────────────
+  // ── Coalesced live workbench events (at most 1 per 5s, none while hidden) ─
 
   useEffect(() => {
     if (!canReadRunning && !canReadTemplates) return undefined;
-    return api.connectWorkbenchEvents({
+
+    const runningCoalescer = createEventCoalescer(() => {
+      if (canReadRunning) void readRunning();
+    }, EVENT_COALESCE_MS);
+    const templatesCoalescer = createEventCoalescer(() => {
+      if (canReadTemplates) void readTemplates();
+    }, EVENT_COALESCE_MS);
+    const modelBotsCoalescer = createEventCoalescer(() => {
+      if (canReadModels) void readModelBots();
+    }, EVENT_COALESCE_MS);
+
+    const onVisibility = () => {
+      if (!isDocumentVisible()) return;
+      runningCoalescer.flushIfPending();
+      templatesCoalescer.flushIfPending();
+      modelBotsCoalescer.flushIfPending();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const disconnect = api.connectWorkbenchEvents({
       onConnected: () => {
-        if (canReadRunning) void readRunning();
-        if (canReadTemplates) void readTemplates();
+        if (canReadRunning) runningCoalescer.trigger();
+        if (canReadTemplates) templatesCoalescer.trigger();
       },
       onRunsUpdated: () => {
-        if (canReadRunning) void readRunning();
+        if (canReadRunning) runningCoalescer.trigger();
       },
       onTurnStart: () => {
-        if (canReadRunning) void readRunning();
+        if (canReadRunning) runningCoalescer.trigger();
       },
       onTurnEnd: () => {
-        if (canReadRunning) void readRunning();
+        if (canReadRunning) runningCoalescer.trigger();
       },
       onSessionStatus: () => {
-        if (canReadRunning) void readRunning();
+        if (canReadRunning) runningCoalescer.trigger();
       },
       onBotsChanged: () => {
-        if (canReadTemplates) void readTemplates();
-        if (canReadModels) void readModelBots();
+        if (canReadTemplates) templatesCoalescer.trigger();
+        if (canReadModels) modelBotsCoalescer.trigger();
       },
       onAuthorizationChanged: () => {
-        if (canReadTemplates) void readTemplates();
+        if (canReadTemplates) templatesCoalescer.trigger();
       },
     });
+
+    return () => {
+      disconnect();
+      document.removeEventListener('visibilitychange', onVisibility);
+      runningCoalescer.dispose();
+      templatesCoalescer.dispose();
+      modelBotsCoalescer.dispose();
+    };
   }, [api, canReadModels, canReadRunning, canReadTemplates, readModelBots, readRunning, readTemplates]);
 
   // ── Derived view models ─────────────────────────────────────────────
@@ -546,16 +634,16 @@ export function IntelligencePage({
     [canManageBots, navigate, onSelectPartner],
   );
 
-  const handleOpenRoute = useCallback(
+  const handleOpenSettingsRoute = useCallback(
     (to: string) => {
-      navigate(to);
+      navigate(to, { state: settingsOverlayContinuationState(location) });
     },
-    [navigate],
+    [location, navigate],
   );
 
   const handleOpenGateway = useCallback(() => {
-    navigate('/apps/models');
-  }, [navigate]);
+    navigate(MODEL_HUB_SETTINGS_PATH, { state: settingsOverlayContinuationState(location) });
+  }, [location, navigate]);
 
   const handleOpenRunning = useCallback(() => {
     navigate('/agents?tab=running');
@@ -586,8 +674,8 @@ export function IntelligencePage({
       detail={detail}
       onAddPartner={handleAddPartner}
       onSelectPartner={handleSelectPartner}
-      onOpenQuota={handleOpenRoute}
-      onOpenBalance={handleOpenRoute}
+      onOpenQuota={handleOpenSettingsRoute}
+      onOpenBalance={handleOpenSettingsRoute}
       onOpenGateway={handleOpenGateway}
       onOpenRunning={handleOpenRunning}
       onOpenTemplates={handleOpenTemplates}

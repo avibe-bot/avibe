@@ -8,8 +8,8 @@ import {
   deriveBalanceRows,
   deriveQuotaRows,
 } from '@/components/workbench/intelligence';
-import type { QuotaSummary, Source } from '@/components/settings/models/types';
-import type { BalanceSummary, ModelBotStatus } from '@/lib/apiClient/types';
+import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
+import type { ModelBotStatus } from '@/lib/apiClient/types';
 
 import { frames } from '../../frame';
 import { mainBot } from '../../shell/fixtures';
@@ -266,7 +266,7 @@ const BALANCE_LOW: BalanceSummary = {
     {
       id: 'bal_neg',
       kind: 'direct',
-      host: null,
+      host: 'api.deepseek.com',
       display_name: 'DeepSeek',
       state: 'ok',
       error_key: null,
@@ -317,7 +317,7 @@ const BALANCE_ALL_FORMS: BalanceSummary = {
     {
       id: 'bal_deepseek',
       kind: 'direct',
-      host: null,
+      host: 'api.deepseek.com',
       display_name: 'DeepSeek',
       state: 'ok',
       error_key: null,
@@ -332,7 +332,7 @@ const BALANCE_ALL_FORMS: BalanceSummary = {
     {
       id: 'bal_moonshot',
       kind: 'direct',
-      host: null,
+      host: 'api.moonshot.cn',
       display_name: 'Moonshot',
       state: 'stale',
       error_key: null,

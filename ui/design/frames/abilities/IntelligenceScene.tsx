@@ -10,8 +10,8 @@ import {
   derivePartnerRows,
   deriveQuotaRows,
 } from '@/components/workbench/intelligence';
-import type { QuotaSummary, Source } from '@/components/settings/models/types';
-import type { BalanceSummary, ModelBotStatus } from '@/lib/apiClient/types';
+import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
+import type { ModelBotStatus } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
 
 import { team } from '../../shell/teamFixtures';
