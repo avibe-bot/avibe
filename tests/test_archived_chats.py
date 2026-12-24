@@ -7,8 +7,10 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, show_pages
 from storage.settings_service import upsert_scope
 from tests.test_member_management_parity import management_http  # noqa: F401
+from tests.test_partner_topics import partner, topic  # noqa: F401
 from tests.test_session_archive import NOW, _insert_def, _insert_run
 from tests.test_topic_list import _chat, _create, _restrict
+from vibe.authorization import instance_owner_context
 
 
 URL = '/api/archived-chats'
@@ -55,6 +57,18 @@ def test_archive_page_and_count_agree_for_each_reader(management_http, tmp_path,
         assert owner('POST', f"/api/sessions/{row['id']}/restore").get_json()['code'] == row['code']
     assert owner('GET', URL + '?cursor=no').status_code == 400
     assert owner('GET', URL + '?limit=-1').status_code == 400
+
+
+def test_owner_archive_count_and_page_exclude_partner_topics(management_http, topic):
+    # The live list includes partner topics for the owner, but the archive is for chats only.
+    with get_cached_sqlite_engine().begin() as conn:
+        sessions.set_partner_topic_archived(conn, topic[0], True, authorization_context=instance_owner_context())
+        chat = _chat(conn)
+        sessions.archive_session(conn, chat)
+    owner = management_http('owner')
+    assert owner('GET', URL + '?limit=0').get_json()['total'] == 1
+    page = owner('GET', URL).get_json()
+    assert page['total'] == 1 and [row['id'] for row in page['rows']] == [chat]
 
 
 def test_archive_preview_distinguishes_live_offline_and_absent_pages(management_http):

@@ -61,7 +61,21 @@ const useBalanceText = (now: number) => {
         ? t('settings.models.balance.state.amountUnderADay', { amount })
         : t('settings.models.balance.state.amountDays', { amount, count: days })) as string;
   };
-  return { t, i18n, quota, money, day, state };
+  const left = (limit: BalanceLimit): string | null => {
+    const pct = limitLeftPct(limit, now);
+    if (pct === null) return null;
+    return (pct <= 0 ? t('settings.models.balance.limit.spent') : t('settings.models.balance.limit.left', { pct })) as string;
+  };
+  const limitName = (limit: BalanceLimit) => t(`settings.models.balance.limit.${limit.period}` as never) as string;
+  /** The answer to 「check again」 for a screen reader. No age in it: a text that grows older would be read out again every minute. */
+  const spoken = (account: BalanceAccount, failed: boolean): string => {
+    if (failed || account.state !== 'ok') return t(((failed ? null : account.error_key) ?? 'models.balance.error.unavailable') as never) as string;
+    if (freshBalances(account).length > 0) return state(account);
+    if (account.balances.length > 0) return t('models.balance.error.unavailable') as string;
+    if (account.kind === 'relay') return state(account);
+    return formatNameList(account.sources.flatMap((source) => source.limits).map((limit) => `${limitName(limit)} ${left(limit) ?? ''}`.trim()), i18n.language);
+  };
+  return { t, i18n, quota, money, day, state, left, limitName, spoken };
 };
 
 type BalanceText = ReturnType<typeof useBalanceText>;
@@ -75,7 +89,7 @@ const Fact: React.FC<{ label: React.ReactNode; tone?: 'bad' | 'warn'; children: 
 
 /** How old the figures are, and asking again. While it asks, the figures stay. */
 const Asked: React.FC<{ account: BalanceAccount; balance: BalanceRead; text: BalanceText }> = ({ account, balance, text }) => {
-  const { t, quota, state } = text;
+  const { t, quota, spoken } = text;
   const [asked, setAsked] = React.useState(false);
   const at = account.fetched_at === null ? null : Date.parse(account.fetched_at);
   const missed = balance.failed || account.state !== 'ok';
@@ -83,7 +97,7 @@ const Asked: React.FC<{ account: BalanceAccount; balance: BalanceRead; text: Bal
     <div className="flex items-center justify-between gap-3">
       {/* Only the answer to 「check again」 is announced, not the age as it grows. */}
       <span className="sr-only" role="status">
-        {asked && !balance.refreshing && (missed ? t('models.balance.error.unavailable') : state(account))}
+        {asked && !balance.refreshing && spoken(account, balance.failed)}
       </span>
       <span className="min-w-0 text-xs text-muted">
         {at !== null && <TimeHint
@@ -102,19 +116,24 @@ const Asked: React.FC<{ account: BalanceAccount; balance: BalanceRead; text: Bal
 const LimitRow: React.FC<{ limit: BalanceLimit; currency: string; now: number; text: BalanceText }> = ({ limit, currency, now, text }) => {
   const { t, quota, money } = text;
   const left = limitLeftPct(limit, now);
-  const label = t(`settings.models.balance.limit.${limit.period}` as never) as string;
+  const label = text.limitName(limit);
   if (left === null) {
-    return <Fact label={label}>{t('settings.models.balance.limit.unlimited', { used: money(limit.used, currency) })}</Fact>;
+    return <Fact label={label}>{t('settings.models.balance.limit.unlimited', { used: money(limit.used ?? 0, currency) })}</Fact>;
   }
   const spent = left <= 0;
   const resetsAt = limit.resets_at === null ? null : Date.parse(limit.resets_at);
   const resets = resetsAt !== null && resetsAt > now ? resetsAt : null;
+  const amounts = limitWasReset(limit, now)
+    ? t('settings.models.quota.reset.done')
+    : limit.limit !== null && limit.used !== null
+      ? t('settings.models.balance.limit.of', { used: money(limit.used, currency), limit: money(limit.limit, currency) })
+      : null;
   return (
     <div className="flex flex-col gap-1.5 px-3.5 py-3">
       <span className="flex items-center justify-between gap-2">
         <span className="min-w-0 truncate text-sm text-foreground">{label}</span>
         <span className={cn('shrink-0 text-xs font-semibold', spent ? 'text-destructive-ink' : left <= 20 ? 'model-hub-accent-ink--gold' : 'text-foreground')}>
-          {spent ? t('settings.models.balance.limit.spent') : t('settings.models.balance.limit.left', { pct: left })}
+          {text.left(limit)}
         </span>
       </span>
       <span
@@ -127,20 +146,20 @@ const LimitRow: React.FC<{ limit: BalanceLimit; currency: string; now: number; t
       >
         <span className={cn('block h-full rounded-full', spent ? 'bg-destructive' : left <= 20 ? 'bg-gold' : 'bg-mint')} style={{ width: `${100 - left}%` }} />
       </span>
-      <span className="flex justify-between gap-2 text-xs text-muted">
-        <span className="min-w-0 truncate tabular-nums">{limitWasReset(limit, now) ? t('settings.models.quota.reset.done') : t('settings.models.balance.limit.of', { used: money(limit.used, currency), limit: money(limit.limit ?? 0, currency) })}</span>
+      {(amounts !== null || resets !== null) && <span className="flex justify-between gap-2 text-xs text-muted">
+        <span className="min-w-0 truncate tabular-nums">{amounts}</span>
         {resets !== null && (
           <span className={cn('shrink-0', spent && 'font-medium text-destructive-ink')}>
             <TimeHint text={t(spent ? 'settings.models.balance.limit.back' : 'settings.models.quota.reset.in', { duration: quota.duration(resets - now) }) as string} exact={quota.exact(resets)} />
           </span>
         )}
-      </span>
+      </span>}
     </div>
   );
 };
 
 /** One key's limits and its end; nothing when the relay told neither. */
-const KeyFacts: React.FC<{ source: BalanceSource; title: string; now: number; text: BalanceText }> = ({ source, title, now, text }) => {
+const KeyFacts: React.FC<{ source: BalanceSource; title: string; now: number; text: BalanceText; /** The age stands beside it already. */ dated?: boolean }> = ({ source, title, now, text, dated }) => {
   const { t, day, quota } = text;
   const expiry = keyExpiry(source, now);
   if (source.limits.length === 0 && expiry === null) return null;
@@ -149,7 +168,7 @@ const KeyFacts: React.FC<{ source: BalanceSource; title: string; now: number; te
       <PageSectionTitle title={title} />
       <div className={GROUP}>
         {/* Another key's answer does not make this one's figures new. */}
-        {source.state === 'stale' && source.fetched_at !== null && (
+        {!dated && source.state === 'stale' && source.fetched_at !== null && (
           <p className="px-3.5 py-2.5 text-xs text-muted">{t('settings.models.balance.asked.missed', { ago: quota.ago(Date.parse(source.fetched_at)) })}</p>
         )}
         {source.limits.map((limit) => <LimitRow key={limit.period} limit={limit} currency={source.currency ?? 'USD'} now={now} text={text} />)}
@@ -287,14 +306,14 @@ const SourceBalanceBlock: React.FC<{
   const shown = account === null ? [] : shownBalances(account);
   const only = shown.length === 1 ? shown[0] : null;
   return (
-    <section className="flex shrink-0 flex-col gap-2 border-b border-border px-5 py-3 text-sm" data-source-balance={found.kind} aria-label={t('settings.models.balance.title') as string}>
+    <section className="flex shrink-0 flex-col gap-2 border-b border-border px-5 py-3 text-sm" data-source-balance={found.kind} aria-label={t(account !== null && account.balances.length === 0 ? 'settings.models.balance.thisKey' : 'settings.models.balance.title') as string}>
       {account === null
         ? <p className="text-muted">{t('settings.models.balance.unsupported')}</p>
         : <>
-            <p className={cn('font-medium', amountTone(account) === 'text-muted' ? 'text-foreground' : 'text-destructive-ink')}>
+            {(account.state === 'error' || shown.length > 0) && <p className={cn('font-medium', amountTone(account) === 'text-muted' ? 'text-foreground' : 'text-destructive-ink')}>
               {state(account)}
               {only?.daily_fall != null && account.state === 'ok' && <span className="ml-1 font-normal text-muted">{t('settings.models.balance.dailyFall', { amount: money(only.daily_fall, only.currency) })}</span>}
-            </p>
+            </p>}
             {account.state === 'stale' && account.sources.some(keyRefused) && <p className="model-hub-accent-ink--gold text-xs">{t('models.balance.error.refused')}</p>}
             {/* A lone total is already in the sentence, unless that says it could not be read. */}
             {(only === null || only.topped_up !== null || only.granted !== null || account.state !== 'ok') && shown.map((item) => (
@@ -308,6 +327,7 @@ const SourceBalanceBlock: React.FC<{
                 ))}
               </dl>
             ))}
+            {account.sources.map((source) => <KeyFacts key={source.source_id} source={source} title={t('settings.models.balance.thisKey') as string} now={fixedNow ?? ticking} text={text} dated />)}
           </>}
       {cost !== null && (
         <button type="button" disabled={!onOpenUsage} onClick={onOpenUsage} className="flex min-h-8 min-w-0 items-center gap-1 self-start text-left text-xs text-muted enabled:hover:text-foreground">

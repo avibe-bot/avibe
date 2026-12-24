@@ -689,14 +689,91 @@ async def test_desktop_switch_is_checked_at_the_driver_pipe(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-async def test_desktop_drag_never_reaches_the_driver(tmp_path: Path, monkeypatch) -> None:
+async def test_desktop_drag_forwards_when_enabled_and_blocks_when_disabled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    enabled = True
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: enabled)
+    monkeypatch.setattr(computer_server, "publish_desktop_policy", lambda _path: True)
+    state_path, state = _state(
+        tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    )
+    upstream = FakeUpstream()
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+    drag_action = {
+        "kind": "drag",
+        "from": {"display_id": 1, "x": 3, "y": 4},
+        "to": {"display_id": 2, "x": 5, "y": 6},
+        "button": "left",
+        "steps": 12,
+        "duration_ms": 300,
+    }
+    forwarded = await server.call_tool(
+        "avibe_desktop_input",
+        {"session": "ses-owner", "frame_id": "frame-1", "action": drag_action},
+        handle_descriptor=None,
+    )
+    assert not forwarded.get("isError")
+    tool_calls = [(params["name"], params["arguments"]) for method, params in upstream.calls if method == "tools/call"]
+    assert tool_calls == [
+        ("start_session", {"session": "ses-owner"}),
+        ("avibe_desktop_input", {"session": "ses-owner", "frame_id": "frame-1", "action": drag_action}),
+    ]
+
+    enabled = False
+    refused = await server.call_tool(
+        "avibe_desktop_input",
+        {"session": "ses-owner", "frame_id": "frame-2", "action": drag_action},
+        handle_descriptor=None,
+    )
+    assert refused["isError"] is True
+    assert refused["structuredContent"] == {
+        "code": "desktop_mode_disabled",
+        "dispatched": False,
+        "params": {},
+    }
+    assert len(upstream.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action",
+    [
+        {
+            "kind": "drag",
+            "from": {"display_id": 1, "x": float("inf"), "y": 4},
+            "to": {"display_id": 2, "x": 5, "y": 6},
+        },
+        {
+            "kind": "drag",
+            "from": {"display_id": 1, "x": 3, "y": 4},
+            "to": {"display_id": 2, "x": 5, "y": float("-inf")},
+        },
+        {
+            "kind": "drag",
+            "from": {"display_id": 1, "x": float("nan"), "y": 4},
+            "to": {"display_id": 2, "x": 5, "y": 6},
+        },
+        {
+            "kind": "click",
+            "point": {"display_id": 1, "x": float("inf"), "y": 10},
+        },
+    ],
+)
+async def test_desktop_input_rejects_non_finite_coordinates_before_dispatch(
+    tmp_path: Path, monkeypatch, action: dict[str, object]
+) -> None:
     monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
     state_path, _ = _state(
         tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
     )
 
     def unexpected_driver_lookup():
-        pytest.fail("refused drag attempted to look up the driver")
+        pytest.fail("non-finite desktop input attempted to look up the driver")
 
     server = ComputerUseServer(
         state_path=state_path,
@@ -704,20 +781,45 @@ async def test_desktop_drag_never_reaches_the_driver(tmp_path: Path, monkeypatch
     )
     refused = await server.call_tool(
         "avibe_desktop_input",
-        {
-            "session": "ses-owner",
-            "frame_id": "unused",
-            "action": {
-                "kind": "drag",
-                "from": {"display_id": 1, "x": 3, "y": 4},
-                "to": {"display_id": 2, "x": 5, "y": 6},
-            },
-        },
+        {"session": "ses-owner", "frame_id": "frame-1", "action": action},
         handle_descriptor=None,
     )
     assert refused["isError"] is True
     assert refused["structuredContent"] == {
-        "code": "desktop_drag_unsupported",
+        "code": "invalid_arguments",
+        "dispatched": False,
+        "params": {},
+    }
+
+
+@pytest.mark.asyncio
+async def test_desktop_input_rejects_deeply_nested_non_finite_action_without_recursion_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
+    state_path, _ = _state(
+        tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    )
+
+    def unexpected_driver_lookup():
+        pytest.fail("deeply nested non-finite desktop input attempted to look up the driver")
+
+    nested: Any = float("inf")
+    for _ in range(1500):
+        nested = [nested]
+
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=unexpected_driver_lookup,
+    )
+    refused = await server.call_tool(
+        "avibe_desktop_input",
+        {"session": "ses-owner", "frame_id": "frame-1", "action": {"kind": "drag", "extra": nested}},
+        handle_descriptor=None,
+    )
+    assert refused["isError"] is True
+    assert refused["structuredContent"] == {
+        "code": "invalid_arguments",
         "dispatched": False,
         "params": {},
     }

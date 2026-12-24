@@ -518,13 +518,16 @@ def test_complete_registered_api_management_inventory():
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
     # + 6 direct Owner mailbox methods.
+    # + 1 Member read of model supply for visible Bots.
     # + 1 Viewer archived chat list.
-    assert len(endpoints) == 514
+    assert len(endpoints) == 515
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
     assert http_authorization_policy("POST", "/api/sessions/ses_test/restore").minimum_role == "member"
     assert ("GET", "/api/bots/{handle}/card") in endpoints
+    assert ("GET", "/api/models/bots") in endpoints
+    assert http_authorization_policy("GET", "/api/models/bots").minimum_role == "member"
     for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
                          ("POST", "/api/harness/tasks/{task_id}/run"),
                          ("GET", "/api/models/balance"), ("POST", "/api/models/balance/refresh")):

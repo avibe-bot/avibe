@@ -664,7 +664,7 @@ class SessionsFacade:
         model_dict: Optional[Dict[str, str]] = None,
         reasoning_effort: Optional[str] = None,
         session_key: str = "",
-    ) -> None:
+    ) -> ActivePollInfo:
         poll_info = ActivePollInfo(
             opencode_session_id=opencode_session_id,
             base_session_id=base_session_id,
@@ -690,9 +690,10 @@ class SessionsFacade:
         )
         self.sessions_store.add_active_poll(poll_info)
         logger.debug("Added active poll: session=%s, thread=%s", opencode_session_id, thread_id)
+        return poll_info
 
-    def remove_active_poll(self, opencode_session_id: str) -> None:
-        self.sessions_store.remove_active_poll(opencode_session_id)
+    def remove_active_poll(self, opencode_session_id: str, *, stopped: bool = False) -> None:
+        self.sessions_store.remove_active_poll(opencode_session_id, stopped=stopped)
         logger.debug("Removed active poll: session=%s", opencode_session_id)
 
     def update_active_poll_state(

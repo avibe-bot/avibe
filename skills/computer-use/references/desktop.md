@@ -7,11 +7,13 @@ const frame = await computer.desktop.observe();
 await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_id: 1, x: 1200, y: 800 } });
 ```
 
-- **Point.** Look at the display's PNG first; `point` is in its pixels, origin
-  top left. From screen points on the display whose `bounds` contain them:
-  pixel x = (x − bounds.x) × width_px ÷ bounds.width, likewise y. Pointer
-  input moves the real pointer and lands on the first window in `windows`
-  containing the point; bare desktop has none and is refused.
+- **Point.** Look at the display's PNG first; `point` (and `drag` `from`/`to`)
+  are in that display's pixels, origin top left. From screen points on the
+  display whose `bounds` contain them: pixel x = (x − bounds.x) × width_px ÷
+  bounds.width, likewise y. Pointer input moves the real pointer and lands on
+  the first window in `windows` containing the point; bare desktop has none and
+  is refused for clicks, moves, and drag `from` (a drag `to` may land on bare
+  desktop).
 - **Hidden.** Images leave out the menu bar, Avibe's own windows, and browser
   windows showing an Avibe page in any pane (no image at all when nothing else
   is on screen). A left-out window stays in `windows` with an empty `title`
@@ -20,7 +22,11 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
   counts, and an input spends it: observe before every action.
   `effect: "unverifiable"` means sent, not done; observe to check.
 - **Actions.** `click`, `double_click`, `right_click`, and `move` take a
-  `point`. Keys go to the `focus` window, which must still be the observed
+  `point`. `drag` takes two points, each with its own `display_id`:
+  `{ kind: "drag", from: {...}, to: {...} }`, plus optional `button` (`"left"`
+  default, `"right"`, `"middle"`), `steps` (1–200, default 20), and
+  `duration_ms` (0–10000, default 500). Keys go to the `focus` window, which
+  must still be the observed
   one: `{ kind: "key", key: "return" }` (or escape, tab, delete, up, a
   letter), `{ kind: "hotkey", key: "a", modifiers: ["cmd"] }` (1–4 of cmd,
   shift, option, ctrl, fn; not the window tools' `keys`), and
@@ -52,14 +58,12 @@ have been). The CLI exits 1 and, with `--json`, prints no next step:
 - `desktop_target_changed`: decide again from the fresh frame it carries
   (`observation` in JS), or observe again if it has none.
 - `desktop_target_unverified`: malformed action, text too long, point off the
-  image or on bare desktop, or no focused window for keys; fix it and observe
-  again.
+  image or on bare desktop (except a drag `to`), or no focused window for keys;
+  fix it and observe again.
 - `desktop_input_failed`, `desktop_worker_failed`: input may be partly sent;
   observe before anything else.
 - `target_busy` (or `desktop_busy`): another Computer Use call holds the
   desktop; observe once it ends.
-- `desktop_drag_unsupported`: ask the user to drag, or use `win.drag` when both
-  ends are in one window.
 - `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS
   permissions.
 - `desktop_audit_unavailable`: Avibe cannot record the input; stop and tell

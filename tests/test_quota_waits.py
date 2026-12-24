@@ -14,7 +14,7 @@ from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskE
 from core.services.who import Roster
 from storage import harness_delivery, message_deliveries as deliveries, quota_continuations as quota, quota_waits
 from storage.background import SQLiteBackgroundTaskStore, TASK_SCHEDULE_CONSUMED_METADATA_KEY
-from storage.models import agent_runs, state_meta
+from storage.models import agent_runs
 from storage.workbench_sessions_service import get_session
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_inbox_questions import OWNER
@@ -27,12 +27,7 @@ from tests.test_sqlite_admission_reads import _IDENTITY, _fire, _reads, store  #
 from tests.test_who import AT, db, session  # noqa: F401
 
 
-def _enable(conn):
-    conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}', updated_at=AT))
-
-
 def test_wait_beats_generic_run_across_midnight_and_disappears_on_stop(db):
-    _enable(db)
     sid = "ordinary"
     session(db, sid)
     bot = _bot(db, "team", "Team")
@@ -59,10 +54,6 @@ def test_wait_beats_generic_run_across_midnight_and_disappears_on_stop(db):
     _turn(db, bot, outcome=None, at=now)
     assert Roster(db, None, now).detail(bot)["state"] == "running"
     assert "waiting_for_quota" not in get_session(db, bot, authorization_context=OWNER)
-    db.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    assert "waiting_for_quota" not in get_session(db, sid, authorization_context=OWNER)
-    assert Roster(db, None, now).detail(sid)["state"] == "running"
-    _enable(db)
     owner = quota.pending(db, sid)
     assert deliveries.retire_not_written(db, sid, owner["id"], reason="quota_continuation_stopped")
     assert "waiting_for_quota" not in get_session(db, sid, authorization_context=OWNER)
@@ -70,7 +61,6 @@ def test_wait_beats_generic_run_across_midnight_and_disappears_on_stop(db):
 
 
 def test_old_peer_with_only_a_wait_survives_both_who_filters(db):
-    _enable(db)
     session(db, "caller")
     session(db, SID)
     seed_failed_notice(db, session_id=SID, evidence=_evidence())
@@ -82,14 +72,13 @@ def test_old_peer_with_only_a_wait_survives_both_who_filters(db):
     assert roster._live_peer_ids([SID]) == {SID}
     assert [r["id"] for r in roster.dispatch_peers("caller", active_since=cutoff)] == [SID]
     assert roster.detail(SID)["state"] == "waiting_for_quota"
-    db.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+    assert deliveries.retire_not_written(db, SID, quota.pending(db, SID)["id"], reason="quota_continuation_stopped")
     assert not roster._live_peer_ids([SID])
     assert not list(roster.dispatch_peers("caller", active_since=cutoff))
 
 
 @pytest.mark.parametrize("path", ["detail", "live", "window", "peers"])
 def test_who_wait_view_failure_does_not_hide_base_rows(db, path, monkeypatch, caplog):
-    _enable(db)
     session(db, "caller")
     session(db, SID)
     db.exec_driver_sql("INSERT INTO session_delegations VALUES ('caller',?,'m','r','answered',NULL,'now')", (SID,))
@@ -118,8 +107,6 @@ def test_who_wait_view_failure_does_not_hide_base_rows(db, path, monkeypatch, ca
 
 def test_failed_owner_lookup_cannot_reserve_a_second_wait(managers, monkeypatch, caplog):
     gate, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        _enable(conn)
     first, _ = asyncio.run(_activate(gate))
     _cut(gate, first)
     with engine.connect() as conn:
@@ -144,8 +131,6 @@ def test_archive_ends_the_quota_wait_before_a_late_stop(managers):
     from storage.workbench_sessions_service import archive_session, restore_session
 
     manager, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        _enable(conn)
     turn, _ = asyncio.run(_activate(manager))
     _cut(manager, turn)
     with engine.begin() as conn:
@@ -161,8 +146,6 @@ def test_archive_ends_the_quota_wait_before_a_late_stop(managers):
 
 def test_wait_resets_idle_until_stop(managers, monkeypatch):
     gate, _, engine, other, _ = managers
-    with engine.begin() as conn:
-        _enable(conn)
     turn, _ = asyncio.run(_activate(gate))
     _cut(gate, turn)
     now = datetime.now(timezone.utc)
@@ -198,7 +181,6 @@ def test_wait_resets_idle_until_stop(managers, monkeypatch):
 @pytest.mark.parametrize("policy", ["existing", "create_per_run"])
 def test_cron_fence_survives_pid_delivery_and_restart_and_records_due_once(store, policy):
     with store.engine.begin() as conn:
-        _enable(conn)
         session(conn, SID)
     store.upsert_scheduled_task(dict(id="daily", session_id=SID, session_policy=policy, schedule_type="cron",
                                      cron="* * * * *", timezone="UTC", prompt="job", created_at=AT))
@@ -234,7 +216,6 @@ def test_cron_fence_survives_pid_delivery_and_restart_and_records_due_once(store
 @contextmanager
 def _fail_cron_read(store, policy, *, persistent=False, lose_writer=False, occupied=False):
     with store.engine.begin() as conn:
-        _enable(conn)
         session(conn, SID)
     store.upsert_scheduled_task(dict(id="daily", session_id=SID, session_policy=policy, schedule_type="cron",
                                      cron="* * * * *", prompt="private task", created_at=AT))
@@ -327,8 +308,6 @@ def test_cron_blocker_retry_stops_before_an_ambiguous_commit(store, monkeypatch)
 
 
 def test_only_automatic_agent_ticks_take_the_extended_slot(store):
-    with store.engine.begin() as conn:
-        _enable(conn)
     for key, extra in (("agent", {}), ("command", {"shell_command": "true"})):
         store.upsert_scheduled_task(dict(id=key, schedule_type="cron", cron="* * * * *", created_at=AT, **extra))
         assert _fire(store, key, key)
@@ -344,14 +323,9 @@ def test_only_automatic_agent_ticks_take_the_extended_slot(store):
     assert history["count"] == 2
     ticks = history["samples"]
     assert len(ticks) == 2 and ticks[0]["generation"] != ticks[1]["generation"]
-    with store.engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    assert _fire(store, "agent", "off")
 
 
 def test_skips_keep_first_and_last_four_and_total_without_inheriting_definition_history(store):
-    with store.engine.begin() as conn:
-        _enable(conn)
     store.upsert_scheduled_task(dict(id="every", schedule_type="cron", cron="* * * * *", created_at=AT))
     with store.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE run_definitions SET metadata_json=? WHERE id='every'",
@@ -369,13 +343,11 @@ def test_skips_keep_first_and_last_four_and_total_without_inheriting_definition_
     assert [t["due_at"] for t in history["samples"]] == due[:4] + due[-4:]
 
 
-@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("prior", ["task_escalation", "retired", "missing"])
-def test_cron_preserves_original_guard_without_pinning_dead_links(store, enabled, prior):
+def test_cron_preserves_original_guard_without_pinning_dead_links(store, prior):
     store.upsert_scheduled_task(dict(id="daily", schedule_type="cron", cron="* * * * *", created_at=AT))
     assert _fire(store, "daily", "prior")
     with store.engine.begin() as conn:
-        _enable(conn)
         if prior == "task_escalation":
             changes = dict(run_type=prior)
         else:
@@ -387,8 +359,6 @@ def test_cron_preserves_original_guard_without_pinning_dead_links(store, enabled
                 assert deliveries.retire_not_written(conn, SID, delivery_id, reason="quota_continuation_stopped")
             changes = dict(status="running", pid=123, delivery_id=delivery_id)
         conn.execute(agent_runs.update().where(agent_runs.c.id == "prior").values(**changes))
-        if not enabled:
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
     if prior == "missing":
         # Simulate a dangling reference on a separate fixture connection only.
         with closing(sqlite3.connect(store.db_path)) as raw, raw:
@@ -401,7 +371,6 @@ def test_cron_preserves_original_guard_without_pinning_dead_links(store, enabled
 def test_one_shot_does_not_share_the_cron_slot_with_an_older_generation(store):
     store.upsert_scheduled_task(dict(id="once", schedule_type="at", run_at=AT, created_at=AT))
     with store.engine.begin() as conn:
-        _enable(conn)
         marker = {k.removeprefix("expected_"): v for k, v in _IDENTITY.items()}
         marker["job_id"] = "older-job"
         conn.exec_driver_sql("""INSERT INTO agent_runs
@@ -421,8 +390,6 @@ def test_registered_cron_records_submitted_time_not_callback_wall_clock(tmp_path
                           timezone_name="UTC", session_policy="create_per_run")
     requests = TaskExecutionStore()
     service = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}), store=tasks, request_store=requests)
-    with requests._sqlite.engine.begin() as conn:
-        _enable(conn)
     service.reconcile_jobs()
     job = service.scheduler.get_job(task.id)
     first = requests.enqueue_task_run(task.id, task=task, source_kind="scheduler", suppress_scheduler_successor=True)

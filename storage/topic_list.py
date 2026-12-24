@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 
 from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
-from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, reserve_write_lock
+from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock
 from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
@@ -114,15 +114,23 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
     editable = context.has_role("member")
     for payload, row in zip(payloads, rows):
-        payload.update(partner=None, sentence=_sentence(row, context), sorted_at=row["last_active_at"] or row["created_at"],
+        payload.update(partner=payload.get("partner"), sentence=_sentence(row, context), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
-                       capabilities={"can_chat": editable, "can_move": editable, "can_edit": editable})
+                       capabilities={"can_chat": editable and row["visibility"] != "topic",
+                                     "can_move": editable, "can_edit": editable})
     return {p["id"]: p for p in payloads}
 
 
-def _eligible(conn):
+def _visible(context):
     c = agent_sessions.c
-    return (c.status == "active", c.visibility == "foreground", c.id != WORKSPACE_NOTICE_SESSION_ID,
+    if context is not None and access.partner_topic_owner(context):
+        return c.visibility.in_(("foreground", "topic"))
+    return c.visibility == "foreground"
+
+
+def _eligible(conn, context=None):
+    c = agent_sessions.c
+    return (c.status == "active", _visible(context), c.id != WORKSPACE_NOTICE_SESSION_ID,
             sessions._not_bot_session(conn))
 
 
@@ -161,7 +169,7 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     unread_projects = {}
     totals = defaultdict(int)
     for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at)).where(
-        eligible, *_eligible(conn),
+        eligible, *_eligible(conn, context),
     )):
         pid = access.project_id_from_scope_id(scope)
         group = pid or "root"
@@ -219,13 +227,13 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     return {"total": len(keys), "rows": [rows[sid] for sid in page["rows"]], "next": page["next"]}
 
 
-def _live_placement(*, include_archived=False):
+def _live_placement(context=None, *, include_archived=False):
     c = agent_sessions.c
     query = select(c.id, c.scope_id, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at).label("sorted_at"),
                    scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(c.visibility == "foreground", c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
+    ).where(_visible(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
         (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
     ))
     return query if include_archived else query.where(c.status == "active")
@@ -236,7 +244,7 @@ def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answ
         return None
     if is_bot_session_id(sid) and sessions.is_bot_session(conn, sid):
         return None
-    query = _live_placement(include_archived=archived).where(agent_sessions.c.id == sid)
+    query = _live_placement(context, include_archived=archived).where(agent_sessions.c.id == sid)
     if answer:
         query = query.add_columns(*_answer_columns()).outerjoin(messages, messages.c.id == _sentence_query())
     row = conn.execute(query).first()
@@ -262,6 +270,8 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
     if row is None:
         return {}
     fields = {"project_id": row.native_id, "sorted_at": row.sorted_at}
+    if is_partner_topic(sid):
+        fields["partner"] = sessions.get_session(conn, sid, authorization_context=context)["partner"]
     if answer:
         fields["sentence"] = _sentence(row._mapping, context)
     return fields
@@ -311,6 +321,8 @@ def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dic
         raise ListError(400, "invalid_payload")
     old = placement(conn, context, sid)
     if not old:
+        if is_partner_topic(sid) and not access.partner_topic_owner(context):
+            raise ListError(404, "not_found")
         status = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == sid))
         if not status:
             raise ListError(404, "not_found")

@@ -619,6 +619,7 @@ _MEMBER_HTTP_RULES = tuple(
         ("PATCH", r"^/api/models/sources/[^/]+/models/.+$"),
         ("DELETE", r"^/api/models/sources/[^/]+/models/.+$"),
         ("GET", r"^/api/models/agents$"),
+        ("GET", r"^/api/models/bots$"),
         ("GET", r"^/api/models/agents/[^/]+/chains$"),
         ("GET", r"^/api/models/agents/[^/]+/chain$"),
         ("PUT", r"^/api/models/agents/[^/]+/chain$"),

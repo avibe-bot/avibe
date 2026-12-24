@@ -6408,6 +6408,9 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     monkeypatch.setattr(engine_client, "_VIBEY_GEMINI_OUTPUT_IDLE_SECONDS", idle)
     monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
     continuation_policy(max_elapsed_s=0.2, initial_delay_s=0)
+    # Keep the real HTTP idle and request-retry clocks, but don't charge runner
+    # scheduling to the Turn's separate post-cut continuation window.
+    monkeypatch.setattr("modules.agents.vibey.agent.time", SimpleNamespace(monotonic=lambda: 0.0))
     source = _source("src_gemini01", "Gemini", vendor="gemini", protocol="openai_chat")
     source.base_url = "https://example.invalid/v1"
     service = _vibey_service(tmp_path, [source])
