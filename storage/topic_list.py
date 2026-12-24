@@ -112,8 +112,8 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
         agent_sessions.c.id.in_(ids)
     )).mappings().all()
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
-    editable = context.has_role("member")
     for payload, row in zip(payloads, rows):
+        editable = access.partner_topic_owner(context) if is_partner_topic(row["id"]) else context.has_role("member")
         payload.update(partner=payload.get("partner"), sentence=_sentence(row, context), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable,
@@ -121,16 +121,9 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     return {p["id"]: p for p in payloads}
 
 
-def _visible(context):
-    c = agent_sessions.c
-    if context is not None and access.partner_topic_owner(context):
-        return c.visibility.in_(("foreground", "topic"))
-    return c.visibility == "foreground"
-
-
 def _eligible(conn, context=None):
     c = agent_sessions.c
-    return (c.status == "active", _visible(context), c.id != WORKSPACE_NOTICE_SESSION_ID,
+    return (c.status == "active", access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID,
             sessions._not_bot_session(conn))
 
 
@@ -196,7 +189,7 @@ def _live_placement(context=None, *, include_archived=False):
                    scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(_visible(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
+    ).where(access.history_visibility(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
         (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
     ))
     return query if include_archived else query.where(c.status == "active")
@@ -282,10 +275,10 @@ def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dic
     pid = payload["project_id"]
     if pid is not None and (not isinstance(pid, str) or not pid.strip()):
         raise ListError(400, "invalid_payload")
+    if is_partner_topic(sid) and not access.partner_topic_owner(context):
+        raise ListError(404, "not_found")
     old = placement(conn, context, sid)
     if not old:
-        if is_partner_topic(sid) and not access.partner_topic_owner(context):
-            raise ListError(404, "not_found")
         status = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == sid))
         if not status:
             raise ListError(404, "not_found")
