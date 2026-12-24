@@ -8,13 +8,13 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, text, update
+from sqlalchemy import literal_column, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_deliveries as store
 from storage.optional_step import StepFailed, optional_step
-from storage.models import messages, state_meta
+from storage.models import MESSAGE_TURN_ID_SQL, messages, state_meta
 
 Row = dict[str, Any]
 logger = logging.getLogger(__name__)
@@ -114,7 +114,12 @@ def stage(conn: Connection, row: Row) -> Row | None:
 def _progress(conn: Connection, turn: Row, cut: Row) -> bool:
     return bool(cut.get("reply") or cut.get("tool_calls") or cut.get("tool_results")
                 or cut.get("model_output_possible") or cut.get("stream_started")
-                or store.turn_has_native_output(conn, turn["id"]))
+                or store.turn_has_native_output(conn, turn["id"])
+                # A mirrored partial answer need not be part of native context.
+                or conn.scalar(select(messages.c.id).where(
+                    literal_column(MESSAGE_TURN_ID_SQL) == turn["id"], messages.c.author == "agent",
+                    messages.c.type.in_(("output", "result", "interim", "assistant")), messages.c.content_text != "",
+                ).limit(1)))
 
 
 def trial_order(conn: Connection, sid: str) -> str | None:
@@ -230,8 +235,9 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     if quiet:
         if conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic")).rowcount != 1:
             raise RuntimeError("missing diagnostic")
-    elif staged and not first and not trial and _agent_dispatch(conn, turn, inputs):
-        # The caller gets its own Run notice. Keep the Session's existing line.
+    elif (staged and not first and not trial and _automatic_dispatch(conn, turn, inputs)
+          and not _progress(conn, turn, cut)):
+        # An empty automatic join leaves the existing line in place.
         if conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "notify")
                         .values(type="quota_diagnostic")).rowcount != 1:
             raise RuntimeError("missing dispatch notice")
@@ -250,14 +256,14 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     return result
 
 
-def _agent_dispatch(conn: Connection, turn: Row, inputs: list[Row]) -> bool:
+def _automatic_dispatch(conn: Connection, turn: Row, inputs: list[Row]) -> bool:
     # The Run has already moved to the wait. Check the initiating input, not
     # the mere presence of a Run (which could be steering a person's Turn).
     if len(inputs) != 1 or inputs[0]["id"] != turn["initial_delivery_id"]:
         return False
     origin = store.scheduled_delivery_provenance(store.execution_delivery_payload(conn, inputs[0]))
     spec = origin["platform_specific"] if origin else {}
-    return (spec.get("task_trigger_kind") == "agent_run" and spec.get("source_kind") == "agent"
+    return (spec.get("task_trigger_kind") == "agent_run" and spec.get("source_kind") in {"agent", "callback", "hook"}
             and not store.turn_has_unresolved_steer(conn, turn["id"]))
 
 
@@ -375,7 +381,7 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
                     # Only reuse a line for its own live request. After Stop
                     # even a suppressed Project Task needs its own silent line.
                     receipt = _read(conn, sid)
-                    if _same_wait(receipt, initial, owner):
+                    if _same_wait(receipt, initial, owner) and not _progress(conn, turn, {}):
                         ids = [receipt["anchor"]]
                     else:
                         staged = _held_notice(conn, turn, existing_episode=bool(receipt))

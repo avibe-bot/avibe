@@ -10,7 +10,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
 
-from core import web_push_notifications as push
+from core import message_mirror, web_push_notifications as push
 from core.handlers.message_handler import MessageHandler
 from core.internal_server import _build_session_context, create_app
 from core.message_output import terminal_turn_output
@@ -86,6 +86,10 @@ class _Queue:
             run = self.runs.enqueue_hook_send(session_id=self.sid, session_key="", session_policy="existing",
                                               run_type="watch", definition_id="w1", source_kind="watch", prompt=prompt,
                                               metadata={**meta, "watch_hook_outcome": "event"})
+        elif kind in {"callback", "hook", "cli"}:
+            run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
+                                              agent_backend="vibey", source_kind=kind, callback_active=False,
+                                              source_actor=f"child-{len(self.turns)}:terminal:succeeded" if kind == "callback" else None)
         else:
             run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
                                               agent_backend="vibey", source_kind="agent", source_actor=CALLER,
@@ -96,9 +100,11 @@ class _Queue:
         await self.service._execute_claimed_request(claimed)
         return run.id
 
-    async def cut(self, kind):
+    async def cut(self, kind, *, output=None):
         context = await asyncio.wait_for(self.started.get(), 3)
         assert self.turns[-1][1] == kind
+        if output:
+            message_mirror.persist_agent_message(context, "output", output, metadata={"turn_id": self.turns[-1][0]})
         await _fail(self.gate, context, 1)
         self.waiting(context.platform_specific["turn_token"])
 
@@ -172,6 +178,39 @@ async def test_cut_during_wait_reuses_the_one_actionable_notice(queue, kind):
     await queue.cut(kind)
     assert queue.runs.get_run(rid)["wait_state"] == "waiting_for_quota"
     assert queue.told() == ([f"quota-waiting:{rid}"] if kind == "agent_run" else [])
+
+
+@pytest.mark.asyncio
+async def test_ten_callbacks_in_one_bot_outage_share_one_line_and_each_get_one_answer(episode, monkeypatch):
+    q = _Queue(*episode, "ses_main")
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
+    await q.person()
+    ids = []
+    for n in range(10):
+        ids.append(await q.fire("callback", f"Child {n} finished"))
+        await q.cut("agent_run")
+    assert len(set(ids)) == 10 and len(q.asks) == 1
+    assert all(q.runs.get_run(rid)["wait_state"] == "waiting_for_quota" for rid in ids)
+    await q.recover()
+    await q.reply("quota_continuation", "All ten done")
+    assert [text for kind, text in q.chat() if kind == "result"] == ["All ten done"]
+    for rid in ids:
+        run = q.runs.get_run(rid)
+        assert (run["status"], run["result_text"]) == ("succeeded", "All ten done")
+    q.queued()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,output", [("hook", None), ("cli", None), *[
+    (source, "Half an answer") for source in ("callback", "hook", "agent_run", "watch")]])
+async def test_only_empty_automatic_joins_reuse_the_line(queue, source, output):
+    await queue.person()
+    await queue.fire(source, "Check the build")
+    queue.notices = 1 if not output and source == "hook" else 2
+    await queue.cut("watch" if source == "watch" else "agent_run", output=output)
+    if output:
+        assert queue.chat()[-2:] == [("output", output), ("notify", WAIT)]
+    assert sum(text == WAIT for _, text in queue.chat()) == 1
 
 
 @pytest_asyncio.fixture
