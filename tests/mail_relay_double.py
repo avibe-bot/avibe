@@ -140,6 +140,8 @@ class Connection:
 
 class RelayDouble:
     pull_cap = 64
+    poll_after_seconds = 30
+
     def __init__(self, monkeypatch):
         self.now = NOW
         self.devices = {}
@@ -331,7 +333,7 @@ class RelayDouble:
                 row.next = self.now + timedelta(seconds=row.delay)
                 row.delay = min(21600, row.delay * 2)
                 letters.append(item)
-            return 200, dict(letters=letters, poll_after_seconds=30)
+            return 200, dict(letters=letters, poll_after_seconds=self.poll_after_seconds)
         assert action in ("ack", "refuse") and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:

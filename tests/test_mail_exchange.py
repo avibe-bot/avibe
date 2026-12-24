@@ -863,10 +863,11 @@ def test_submission_can_run_between_two_opens(homes):
     assert homes.pipes.calls["open"] == 2
 
 
-@pytest.mark.parametrize("remote,period", [(False, 30), (True, 300)])
-def test_poll_clock_and_remote_access_stop(homes, monkeypatch, remote, period):
+@pytest.mark.parametrize("remote,advertised,period", [(False, 300, 30), (True, 30, 30), (True, 300, 300)])
+def test_poll_clock_and_remote_access_stop(homes, remote, advertised, period):
     from vibe import remote_access
 
+    homes.relay.poll_after_seconds = advertised
     path = remote_access._connector_requested_path()
     if remote:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -887,6 +888,7 @@ def test_poll_clock_and_remote_access_stop(homes, monkeypatch, remote, period):
 
 def test_remote_poll_drains_pages_without_another_ring(homes, monkeypatch):
     monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    homes.relay.poll_after_seconds = 300
     homes.relay.pull_cap = 1
     homes.start()
     for _ in range(3):
@@ -906,6 +908,7 @@ def test_late_worker_samples_are_not_resume_events(homes, monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.setattr(mail_exchange, "connector_requested", lambda: True)
+    homes.relay.poll_after_seconds = 300
     monkeypatch.setattr(mail_exchange_work, "time", SimpleNamespace(monotonic=lambda: homes.elapsed))
     monkeypatch.setattr(mail_exchange_work, "_links", lambda: None)
     work = ExchangeWork(homes.use("One").engine, None)
@@ -915,6 +918,10 @@ def test_late_worker_samples_are_not_resume_events(homes, monkeypatch):
         homes.relay.advance(9)
         work._tick()
     assert homes.relay.calls["pull"] == 1
+    homes.elapsed += 30  # Both clocks run during a container pause.
+    homes.relay.advance(30)
+    work._tick()
+    assert homes.relay.calls["pull"] == 2
 
 
 def test_link_return_ignores_loopback_and_link_local(monkeypatch):
@@ -987,13 +994,64 @@ def test_sleep_and_link_return_prompt_poll_without_resetting_pauses(homes, monke
     service = work.service
     until = mail_exchange._now() + 900
     service._pause(State.REBIND)
-    service.delays["pull", ""] = until, 4
+    service.delays["pull", ""] = mail_exchange._Delay(until, 4)
+    service.delays["notes", ""] = mail_exchange._Delay(until, 1, network=True)
     service.limits["notes"] = until
     homes.elapsed += 10
     service.tick(wake=True)
     assert (service.retry_at, service.failures, service.state) == (until, 1, State.REBIND)
-    assert service.delays["pull", ""] == (until, 4) and service.limits["notes"] == until
+    assert ("notes", "") in service.delays
+    links = frozenset({"b"})
+    work._tick()
+    assert (service.retry_at, service.failures, service.state) == (until, 1, State.REBIND)
+    assert service.delays == {("pull", ""): mail_exchange._Delay(until, 4)} and service.limits["notes"] == until
     assert homes.relay.calls["pull"] == 3
+
+
+def test_resume_before_wifi_waits_for_news_then_link_return_polls_immediately(homes, monkeypatch):
+    from unittest.mock import Mock
+
+    links = frozenset({"a"})
+    monkeypatch.setattr(mail_exchange_work, "_links", lambda: links)
+    work = ExchangeWork(homes.use("One").engine, Mock())
+    work._tick()
+    server = homes.relay
+    order = []
+    server.after.update(self=lambda: order.append("news"), pull=lambda: order.append("pull"))
+    monkeypatch.setattr(PeerMailStore, "expire_holds", lambda store: order.append("expiry"))
+    links = frozenset()
+    homes.elapsed += 3601
+    server.advance(3601)
+    server.losses["self"] = "before"
+    work._tick()
+    assert not order and work.service.retry_at > mail_exchange._now()
+    work.wake()  # A ring cannot lift even a network-only pause.
+    work._tick()
+    assert not order and server.calls["self"] == 2
+    links = frozenset({"a"})
+    homes.elapsed += 2
+    server.advance(2)
+    work._tick()
+    assert order == ["news", "pull", "expiry"]
+    work._tick()
+    assert server.calls["pull"] == 2 and work.service.state == State.READY
+
+
+def test_expiry_cannot_shadow_absent_or_pass_a_submit_yield(homes, monkeypatch):
+    from unittest.mock import Mock
+
+    expired = Mock(side_effect=mail_exchange._Pause(State.RETRY))
+    monkeypatch.setattr(mail_exchange._Round, "expire", expired)
+    homes.relay.override["get"] = 404, b"not deployed"
+    assert homes.tick("One") == State.ABSENT
+    expired.assert_called_once()
+    homes.relay.override.clear()
+    assert homes.tick("One", restart=True) == State.ABSENT
+    assert homes.relay.calls["get"] == 1
+    expired.reset_mock()
+    homes.use("Two").submitting.set()
+    assert homes.tick("Two") == State.READY
+    expired.assert_not_called()
 
 
 def test_resume_reconciles_and_collects_before_expiry(homes, monkeypatch):
@@ -1228,6 +1286,10 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
     server.advance(86401)
     server.losses["get"] = "before"
     assert homes.tick("One", restart=True) == State.RETRY
+    assert homes.outcome("One", pending.letter_id) == Outcome.WAITING
+    server.advance(30)
+    server.losses["get"] = "before"
+    assert homes.tick("One") == State.RETRY
     service = homes.use("One")
     assert homes.outcome("One", pending.letter_id) == Outcome.NOT_CONFIRMED
     with service.engine.connect() as conn:

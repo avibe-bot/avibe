@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import socket
-import sys
 import time
 from ipaddress import ip_address
 from typing import TYPE_CHECKING
@@ -69,7 +68,7 @@ class ExchangeWork:
         self.stopped = False
         self._hint = self._handled = None
         self._due = 0.0
-        self._resume_pending = False
+        self._resume_pending = self._links_pending = False
         self._last_idle = 0.0
         self._sample: tuple[float, float] | None = None
         self._links: frozenset | None = None
@@ -90,17 +89,15 @@ class ExchangeWork:
         resumed = False
         if previous:
             gap = elapsed - previous[0]
-            resumed = gap - (now - previous[1]) > .5
-            # On platforms where both clocks advance, only a long absence
-            # of samples counts. A late worker is not a reason to poll.
-            if sys.platform != "darwin" and not sys.platform.startswith("linux"):
-                resumed |= elapsed - self._last_idle >= 30
+            # A suspended VM or container may advance both clocks. Ignore
+            # ordinary worker jitter in that case.
+            resumed = gap - (now - previous[1]) > .5 or elapsed - self._last_idle >= 30
         self._last_idle = elapsed
         links = _links()
         if links is not None:
-            resumed |= self._links is not None and bool(links - self._links)
+            self._links_pending |= self._links is not None and bool(links - self._links)
             self._links = links
-        return resumed
+        return resumed or self._links_pending
 
     def scan(self, *, limit, occupied, cursor):
         if self.stopped or occupied:
@@ -135,14 +132,14 @@ class ExchangeWork:
             return None
         if not wake and elapsed < self._due:
             return min(_SAMPLE, self._due - elapsed)
-        delay = self.service.tick(wake=wake)
+        delay = self.service.tick(wake=wake, links_back=self._links_pending)
         # Time spent doing work is not an idle gap. Keep the clock sample
         # across the tick, though: the machine can sleep during a pull too.
         self._last_idle = suspend_elapsed()
         if self.service.lane_busy:
             self._due = 0
             return delay
-        self._resume_pending = False
+        self._resume_pending = self._links_pending = False
         self._handled = hint
         if self.service.state == State.OFF:
             self.service = self._sample = self._links = None

@@ -74,6 +74,13 @@ async def _until(condition):
     await asyncio.wait_for(wait(), 3)
 
 
+def _refresh(ring, now):
+    ring._refresh(now)
+    if ring._fetcher:
+        ring._fetcher.join(3)
+        assert not ring._fetcher.is_alive()
+
+
 @pytest.fixture
 def fallback(monkeypatch):
     from vibe import ui_device_channel_routes
@@ -149,7 +156,7 @@ async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatc
     _, calls = paired
     ring = mail_ring.MailRing()
     monkeypatch.setattr(ui_server.app, "mail_ring", ring)
-    ring._refresh(connection_settings.suspend_elapsed())
+    _refresh(ring, connection_settings.suspend_elapsed())
     valid = _token(signer)
     assert ring._keys.accepts(_scope(valid))
     receive = Mock(side_effect=AssertionError)
@@ -217,38 +224,82 @@ def test_mixed_signing_key_set_preserves_rs256_without_ambiguous_or_private_entr
     monkeypatch.setattr(mail_relay, "sign_in_keys", lambda *args: [other, *real(*args)])
     ring = mail_ring.MailRing()
     now = connection_settings.suspend_elapsed()
-    ring._refresh(now)
+    _refresh(ring, now)
     assert ring._keys.accepts(_scope(_token(signer)))
     assert set(ring._keys.public) == {"a"}
     other["kid"] = "a"
-    ring._refresh(now + 21_600)
+    _refresh(ring, now + 21_600)
     assert ring._keys is None
     other.update(kid="other", d="private-part")
-    ring._refresh(now + 21_601)
+    # Retry after the first failure has waited for its timer.
+    _refresh(ring, now + 21_630)
     assert ring._keys is None
+
+
+def test_key_refresh_retry_keeps_only_unexpired_keys(paired, monkeypatch):
+    ring = mail_ring.MailRing()
+    now = connection_settings.suspend_elapsed()
+    _refresh(ring, now)
+    first = ring._keys
+    missing = Mock(return_value=[])
+    monkeypatch.setattr(mail_relay, "sign_in_keys", missing)
+    for i, offset in enumerate([0, 30, 90, 210, 510, 810]):
+        _refresh(ring, now + 18_000 + offset - 1)
+        assert missing.call_count == i
+        _refresh(ring, now + 18_000 + offset)
+        assert missing.call_count == i + 1 and ring._keys is first
+    _refresh(ring, now + 21_600)
+    assert ring._keys is None
+
+
+@pytest.mark.asyncio
+async def test_admitted_wake_survives_refresh_of_same_pairing(paired, signer, monkeypatch):
+    now = 0
+    monkeypatch.setattr(connection_settings, "suspend_elapsed", lambda: now)
+    wakes = Mock()
+    monkeypatch.setattr(internal_client, "wake_mail_exchange", wakes)
+    ring = mail_ring.MailRing()
+    ring.start()
+    try:
+        await _until(lambda: ring._keys)
+        first = ring._keys
+        now = 17_998
+        assert await ring.accept(_scope(_token(signer)))
+        await _until(lambda: wakes.call_count == 1)
+        now = 17_999
+        assert await ring.accept(_scope(_token(signer)))
+        now = 18_000
+        _refresh(ring, now)
+        assert ring._keys is not first and ring._current(first)
+        now = 18_003
+        ring._event.set()
+        await _until(lambda: wakes.call_count == 2)
+    finally:
+        ring.stop()
+        await _until(lambda: not ring._thread.is_alive())
 
 
 def test_key_timer_pairing_change_and_off_cost(paired, monkeypatch):
     homes, calls = paired
     ring = mail_ring.MailRing()
     now = connection_settings.suspend_elapsed()
-    ring._refresh(now)
-    ring._refresh(now + 21_599)
+    _refresh(ring, now)
+    _refresh(ring, now + 17_999)
     assert len(calls) == 1
-    ring._refresh(now + 21_600)
+    _refresh(ring, now + 18_000)
     assert len(calls) == 2
     keys = ring._keys
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_secret = "new-test-pairing"
     config.save()
     assert not ring._current(keys)
-    ring._refresh(now + 21_601)
+    _refresh(ring, now + 21_601)
     assert ring._keys.binding != keys.binding and len(calls) == 3
     homes.switch_off("One")
     state = homes.root / "One" / "state"
     files = set(state.iterdir())
     monkeypatch.setattr(V2Config, "load", Mock(side_effect=AssertionError))
-    ring._refresh(now + 21_602)
+    _refresh(ring, now + 21_602)
     assert ring._keys is None and len(calls) == 3
     V2Config.load.assert_not_called()
     assert set(state.iterdir()) == files and not (state / "mail-key.json").exists()

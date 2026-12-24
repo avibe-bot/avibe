@@ -125,6 +125,10 @@ class MailRing:
         self._event = threading.Event()
         self._closed = False
         self._transport = None
+        self._fetcher: threading.Thread | None = None
+        self._binding: MailScope | None = None
+        self._fetch_at = 0.0
+        self._retry = 30
         self._thread = threading.Thread(target=self._run, daemon=True, name="mail-ring")
 
     def start(self) -> None:
@@ -147,13 +151,13 @@ class MailRing:
         if keys is None or not keys.accepts(scope):
             return False
         with self._lock:
-            if self._closed or self._keys is not keys:
+            if self._closed or not self._keys or self._keys.binding != keys.binding:
                 return False
             if not self._pending:
                 self._pending = keys, Future(), time.monotonic() + 1
                 self._event.set()
             current, result, deadline = self._pending
-        if current is not keys:
+        if current.binding != keys.binding:
             return False
         try:
             return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(result)), deadline - time.monotonic())
@@ -162,7 +166,8 @@ class MailRing:
 
     def _current(self, keys: _Keys) -> bool:
         try:
-            return keys is self._keys and keys.binding == _binding() and not self._closed
+            current = self._keys
+            return bool(current and keys.binding == current.binding == _binding() and not self._closed)
         except Exception:
             return False
 
@@ -170,20 +175,43 @@ class MailRing:
         # Only the timer calls this method, even after a miss or a new kid.
         try:
             binding = _binding()
-            keys = self._keys
-            if binding and keys and keys.binding == binding and now < keys.until:
+        except Exception:
+            binding = None
+        with self._lock:
+            if self._closed:
                 return
-            self._keys = None
-            if not binding or self._closed:
+            if self._binding != binding:
+                self._binding = binding
+                self._fetch_at = 0
+                self._retry = 30
+                self._keys = None
+            if self._keys and now >= self._keys.until:
+                self._keys = None
+            if not binding or now < self._fetch_at or self._transport is not None:
                 return
-            import jwt
-            from core.mail_relay import RelayStop, sign_in_keys
+        from core.mail_relay import RelayStop
 
-            with self._lock:
-                if self._closed:
-                    return
-                self._transport = RelayStop()
-            entries = sign_in_keys(binding.backend_origin, self._transport, lambda: not self._closed and binding == _binding())
+        # Keep serving the previous set during a slow refresh. Only one
+        # bounded key request can be in flight, independent of wake IPC.
+        stop = RelayStop()
+        with self._lock:
+            if self._closed:
+                return
+            self._transport = stop
+        self._fetcher = threading.Thread(target=self._fetch, args=(binding, now, stop), daemon=True, name="mail-ring-keys")
+        try:
+            self._fetcher.start()
+        except RuntimeError:
+            self._transport = None
+
+    def _fetch(self, binding: MailScope, now: float, stop) -> None:
+        from core.mail_relay import sign_in_keys
+
+        replacement = None
+        try:
+            import jwt
+
+            entries = sign_in_keys(binding.backend_origin, stop, lambda: not self._closed and binding == _binding())
             public = {}
             seen = set()
             for jwk in entries:
@@ -199,13 +227,20 @@ class MailRing:
                     continue
                 public[kid] = jwt.PyJWK.from_dict(jwk, algorithm="RS256").key
             if public and binding == _binding():
-                with self._lock:
-                    if not self._closed:
-                        self._keys = _Keys(binding, public, now + _REFRESH)
+                replacement = _Keys(binding, public, now + _REFRESH)
         except Exception:
-            self._keys = None
+            pass  # Retry on the timer, never on a request.
         finally:
-            self._transport = None
+            with self._lock:
+                self._transport = None
+                if not self._closed and binding == self._binding:
+                    if replacement:
+                        self._keys = replacement
+                        self._fetch_at = replacement.until - 3600
+                        self._retry = 30
+                    else:
+                        self._fetch_at = now + self._retry
+                        self._retry = min(300, 2 * self._retry) if self._retry < 120 else 300
 
     def _run(self) -> None:
         from vibe.connection_settings import suspend_elapsed
@@ -229,7 +264,7 @@ class MailRing:
                 result.set_result(admitted)
                 if admitted:
                     trailing = keys
-            if trailing and now >= wake_at:
+            if trailing and suspend_elapsed() >= wake_at:
                 from vibe.internal_client import wake_mail_exchange
 
                 if (admitted or self._current(trailing)) and not self._closed:
