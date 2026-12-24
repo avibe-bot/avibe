@@ -406,10 +406,9 @@ HTTP status its error handling keys on.
   same-Source, thread-free full request if the Hub reports a full first-byte
   cut on that single hop. Even a ping disqualifies this exception. The first
   request may still be billed; no token counts are inferred from silence.
-  Before sending, commit the discarded attempt and reserve the replay in the
-  Turn's start receipt together. A restart before a new response commits
-  takes the ordinary restart notice, not another send. A second cut ends as
-  `stalled`; the full replacement cannot fail over or request another retry.
+  The discarded send is audited as for other thread failures. A second
+  cut ends as `stalled`; the full replacement cannot fail over or request
+  another retry. A service restart keeps its own bounded resume policy.
 
 ### Residuals
 

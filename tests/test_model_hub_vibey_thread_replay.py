@@ -119,7 +119,7 @@ async def test_silent_thread_gets_at_most_one_plain_send_in_the_turn(tmp_path, m
     parent = SUCCESS.replace('"usage":{"input_tokens":1}', '"id":"msg_parent","usage":{"input_tokens":23000}')
     handles = [LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS), (parent.encode(),))] if prior else []
     handles.append(InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT)))
-    if replacement in ('answer', 'continue'):
+    if replacement in ('answer', 'continue', 'write_failed'):
         handles.append(LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS), (SUCCESS.encode(),)))
     elif replacement == 'silent':
         handles.append(InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT)))
@@ -162,26 +162,27 @@ async def test_silent_thread_gets_at_most_one_plain_send_in_the_turn(tmp_path, m
         events = await run(agent)
         sends = svc.adapter.requests[prior:]
         assert sends[0]['thread']['type'] == ('continue' if prior else 'create')
-        assert len(sends) == (1 if replacement in ('write_failed', 'after_byte') else 2)
+        assert len(sends) == (1 if replacement == 'after_byte' else 2)
         assert {event.turn_id for event in events} == {'input'}
         if len(sends) == 2:
             assert 'thread' not in sends[1] and len(sends[1]['messages']) == (3 if prior else 1)
             assert sends[1].plain_thread_recovery
+        if len(sends) == 2 and replacement != 'write_failed':
             audit = store.attempts[0][2]
-            assert audit['error'] == 'thread_first_byte_cut' and audit['reserve_thread_replay'] is True
+            assert audit['error'] == 'thread_first_byte_cut'
             assert 'usage' not in audit and audit['cache']['thread_attempts'][0]['body_bytes'] > 0
         responses = [r for r in store.rows['session'] if r.kind == 'response'][prior:]
-        if replacement in ('answer', 'continue'):
+        if replacement in ('answer', 'continue', 'write_failed'):
             assert len(responses) == 1 and events[-1].cause is None
             assert responses[0].message.usage.input_tokens == 1
             [full] = responses[0].payload['cache']['thread_attempts']
             assert full['mode'] == 'full' and full['body_bytes'] > 0 and full['ordinary_baseline_bytes'] == 0
-            assert len(store.attempts) == 1
+            assert len(store.attempts) == (0 if replacement == 'write_failed' else 1)
         else:
             assert not responses
             cause = events[-1].cause
             assert not (cause.retryable or cause.continuable or cause.pending_input_retry)
-            if replacement in ('silent', 'write_failed'):
+            if replacement == 'silent':
                 assert cause.kind == 'stalled'
             elif replacement == 'after_byte':
                 assert cause.kind == 'server'

@@ -745,12 +745,6 @@ class SQLiteTranscriptStore:
 
         def work(conn: Connection) -> str:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
-            if kind == "attempt" and data.get("reserve_thread_replay") is True:
-                response = last_response(conn, session_id)
-                if not turn_id or not delivery_store.reserve_thread_replay(
-                    conn, turn_id, response.context_seq if response else None,
-                ):
-                    raise TranscriptError("Thread replay could not be reserved")
             row = agent_events_service.append(
                 conn,
                 scope_id=origin.scope_id,

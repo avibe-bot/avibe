@@ -362,24 +362,6 @@ def test_restart_reruns_a_cut_vibey_turn_in_place_without_a_notice(isolated_stat
     assert [row["text"] for row in users] == ["完成剩余工作，不要重复提交"]
 
 
-@pytest.mark.parametrize('answered', [False, True])
-def test_restart_cannot_repeat_a_reserved_thread_silence_replay(isolated_state, tmp_path, answered):
-    from core.restart_resume import restart_resume_plan
-    from storage.agent_transcript import SQLiteTranscriptStore
-
-    cut = _accepted_turn(tmp_path, backend='vibey')
-    store = SQLiteTranscriptStore(cut.engine)
-    asyncio.run(store.append_audit(cut.session_id, 'attempt', {'version': 1, 'error': 'thread_first_byte_cut',
-                                                              'reserve_thread_replay': True},
-                                   turn_id=cut.turn_id))
-    if answered:
-        from tests.agent_core.fakes import assistant
-        asyncio.run(store.append_response(cut.session_id, assistant('done'), final=True, turn_id=cut.turn_id))
-    with cut.engine.connect() as conn:
-        turn = message_deliveries.get_turn(conn, cut.turn_id)
-        assert restart_resume_plan(conn, turn) == ('rerun' if answered else 'unavailable')
-
-
 def _switch_off_vibey(engine, session_id, _turn_id):
     with engine.begin() as conn:
         conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(agent_backend="claude"))

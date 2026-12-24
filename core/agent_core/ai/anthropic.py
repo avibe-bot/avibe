@@ -1264,7 +1264,6 @@ class AnthropicAdapter(ProviderAdapter):
                 if failed is not None:
                     attempt.record["failure"] = failed
                     replacement = True
-                    settled = False
                     if (
                         observation.settle_discard
                         and observation.attempts
@@ -1282,12 +1281,8 @@ class AnthropicAdapter(ProviderAdapter):
                                 else "unknown"
                             )
                         # Settle before handing the replay to HTTPX: Stop during the replacement cannot erase this send.
-                        settled = await observation.settle_discard(attempt.record)
-                        if settled or failed != FIRST_BYTE_CUT.reason:
-                            observation.attempts.pop()
-                    if failed == FIRST_BYTE_CUT.reason and not settled:
-                        yield ProviderError("stalled", failed, False, silence_exhausted=True)
-                        return
+                        await observation.settle_discard(attempt.record)
+                        observation.attempts.pop()
                     assembler = new_assembler()
                     assembler.hosted_render_omitted = prepared.hosted_render_omitted
                     response_usage = None
