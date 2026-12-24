@@ -2308,6 +2308,13 @@ class SessionHandler(BaseHandler):
             )
         receiver_task = self.receiver_tasks.pop(composite_key, None)
         client = self.claude_sessions.pop(composite_key, None)
+        if client is not None:
+            # The receiver no longer owns the activation. Retire its write fence
+            # here, before either disconnect or a successor can run.
+            setattr(client, "_vibe_runtime_activation_retired", True)
+            retire = getattr(client, "_vibe_retire_steering", None)
+            if callable(retire):
+                retire()
         if client is not None and retire_model_hub_scope:
             self._retire_model_hub_process_scope(composite_key)
         cleanup_from_receiver = receiver_task is not None and receiver_task is current_receiver_task
@@ -3021,6 +3028,7 @@ class SessionHandler(BaseHandler):
             await self.cleanup_session(
                 composite_key,
                 current_receiver_task=asyncio.current_task(),
+                expected_client=client,
                 reason="concurrent_read",
             )
 
@@ -3038,6 +3046,7 @@ class SessionHandler(BaseHandler):
             await self.cleanup_session(
                 composite_key,
                 current_receiver_task=asyncio.current_task(),
+                expected_client=client,
                 reason="connection_broken",
             )
 
