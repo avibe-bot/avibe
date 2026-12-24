@@ -24,7 +24,7 @@ _DEADLINE = 20
 _PULL_DEADLINE = 100
 _CONNECTING = threading.BoundedSemaphore(1)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-Refusal = Literal["no_such_bot", "unreadable", "unverified_sender"]
+Refusal = Literal["refused", "unreadable"]
 
 
 class Failure(str, Enum):
@@ -87,6 +87,14 @@ class Receipt:
     id: str
     lease_token: str
     reason: Refusal | None
+    receipt: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class Returned:
+    id: str
+    letter_id: str
+    receipt: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -230,6 +238,8 @@ def _connect(origin: str, deadline: float, handoff: Future) -> None:
     # Bound even a stuck resolver to one worker. It never receives the device
     # secret, a request, or a callback that could dispatch after cancellation.
     try:
+        if handoff.cancelled():
+            return
         conn, host = _dial(origin, deadline, handoff)
     except Exception:
         conn = None
@@ -266,7 +276,7 @@ def _dial(origin: str, deadline: float, handoff: Future):
 
 
 def _connection(origin: str, deadline: float, stop: RelayStop):
-    if not _CONNECTING.acquire(blocking=False):
+    if stop.is_set() or not _CONNECTING.acquire(blocking=False):
         raise RelayError(Failure.NETWORK)
     handoff = Future()
     stop.on_stop(handoff.cancel)
@@ -384,7 +394,9 @@ class Relay:
                 with conn.getresponse() as response:
                     status = response.status
                     try:
-                        obj = _read(response, PULL_BYTES if action == "pull" else 16_384, deadline)
+                        # NOTES carries up to two full, independently capped batches.
+                        limit = {"pull": PULL_BYTES, "notes": 32_768}.get(action, 16_384)
+                        obj = _read(response, limit, deadline)
                     except (RelayError, OSError, http.client.HTTPException):
                         if status == 404:
                             raise RelayError(Failure.ABSENT) from None
@@ -457,6 +469,8 @@ class Relay:
             item = dict(id=row.id, lease_token=row.lease_token)
             if refuse:
                 item["reason"] = row.reason
+            else:
+                item["receipt"] = row.receipt
             rows.append(item)
         status, obj = self._call("refuse" if refuse else "ack", dict(key_id=key_id, rows=rows))
         _exact(obj, "results")
@@ -472,16 +486,22 @@ class Relay:
         _require((status == 409) == (len(stale) == len(rows)))
         return stale
 
-    def notes(self, kept: list[str]) -> list[Note]:
+    def notes(self, kept: list[str]) -> list[Note | Returned]:
         _, obj = self._call("notes", {"kept": kept})
-        _exact(obj, "notes")
-        notes = []
+        _exact(obj, "notes", "receipts")
+        notes: list[Note | Returned] = []
         seen = set(kept)
+        for item in _batch(obj, "receipts"):
+            _exact(item, "id", "letter_id", "receipt")
+            row_id = _uuid(item["id"])
+            _require(row_id not in seen and isinstance(item["receipt"], str))
+            seen.add(row_id)
+            notes.append(Returned(row_id, _uuid(item["letter_id"]), item["receipt"]))
         for item in _batch(obj, "notes"):
             _exact(item, "id", "letter_id", "reason")
             row_id = _uuid(item["id"])
-            _require(row_id not in seen and item["reason"] in (
-                "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"))
+            # Collection can include pre-upgrade notes alongside current refusals.
+            _require(row_id not in seen and isinstance(item["reason"], str) and item["reason"] in mail.RELAY_NOTES)
             seen.add(row_id)
             notes.append(Note(row_id, _uuid(item["letter_id"]), item["reason"]))
         return notes

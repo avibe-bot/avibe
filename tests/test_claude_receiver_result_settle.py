@@ -1148,6 +1148,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ["query", "interrupt"])
         agent._cleanup_runtime_session.assert_awaited_once_with(
             composite_key,
+            expected_client=client,
             reason="running_agent_end",
         )
         self.assertIn(composite_key, agent._steering_closing_keys())

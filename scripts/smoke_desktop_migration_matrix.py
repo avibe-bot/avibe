@@ -37,10 +37,13 @@ I18N_ZH_PATH = REPO_ROOT / "ui/src/i18n/zh.json"
 APP_SUPPORT_REL = case_d.APP_SUPPORT_REL
 COMPUTER_USE_STATE_REL = APP_SUPPORT_REL / "computer-use.json"
 
-COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
+COMPUTER_USE_DESKTOP_PROFILE = "mac-desktop-control-v2"
+COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8"
+COMPUTER_USE_DESKTOP_V1_SNAPSHOT_SHA256 = "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
 COMPUTER_USE_SESSION_DISPLAY_SHA256 = "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4"
 APPROVED_MACOS_SNAPSHOT_PROFILES: dict[str, str] = {
-    COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: "mac-desktop-control-v1",
+    COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: COMPUTER_USE_DESKTOP_PROFILE,
+    COMPUTER_USE_DESKTOP_V1_SNAPSHOT_SHA256: "mac-desktop-control-v1",
     COMPUTER_USE_SESSION_DISPLAY_SHA256: "session-display-v1",
     "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97": "menu-v1",
     "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": "legacy",
@@ -299,7 +302,7 @@ def assert_cold_computer_use_handshake(
         raise base.AttachAssertionError("desktop_capabilities_schema_unsupported", summary)
     if tool_profile != "session-display-v1":
         raise base.AttachAssertionError("desktop_capabilities_profile_missing", summary)
-    if require_desktop_control_profile and desktop_profile != "mac-desktop-control-v1":
+    if require_desktop_control_profile and desktop_profile != COMPUTER_USE_DESKTOP_PROFILE:
         raise base.AttachAssertionError("desktop_capabilities_desktop_profile_missing", summary)
     if not isinstance(cu_status, dict) or cu_status.get("supported") is not True:
         raise base.AttachAssertionError("cu_cold_handshake_not_supported", summary)
@@ -361,7 +364,7 @@ def assert_preseeded_computer_use_handshake(
         raise base.AttachAssertionError("cu_state_shell_pid_mismatch", summary)
     if require_desktop_control_snapshot:
         if snapshot_sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256:
-            raise base.AttachAssertionError("cu_snapshot_not_mac_desktop_control_v1", summary)
+            raise base.AttachAssertionError("cu_snapshot_not_mac_desktop_control_v2", summary)
     elif negotiated_profile is None:
         raise base.AttachAssertionError("cu_snapshot_unapproved", summary)
     return summary
@@ -1170,8 +1173,8 @@ def _run_attach_and_cu_case(
         skew_profile_note: str | None = None
         if (
             case_id in {"C1", "C2"}
-            and cold_cu.get("capabilities_desktop_profile") == "mac-desktop-control-v1"
-            and preseeded_cu.get("negotiated_profile") == "mac-desktop-control-v1"
+            and cold_cu.get("capabilities_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
+            and preseeded_cu.get("negotiated_profile") == COMPUTER_USE_DESKTOP_PROFILE
             and fd_summary.get("reason") != "desktop_profile_unavailable"
         ):
             skew_profile_note = NO_PROFILE_SKEW_NOTE

@@ -1203,12 +1203,8 @@ def wake_mail_exchange() -> None:
         pass  # Normal polling is independent of the hint.
 
 
-async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
-    return await _context_request('/internal/revise-latest/settings', data, socket_path)
-
-
 async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
-    return await _context_request("/internal/session-digest", data, socket_path, timeout=135 if data.get('wait') else 30)
+    return await _context_request("/internal/session-digest", data, socket_path, timeout=30)
 
 
 async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path], *, timeout: float = 30) -> dict[str, Any]:
@@ -1257,6 +1253,7 @@ async def cancel_dispatch(
     *,
     run_id: str | None = None,
     person_stop: bool = False,
+    archive_turn_id: str | None = None,
     socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Ask the controller to cancel a running ``dispatch_turn`` for
@@ -1280,9 +1277,10 @@ async def cancel_dispatch(
             # room so a slow-but-successful stop isn't read-timed-out into a 500.
             timeout=httpx.Timeout(30.0, connect=1.0),
         ) as client:
+            params = {"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None)
             resp = await client.post(
                 f"/internal/cancel/{session_id}",
-                params={"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None),
+                params={"archive_turn_id": archive_turn_id} if archive_turn_id is not None else params,
             )
             _validate_response(resp, endpoint)
     except _SOCKET_ERRORS as exc:

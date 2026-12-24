@@ -1628,6 +1628,13 @@ class Controller:
             logger.error(f"Failed to start update checker: {e}", exc_info=True)
 
         try:
+            await self.scheduled_task_service.prepare_cron_clocks()
+        except Exception:
+            # Coverage is not a prerequisite for an ordinary scheduler firing.
+            logger.exception("Failed to prepare cron clocks")
+        try:
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                return
             self.scheduled_task_service.start()
         except Exception as e:
             logger.error("Failed to start scheduled task service: %s", e, exc_info=True)
@@ -1747,6 +1754,74 @@ class Controller:
         except Exception as e:
             logger.error("Failed to start MCP Hub discovery: %s", e, exc_info=True)
 
+    async def _settle_archived_orphans(self) -> None:
+        """Before admission, settle only archived Turns left without an owner.
+
+        Run after normal recovery. A persisted poll (written before the
+        OpenCode prompt) or a live adapter still owns its own settlement.
+        """
+        from sqlalchemy import or_, select
+        from core.session_turns import _NON_RESTORABLE_RUNTIME_BACKENDS
+        from storage import message_deliveries, project_access_service
+        from storage.models import agent_sessions, runtime_records, session_turns
+
+        manager = self.session_turns
+        settle = getattr(manager, "fail_restored_backend_turn_async", None)
+        if not callable(settle):
+            return
+
+        def orphans():
+            with manager._sqlite_engine().connect() as conn:
+                return conn.execute(
+                    select(session_turns.c.id, session_turns.c.session_id, session_turns.c.backend)
+                    .join(agent_sessions, agent_sessions.c.id == session_turns.c.session_id)
+                    .where(
+                        message_deliveries.live_turn_predicate(),
+                        # Durable recovery may deliberately keep a Turn open for a running command.
+                        session_turns.c.backend.not_in(_NON_RESTORABLE_RUNTIME_BACKENDS),
+                        agent_sessions.c.status == "archived", agent_sessions.c.visibility == "foreground",
+                        or_(agent_sessions.c.scope_id.is_(None),
+                            agent_sessions.c.scope_id.startswith(project_access_service.PROJECT_SCOPE_PREFIX)),
+                        ~select(runtime_records.c.id).where(
+                            runtime_records.c.record_type == "active_poll",
+                            runtime_records.c.record_key == agent_sessions.c.native_session_id,
+                        ).exists(),
+                    )
+                ).all()
+
+        for turn_id, sid, backend in await asyncio.to_thread(orphans):
+            try:
+                if sid not in manager.in_flight and manager._active_identity(backend, sid, turn_id) is None:
+                    await settle(turn_id, backend=backend, reason="archive_without_owner", resume_successors=False)
+            except Exception:
+                logger.exception("Could not settle archived Turn %s; retry on next startup", turn_id)
+
+        def retire_leftovers():
+            # A Turn settled during recovery can return a joined report to the
+            # queue. Only active Sessions will drain their queues on startup.
+            from storage.agent_session_rows import reserve_write_lock
+            from storage.models import message_deliveries as queue
+            from storage.session_reclaim import retire_session_delivery_owners
+
+            engine = manager._sqlite_engine()
+            archived = select(agent_sessions.c.id).where(
+                agent_sessions.c.status == "archived",
+                select(queue.c.id).where(queue.c.session_id == agent_sessions.c.id, queue.c.state == "queued").exists(),
+            )
+            with engine.connect() as conn:
+                candidates = list(conn.scalars(archived))
+            for sid in candidates:
+                try:
+                    with engine.begin() as conn:
+                        reserve_write_lock(conn)
+                        # A restore or drain can invalidate the scan. Never retire new input.
+                        if conn.scalar(archived.where(agent_sessions.c.id == sid)) is not None:
+                            retire_session_delivery_owners(conn, sid)
+                except Exception:
+                    logger.exception("Could not retire archived queue for %s; retry on next startup", sid)
+
+        await asyncio.to_thread(retire_leftovers)
+
     async def _recover_runtime_owners(self) -> None:
         """Restore durable execution owners before any producer can admit work."""
 
@@ -1814,6 +1889,11 @@ class Controller:
                 raise
             finally:
                 self._log_startup_phase("recover_durable_delivery", deliveries_started_at)
+
+        try:
+            await self._settle_archived_orphans()
+        except Exception:
+            logger.exception("Could not inspect archived Turns; retry on next startup")
 
         recover_queue = getattr(
             self.session_turns,
@@ -2343,10 +2423,6 @@ class Controller:
                 raise workbench_sessions_service.ReservedSessionError(raw_session_id)
 
         async def retire_session_resources() -> None:
-            agents = getattr(getattr(self, "agent_service", None), "agents", {})
-            digests = getattr(agents.get("vibey"), "digests", None)
-            if digests is not None:
-                digests.forget(raw_session_id)
             js_kernels = getattr(self, "computer_js_kernels", None)
             if js_kernels is not None:
                 js_kernels.discard_session(raw_session_id)
@@ -2388,7 +2464,8 @@ class Controller:
             if callable(mark_non_admitting):
                 mark_non_admitting(raw_session_id)
             await retire_session_resources()
-            return existing
+            # Only the winning archive owns a Stop; an absent key means legacy.
+            return dict(existing, archive_turn_id=None)
 
         def archive_session() -> dict[str, Any]:
             with _sqlite_engine_scope() as engine:
@@ -3426,10 +3503,6 @@ class Controller:
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.
                 for backend, agent in list(getattr(self.agent_service, "agents", {}).items()):
-                    if backend == "vibey":
-                        sent = getattr(getattr(agent, "digests", None), "sent", None)
-                        if sent is not None:
-                            sent.prune_expired()
                     if configured_id(backend):
                         # A single ownership scan handles both idle and superseded transports.
                         try:

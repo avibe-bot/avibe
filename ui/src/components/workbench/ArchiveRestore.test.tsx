@@ -288,6 +288,7 @@ describe('ArchivedChatBar, restorable gating, and useArchivedSessionRestore', ()
     expect(isSessionRestorableShape(makeSession({ id: WORKSPACE_NOTICE_SESSION_ID }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ visibility: 'background' }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ visibility: 'system' }))).toBe(false);
+    expect(isSessionRestorableShape(makeSession({ id: 'top1234567890', visibility: 'topic', partner: 'main' }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ restorable: false }))).toBe(false);
     expect(isSessionRestorableShape(makeSession({ status: 'active' }))).toBe(false);
   });
@@ -567,6 +568,38 @@ describe('ArchivedChatsPage (/archived)', () => {
     fireEvent.click(screen.getByText('最新归档'));
     await waitFor(() => expect(screen.getByTestId('chat-opened').textContent).toBe('/chat/ses_new'));
     expect((capturedState as { archivedChat?: ArchivedChatRow })?.archivedChat?.project_name).toBe('项目一');
+  });
+
+  it('never draws an unreadable list as nothing archived and leaves the footer row out when count fails', async () => {
+    const failingApi = {
+      listArchivedChats: vi.fn().mockRejectedValue(new Error('network down')),
+      connectWorkbenchEvents: vi.fn(() => () => undefined),
+    } as unknown as ApiContextType;
+
+    const pageView = render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <ApiContext.Provider value={failingApi}>
+          <MemoryRouter initialEntries={['/archived']}>
+            <ArchivedChatsPage />
+          </MemoryRouter>
+        </ApiContext.Provider>
+      </I18nextProvider>,
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: '加载失败，点击重试' })).toBeTruthy());
+    expect(screen.queryByText('没有已归档的会话。')).toBeNull();
+    pageView.unmount();
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <ApiContext.Provider value={failingApi}>
+          <MemoryRouter initialEntries={['/projects']}>
+            <ArchivedChatsRow variant="phone" />
+          </MemoryRouter>
+        </ApiContext.Provider>
+      </I18nextProvider>,
+    );
+    await waitFor(() => expect(failingApi.listArchivedChats).toHaveBeenCalledWith({ limit: 0, cache: false, handleError: false }));
+    expect(document.querySelector('[data-archived-entry]')).toBeNull();
   });
 });
 

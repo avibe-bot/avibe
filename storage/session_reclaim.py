@@ -47,6 +47,9 @@ ReclaimMode = Literal["delete", "pause"]
 #: workdir / agent / model forward instead of resetting to scope defaults.
 SESSION_SETTINGS_SNAPSHOT_KEY = "session_settings_snapshot"
 
+#: The one Bot removal allowed to resume a paused definition.
+BOT_PAUSE = "_avibe_bot_pause"
+
 #: Compare-and-set marker stamped when Agent rename/archive rewrites a
 #: definition's direct or snapshotted Agent reference.
 DEFINITION_AGENT_BINDING_REVISION_KEY = "_avibe_agent_binding_revision"
@@ -370,7 +373,7 @@ def reclaim_bound_definitions(
         values: dict[str, Any] = {"updated_at": now}
         counters: list[str] = []
         metadata = _json_object(row["metadata_json"])
-        metadata_changed = False
+        metadata_changed = metadata.pop(BOT_PAUSE, None) is not None
         if snapshot is not None:
             metadata[SESSION_SETTINGS_SNAPSHOT_KEY] = snapshot
             metadata_changed = True
@@ -440,6 +443,10 @@ def reclaim_bound_definitions(
                 mode,
             )
             continue
+        if changed and row["definition_type"] == "scheduled":
+            from storage.task_clock import remove_cron_clock
+
+            remove_cron_clock(conn, row["id"])
         for name in counters:
             summary[name] += 1
         if changed and ledger is not None:

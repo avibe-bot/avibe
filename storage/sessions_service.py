@@ -5,6 +5,7 @@ import logging
 import re
 import secrets
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -25,6 +26,7 @@ from config.json_time import (
     utc_now_iso as _utc_now_iso,
 )
 from config.workdirs import ensure_workdir
+from core.inbox_events import publish_bots_changed
 from core.read_attribution import track_read_op
 from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
@@ -41,6 +43,8 @@ from storage.agent_session_rows import (
     get_or_create_agent_session_row,
     insert_superseded_native_snapshot,
     is_bot_session_id,
+    is_partner_topic,
+    require_runnable_session,
     is_reserved_bot_session,
     new_session_id,
     normalize_workdir,
@@ -48,6 +52,7 @@ from storage.agent_session_rows import (
     settle_backend_handoff_on_bind,
     reserve_write_lock,
     snapshot_scope_workdir,
+    try_reserve_write_lock,
 )
 from storage.configured_assistants import configured_id
 from storage.db import (
@@ -1045,6 +1050,7 @@ class SQLiteSessionsService:
         vibe_agent_name: str | None = None,
     ) -> str | None:
         """Ensure a Vibe-owned agent-session row exists before native binding."""
+        require_runnable_session(session_anchor)
         now = _utc_now_iso()
         with self.engine.begin() as conn:
             scope_id = resolve_scope_from_legacy_key(conn, str(scope_key), now=now)
@@ -1097,6 +1103,7 @@ class SQLiteSessionsService:
         workdir: str | None = None,
     ) -> str | None:
         """Bind a backend-native session id to the stable Vibe session row."""
+        require_runnable_session(session_anchor)
         now = _utc_now_iso()
         persisted_agent_name = (
             _catalog_agent_name_value(vibe_agent_id, vibe_agent_name)
@@ -1265,6 +1272,7 @@ class SQLiteSessionsService:
         preserved ``create_once`` rebind pins "no model" on purpose, D3). Filling
         it here would turn the first turn into the thing the rebind was preventing
         -- the Agent's current default becoming the session's pinned model."""
+        require_runnable_session(session_id)
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
             pinned = explicit_override_names(
@@ -1320,7 +1328,20 @@ class SQLiteSessionsService:
             result = conn.execute(statement)
             if result.rowcount and (agent_id or agent_name):
                 assistant_history.remember_binding(conn, session_id)
-            return bool(result.rowcount)
+            handle = self._sync_turn_bot(conn, session_id, result.rowcount)
+        if handle:
+            publish_bots_changed(handle)
+        return bool(result.rowcount)
+
+    @staticmethod
+    def _sync_turn_bot(conn, session_id, changed):
+        if changed and is_bot_session_id(session_id):
+            from core.bots import bot_handle_for_session_id
+            from storage.workbench_sessions_service import sync_bot_route
+
+            # The turn already wrote the Session, even if its Agent needed no update.
+            if sync_bot_route(conn, session_id) is not None:
+                return bot_handle_for_session_id(session_id)
 
     def succeed_retired_session_route(
         self,
@@ -1337,6 +1358,7 @@ class SQLiteSessionsService:
         that still holds that route and every value this moves changes, so a Session the user
         switched meanwhile keeps the choice. Returns True when the row changed.
         """
+        require_runnable_session(session_id)
         values: dict[str, Any] = {}
         statement = agent_sessions.update().where(agent_sessions.c.id == str(session_id))
         for column in ("model", "agent_id", "agent_name", "agent_backend"):
@@ -1358,7 +1380,10 @@ class SQLiteSessionsService:
                     **values, updated_at=_utc_now_iso()
                 )
             )
-            return bool(result.rowcount)
+            handle = self._sync_turn_bot(conn, session_id, result.rowcount)
+        if handle:
+            publish_bots_changed(handle)
+        return bool(result.rowcount)
 
     def bind_agent_session_by_id(
         self,
@@ -1371,6 +1396,7 @@ class SQLiteSessionsService:
         vibe_agent_backend: str | None = None,
     ) -> str | None:
         """Bind a backend-native session id to an already-reserved Vibe session row."""
+        require_runnable_session(session_id)
         now = _utc_now_iso()
         encoded_session_id = encode_session_value(native_session_id)
         values = {
@@ -1639,6 +1665,7 @@ class SQLiteSessionsService:
         id preserves its transcript, deliveries, definitions, and Workbench URL.
         """
 
+        require_runnable_session(session_id)
         expected = encode_session_value(expected_native_session_id)
         replacement = encode_session_value(replacement_native_session_id)
         if not expected or not replacement:
@@ -2043,8 +2070,16 @@ class SQLiteSessionsService:
                 ),
             )
 
-    def delete_active_poll(self, opencode_session_id: str) -> bool:
+    def delete_active_poll(self, opencode_session_id: str, *, stopped: bool = False) -> bool:
         with self.engine.begin() as conn:
+            if stopped:
+                # Off-loop: after a short hold leave cleanup to the poll sweep.
+                deadline = time.monotonic() + 0.15
+                while not try_reserve_write_lock(conn):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Stop poll cleanup still busy")
+                    time.sleep(min(0.01, remaining))
             result = conn.execute(
                 runtime_records.delete()
                 .where(runtime_records.c.record_type == "active_poll")
@@ -2577,6 +2612,7 @@ class SQLiteSessionsService:
                 scopes.c.scope_type,
                 scopes.c.native_id,
             ).join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+            .where(agent_sessions.c.visibility != "topic")
         ).mappings()
         result: dict[str, dict[str, dict[str, Any]]] = {}
         for row in rows:
@@ -2892,6 +2928,7 @@ def _delete_agent_session_rows(
         return 0
     # A damaged Bot may match a scoped clear. Leave it and its dependents alone,
     # without blocking cleanup of ordinary rows selected by the same sweep.
+    session_ids = [sid for sid in session_ids if not is_partner_topic(sid)]
     if any(is_bot_session_id(sid) for sid in session_ids):
         reserve_write_lock(conn)
         session_ids = [sid for sid in session_ids if not _skip_reserved_bot_teardown(conn, sid)]
@@ -3382,6 +3419,21 @@ def _runtime_default_workdir() -> str | None:
     except Exception:
         logger.debug("Unable to load runtime default workdir", exc_info=True)
         return None
+
+
+def root_chat_workdir() -> str:
+    """Use the direct-chat default, but never start new work in temporary storage."""
+    import tempfile
+
+    fallback = Path.home() / "work"
+    configured = _runtime_default_workdir()
+    if not configured:
+        return str(fallback)
+    path = Path(configured).resolve()
+    for root in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders", tempfile.gettempdir()):
+        if path.is_relative_to(Path(root).resolve()):
+            return str(fallback)
+    return configured
 
 
 def _new_session_workdir(conn: Connection, scope_id: str | None, explicit_workdir: str | None) -> str | None:

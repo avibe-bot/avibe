@@ -124,6 +124,7 @@ def _present(row, owner, problems):
                                 "next_run_at", "waiting_since")},
         "owner": owner,
         "name": name,
+        "is_command": bool(row.get("command") or row.get("shell_command")),
         "runtime": {"running": row.get("process_alive")},
         "problem": row["id"] in problems,
         "finished_at": (row["lifecycle_finished_at"] or row.get("retired_at"))
@@ -230,4 +231,5 @@ def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None
         owners = _owners(conn, [r["id"] for r in rows], bots)
         return dict(ok=True, counts=counts, total=counts[group], page=page.page, limit=page.limit,
                     has_more=first + len(rows) < counts[group],
-                    waits=[_present(r, owners[r["id"]], problems) for r in rows])
+                    waits=[dict(_present(r, owners[r["id"]], problems), lifecycle_detail=r["lifecycle_detail"])
+                           for r in rows])

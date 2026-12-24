@@ -43,7 +43,8 @@ export interface WorkbenchProjectsActions {
   /** Creates a session under a project (optimistic prepend + expand) and RETURNS it;
    *  the caller navigates (this provider is mounted outside the router). null on failure.
    *  `overrides` lets the create surfaces pin an agent/backend; omit for the server default. */
-  createSessionForProject: (projectId: string, overrides?: Partial<WorkbenchSessionCreate>) => Promise<WorkbenchSession | null>;
+  /** `null` creates a chat in no Project (a topic at the root of the one list). */
+  createSessionForProject: (projectId: string | null, overrides?: Partial<WorkbenchSessionCreate>) => Promise<WorkbenchSession | null>;
   /** Fork an existing session, prepend the new row to the source project, and return it for navigation.
    *  `projectId` is a CACHE address, not a permission: a standalone session (`project_id: null`,
    *  i.e. no project-bound scope) forks with `null` and simply has no row to place. */

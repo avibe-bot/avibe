@@ -91,7 +91,7 @@ export const isSessionRestorableShape = (session: WorkbenchSession | null): bool
   if (!session || session.status !== 'archived') return false;
   if (session.restorable === false) return false;
   if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id)) return false;
-  if (session.visibility === 'background' || session.visibility === 'system') return false;
+  if (session.visibility !== undefined && session.visibility !== 'foreground') return false;
   if (session.scope_id !== null && !session.scope_id.startsWith(PROJECT_SCOPE_PREFIX)) return false;
   return true;
 };
@@ -106,7 +106,7 @@ export const markSessionRestored = (
   patch?: {
     scope_id?: string | null;
     project_id?: string | null;
-    visibility?: 'foreground' | 'background' | 'system';
+    visibility?: 'foreground' | 'background' | 'system' | 'topic';
   },
 ): WorkbenchSession | null => {
   if (!prev || prev.id !== sessionId || prev.status !== 'archived') return prev;

@@ -7,9 +7,12 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { cleanDomainName } from '@/components/domainName';
+import { isTransientUnavailable } from '@/components/workbench/letters/lettersWire';
+import { defaultPartnerMailboxClient, hasAnyOpenMailbox } from '@/components/workbench/letters/partnerMailboxApi';
 import type { RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { hasDesktopClient } from '@/desktop/bridge';
+import { withApiDeadline } from '@/lib/apiFetch';
 import { pageVia as readPageVia, subscribePageVia } from '@/lib/liveStreamVia';
 import { nativeDirectAvailable, nativeDirectPathReported } from '@/lib/native';
 import {
@@ -54,6 +57,8 @@ const FOLLOW_UNBIND_MS = 3_000;
 const FOLLOW_MS = 2_000;
 /** The second question's button waits this long: a rename cannot be undone. */
 const RENAME_CONFIRM_WAIT = 5;
+/** Bounded wait for the optional open-mailbox check so unbinding is never stalled. */
+const MAILBOX_CHECK_DEADLINE_MS = 3_000;
 /** Reads without a trace of a change whose answer was lost, before the page says so. */
 const LOST_CHANGE_READS = 3;
 const TUNNEL_SETTINGS: readonly ConnectionSetting[] = ['protocol', 'ipFamily', 'outbound'];
@@ -84,11 +89,30 @@ export function ConnectionPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { remote, capabilities } = useInstanceAuthorization();
+  const { remote, capabilities, letters } = useInstanceAuthorization();
   // How this Avibe is reached is the owner's: the instance answers nobody else on these routes.
   const owner = capabilities.is_instance_owner;
+  const lettersEnabledRef = useLatestRef(letters === true && owner);
+  const unbindAbort = useRef<AbortController | null>(null);
+  const asNewAbort = useRef<AbortController | null>(null);
   const alive = useRef(true);
   const go = useCallback((to: string, replace = false) => navigate(to, { state: location.state, replace }), [location.state, navigate]);
+
+  const readHasOpenMailbox = useCallback(async (signal?: AbortSignal): Promise<boolean> => {
+    if (!lettersEnabledRef.current) return false;
+    try {
+      const snapshot = await withApiDeadline(
+        MAILBOX_CHECK_DEADLINE_MS,
+        signal,
+        (reqSignal) => defaultPartnerMailboxClient.listMailboxes(reqSignal),
+      );
+      // Unknown (`later` or missing reason) is not "none": show the warning line rather than hide it.
+      if (isTransientUnavailable(snapshot.available, snapshot.reason)) return true;
+      return hasAnyOpenMailbox(snapshot);
+    } catch {
+      return true;
+    }
+  }, [lettersEnabledRef]);
 
   // ── the connection settings ──
   const [load, setLoad] = useState<'loading' | 'ready' | 'unavailable'>('loading');
@@ -180,6 +204,7 @@ export function ConnectionPage() {
   // report has not been read yet.
   const [unbindReport, setUnbindReport] = useState<UnbindReport | undefined>();
   const [unbindConfirm, setUnbindConfirm] = useState<UnbindConfirmState | undefined>();
+  const [unbindOpening, setUnbindOpening] = useState(false);
   const [unbindPressed, setUnbindPressed] = useState(false);
   const [unbindFailed, setUnbindFailed] = useState(false);
   const unbindConfirmation = useRef<string | null>(null);
@@ -358,6 +383,10 @@ export function ConnectionPage() {
     const stop = onPageReactivated(refresh);
     return () => {
       alive.current = false;
+      unbindAbort.current?.abort();
+      unbindAbort.current = null;
+      asNewAbort.current?.abort();
+      asNewAbort.current = null;
       window.clearInterval(timer);
       stop();
     };
@@ -631,30 +660,43 @@ export function ConnectionPage() {
   const resetAction = useRef<ResetAction>('unbind');
   const offerAsNew = useCallback(() => {
     const id = flowRef.current.claimId;
-    if (!id) return;
+    if (!id || asNewAbort.current) return;
     setRebindBusy(true);
     setRebindRefused(undefined);
     const currentReport = unbindReportRef.current;
     const refusedKey = currentReport?.state === 'notUnbound' && currentReport.reason === 'invalidCredential';
+    const controller = new AbortController();
+    asNewAbort.current = controller;
     void (async () => {
       try {
         const action: ResetAction = refusedKey ? 'localAfterRefusal' : 'unbind';
-        const answer = await api.previewReset(id, action);
-        if (!alive.current) return;
+        const [answer, hasOpenMailbox] = await Promise.all([
+          api.previewReset(id, action).catch((err) => {
+            controller.abort();
+            throw err;
+          }),
+          readHasOpenMailbox(controller.signal),
+        ]);
+        if (!alive.current || asNewAbort.current !== controller) return;
         resetAction.current = action;
         resetConfirmation.current = answer.confirmationId;
         const currentAddress = addressRef.current;
         setRebindDialog(action === 'unbind'
-          ? { kind: 'asNewCloud', healthConnected: answer.healthConnected, releaseAt: currentAddress?.releaseAtIfChangedNow, holdDays: currentAddress?.holdDays }
-          : { kind: 'asNewLocal', healthConnected: answer.healthConnected });
+          ? { kind: 'asNewCloud', healthConnected: answer.healthConnected, hasOpenMailbox, releaseAt: currentAddress?.releaseAtIfChangedNow, holdDays: currentAddress?.holdDays }
+          : { kind: 'asNewLocal', healthConnected: answer.healthConnected, hasOpenMailbox });
       } catch (error) {
-        if (alive.current) setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+        if (alive.current && asNewAbort.current === controller) {
+          setRebindRefused(rebindRefusal(error instanceof DevicesApiError ? error.code : undefined));
+        }
         await readRebind();
       } finally {
-        if (alive.current) setRebindBusy(false);
+        if (asNewAbort.current === controller) {
+          asNewAbort.current = null;
+          if (alive.current) setRebindBusy(false);
+        }
       }
     })();
-  }, [addressRef, flowRef, readRebind, unbindReportRef]);
+  }, [addressRef, flowRef, readHasOpenMailbox, readRebind, unbindReportRef]);
 
   const confirmAsNew = useCallback(() => {
     const id = flowRef.current.claimId;
@@ -781,33 +823,52 @@ export function ConnectionPage() {
       // A key that no longer works is the binding-rejected state the row below already says.
       return unbindReport.reason === 'ineligible' ? { state: 'notChanged' } : { state: 'ineligible' };
     }
-    return unbindFailed ? { state: 'failed' } : { state: 'ready' };
-  }, [host, owner, unbindFailed, unbindReport, unbindRunning]);
+    return unbindFailed
+      ? (unbindOpening ? { state: 'failed', busy: true } : { state: 'failed' })
+      : (unbindOpening ? { state: 'ready', busy: true } : { state: 'ready' });
+  }, [host, owner, unbindFailed, unbindOpening, unbindReport, unbindRunning]);
   const unbindConfirmRef = useLatestRef(unbindConfirm);
   const remoteRef = useLatestRef(remote);
   const openUnbind = useCallback(() => {
+    if (unbindAbort.current) return;
     setUnbindConfirm(undefined);
     setUnbindFailed(false);
+    setUnbindOpening(true);
+    const controller = new AbortController();
+    unbindAbort.current = controller;
     void (async () => {
       try {
-        unbindConfirmation.current = await api.unbindPreview();
-        if (!alive.current) return;
+        const [confirmation, hasOpenMailbox] = await Promise.all([
+          api.unbindPreview().catch((err) => {
+            controller.abort();
+            throw err;
+          }),
+          readHasOpenMailbox(controller.signal),
+        ]);
+        if (!alive.current || unbindAbort.current !== controller) return;
+        unbindConfirmation.current = confirmation;
         const hostName = devicesRef.current.find((each) => each.kind === 'host');
         const currentAddress = addressRef.current;
         setUnbindConfirm({
           remote: remoteRef.current,
           computer: hostName ? deviceName(t, hostName) : undefined,
           healthConnected: currentAddress?.healthHeld === true,
+          hasOpenMailbox,
           releaseAt: currentAddress?.releaseAtIfChangedNow,
           holdDays: currentAddress?.holdDays,
         });
       } catch {
         // Nothing was asked of avibe.bot. Said, never silent; the report read below says what stands.
-        if (alive.current) setUnbindFailed(true);
+        if (alive.current && unbindAbort.current === controller) setUnbindFailed(true);
         await readDevices();
+      } finally {
+        if (unbindAbort.current === controller) {
+          unbindAbort.current = null;
+          if (alive.current) setUnbindOpening(false);
+        }
       }
     })();
-  }, [addressRef, devicesRef, readDevices, remoteRef, t]);
+  }, [addressRef, devicesRef, readDevices, readHasOpenMailbox, remoteRef, t]);
   const confirmUnbind = useCallback(() => {
     const confirmation = unbindConfirmation.current;
     const currentConfirm = unbindConfirmRef.current;
@@ -855,7 +916,13 @@ export function ConnectionPage() {
     [address, owner, tracking],
   );
 
-  const handleUnbindCancel = useCallback(() => { unbindConfirmation.current = null; setUnbindConfirm(undefined); }, []);
+  const handleUnbindCancel = useCallback(() => {
+    unbindAbort.current?.abort();
+    unbindAbort.current = null;
+    setUnbindOpening(false);
+    unbindConfirmation.current = null;
+    setUnbindConfirm(undefined);
+  }, []);
   const handleRebindCancel = useCallback(() => { void flowRef.current.cancel(); }, [flowRef]);
   const handleBack = useCallback(() => go(DEVICES_PATH), [go]);
   const handleRetry = useCallback(() => { setLoad('loading'); void readConnection(); void readStatus(); }, [readConnection, readStatus]);

@@ -205,6 +205,8 @@ export function markArchivedRestored(): void {
 }
 
 export function forgetMobileProjectsListUnlessPreserved(pathname: string): void {
+  // A topic not yet begun is on the way from this list to its chat, and back.
+  if (pathname === '/topics/new') return;
   // Chat, a place's full topic list, and /archived are details of this list:
   // keep the revealed window and scroll position. Any other route is a real departure.
   if (!isTopicsPlaceRoutePath(pathname) && !isChatRoutePath(pathname)) {

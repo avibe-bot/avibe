@@ -23,9 +23,9 @@
 //  * Best effort. A missing, blocked, full, or corrupt database means the client
 //    behaves as it did without this store; nothing here throws to a caller.
 
-import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
-import { MAIN_BOT_SESSION_ID } from '../bots';
+import { isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
 import { isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
 import {
@@ -1168,13 +1168,23 @@ export async function reopenLocalStoreSession(sessionId: string): Promise<void> 
   });
 }
 
-type SessionActivity = { session_id?: string | null; event?: string; visibility?: string; title?: string | null; pinned?: boolean };
+type SessionActivity = {
+  session_id?: string | null;
+  event?: string;
+  visibility?: string;
+  title?: string | null;
+  pinned?: boolean;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  speed?: SessionSpeed;
+};
 
 /** A ``session.activity`` event. One that takes the Session out of the
  *  reader's Inbox (archived, or moved to the background) deletes it from the
  *  store. A restore clears its empty forget tombstone so fresh reads can land.
- *  An update patches the stored row's title and pin, which decide how it is
- *  shown and whether eviction spares it. */
+ *  An update patches the stored row's title, pin, and route fields; if a
+ *  Bot update omits route fields, clear stale cached route fields so opening
+ *  the chat never paints the old model first. */
 export function applyLocalStoreSessionActivity(data: SessionActivity): void {
   if (!data.session_id) return;
   if (data.event === 'archived' || data.visibility === 'background') {
@@ -1188,12 +1198,45 @@ export function applyLocalStoreSessionActivity(data: SessionActivity): void {
   if (data.event === 'updated') void patchStoredSession(data.session_id, data);
 }
 
+/** Patch a cached session's route fields immediately (e.g. after saving partner
+ *  settings on this device) so "Open conversation" paints the new route at 0ms. */
+export function patchLocalStoreSessionRoute(
+  sessionId: string,
+  route: { agent_name?: string | null; model?: string | null; reasoning_effort?: string | null; speed?: SessionSpeed },
+): void {
+  void writeStoredSessionPatch(sessionId, route);
+}
+
+function applyHotSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): void {
+  const entry = hot.get(sessionId);
+  if (!entry) return;
+  hotPatches.set(sessionId, (hotPatches.get(sessionId) ?? 0) + 1);
+  hot.set(sessionId, { ...entry, session: { ...entry.session, ...patch } });
+}
+
 async function patchStoredSession(sessionId: string, data: SessionActivity): Promise<void> {
   const patch: Partial<WorkbenchSession> = {};
   if (typeof data.pinned === 'boolean') patch.pinned = data.pinned;
   if (Object.prototype.hasOwnProperty.call(data, 'title')) patch.title = data.title ?? null;
   if (data.visibility === 'foreground' || data.visibility === 'system') patch.visibility = data.visibility;
+  const hasModel = Object.prototype.hasOwnProperty.call(data, 'model');
+  const hasEffort = Object.prototype.hasOwnProperty.call(data, 'reasoning_effort');
+  const hasSpeed = Object.prototype.hasOwnProperty.call(data, 'speed');
+  if (hasModel) patch.model = data.model ?? null;
+  if (hasEffort) patch.reasoning_effort = data.reasoning_effort ?? null;
+  if (hasSpeed) patch.speed = data.speed ?? null;
+  if (!hasModel && !hasEffort && !hasSpeed && isBotSessionId(sessionId)) {
+    patch.agent_name = null;
+    patch.model = null;
+    patch.reasoning_effort = null;
+    patch.speed = null;
+  }
   if (Object.keys(patch).length === 0) return;
+  await writeStoredSessionPatch(sessionId, patch);
+}
+
+async function writeStoredSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): Promise<void> {
+  applyHotSessionPatch(sessionId, patch);
   const ticket = ticketFor(sessionId, Date.now());
   const writer = await writerFor(ticket);
   if (!writer) return;

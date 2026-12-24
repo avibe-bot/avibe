@@ -1288,7 +1288,7 @@ def test_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> None:
                 return stored_polls.get(sid)
 
             agent.sessions.get_active_poll = _get_poll
-            agent.sessions.remove_active_poll = lambda sid: (removed_polls.append(sid), stored_polls.pop(sid, None))
+            agent.sessions.remove_active_poll = lambda sid, **_: (removed_polls.append(sid), stored_polls.pop(sid, None))
 
             async def _mark_inactive(sid: str) -> None:
                 inactive_calls.append(sid)

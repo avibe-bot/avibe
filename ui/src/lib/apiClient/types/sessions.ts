@@ -71,7 +71,10 @@ export type WorkbenchSession = {
    *  workspace-notifications session, which accepts no turn, see
    *  ``sessionReadOnlyReason``). Optional because payloads cached by an older client
    *  predate the field; the server always sends it. */
-  visibility?: 'foreground' | 'background' | 'system';
+  visibility?: 'foreground' | 'background' | 'system' | 'topic';
+  /** The handle of the partner who answers here (``visibility: 'topic'``): the chat runs
+   *  nothing itself, so nothing about running can be chosen or stopped in it. */
+  partner?: string | null;
   pinned: boolean;
   /** Live agent-runtime status driving the sidebar dot: idle (gray) /
    *  running (green) / failed (red). Distinct from the lifecycle ``status``. */
@@ -121,7 +124,10 @@ export type WorkbenchSessionReadResult = {
 
 
 export type WorkbenchSessionCreate = {
-  project_id: string;
+  /** `null`: a chat in no Project, which works in the instance's default folder. */
+  project_id: string | null;
+  /** A topic with this partner; it takes no Agent, model or speed. */
+  partner?: string;
   // Optional: when omitted the server resolves the current default Agent.
   agent_backend?: string;
   agent_id?: string;
@@ -285,6 +291,8 @@ export type WorkbenchEventHandlers = {
 // One row from the platform-agnostic ``messages`` table.
 export type WorkbenchMessage = {
   id: string;
+  /** His message in a topic with a partner, until the partner has received it; then absent. */
+  delivery_pending?: boolean;
   scope_id: string | null;
   session_id: string | null;
   platform: string;

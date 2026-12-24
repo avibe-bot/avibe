@@ -51,13 +51,24 @@ import { canCreateLocalProject } from '../../lib/sessionInfo';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
+import { lazyPage } from '../../lib/lazyPage';
+import { LazyDialog } from '../ui/lazy-dialog';
 import { LazyNewProjectDialog } from './LazyNewProjectDialog';
 
 /** Start fetching the new-project dialog ahead of the press that opens it. */
 const preloadNewProjectDialog = () => { void LazyNewProjectDialog.preload().catch(() => {}); };
 import { ArchivedChatsRow } from './ArchivedChatsRow';
-import { ProjectAgentsMdDialog } from './ProjectAgentsMdDialog';
-import { ProjectSettingsDialog } from './ProjectSettingsDialog';
+const LazyProjectSettingsDialog = lazyPage(() =>
+  import('./ProjectSettingsDialog').then((module) => module.ProjectSettingsDialog),
+);
+const LazyProjectAgentsMdDialog = lazyPage(() =>
+  import('./ProjectAgentsMdDialog').then((module) => module.ProjectAgentsMdDialog),
+);
+/** Start fetching the project dialogs ahead of the menu press that opens them. */
+const preloadProjectDialogs = () => {
+  void LazyProjectSettingsDialog.preload().catch(() => {});
+  void LazyProjectAgentsMdDialog.preload().catch(() => {});
+};
 import { SortableProjectList, type ProjectDragHandle } from './SortableProjectList';
 import { BotStrip } from './bots/BotStrip';
 import { InboxHoverPopover } from './InboxHoverPopover';
@@ -726,6 +737,16 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
   const openAgentsMd = useCallback(() => setAgentsMdOpen(true), []);
   const closeAgentsMd = useCallback(() => setAgentsMdOpen(false), []);
+  const handleSettingsLoadFailed = useCallback(() => {
+    LazyProjectSettingsDialog.reset();
+    setSettingsMounted(false);
+    closeSettings();
+  }, [closeSettings]);
+  const handleAgentsMdLoadFailed = useCallback(() => {
+    LazyProjectAgentsMdDialog.reset();
+    setAgentsMdMounted(false);
+    closeAgentsMd();
+  }, [closeAgentsMd]);
 
   useEffect(() => {
     if (renaming) renameInputRef.current?.focus();
@@ -811,6 +832,8 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
                   type="button"
                   data-settings-interaction-owner="true"
                   aria-label={t('workbench.projectActions')}
+                  onPointerEnter={preloadProjectDialogs}
+                  onFocus={preloadProjectDialogs}
                   className={clsx(
                     'flex size-5 shrink-0 items-center justify-center rounded-md text-muted transition',
                     'opacity-0 group-hover:opacity-100 hover:text-foreground hover:bg-wash',
@@ -932,19 +955,23 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
       )}
 
       {canManageProjects && settingsMounted && (
-        <ProjectSettingsDialog
-          project={project}
-          open={settingsOpen}
-          onClose={closeSettings}
-          onEditAgentsMd={openAgentsMd}
-        />
+        <LazyDialog onFailed={handleSettingsLoadFailed}>
+          <LazyProjectSettingsDialog
+            project={project}
+            open={settingsOpen}
+            onClose={closeSettings}
+            onEditAgentsMd={openAgentsMd}
+          />
+        </LazyDialog>
       )}
       {canManageProjects && agentsMdMounted && (
-        <ProjectAgentsMdDialog
-          project={project}
-          open={agentsMdOpen}
-          onClose={closeAgentsMd}
-        />
+        <LazyDialog onFailed={handleAgentsMdLoadFailed}>
+          <LazyProjectAgentsMdDialog
+            project={project}
+            open={agentsMdOpen}
+            onClose={closeAgentsMd}
+          />
+        </LazyDialog>
       )}
     </div>
   );
@@ -1108,7 +1135,7 @@ const SidebarInboxControl: React.FC<{
 });
 SidebarInboxControl.displayName = 'SidebarInboxControl';
 
-export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOpenSearch }) => {
+export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({ onOpenSearch }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const navigateRef = useLatestRef(navigate);
@@ -1472,7 +1499,8 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
       )}
     </div>
   );
-};
+});
+WorkbenchSidebar.displayName = 'WorkbenchSidebar';
 
 // Re-export for tests / future inbox-specific UIs.
 export { InboxHoverPopover };

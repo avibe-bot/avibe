@@ -417,7 +417,16 @@ def cmd_agent_update(args):
                 code="no_agent_changes",
                 hint="Pass at least one editable field. Agent name and backend are immutable.",
             )
-        agent = cli._agent_store().update(args.name, **kwargs)
+        store = cli._agent_store()
+        if ("model" in kwargs or "reasoning_effort" in kwargs) and cli.caller_context_from_env():
+            from core.bots import bot_from_agent
+            from vibe.cli_session import _bot_session_refusal
+
+            if bot := bot_from_agent(store.require_manageable(args.name)):
+                with store.engine.connect() as conn:
+                    if refusal := _bot_session_refusal(conn, bot.session_id):
+                        raise refusal
+        agent = store.update(args.name, **kwargs)
         cli._print_cli_payload("agent", agent=cli._agent_payload(agent), **cli._agent_value_warning_fields(agent))
         return 0
     except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:

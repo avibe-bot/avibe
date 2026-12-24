@@ -61,6 +61,7 @@ runtime open. Once models are configured it participates in the runtime Stop gua
 | GET `/api/models/agents/<backend>/models/candidates` | → `{candidates: {builtin: Candidate[], providers: Candidate[], in_list: Candidate[]}}` | Server-owned picker projection. It returns addable built-ins, deduplicated ordered-provider inventory, and every current menu row with the same exact supplier projection; it is independent of backend mode and contains no credentials. Every OpenCode Candidate carries server-derived `native_protocol`; other backends omit it. Only `in_list` candidates may carry optional `group_if_removed: "builtin" | "providers" | null`, naming the group where that id would be offered after removal. A `providers` candidate whose id has an exact or guarded suffix match also carries `match_kind` (`exact` or `closest`) and that match's `models_dev_id`, `context_window`, `max_output_tokens`, `input_modalities`, `output_modalities`, `supports_tools`, and `supports_reasoning` together; those fields are absent otherwise. Vibey alone adds `new_model_ids`: IDs from `providers`, in the same order, for newly listed first-party text/tool models not previously removed. The first inventory of each Source is a silent baseline. Reading the dialog does not count a view. A visible menu reports its IDs with `PUT /api/home/preferences` (`{"vibey_hint_viewed": [...]}`); × sends `{"vibey_hint_dismissed": [...]}` instead. After three views or one dismissal the IDs leave the hint across the account's devices, not the provider list. |
 | PUT `/api/models/agents/<backend>/models` | `{baseline: BackendModel[], models: BackendModel[], renames?: {<old_id>: <new_id>}, expected_suppliers?: {<id>: [{source_id, model_id}]}, force?: boolean, would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded `409`, stale-candidate `409`, `{agent: AgentSupply}`, or `{agent: AgentSupply, removed_hops: RouteHopRef[], interrupted: SupplyGap[]}` | Applies one full-list backend catalog edit with optimistic merge. OpenCode rows require a literal `native_protocol: openai_responses | anthropic`; rows for other backends forbid it. Each caller addition still absent from the latest list starts automatic without a route key. A listed supplier-projection mismatch refuses atomically with the separate exact shape `{ok: false, contract_version, error: "candidate_suppliers_changed", detail, changed}`; a concurrently added row keeps its existing Route. A removal whose row has a Route, or whose row an enabled Agent selects, uses the exact echoed-plan guard and then atomically removes that Route (see **Model-list save** under Supply guard). Its success carries `removed_hops` and `interrupted` whenever either is nonempty; any other removal is ordinary `{agent}` success. Supplier inventory remains unchanged. |
 | GET `/api/models/catalog/models-dev?query=<text>` | → `{matches: ModelsDevMatch[]}` | Read-only metadata lookup through the server-owned conditional cache. Results keep the shipped provider fields, deduplicate aggregator copies by model id, rank first-party matches first, add `first_party`, derive `native_protocol` from the model id's last path segment through the vendor map, cap results at 8, and never persist automatically. Each result states `match_kind`: `exact` for a literal identity match, `closest` for an inferred base or a text suggestion. Without an exact identity a guarded suffix match leads the suggestions. Its selectable `model_id` is the requested ID, including any namespace; `models_dev_id` identifies the registered base supplying metadata. An exact qualified catalog identity uses that provider's own copy and precedes text suggestions. |
+| GET `/api/models/bots` | → `{bots: BotSupply[]}` | Visible Bots in roster order. Agent model and effort, first runnable source and whether it is the first hop (`usual`); otherwise `waiting` if any hop can recover unaided, `interrupted` if action is required, `none` for `no_model` or `no_source`. Earliest known `retry_at` and separate `reason`/`action_source` can coexist. Cached exhausted balances block this projection only; a known limit reset is an unattended recovery. Readable under the same role policy even with the Hub disabled; no provider request. |
 | GET `/api/models/agents/<backend>/chains` | → `{chains: AgentChain[]}` | Hub only. Returns the complete Overview model set in menu order, followed by a selected model or configured Route not already present. All members share one config snapshot and observation time. Direct returns the documented `direct_mode` error. |
 | GET `/api/models/agents/<backend>/chain?model=<id>` | → `{chain: AgentChain}` | Hub only. Direct returns the documented `direct_mode` error. |
 | PUT `/api/models/agents/<backend>/chain?model=<id>` | `{hops: RouteHop[], cache_ttl?: "5m" | "30m" | "1h" | "12h" | null, force?: boolean, would_remove_hops?: RouteHopRef[], would_interrupt?: SupplyGap[]}` → guarded `409`, `422 cache_ttl_unsupported`, or `{chain, removed_hops, interrupted}` | Nonempty hops save an exact manual override, including equal-to-automatic arrays. On Vibey routes, `cache_ttl` is a route-wide C-9 clearing override; omitted/null uses the built-in estimate. It is rejected on non-Vibey routes. Confirmed official OpenAI Responses GPT-5.6+ routes may explicitly request the 30m default or opt into 12h; both are wired as `prompt_cache_options.ttl` and usage accounting keeps their write lifetimes separate. Custom relays never receive OpenAI-specific cache options. Empty hops remain accepted and use DELETE Restore semantics with identical exact effective-removal/supply guards. New pairs validate canonical ids, Source eligibility/existence and retirement; API-key pairs do not require inventory membership, while subscriptions retain existing membership admission/stale-hop retention. Only nonempty replacement uses the protected-supply-only `mutation.route_replace` guard. |
@@ -1739,16 +1740,37 @@ A report beside the quota summary, not part of it: a forced quota read resumes p
 Sources, and a balance never may. It covers `kind: api_key`, `supply_channel: hub` Sources.
 
 The Source's effective address decides where to ask. An official vendor host is asked only
-if its API tells an ordinary key its balance (`api.deepseek.com`: `GET /user/balance`);
-other vendors' Sources are listed in `unsupported`. Any other host is asked once, without
-the key, what it is: sub2api refuses a keyless `GET /v1/usage` with 401 and the code
-`API_KEY_REQUIRED`. A host that is no known relay is asked again after seven days. An address whose host name is not
+if its API tells an ordinary key something:
+
+| Host | Address | What it tells |
+| --- | --- | --- |
+| `api.deepseek.com` | `GET /user/balance` | The account's balance per currency |
+| `api.moonshot.cn`, `api.moonshot.ai` | `GET /v1/users/me/balance` | The account's balance, in CNY and USD |
+| `open.bigmodel.cn`, `api.z.ai` | `GET /api/monitor/usage/quota/limit` (key without `Bearer`) | A coding plan's used shares, no amounts |
+| `api.minimax.cn`, `api.minimaxi.com`, `api.minimax.io` | `GET /backend/account/token_plan/remains_percent` | A plan's used shares, no amounts |
+| `openrouter.ai` | `GET /api/v1/key` | This key's own cap and spend, not the account's credits |
+
+The two plan addresses refuse a pay-as-you-go key whose model calls work, so a refusal there
+means "tells this key nothing". Such Sources, and those of other vendors, are listed in
+`unsupported`. Any other host is asked once, without the key, what it is: sub2api refuses a
+keyless `GET /v1/usage` with 401 and the code `API_KEY_REQUIRED`; new-api and one-api state a
+`quota_per_unit` in `GET /api/status`. A host that is no known relay is asked again after
+seven days, or once Avibe knows another relay. An address whose host name is not
 ASCII is never asked: libraries disagree on the domain it names.
 
 The adapter reads the key and sends it only to the host in the credential's own stored
 address, follows no redirect, and returns parsed figures. No key, address or upstream text
 is in an error, a log line or an answer. A relay's keys are read one after another; a 429,
 a 5xx or a lost connection ends the round for that host.
+
+On new-api the key's own quota comes from `GET /api/usage/token/`, with the user's wallet when
+the key may see it. That address shares its rate limit with sign-ins (20 in 20 minutes), so a round reads at most
+ten keys, the ones asked longest ago first, and is followed by a rest of two minutes per read and ten at
+least. No forced read, new key or restart shortens the rest; until it is over, a new key reads as not
+available. one-api and older
+new-api answer the billing pair `/v1/dashboard/billing/subscription` and `/usage` instead. It
+is reported as the key's cap; where an administrator made it speak of the account, nothing in
+the answer says so.
 
 Keys on one relay that report the same balance are one entry with several `source_ids`. A
 relay names no account, so this rests on the amounts alone: when they differ, the first key
@@ -1757,7 +1779,8 @@ balance. Two wallets that hold the same sum are therefore shown once; amounts ar
 
 The controller reads every account once an hour while Model Hub is enabled and keeps seven
 days of amounts in `model_hub_balances.json` beside the other Model Hub state.
-`daily_fall` adds up the falls between them and leaves out rises (top-ups).
+`daily_fall` adds up the falls between them and leaves out rises (top-ups); `pace_days` says how
+many days of readings that rests on.
 
 ## Subscription quota
 

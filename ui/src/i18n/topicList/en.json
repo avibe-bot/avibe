@@ -179,6 +179,10 @@
     "workspaceNotice": {
       "openSession": "Open conversation"
     },
+    "quotaNotice": {
+      "waiting": "{{source}} quota used up. This conversation continues by itself when it is back.",
+      "waitingReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}; this conversation continues by itself then."
+    },
     "compose": {
       "placeholderArchived": "This topic is archived — read-only",
       "placeholderSystem": "Avibe posts workspace notifications here — this conversation does not accept messages",
@@ -318,5 +322,8 @@
   },
   "archived": {
     "empty": "No archived topics."
+  },
+  "waits": {
+    "subtitle": "What partners and topics scheduled for themselves: wake on time, or wait for something to happen."
   }
 }

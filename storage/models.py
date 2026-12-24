@@ -449,6 +449,9 @@ mail_outbox = Table(
     Column("waiting_since", String, nullable=False),
     Column("attempted_at", String),
     Column("accepted_at", String),
+    Column("sealed", LargeBinary),
+    Column("sealed_for", String),
+    Column("sealed_at", String),
     # After reset only the local status receipt survives, never a sendable binding.
     Column("backend_origin", String),
     Column("local_instance_id", String),
@@ -709,6 +712,15 @@ run_definitions = Table(
     Index("ix_run_definitions_session_pending", "session_id", "enabled", "deleted_at", "retired_at"),
     Index("ix_run_definitions_agent", "agent_name"),
     Index("ix_run_definitions_updated", "updated_at"),
+)
+
+task_clock = Table(
+    "task_clock", metadata,
+    Column("definition_id", String, primary_key=True),
+    Column("generation", String, nullable=False),
+    Column("cron", Text, nullable=False),
+    Column("timezone", String, nullable=False),
+    Column("through_utc", String, nullable=False),
 )
 
 # Runtime-owned: a full-row definition edit must not overwrite an active incident.

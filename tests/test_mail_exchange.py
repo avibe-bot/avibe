@@ -29,7 +29,7 @@ from storage import models
 from storage.db import get_cached_sqlite_engine
 from tests.mail_relay_double import Connection, Pipes, RelayDouble, key_id, uid
 from tests.test_mail import _seed
-from tests.test_mail_peer import _owner
+from tests.test_mail_peer import _friend, _legacy_hold, _opened, _owner
 from vibe import mail_custody as custody, mail_identity as identity
 
 
@@ -90,6 +90,12 @@ class Homes:
     def start(self):
         for name in self.services:
             assert self.tick(name) == State.READY
+        self.make_friends()
+
+    def make_friends(self):
+        for name, peer in (("One", "Two"), ("Two", "One")):
+            with self.services[name].engine.begin() as conn:
+                _friend(conn, self.relay.keys[peer], Binding("https://backend.test", name))
 
     def send(self, bot="bob"):
         return self.use("One").send("ses_alice", Address(bot, "two"), "subject", "private message")
@@ -106,7 +112,7 @@ class Homes:
 
     def switch_off(self, name):
         with self.services[name].engine.begin() as conn:
-            conn.execute(models.state_meta.delete().filter_by(key="experimental.mailbox"))
+            conn.execute(models.mail_names.update().values(closed_at="now"))
 
 
 @pytest.fixture
@@ -130,6 +136,7 @@ def _round_trip(homes):
     original, = store.list_for("alice", sent=True)
     reply, = store.read_unread("alice", 1, "ses_alice")
     assert reply.body == "acknowledged" and reply.in_reply_to == original.message_id
+    assert original.outgoing.state == "taken"
     assert not homes.relay.rows and not homes.relay.notes
 
 
@@ -165,8 +172,13 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     assert reply.outcome == Outcome.ACCEPTED and reply.to_addr == "alice@new-name.avibe.email"
     assert selectors == [{"instance_id": "One"}, {"instance_id": "One"}]
     assert [r.to for r in server.rows.values()] == ["One"]
-    with pytest.raises(mail.MailError, match="not_found"):
-        service.send("ses_bob", Address("alice", "one"), "Re", "wrong address", reply_to=parent.id)
+    with pytest.raises(mail.MailError, match="reply_address") as exc:
+        service.send("ses_bob", Address("alice", "other"), "Re", "wrong address", reply_to=parent.id)
+    assert exc.value.details == {"to": "alice@other.avibe.email"}
+    sent_again = service.send("ses_bob", Address("alice", "one"), "Hello", "another letter")
+    assert sent_again.outcome == Outcome.ACCEPTED and sent_again.to_addr == reply.to_addr
+    assert selectors == [{"instance_id": "One"}] * 4
+    assert [r.to for r in server.rows.values()] == ["One", "One"]
     homes.use("One")
     config = V2Config.load()
     config.remote_access.vibe_cloud.public_url = "https://new-name-app.example.test"
@@ -175,8 +187,10 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     store = MailStore(homes.use("One").engine)
     sent, = store.list_for("alice", sent=True)
     assert sent.id == original.row_id
-    received, = store.read_unread("alice", 1, "ses_alice")
-    assert received.body == "private answer" and received.in_reply_to == sent.message_id
+    received = {row.body: row for row in store.read_unread("alice", 2, "ses_alice")}
+    assert set(received) == {"private answer", "another letter"}
+    assert received["private answer"].in_reply_to == sent.message_id
+    assert received["another letter"].in_reply_to is None
     assert not server.rows
 
 
@@ -195,11 +209,11 @@ def test_reply_missing_author_then_changed_key(homes):
     del server.keys["One"]
     assert homes.tick("One", restart=True) == State.READY
     homes.use("Two")
-    held = service.send("ses_bob", None, "Re", "text", reply_to=parent.id)
-    assert held.outcome == Outcome.HELD and held.to_addr == parent.from_addr and not server.rows
-    store = PeerMailStore(MailStore(service.engine), Binding("https://backend.test", "Two"), "two")
-    question, = _owner(store).questions()
-    assert question.instance_id == "One" and question.key_id == server.keys["One"].key_id
+    changed = service.send("ses_bob", None, "Re", "text", reply_to=parent.id)
+    assert changed.outcome == Outcome.KEY_CHANGED and changed.to_addr == parent.from_addr and not server.rows
+    assert changed.letter_id is changed.row_id is None
+    store = homes.store("Two")
+    assert not _owner(store).questions() and not store.store.list_for("bob", sent=True)
 
 
 def test_reply_from_pin_uses_instance_even_when_label_was_reassigned(homes, monkeypatch):
@@ -210,6 +224,7 @@ def test_reply_from_pin_uses_instance_even_when_label_was_reassigned(homes, monk
     service = homes.use("Two")
     server = homes.relay
     server.keys["One"] = replace(server.keys["One"], label="elsewhere")
+    homes.make_friends()  # current local friend name, not a directory alias
     sent = service.send("ses_bob", Address("alice", "elsewhere"), "new", "new address")
     assert sent.outcome == Outcome.ACCEPTED
     monkeypatch.setattr(mail_exchange, "_SUBMIT_WAIT", 0)
@@ -245,6 +260,7 @@ def test_lost_answers_and_restarts(homes, side):
     assert candidate and homes.tick("One", restart=True) == State.READY
     assert identity.read_snapshot().current == candidate and homes.pipes.calls["provision"] == 1
     assert homes.tick("Two") == State.READY
+    homes.make_friends()
     server.losses["send"] = side
     good, refused = homes.send(), homes.send("absent")
     assert good.letter_id and refused.letter_id and good.outcome == Outcome.WAITING
@@ -252,6 +268,9 @@ def test_lost_answers_and_restarts(homes, side):
     assert homes.tick("One", restart=True) == State.RETRY
     assert homes.tick("One", restart=True) == State.READY
     assert {r.row["letter_id"] for r in server.rows.values()} == {good.letter_id, refused.letter_id}
+    copies = [sealed for sealed, (_, key, _) in homes.pipes.letters.items() if key == good.letter_id]
+    assert len(copies) == 1  # A lost reply and a restart must reuse the original envelope.
+    assert all(r.row["sealed"] == copies[0] for r in server.rows.values() if r.row["letter_id"] == good.letter_id)
     server.losses.update(pull=side, ack=side, refuse=side)
     for _ in range(4):
         server.advance(600)
@@ -262,9 +281,9 @@ def test_lost_answers_and_restarts(homes, side):
     server.losses.update(notes=side, kept=side)
     for _ in range(3):
         homes.tick("One", restart=True)
-    assert homes.outcome("One", good.letter_id) == Outcome.ACCEPTED
-    assert homes.outcome("One", refused.letter_id) == Outcome.NO_SUCH_BOT
-    assert not server.notes
+    assert homes.outcome("One", good.letter_id) == Outcome.TAKEN
+    assert homes.outcome("One", refused.letter_id) == Outcome.REFUSED
+    assert not server.notes and not server.receipts
     homes.switch_off("One")
     server.losses["delete"] = side
     assert homes.tick("One") == State.RETRY
@@ -275,7 +294,34 @@ def test_lost_answers_and_restarts(homes, side):
     assert server.calls == before
 
 
-def test_unusable_slot_and_directory_outage_never_dispose(homes):
+def test_envelope_and_departure_committed_before_send_and_cleared_on_acceptance(homes, monkeypatch):
+    from sqlalchemy import select
+
+    homes.start()
+    table = models.mail_outbox
+    engine = homes.use("One").engine
+    recorded = []
+    original = Connection.request
+
+    def observe(conn, method, path, data, headers):
+        if path.endswith("/send"):
+            body = json.loads(data)
+            with engine.connect() as db:
+                row = db.execute(select(table).filter_by(letter_id=body["letter_id"])).one()
+                recorded.append((row.attempted_at, row.sealed_at, row.sealed_for, row.sealed, body))
+        return original(conn, method, path, data, headers)
+
+    monkeypatch.setattr(Connection, "request", observe)
+    sent = homes.send()
+    assert sent.outcome == Outcome.ACCEPTED
+    (attempted, at, key, sealed, body), = recorded
+    assert attempted and at and key == body["recipient_key_id"] and custody.encode_field(sealed) == body["sealed"]
+    with engine.connect() as db:
+        row = db.execute(select(table).filter_by(letter_id=sent.letter_id)).one()
+        assert row.sealed is row.sealed_for is row.sealed_at is None
+
+
+def test_unusable_slot_defers_but_friend_delivery_needs_no_directory(homes):
     homes.start()
     homes.send()
     homes.tick("One")
@@ -290,8 +336,8 @@ def test_unusable_slot_and_directory_outage_never_dispose(homes):
     del server.override["pull"]
     server.advance()
     server.override["lookup"] = (503, {"error": "unavailable"})
-    assert homes.tick("Two", restart=True) == State.RETRY
-    assert not homes.received() and not server.calls["refuse"] and not server.calls["ack"]
+    assert homes.tick("Two", restart=True) == State.READY
+    assert homes.received() and not server.calls["refuse"] and server.calls["ack"]
     del server.override["lookup"]
     server.advance(61)  # Still inside the first lease. Do not await re-delivery.
     assert homes.tick("Two") == State.READY and len(homes.received()) == 1
@@ -327,6 +373,128 @@ def test_unmatched_restore_never_replaces_or_refuses(homes):
     identity.mail_key_path().write_bytes(original)
     assert homes.tick("Two", restart=True) == State.READY
     assert len(homes.received()) == 1 and not homes.relay.calls["refuse"]
+
+
+def test_preview_pause_restart_preserves_both_directions_and_withdrawal(homes):
+    from sqlalchemy import select
+
+    homes.start()
+    assert homes.send().outcome == Outcome.ACCEPTED
+    other = homes.use("Two")
+    homes.relay.losses["send"] = "before"
+    pending = other.send("ses_bob", Address("alice", "one"), "", "outbound")
+    assert pending.outcome == Outcome.WAITING
+    gate = models.state_meta
+    with other.engine.begin() as conn:
+        conn.execute(gate.delete().filter_by(key="letters.preview"))
+    calls, helper = homes.relay.calls.copy(), homes.pipes.calls.copy()
+    homes.relay.advance(300)
+    assert homes.tick("Two", restart=True) == State.OFF
+    work = ExchangeWork(other.engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None) == ([], False)
+    assert work.service is None and homes.relay.live("Two")
+    assert homes.relay.calls == calls and homes.pipes.calls == helper
+    with other.engine.begin() as conn:
+        assert not mail.mailbox_enabled(conn)
+        assert conn.scalar(select(models.mail_names.c.name).filter_by(bot="bob", closed_at=None))
+        assert conn.scalar(select(models.mail_outbox.c.state).filter_by(letter_id=pending.letter_id)) == "waiting"
+        assert not conn.scalar(select(models.mail_letters.c.id).filter_by(route="incoming"))
+        conn.execute(gate.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+    assert homes.tick("Two", restart=True) == State.READY
+    assert len(homes.received()) == 1 and homes.outcome("Two", pending.letter_id) == Outcome.ACCEPTED
+    assert homes.tick("One") == State.READY
+    assert MailStore(homes.use("One").engine).read_unread("alice", 1, "ses_alice")[0].body == "outbound"
+
+
+def test_pause_at_last_guard_does_not_send_or_withdraw(homes, monkeypatch):
+    homes.start()
+    engine = homes.use("One").engine
+    relay = homes.relay
+    seal = identity.seal_letter
+
+    def pause_after_sealing(*args, **kwargs):
+        sealed = seal(*args, **kwargs)
+        if kwargs["content"] != b"\0":
+            with engine.begin() as conn:
+                conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+        return sealed
+
+    monkeypatch.setattr(identity, "seal_letter", pause_after_sealing)
+    pending = homes.send()
+    assert pending.outcome == Outcome.WAITING and not relay.calls["send"]
+    homes.switch_off("One")
+    calls = relay.calls.copy()
+    assert homes.tick("One", restart=True) == State.OFF
+    assert relay.calls == calls and relay.live("One")
+    with engine.begin() as conn:
+        conn.execute(models.state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+    assert homes.tick("One", restart=True) == State.OFF
+    assert relay.calls["delete"] == 1 and not relay.live("One")
+
+
+def test_no_preview_no_worker_or_key(homes):
+    from sqlalchemy import select
+
+    engine = homes.use("One").engine
+    with engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+    assert ExchangeWork(engine, None).scan(limit=1, occupied=set(), cursor=None) == ([], False)
+    assert homes.tick("One") == State.OFF
+    assert not identity.mail_key_path().exists() and not homes.pipes.calls and not homes.relay.calls
+    assert not (mail_exchange.get_state_dir() / "mail-exchange.lock").exists()
+    with engine.connect() as conn:
+        assert not conn.scalar(select(models.state_meta.c.key).where(models.state_meta.c.key.in_(("mail.exchange", "letters.preview"))))
+
+
+def test_off_scan_is_read_only_without_a_config_or_a_key(homes, monkeypatch):
+    from sqlalchemy import event
+
+    engine = homes.use("One").engine
+    with engine.begin() as conn:
+        conn.execute(models.mail_names.delete())  # fresh instance fixture
+        conn.execute(models.state_meta.insert().values(key="experimental.mailbox", value_json='{"enabled":true}', updated_at="t"))
+    work = ExchangeWork(engine, None)
+    statements = []
+
+    def collect(_, cursor, sql, params, *args):
+        statements.append((sql, params))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("read config while off")
+
+    monkeypatch.setattr(V2Config, "read_network", unexpected)
+    event.listen(engine, "before_cursor_execute", collect)
+    try:
+        assert work.scan(limit=1, occupied=set(), cursor=None) == ([], False)
+    finally:
+        event.remove(engine, "before_cursor_execute", collect)
+    assert len(statements) == 3 and all(sql.startswith("SELECT") for sql, _ in statements)
+    with engine.connect() as conn:
+        sql, args = statements[1]
+        plan = list(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args))
+        assert any("SEARCH mail_names USING COVERING INDEX ix_mail_names_open" in row[3] for row in plan)
+    assert not identity.mail_key_path().exists() and not homes.pipes.calls and not homes.relay.calls
+    assert work.service is None
+
+
+def test_registration_uses_a_confirmed_label_and_full_sync_pool(homes, monkeypatch):
+    from core.mail_exchange_work import registration_known
+
+    engine = homes.use("One").engine
+    config = V2Config.load()
+    events = []
+    monkeypatch.setattr(mail_exchange, "publish_mailboxes_updated", lambda: events.append("registered"))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+        assert not registration_known(conn, config, "one")
+    assert homes.tick("One") == State.READY
+    assert homes.tick("One", restart=True) == State.READY
+    assert events == ["registered"]
+    with engine.connect() as conn:
+        assert registration_known(conn, config, "one")
+        assert not registration_known(conn, config, "two")
+        config.remote_access.vibe_cloud.instance_id = "Another"
+        assert not registration_known(conn, config, "one")
 
 
 def test_off_unpaired_and_missing_relay_are_helper_free(homes):
@@ -365,6 +533,22 @@ def test_a3_malformed_inner_fields_are_not_ambiguous_leases(homes):
         server.override["pull"] = 200, dict(letters=rows, poll_after_seconds=30)
         assert homes.tick("Two", restart=True) == State.RETRY
     assert homes.pipes.calls["open"] == server.calls["refuse"] == 1 and not server.calls["ack"]
+
+
+def test_both_news_batches_can_be_returned_and_collected_together(homes):
+    homes.start()
+    server = homes.relay
+    relay = Relay(("https://backend.test", "One", server.devices["One"]), lambda: None)
+    for _ in range(64):
+        key = uid()
+        server.notes[key] = "One", dict(id=key, letter_id=uid(), reason="key_replaced")
+        key = uid()
+        item = dict(id=key, letter_id=uid(), receipt=custody.encode_field(bytes(32)))
+        server.receipts[key] = "One", item, server.now + timedelta(days=21)
+    news = relay.notes([])
+    assert len(news) == 128 and {n.id for n in news} == server.notes.keys() | server.receipts.keys()
+    assert not relay.notes([n.id for n in news])
+    assert not server.receipts and not server.notes
 
 
 def test_reject_crossed_and_unbounded_answers(homes):
@@ -416,7 +600,7 @@ assert MailExchange(get_cached_sqlite_engine()).tick() == 2
     assert homes.relay.calls["ack"] == 1 and len(homes.received()) == 1
 
 
-def test_boundaries_recheck_pairing_and_switch_before_release(homes):
+def test_boundaries_recheck_pairing_and_switch_before_release(homes, monkeypatch):
     homes.start()
     homes.send()
     server = homes.relay
@@ -427,7 +611,15 @@ def test_boundaries_recheck_pairing_and_switch_before_release(homes):
         config.save()
 
     prior = server.keys["Two"]
-    server.after["lookup"] = repair  # The open has returned but admission is no longer valid.
+    real_open = identity.open_letter
+
+    def opened(*args, **kwargs):
+        result = real_open(*args, **kwargs)
+        monkeypatch.setattr(identity, "open_letter", real_open)
+        repair()
+        return result
+
+    monkeypatch.setattr(identity, "open_letter", opened)
     assert homes.tick("Two") == State.UNPAIRED
     assert not homes.received() and not server.calls["ack"] and not server.calls["refuse"]
     server.advance(121)
@@ -520,7 +712,9 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
         server.override["send"] = {"key_changed": 409, "unavailable": 503, "broken": 200}[failure], {"error": failure}
     sent = homes.send()
     store = homes.store("One")
-    assert sent.outcome == (Outcome.GIVEN_UP if failure == "deadline" else Outcome.WAITING)
+    assert sent.outcome == Outcome.WAITING
+    if failure == "deadline":
+        assert store.status(sent.letter_id).waiting_since == server.now.isoformat()
     assert server.calls["send"] == int(failure in ("key_changed", "unavailable", "broken"))
     possible = failure in ("broken", "unavailable")
     assert bool(sent.attempted_at) == possible
@@ -573,7 +767,7 @@ def test_outbox_stops_at_first_network_failure(homes):
     assert not server.rows
 
 
-def test_send_backoff_does_not_delay_incoming_or_extend_deadline(homes):
+def test_certain_refusal_renews_only_the_envelope_until_the_original_day_fourteen(homes):
     homes.start()
     server = homes.relay
     server.override["send"] = 429, {"error": "rate_limited"}
@@ -588,8 +782,21 @@ def test_send_backoff_does_not_delay_incoming_or_extend_deadline(homes):
     server.advance(86400)
     server.override["get"] = 503, {"error": "unavailable"}
     homes.tick("One", restart=True)
-    assert homes.outcome("One", pending.letter_id) == Outcome.GIVEN_UP
+    status = homes.store("One").status(pending.letter_id)
+    assert status.state == "waiting" and not status.attempted_at and status.waiting_since == server.now.isoformat()
     assert server.calls["send"] == 2
+    assert sum(key == pending.letter_id for _, key, _ in homes.pipes.letters.values()) == 1
+    del server.override["get"]
+    homes.tick("One", restart=True)
+    assert server.calls["send"] == 3
+    assert sum(key == pending.letter_id for _, key, _ in homes.pipes.letters.values()) == 2
+    server.advance(13 * 86400 - 74)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", pending.letter_id) == Outcome.WAITING
+    server.advance(1)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", pending.letter_id) == Outcome.GIVEN_UP
+    assert server.calls["send"] == 4
 
 
 def test_state_notes_and_key_change_relookup(homes):
@@ -613,26 +820,43 @@ def test_state_notes_and_key_change_relookup(homes):
     server.after["lookup"] = lambda: server.keys.update(Two=type(server.keys["Two"])(
         "Two", "two", rotated.seal_key, rotated.sign_key, rotated.key_id))
     calls = server.calls["send"]
-    assert homes.send().outcome == Outcome.HELD and server.calls["send"] == calls
+    changed = homes.send()
+    assert changed.outcome == Outcome.KEY_CHANGED and server.calls["send"] == calls
+    assert changed.row_id and homes.outcome("One", changed.letter_id) == "key_changed"
     assert len(server.rows) == 2
 
 
-def test_sender_checked_once_per_pull_and_first_note_wins(homes):
+def test_legacy_failure_notes_do_not_stop_collection_of_current_notes(homes):
+    homes.start()
+    expected = {}
+    for outcome in (Outcome.NO_SUCH_BOT, Outcome.UNVERIFIED_SENDER, Outcome.REFUSED):
+        sent = homes.send()
+        expected[sent.letter_id] = outcome
+        row_id = next(key for key, row in homes.relay.rows.items() if row.row["letter_id"] == sent.letter_id)
+        homes.relay.note(row_id, outcome.value)
+    homes.tick("One")
+    assert not homes.relay.notes
+    assert {key: homes.outcome("One", key) for key in expected} == expected
+
+
+def test_no_sender_lookup_on_pull_and_first_note_wins(homes):
     homes.start()
     server = homes.relay
     sent = homes.send()
     homes.send()
     lookups = server.calls["lookup"]
     homes.tick("Two")
-    assert len(homes.received()) == 2 and server.calls["lookup"] == lookups + 1
+    assert len(homes.received()) == 2 and server.calls["lookup"] == lookups
     homes.send()
     homes.tick("Two")
-    assert server.calls["lookup"] == lookups + 4
-    for reason in ("expired", "key_replaced"):
+    assert server.calls["lookup"] == lookups + 2
+    # Discard this letter's positive evidence to test the order of negative notes alone.
+    server.receipts = {k: v for k, v in server.receipts.items() if v[1]["letter_id"] != sent.letter_id}
+    for reason in ("unreadable", "key_replaced"):
         key = uid()
         server.notes[key] = ("One", dict(id=key, letter_id=sent.letter_id, reason=reason))
     homes.tick("One")
-    assert not server.notes and homes.outcome("One", sent.letter_id) == Outcome.EXPIRED
+    assert not server.notes and homes.outcome("One", sent.letter_id) == Outcome.UNREADABLE
 
 
 @pytest.mark.parametrize("code,outcome", [("no_mailbox", Outcome.NO_MAILBOX), ("mailbox_full", Outcome.MAILBOX_FULL)])
@@ -644,6 +868,57 @@ def test_terminal_send_reasons(homes, code, outcome):
     with homes.use("One").engine.connect() as conn:
         assert mail_failures.count(conn, "alice") == 0  # The send result already told this Bot.
     homes.tick("One")
+    assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
+def test_submission_returns_receipt_that_arrived_before_send_finished(homes):
+    from sqlalchemy import select
+
+    homes.start()
+    store = homes.store("One")
+
+    def arrived():
+        # The sender has committed possible departure, but not relay acceptance.
+        with store.store.engine.connect() as conn:
+            row = conn.execute(select(models.mail_outbox)).one()
+        assert row.attempted_at and row.state == "waiting"
+        store.confirm(row.letter_id, row.receipt)
+
+    homes.relay.after["send"] = arrived
+    sent = homes.send()
+    assert sent.outcome == Outcome.TAKEN and sent.attempted_at is None
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+
+
+@pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])
+def test_command_reads_ended_submission_after_losing_admission(homes, monkeypatch, reset, expected):
+    from core import mail_names
+    from core.handlers.mail import _deliver_remote
+
+    homes.start()
+    service = homes.use("One")
+    with service.engine.begin() as conn:
+        conn.execute(models.mail_names.delete().where(models.mail_names.c.bot != "alice"))
+    dispatch = homes.relay.dispatch
+    homes.relay.override["send"] = 409, {"error": "state_changed"}
+
+    def close(caller, action, body):
+        answer = dispatch(caller, action, body)
+        if action == "send":
+            with service.engine.begin() as conn:
+                if reset:
+                    mail_names.close_mailbox(conn, None, mail._now())
+                    table = models.mail_outbox
+                    mail.outbox_end(conn, table.c.state == "waiting", "pairing_reset")
+                    conn.execute(table.update().values(backend_origin=None, local_instance_id=None, target_id=None))
+                    conn.execute(models.mail_open_limits.delete())
+                else:
+                    mail_names.edit(conn, "close", {"bot": "alice"})
+        return answer
+
+    monkeypatch.setattr(homes.relay, "dispatch", close)
+    result = _deliver_remote(service, "ses_alice", Address("bob", "two"), "", "subject", "body", None, "send")
+    assert result["ok"] is False and result["code"] == result["outcome"] == expected
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
 
 
@@ -698,9 +973,15 @@ def _hold_after_rotation(homes):
     del homes.relay.keys["One"], homes.relay.registered["One"]
     assert homes.tick("One", restart=True) == State.READY
     assert homes.send().outcome == Outcome.ACCEPTED
+    homes.make_friends()
+    store = homes.store("Two")
+    row, = homes.relay.rows.values()
+    peer = homes.relay.keys["One"]
+    opened = _opened(peer, row.row["letter_id"], homes.relay.keys["Two"])
+    sealed = row.row["sealed"]
+    _legacy_hold(store, peer, opened=opened, sealed=custody.decode_field(sealed, len(sealed) * 3 // 4))
     assert homes.tick("Two") == State.READY and len(homes.received()) == 1
-    binding = Binding("https://backend.test", "Two")
-    return PeerMailStore(MailStore(homes.use("Two").engine), binding, "two")
+    return store
 
 
 def test_approved_hold_survives_restart_without_second_disposition(homes):
@@ -843,7 +1124,7 @@ def test_release_rejection_ends_locally(homes):
     assert len(homes.received()) == 1 and not homes.relay.calls["refuse"]
 
 
-def test_submission_can_run_between_two_opens(homes):
+def test_submission_can_run_between_two_opens(homes, monkeypatch):
     homes.start()
     homes.send()
     homes.send()
@@ -855,7 +1136,15 @@ def test_submission_can_run_between_two_opens(homes):
             assert service.submitting.wait(5)
 
         future = None
-        homes.relay.after["lookup"] = submit
+        real_open = identity.open_letter
+
+        def opened(*args, **kwargs):
+            result = real_open(*args, **kwargs)
+            monkeypatch.setattr(identity, "open_letter", real_open)
+            submit()
+            return result
+
+        monkeypatch.setattr(identity, "open_letter", opened)
         homes.tick("Two")
         assert future.result(timeout=5).outcome == Outcome.ACCEPTED
     assert homes.pipes.calls["open"] == 1
@@ -1128,8 +1417,15 @@ def test_blocked_author_needs_no_lookup_and_blocked_label_spends_misses(homes):
 def test_miss_limit_is_per_bot(homes):
     homes.start()
     service = homes.use("One")
+    calls = homes.relay.calls.copy()
+    with pytest.raises(mail.MailError, match="not_a_friend"):
+        service.send("ses_alice", Address("bob", "unknown"), "test", "text")
+    assert homes.relay.calls == calls
+    # A local friend can be offline. Only actual misses consume the lookup budget.
+    del homes.relay.registered["Two"]
     for _ in range(10):
-        assert service.send("ses_alice", Address("bob", "unknown"), "test", "text").outcome == Outcome.NO_MAILBOX
+        assert homes.send().outcome == Outcome.NO_MAILBOX
+    homes.relay.registered["Two"] = homes.relay.devices["Two"]
     calls = homes.relay.calls.copy()
     with pytest.raises(mail.MailError, match="rate_limited"):
         homes.send()
@@ -1145,7 +1441,7 @@ def test_one_bad_sender_and_notes_do_not_stop_other_letters_or_outbox(homes):
     homes.send()
     homes.send()
     bad, good = relay.rows.values()
-    # One verified sender has an unusable label, the other is healthy.
+    # One sender is not a friend, the other is healthy.
     relay.keys["Other"] = replace(relay.keys["One"], instance_id="Other", label="two")
     relay.devices["Other"] = relay.registered["Other"] = uid()
     homes.pipes.letters[bad.row["sealed"]][2]["sender_id"] = "Other"
@@ -1158,7 +1454,7 @@ def test_one_bad_sender_and_notes_do_not_stop_other_letters_or_outbox(homes):
     relay.advance(32)
     relay.override["notes"] = 429, {"error": "rate_limited"}
     assert homes.tick("Two") == State.RETRY
-    assert good.row["id"] not in relay.rows and bad.row["id"] in relay.rows
+    assert good.row["id"] not in relay.rows and bad.row["id"] not in relay.rows
     assert homes.outcome("Two", outgoing.letter_id) == Outcome.ACCEPTED
     homes.send()
     relay.advance(35)
@@ -1167,7 +1463,7 @@ def test_one_bad_sender_and_notes_do_not_stop_other_letters_or_outbox(homes):
     relay.keys["Other"] = replace(relay.keys["Other"], label="other")
     relay.advance(61)
     homes.tick("Two")
-    assert bad.row["id"] not in relay.rows and len(homes.received()) == 3
+    assert bad.row["id"] not in relay.rows and len(homes.received()) == 2
 
 
 def test_bad_curve_cannot_pin_or_stall_retries(homes):
@@ -1179,6 +1475,8 @@ def test_bad_curve_cannot_pin_or_stall_retries(homes):
     relay.global_bytes = 1024**3
     bad = homes.send()
     service = homes.use("One")
+    with service.engine.begin() as conn:
+        _friend(conn, relay.keys["Third"], Binding("https://backend.test", "One"))
     good = service.send("ses_alice", Address("bob", "third"), "hello", "letter")
     assert bad.outcome == good.outcome == Outcome.WAITING
     x = custody.encode_field(bytes(32))
@@ -1233,6 +1531,34 @@ def test_off_even_when_snapshot_or_marker_unusable(homes, damage):
     assert not relay.live("Two") and relay.calls["delete"] == 1
 
 
+def test_exchange_scan_withdraws_on_last_close_without_waiting_for_the_poll(homes):
+    work = ExchangeWork(homes.use("One").engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0]
+    assert work._tick() and homes.relay.live("One")
+    homes.switch_off("One")  # Same clock, running service, no ring hint.
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0]
+    assert work._tick() is None and not homes.relay.live("One")
+    assert homes.relay.calls["delete"] == 1
+
+
+def test_reopen_during_withdrawal_schedules_an_immediate_scan(homes, monkeypatch):
+    work = ExchangeWork(homes.use("One").engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0] and work._tick()
+    homes.switch_off("One")
+    withdraw = mail_exchange._Round.withdraw
+
+    def reopen(round_):
+        withdraw(round_)
+        with round_.engine.begin() as conn:
+            conn.execute(models.mail_names.update().filter_by(bot="alice").values(closed_at=None, generation=uid()))
+        assert not work.scan(limit=1, occupied={"exchange"}, cursor=None)[0]
+
+    monkeypatch.setattr(mail_exchange._Round, "withdraw", reopen)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0]
+    assert work._tick() == 1 and not homes.relay.live("One")
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0] and work._tick() and homes.relay.live("One")
+
+
 def test_off_dormant_marker_needs_no_worker(homes):
     homes.relay.override["get"] = 404, {"error": "not_found"}
     assert homes.tick("One") == State.ABSENT
@@ -1258,7 +1584,7 @@ def test_off_after_pairing_change_retires_old_obligation_without_relay_call(home
     assert homes.relay.calls == calls
 
 
-def test_lost_send_then_full_then_off_is_not_a_definite_failure(homes):
+def test_lost_send_then_full_then_off_still_collects_proof(homes):
     homes.start()
     relay = homes.relay
     relay.losses["send"] = "after"
@@ -1272,7 +1598,113 @@ def test_lost_send_then_full_then_off_is_not_a_definite_failure(homes):
     homes.tick("Two")
     relay.advance()
     homes.tick("One")
-    assert homes.outcome("One", sent.letter_id) == Outcome.NOT_CONFIRMED
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+
+
+@pytest.mark.parametrize("lost_send", [True, False])
+def test_late_receipt_clears_uncertainty_and_failure_notice_after_outage(homes, lost_send):
+    homes.start()
+    server = homes.relay
+    if lost_send:
+        server.losses["send"] = "after"
+    sent = homes.send()
+    homes.tick("Two")
+    assert len(server.receipts) == 1 and len(homes.received()) == 1
+    server.advance(14 * 86400)
+    server.losses["get"] = "before"
+    assert homes.tick("One", restart=True) == State.RETRY
+    server.advance(31)
+    server.losses["get"] = "before"
+    assert homes.tick("One") == State.RETRY
+    expected = Outcome.NOT_CONFIRMED if lost_send else Outcome.EXPIRED
+    assert homes.outcome("One", sent.letter_id) == expected
+    store = homes.store("One").store
+    with store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+    server.advance(6 * 86400)
+    assert store.purge(1) == 0
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN and not server.receipts
+    with store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+    assert store.purge(1) == 1
+
+
+@pytest.mark.parametrize("receipt_first", [True, False])
+@pytest.mark.parametrize("lose_retry", [True, False])
+def test_receipt_outweighs_a_failure_for_a_second_copy_in_either_order(homes, receipt_first, lose_retry):
+    homes.start()
+    server = homes.relay
+    server.losses["send"] = "after"
+    sent = homes.send()
+    server.advance(120)
+    if lose_retry:
+        server.losses["send"] = "after"
+    homes.tick("One", restart=True)
+    first, second = server.rows
+    assert {row.row["letter_id"] for row in server.rows.values()} == {sent.letter_id}
+    store = homes.store("One").store
+    if receipt_first:
+        server.rows[second].lease = server.now + timedelta(minutes=5)
+        homes.tick("Two")
+        homes.tick("One", restart=True)
+        assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+        homes.send()  # Unrelated mail keeps collection active after the receipt.
+    server.note(second, "key_replaced")
+    homes.tick("One", restart=True)
+    assert not server.notes
+    if not receipt_first:
+        assert homes.outcome("One", sent.letter_id) == Outcome.KEY_REPLACED
+        with store.engine.connect() as conn:
+            assert mail_failures.count(conn, "alice") == 1
+        homes.tick("Two")
+        assert first in server.receipts
+        # Only the most recent possible departure still has a live window.
+        server.advance(21 * 86400 - 1)
+        assert not store.purge(1)
+        homes.tick("One", restart=True)
+    assert not server.receipts and homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+    with store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+
+
+def test_late_refusal_refines_local_expiry_without_another_notice(homes):
+    homes.start()
+    sent = homes.send("absent")
+    homes.relay.advance(13 * 86400)
+    homes.tick("Two")
+    assert homes.relay.notes
+    homes.relay.advance(86400)
+    client = homes.store("One")
+    client.expire_acceptances()
+    assert homes.outcome("One", sent.letter_id) == Outcome.EXPIRED
+    client.receipt(sent.letter_id, session_id="ses_alice", answering=True)
+    homes.relay.advance(86400)
+    homes.tick("One", restart=True)
+    assert not homes.relay.notes and homes.outcome("One", sent.letter_id) == Outcome.REFUSED
+    with client.store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+
+
+def test_receipt_must_fit_one_letter_and_cannot_be_replayed_for_another(homes):
+    homes.start()
+    first, second = homes.send(), homes.send()
+    homes.tick("Two")
+    relay = homes.relay
+    answers = {item["letter_id"]: item for _, item, _ in relay.receipts.values()}
+    left, right = answers[first.letter_id], answers[second.letter_id]
+    assert left["receipt"] != right["receipt"]
+    left["receipt"] = right["receipt"]
+    homes.tick("One")
+    assert not relay.receipts
+    assert homes.outcome("One", first.letter_id) == Outcome.ACCEPTED
+    assert homes.outcome("One", second.letter_id) == Outcome.TAKEN
+    with homes.use("One").engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+    relay.advance(14 * 86400)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", first.letter_id) == Outcome.EXPIRED
+    assert homes.outcome("One", second.letter_id) == Outcome.TAKEN
 
 
 def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes):
@@ -1299,39 +1731,62 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
     assert MailStore(service.engine).purge(1) == 0
     homes.tick("One", restart=True)
     service = homes.use("One")
-    assert not server.notes and homes.outcome("One", pending.letter_id) == Outcome.NO_SUCH_BOT
+    assert not server.notes and homes.outcome("One", pending.letter_id) == Outcome.REFUSED
     with service.engine.connect() as conn:
         assert mail_failures.count(conn, "alice") == 1
     polls = server.calls["notes"]
     server.advance(901)
     homes.tick("One")
+    assert server.calls["notes"] > polls
+    assert not MailStore(service.engine).purge(1)
+    polls = server.calls["notes"]
+    server.advance(20 * 86400)
+    homes.tick("One", restart=True)
     assert server.calls["notes"] == polls
     assert MailStore(service.engine).purge(1) == 1
     with service.engine.connect() as conn:
         assert not mail_failures.count(conn, "alice")
 
 
-def test_approved_outbox_gets_full_deadline(homes):
+def test_lost_answer_then_changed_key_counts_one_failure_without_another_send(homes):
     homes.start()
-    homes.send()
+    server = homes.relay
+    server.losses["send"] = "after"
+    lost = homes.send()
+    assert lost.outcome == Outcome.WAITING and lost.attempted_at and len(server.rows) == 1
     homes.use("Two")
-    next_slot = identity.install_candidate(identity.create_candidate()).current
-    peer = replace(homes.relay.keys["Two"], seal_key=next_slot.seal_key, sign_key=next_slot.sign_key, key_id=next_slot.key_id)
+    slot = identity.install_candidate(identity.create_candidate()).current
+    server.keys["Two"] = replace(server.keys["Two"], seal_key=slot.seal_key, sign_key=slot.sign_key, key_id=slot.key_id)
+    for _ in range(2):
+        homes.tick("One", restart=True)
+        assert homes.outcome("One", lost.letter_id) == Outcome.NOT_CONFIRMED
+        assert server.calls["send"] == 1
+        with homes.use("One").engine.connect() as conn:
+            assert mail_failures.count(conn, "alice") == 1
+
+
+def test_reauthorized_friend_replaces_the_pin_without_an_incoming_letter(homes):
+    homes.start()
+    assert homes.send().outcome == Outcome.ACCEPTED
+    homes.use("Two")
+    slot = identity.install_candidate(identity.create_candidate()).current
+    peer = replace(homes.relay.keys["Two"], seal_key=slot.seal_key, sign_key=slot.sign_key, key_id=slot.key_id)
     homes.relay.keys["Two"] = peer
-    sent = homes.send()
-    assert sent.outcome == Outcome.HELD
-    homes.relay.advance(25 * 3600)
-    service = homes.use("One")
-    store = PeerMailStore(MailStore(service.engine), Binding("https://backend.test", "One"), "one")
-    _owner(store).approve(peer.instance_id, peer.key_id, peer.label, peer)
-    homes.tick("One")
-    assert homes.outcome("One", sent.letter_id) == Outcome.ACCEPTED
+    changed = homes.send()
+    assert changed.outcome == Outcome.KEY_CHANGED and changed.row_id is changed.letter_id is None
+    assert not _owner(homes.store("One")).questions()
+    with homes.use("One").engine.begin() as conn:
+        conn.execute(models.mail_friends.delete().filter_by(instance_id="Two"))
+    homes.make_friends()
+    assert homes.send().outcome == Outcome.ACCEPTED and homes.relay.calls["send"] == 2
 
 
 def test_slow_pull_queues_only_from_known_pin(homes, monkeypatch):
     homes.start()
     homes.send()
     service = homes.use("One")
+    with service.engine.begin() as conn:
+        _friend(conn, replace(homes.relay.keys["Two"], label="new", instance_id="New"), Binding("https://backend.test", "One"))
     monkeypatch.setattr(mail_exchange, "_SUBMIT_WAIT", .05)
     results = []
 
@@ -1440,7 +1895,7 @@ def test_same_owner_repair_can_settle_while_withdrawn(homes):
     server.devices["Two"] = uid()
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
     assert not relay.settle(key, [Receipt(first.id, first.lease_token, None)])
-    assert not relay.settle(key, [Receipt(second.id, second.lease_token, "no_such_bot")])
+    assert not relay.settle(key, [Receipt(second.id, second.lease_token, "refused")])
     assert not server.rows and len(server.notes) == 1
 
 

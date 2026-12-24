@@ -1,6 +1,6 @@
 import { HealthRequestCard } from '../health/HealthRequest';
 import { readHealthRequest } from '../../lib/healthRequests';
-import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
@@ -13,11 +13,12 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
 import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
+import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
 import { resultFooterParts } from '../../lib/resultFooter';
 import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
 import { AnnotationMessage } from './AnnotationMessage';
@@ -146,8 +147,9 @@ export const ThinkingBubble: React.FC<{
     if (!node || !onDepart) return undefined;
     return () => onDepart(node, 'working');
   }, [onDepart]);
-  const { botForSession, displayName: botDisplayName } = useBots();
-  const replyBot = botForSession(session.id);
+  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
+  const topicPartner = session.visibility === 'topic' ? botForHandle(session.partner) : undefined;
+  const replyBot = botForSession(session.id) ?? topicPartner;
   const dots = (
     <div className="flex items-center gap-1 py-0.5">
       <span className="vr-typing-dot size-1.5 rounded-full bg-mint" />
@@ -166,6 +168,7 @@ export const ThinkingBubble: React.FC<{
           )}
           <span className="text-[11px] font-medium text-muted">
             {statusLabel
+              || (topicPartner ? t('bots.conversation.busy', { name: botDisplayName(topicPartner) }) : null)
               || (replyBot ? botDisplayName(replyBot) : null)
               || agentDisplayName
               || (session.agent_display_name && !isConfiguredAssistantId(session.agent_display_name)
@@ -268,6 +271,22 @@ export type MessageRowProps = {
   /** Stable ref indicating whether the transcript is pinned to the live tail (gates post-hold button fade-in). */
   followingTailRef?: RefObject<boolean>;
 };
+
+/** How long a message in a topic may be on its way to the partner before the row says so. */
+const UNDELIVERED_AFTER_MS = 5_000;
+
+/** Under a message the partner of a topic has not received yet. Every send waits for a moment, so
+ *  it is said only when it lasts (no model to run on, or busy with a step that takes no input). */
+function UndeliveredMark() {
+  const { t } = useTranslation();
+  const [due, setDue] = useState(false);
+  // Counted from when the row stands here: this device's clock is not the server's.
+  useEffect(() => {
+    const timer = setTimeout(() => setDue(true), UNDELIVERED_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return due ? <span data-undelivered="" role="status" className="px-0.5 text-[11px] text-muted">{t('bots.conversation.undelivered')}</span> : null;
+}
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
 // permanently mounted while allowing far-off-screen settled user/agent/system
@@ -382,7 +401,7 @@ const MessageRowInner = memo(function MessageRowInner({
   followingTailRef,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
@@ -678,11 +697,57 @@ const MessageRowInner = memo(function MessageRowInner({
     );
   }
 
+  // ----- Partner profile change: quiet centered line with server-supplied text -----
+  if (isBotProfileChangedNotice(message)) {
+    const body = (message.text || resultPresentation.body).trim();
+    if (!body) return null;
+    const changedTime = formatLocalClockTime(message.created_at);
+    return (
+      <div
+        data-message-id={message.id}
+        data-bot-profile-changed=""
+        className={rowClass('my-1 justify-center')}
+      >
+        <span className="inline-flex max-w-[min(92%,640px)] flex-wrap items-center justify-center gap-x-2 text-center text-[11px] text-muted">
+          <span className="break-words">
+            {findQuery
+              ? splitTextForFind(body, findQuery, findActiveOccurrence).map((part, idx) =>
+                  part.kind === 'plain' ? (
+                    <Fragment key={idx}>{part.text}</Fragment>
+                  ) : (
+                    <mark
+                      key={idx}
+                      data-chat-find-mark={part.kind}
+                      className={
+                        part.kind === 'active'
+                          ? CHAT_FIND_ACTIVE_MARK_CLASS
+                          : CHAT_FIND_PASSIVE_MARK_CLASS
+                      }
+                    >
+                      {part.text}
+                    </mark>
+                  ),
+                )
+              : body}
+          </span>
+          {changedTime && (
+            <time dateTime={message.created_at} className="shrink-0 tabular-nums">
+              {changedTime}
+            </time>
+          )}
+        </span>
+      </div>
+    );
+  }
+
   // ----- Notify: compact gold pill, left-aligned (a status marker) -----
   if (isNotify) {
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
+    const notifyBody = findQuery
+      ? resultPresentation.body
+      : (formatQuotaNoticeBody(message, t, i18n?.language ?? '') ?? resultPresentation.body);
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -694,11 +759,11 @@ const MessageRowInner = memo(function MessageRowInner({
                 {vaultStatusKey && (
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
-                {resultPresentation.body && (
+                {notifyBody && (
                   <span className="font-normal text-gold-ink/80">
                     {' · '}
                     {findQuery
-                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                      ? splitTextForFind(notifyBody, findQuery, findActiveOccurrence).map((part, idx) =>
                           part.kind === 'plain' ? (
                             <Fragment key={idx}>{part.text}</Fragment>
                           ) : (
@@ -715,7 +780,7 @@ const MessageRowInner = memo(function MessageRowInner({
                             </mark>
                           ),
                         )
-                      : resultPresentation.body}
+                      : notifyBody}
                   </span>
                 )}
               </span>
@@ -807,6 +872,7 @@ const MessageRowInner = memo(function MessageRowInner({
             )}
           </div>
         ) : senderHead ? null : time}
+        {message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;

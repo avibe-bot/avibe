@@ -14,7 +14,7 @@ import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import { conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
+import { BOT_SESSION_ID_PREFIX, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { BrowserHandovers } from './BrowserHandovers';
@@ -329,7 +329,7 @@ export const ChatPage: React.FC = () => {
   // A Bot's permanent conversation (docs/plans/bots.md D5): the header shows the
   // Bot, and the Session cannot be archived or renamed. The id namespace says so
   // before the Bot list has answered; the list supplies the face.
-  const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession } = useBots();
+  const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = useBots();
   const botConversation = isBotSessionId(sessionId);
   const [sessionCanChat, setSessionCanChat] = useState(false);
   const canChat = capabilities.can_chat && sessionCanChat;
@@ -397,6 +397,10 @@ export const ChatPage: React.FC = () => {
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
   const writable = canChat && !readOnly;
+  // A topic with a partner: the partner answers here and works in its own main chat, so
+  // this chat has nothing running to stop, retry, fork or route, and no page of its own.
+  const topicPartner = session?.visibility === 'topic' ? session.partner ?? null : null;
+  const partnerTopic = session?.visibility === 'topic';
   const metadataWritable = sessionCanChat && !readOnly;
   const sessionStatusRef = useLatestRef(session?.status ?? null);
   // The shared Messaging settings use this same capability boundary: Editors
@@ -411,7 +415,7 @@ export const ChatPage: React.FC = () => {
   const composerRef = useRef<ComposerHandle>(null);
   const { dragging: fileDragging, handlers: fileDropHandlers } = useFileDrop(
     (files) => composerRef.current?.addFiles(files),
-    { disabled: !sessionId || !writable },
+    { disabled: !sessionId || !writable || partnerTopic },
   );
 
   // Show Page toggle: swap the chat surface (transcript + composer, NOT the
@@ -979,10 +983,17 @@ export const ChatPage: React.FC = () => {
   // until the next reconcile poll (Codex P2).
   const graceResyncRef = useRef<number | null>(null);
   const syncTurnStateRef = useRef<(() => void) | null>(null);
+  const clearGraceResync = useCallback(() => {
+    if (graceResyncRef.current !== null) {
+      window.clearTimeout(graceResyncRef.current);
+      graceResyncRef.current = null;
+    }
+  }, []);
   // Mark a turn as live: bump the epoch + stamp the time, then show Stop. Used by
   // every "a turn is starting now" path so clear-on-idle stays race-safe. Also sets
   // ``workingRef`` synchronously so a settle refresh in the same tick reads it.
   const markWorking = useCallback(() => {
+    clearGraceResync();
     if (!workingRef.current) {
       setRuntimeState((current) => ({ ...current, model_recovery: [] }));
     }
@@ -998,7 +1009,7 @@ export const ChatPage: React.FC = () => {
     turnKnownRef.current = true;
     workingRef.current = true;
     setWorking(true);
-  }, [dispatchLive]);
+  }, [clearGraceResync, dispatchLive]);
 
   // ----- Agent Activity: the live buffer feeds ONLY the in-flight running card, as
   // a pure generation state machine (see liveActivityReducer). Settled groups come
@@ -1399,7 +1410,7 @@ export const ChatPage: React.FC = () => {
   // What the reader sent and the server has not answered yet (usePendingSends),
   // drawn below the live rows; ``sentRowFollow`` brings it into view.
   const {
-    rows: transcriptRows,
+    rows: loadedRows,
     queueRows,
     stripRows,
     undecidedRows: undecidedSendRows,
@@ -1407,7 +1418,16 @@ export const ChatPage: React.FC = () => {
     add: addPendingSend,
     move: movePendingSend,
     settle: settlePendingSend,
-  } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || steerSetting });
+  } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || partnerTopic || steerSetting });
+  // A partner may have received a message of a topic before this page held its row (the answer to
+  // the send, or the first load, came later): that row still says it waits, and does not.
+  const [receivedEarly, setReceivedEarly] = useState<ReadonlySet<string>>(() => new Set());
+  const transcriptRows = useMemo(
+    () => (loadedRows.some((row) => row.delivery_pending && receivedEarly.has(row.id))
+      ? loadedRows.map((row) => (row.delivery_pending && receivedEarly.has(row.id) ? { ...row, delivery_pending: undefined } : row))
+      : loadedRows),
+    [loadedRows, receivedEarly],
+  );
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
   // come from the strip's rows, which already leave out what the transcript shows.
   const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
@@ -1813,6 +1833,18 @@ export const ChatPage: React.FC = () => {
     // turn keeps/re-hydrates its card). Coalesced + no-op when the toggle is off.
     scheduleActivityRefresh();
   }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
+
+  // When `revise_latest` turns on while a Bot chat is already open, re-read its
+  // tail in place so rows fetched while the switch was off pick up revision
+  // metadata without remounting the shell or disturbing scroll/composer state.
+  const prevReviseLatestRef = useRef(reviseLatestEnabled);
+  useEffect(() => {
+    const prev = prevReviseLatestRef.current;
+    prevReviseLatestRef.current = reviseLatestEnabled;
+    if (!prev && reviseLatestEnabled && botConversation && sessionId && !historicalWindowRef.current) {
+      void reconcile({ force: true });
+    }
+  }, [botConversation, reconcile, reviseLatestEnabled, sessionId]);
 
   // The send-while-busy queue (pending messages shown above the composer).
   // Re-fetched on mount + on every ``queue.updated`` (enqueue / flush / remove).
@@ -2301,7 +2333,8 @@ export const ChatPage: React.FC = () => {
       // Idle cannot carry live recovery, even inside the optimistic send grace.
       backgroundActivitySigRef.current = backgroundActivitySignature(res);
       setRuntimeState({ ...res, model_recovery: [] });
-      if (sinceSet > WORKING_SETTLE_GRACE_MS) {
+      if (!workingRef.current || sinceSet > WORKING_SETTLE_GRACE_MS) {
+        clearGraceResync();
         const previousForeground = activityForegroundRef.current;
         const recoveredDroppedTurnEnd = workingRef.current;
         if (recoveredDroppedTurnEnd) turnEpochRef.current += 1;
@@ -2339,10 +2372,11 @@ export const ChatPage: React.FC = () => {
         }
         if (recoveredDroppedTurnEnd) void refreshSessionRow();
       } else if (graceResyncRef.current === null) {
-        // Idle INSIDE the grace: either the registration gap (don't clear) or a
-        // quick turn that already finished and whose turn.end we missed (a
-        // backgrounded tab). Re-check once the grace expires so the latter clears
-        // instead of waiting out the next reconcile poll. One pending retry at a time.
+        // Idle INSIDE the grace while working is still true: either the
+        // registration gap (don't clear) or a quick turn that already finished
+        // and whose turn.end we missed (a backgrounded tab). Re-check once the
+        // grace expires so the latter clears instead of waiting out the next
+        // reconcile poll. One pending retry at a time.
         graceResyncRef.current = window.setTimeout(() => {
           graceResyncRef.current = null;
           syncTurnStateRef.current?.();
@@ -2351,7 +2385,7 @@ export const ChatPage: React.FC = () => {
     } catch {
       /* controller unreachable — leave the indicator as-is */
     }
-  }, [api, sessionId, markWorking, dispatchLive, scheduleActivityRefresh, refreshSessionRow]);
+  }, [api, sessionId, markWorking, clearGraceResync, dispatchLive, scheduleActivityRefresh, refreshSessionRow]);
 
   // Keep a ref to the latest syncTurnState so the grace-resync timer can call the
   // current closure without baking it into a dependency cycle.
@@ -2702,12 +2736,11 @@ export const ChatPage: React.FC = () => {
       activityRetryTimerRef.current = null;
     }
     // Drop any pending grace-resync so it can't fire against the new session.
-    if (graceResyncRef.current !== null) {
-      window.clearTimeout(graceResyncRef.current);
-      graceResyncRef.current = null;
-    }
+    clearGraceResync();
     paintKnownChatSnapshot();
-  }, [api, sessionId, applyLocalSession, dispatchLive, paintKnownChatSnapshot]);
+  }, [api, sessionId, applyLocalSession, clearGraceResync, dispatchLive, paintKnownChatSnapshot]);
+
+  useEffect(() => clearGraceResync, [clearGraceResync]);
 
   // Persistent per-session subscription: append every transcript-visible
   // ``message.new`` for THIS session for as long as the page is open. An agent
@@ -2739,6 +2772,7 @@ export const ChatPage: React.FC = () => {
     syncTurnState,
     refreshSessionRow,
     markWorking,
+    clearGraceResync,
     goBack,
     cancelPendingDraftSave,
     markRestoreUnfinishedSettled: archivedRestore.markUnfinishedSettled,
@@ -2751,6 +2785,7 @@ export const ChatPage: React.FC = () => {
     reviseLatestEnabled,
     visitRevisions,
     chatSurfaceVisible,
+    partnerTopic,
   });
 
   useEffect(() => {
@@ -2775,12 +2810,18 @@ export const ChatPage: React.FC = () => {
       void cb.refreshSessionRow();
     };
     const disconnect = api.connectWorkbenchEvents({
+      onSessionStatus: (data) => {
+        // A topic with a partner has no Turn of its own to start or end: its status says who works on it.
+        const cb = workbenchEventsCallbacksRef.current;
+        if (cb.partnerTopic && data.session_id === sessionIdRef.current) void cb.syncTurnState({ quiet: true });
+      },
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
         const cb = workbenchEventsCallbacksRef.current;
         const held = messagesRef.current.find((row) => row.id === msg.id);
         if (!held) {
           recordPendingUnheldRevision(pendingUnheldRevisionsRef.current, msg);
+          if (msg.author === 'user' && !msg.delivery_pending) setReceivedEarly((ids) => new Set(ids).add(msg.id));
         } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
@@ -2885,6 +2926,7 @@ export const ChatPage: React.FC = () => {
         // no turn-duration timeout, so this only fires on a REAL terminal signal.
         if (data.session_id === sessionIdRef.current) {
           const cb = workbenchEventsCallbacksRef.current;
+          cb.clearGraceResync();
           turnEpochRef.current += 1;
           activityForegroundRef.current = 'idle';
           setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [] }));
@@ -2955,21 +2997,21 @@ export const ChatPage: React.FC = () => {
           void cb.refreshSessionRow();
           return;
         }
-        // A rename (from the sidebar or elsewhere) broadcasts the new title;
-        // keep this chat's header in sync without a reload. Match the CURRENT
-        // route via sessionIdRef like the handlers above.
+        // A rename or route/speed change broadcasts session.activity "updated";
+        // keep this chat's header and picker in sync without a reload. Match the
+        // CURRENT route via sessionIdRef like the handlers above.
         if (data.session_id !== sessionIdRef.current || data.event !== 'updated') return;
-        if (!Object.prototype.hasOwnProperty.call(data, 'title')) return;
-        const nextTitle = data.title ?? null;
         sessionRowRefreshGateRef.current.invalidate();
-        cb.installServerSession((prev) => {
-          if (!prev || prev.id !== data.session_id || prev.title === nextTitle) return prev;
-          return { ...prev, title: nextTitle };
-        });
-        // The activity event carries only a partial Session projection. Its
-        // title is newer than an in-flight full-row read, but it cannot replace
-        // that read's native bind or materialized route, so retry after the
-        // invalidation and converge on the complete committed row.
+        if (Object.prototype.hasOwnProperty.call(data, 'title')) {
+          const nextTitle = data.title ?? null;
+          cb.installServerSession((prev) => {
+            if (!prev || prev.id !== data.session_id || prev.title === nextTitle) return prev;
+            return { ...prev, title: nextTitle };
+          });
+        }
+        // The activity event carries only a partial Session projection. Re-read
+        // the complete committed row after invalidation so model, effort, speed,
+        // native bind, and title all converge.
         void cb.refreshSessionRow();
       },
       // A socket that was down missed whatever happened while it was. This
@@ -2978,6 +3020,13 @@ export const ChatPage: React.FC = () => {
       // prove it survived, so the recovery arrives here (Codex P2). A stream
       // that did prove it fires nothing — it already delivered them.
       onConnected: catchUpAfterGap,
+      onBotsChanged: ({ handle }) => {
+        const currentSessionId = sessionIdRef.current;
+        if (!currentSessionId || !isBotSessionId(currentSessionId)) return;
+        if (offlineSessionIdRef.current === currentSessionId) return;
+        if (handle && currentSessionId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        void workbenchEventsCallbacksRef.current.reconcile();
+      },
       onAuthorizationChanged: (data) => {
         const currentSessionId = sessionIdRef.current;
         if (!currentSessionId) return;
@@ -3182,7 +3231,7 @@ export const ChatPage: React.FC = () => {
       //    a neutral sending line by the composer until the answer places it.
       // A turn ending in the same instant is the one remaining misprediction.
       const turnStateKnown = turnKnownRef.current && !workingSeededRef.current;
-      const place: PendingSendPlace = metadata?.quick_reply_for || botConversation || steerSetting
+      const place: PendingSendPlace = metadata?.quick_reply_for || botConversation || partnerTopic || steerSetting
         ? 'transcript'
         : !turnStateKnown
           ? 'undecided'
@@ -3401,6 +3450,7 @@ export const ChatPage: React.FC = () => {
       movePendingSend,
       settlePendingSend,
       botConversation,
+      partnerTopic,
       steerSetting,
       readerPrincipal,
       refreshQueue,
@@ -4489,7 +4539,10 @@ export const ChatPage: React.FC = () => {
     failedBootstrapSessionId,
     snapshotSessionId: chatSnapshotView?.sessionId ?? null,
   });
-  const agentDisplayName = session ? sessionAgentDisplayName(session, agents, t('common.removedAssistant')) : '';
+  const topicBot = topicPartner ? botForHandle(topicPartner) ?? null : null;
+  const topicPartnerName = topicPartner ? (topicBot ? botDisplayName(topicBot) : topicPartner) : null;
+  const agentDisplayName = topicPartnerName
+    ?? (session ? sessionAgentDisplayName(session, agents, t('common.removedAssistant')) : '');
   const conversationBot = botConversation ? botForSession(sessionId) : undefined;
   const isBotTarget = Boolean(
     conversationBot
@@ -4710,20 +4763,22 @@ export const ChatPage: React.FC = () => {
       ) : null,
     [canShowTranscriptFooter, footerVaultRequests, refreshVaultRequests],
   );
-  const conversationBotAvatar = conversationBot?.avatar ?? null;
+  // Who hears what is written or said here, by name: a Bot's main chat, or a topic with it.
+  const heardByName = conversationBotName ?? topicPartnerName;
+  const heardByAvatar = conversationBot?.avatar ?? topicBot?.avatar ?? null;
   const sessionTitle = session?.title ?? null;
   const composeVoiceTarget = useMemo<VoiceTarget>(
     () =>
-      conversationBotName
-        ? { name: conversationBotName, avatar: conversationBotAvatar }
+      heardByName
+        ? { name: heardByName, avatar: heardByAvatar }
         : {
             name: sessionTitle || t('chat.untitled'),
             title: t('voice.composer.toSession', { title: sessionTitle || t('chat.untitled') }),
           },
-    [conversationBotName, conversationBotAvatar, sessionTitle, t],
+    [heardByName, heardByAvatar, sessionTitle, t],
   );
-  const showRoutePickerSkeleton = Boolean(chatSnapshotView?.partial && !session?.agent_name);
-  const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots));
+  const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
+  const canShowRoutePicker = Boolean(writable && !partnerTopic && !(isBotTarget && !canManageBots));
   const composeActions = useMemo(
     () =>
       !canShowRoutePicker || !session ? null : showRoutePickerSkeleton ? (
@@ -4865,6 +4920,7 @@ export const ChatPage: React.FC = () => {
     capabilities.is_instance_owner
     && !readerProvisional
     && restorePointsStatus.enabled
+    && !partnerTopic
     && agentBackend === 'vibey'
     && writable
     && session,
@@ -4873,6 +4929,7 @@ export const ChatPage: React.FC = () => {
     capabilities.is_instance_owner
     && !readerProvisional
     && contextRewriteEnabled
+    && !partnerTopic
     && agentBackend === 'vibey'
     && writable
     && session,
@@ -4944,8 +5001,9 @@ export const ChatPage: React.FC = () => {
           there). */}
       <div
         ref={chatSurfaceRef}
-        style={windowChrome ? { paddingTop: 'var(--desktop-chat-toolbar-h)' } : undefined}
-        className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:flex-row md:bg-transparent"
+        // Below a notice the page begins under the toolbar already.
+        style={windowChrome ? { paddingTop: 'max(0px, calc(var(--desktop-chat-toolbar-h) - var(--macos-stale-login-session-notice-h, 0px)))' } : undefined}
+        className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[calc(var(--app-vvh)-var(--macos-stale-login-session-notice-h,0px))] md:flex-row md:bg-transparent"
         onKeyDown={annotation.handleShortcutKeyDown}
         onPointerDownCapture={focusCanvas}
         {...fileDropHandlers}
@@ -4979,7 +5037,8 @@ export const ChatPage: React.FC = () => {
           readOnlyReason={readOnlyReason}
           writable={writable}
           showPageAccess={showPageAccess}
-          canOpenShowPage={canOpenShowPage}
+          canOpenShowPage={canOpenShowPage && !partnerTopic}
+          topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: topicBot?.avatar ?? null } : null}
           canManageShowPage={canManageShowPage}
           canReadShowPageDetail={canCreateShowPage}
           canManageInstance={capabilities.can_manage_instance}
@@ -5088,17 +5147,17 @@ export const ChatPage: React.FC = () => {
           highlightedId={highlightedId}
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
-          onFailureRetry={handleFailureRetry}
+          onFailureRetry={partnerTopic ? undefined : handleFailureRetry}
           onQuotaContinuationSettled={handleQuotaContinuationSettled}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           provisionRequestsByMessage={provisionPlacement.byMessageId}
           onVaultRequestResolved={refreshVaultRequests}
           onQuoteSelection={quoteSelectionToComposer}
-          onAskInNewSession={askInNewSession}
+          onAskInNewSession={partnerTopic ? undefined : askInNewSession}
           readOnly={!writable}
           followingTailRef={followingTailRef}
           showHarnessMessages={details.harnessMessages}
-            activity={transcriptActivity}
+            activity={partnerTopic ? undefined : transcriptActivity}
             footer={transcriptFooter}
             visitRevisions={visitRevisions}
             onRevisionShown={handleRevisionShown}
@@ -5111,7 +5170,7 @@ export const ChatPage: React.FC = () => {
           enabled={bannerEnabled === true && details.backgroundTasks}
           inBotConversation={botConversation}
         />
-        {writable && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
+        {writable && !partnerTopic && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
         {/* Archive reclaims all unsent input (queued rows, pending rows, draft),
             so an archived chat loads with an empty queue. A stale tab can still be
             holding pre-archive rows, and every button here writes: Send now POSTs
@@ -5155,15 +5214,17 @@ export const ChatPage: React.FC = () => {
           readVoiceContext={readVoiceContext}
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
-          onStop={isBotTarget && !canManageBots ? undefined : stopMessage}
+          onStop={partnerTopic || (isBotTarget && !canManageBots) ? undefined : stopMessage}
+          attachable={!partnerTopic}
           busy={working}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
-          onSearchAgents={searchAgents}
-          onSearchSessions={searchSessions}
+          // A partner's topic takes words only: a mention would be refused.
+          onSearchAgents={partnerTopic ? undefined : searchAgents}
+          onSearchSessions={partnerTopic ? undefined : searchSessions}
           readOnlyReason={readOnlyReason}
-          botName={conversationBotName}
+          botName={heardByName}
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}
           // Hidden with the rest of the chat surface in Show Page mode, which is

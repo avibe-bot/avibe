@@ -2530,6 +2530,23 @@ async def test_user_metadata_cannot_trigger_vibey_resume(
     assert harness.controller.im_client.sent[-1] == "answered"
 
 
+async def test_restored_chat_uses_its_original_transcript(engine, session, tmp_path, published):
+    from storage.workbench_sessions_service import archive_session, restore_session
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("a plum"))], [Done(assistant("still a plum"))]])
+    first = harness.request("pick a fruit")
+    await harness.agent.handle_message(first)
+    with engine.begin() as conn:
+        message_deliveries.terminalize_turn(conn, _turn(first.context), outcome="completed",
+                                           settled_by="terminal_result", evidence_kind="terminal_result")
+        archive_session(conn, session)
+    with engine.begin() as conn:
+        restore_session(conn, session)
+    await harness.new_agent().handle_message(harness.request("which fruit?"))
+    sent = str(harness.provider.requests[1].messages)
+    assert "pick a fruit" in sent and "a plum" in sent and "which fruit?" in sent
+
+
 async def test_a_transient_failure_shows_one_notice_after_five_continuations(
     engine, session, tmp_path, published, continuation_policy
 ) -> None:
@@ -2980,6 +2997,29 @@ _FOLLOWED = {
         {"model": "other-model", "reasoning_effort": "low", "speed": "fast"}, ("sub-model", "high", "fast"),
     ),
 }
+
+
+async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, session, tmp_path, published):
+    from core.bots import BotService
+
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Echo", model="test-model", reasoning_effort="low")
+
+        async def edit(arguments, ctx):
+            bots.store.update(bot.agent.name, model="other-model", reasoning_effort=None)
+            return ToolResult((text("a.py"),))
+
+        harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), tools=[FakeTool("echo", execute=edit)],
+                           session_id=bot.session_id)
+        harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
+        request = harness.request("list files")
+        request.vibe_agent_id = bot.agent.id
+        request.vibe_agent_reasoning_effort = request.vibe_agent_inherited_reasoning_effort = "low"
+        await harness.agent.handle_message(request)
+        assert [(r.endpoint.model_id, r.reasoning_effort) for r in harness.provider.requests] == [
+            ("test-model", "low"), ("other-model", None),
+        ]
+        assert harness.controller.hub_speeds == [None, None]
 
 
 @pytest.mark.parametrize("case", list(_FOLLOWED))
@@ -4678,7 +4718,7 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
     assert sorted(row["id"] for row in agent_rows) == sorted(responses)
     [row] = [row for row in agent_rows if row["type"] == site]
     body = json.loads(row["content_json"])
-    assert body["kind"] == site and body["text"] == row["content_text"]
+    assert body["kind"] == site and "text" not in body
     # The model payload is untouched: the context still reads the raw reply.
     assert responses[row["id"]].content[0] == text(_SHIP)
     assert json.loads(row["metadata_json"]).get("delivery_suppressed", False) is suppressed
@@ -6391,6 +6431,9 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     monkeypatch.setattr(engine_client, "_VIBEY_GEMINI_OUTPUT_IDLE_SECONDS", idle)
     monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
     continuation_policy(max_elapsed_s=0.2, initial_delay_s=0)
+    # Keep the real HTTP idle and request-retry clocks, but don't charge runner
+    # scheduling to the Turn's separate post-cut continuation window.
+    monkeypatch.setattr("modules.agents.vibey.agent.time", SimpleNamespace(monotonic=lambda: 0.0))
     source = _source("src_gemini01", "Gemini", vendor="gemini", protocol="openai_chat")
     source.base_url = "https://example.invalid/v1"
     service = _vibey_service(tmp_path, [source])

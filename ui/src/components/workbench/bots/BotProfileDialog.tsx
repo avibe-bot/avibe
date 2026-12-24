@@ -69,7 +69,7 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   const api = useApi();
   const navigate = useNavigate();
   const { showToast } = useToast();
-  const { mainBot, botForHandle, displayName, afterWrite, limit, atLimit } = useBots();
+  const { bots, mainBot, botForHandle, displayName, afterWrite, limit, atLimit } = useBots();
   const editing = request.kind === 'edit' ? botForHandle(request.handle) ?? null : null;
   const [tab, setTab] = useState<'new' | 'agent'>(request.kind === 'create' ? request.tab ?? 'new' : 'new');
   const [agents, setAgents] = useState<VibeAgentBrief[] | null>(null);
@@ -107,22 +107,22 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   // another Agent is the default, so the row says so instead of failing on submit.
   const pickedAgent = eligibleAgents.find((agent) => agent.name === agentName && agent.name !== defaultAgentName) ?? null;
 
+  // BotsProvider already subscribes to bots.changed and onConnected and replaces `bots`
+  // on each refresh; tie the create/new tab's agent read to `bots` without opening a second stream listener.
+  const createRefreshSignal = request.kind === 'create' && tab === 'new' ? bots : null;
   useEffect(() => {
+    void createRefreshSignal;
     let live = true;
-    api
-      .listVibeAgents({ cache: false })
-      .then((result) => {
+    api.listVibeAgents({ cache: false }).then(
+      (result) => {
         if (!live) return;
         setAgents(result.agents ?? []);
         setDefaultAgentName(result.default_agent_name ?? null);
-      })
-      .catch(() => {
-        if (live) setAgents([]);
-      });
-    return () => {
-      live = false;
-    };
-  }, [api]);
+      },
+      () => { if (live) setAgents((prev) => prev ?? []); },
+    );
+    return () => { live = false; };
+  }, [api, createRefreshSignal]);
 
   // The existing-Agent tab's display name starts as the Agent's name until the user types one.
   const nameTouchedRef = useRef(Boolean(editing));

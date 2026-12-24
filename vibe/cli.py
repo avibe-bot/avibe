@@ -547,6 +547,10 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
         return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
                 "error": str(exc), "execution": "not_executed"}
 
+    from storage.agent_session_rows import TOPIC_NOT_RUNNABLE
+
+    if isinstance(exc, UnresolvableSessionTarget) and exc.reason == TOPIC_NOT_RUNNABLE:
+        exc = TaskCliError(str(exc), code=TOPIC_NOT_RUNNABLE, help_command=help_command)
     if isinstance(exc, UnresolvableSessionTarget) and exc.reason == "reserved":
         exc = _reserved_session_cli_error(exc)
     session_code = _login_session_code(exc)
@@ -4680,30 +4684,6 @@ def cmd_who(args) -> int:
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
-        if args.who_command == 'refresh':
-            from core.handlers.request_preview import ipc_caller
-            from core.services.digest_question import COPY
-            from vibe import internal_client
-
-            help_command = 'vibe who refresh --help'
-            caller = _default_session_id_from_caller(caller_context_from_env())
-            sid = caller if args.session_id is None else args.session_id
-            if sid is None:
-                result = dict(ok=False, code='need_session_id', message=COPY['refresh.need_session_id'])
-            else:
-                result = asyncio.run(internal_client.session_digest({
-                    'authority': ipc_caller(None, 'member'), 'session_id': sid, 'caller': caller, 'wait': args.wait,
-                }))
-            if args.json:
-                _print_cli_payload('who_refresh', **result)
-            else:
-                print(result['message'])
-                if digest := result.get('digest'):
-                    sid = result['session_id']
-                    print(COPY['digest.frame_head'].format(sid=sid, when=digest['finished_at']))
-                    print(digest['text'])
-                    print(COPY['digest.frame_foot'].format(sid=sid))
-            return 0 if result['ok'] else 1
         if not setting:
             is_json, data = _who_read_result(args)
             if is_json:
@@ -17110,7 +17090,10 @@ def build_parser(*, account_browser: bool = False):
 
     bot_remove_parser = bot_subparsers.add_parser(
         "remove",
-        help="Remove the Bot role, keeping the Agent, Session, and directory",
+        help=(
+            "Remove the Bot role, keeping the Agent, Session, and directory. "
+            "Its Tasks and Watches pause and go on after `vibe bot set`."
+        ),
         error_help_command="vibe bot remove --help",
     )
     bot_remove_parser.add_argument("handle", help="Bot handle")
@@ -17319,16 +17302,9 @@ def build_parser(*, account_browser: bool = False):
     who.add_argument('--all', action='store_true', help='Also list the Bots and every other Session live or active in the last 24 hours (at most 100)')
     lookup = who.add_mutually_exclusive_group()
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
-    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field (and its digest when the session-whiteboard switch is on)')
+    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
     _add_json_flag(who)
-    from core.services.digest_question import COPY as digest_copy
     who_commands = who.add_subparsers(dest='who_command')
-    refresh = who_commands.add_parser('refresh', help=digest_copy['refresh.help.short'],
-                                      description=digest_copy['refresh.help.command'],
-                                      error_help_command='vibe who refresh --help')
-    refresh.add_argument('--session-id', default=argparse.SUPPRESS, help=digest_copy['refresh.help.session_id'])
-    refresh.add_argument('--wait', action='store_true', help=digest_copy['refresh.help.wait'])
-    refresh.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help=digest_copy['refresh.help.json'])
     who_set = who_commands.add_parser('set', help="Write this Session's own line",
                                                                 error_help_command='vibe who set --help')
     own = who_set.add_mutually_exclusive_group()
@@ -19107,6 +19083,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("topic", "archive"): "owner",
     ("topic", "unarchive"): "owner",
     ("topic", "read"): "owner",
+    ("mail", "addresses"): "owner",
     ("mail", "send"): "owner",
     ("mail", "read"): "owner",
     ("mail", "list"): "owner",
@@ -19127,7 +19104,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
-    ("who", "refresh"): "member",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",
@@ -19356,6 +19332,7 @@ def _room_operation(args, invocation: _ServiceInvocation):
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
+    "mail.addresses": _mail_operation,
     "mail.send": _mail_operation,
     "mail.list": _mail_operation,
     "mail.read": _mail_operation,

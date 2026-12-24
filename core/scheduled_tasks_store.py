@@ -26,6 +26,7 @@ from core.scheduled_tasks_models import (
 )
 from storage.background_definitions import DefinitionReceipt
 from storage.background import (
+    BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
     DefinitionWriteConflict,
     DefinitionWriteExpectation,
@@ -317,6 +318,7 @@ class ScheduledTaskStore:
         expected_schedule_generation: Optional[dict[str, str]] = None,
         expected_terminal_run_id: Optional[str] = None,
         retry_busy: bool = False,
+        reset_clock: bool = False,
     ) -> bool:
         """Persist a whole task row; ``False`` means the guard refused the write.
 
@@ -361,6 +363,7 @@ class ScheduledTaskStore:
                     expected_schedule_generation=expected_schedule_generation,
                     expected_terminal_run_id=expected_terminal_run_id,
                     retry_busy=retry_busy,
+                    reset_clock=reset_clock or (expect.enabled and not task.enabled and task.schedule_type == "cron"),
                 )
             else:
                 # No agent-guard kwargs: the only caller that passes a queued run is
@@ -497,6 +500,7 @@ class ScheduledTaskStore:
         ensure_harness_definition_write(user_context)
         ensure_agent_name_access(agent_name, user_context=user_context)
         metadata = metadata_with_resource_user_context(metadata, user_context)
+        DefinitionWriteExpectation().preserve_bot_state(metadata)
         task = ScheduledTask(
             id=uuid4().hex[:12],
             name=name,
@@ -562,10 +566,12 @@ class ScheduledTaskStore:
             )
         expect = self._read_state(task)
         task.enabled = enabled
+        task.metadata = dict(task.metadata or {})
+        task.metadata.pop(BOT_PAUSE, None)
         if not enabled and task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
             task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
         task.updated_at = _utc_now_iso()
-        if not self._write_task(task, expect):
+        if not self._write_task(task, expect, reset_clock=enabled and not expect.enabled):
             # A pause/resume that lost to a teardown must not be reported as applied:
             # this write also restores ``last_error`` and ``session_id`` from the stale
             # mirror, so letting it "succeed" would erase the reclaim's pause reason.
@@ -694,6 +700,7 @@ class ScheduledTaskStore:
             metadata if metadata is not None else task.metadata,
             user_context,
         )
+        expect.preserve_bot_state(task.metadata)
         if schedule_changed:
             task.metadata.pop(TASK_PAUSED_AFTER_CONSUMPTION, None)
         task.updated_at = _utc_now_iso()
@@ -702,6 +709,7 @@ class ScheduledTaskStore:
             expect,
             expected_enabled_agent_id=expected_enabled_agent_id,
             expected_reference_agent_id=expected_reference_agent_id,
+            reset_clock=True,
         ):
             # The edit did NOT land, and its payload would have restored the Session
             # binding, enabled state and reclaim snapshot the teardown just changed.

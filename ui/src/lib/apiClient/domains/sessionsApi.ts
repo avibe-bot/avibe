@@ -543,11 +543,30 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     setSessionVisibility: async (
       sessionId: string,
       visibility: AgentGraphVisibility,
+      options?: { handleError?: boolean },
     ): Promise<WorkbenchSession> => {
-      const session = await patchJson<WorkbenchSession>(
-        `/api/sessions/${encodeURIComponent(sessionId)}`,
-        { visibility },
-      );
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
+      let session: WorkbenchSession;
+      if (options?.handleError === false) {
+        const { res, payloadJson } = await requestJson<WorkbenchSession>(
+          path,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ visibility }),
+          },
+          path,
+          { handleError: false },
+        );
+        if (!res.ok) {
+          const fallback = `Request failed: ${path} (${res.status})`;
+          const parsed = selectApiErrorFields(payloadJson, fallback);
+          throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+        }
+        session = payloadJson;
+      } else {
+        session = await patchJson<WorkbenchSession>(path, { visibility });
+      }
       for (const event of visibilityActivityEvents({
         sessionId,
         scopeId: session.scope_id,

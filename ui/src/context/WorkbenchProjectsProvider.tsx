@@ -1842,7 +1842,23 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   }, [topics]);
 
   const createSessionForProject = useCallback(
-    async (projectId: string, overrides?: Partial<WorkbenchSessionCreate>): Promise<WorkbenchSession | null> => {
+    async (projectId: string | null, overrides?: Partial<WorkbenchSessionCreate>): Promise<WorkbenchSession | null> => {
+      if (projectId === null) {
+        // In no Project: no bucket of this tree to place it in. The one list has a
+        // place for it, its root.
+        const write = readOwnershipRef.current.beginRead('projects-authorization');
+        try {
+          const session = await api.createSession({ ...overrides, project_id: null });
+          // Another reader's list by now: the topic exists, and is not painted into it.
+          if (!readOwnershipRef.current.isMutationCurrent(write, 'projects-authorization')) return session;
+          acceptSessionMutation(null, session.id);
+          if (isTopicListOn()) topics.created(session);
+          return session;
+        } catch (err) {
+          console.error('[workbench] create session failed', err);
+          return null;
+        }
+      }
       setCreating((prev) => new Set(prev).add(projectId));
       // Whether this project's list is already cached. If not, we must NOT seed a
       // partial cache: toggleExpanded treats any loaded entry as "already loaded"
@@ -1881,7 +1897,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         });
       }
     },
-    [acceptSessionMutation, api, dropProject, fetchProjects, fetchSessions, prependSession],
+    [acceptSessionMutation, api, dropProject, fetchProjects, fetchSessions, prependSession, topics],
   );
 
   const renameProject = useCallback(

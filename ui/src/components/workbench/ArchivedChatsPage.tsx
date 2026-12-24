@@ -87,7 +87,13 @@ export function ArchivedChatsPage() {
       .listArchivedChats({ limit: PAGE_SIZE, cache: false, handleError: false })
       .then((page) => {
         if (generation !== generationRef.current) return;
-        setRows(page.rows ?? []);
+        if (!page || !Array.isArray(page.rows)) {
+          setError(true);
+          setLoading(false);
+          setLoadingMore(false);
+          return;
+        }
+        setRows(page.rows);
         setNextCursor(page.next ?? null);
         setLoading(false);
         setLoadingMore(false);

@@ -55,6 +55,7 @@ export const SURFACES: Record<string, string[]> = {
     'src/components/settings/settingsRoutePages.ts',
     'src/components/settings/models/SettingsModelsPage.tsx',
     'src/components/settings/models/AddModelsDialog.tsx',
+    'src/components/settings/models/BalancePage.tsx',
   ],
   agents: [
     'src/components/workbench/AgentsPage.tsx',

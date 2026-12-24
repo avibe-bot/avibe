@@ -123,6 +123,7 @@
         "granted",
         "daily_fall",
         "days_left",
+        "pace_days",
         "state",
         "fetched_at",
         "source_ids"
@@ -162,6 +163,15 @@
             "null"
           ],
           "minimum": 0
+        },
+        "pace_days": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 7,
+          "description": "How many days of readings `daily_fall` rests on; null without it."
         },
         "state": {
           "enum": [
@@ -241,7 +251,7 @@
             "plan",
             null
           ],
-          "description": "What the key was told: its wallet, its own limits, or its plan. A key with limits is told nothing of the wallet behind it."
+          "description": "What the key was told: its wallet, its own limits, or its plan. A key told its wallet may have a limit of its own beside it; any other key with limits is told nothing of the wallet behind it."
         },
         "limits": {
           "type": "array",
@@ -309,10 +319,14 @@
             "number",
             "null"
           ],
-          "description": "Null means unlimited."
+          "description": "Null when the key has no such limit, or when the host tells only the share used."
         },
         "used": {
-          "type": "number"
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Null when the host tells only the share used."
         },
         "remaining": {
           "type": [
@@ -326,7 +340,8 @@
             "null"
           ],
           "minimum": 0,
-          "maximum": 100
+          "maximum": 100,
+          "description": "Null means unlimited."
         },
         "resets_at": {
           "type": [

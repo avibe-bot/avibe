@@ -1824,7 +1824,7 @@ def create_app(
         if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
             from storage.quota_continuations import try_wake
 
-            try_wake(controller, get_cached_sqlite_engine())
+            try_wake(controller)
         if failure_retry and failure_retry.get("carry_wake") and (
             delivery["state"] == "queued" or len(failure_retry["delivery_ids"]) > 1
         ):
@@ -2449,13 +2449,6 @@ def create_app(
         asyncio.create_task(_runner(), name="vault-request-notification")
         return {"ok": True, "queued": True}
 
-    @app.post("/internal/revise-latest/settings")
-    async def _revise_latest_settings(request: Request) -> Any:
-        from core.handlers.revise_latest import settings_request
-
-        data = await request.json()
-        return await settings_request(data) if isinstance(data, dict) else {"ok": False, "code": "invalid_payload"}
-
     @app.post("/internal/session-digest")
     async def _session_digest(request: Request) -> Any:
         from core.handlers.session_digest import handle
@@ -2494,31 +2487,39 @@ def create_app(
     @app.post("/internal/quota-continuations/cancel")
     async def _cancel_quota_continuation(request: Request) -> Any:
         from storage import quota_continuations as quota
-        from storage.state_switches import quota_auto_continue_enabled
 
         data = await _safe_json(request)
         session_id, delivery_id = data.get("session_id"), data.get("id")
         engine = manager._sqlite_engine()
-        if not quota_auto_continue_enabled(engine):
-            return {"ok": False, "code": "quota_auto_continue_disabled"}
         if not all(isinstance(key, str) and key for key in (session_id, delivery_id)):
             return {"ok": False, "code": "stale_quota_continuation"}
         # Only the Workbench's Cancel on the wait calls this, the same control as its Stop.
         from storage.quota_callers import PERSON
 
         if await asyncio.to_thread(quota.cancel_queued, engine, session_id, delivery_id, stopped_by=PERSON):
-            quota.try_wake(controller, engine)
+            quota.try_wake(controller)
         elif not await asyncio.to_thread(quota.canceled, engine, session_id, delivery_id):
             return {"ok": False, "code": "stale_quota_continuation"}
         return {"ok": True, "status": "canceled"}
 
     @app.post("/internal/cancel/{session_id}")
-    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False) -> Any:
+    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False,
+                      archive_turn_id: str | None = None) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its
         result ``code`` to a status — ``not_in_flight`` -> 404, ``stop_failed`` ->
         409. ``session_id`` is the dispatch key the turn registered under, so the UI
         Stop button works with just the URL it already has."""
-        result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
+        if archive_turn_id is not None:
+            # Recheck the exact target inside Stop, after joining outstanding
+            # writes. Archive already retired the quota queue. Unlike a Bot
+            # reset, this Stop must never grant replay of the stopped Turn.
+            try:
+                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
+            finally:
+                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
+                    manager._reset_stopped_turns.pop(session_id, None)
+        else:
+            result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)
         return result if status_code == 200 else JSONResponse(status_code=status_code, content=result)
 

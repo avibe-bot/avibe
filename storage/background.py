@@ -41,7 +41,9 @@ from config.json_time import (
     utc_now_iso as _utc_now_iso,
 )
 from config.platform_registry import PLATFORM_REGISTRY
+from storage import task_clock
 from storage.agent_session_rows import (
+    require_runnable_session,
     INBOX_SESSION_VISIBILITIES,
     reserve_write_lock,
     session_openable_in_chat,
@@ -78,6 +80,7 @@ from storage.pagination import PageRequest, PageResult, page_result_from_limit_p
 from core.read_attribution import count_logical, track_read_op
 from core.watch_protocol import DONE_EXIT_CODE, NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
+    BOT_PAUSE,
     DEFINITION_AGENT_BINDING_REVISION_KEY,
     SESSION_SETTINGS_SNAPSHOT_KEY,
 )
@@ -192,6 +195,7 @@ CALLBACK_TERMINAL_TURN_ID_METADATA_KEY = "callback_terminal_turn_id"
 RUN_LAST_ACTIVITY_METADATA_KEY = "last_activity_at"
 TASK_PAUSED_AFTER_CONSUMPTION = "paused_after_consumption"
 TASK_RETIREMENT_SCHEDULE_CONSUMED = "schedule_consumed"
+BOT_CRON_RESUMED = "_avibe_bot_cron_resumed"
 TASK_RETIREMENT_SCHEDULE_MISSED = "schedule_missed"
 TASK_SCHEDULE_CONSUMED_METADATA_KEY = "task_schedule_consumed"
 _VISIBLE_MESSAGE_RECEIPT_TYPES = types_with("inboxPreview")
@@ -992,6 +996,16 @@ class DefinitionWriteExpectation:
     snapshot_captured_at: Optional[str] = None
     agent_binding_revision: Optional[str] = None
     paused_after_consumption: Optional[str] = None
+    bot_pause: Optional[str] = None
+    bot_cron_resumed: Optional[str] = None
+
+    def preserve_bot_state(self, metadata: dict) -> None:
+        """An edit may replace the payload, not grant or revoke a removal pause."""
+        for key, value in ((BOT_PAUSE, self.bot_pause), (BOT_CRON_RESUMED, self.bot_cron_resumed)):
+            if value is None:
+                metadata.pop(key, None)
+            else:
+                metadata[key] = value
 
     @classmethod
     def from_read(
@@ -1010,6 +1024,8 @@ class DefinitionWriteExpectation:
             deleted_at=str(deleted_at) if deleted_at else None,
             snapshot_captured_at=reclaim_snapshot_marker(metadata),
             agent_binding_revision=definition_agent_binding_revision(metadata),
+            bot_pause=metadata.get(BOT_PAUSE) if isinstance(metadata, dict) else None,
+            bot_cron_resumed=metadata.get(BOT_CRON_RESUMED) if isinstance(metadata, dict) else None,
             paused_after_consumption=(metadata.get(TASK_PAUSED_AFTER_CONSUMPTION) if isinstance(metadata, dict) else None),
         )
 
@@ -1085,6 +1101,16 @@ def definition_state_unchanged(expect: DefinitionWriteExpectation) -> list[Any]:
             case((func.json_valid(run_definitions.c.metadata_json) == 1,
                   func.json_extract(run_definitions.c.metadata_json, f"$.{TASK_PAUSED_AFTER_CONSUMPTION}"))),
             expect.paused_after_consumption,
+        ),
+        unchanged_text(
+            case((func.json_valid(run_definitions.c.metadata_json) == 1,
+                  func.json_extract(run_definitions.c.metadata_json, f"$.{BOT_PAUSE}"))),
+            expect.bot_pause,
+        ),
+        unchanged_text(
+            case((func.json_valid(run_definitions.c.metadata_json) == 1,
+                  func.json_extract(run_definitions.c.metadata_json, f"$.{BOT_CRON_RESUMED}"))),
+            expect.bot_cron_resumed,
         ),
         run_definitions.c.enabled == (1 if expect.enabled else 0),
         unchanged_text(run_definitions.c.deleted_at, expect.deleted_at),
@@ -2070,6 +2096,8 @@ def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> boo
         "count": history["count"] + 1, "samples": samples,
         "first_due_at": samples[0]["due_at"], "last_due_at": tick["due_at"],
     }
+    if due_at:
+        task_clock.record_fire(conn, definition, values["definition_id"], tick["due_at"], metadata, blocked=True)
     conn.execute(update(agent_runs).where(r.id == blocker.id).values(metadata_json=_json_dumps(metadata)))
     return True
 
@@ -2813,6 +2841,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         definition_id = str(values.get("definition_id") or "").strip()
         if not definition_id:
             raise ValueError("definition id is required")
+        cron_due = None
         with run_update_event_transaction(self.engine) as conn:
             # Cron callbacks carry no one-shot identity. Recheck the current
             # definition below only after obtaining the writer, as before.
@@ -2903,6 +2932,12 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 metadata = _json_loads(definition["metadata_json"], {})
                 if not isinstance(metadata, dict):
                     metadata = {}
+                if cron_due_at and definition["schedule_type"] == "cron":
+                    # A scheduler callback submitted while the Bot was away can arrive after its return.
+                    # A cutoff still ahead of us came from a wrong clock and must not silence the Task.
+                    resumed = _parse_iso_instant(metadata.get(BOT_CRON_RESUMED))
+                    if resumed and (due := _parse_iso_instant(cron_due_at)) and due <= resumed <= datetime.now(timezone.utc):
+                        return None
                 if (
                     drop_definition_resource_context
                     and values.get("run_type") == "scheduled"
@@ -2918,6 +2953,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 # cannot claim that this enqueue owned the lifecycle transition.
                 metadata.pop(TASK_SCHEDULE_CONSUMED_METADATA_KEY, None)
                 metadata.pop("held_for_restart", None)
+                metadata.pop(task_clock.CLOCK_KEY, None)
+                metadata.pop(task_clock.SKIP_KEY, None)
                 if values.get("source_kind") == "scheduler" and (payload.get("metadata") or {}).get("held_for_restart") is True:
                     metadata["held_for_restart"] = True
                 # A run is an immutable record of one execution, so WHAT it executed
@@ -2932,16 +2969,17 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     metadata[COMMAND_SNAPSHOT_METADATA_KEY] = snapshot
                 else:
                     metadata.pop(COMMAND_SNAPSHOT_METADATA_KEY, None)
+                if (cron_due_at and suppress_scheduler_successor and values["source_kind"] == "scheduler"
+                        and values["run_type"] == definition["definition_type"] == "scheduled"
+                        and definition["schedule_type"] == "cron"):
+                    cron_due = _cron_tick_time(cron_due_at, values["created_at"])
                 if (suppress_scheduler_successor and values["source_kind"] == "scheduler"
                         and values["run_type"] == definition["definition_type"] == "scheduled"
                         and definition["schedule_type"] == "cron" and snapshot is None):
-                    from storage.state_switches import quota_auto_continue_enabled
-
-                    if quota_auto_continue_enabled(conn):
-                        metadata.pop("quota_skipped_ticks", None)
-                        # This extends, rather than replaces, the scheduler guard below.
-                        if _skip_unstarted_cron(conn, definition, values, cron_due_at):
-                            return None
+                    metadata.pop("quota_skipped_ticks", None)
+                    # This extends, rather than replaces, the scheduler guard below.
+                    if _skip_unstarted_cron(conn, definition, values, cron_due_at):
+                        return None
                 run_prompt = definition["prompt"] or message
                 session_policy = definition["session_policy"]
                 values.update(
@@ -3017,7 +3055,12 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                             == expected_job_id
                         )
                     )
-                if conn.execute(unstarted_stmt.limit(1)).scalar_one_or_none() is not None:
+                blocker = conn.execute(unstarted_stmt.limit(1)).scalar_one_or_none()
+                if blocker is not None:
+                    if cron_due:
+                        task_clock.cover_blocker(
+                            conn, definition, definition_id, cron_due, blocker, command=snapshot is not None,
+                        )
                     return None
             schedule_consumed = bool(
                 definition is not None
@@ -3102,6 +3145,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         if notice_metadata.get(OWED_FAILURE_NOTICE_KEY):
                             notice_metadata[OWED_FAILURE_NOTICE_KEY]["schedule_missed"] = True
                             values["metadata_json"] = _json_dumps(notice_metadata)
+            if cron_due and task_clock.record_fire(conn, definition, definition_id, cron_due, metadata):
+                values["metadata_json"] = _json_dumps(metadata)
             enqueue_run_in_connection(conn, values)
         return {
             "agent_name": values["agent_name"],
@@ -4669,6 +4714,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if session_key is not None:
             values["legacy_session_key"] = session_key
         if session_id is not None:
+            require_runnable_session(session_id)
             values["session_id"] = session_id
         if result_text is not None:
             values["result_text"] = result_text
@@ -5907,6 +5953,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             if session_key is not None:
                 identity["legacy_session_key"] = session_key
             if session_id is not None:
+                require_runnable_session(session_id)
                 identity["session_id"] = session_id
             if identity:
                 conn.execute(
@@ -7618,21 +7665,18 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             and isinstance(wait := metadata.get("quota_wait"), dict) and isinstance(wait.get("leader"), str)
         ]
         if waits:
-            from storage.state_switches import quota_auto_continue_enabled
-
-            if quota_auto_continue_enabled(conn):
-                c = message_deliveries.c
-                try:
-                    held = set(conn.execute(select(c.session_id, c.id).where(
-                        c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
-                        c.dedupe_key == "quota:" + c.session_id,
-                    )))
-                except Exception:
-                    logger.warning("Quota wait view unavailable for Runs")
-                    held = set()
-                for run, leader in waits:
-                    if (run["session_id"], leader) in held:
-                        run["wait_state"] = "waiting_for_quota"
+            c = message_deliveries.c
+            try:
+                held = set(conn.execute(select(c.session_id, c.id).where(
+                    c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
+                    c.dedupe_key == "quota:" + c.session_id,
+                )))
+            except Exception:
+                logger.warning("Quota wait view unavailable for Runs")
+                held = set()
+            for run, leader in waits:
+                if (run["session_id"], leader) in held:
+                    run["wait_state"] = "waiting_for_quota"
         session_sites = [site for site in _RUN_PROJECTIONS if site.source == "session"]
         definition_sites = [site for site in _RUN_PROJECTIONS if site.source == "definition"]
         try:
