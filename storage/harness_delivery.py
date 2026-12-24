@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_deliveries as deliveries
@@ -17,7 +17,7 @@ from storage.background_turn_runs import (
     run_update_event_transaction,
     settle_agent_runs_for_turn_in_connection,
 )
-from storage.models import agent_runs, session_turns
+from storage.models import agent_runs, message_deliveries, session_turns
 
 STEER_GRACE = timedelta(minutes=1)
 TASK_IDLE_LIMIT = timedelta(minutes=5)
@@ -172,8 +172,39 @@ def mark_restart_holds(conn: Connection, run_ids: list[str]) -> None:
     ).values(metadata_json=func.json_set(metadata, "$.held_for_restart", func.json("true"))))
 
 
+def _overtakes(conn: Connection, run) -> int:
+    if run.source_kind != "agent" or not (run.source_actor or "").strip():
+        return 0
+    # The pair index ends in rowid: stored later even if the clock went backwards.
+    # Bound candidates BEFORE filtering, including canceled or never accepted Runs.
+    seqs = conn.exec_driver_sql("""SELECT coalesce(m.context_seq, 0) FROM (
+        SELECT delivery_id, session_id, run_type, cancel_requested, status
+        FROM agent_runs INDEXED BY ix_agent_runs_source_session
+        WHERE source_kind='agent' AND session_id=? AND source_actor=? AND rowid>?
+        ORDER BY rowid DESC LIMIT 64) b
+        CROSS JOIN message_deliveries d ON d.id=b.delivery_id AND d.session_id=b.session_id
+        CROSS JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
+        WHERE b.run_type='agent_run' AND b.cancel_requested=0
+        AND b.status IN ('running','processing','succeeded','completed','failed')
+        AND d.state='accepted' AND d.turn_id IS NOT NULL AND d.turn_id IS NOT ?""",
+        (run.session_id, run.source_actor, run.position, run.target)).scalars().all()
+    if not seqs:
+        return 0
+    from core.agent_core.harness.projection import is_reset_payload
+    # Stop at a reset, not a summary. Don't claim evidence beyond the bounded read.
+    cuts = conn.exec_driver_sql("""SELECT context_seq, content_json
+        FROM agent_events INDEXED BY ix_agent_events_session_type_context_seq
+        WHERE session_id=? AND event_type='context_compaction' AND context_seq>?
+        ORDER BY context_seq DESC LIMIT 9""", (run.session_id, min(seqs)))
+    for index, (seq, payload) in enumerate(cuts):
+        if index == 8 or is_reset_payload(seq, json.loads(payload)):
+            return sum(s > seq for s in seqs)
+    return len(seqs)
+
+
 def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> list[str]:
     """A Task keeps its due time; a Watch or dispatch keeps its original Run time."""
+    from core.agent_input import format_harness_time
     from storage.background import _parse_iso_instant
 
     now = datetime.now(timezone.utc)
@@ -192,6 +223,11 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
         stmt = select(c.id, c.created_at, c.run_type, c.source_kind).where(c.id.in_(run_ids))
         if trigger == "watch":
             stmt = stmt.add_columns(c.metadata_json)
+        else:
+            d = message_deliveries.c
+            stmt = stmt.join(message_deliveries, (d.id == c.delivery_id) & (d.session_id == c.session_id)).add_columns(
+                c.source_actor, c.session_id, literal_column("agent_runs.rowid").label("position"),
+                func.coalesce(d.turn_id, d.current_target_turn_id).label("target"))
         written = {}
         try:
             for row in conn.execute(stmt):
@@ -205,12 +241,12 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
                         continue
                     if not isinstance(hook, dict) or hook.get(WATCH_HOOK_OUTCOME_METADATA_KEY) != WATCH_HOOK_OUTCOME_EVENT:
                         continue
-                written[row.id] = row.created_at
+                written[row.id] = row
         except Exception:
             logging.getLogger(__name__).warning("Late timing lookup failed for Run=%s", run_ids[0])
             return []
         # Delivery FIFO, not timestamp order. Only the same Run is a duplicate.
-        rows = ((None, written[key]) for key in dict.fromkeys(run_ids) if key in written)
+        rows = ((written[key], written[key].created_at) for key in dict.fromkeys(run_ids) if key in written)
 
     result = []
     for metadata, created_at in rows:
@@ -220,13 +256,18 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
             if due is None:
                 continue
             delay = now - due
-        except (ValueError, TypeError, KeyError):
-            # A missing/legacy timestamp must never prevent dispatch.
+            stamp = due.isoformat() if scheduled else format_harness_time(due.astimezone())
+            if trigger == "agent_run" and (count := _overtakes(conn, metadata)):
+                noun = "message" if count == 1 else "messages"
+                result.append(f"Written {stamp}, before {count} newer {noun} from this sender that you already have.")
+                continue
+        except Exception:
+            # Missing or damaged timing and acceptance evidence must never block dispatch.
             continue
         if delay > TASK_IDLE_LIMIT or (isinstance(facts, dict) and facts.get("held_for_restart") is True):
             seconds = max(0, int(delay.total_seconds()))
             elapsed = f"{seconds // 60} minutes" if seconds >= 120 else ("1 second" if seconds == 1 else f"{seconds} seconds")
             prefix = "Scheduled for" if scheduled else "Written"
-            result.append(f"{prefix} {due.isoformat()}; delivered {elapsed} late: "
+            result.append(f"{prefix} {stamp}; delivered {elapsed} late: "
                           "check that it still applies before acting.")
     return result

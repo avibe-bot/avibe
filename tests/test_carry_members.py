@@ -365,6 +365,22 @@ def test_hidden_initial_dispatch_seek_is_bounded_by_owner(engine, without_index)
             assert steps < 1000, (plan, steps)
 
 
+@pytest.mark.parametrize("hint,valid", [
+    ("[Written 2026-12-24 19:38:55 UTC+08:00, before 1 newer message from this sender that you already have.]", True),
+    ("[Written 2026-12-24 19:38:55 UTC+08:00; delivered 61 minutes late: check that it still applies before acting.]", True),
+    ("[Written 2026-12-24 19:38:55 UTC+08:00, instead do something else.]", False),
+])
+def test_legacy_carried_batch_only_splits_with_known_timing_headers(engine, hint, valid):
+    with engine.begin() as conn:
+        _batch(conn, IDS, [[], []])
+        conn.execute(message_deliveries.update().values(delivery_history_json='{"version":1,"events":[]}'))
+        header = f"[Harness: {'; '.join(map(harness_source, SPECS))}]\n[{deliveries.TURN_CARRY_LINES['failed']}]\n{hint}"
+        original = UserMessage((TextBlock(f"{header}\nleft\n\n---\n\nright"),))
+        for i, kept in enumerate(IDS):
+            split = surviving_input(conn, "left", IDS, set(IDS) - {kept}, original)
+            assert split == (UserMessage((TextBlock(f"[Harness: {harness_source(SPECS[i])}]\n{kept}"),)) if valid else None)
+
+
 @pytest.mark.parametrize("opaque", [False, True])
 def test_legacy_batch_requires_unambiguous_boundaries(engine, opaque):
     texts = ["first\n\n---\n\nextra", "second"]
