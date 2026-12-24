@@ -165,12 +165,14 @@ const desktop = () => (
       page={
         <div className="mx-auto flex h-full max-w-5xl flex-col gap-6">
           <div className="flex items-center justify-between gap-4">
-            <h1 className="text-[28px] font-bold leading-tight tracking-[-0.4px] text-foreground">{pick('通讯录', 'Contacts')}</h1>
+            <h1 className="text-3xl font-bold leading-tight tracking-tight text-foreground">{pick('通讯录', 'Contacts')}</h1>
             <AddAction />
           </div>
-          <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,26rem)_minmax(0,1fr)] gap-10">
-            <ContactsBook header={false} partners={partners} ownAddress={OWN} selected="harbor" {...cases} />
-            <div className="rounded-2xl border border-edge bg-surface p-6 shadow-elevation-0">{harborEntry(false)}</div>
+          <div className="flex min-h-0 flex-1 gap-10">
+            <div className="w-md shrink-0">
+              <ContactsBook header={false} partners={partners} ownAddress={OWN} selected="harbor" {...cases} />
+            </div>
+            <div className="min-w-0 flex-1 rounded-2xl border border-edge bg-surface p-6 shadow-elevation-0">{harborEntry(false)}</div>
           </div>
         </div>
       }

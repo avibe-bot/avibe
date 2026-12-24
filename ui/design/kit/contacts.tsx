@@ -50,7 +50,7 @@ function Tile({ children, dim = false }: { children: ReactNode; dim?: boolean })
   return (
     <span
       aria-hidden="true"
-      className={cn('grid size-10 shrink-0 place-items-center rounded-full bg-field text-[15px] font-semibold', dim ? 'text-muted/60' : 'text-muted')}
+      className={cn('grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold', dim ? 'text-muted/60' : 'text-muted')}
     >
       {children}
     </span>
@@ -85,12 +85,12 @@ function Row({
   selected?: boolean;
 }) {
   return (
-    <div aria-current={selected || undefined} className={cn('flex items-center gap-3 px-3.5 py-3', selected && 'bg-wash-press')}>
+    <div aria-current={selected || undefined} className={cn('flex items-center gap-3 px-3.5 py-3', selected && 'session-row-selected')}>
       {lead}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-baseline gap-2">
-          <span className={cn('min-w-0 truncate text-[15px] font-semibold', dim ? 'text-muted' : 'text-foreground')}>{title}</span>
-          {aside ? <span className="shrink-0 font-mono text-[11px] text-muted">{aside}</span> : null}
+          <span className={cn('min-w-0 truncate text-base font-semibold', dim ? 'text-muted' : 'text-foreground')}>{title}</span>
+          {aside ? <span className="shrink-0 font-mono text-xs text-muted">{aside}</span> : null}
         </span>
         {line ? <span className="truncate text-xs text-muted">{line}</span> : null}
       </span>
@@ -141,7 +141,7 @@ export function BookHeader({ title, add = true, sub }: { title: string; add?: bo
         <span className="-ml-2 grid size-9 shrink-0 place-items-center rounded-lg text-muted" aria-label={t('返回', 'Back')}>
           <ChevronLeft className="size-5" />
         </span>
-        <h1 className="min-w-0 flex-1 truncate text-[22px] font-bold leading-tight tracking-[-0.3px] text-foreground">{title}</h1>
+        <h1 className="min-w-0 flex-1 truncate text-2xl font-bold leading-tight tracking-tight text-foreground">{title}</h1>
         {add ? (
           <Button variant="secondary" size="sm" className="shrink-0">
             <Plus className="size-4" />
@@ -149,7 +149,7 @@ export function BookHeader({ title, add = true, sub }: { title: string; add?: bo
           </Button>
         ) : null}
       </div>
-      {sub ? <p className="text-[13px] leading-relaxed text-muted">{sub}</p> : null}
+      {sub ? <p className="text-sm leading-relaxed text-muted">{sub}</p> : null}
     </div>
   );
 }
@@ -186,7 +186,7 @@ function Mine({ mine, selected }: { mine: Contact[]; selected?: string }) {
         {mine.map((contact) => (
           <Row
             key={contact.address}
-            lead={<Tile><Laptop className="size-[18px]" /></Tile>}
+            lead={<Tile><Laptop className="size-5" /></Tile>}
             title={contact.name ?? contact.address}
             aside={contact.name ? contact.address : undefined}
             line={talks(contact)}
@@ -209,7 +209,7 @@ function Others({ others, ownAddress, selected }: { others: Contact[]; ownAddres
             <Row
               key={contact.address}
               dim={contact.blocked}
-              lead={<Tile dim={contact.blocked}>{contact.blocked ? <Ban className="size-[18px]" /> : initial(contact.name ?? contact.address)}</Tile>}
+              lead={<Tile dim={contact.blocked}>{contact.blocked ? <Ban className="size-5" /> : initial(contact.name ?? contact.address)}</Tile>}
               title={contact.name ?? contact.address}
               aside={contact.name ? contact.address : undefined}
               line={talks(contact)}
@@ -218,7 +218,7 @@ function Others({ others, ownAddress, selected }: { others: Contact[]; ownAddres
           ))}
         </Group>
       ) : (
-        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-[13px] leading-relaxed text-muted">
+        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
           {t('还没有人。朋友或同事也在用 Avibe 的话，把你的地址 ', 'Nobody yet. If a friend or a colleague uses Avibe too, give them your address ')}
           <span className="font-mono text-foreground">{ownAddress}</span>
           {t(' 告诉他，两边的伙伴就能互相写信。', ', and the Bots on both sides can write to each other.')}
@@ -273,7 +273,7 @@ export function ContactsBook({
       {header ? <BookHeader title={t('通讯录', 'Contacts')} add={!lettersOff} /> : null}
       <Partners partners={partners} />
       {lettersOff ? (
-        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-[13px] leading-relaxed text-muted">
+        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
           {t('打开「伙伴之间写信」之后，和你的伙伴写信的人会列在这里。', 'Once letters between Bots are on, the people who write with your Bots are listed here.')}
         </div>
       ) : (
@@ -299,7 +299,7 @@ export function BookEntryAction({ compact = false }: { compact?: boolean }) {
     );
   }
   return (
-    <Button type="button" variant="ghost" size="compact" className="-mr-2 gap-1 text-[13px] font-medium text-muted hover:text-foreground">
+    <Button type="button" variant="ghost" size="compact" className="-mr-2 gap-1 font-medium text-muted hover:text-foreground">
       <BookUser className="size-4" />
       {t('通讯录', 'Contacts')}
       <ChevronRight className="size-3.5 text-muted/70" />
@@ -325,7 +325,7 @@ function Over({ children }: { children: ReactNode }) {
     <div className="fixed inset-0 z-50 flex items-end bg-background/70 backdrop-blur-sm">
       <section
         aria-modal="true"
-        className="flex w-full flex-col gap-4 rounded-t-3xl border-t border-edge bg-surface px-5 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))] text-foreground shadow-elevation-3-up"
+        className="flex w-full flex-col gap-4 rounded-t-3xl border-t border-edge bg-surface px-5 pt-3 pb-6 text-foreground shadow-elevation-3-up"
       >
         <span aria-hidden="true" className="mx-auto h-1.5 w-10 shrink-0 rounded-full bg-muted/40" />
         {children}
@@ -343,13 +343,13 @@ function Choice({ chosen, title, line }: { chosen: boolean; title: string; line:
     >
       <span
         aria-hidden="true"
-        className={cn('mt-0.5 grid size-[18px] shrink-0 place-items-center rounded-full border', chosen ? 'border-primary bg-primary' : 'border-border-strong')}
+        className={cn('mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border', chosen ? 'border-primary bg-primary' : 'border-border-strong')}
       >
-        {chosen ? <span className="size-1.5 rounded-full bg-primary-foreground" /> : null}
+        {chosen ? <span className="size-2 rounded-full bg-primary-foreground" /> : null}
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1">
-        <span className="text-[15px] font-semibold text-foreground">{title}</span>
-        <span className="text-[13px] leading-relaxed text-muted">{line}</span>
+        <span className="text-base font-semibold text-foreground">{title}</span>
+        <span className="text-sm leading-relaxed text-muted">{line}</span>
       </span>
     </div>
   );
@@ -360,7 +360,7 @@ export function GateSheet({ gate }: { gate: Gate }) {
   const t = useDraft();
   return (
     <Over>
-      <h2 className="text-[17px] font-semibold leading-snug">{t('不在通讯录里的人来信', 'Letters from people not in your contacts')}</h2>
+      <h2 className="text-lg font-semibold leading-snug">{t('不在通讯录里的人来信', 'Letters from people not in your contacts')}</h2>
       <div role="radiogroup" className="flex flex-col gap-2">
         <Choice
           chosen={gate === 'tell'}
@@ -373,7 +373,7 @@ export function GateSheet({ gate }: { gate: Gate }) {
           line={t('放进「不提醒的信」，留 30 天。没有人被打扰，对方也不会知道。', 'It goes to "Muted letters" for 30 days. Nobody is disturbed, and the writer is not told.')}
         />
       </div>
-      <p className="text-[13px] leading-relaxed text-muted">
+      <p className="text-xs leading-relaxed text-muted">
         {t('回信不受影响：伙伴写出去的信，对方回的总会照常提醒。', 'Answers are not affected: when a Bot wrote first, it is always told of the reply.')}
       </p>
     </Over>
@@ -384,7 +384,7 @@ function Field({ label, value, placeholder, mono = false, hint }: { label: strin
   return (
     <div className="flex flex-col gap-1.5">
       <span className="text-xs font-medium text-muted">{label}</span>
-      <span className={cn('flex h-11 items-center rounded-lg border border-edge bg-field px-3 text-[15px]', mono && 'font-mono', value ? 'text-foreground' : 'text-muted/70')}>
+      <span className={cn('flex h-11 items-center rounded-lg border border-edge bg-field px-3 text-base', mono && 'font-mono', value ? 'text-foreground' : 'text-muted/70')}>
         {value ?? placeholder}
       </span>
       {hint}
@@ -397,7 +397,7 @@ export function AddSheet({ address, name, found, ownAddress }: { address: string
   const t = useDraft();
   return (
     <Over>
-      <h2 className="text-[17px] font-semibold leading-snug">{t('添加到通讯录', 'Add to contacts')}</h2>
+      <h2 className="text-lg font-semibold leading-snug">{t('添加到通讯录', 'Add to contacts')}</h2>
       <Field
         label={t('对方给你的地址', 'The address they gave you')}
         value={address}
@@ -407,7 +407,7 @@ export function AddSheet({ address, name, found, ownAddress }: { address: string
       <Field label={t('你怎么称呼它', 'What you call it')} value={name} />
       <Field label={t('备注（可以不写）', 'Note (optional)')} placeholder={t('比如：是谁的，为什么来往', 'Whose it is, what you work on together')} />
       <Button variant="brand" size="lg" className="mt-1 w-full">{t('添加', 'Add')}</Button>
-      <p className="text-[13px] leading-relaxed text-muted">
+      <p className="text-xs leading-relaxed text-muted">
         {t('想让对方先写信来？把你的地址 ', 'Want them to write first? Give them your address, ')}
         <span className="font-mono text-foreground">{ownAddress}</span>
         {t(' 告诉他就行。', '.')}
@@ -422,7 +422,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex items-baseline gap-3 px-3.5 py-2.5">
       <span className="w-16 shrink-0 text-xs text-muted">{label}</span>
-      <span className="min-w-0 flex-1 text-[13px] leading-relaxed text-foreground">{children}</span>
+      <span className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">{children}</span>
     </div>
   );
 }
@@ -462,10 +462,10 @@ export function Entry({
     <div className="mx-auto flex w-full max-w-xl flex-col gap-5">
       {header ? <BookHeader title={t('通讯录', 'Contacts')} add={false} /> : null}
       <div className="flex items-center gap-3.5">
-        <span aria-hidden="true" className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-[22px] font-semibold text-muted">{initial(name)}</span>
+        <span aria-hidden="true" className="grid size-14 shrink-0 place-items-center rounded-full bg-field text-2xl font-semibold text-muted">{initial(name)}</span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <h2 className="truncate text-[20px] font-bold leading-tight text-foreground">{name}</h2>
-          <span className="text-[13px] text-muted">{kind}</span>
+          <h2 className="truncate text-xl font-bold leading-tight text-foreground">{name}</h2>
+          <span className="text-sm text-muted">{kind}</span>
         </div>
       </div>
       {note ? <p className="text-sm leading-relaxed text-foreground">{note}</p> : null}
@@ -522,7 +522,7 @@ function Own({ own }: { own: OwnLine }) {
   const t = useDraft();
   return (
     <div className="flex flex-col gap-1.5 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
-      <p className="text-[15px] leading-relaxed text-foreground">{own.line}</p>
+      <p className="text-base leading-relaxed text-foreground">{own.line}</p>
       <span className="text-xs text-muted">{t(`它自己写的 · ${own.when}`, `In its own words · ${own.when}`)}</span>
     </div>
   );
@@ -553,8 +553,8 @@ export function PartnerEntry({
       <div className="flex items-center gap-3.5">
         <BotAvatar avatar={partner.avatar} name={name} size={56} />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <h2 className="truncate text-[20px] font-bold leading-tight text-foreground">{name}</h2>
-          <span className="text-[13px] leading-relaxed text-muted">{partner.role}</span>
+          <h2 className="truncate text-xl font-bold leading-tight text-foreground">{name}</h2>
+          <span className="text-sm leading-relaxed text-muted">{partner.role}</span>
         </div>
       </div>
       {doing ? (
@@ -566,7 +566,7 @@ export function PartnerEntry({
       <section className="flex flex-col gap-1.5">
         <PageSectionTitle title={t('什么事可以打断它', 'What may interrupt it')} />
         {interrupt ? <Own own={interrupt} /> : (
-          <div className="rounded-xl border border-dashed border-border-strong px-4 py-4 text-[13px] leading-relaxed text-muted">
+          <div className="rounded-xl border border-dashed border-border-strong px-4 py-4 text-sm leading-relaxed text-muted">
             {t('它还没有写。想让它写一句，直接告诉它。', 'It has not written this yet. To have it write a line, tell it.')}
           </div>
         )}
@@ -638,11 +638,11 @@ export function QuietBox({ senders, header = true }: { senders: QuietSender[]; h
             return (
               <div key={sender.address} className="flex flex-col gap-2.5 px-3.5 py-3">
                 <div className="flex items-center gap-3">
-                  <Tile>{sender.why === 'blocked' ? <Ban className="size-[18px]" /> : initial(sender.name ?? sender.address)}</Tile>
+                  <Tile>{sender.why === 'blocked' ? <Ban className="size-5" /> : initial(sender.name ?? sender.address)}</Tile>
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex min-w-0 items-baseline gap-2">
-                      <span className="min-w-0 truncate text-[15px] font-semibold text-foreground">{sender.name ?? sender.address}</span>
-                      {sender.name ? <span className="shrink-0 font-mono text-[11px] text-muted">{sender.address}</span> : null}
+                      <span className="min-w-0 truncate text-base font-semibold text-foreground">{sender.name ?? sender.address}</span>
+                      {sender.name ? <span className="shrink-0 font-mono text-xs text-muted">{sender.address}</span> : null}
                     </span>
                     <span className="truncate text-xs text-muted">
                       {t(`写给${nameOf(sender.to)} · ${sender.count} 封 · ${sender.when}`, `to ${nameOf(sender.to)} · ${letters(sender.count)} · ${sender.when}`)}
@@ -650,7 +650,7 @@ export function QuietBox({ senders, header = true }: { senders: QuietSender[]; h
                   </span>
                   <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
                 </div>
-                <div className="flex min-h-8 items-center gap-3 pl-[52px]">
+                <div className="flex min-h-8 items-center gap-3 pl-13">
                   <span className="min-w-0 flex-1 text-xs text-muted">{why}</span>
                   {out ? <Button variant="secondary" size="xs" className="shrink-0">{out}</Button> : null}
                 </div>
@@ -659,7 +659,7 @@ export function QuietBox({ senders, header = true }: { senders: QuietSender[]; h
           })}
         </Group>
       ) : (
-        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-[13px] leading-relaxed text-muted">
+        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
           {t('这里没有信。', 'No letters here.')}
         </div>
       )}
@@ -707,14 +707,14 @@ export function QuietLetter({
       {header ? <BookHeader title={t('不提醒的信', 'Muted letters')} add={false} /> : null}
       <div className="flex flex-col gap-1">
         <div className="flex items-baseline gap-2">
-          <span className="min-w-0 truncate font-mono text-[15px] font-semibold text-foreground">{from}</span>
+          <span className="min-w-0 truncate font-mono text-base font-semibold text-foreground">{from}</span>
           <span className="shrink-0 text-xs text-muted">{when}</span>
         </div>
-        <span className="text-[13px] text-muted">{t(`写给${name}`, `to ${name}`)}</span>
+        <span className="text-sm text-muted">{t(`写给${name}`, `to ${name}`)}</span>
       </div>
       <p className="rounded-lg bg-field px-3 py-2.5 text-xs leading-relaxed text-muted">{facts}</p>
       <article className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
-        <h3 className="text-[15px] font-semibold leading-snug text-foreground">{subject}</h3>
+        <h3 className="text-base font-semibold leading-snug text-foreground">{subject}</h3>
         {body.map((paragraph) => (
           <p key={paragraph} className="text-sm leading-relaxed text-foreground">{paragraph}</p>
         ))}
