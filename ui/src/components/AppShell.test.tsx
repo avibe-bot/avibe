@@ -445,6 +445,30 @@ describe('AppShell macOS login session notice', () => {
     expect(screen.getByTestId('chat-surface')).toBeTruthy();
   });
 
+  it.each(['/chat/session-2', '/topics/new'])('gives %s on a desktop the height the notice takes, its gap included', async (path) => {
+    viewport.isDesktop = true;
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'stale_login_session' });
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 44));
+    const sheet = document.head.appendChild(document.createElement('style'));
+    sheet.textContent = '[role="alert"] { margin-bottom: 16px; }';
+    try {
+      render(
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="*" element={<div>page</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+      await screen.findByRole('alert');
+      expect(document.querySelector('main')?.style.getPropertyValue('--macos-stale-login-session-notice-h')).toBe('60px');
+    } finally {
+      box.mockRestore();
+      sheet.remove();
+    }
+  });
+
   it('rechecks the state while the Workbench stays visible', async () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     const intervalSpy = vi.spyOn(window, 'setInterval').mockImplementation((callback) => {

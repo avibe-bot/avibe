@@ -100,7 +100,9 @@ import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
 
-const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = false }) => {
+// `overlay`: a full-screen page on a phone lies under the notice. `above`: a page as tall as the
+// window stands below it. Both pages give the notice its height (`MACOS_SESSION_NOTICE_HEIGHT_VAR`).
+const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean }> = ({ overlay = false, above = false }) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
   const [state, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
@@ -144,10 +146,11 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
   useLayoutEffect(() => {
     const notice = noticeRef.current;
     const main = notice?.closest('main');
-    if (!overlay || !message || !notice || !main) return undefined;
+    if (!(overlay || above) || !message || !notice || !main) return undefined;
 
     const updateHeight = () => {
-      main.style.setProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR, `${notice.getBoundingClientRect().height}px`);
+      const gap = Number.parseFloat(getComputedStyle(notice).marginBottom) || 0;
+      main.style.setProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR, `${notice.getBoundingClientRect().height + gap}px`);
     };
     updateHeight();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateHeight);
@@ -156,7 +159,7 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
       observer?.disconnect();
       main.style.removeProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR);
     };
-  }, [overlay, message]);
+  }, [overlay, above, message]);
 
   if (!message) return null;
   return (
@@ -1088,7 +1091,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 : undefined
         )}
       >
-        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} />
+        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic) && isDesktop} />
         <div className={clsx(
           'w-full',
           isFullHeightApp
