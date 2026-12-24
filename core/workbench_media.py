@@ -37,7 +37,7 @@ from config import paths
 from config.atomic_io import replace_snapshot
 from core.media_derivatives import schedule_media_derivative_warmup
 from core.media_types import resolve_media_row_type
-from core.reply_enhancer import _file_uri_to_local_path, _parse_file_uri, _replace_file_links
+from core.reply_enhancer import PlainFileName, _file_uri_to_local_path, _parse_file_uri, _replace_file_links
 from storage import media_service
 
 logger = logging.getLogger(__name__)
@@ -400,7 +400,7 @@ def prepare_reply_media(text):
     from core.reply_enhancer import process_reply
 
     result = {}
-    if 'file://' in text:
+    if 'file://' in text.casefold():
         for link in process_reply(text, keep_file_links=True).files:
             try:
                 info = media_service.prepare_reply_file(link.path, 'image' if link.is_image else 'file')
@@ -453,8 +453,8 @@ def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: s
                 file_name=os.path.basename(safe_path),
                 prepared=info,
             )
-        except media_service.PrivateTopicPath:
-            return ''
+        except media_service.PrivateTopicPath as exc:
+            return PlainFileName(str(exc))
         except DBAPIError:
             # The caller owns the entire media + message transaction's retry.
             raise

@@ -97,11 +97,12 @@ class MediaSnapshots:
         def owner(path):
             canonical = str(Path(path).resolve())
             with self._engine.connect() as conn:
-                return media_service.topic_path_owner(conn, canonical, session_id) or session_id
+                private = media_service.private_topic_file(conn, canonical, session_id)
+                return (private.session_id, private.file_name) if private else (session_id, Path(path).name)
 
         async def sink(data: bytes, mime_type: str, path: str) -> str:
-            sid = await asyncio.to_thread(owner, path)
-            return await self.snapshot(data, mime_type, session_id=sid, name=Path(path).name)
+            sid, name = await asyncio.to_thread(owner, path)
+            return await self.snapshot(data, mime_type, session_id=sid, name=name)
 
         return sink
 

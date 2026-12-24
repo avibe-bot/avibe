@@ -510,7 +510,7 @@ class SQLiteTranscriptStore:
         )
 
         earlier_media = None
-        if superseded and 'file://' in display_text:
+        if superseded and 'file://' in display_text.casefold():
             from core.workbench_media import prepare_reply_media
 
             earlier_media = await asyncio.to_thread(prepare_reply_media, display_text)

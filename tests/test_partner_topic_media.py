@@ -71,7 +71,7 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
     assert path.read_bytes() == b'private'
     with engine.begin() as conn:
         link = f'[download]({path.as_uri()})'
-        assert rewrite_agent_media(conn, scope_id=None, session_id='ses_main', text=link) == '[download]()'
+        assert rewrite_agent_media(conn, scope_id=None, session_id='ses_main', text='See ' + link) == 'See private.txt'
         assert rewrite_agent_media(conn, scope_id=None, session_id=a, text=link) == f"[download]({doc['url']})"
     tid = start(engine, wakes)
     with engine.begin() as conn:
@@ -88,7 +88,7 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
     with engine.begin() as conn:
         snap = Path(media_service.get_by_token(conn, snapshot)['local_path'])
         assert rewrite_agent_media(conn, scope_id=None, session_id='ses_main',
-                                   text=f'![image]({snap.as_uri()})') == '![image]()'
+                                   text=f'![image]({snap.as_uri()})') == 'photo.png'
     assert await read(snap.read_bytes(), 'image/png', str(snap)) == snapshot
     for sid, token in ((a, pic['token']), (a, doc['token']), (b, other['token']), (a, snapshot)):
         assert_private(engine, owner, member, sid, token)
@@ -162,6 +162,10 @@ async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, mana
         assert set(conn.scalars(select(media_objects.c.token))) == set(match.groups())
     for token in match.groups():
         assert_private(engine, owner, management_http('member'), sid, token)
+    with engine.begin() as conn:
+        main = rewrite_agent_media(conn, scope_id=None, session_id='ses_main', text=f'[notes]({doc.as_uri()})')
+        assert main.startswith('[notes](/api/media/') and match.group(2) not in main
+    assert management_http('member')('GET', main.split('](')[1][:-1]).status_code == 200
 
 
 @pytest.mark.parametrize('name', ['image.png', 'IMG_1234.png', 'Screenshot 2026-01-01.png'])
