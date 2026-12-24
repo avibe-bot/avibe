@@ -27,24 +27,19 @@ afterEach(() => {
 });
 
 describe('getBotCard', () => {
-  it('reads GET /api/bots/<handle>/card and keeps omitted fields undefined (not known)', async () => {
+  it('reads GET /api/bots/<handle>/card matching vibe/ui_bot_card.py and keeps omitted fields undefined', async () => {
     const { botsApi } = clients();
     answers(200, {
       ok: true,
       card: {
         handle: 'release',
-        display_name: 'Release lead',
-        avatar: { kind: 'emoji', emoji: '🚀', hue: 262 },
-        role: 'Releases and sign-off',
-        agent_name: 'release',
         session_id: 'ses_release',
-        builtin: false,
-        hide_details: true,
+        when: null,
         line: 'Checking the Windows build',
         line_set_at: '2026-12-24T04:00:00Z',
         last_turn_failed: false,
         last_turn_error: null,
-        when: null,
+        rooms: { groups: 2, direct: 1 },
         waits: [
           {
             kind: 'task',
@@ -58,7 +53,7 @@ describe('getBotCard', () => {
             next_run_at: '2026-12-24T09:00:00Z',
             waiting_since: null,
             finished_at: null,
-            runtime: null,
+            runtime: { running: null },
           },
         ],
         wait_count: 14,
@@ -69,22 +64,56 @@ describe('getBotCard', () => {
 
     const full = await botsApi.getBotCard('release', { cache: false });
     expect(fetched).toHaveBeenCalledWith('/api/bots/release/card', expect.objectContaining({ method: 'GET' }));
-    expect(full.line).toBe('Checking the Windows build');
-    expect(full.when).toBeNull();
-    expect(full.wait_count).toBe(14);
-    expect(full.running_count).toBe(3);
-    expect(full.waits).toHaveLength(1);
-    expect(full.waits?.[0].kind).toBe('task');
+    expect(full).toEqual({
+      handle: 'release',
+      session_id: 'ses_release',
+      when: null,
+      line: 'Checking the Windows build',
+      line_set_at: '2026-12-24T04:00:00Z',
+      last_turn_failed: false,
+      last_turn_error: null,
+      rooms: { groups: 2, direct: 1 },
+      waits: [
+        {
+          kind: 'task',
+          id: 'task_1',
+          name: 'Nightly build check',
+          owner: { session_id: 'ses_release', title: 'Release lead', handle: 'release', deleted: false },
+          lifecycle_state: 'waiting',
+          health: 'healthy',
+          consecutive_failures: 0,
+          problem: false,
+          next_run_at: '2026-12-24T09:00:00Z',
+          waiting_since: null,
+          finished_at: null,
+          runtime: { running: null },
+        },
+      ],
+      wait_count: 14,
+      running_count: 3,
+      directory: '/Users/demo/.avibe/bots/release',
+    });
 
-    // Viewer/older-server card omits privileged or unimplemented fields -> stay undefined
+    // Unreachable controller returns running_count: null (unknown, never 0)
     answers(200, {
       ok: true,
       card: {
         handle: 'release',
-        display_name: 'Release lead',
-        avatar: null,
         session_id: 'ses_release',
-        builtin: false,
+        when: null,
+        running_count: null,
+      },
+    });
+    const offline = await botsApi.getBotCard('release', { cache: false });
+    expect(offline.running_count).toBeNull();
+
+    // Viewer card without chat access omits private and privileged fields -> stay undefined
+    answers(200, {
+      ok: true,
+      card: {
+        handle: 'release',
+        session_id: 'ses_release',
+        when: null,
       },
     });
     const minimal = await botsApi.getBotCard('release', { cache: false });
@@ -92,13 +121,15 @@ describe('getBotCard', () => {
     expect(minimal.wait_count).toBeUndefined();
     expect(minimal.running_count).toBeUndefined();
     expect(minimal.directory).toBeUndefined();
+    expect(minimal.rooms).toBeUndefined();
     expect(minimal.line).toBeUndefined();
     expect(minimal.last_turn_failed).toBeUndefined();
+    expect(minimal.last_turn_error).toBeUndefined();
   });
 
   it('rejects cleanly without a global toast on 404/error responses', async () => {
     const { botsApi, showToast } = clients();
-    answers(404, { ok: false, error: { code: 'bot_not_found', message: 'Not found' } });
+    answers(404, { ok: false, code: 'bot_not_found' });
     await expect(botsApi.getBotCard('missing', { cache: false })).rejects.toMatchObject({
       status: 404,
       code: 'bot_not_found',

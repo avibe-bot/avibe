@@ -1,4 +1,4 @@
-import type { AgentBotSummary, Bot } from '../../bots';
+import type { AgentBotSummary, BotRooms, BotTurnError } from '../../bots';
 import type { HarnessDefinitionHealth, HarnessLifecycleState } from './harness';
 
 export interface McpServerSummary {
@@ -285,18 +285,32 @@ export type BotCardWait = {
   runtime: BotCardWaitRuntime | null;
 };
 
-/** Partner card returned by `GET /api/bots/<handle>/card`.
- *  Fields omitted by the server (e.g. due to viewer permissions or older server versions)
+/** Partner card returned by `GET /api/bots/<handle>/card` (`vibe/ui_bot_card.py`).
+ *  Carries activity and scoped card facts only (identity fields live on `GET /api/bots`).
+ *  Fields omitted by the server (due to viewer permissions or older server versions)
  *  stay `undefined` ("not known"), never fabricated as empty or zero. */
-export type BotCard = Bot & {
+export type BotCard = {
+  handle: string;
+  session_id: string;
   /** Interruption sentence (`null` under the current server contract). */
   when?: null;
+  /** Partner's own status line (`vibe who set`). Absent when not permitted or not known. */
+  line?: string | null;
+  /** ISO timestamp when `line` was set. Absent when not permitted or not known. */
+  line_set_at?: string | null;
+  /** Whether the partner's latest settled turn failed. Absent when not permitted or not known. */
+  last_turn_failed?: boolean;
+  /** Error summary for the latest failed turn, or `null` when none. Absent when not permitted or not known. */
+  last_turn_error?: BotTurnError | null;
+  /** Bound IM rooms (`groups` and `direct`). Absent when not permitted or not known. */
+  rooms?: BotRooms | null;
   /** Up to 3 upcoming waits for this partner. Absent when not known or not permitted. */
   waits?: BotCardWait[];
   /** Total active waits for this partner. Absent when not known or not permitted. */
   wait_count?: number;
-  /** Currently running Sessions spawned by this partner. Absent when not known or not permitted. */
-  running_count?: number;
+  /** Currently running Sessions spawned by this partner; `null` when controller is unreachable;
+   *  absent when not permitted or not known. */
+  running_count?: number | null;
   /** Memory directory path (owner only). Absent when not permitted or not known. */
   directory?: string | null;
 };

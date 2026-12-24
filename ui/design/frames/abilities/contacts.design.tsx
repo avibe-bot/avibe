@@ -165,8 +165,13 @@ function PartnerCardScene({ failed = false }: { failed?: boolean }) {
       }
     : release;
   const card: BotCard = {
-    ...subject,
+    handle: subject.handle,
+    session_id: subject.session_id,
     when: null,
+    line: subject.line,
+    line_set_at: subject.line_set_at,
+    last_turn_failed: subject.last_turn_failed,
+    last_turn_error: subject.last_turn_error ?? null,
     waits: [],
     wait_count: 0,
     running_count: failed ? 0 : 4,
@@ -197,8 +202,13 @@ function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
   const partners = [main, release, security, pm];
   const counts: HarnessWaitsCounts = { waiting: 274, problem: 2 };
   const card: BotCard = {
-    ...release,
+    handle: release.handle,
+    session_id: release.session_id,
     when: null,
+    line: release.line,
+    line_set_at: release.line_set_at,
+    last_turn_failed: release.last_turn_failed,
+    last_turn_error: release.last_turn_error ?? null,
     waits: [],
     wait_count: 0,
     running_count: 4,

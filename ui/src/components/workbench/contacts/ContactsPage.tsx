@@ -302,8 +302,8 @@ export function ContactsPage({
 
   // ----- Build pure view models -----
   const partnerRows = useMemo(
-    () => buildPartnerListRows(bots, t, now),
-    [bots, t, now],
+    () => buildPartnerListRows(bots, t, now, { includeRole: canManageOwner }),
+    [bots, t, now, canManageOwner],
   );
 
   const headerState = useMemo(
@@ -330,6 +330,7 @@ export function ContactsPage({
       partner: activePartner,
       card: activeCard,
       canEditSettings: canManageOwner,
+      canReadRole: canManageOwner,
       canReadWaits,
       canReadRunning,
       t,

@@ -3,7 +3,10 @@ import type { NativeCliBackend } from '../../agentBackends';
 import type { AgentGraphParams, AgentGraphResult } from '../../agentGraph';
 import { apiFetch } from '../../apiFetch';
 import {
+  BOT_SESSION_ID_PREFIX,
   parseBot,
+  parseBotRooms,
+  parseBotTurnError,
   type Bot,
   type BotEmojiAvatarInput,
 } from '../../bots';
@@ -131,23 +134,51 @@ export function createBotsAgentsApi(transport: ApiTransport) {
   };
 
   const parseBotCard = (value: unknown): BotCard => {
-    const base = parseBot(value);
-    if (!base) throw new ApiError('The server returned no Bot card', 0, null);
+    if (!value || typeof value !== 'object') {
+      throw new ApiError('The server returned no Bot card', 0, null);
+    }
     const raw = value as Record<string, unknown>;
+    if (typeof raw.handle !== 'string' || !raw.handle) {
+      throw new ApiError('The server returned no Bot card', 0, null);
+    }
+    const sessionId =
+      typeof raw.session_id === 'string' && raw.session_id
+        ? raw.session_id
+        : `${BOT_SESSION_ID_PREFIX}${raw.handle}`;
     const when = raw.when === null ? null : undefined;
+    const line = 'line' in raw
+      ? (typeof raw.line === 'string' ? raw.line : raw.line === null ? null : undefined)
+      : undefined;
+    const lineSetAt = 'line_set_at' in raw
+      ? (typeof raw.line_set_at === 'string' ? raw.line_set_at : raw.line_set_at === null ? null : undefined)
+      : undefined;
+    const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
+    const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
+    const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
     const waits = Array.isArray(raw.waits)
       ? raw.waits.map(parseBotCardWait).filter((item): item is BotCardWait => item !== null)
       : undefined;
     const waitCount =
       typeof raw.wait_count === 'number' && Number.isFinite(raw.wait_count) ? raw.wait_count : undefined;
-    const runningCount =
-      typeof raw.running_count === 'number' && Number.isFinite(raw.running_count) ? raw.running_count : undefined;
+    const runningCount = 'running_count' in raw
+      ? (typeof raw.running_count === 'number' && Number.isFinite(raw.running_count)
+          ? raw.running_count
+          : raw.running_count === null
+            ? null
+            : undefined)
+      : undefined;
     const directory = 'directory' in raw
       ? (typeof raw.directory === 'string' ? raw.directory : raw.directory === null ? null : undefined)
       : undefined;
     return {
-      ...base,
+      handle: raw.handle,
+      session_id: sessionId,
       ...(when === null ? { when } : {}),
+      ...(line !== undefined ? { line } : {}),
+      ...(lineSetAt !== undefined ? { line_set_at: lineSetAt } : {}),
+      ...(lastTurnFailed !== undefined ? { last_turn_failed: lastTurnFailed } : {}),
+      ...(lastTurnError !== undefined ? { last_turn_error: lastTurnError } : {}),
+      ...(rooms !== undefined ? { rooms } : {}),
       ...(waits !== undefined ? { waits } : {}),
       ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
       ...(runningCount !== undefined ? { running_count: runningCount } : {}),

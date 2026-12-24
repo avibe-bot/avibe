@@ -150,8 +150,13 @@ function renderContacts({
       (async (handle: string): Promise<BotCard> => {
         const base = bots.find((b) => b.handle === handle) ?? MAIN_BOT;
         return {
-          ...base,
+          handle: base.handle,
+          session_id: base.session_id,
           when: null,
+          line: base.line ?? null,
+          line_set_at: base.line_set_at ?? null,
+          last_turn_failed: base.last_turn_failed ?? false,
+          last_turn_error: base.last_turn_error ?? null,
           waits: [],
           wait_count: 0,
           running_count: handle === 'release' ? 4 : 0,
@@ -350,8 +355,11 @@ describe('ContactsPage', () => {
         handlers = h;
       },
       getBotCard: async () => ({
-        ...SECURITY_BOT,
+        handle: SECURITY_BOT.handle,
+        session_id: SECURITY_BOT.session_id,
         when: null,
+        line: SECURITY_BOT.line ?? null,
+        line_set_at: SECURITY_BOT.line_set_at ?? null,
         last_turn_failed: !recovered,
         last_turn_error: recovered ? null : SECURITY_BOT.last_turn_error,
         waits: [],
@@ -410,8 +418,13 @@ describe('ContactsPage', () => {
       getBotCard: async () => {
         if (shouldFail) throw new Error('network error');
         return {
-          ...RELEASE_BOT,
+          handle: RELEASE_BOT.handle,
+          session_id: RELEASE_BOT.session_id,
           when: null,
+          line: RELEASE_BOT.line ?? null,
+          line_set_at: RELEASE_BOT.line_set_at ?? null,
+          last_turn_failed: false,
+          last_turn_error: null,
           waits: [],
           wait_count: 0,
           running_count: 4,
@@ -466,33 +479,46 @@ describe('ContactsPage', () => {
     expect(release).toHaveBeenCalledTimes(2);
   });
 
-  it('hides waits, running sessions, and owner settings for viewers and never sends forbidden requests', async () => {
+  it('hides waits, running sessions, owner settings, and main partner role line for viewers and never sends forbidden requests', async () => {
     const viewerCapabilities: InstanceCapabilities = {
       ...DENIED_INSTANCE_CAPABILITIES,
       can_read_instance: true,
     };
 
+    const viewerMain: Bot = {
+      handle: 'main',
+      display_name: '',
+      avatar: { kind: 'mascot' },
+      role: '',
+      agent_name: '',
+      session_id: 'ses_main',
+      builtin: true,
+      hide_details: true,
+    };
+
     const { getHarnessWaitsCountsMock } = renderContacts({
-      initialEntries: ['/contacts/release'],
+      initialEntries: ['/contacts/main'],
+      bots: [viewerMain],
       capabilities: viewerCapabilities,
       getBotCard: async () => ({
-        ...RELEASE_BOT,
+        handle: 'main',
+        session_id: 'ses_main',
         when: null,
-        waits: [],
-        wait_count: 5,
-        running_count: 9,
       }),
     });
 
-    await screen.findByRole('heading', { name: '现在在做' });
+    await screen.findByRole('heading', { name: '歪比' });
     expect(getHarnessWaitsCountsMock).not.toHaveBeenCalled();
     expect(screen.queryByText('定时和等待')).toBeNull();
     expect(screen.queryByText('它的设置')).toBeNull();
     expect(screen.queryByText('正在跑的会话')).toBeNull();
     expect(screen.queryByText(/个定时出了问题/)).toBeNull();
+    expect(screen.queryByText('没有新的事。')).toBeNull();
+    // Main partner's fixed role line stays away for a viewer without keys
+    expect(screen.queryByText(zh.bots.mainRole)).toBeNull();
   });
 
-  it('treats missing waits counts as unknown rather than "0" or "没有" and preserves last known counts on failure', async () => {
+  it('shows "没有新的事。" once waits counts are read with 0 failing, treats missing counts as unknown, and preserves last known counts on failure', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
     let callCount = 0;
@@ -518,6 +544,7 @@ describe('ContactsPage', () => {
     const waitsLink = screen.getByRole('link', { name: /定时和等待/ });
     expect(within(waitsLink).queryByText('没有')).toBeNull();
     expect(within(waitsLink).queryByText('0')).toBeNull();
+    expect(screen.queryByText('没有新的事。')).toBeNull();
 
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
@@ -525,6 +552,7 @@ describe('ContactsPage', () => {
       await Promise.resolve();
     });
     expect(within(waitsLink).getByText('12')).toBeTruthy();
+    expect(screen.getByText('没有新的事。')).toBeTruthy();
 
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
@@ -532,6 +560,7 @@ describe('ContactsPage', () => {
       await Promise.resolve();
     });
     expect(within(waitsLink).getByText('12')).toBeTruthy();
+    expect(screen.getByText('没有新的事。')).toBeTruthy();
   });
 
   it('navigates one level down on a phone and restores list scroll position on Back', async () => {
@@ -565,7 +594,7 @@ describe('PartnerCardView: interrupt forms and email slot', () => {
   it('can render both written and empty interrupt forms plus the reserved email slot', () => {
     const baseModel = resolvePartnerCardModel({
       partner: RELEASE_BOT,
-      card: { ...RELEASE_BOT, when: null },
+      card: { handle: RELEASE_BOT.handle, session_id: RELEASE_BOT.session_id, when: null },
       canEditSettings: true,
       canReadWaits: true,
       canReadRunning: true,

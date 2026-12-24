@@ -97,7 +97,7 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
     });
   });
 
-  it('falls back to role when own line is missing or blank, and to null when role is also empty', () => {
+  it('falls back to role when own line is missing or blank, and omits role (including mainRole) for viewers', () => {
     expect(resolvePartnerRowLine(makeBot({ line: null }), tZh, NOW)).toEqual({
       text: '版本发布与验收',
       tone: 'default',
@@ -107,6 +107,18 @@ describe('contactsModel: partner row secondary line (book-rows)', () => {
       tone: 'default',
     });
     expect(resolvePartnerRowLine(makeBot({ line: null, role: '' }), tZh, NOW)).toBeNull();
+    // Viewer without keys (or non-owner roster omitting role): name and face alone, also for main partner
+    expect(
+      resolvePartnerRowLine(makeBot({ handle: 'main', builtin: true, line: null, role: '' }), tZh, NOW),
+    ).toBeNull();
+    expect(
+      resolvePartnerRowLine(
+        makeBot({ handle: 'main', builtin: true, line: null, role: 'First point of contact' }),
+        tZh,
+        NOW,
+        { includeRole: false },
+      ),
+    ).toBeNull();
   });
 });
 
@@ -114,15 +126,17 @@ describe('contactsModel: header sentence and waits row (book & book-first-day)',
   const tZh = createT('zh');
   const tEn = createT('en');
 
-  it('shows problem count sentence only when readable and > 0, never "没有陌生人来信。"', () => {
+  it('shows failing count when > 0, "没有新的事。"/"Nothing new." once read with 0 failing, and no line when unread or forbidden', () => {
     expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh)).toBe('2 个定时出了问题');
     expect(resolveContactsHeaderState({ waiting: 12, problem: 1 }, true, tEn)).toBe('1 timer failing');
     expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tEn)).toBe('2 timers failing');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh)).toBeUndefined();
-    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tZh)).toBeUndefined();
+    expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh)).toBe('没有新的事。');
+    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tZh)).toBe('没有新的事。');
+    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tEn)).toBe('Nothing new.');
     expect(resolveContactsHeaderState({ waiting: null, problem: null }, true, tZh)).toBeUndefined();
     expect(resolveContactsHeaderState(null, true, tZh)).toBeUndefined();
     expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, false, tZh)).toBeUndefined();
+    expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, false, tZh)).toBeUndefined();
   });
 
   it('formats waits row and treats missing counts as unknown (undefined), never "0" or "没有"', () => {
@@ -158,10 +172,11 @@ describe('contactsModel: partner card (partner-card)', () => {
   const tZh = createT('zh');
   const tEn = createT('en');
 
-  it('builds links, doing text, hides interrupt when null, and respects owner/waits/running rights', () => {
+  it('builds links, preserves partner identity when card omits identity fields, hides interrupt when null, and respects rights', () => {
     const partner = makeBot();
     const card: BotCard = {
-      ...partner,
+      handle: partner.handle,
+      session_id: partner.session_id,
       line: '等安装包验收报告。\n通过后立刻发布。',
       line_set_at: new Date(NOW - 4 * 60 * 60_000).toISOString(),
       last_turn_failed: false,
@@ -192,12 +207,16 @@ describe('contactsModel: partner card (partner-card)', () => {
       partner,
       card,
       canEditSettings: true,
+      canReadRole: true,
       canReadWaits: true,
       canReadRunning: true,
       t: tZh,
       now: NOW,
     });
 
+    expect(ownerModel.displayName).toBe('发布负责人');
+    expect(ownerModel.avatar).toEqual(partner.avatar);
+    expect(ownerModel.role).toBe('版本发布与验收');
     expect(ownerModel.conversationHref).toBe('/chat/ses_release');
     expect(ownerModel.settingsHref).toBe('/agents?agent=release');
     expect(ownerModel.failedTurn).toBeNull();
@@ -216,18 +235,35 @@ describe('contactsModel: partner card (partner-card)', () => {
       href: '/agents?tab=running&from=release',
     });
 
-    const viewerModel = resolvePartnerCardModel({
+    // Unreachable controller (running_count: null) hides the running row
+    const offlineModel = resolvePartnerCardModel({
       partner,
-      card,
+      card: { ...card, running_count: null },
+      canEditSettings: true,
+      canReadRole: true,
+      canReadWaits: true,
+      canReadRunning: true,
+      t: tZh,
+      now: NOW,
+    });
+    expect(offlineModel.running).toBeNull();
+
+    // Viewer without keys: no settings, no role (even for main partner), no waits, no running
+    const viewerMain = resolvePartnerCardModel({
+      partner: makeBot({ handle: 'main', builtin: true, display_name: '', role: 'First point of contact' }),
+      card: { handle: 'main', session_id: 'ses_main', when: null },
       canEditSettings: false,
+      canReadRole: false,
       canReadWaits: false,
       canReadRunning: false,
       t: tZh,
       now: NOW,
     });
-    expect(viewerModel.settingsHref).toBeNull();
-    expect(viewerModel.waits).toBeNull();
-    expect(viewerModel.running).toBeNull();
+    expect(viewerMain.displayName).toBe('歪比');
+    expect(viewerMain.role).toBeNull();
+    expect(viewerMain.settingsHref).toBeNull();
+    expect(viewerMain.waits).toBeNull();
+    expect(viewerMain.running).toBeNull();
   });
 
   it('maps failed last turn text, known chat error codes, and generic fallback without raw code brackets', () => {
@@ -307,7 +343,7 @@ describe('contactsModel: partner card (partner-card)', () => {
     expect(
       resolvePartnerCardModel({
         partner,
-        card: { ...partner, last_turn_failed: false, last_turn_error: null },
+        card: { handle: partner.handle, session_id: partner.session_id, when: null, last_turn_failed: false, last_turn_error: null },
         canEditSettings: true,
         canReadWaits: true,
         canReadRunning: true,

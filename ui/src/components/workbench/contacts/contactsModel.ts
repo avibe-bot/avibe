@@ -260,17 +260,31 @@ export function formatRelativeTimestamp(
 
 // ----- List models -----
 
+function resolveVisiblePartnerRole(
+  partner: Pick<Bot, 'role' | 'builtin'>,
+  includeRole: boolean,
+  t: TFunction,
+): string | null {
+  if (!includeRole) return null;
+  // Non-owner roster responses omit `role` (parsed as ''); never fabricate the main
+  // partner's fixed role line when the server withheld `role`.
+  if (!partner.role.trim()) return null;
+  const resolved = normalizeMultilinePlainText(botRole(partner, t('bots.mainRole')));
+  return resolved || null;
+}
+
 /**
  * Secondary line under a partner on the Contacts list:
  * 1. Failed last Turn in red ("上一轮出错了")
  * 2. Partner's own status line (plain text, single line), prefixed with its age when older than a day
- * 3. Partner's role
+ * 3. Partner's role (when permitted and present on the roster row)
  * 4. Nothing
  */
 export function resolvePartnerRowLine(
   partner: Pick<Bot, 'role' | 'builtin' | 'line' | 'line_set_at' | 'last_turn_failed'>,
   t: TFunction,
   now: number,
+  options?: { includeRole?: boolean },
 ): PartnerRowLine | null {
   if (partner.last_turn_failed === true) {
     return {
@@ -291,9 +305,9 @@ export function resolvePartnerRowLine(
     return { text: ownLine, tone: 'default' };
   }
 
-  const role = normalizeSingleLine(botRole(partner, t('bots.mainRole')));
+  const role = resolveVisiblePartnerRole(partner, options?.includeRole ?? true, t);
   if (role) {
-    return { text: role, tone: 'default' };
+    return { text: normalizeSingleLine(role), tone: 'default' };
   }
 
   return null;
@@ -303,21 +317,23 @@ export function buildPartnerListRows(
   partners: readonly Bot[],
   t: TFunction,
   now: number,
+  options?: { includeRole?: boolean },
 ): PartnerListRowModel[] {
   const mainDefault = t('bots.mainDefaultName');
   return partners.map((partner) => ({
     handle: partner.handle,
     displayName: botDisplayName(partner, mainDefault),
     avatar: partner.avatar,
-    line: resolvePartnerRowLine(partner, t, now),
+    line: resolvePartnerRowLine(partner, t, now, options),
     href: contactCardPath(partner.handle),
   }));
 }
 
 /**
  * Sentence under the Contacts title:
- * "N 个定时出了问题" when the reader can read waits and at least one wait has a problem;
- * otherwise no line at all (never "没有陌生人来信。").
+ * - Reader cannot read waits, or count has not been read yet: no line (`undefined`).
+ * - At least one failing timer (`problem > 0`): "N 个定时出了问题".
+ * - Count read with no failing timers (`problem === 0`): "没有新的事。".
  */
 export function resolveContactsHeaderState(
   counts: HarnessWaitsCounts | null | undefined,
@@ -326,10 +342,11 @@ export function resolveContactsHeaderState(
 ): string | undefined {
   if (!canReadWaits) return undefined;
   const problem = counts?.problem;
-  if (typeof problem === 'number' && Number.isFinite(problem) && problem > 0) {
+  if (typeof problem !== 'number' || !Number.isFinite(problem)) return undefined;
+  if (problem > 0) {
     return t('contacts.header.problemWaits', { count: problem });
   }
-  return undefined;
+  return t('contacts.header.nothingNew');
 }
 
 /**
@@ -380,6 +397,8 @@ export interface PartnerCardModelInput {
   partner: Bot;
   card?: BotCard | null;
   canEditSettings: boolean;
+  /** Whether the reader sees the partner's role line (owner roster only; omitted for viewers). */
+  canReadRole?: boolean;
   canReadWaits: boolean;
   canReadRunning: boolean;
   t: TFunction;
@@ -390,16 +409,15 @@ export function resolvePartnerCardModel({
   partner,
   card,
   canEditSettings,
+  canReadRole = true,
   canReadWaits,
   canReadRunning,
   t,
   now,
 }: PartnerCardModelInput): PartnerCardModel {
-  const merged: Bot = card ? { ...partner, ...card } : partner;
   const mainDefault = t('bots.mainDefaultName');
-  const displayName = botDisplayName(merged, mainDefault);
-  const roleText = normalizeMultilinePlainText(botRole(merged, t('bots.mainRole')));
-  const role = roleText || null;
+  const displayName = botDisplayName(partner, mainDefault);
+  const role = resolveVisiblePartnerRole(partner, canReadRole, t);
 
   const failed =
     (card?.last_turn_failed !== undefined ? card.last_turn_failed : partner.last_turn_failed) === true;
@@ -423,6 +441,7 @@ export function resolvePartnerCardModel({
       }
     : null;
 
+  const sessionId = card?.session_id ?? partner.session_id;
   let waits: PartnerCardWaitsModel | null = null;
   if (canReadWaits && card?.waits && card.waits.length > 0) {
     const total =
@@ -432,7 +451,7 @@ export function resolvePartnerCardModel({
     waits = {
       items: card.waits,
       total,
-      allHref: partnerWaitsPath(merged.session_id),
+      allHref: partnerWaitsPath(sessionId),
     };
   }
 
@@ -445,19 +464,19 @@ export function resolvePartnerCardModel({
   ) {
     running = {
       count: card.running_count,
-      href: partnerRunningPath(merged.handle),
+      href: partnerRunningPath(partner.handle),
     };
   }
 
   const settingsHref =
-    canEditSettings && merged.agent_name ? partnerSettingsPath(merged.agent_name) : null;
+    canEditSettings && partner.agent_name ? partnerSettingsPath(partner.agent_name) : null;
 
   return {
-    handle: merged.handle,
+    handle: partner.handle,
     displayName,
-    avatar: merged.avatar,
+    avatar: partner.avatar,
     role,
-    conversationHref: partnerChatPath(merged),
+    conversationHref: partnerChatPath(partner),
     settingsHref,
     failedTurn,
     doing,
