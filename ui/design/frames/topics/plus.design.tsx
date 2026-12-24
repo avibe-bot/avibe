@@ -47,7 +47,7 @@ const topic = (running: boolean) => chatFixtures({
 });
 
 const newTopic = phoneShell('/topics/new', <NewTopicPage />);
-const phone = { width: 390, height: 844, status: 'approved' as const };
+const phone = { width: 390, height: 844, status: 'shipped' as const };
 
 export default frames([
   { name: 'phone-with-whom', title: '手机 · 加号：和谁聊', ...phone, route: '/projects', fixtures: workbenchFixtures(api, shell), click: ['[data-topics-plus]'], render: phoneShell('/projects', <ProjectsPage />) },
@@ -56,7 +56,7 @@ export default frames([
   { name: 'phone-partner-topic', title: '手机 · 和伙伴的话题：标题下面是伙伴的名字，回答带按钮', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(false), render: chatPhone },
   { name: 'phone-partner-busy', title: '手机 · 伙伴正在忙', ...phone, route: chatRoute(TOPIC_ID), fixtures: topic(true), render: chatPhone },
   {
-    name: 'sidebar-with-whom', title: '桌面 · 侧边栏的加号：和谁聊', width: 420, height: 640, status: 'approved', route: '/',
+    name: 'sidebar-with-whom', title: '桌面 · 侧边栏的加号：和谁聊', width: 420, height: 640, status: 'shipped', route: '/',
     fixtures: workbenchFixtures(api, shell),
     click: ['[data-topics-plus]'],
     render: () => <SidebarColumn><WorkbenchSidebar /></SidebarColumn>,

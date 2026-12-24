@@ -10,9 +10,8 @@
 // opened (the partner's face before its title, the partner's name on its rows, a composer without a
 // model, no Show Page) and its Inbox card (the partner's face with the topic's title).
 // Status: `approved` is what the owner held on his phone and said yes to, with the unread rule he asked
-// for; the failed mark on a face (phone-small-project) is Product's yes, inside what he decided. Two frames
-// stay `proposed` until they are built: the new topic (its header without actions follows from the build,
-// he has not seen it) and dragging (a later step).
+// for; the failed mark on a face (phone-small-project) is Product's yes, inside what he decided. Dragging
+// (a later step) stays `proposed` until it is built. The plus and what follows it: topics/plus.
 // The same frames read in English with `--lang en`; the English words are a draft.
 import type { ReactNode } from 'react';
 
@@ -26,7 +25,6 @@ import {
   type GroupView,
   MoveAsk,
   MoveSheet,
-  NewTopicWho,
   type PlaceView,
   type RootView,
   SidebarTopics,
@@ -56,8 +54,6 @@ const words = {
   title: pick('话题', 'Topics'),
   all: (n: number) => pick(`全部 ${n} 个`, `All ${n}`),
   plus: pick('新建', 'New'),
-  newTopic: pick('新话题', 'New topic'),
-  newProject: pick('新项目', 'New project'),
   menu: { move: pick('移到…', 'Move to…'), rename: pick('重命名', 'Rename'), pin: pick('置顶', 'Pin'), archive: pick('归档', 'Archive') },
   noProject: pick('不放进项目', 'No project'),
   ask: {
@@ -232,9 +228,7 @@ const places = (current: string | null): PlaceView[] => [
   { id: null, name: words.noProject, current: current === null, to: HERE },
   ...demoProjects.map((project) => ({ id: project.id, name: project.display_name, current: current === project.id, to: HERE })),
 ];
-const plus = (open = false, compact = false) => (
-  <TopicsPlus open={open} to={HERE} topicTo={HERE} projectTo={HERE} label={words.plus} topicLabel={words.newTopic} projectLabel={words.newProject} compact={compact} />
-);
+const plus = (compact = false) => <TopicsPlus to={HERE} label={words.plus} compact={compact} />;
 const find = (list: { all: Seed[] }, id: string) => list.all.find((seed) => seed.sessionId === id) as Seed;
 /** No page waits in a browser for him: the chat page asks on every open. */
 const noHandovers = (sessionId: string) => ({ [`/api/sessions/${sessionId}/browser-handovers`]: { handovers: [] } });
@@ -246,7 +240,7 @@ const anyLanguage = { '/api/config': { ...settingsConfig, language: undefined } 
 /** The shipped Projects section of the tab (its title and its cards), not the piece that stands in its place. */
 const projectsSection = (root: HTMLElement) => root.querySelector('div.max-w-xl.gap-6 > div.flex-col.gap-2:not([data-patch])');
 const workbenchTab = phoneShell('/projects', <ProjectsPage />);
-const phoneList = (options: ListOptions, over?: (list: ReturnType<typeof listOf>) => ReactNode, plusOpen = false) => () => {
+const phoneList = (options: ListOptions, over?: (list: ReturnType<typeof listOf>) => ReactNode) => () => {
   const list = listOf(options);
   return (
     <PatchedScreen
@@ -258,7 +252,7 @@ const phoneList = (options: ListOptions, over?: (list: ReturnType<typeof listOf>
           className: 'flex flex-col gap-2',
           node: (
             <>
-              <TopicsHome title={words.title} plus={plus(plusOpen)} root={list.root} groups={list.groups} allLabel={words.all} />
+              <TopicsHome title={words.title} plus={plus()} root={list.root} groups={list.groups} allLabel={words.all} />
               {over?.(list)}
             </>
           ),
@@ -269,7 +263,7 @@ const phoneList = (options: ListOptions, over?: (list: ReturnType<typeof listOf>
     </PatchedScreen>
   );
 };
-const phone = (name: string, title: string, height: number, options: ListOptions, over?: (list: ReturnType<typeof listOf>) => ReactNode, plusOpen = false): FrameSpec => ({
+const phone = (name: string, title: string, height: number, options: ListOptions, over?: (list: ReturnType<typeof listOf>) => ReactNode): FrameSpec => ({
   name,
   title,
   width: 390,
@@ -277,7 +271,7 @@ const phone = (name: string, title: string, height: number, options: ListOptions
   status: 'approved',
   route: HERE,
   fixtures: workbenchFixtures(anyLanguage, shellOf(options)),
-  render: phoneList(options, over, plusOpen),
+  render: phoneList(options, over),
 });
 
 /** All topics of one Project: a page of its own, under the Workbench tab. */
@@ -287,28 +281,6 @@ const allOfAvibe = (options: ListOptions) => {
   const rows = list.all.filter((seed) => seed.home === 'proj_avibe').sort((a, b) => a.minutes - b.minutes);
   return phoneShell(HERE, <TopicsPage title={group.name} backTo={HERE} topics={rows} more={group.total > rows.length ? words.more : undefined} moreUnread={group.unread - sum(rows)} />);
 };
-
-/** A new topic with a fresh Agent: the shipped chat page, empty. Who answers and the Project it works in
- *  stand above the input; the header carries nothing to visualize or manage before the first message. */
-const NEW_ID = 'ses_topic_new';
-const composer = (root: HTMLElement) => root.querySelector('[data-composer-root]')?.closest('div.relative.shrink-0') ?? null;
-const headerActions = (root: HTMLElement) => root.querySelector('[data-chat-header] div.ml-auto');
-const newTopic = () => (
-  <PatchedScreen
-    patches={[
-      {
-        key: 'who',
-        find: composer,
-        place: 'before',
-        className: 'mx-3 mb-2',
-        node: <NewTopicWho who={{ sessionId: NEW_ID, title: '', agent: { name: 'Vibey', backend: 'vibey' }, sentence: '', movedAt: at(0), unread: 0 }} project={demoProjects[0].display_name} />,
-      },
-      { key: 'no-header-actions', find: headerActions, place: 'replace', node: null },
-    ]}
-  >
-    {chatPhone()}
-  </PatchedScreen>
-);
 
 // ----- The desktop: the shipped sidebar, the one list under its section heading -----
 
@@ -320,7 +292,6 @@ const folded = { 'avibe.sidebar.sections.v1': JSON.stringify({ projects: false }
 
 interface SideOptions extends ListOptions {
   selected?: string;
-  plusOpen?: boolean;
   menu?: { sessionId: string; move?: boolean };
   ask?: string;
   drag?: { sessionId: string; over: string };
@@ -329,7 +300,7 @@ interface SideOptions extends ListOptions {
 function sidePatches(options: SideOptions): Patch[] {
   const list = listOf(options);
   const menuOf = options.menu ? find(list, options.menu.sessionId) : undefined;
-  const thePlus: Patch = { key: 'plus', find: sidebarAdd, place: 'replace', className: 'flex', node: plus(options.plusOpen, true) };
+  const thePlus: Patch = { key: 'plus', find: sidebarAdd, place: 'replace', className: 'flex', node: plus(true) };
   // Folded, the shipped heading carries everything unread in the section, and no list stands below it.
   if (options.folded) {
     const total = list.root.unread + list.groups.reduce((n, group) => n + group.unread, 0);
@@ -438,22 +409,11 @@ const designFrames = frames([
     fixtures: workbenchFixtures(anyLanguage, shellOf({ firstDay: true, unread: busy, older: busyOlder })),
     render: allOfAvibe({ firstDay: true, unread: busy, older: busyOlder }),
   },
-  phone('phone-plus', '手机 · 一个加号：新话题、新项目', 844, {}, undefined, true),
   phone('phone-row-menu', '手机 · 长按一个话题：移到…、重命名、置顶、归档', 844, { firstDay: true, open: AVIBE }, (list) => <TopicSheet topic={find(list, aChat)} words={words.menu} moveTo={HERE} />),
   phone('phone-move', '手机 · 移到…：先是「不放进项目」，然后是项目', 844, { firstDay: true, open: AVIBE }, (list) => <MoveSheet title={words.menu.move} places={places(find(list, aChat).home)} />),
   phone('phone-move-ask', '手机 · 移进别人也能看的项目之前问一次', 844, { firstDay: true, open: AVIBE }, () => (
     <MoveAsk title={words.ask.title('chainbot')} description={words.ask.text} confirm={words.ask.confirm} cancel={words.ask.cancel} />
   )),
-  {
-    name: 'phone-new-topic',
-    title: '手机 · 新话题：谁来回答和它工作的项目在输入框上方；发出第一条之前，标题栏没有可视化和菜单',
-    width: 390,
-    height: 844,
-    status: 'proposed',
-    route: chatRoute(NEW_ID),
-    fixtures: chatFixtures({ session: { id: NEW_ID, title: words.newTopic }, api: { ...noHandovers(NEW_ID), ...anyLanguage }, extra: shellOf({ firstDay: true }) }),
-    render: newTopic,
-  },
   {
     name: 'phone-main-chat-line',
     title: '手机 · 伙伴的主对话（之后的一步）：第一次回答下面，进话题的那一行',
@@ -469,7 +429,6 @@ const designFrames = frames([
   desktop('desktop-row-menu', '桌面 · 指针下的 ⋯ 或右键', { firstDay: true, open: AVIBE, menu: { sessionId: aChat } }),
   desktop('desktop-move', '桌面 · 移到…', { firstDay: true, open: AVIBE, menu: { sessionId: aChat, move: true } }),
   desktop('desktop-move-ask', '桌面 · 移进别人也能看的项目之前问一次', { firstDay: true, open: AVIBE, ask: 'chainbot' }),
-  desktop('desktop-plus', '桌面 · 一个加号：新话题、新项目', { firstDay: true, open: AVIBE, plusOpen: true }),
   { ...desktop('desktop-drag', '桌面 · 拖动的那一刻（之后的一步）：指针下的项目亮起；根上没有话题时也有地方拖出项目', { firstDay: true, open: ['proj_chainbot'], drag: { sessionId: 'ses_audit', over: 'proj_avibe' } }), status: 'proposed' },
   side('sidebar-first-day', '侧边栏 · 第一天：合着的项目带总数，下面什么都没有', 640, { firstDay: true }),
   side('sidebar-project-open', '侧边栏 · 同一个项目打开：项目不带数字，数字在话题上', 920, { firstDay: true, open: AVIBE }),

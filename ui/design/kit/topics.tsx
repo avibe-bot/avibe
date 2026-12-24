@@ -30,7 +30,6 @@ import type { ReactNode } from 'react';
 import {
   Archive,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CornerDownRight,
@@ -38,8 +37,6 @@ import {
   Folder,
   FolderInput,
   FolderOpen,
-  FolderPlus,
-  MessageSquarePlus,
   Pencil,
   Pin,
   Plus,
@@ -223,47 +220,25 @@ export function TopicGroup({ group, allLabel }: { group: GroupView; allLabel: (n
   );
 }
 
-/** The one plus, and what it offers: a topic, a Project. */
-export function TopicsPlus({ open, to, topicTo, projectTo, label, topicLabel, projectLabel, compact }: {
-  /** The menu is up. */
-  open?: boolean;
-  /** Where a press on the plus leads: the same place with its menu up. */
+/** The one plus. What it opens is the product's own picker (frames topics/plus). */
+export function TopicsPlus({ to, label, compact }: {
   to: string;
-  topicTo: string;
-  projectTo: string;
-  /** The plus's spoken name. */
+  /** Its spoken name. */
   label: string;
-  topicLabel: string;
-  projectLabel: string;
   /** In the sidebar's heading the plus is a size smaller, as its neighbours there. */
   compact?: boolean;
 }) {
-  const item = 'flex w-full items-center gap-2 rounded px-2 py-2 text-left text-scope-row text-foreground hover:bg-wash';
   return (
-    <Popover open={open ?? false}>
-      <PopoverAnchor asChild>
-        <Link to={to} data-topics-plus="" aria-label={label} className={clsx('grid shrink-0 place-items-center rounded-md text-muted hover:bg-wash hover:text-foreground', compact ? 'size-7' : 'size-8')}>
-          <Plus className={compact ? 'size-4' : 'size-4.5'} />
-        </Link>
-      </PopoverAnchor>
-      <PopoverContent align="end" className="w-44 p-1" onOpenAutoFocus={(event) => event.preventDefault()}>
-        <Link to={topicTo} replace data-new-topic="" className={item}>
-          <MessageSquarePlus className="size-4 text-muted" />
-          {topicLabel}
-        </Link>
-        <Link to={projectTo} replace className={item}>
-          <FolderPlus className="size-4 text-muted" />
-          {projectLabel}
-        </Link>
-      </PopoverContent>
-    </Popover>
+    <Link to={to} data-topics-plus="" aria-label={label} className={clsx('grid shrink-0 place-items-center rounded-md text-muted hover:bg-wash hover:text-foreground', compact ? 'size-7' : 'size-8')}>
+      <Plus className={compact ? 'size-4' : 'size-4.5'} />
+    </Link>
   );
 }
 
 /** The section on the phone's Workbench tab. */
 export function TopicsHome({ title, plus, root, groups, allLabel }: {
   title: string;
-  /** The one plus, with its menu. */
+  /** The one plus. */
   plus: ReactNode;
   /** Topics in no Project. Nothing is drawn for none: the section then starts with the Projects. */
   root: RootView;
@@ -428,29 +403,6 @@ export function MoveSheet({ title, places }: { title: string; places: PlaceView[
  *  confirms a move afterwards but the list itself. */
 export function MoveAsk({ title, description, confirm, cancel }: { title: string; description: string; confirm: string; cancel: string }) {
   return <ConfirmDialog open onOpenChange={noop} onConfirm={noop} title={title} description={description} confirmLabel={confirm} cancelLabel={cancel} />;
-}
-
-/** Above the input of a new, still empty topic: who answers, and for a fresh Agent the Project it works in.
- *  The topic comes into being with its first message, so until then nothing stands in the header to rename,
- *  move, archive or visualize. */
-export function NewTopicWho({ who, project }: { who: TopicView; project?: string }) {
-  const chip = 'inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-edge bg-surface pl-1 pr-2 text-scope-sentence font-medium text-foreground shadow-elevation-0';
-  return (
-    <div data-new-topic-who="" className="flex items-center gap-2">
-      <span className={chip}>
-        <Face topic={who} />
-        <span className="truncate">{who.partner?.name ?? who.agent?.name}</span>
-        <ChevronDown className="size-3.5 shrink-0 text-muted" />
-      </span>
-      {project ? (
-        <span className={clsx(chip, 'pl-2.5')}>
-          <Folder className="size-3.5 shrink-0 text-muted" />
-          <span className="truncate">{project}</span>
-          <ChevronDown className="size-3.5 shrink-0 text-muted" />
-        </span>
-      ) : null}
-    </div>
-  );
 }
 
 // ----- The desktop sidebar -----
