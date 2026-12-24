@@ -123,10 +123,11 @@ async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promoti
             assert before[key] == row[key]
         body = json.loads(row['content_json'])
         assert body.pop('model') == json.loads(before['content_json'])['model']
-        assert body == {'text': 'display', 'kind': 'result', 'revision': 1, 'withdrawn': False,
+        assert row['content_text'] == 'display'
+        assert body == {'kind': 'result', 'revision': 1, 'withdrawn': False,
                         'revised_at': None, 'quick_replies': ['Yes', 'No']}
         snapshot = conn.exec_driver_sql('SELECT display_json FROM message_revisions').scalar_one()
-        assert json.loads(snapshot) == body
+        assert json.loads(snapshot) == {**body, 'text': 'display'}
     _put(engine, False)
     published = []
     monkeypatch.setattr('core.message_mirror._publish_event', lambda topic, *_: published.append(topic))

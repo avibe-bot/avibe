@@ -4009,6 +4009,9 @@ def test_run_migrations_serializes_alembic_context(monkeypatch, tmp_path: Path) 
         else:
             second_entered.set()
 
+    # Exercise the existing-database path; a missing file is now built under a private name.
+    for filename in ('first.sqlite', 'second.sqlite'):
+        (tmp_path / filename).touch()
     monkeypatch.setattr(migrations, "_run_migrations_locked", fake_run_locked)
 
     with ThreadPoolExecutor(max_workers=2) as pool:

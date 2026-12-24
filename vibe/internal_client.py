@@ -1208,7 +1208,7 @@ async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[
 
 
 async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
-    return await _context_request("/internal/session-digest", data, socket_path, timeout=135 if data.get('wait') else 30)
+    return await _context_request("/internal/session-digest", data, socket_path, timeout=30)
 
 
 async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path], *, timeout: float = 30) -> dict[str, Any]:

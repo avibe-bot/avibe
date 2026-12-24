@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 
@@ -34,6 +35,7 @@ from core.agent_core.agent.hooks import (
     RunSetup,
     SkipTools,
 )
+from core.agent_core.agent.lifecycle import RunAborted, RunScope
 from core.agent_core.agent.loop import Agent
 from core.agent_core.agent.models import RetryPolicy
 from core.agent_core.ai.provider import (
@@ -46,6 +48,7 @@ from core.agent_core.ai.provider import (
     ToolCallStart,
 )
 from core.agent_core.agent.models import ModelSelection
+from core.agent_core.cancel import CancelToken
 from core.agent_core.harness.context import ContextConfig, budget
 from core.agent_core.harness.projection import project
 from core.agent_core.messages import (
@@ -1350,6 +1353,170 @@ async def test_a_diagnostic_before_the_failure_is_never_the_cause():
     errors = [(event.kind, event.origin) for event in events if isinstance(event, AgentError)]
     assert errors == [("stream_cleanup", "local"), ("server", "source")]
     assert (events[-1].cause.kind, events[-1].cause.origin) == ("server", "source")
+
+
+async def test_stream_and_pump_scheduling_cost_is_per_turn_not_per_delta():
+    async def run(count):
+        chunks = [TextDelta(0, str(i)) for i in range(count)]
+        agent = make_agent(ScriptedProvider([[*chunks, Done(assistant("answer"))]]))
+        with (
+            patch.object(asyncio, "create_task", wraps=asyncio.create_task) as tasks,
+            patch.object(asyncio, "wait", wraps=asyncio.wait) as waits,
+        ):
+            events = await collect(agent)
+        assert events[-1].reason == "completed"
+        assert [e.delta for e in events if isinstance(e, AssistantTextDelta)] == [str(i) for i in range(count)]
+        return tasks.call_count, waits.call_count
+
+    assert await run(1) == await run(128)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_stream_exhaustion_and_provider_error_join_the_reader(fail):
+    before = asyncio.all_tasks()
+    error = OSError("stream failed")
+
+    async def source():
+        yield 1
+        await asyncio.sleep(0)
+        yield 2
+        if fail:
+            raise error
+
+    stream = RunScope(CancelToken()).iter_stream(source())
+    assert [await anext(stream), await anext(stream)] == [1, 2]
+    with pytest.raises(OSError if fail else StopAsyncIteration) as raised:
+        await anext(stream)
+    if fail:
+        assert raised.value is error
+    assert not asyncio.all_tasks() - before
+
+
+async def test_pre_cancelled_stream_never_pulls():
+    async def source():
+        pytest.fail("read after cancellation")
+        yield
+
+    token = CancelToken()
+    token.cancel()
+    with pytest.raises(RunAborted):
+        await anext(RunScope(token).iter_stream(source()))
+
+
+@pytest.mark.parametrize(("cancel", "expected"), [
+    ("token", RunAborted),
+    ("caller", asyncio.CancelledError),
+    ("scope", OSError),  # no token fired, so the provider's cleanup error propagates
+    ("final_item", RunAborted),
+])
+async def test_stream_cancellation_joins_only_its_own_reader(cancel, expected):
+    before = asyncio.all_tasks()
+    entered, cleaned = asyncio.Event(), asyncio.Event()
+    scope = RunScope(CancelToken())
+
+    async def blocked():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+            yield
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            cleaned.set()
+            if cancel == "final_item":
+                yield "late"
+                return
+            raise OSError("provider cleanup failed")
+
+    reads = []
+
+    async def short():
+        reads.append(1)
+        yield 1
+        reads.append(2)
+        yield 2
+
+    provider = blocked()
+    pending = asyncio.create_task(anext(scope.iter_stream(provider)))
+    await asyncio.wait_for(entered.wait(), 1)
+    source = short()
+    other = scope.iter_stream(source)
+    assert await anext(other) == 1
+    await other.aclose()
+    await source.aclose()
+    assert reads == [1]
+    assert not pending.done() and not cleaned.is_set()
+    if cancel in {"token", "final_item"}:
+        scope.cancel.cancel()
+    elif cancel == "caller":
+        pending.cancel()
+    else:
+        await scope.close()
+    with pytest.raises(expected):
+        await asyncio.wait_for(pending, 1)
+    assert cleaned.is_set()
+    await provider.aclose()
+    assert not asyncio.all_tasks() - before
+
+
+@pytest.mark.parametrize("count", [0, 65])
+async def test_pump_drains_before_worker_failure_even_when_queue_fills(count):
+    finished = asyncio.Event()
+    error = OSError("worker failed")
+
+    async def drive(emit):
+        for i in range(count):
+            await emit(AssistantTextDelta, delta=str(i))
+        finished.set()
+        raise error
+
+    async def consume():
+        async for event in pump:
+            seen.append((event.seq, event.delta))
+            if len(seen) == 1:  # let the producer finish with all 64 slots occupied
+                await finished.wait()
+                await asyncio.sleep(0)  # run its completion callback before draining
+
+    pump = make_agent(ScriptedProvider([]))._pump("turn", drive)
+    seen = []
+    with pytest.raises(OSError) as raised:
+        await asyncio.wait_for(consume(), 1)
+    assert raised.value is error
+    assert seen == [(i, str(i)) for i in range(count)]
+
+
+@pytest.mark.parametrize("exit_mode", ["close_full", "cancel_empty"])
+async def test_pump_joins_the_worker_on_consumer_exit(exit_mode):
+    before = asyncio.all_tasks()
+    blocked, cleaned = asyncio.Event(), asyncio.Event()
+
+    async def drive(emit):
+        try:
+            await emit(AssistantTextDelta, delta="first")
+            if exit_mode == "close_full":
+                for _ in range(64):
+                    await emit(AssistantTextDelta, delta="buffered")
+                blocked.set()
+                await emit(AssistantTextDelta, delta="blocked")
+            else:
+                blocked.set()
+                await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+
+    pump = make_agent(ScriptedProvider([]))._pump("turn", drive)
+    assert (await anext(pump)).delta == "first"
+    await asyncio.wait_for(blocked.wait(), 1)
+    if exit_mode == "close_full":
+        await asyncio.wait_for(pump.aclose(), 1)
+    else:
+        waiting = asyncio.create_task(anext(pump))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    assert cleaned.is_set()
+    assert not asyncio.all_tasks() - before
 
 
 async def test_abort_closes_provider_stream_and_allows_a_new_turn():

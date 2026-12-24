@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import and_, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.engine import Connection
 
 from core.agent_input import RETRY_HARNESS_SOURCE, format_harness_time
@@ -435,14 +435,14 @@ def reserve_retry(
     else:
         retry_input = _continuation_input(envelope, turn, notice, language)
         admit_input(conn, retry_input, delivery_id=delivery_id, history=binding)
-    content = dict(notice["content"])
-    # ``failure_source`` is read, never stored (``messages_service._row_to_payload``).
-    content.pop("failure_source", None)
-    content["failure_retry"] = {"delivery_id": delivery_id}
+    # Patch only the binding. A projected notice can include display-only text
+    # and failure_source, and the stored JSON may hold a legacy row's only text.
     conn.execute(
         update(messages)
         .where(messages.c.id == notice_id, messages.c.session_id == notice.get("row_session_id", session_id))
-        .values(content_json=json.dumps(content, ensure_ascii=False))
+        .values(content_json=func.json_set(
+            messages.c.content_json, "$.failure_retry", func.json_object("delivery_id", delivery_id),
+        ))
     )
     saved = deliveries.get_delivery(conn, delivery_id)
     assert saved is not None
