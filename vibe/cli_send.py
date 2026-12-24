@@ -6,15 +6,16 @@ import argparse
 from pathlib import Path
 import sys
 from typing import Any
+import unicodedata
 
 from core.send_address import AddressError, SendAddress, parse_address
 
-_HELP = """usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]
+_HELP = """usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
-  ADDRESS            product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
-  --text-file FILE   read the text from a UTF-8 file instead
-  --no-reply         no answer and no read receipt wanted
-  --when {now,next}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended
+  ADDRESS                  product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
+  --text-file FILE         read the text from a UTF-8 file instead
+  --no-reply               no answer and no read receipt wanted
+  --when {now,next,later}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended; later: kept until the other one reads its inbox; wakes nobody
 example:
   vibe send product <<'MSG_END'
   The build is done.
@@ -29,37 +30,47 @@ def add_send_parser(subparsers: Any) -> None:
     parser.add_argument("extra", nargs="*")
     parser.add_argument("--text-file", metavar="FILE")
     parser.add_argument("--no-reply", action="store_true")
-    parser.add_argument("--when", choices=("now", "next"), default="now")
+    parser.add_argument("--when", choices=("now", "next", "later"), default="now")
+
+
+def _safe(text: str) -> str:
+    return "".join(" " if ch in "\t\r\n" else "" if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} else ch for ch in text)
 
 
 def _error(line: str) -> int:
-    print(" ".join(line.splitlines()), file=sys.stderr)
+    print(_safe(" ".join(line.splitlines())), file=sys.stderr)
     return 1
 
 
-def _refusal(code: str, name: str, number: str | int | None, error: str) -> int:
-    if code in {"unknown_address", "bot_not_found", "session_not_found"}:
-        error = f'there is no Bot or Session "{name}" here. `vibe who --all` lists them.'
-    elif code == "archived":
-        error = f"{name} is archived."
-    elif code == "wrong_answer":
-        error = f"{number} is not a message from {name} to you. The header of a message shows the address to answer."
-    elif code == "foreign_address":
-        error = f'vibe send reaches Bots and Sessions of this Avibe. "{name}" is neither.'
-    elif code == "empty_message":
-        error = "there is no text. Give it on standard input or with --text-file."
-    elif code == "unsupported_operation":
-        error = "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."
-    return _error(f"Not sent: {error}")
+def _refusal(code: str, name: str, number: str | int | None, error: str = "") -> int | None:
+    text = (
+        f'there is no Bot or Session "{name}" here. `vibe who --all` lists them.'
+        if code in {"unknown_address", "bot_not_found", "session_not_found"}
+        else f"you have not read {number} yet. `vibe inbox read {name}/{number}` shows it."
+        if code == "unread_answer" and number is not None
+        else {
+            "archived": f"{name} is archived.",
+            "wrong_answer": f"{number} is not a message from {name} to you. The header of a message shows the address to answer.",
+            "foreign_address": f'vibe send reaches Bots and Sessions of this Avibe. "{name}" is neither.',
+            "empty_message": "there is no text. Give it on standard input or with --text-file.",
+            "unsupported_operation": "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`.",
+            "waiting_for_answer": f"{name} waits for an answer from you, and later would wake nobody.",
+            "needs_session": "--when later needs a Session, run it from inside one.",
+        }.get(code)
+    )
+    msg = text if text is not None else error if isinstance(error, str) and error.strip() else None
+    return _error(f"Not sent: {msg}") if msg is not None else None
 
 
-def _uncertain(address: SendAddress) -> int:
+def _uncertain(address: SendAddress, *, later: bool = False) -> int:
     # Only a lost reply needs a local lookup. Never bootstrap, migrate or
     # resubmit. Do not guess the kind of an ambiguous name from its spelling.
     from core.bots import bot_session_id
     from storage.db import sqlite_engine_scope
 
     line = "Not certain: no clear answer came from the service, so this may have been sent."
+    if later:
+        return _error(line)
     try:
         with sqlite_engine_scope(read_only=True) as engine, engine.connect() as conn:
             target = address.target(conn)
@@ -101,27 +112,31 @@ def cmd_send(args: argparse.Namespace) -> int:
         return _error("Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file.")
     if isinstance(message := _read_text(args.text_file), int):
         return message
-    request = new_request("message.send", {
-        "address": args.address, "message": message, "queue": args.when == "next", "no_reply": args.no_reply,
-    })
+    later = args.when == "later"
+    arguments = {"address": args.address, "message": message, "no_reply": args.no_reply,
+                 **({"later": True} if later else {"queue": args.when == "next"})}
+    request = new_request("message.send", arguments)
     try:
         response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
     except internal_client.InternalServerUnavailable:
         return _error("Not sent: the Avibe service is not running.")
     except internal_client.InternalServerTimeout:
-        return _uncertain(address)
+        return _uncertain(address, later=later)
     payload = response["payload"]
     if response["execution"] == "execution_unknown":
-        return _uncertain(address)
+        return _uncertain(address, later=later)
     if response["exit_code"]:
-        error = payload.get("error")
-        if not isinstance(error, str) or not error.strip():
-            return _uncertain(address)
-        return _refusal(payload.get("code", ""), address.name, address.answers, error)
-    run = payload.get("run")
-    number = run.get("number") if isinstance(run, dict) else None
+        number = address.answers if address.answers is not None else payload.get("number")
+        rc = _refusal(payload.get("code", ""), address.name, number, payload.get("error", ""))
+        return _uncertain(address, later=later) if rc is None else rc
+    number = (payload.get("number") if payload.get("kept") is True else None) if later else (
+        payload["run"].get("number") if isinstance(payload.get("run"), dict) else None
+    )
     if type(number) is not int or number <= 0:
-        return _uncertain(address)
+        return _uncertain(address, later=later)
     answering = f", answering {address.answers}" if address.answers is not None else ""
-    print(f"Sent to {address.name} as {number}{answering}.")
+    print(f"Kept for {address.name} as {number}. It wakes nobody: {address.name} sees with its next input that something is unread."
+          if later else f"Sent to {address.name} as {number}{answering}.")
+    if isinstance(when := payload.get("when"), str) and when:
+        print(f"{address.name} on when to write to it: {_safe(when)}")
     return 0

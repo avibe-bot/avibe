@@ -1,0 +1,281 @@
+"""Pin inbox/outbox CLI rendering, verb dispatch, one-shot submission and loss handling."""
+
+from datetime import datetime
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from core.control_requests import failure, result
+from vibe import cli, internal_client
+from vibe.cli_box import add_box_parsers, cmd_box
+
+
+def _at(iso: str) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%m-%d %H:%M")
+
+
+@pytest.fixture
+def invoke(monkeypatch, capsys):
+    parser = cli.VibeArgumentParser(prog="vibe")
+    add_box_parsers(parser.add_subparsers(dest="command"))
+    submit = Mock()
+    monkeypatch.setattr(internal_client, "control_request_sync", submit)
+
+    def run(*argv):
+        code = cmd_box(parser.parse_args(list(argv)))
+        out, err = capsys.readouterr()
+        assert not (out if code else err)
+        return code, (err if code else out)
+
+    return run, submit, parser
+
+
+def test_inbox_summary_alignment_and_empty_states(invoke):
+    run, submit, _ = invoke
+    t1, t2 = "2026-12-24T01:12:00+00:00", "2026-12-24T05:05:00+00:00"
+    submit.return_value = result({
+        "ok": True,
+        "unread": 3,
+        "senders": [
+            {"address": "product", "count": 2, "since": t1},
+            {"address": "sesr3l8q5w2n7", "count": 1, "since": t2},
+        ],
+    })
+    assert run("inbox") == (
+        0,
+        f"3 unread.\nproduct        2, since {_at(t1)}\nsesr3l8q5w2n7  1, since {_at(t2)}\n",
+    )
+    submit.assert_called_once()
+    req = submit.call_args.args[0]
+    assert req["operation"] == "inbox.list"
+    assert req["arguments"] == {"address": None, "q": None, "all": False}
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "unread": 0, "senders": []})
+    assert run("inbox") == (0, "Nothing unread.\n")
+    submit.assert_called_once()
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "unread": 0, "senders": []})
+    assert run("inbox", "product") == (0, "Nothing found.\n")
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == {"address": "product", "q": None, "all": False}
+
+
+def test_inbox_all_query_cli_sender_and_control_sanitization(invoke):
+    run, submit, _ = invoke
+    t1, t2, t3 = "2026-12-24T01:12:00+00:00", "2026-12-24T02:40:00+00:00", "2026-12-24T03:00:00+00:00"
+    submit.return_value = result({
+        "ok": True,
+        "items": [
+            {"number": 50414, "address": "product", "at": t1, "state": "read", "text": "The build is done."},
+            {"number": 50416, "address": "product", "at": t2, "state": "unread"},
+        ],
+        "remaining": 0,
+    })
+    assert run("inbox", "--all") == (
+        0,
+        f"50414  {_at(t1)}  product  read      The build is done.\n"
+        f"50416  {_at(t2)}  product  unread\n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == {"address": None, "q": None, "all": True}
+
+    submit.reset_mock()
+    submit.return_value = result({
+        "ok": True,
+        "items": [
+            {"number": 50417, "address": None, "at": t3, "state": "answered", "text": "hi\x1b[31m\tthere\r"},
+        ],
+        "remaining": 0,
+        "unsearched": 2,
+    })
+    assert run("inbox", "--q", "build") == (
+        0,
+        f"50417  {_at(t3)}  (the CLI)  answered  hi[31m there \n"
+        "2 unread messages were not searched.\n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == {"address": None, "q": "build", "all": False}
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": [], "remaining": 0, "unsearched": 1})
+    assert run("inbox", "--q", "missing") == (
+        0,
+        "Nothing found.\n1 unread message was not searched.\n",
+    )
+    submit.assert_called_once()
+
+
+def test_inbox_read_verbatim_text_remaining_and_verb_precedence(invoke):
+    run, submit, _ = invoke
+    t1, t2 = "2026-12-24T01:12:00+00:00", "2026-12-24T02:00:00+00:00"
+    raw_body = "line 1\n\x1b[31mkeep raw\t\n"
+    submit.return_value = result({
+        "ok": True,
+        "items": [
+            {"number": 50414, "address": "product", "at": t1, "state": "read", "text": raw_body},
+            {"number": 50415, "address": "ses_read", "at": t2, "state": "read", "text": "second"},
+        ],
+        "remaining": 2,
+    })
+    assert run("inbox", "read") == (
+        0,
+        f"[product/50414, {_at(t1)}]\n{raw_body}\n"
+        f"[ses_read/50415, {_at(t2)}]\nsecond\n\n"
+        "2 more unread: `vibe inbox read` again.\n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["operation"] == "inbox.read"
+    assert submit.call_args.args[0]["arguments"] == {"address": None}
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": [], "remaining": 0})
+    assert run("inbox", "read", "ses_read") == (0, "Nothing found.\n")
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["operation"] == "inbox.read"
+    assert submit.call_args.args[0]["arguments"] == {"address": "ses_read"}
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": False, "code": "not_to_you", "number": 50414})
+    assert run("inbox", "read", "product/50414") == (1, "50414 is not a message to you.\n")
+    submit.assert_called_once()
+
+
+def test_outbox_list_columns_empty_and_withdrawn_without_text(invoke):
+    run, submit, _ = invoke
+    t1, t2, t3 = "2026-12-24T01:12:00+00:00", "2026-12-24T02:01:00+00:00", "2026-12-24T02:10:00+00:00"
+    submit.return_value = result({
+        "ok": True,
+        "items": [
+            {"number": 50415, "address": "product", "at": t1, "state": "waiting", "text": "The build is done."},
+            {"number": 50420, "address": "sesr3l8q5w2n7", "at": t2, "state": "not_delivered", "text": "Please check the log."},
+            {"number": 50421, "address": "product", "at": t3, "state": "withdrawn"},
+        ],
+        "remaining": 0,
+    })
+    assert run("outbox", "--all") == (
+        0,
+        f"50415  {_at(t1)}  product        waiting        The build is done.\n"
+        f"50420  {_at(t2)}  sesr3l8q5w2n7  not delivered  Please check the log.\n"
+        f"50421  {_at(t3)}  product        withdrawn\n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["operation"] == "outbox.list"
+    assert submit.call_args.args[0]["arguments"] == {"address": None, "q": None, "all": True}
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": [], "remaining": 0})
+    assert run("outbox") == (0, "Nothing open.\n")
+    submit.assert_called_once()
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": [], "remaining": 0})
+    assert run("outbox", "product") == (0, "Nothing found.\n")
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("payload, expected_rc, expected", [
+    ({"ok": True, "number": 50415, "address": "product", "already": False}, 0, "Withdrawn: 50415 to product. It was not read.\n"),
+    ({"ok": True, "number": 50415, "address": "product", "already": True}, 0, "Withdrawn already: 50415 to product.\n"),
+    ({"ok": False, "code": "already_read", "number": 50415, "address": "product"}, 1, "Not withdrawn: product has it already.\n"),
+    ({"ok": False, "code": "not_later", "number": 50415, "address": "product"}, 1, "Not withdrawn: 50415 was not sent with --when later, so it cannot be taken back.\n"),
+    ({"ok": False, "code": "not_yours", "number": 50415}, 1, "Not withdrawn: 50415 is not a message of yours.\n"),
+    ({"ok": False, "code": "not_delivered", "number": 50415, "address": "product"}, 1, "Not withdrawn: 50415 was not delivered, so there is nothing to take back.\n"),
+    ({"ok": False, "code": "needs_session"}, 1, "This needs a Session: run it from inside one.\n"),
+    ({"ok": False, "code": "future_refusal", "error": "Locked by policy."}, 1, "Not withdrawn: Locked by policy.\n"),
+    ({"ok": False, "code": "future_code_only"}, 1, "Not withdrawn: future_code_only\n"),
+])
+def test_outbox_withdraw_words_and_fallbacks(invoke, payload, expected_rc, expected):
+    run, submit, _ = invoke
+    submit.return_value = result(payload)
+    assert run("outbox", "withdraw", "50415") == (expected_rc, expected)
+    submit.assert_called_once()
+    req = submit.call_args.args[0]
+    assert req["operation"] == "outbox.withdraw"
+    assert req["arguments"] == {"number": 50415}
+
+
+@pytest.mark.parametrize("argv, payload, expected", [
+    (("inbox",), {"ok": False, "code": "needs_session"}, "This needs a Session: run it from inside one.\n"),
+    (("outbox",), {"ok": False, "code": "needs_session"}, "This needs a Session: run it from inside one.\n"),
+    (("inbox", "read"), {"ok": False, "code": "needs_session"}, "This needs a Session: run it from inside one.\n"),
+    (("inbox", "bad\x1baddr"), {"ok": False, "code": "invalid_address"}, 'Invalid address "badaddr".\n'),
+    (("inbox",), {"ok": False, "code": "future_code", "error": "Newer refusal."}, "Newer refusal.\n"),
+    (("inbox",), {"ok": False, "code": "future_code"}, "future_code\n"),
+])
+def test_box_refusals_and_unknown_code_fallbacks(invoke, argv, payload, expected):
+    run, submit, _ = invoke
+    submit.return_value = result(payload)
+    assert run(*argv) == (1, expected)
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (("inbox",), "No answer from the Avibe service. Try again.\n"),
+    (("outbox",), "No answer from the Avibe service. Try again.\n"),
+    (("inbox", "read"), "Not certain: no clear answer came from the service. `vibe inbox read` and `vibe inbox --all` show what became of it.\n"),
+    (("outbox", "withdraw", "50415"), "Not certain: no clear answer came from the service. `vibe outbox --all` shows what became of it.\n"),
+])
+@pytest.mark.parametrize("mode", ["timeout", "execution_unknown", "malformed"])
+def test_lost_and_unclear_answers_never_retry(invoke, argv, expected, mode):
+    run, submit, _ = invoke
+    if mode == "timeout":
+        submit.side_effect = internal_client.InternalServerTimeout
+    elif mode == "execution_unknown":
+        submit.return_value = failure("timeout", "lost", execution="execution_unknown")
+    else:
+        submit.return_value = result({"ok": True})
+    assert run(*argv) == (1, expected)
+    submit.assert_called_once()
+
+
+def test_help_and_usage_for_all_four_commands(invoke, capsys):
+    _, _, parser = invoke
+    expected_helps = {
+        ("inbox", "--help"): (
+            "usage: vibe inbox [ADDRESS] [--q WORDS] [--all]\n"
+            "Show unread counts or messages sent to this Session.\n"
+            "  ADDRESS    filter by sender (Bot, Session id, or pattern with *)\n"
+            "  --q WORDS  search messages you have read in the last 30 days\n"
+            "  --all      list messages from the last 30 days instead of unread counts\n"
+            "  read       read unread messages, or one by ADDRESS/NUMBER\n"
+            "example: vibe inbox --all\n"
+        ),
+        ("inbox", "read", "--help"): (
+            "usage: vibe inbox read [ADDRESS]\n"
+            "Read unread messages for this Session, or reread one by ADDRESS/NUMBER.\n"
+            "  ADDRESS  sender (product, sesr3l8q5w2n7, or *), or product/50414 for one message\n"
+            "example: vibe inbox read product/50414\n"
+        ),
+        ("outbox", "--help"): (
+            "usage: vibe outbox [ADDRESS] [--q WORDS] [--all]\n"
+            "Show waiting or failed messages sent by this Session.\n"
+            "  ADDRESS    filter by receiver (Bot, Session id, or pattern with *)\n"
+            "  --q WORDS  search your sent messages\n"
+            "  --all      list all sent messages from the last 30 days\n"
+            "  withdraw   take back a waiting --when later message by NUMBER\n"
+            "example: vibe outbox --all\n"
+        ),
+        ("outbox", "withdraw", "--help"): (
+            "usage: vibe outbox withdraw NUMBER\n"
+            "Take back a waiting --when later message before it is read.\n"
+            "  NUMBER  message number shown by `vibe send` or `vibe outbox`\n"
+            "example: vibe outbox withdraw 50415\n"
+        ),
+    }
+    for argv, expected in expected_helps.items():
+        with pytest.raises(SystemExit) as help_exit:
+            parser.parse_args(list(argv))
+        assert help_exit.value.code == 0
+        out, err = capsys.readouterr()
+        assert err == ""
+        assert out == expected
+
+    with pytest.raises(SystemExit) as err_exit:
+        parser.parse_args(["outbox", "withdraw"])
+    assert err_exit.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert json.loads(err)["usage"] == "usage: vibe outbox withdraw NUMBER"

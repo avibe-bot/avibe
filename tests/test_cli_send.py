@@ -181,6 +181,62 @@ def test_unclear_answer_omits_list_when_receiver_is_unknown(invoke):
     submit.assert_called_once()
 
 
+def test_send_when_later_kept_and_when_advice(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "number": 50415, "kept": True, "when": "now if something is broken, else later"})
+    assert run("product", "--when", "later") == (
+        0,
+        "Kept for product as 50415. It wakes nobody: product sees with its next input that something is unread.\n"
+        "product on when to write to it: now if something is broken, else later\n",
+    )
+    submit.assert_called_once()
+    args = submit.call_args.args[0]["arguments"]
+    assert args == dict(address="product", message="brief\n", no_reply=False, later=True)
+    assert "queue" not in args
+
+
+def test_send_now_and_next_print_when_advice_and_strip_controls(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}, "when": "now\x1b[31m\tif broken\n"})
+    assert run("product", "--when", "next") == (
+        0,
+        "Sent to product as 50415.\nproduct on when to write to it: now[31m if broken \n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", message="brief\n", no_reply=False, queue=True)
+
+
+@pytest.mark.parametrize("address, argv, payload, expected", [
+    ("product", ("--when", "later"), {"ok": False, "code": "waiting_for_answer"},
+     "product waits for an answer from you, and later would wake nobody."),
+    ("product/50414", ("--when", "later"), {"ok": False, "code": "unread_answer", "number": 50414},
+     "you have not read 50414 yet. `vibe inbox read product/50414` shows it."),
+    ("product", ("--when", "later"), {"ok": False, "code": "needs_session"},
+     "--when later needs a Session, run it from inside one."),
+    ("product", ("--when", "later"), {"ok": False, "code": "future_limit", "error": "Too many waiting."},
+     "Too many waiting."),
+])
+def test_send_later_refusals_and_unknown_code_fallback(invoke, address, argv, payload, expected):
+    run, submit = invoke
+    submit.return_value = result(payload)
+    assert run(address, *argv) == (1, f"Not sent: {expected}\n")
+    submit.assert_called_once()
+
+
+def test_send_later_uncertain_never_points_to_runs_list(invoke):
+    run, submit = invoke
+    submit.side_effect = internal_client.InternalServerTimeout
+    assert run("product", "--when", "later") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
+    submit.assert_called_once()
+
+
+def test_send_later_missing_kept_or_number_is_uncertain(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "number": 50415})
+    assert run("product", "--when", "later") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
+    submit.assert_called_once()
+
+
 def test_help_and_usage_match_words(capsys):
     parser = cli.VibeArgumentParser(prog="vibe")
     add_send_parser(parser.add_subparsers(dest="command"))
@@ -190,12 +246,12 @@ def test_help_and_usage_match_words(capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n"
+        "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-        "  ADDRESS            product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
-        "  --text-file FILE   read the text from a UTF-8 file instead\n"
-        "  --no-reply         no answer and no read receipt wanted\n"
-        "  --when {now,next}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended\n"
+        "  ADDRESS                  product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+        "  --text-file FILE         read the text from a UTF-8 file instead\n"
+        "  --no-reply               no answer and no read receipt wanted\n"
+        "  --when {now,next,later}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended; later: kept until the other one reads its inbox; wakes nobody\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"
@@ -206,4 +262,4 @@ def test_help_and_usage_match_words(capsys):
     assert err_exit.value.code == 2
     out, err = capsys.readouterr()
     assert out == ""
-    assert json.loads(err)["usage"] == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"
+    assert json.loads(err)["usage"] == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]"
