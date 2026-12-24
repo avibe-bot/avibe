@@ -34,6 +34,8 @@ const reply = (id: string): Row => ({ id, type: 'result', author: 'agent', sourc
 const harness = (id: string): Row => ({ id, type: 'harness', author: 'harness', source: 'harness' });
 const resetNotice = (id: string): Row =>
   notice(id, { author: 'system', source: 'system', metadata: { event: 'conversation_reset' } });
+const profileChangedNotice = (id: string): Row =>
+  notice(id, { author: 'system', source: 'system', metadata: { event: 'bot_profile_changed' } });
 const healthRequestNotice = (id: string): Row =>
   notice(id, {
     author: 'harness',
@@ -90,12 +92,18 @@ describe('isFoldableNoticeRow', () => {
     expect(isFoldableNoticeRow(legacyError('e1'))).toBe(true);
   });
 
-  it('excludes conversation-reset dividers, mobile health requests, and agent-rendered notices', () => {
+  it('excludes conversation-reset dividers, partner profile-change lines, mobile health requests, and agent-rendered notices', () => {
     expect(isFoldableNoticeRow(resetNotice('r1'))).toBe(false);
+    expect(isFoldableNoticeRow(profileChangedNotice('p1'))).toBe(false);
     expect(isFoldableNoticeRow(healthRequestNotice('h1'))).toBe(false);
     expect(
       isFoldableNoticeRow(notice('cu1', { metadata: { event: 'computer_script_notify' } })),
     ).toBe(false);
+  });
+
+  it('keeps a failed turn notice visible (unfolded) when followed by a bot_profile_changed line', () => {
+    const items = runGroup([user('u1'), failure('f1'), profileChangedNotice('p1')]);
+    expect(shape(items)).toEqual(['u1', 'f1', 'p1']);
   });
 });
 

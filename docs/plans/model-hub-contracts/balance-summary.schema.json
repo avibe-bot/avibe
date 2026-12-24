@@ -123,6 +123,7 @@
         "granted",
         "daily_fall",
         "days_left",
+        "pace_days",
         "state",
         "fetched_at",
         "source_ids"
@@ -162,6 +163,15 @@
             "null"
           ],
           "minimum": 0
+        },
+        "pace_days": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 7,
+          "description": "How many days of readings `daily_fall` rests on; null without it."
         },
         "state": {
           "enum": [

@@ -139,6 +139,7 @@ const instanceAuth = vi.hoisted(() => ({
 }));
 
 vi.mock('../context/ApiContext', () => ({ useApi: () => api }));
+vi.mock('../context/useUnsavedChangesActionGuard', () => ({ useUnsavedChangesActionGuard: () => () => ({ runNavigation: (go: () => void) => go() }) }));
 const statusControl = vi.hoisted(() => vi.fn());
 vi.mock('../context/StatusContext', () => ({
   useStatus: () => {
