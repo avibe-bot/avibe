@@ -9,7 +9,7 @@ SQLAlchemy connection event would put every statement of every thread on the
 slower event-dispatch path.
 
 - A pool checkout on the controller loop's thread starts a record; a checkout on
-  any other thread does nothing.
+  any other thread only starts the long-writer timer.
 - ``CensusConnection.commit`` and ``rollback`` end it. They keep only the
   transactions that wrote (the connection is in a transaction only after a write
   or ``BEGIN IMMEDIATE``) or that tried to take the writer and failed
@@ -80,6 +80,7 @@ _loop_thread: int | None = None
 _totals: dict[_Site, list[float]] = {}
 _changed_since_summary = False
 _last_summary_at = 0.0
+_hold_warnings: dict[_Site, tuple[float, int]] = {}
 
 
 def bind_loop_thread(thread_id: int | None = None) -> None:
@@ -100,6 +101,8 @@ class CensusConnection(DefinitionWriter):
     """A sqlite3 connection that ends the census's record of a loop transaction."""
 
     _census: list[Any] | None = None
+    # Boundary and change count exclude read snapshots; None marks a known reservation.
+    _window: tuple[float, int | None] = (float("inf"), 0)
 
     def commit(self) -> None:
         self._end(super().commit)
@@ -109,10 +112,7 @@ class CensusConnection(DefinitionWriter):
 
     def _end(self, finish: Callable[[], None]) -> None:
         record = self._census
-        if record is None or threading.get_ident() != _loop_thread:
-            finish()
-            return
-        wrote = self.in_transaction or record[2]
+        wrote = self.in_transaction
         try:
             finish()
         except BaseException:
@@ -124,11 +124,26 @@ class CensusConnection(DefinitionWriter):
             raise
         self._close(record, wrote)
 
-    def _close(self, record: list[Any], wrote: bool) -> None:
+    def _close(self, record: list[Any] | None, wrote: bool) -> None:
         now = time.perf_counter()
+        start, changes = self._window
+        self._window = now, self.total_changes
+        if wrote and now - start > 1 and changes != self.total_changes:
+            with contextlib.suppress(Exception):  # diagnostics must not turn a commit into a failure
+                site = _site(sys._getframe(1))
+                until, skipped = _hold_warnings.get(site, (now, 0))
+                if now < until:
+                    _hold_warnings[site] = until, skipped + 1
+                else:
+                    _hold_warnings[site] = now + 60, 0
+                    label = _format_site(tuple((os.path.basename(path), line, name) for path, line, name in site))
+                    bound = "at most " if changes is not None else ""
+                    logger.warning("SQLite writer held %s%.3f s by %s (suppressed=%d)", bound, now - start, label, skipped)
+        if record is None or threading.get_ident() != _loop_thread:
+            return
         # The next transaction on this checkout starts where this one ended.
         self._census = [now, False, False]
-        if wrote:
+        if wrote or record[2]:
             _count(_site(sys._getframe(1)), now - record[0], never_waits=record[1])
 
 
@@ -219,13 +234,19 @@ def mark_write_attempt(conn: Any) -> None:
         record[2] = True
 
 
+def mark_writer_reserved(conn: Any) -> None:
+    if isinstance(raw := _dbapi_connection(conn), CensusConnection):
+        raw._window = time.perf_counter(), None
+
+
 def _on_checkout(dbapi_connection: Any, _record: Any, _proxy: Any) -> None:
     if not isinstance(dbapi_connection, CensusConnection):
         return
     dbapi_connection.observe_definitions()
+    dbapi_connection._window = time.perf_counter(), dbapi_connection.total_changes
     if threading.get_ident() != _loop_thread:
         return
-    dbapi_connection._census = [time.perf_counter(), False, False]
+    dbapi_connection._census = [dbapi_connection._window[0], False, False]
 
 
 def _site(frame: Any) -> _Site:

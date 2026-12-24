@@ -69,12 +69,6 @@ class BotPromptInfo:
     builtin: bool = False
 
 
-def _codex_generated_images_block() -> RenderedPromptBlock:
-    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
-    example_uri = (codex_home / "generated_images" / "thread-id" / "image-file.png").as_uri()
-    return render_prompt_block("codex-generated-images", example_uri=example_uri)
-
-
 def _extract_default_session_id(context: MessageContext) -> str:
     platform_specific = context.platform_specific or {}
     default_session_id = platform_specific.get("agent_session_id")
@@ -367,7 +361,6 @@ def build_system_prompt_blocks(
     agent_instructions: str = "",
     backend: str = "",
     include_quick_replies: bool = True,
-    include_codex_generated_images: bool = False,
     include_context_guidance: bool = True,
     context: Optional[MessageContext] = None,
     fallback_platform: Optional[str] = None,
@@ -418,10 +411,6 @@ def build_system_prompt_blocks(
         if correction:
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
     blocks.append(render_prompt_block("base-capabilities-body"))
-    if backend == "codex":
-        blocks.append(render_prompt_block("codex-skill-reuse"))
-    if include_codex_generated_images:
-        blocks.append(_codex_generated_images_block())
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:
         blocks.append(render_prompt_block("quick-replies-prompt"))

@@ -47,7 +47,7 @@ const retry = ['role=button[name="{t:common.retry}"]'];
 const designFrames = frames([
   {
     name: 'desktop',
-    title: '工作区通知 · 每条报错下方：打开会话、重试（不能重试的只有打开会话，已重试的显示已请求）',
+    title: '工作区通知 · 每条报错下方：打开会话、重试（不能重试的只有打开会话，已重试的按钮显示「已重试」）',
     width: 1440,
     height: 900,
     status: 'proposed',
@@ -57,7 +57,7 @@ const designFrames = frames([
   },
   {
     name: 'desktop-retried',
-    title: '工作区通知 · 点「重试」之后：显示「已请求重试」，不能再点',
+    title: '工作区通知 · 点「重试」之后：按钮显示「已重试」，不能再点',
     width: 1440,
     height: 900,
     status: 'proposed',

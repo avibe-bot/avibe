@@ -1705,12 +1705,20 @@ def update_session(
             target_scope = scope
         values["scope_id"] = target_scope_id
         if target_scope_id != existing.scope_id:
+            # IM anchors name delivery threads. Workbench anchors identify live
+            # clients (also on old chats moved by CLI or forked before this move).
+            workbench_move = (
+                (existing.scope_id is None or project_access_service.project_id_from_scope_id(existing.scope_id) is not None)
+                and (target_scope_id is None or project_access_service.project_id_from_scope_id(target_scope_id) is not None)
+            )
             if SESSION_PROJECT_BASE_METADATA_KEY not in existing_metadata:
                 project_base = normalize_session_project_base(
                     existing.workdir,
                     snapshot_scope_workdir(conn, existing.scope_id),
                 )
-                if project_base is not None:
+                if project_base is not None or workbench_move:
+                    # An explicit null keeps an unscoped cwd from acquiring a
+                    # new parent Project's rules on the very next dispatch.
                     existing_metadata[SESSION_PROJECT_BASE_METADATA_KEY] = project_base
             # Legacy IM caches still consult this metadata key first. A scope
             # move must stop pinning the session to the old channel; removing
@@ -1722,11 +1730,12 @@ def update_session(
             # old channel id as a thread under the new scope. Standalone rows
             # self-anchor; scoped rows use a unique suffix whose base resolves
             # to the destination scope (and therefore no thread).
-            values["session_anchor"] = (
-                session_id
-                if target_scope is None
-                else f"{target_scope.platform}_{target_scope.native_id}:session_{session_id}"
-            )
+            if not workbench_move:
+                values["session_anchor"] = (
+                    session_id
+                    if target_scope is None
+                    else f"{target_scope.platform}_{target_scope.native_id}:session_{session_id}"
+                )
 
     # A PRESENT ``model`` / ``reasoning_effort`` -- any value, including ``None``
     # -- replaces whatever this session pinned, so its explicit-override marker

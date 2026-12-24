@@ -49,7 +49,13 @@ from core.caller_context import (
     caller_resource_user_context,
     caller_resource_user_context_from_env,
 )
-from core.watch_protocol import DEFAULT_RETRY_EXIT_CODE, NO_EVENT_EXIT_CODE, NO_EVENT_MARKER
+from core.watch_protocol import (
+    DEFAULT_RETRY_EXIT_CODE,
+    DONE_EXIT_CODE,
+    DONE_MARKER,
+    NO_EVENT_EXIT_CODE,
+    NO_EVENT_MARKER,
+)
 from vibe import __version__
 from vibe.i18n import t as i18n_t
 from vibe.logging_config import RedactingFormatter, configure_library_logging
@@ -2455,12 +2461,13 @@ def _watch_add_examples_text() -> str:
     return _heredoc_ends_at_column_zero(dedent(
         f"""\
         Waiter exit codes:
-          0      one new event: start the follow-up Run
-          {DEFAULT_RETRY_EXIT_CODE}     still waiting (any --retry-exit-code): rerun after --retry-delay
-          {NO_EVENT_EXIT_CODE}     plus the stderr line '{NO_EVENT_MARKER}': quiet cycle, no Agent turn
-          other  failure (124 = timed out): a follow-up Run, then the Watch stops
-        A once Watch stops at its first event or quiet cycle; --forever re-arms after each.
-        Exit 0 only for a new event: rapid repeats pause the Watch. A bare {NO_EVENT_EXIT_CODE} is a failure.
+          0      new event: start follow-up Run
+          {DEFAULT_RETRY_EXIT_CODE}     waiting (--retry-exit-code): rerun after --retry-delay
+          {NO_EVENT_EXIT_CODE}     + stderr '{NO_EVENT_MARKER}': quiet cycle, no turn
+          {DONE_EXIT_CODE}     + stderr '{DONE_MARKER}': end --forever (stdout = last report)
+          other  failure (124 = timeout): once notifies, stops; --forever retries
+        Once ends on 0 or marked {NO_EVENT_EXIT_CODE}; --forever re-arms until marked {DONE_EXIT_CODE}.
+        Bare {NO_EVENT_EXIT_CODE}/{DONE_EXIT_CODE} fail; pipes can drop exit/marker. Rapid 0s pause.
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
@@ -16119,18 +16126,6 @@ def _print_restart_job(restart: dict) -> None:
         print("The running Avibe, which is in this Mac's desktop session, performs the restart.")
 
 
-def _schedule_delayed_restart(delay_seconds: float) -> int:
-    from vibe.restart_supervisor import schedule_restart
-
-    current_vibe_path = cache_running_vibe_path()
-    result = schedule_restart(delay_seconds=delay_seconds, vibe_path=current_vibe_path, trigger="cli")
-    print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}.")
-    _print_restart_job(result)
-    print("This command exits immediately; the restart supervisor will run in the background.")
-    print("Run `vibe status` to inspect the restart result and database migration progress.")
-    return 0
-
-
 def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool = False) -> bool:
     """Report running an install older than the last activated one.
 
@@ -16169,19 +16164,23 @@ def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool =
 def _cmd_restart_with_delay(delay_seconds: float) -> int:
     # Checked again by the restart job, which acts on whatever runs by then.
     from vibe import runtime
-    from vibe.restart_supervisor import schedule_restart
+    from vibe.restart_supervisor import desktop_restart_plan, schedule_restart
 
     if runtime.offline_maintenance_holds_service_lock():
         print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     if _desktop_provenance_refused("restart"):
         return 3
-    if delay_seconds > 0:
-        return _schedule_delayed_restart(delay_seconds)
+    launcher, refusal = desktop_restart_plan(cache_running_vibe_path())
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 3
 
-    result = schedule_restart(delay_seconds=0.0, vibe_path=cache_running_vibe_path(), trigger="cli")
-    print("Restart scheduled.")
+    result = schedule_restart(delay_seconds=delay_seconds, vibe_path=launcher, trigger="cli")
+    print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}." if delay_seconds else "Restart scheduled.")
     _print_restart_job(result)
+    if delay_seconds:
+        print("This command exits immediately; the restart supervisor will run in the background.")
     print("Run `vibe status` to inspect the restart result and database migration progress.")
     return 0
 
