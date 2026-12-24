@@ -230,6 +230,8 @@ def _connect(origin: str, deadline: float, handoff: Future) -> None:
     # Bound even a stuck resolver to one worker. It never receives the device
     # secret, a request, or a callback that could dispatch after cancellation.
     try:
+        if handoff.cancelled():
+            return
         conn, host = _dial(origin, deadline, handoff)
     except Exception:
         conn = None
@@ -266,7 +268,7 @@ def _dial(origin: str, deadline: float, handoff: Future):
 
 
 def _connection(origin: str, deadline: float, stop: RelayStop):
-    if not _CONNECTING.acquire(blocking=False):
+    if stop.is_set() or not _CONNECTING.acquire(blocking=False):
         raise RelayError(Failure.NETWORK)
     handoff = Future()
     stop.on_stop(handoff.cancel)

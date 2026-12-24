@@ -74,6 +74,11 @@ async def _until(condition):
     await asyncio.wait_for(wait(), 3)
 
 
+def _ended(ring):
+    thread = ring._thread
+    return thread is None or not thread.is_alive()
+
+
 def _refresh(ring, now):
     ring._refresh(now)
     if ring._fetcher:
@@ -148,7 +153,7 @@ async def test_entry_to_controller_without_body_or_application_pool(paired, monk
         receive.assert_not_called()
     finally:
         await ui_server._stop_mail_ring()
-        await _until(lambda: not ring._thread.is_alive())
+        await _until(lambda: _ended(ring))
 
 
 @pytest.mark.asyncio
@@ -191,32 +196,33 @@ async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatc
 @pytest.mark.asyncio
 async def test_no_mailbox_exits_after_one_read_and_local_nudge_restarts(paired, monkeypatch):
     from core import mail
-    from storage.models import state_meta
+    from storage.models import mail_names
 
     homes, calls = paired
     engine = homes.use("One").engine
-    with engine.connect() as conn:
-        setting = conn.execute(state_meta.select().filter_by(key="experimental.mailbox")).mappings().one()
     homes.switch_off("One")
     reads = Mock(wraps=mail.mailbox_enabled)
     monkeypatch.setattr(mail, "mailbox_enabled", reads)
     now = 0
     monkeypatch.setattr(connection_settings, "suspend_elapsed", lambda: now)
     ring = mail_ring.MailRing()
+    wakes = []
+    monkeypatch.setattr(internal_client, "wake_mail_exchange", lambda: wakes.append(threading.get_ident()))
     ring.start()
     try:
-        await _until(lambda: not ring._thread or not ring._thread.is_alive())
+        await _until(lambda: _ended(ring))
         now += 60
-        assert reads.call_count == 1 and not calls and ring._keys is None
+        assert reads.call_count == 1 and not calls and ring._keys is None and not wakes
         with engine.begin() as conn:
-            conn.execute(state_meta.insert().values(**setting))
-        ring.nudge()
-        await _until(lambda: ring._keys)
+            conn.execute(mail_names.update().values(closed_at=None))
+        ring.nudge(wake=True)
+        await _until(lambda: ring._keys and wakes)
         assert ring._thread.is_alive() and len(calls) == 1
         homes.switch_off("One")
-        ring.nudge()
-        await _until(lambda: not ring._thread or not ring._thread.is_alive())
+        ring.nudge(wake=True)
+        await _until(lambda: _ended(ring))
         assert ring._keys is None and len(calls) == 1
+        assert len(wakes) == 2 and threading.get_ident() not in wakes
     finally:
         ring.stop()
 
@@ -243,11 +249,65 @@ async def test_stop_during_refresh_and_restart_are_independent(paired, monkeypat
     await ui_server._start_mail_ring()
     second = ui_server.app.mail_ring
     try:
-        await _until(lambda: second._keys and drained.is_set() and not first._thread.is_alive())
+        await _until(lambda: second._keys and drained.is_set() and _ended(first))
         assert first is not second and first._keys is None
     finally:
         await ui_server._stop_mail_ring()
-        await _until(lambda: not second._thread.is_alive())
+        await _until(lambda: _ended(second))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [True, False])
+async def test_changed_binding_cancels_without_delaying_replacement(paired, monkeypatch, reopen):
+    from storage.models import mail_names
+
+    homes, calls = paired
+    ring = mail_ring.MailRing()
+    old = []
+    release = threading.Event()
+    real = mail_relay.sign_in_keys
+
+    def pending(origin, stop, check):
+        old.append(stop)
+        release.wait(4)
+        return []
+
+    monkeypatch.setattr(mail_relay, "sign_in_keys", pending)
+    ring.start()
+    try:
+        await _until(lambda: old)
+        monkeypatch.setattr(mail_relay, "sign_in_keys", real)
+        if reopen:
+            homes.switch_off("One")
+            ring.nudge()
+            await _until(lambda: _ended(ring))
+            with homes.use("One").engine.begin() as conn:
+                conn.execute(mail_names.update().values(closed_at=None))
+        else:
+            config = V2Config.load()
+            config.remote_access.vibe_cloud.instance_secret = "replacement"
+            config.save()
+        binding = mail_ring._binding()
+        ring.nudge()
+        await _until(lambda: ring._binding == binding)
+        assert old[0].is_set()
+        release.set()
+        await _until(lambda: ring._keys)
+        assert ring._keys.binding == binding and len(calls) == 1
+    finally:
+        release.set()
+        ring.stop()
+        await _until(lambda: _ended(ring))
+
+
+def test_stopped_key_request_never_dials(monkeypatch):
+    stop = mail_relay.RelayStop()
+    stop.set()
+    dial = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(mail_relay, "_dial", dial)
+    with pytest.raises(mail_relay.RelayError):
+        mail_relay.sign_in_keys("https://backend.test", stop, lambda: True)
+    dial.assert_not_called()
 
 
 def test_mixed_signing_key_set_preserves_rs256_without_ambiguous_or_private_entries(paired, signer, monkeypatch):
@@ -309,7 +369,7 @@ async def test_admitted_wake_survives_refresh_of_same_pairing(paired, signer, mo
         await _until(lambda: wakes.call_count == 2)
     finally:
         ring.stop()
-        await _until(lambda: not ring._thread.is_alive())
+        await _until(lambda: _ended(ring))
 
 
 def test_key_timer_pairing_change_and_off_cost(paired, monkeypatch):

@@ -203,6 +203,14 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     assert call("GET", ROOT + "/suggest?bot=main").get_json()["name"] != "main"
     events = []
     monkeypatch.setattr(mailboxes.broker, "publish", lambda *args: events.append(args))
+    wakes = []
+
+    class Ring:
+        def nudge(self, *, wake):
+            wakes.append(wake)
+            raise RuntimeError  # An unavailable wake must not change the committed answer.
+
+    monkeypatch.setattr(ui_server.app, "mail_ring", Ring())
 
     def post(action, status=200, **kwargs):
         response = call("POST", ROOT + "/" + action, payload={"bot": "main", **kwargs})
@@ -232,6 +240,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403
+    assert wakes == [True] * 7
 
 
 def test_released_session_flag_needs_ownership_not_pairing(management_http, monkeypatch):

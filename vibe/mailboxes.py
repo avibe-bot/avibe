@@ -41,7 +41,7 @@ def availability(context: AuthorizationContext, config: V2Config | None) -> str 
     return None
 
 
-def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
+def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict, *, ring=None) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
 
@@ -84,5 +84,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
         if not _is_sqlite_busy(exc):
             raise
         return unavailable("later") if action == "list" else ({"error": "later"}, 503)
+    if ring is not None:
+        try:
+            ring.nudge(wake=True)
+        except Exception:
+            pass  # The edit is committed; neither wake is part of its result.
     broker.publish(MAILBOXES_UPDATED_EVENT, {})
     return result, 200
