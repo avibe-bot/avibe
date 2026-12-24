@@ -196,6 +196,132 @@ async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(
         assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"pending_stop:{session}"))
 
 
+async def test_only_person_joining_an_unconfirmed_interrupt_gets_the_join_flag(managers):
+    manager, _, _, _, _ = managers
+    await _activate(manager)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(_):
+        entered.set()
+        await release.wait()
+        return True
+
+    signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=interrupt)
+    first = asyncio.create_task(manager.cancel("ses_fsm", person_stop=True))
+    ordinary = {"ok": True, "session_id": "ses_fsm", "status": "cancel_requested"}
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        joined = await manager.cancel("ses_fsm", person_stop=True)
+        assert await manager.cancel("ses_fsm") == ordinary
+    finally:
+        release.set()
+        initial = await first
+    assert joined == {**ordinary, "joined_existing_interrupt": True}
+    assert initial == ordinary
+    # Still waiting for the Turn to finish, but the interrupt is already accepted.
+    assert await manager.cancel("ses_fsm", person_stop=True) == ordinary
+    signal.assert_awaited_once()
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "timeout", "fault", "replaced", "terminal"])
+async def test_room_waits_for_only_the_joined_interrupt(managers, monkeypatch, outcome):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    entered, release, both_joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = manager.deliver
+    joins = []
+
+    async def interrupt(context):
+        entered.set()
+        await release.wait()
+        if outcome == "refused":
+            context.platform_specific["stop_failure_reason"] = "refused"
+            return False
+        return True
+
+    async def observe(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        if result.reason == "joined_unconfirmed_interrupt":
+            joins.append(result)
+            if len(joins) == 2:
+                both_joined.set()
+        return result
+
+    def fail_read(conn, cursor, sql, *args):
+        if sql.startswith("SELECT session_turns.control_state, session_turns.control_receipt_outcome"):
+            raise RuntimeError("read failed")
+
+    if outcome == "timeout":
+        monkeypatch.setattr("core.session_turns._ROOM_STOP_JOIN_WAIT_SECONDS", 0.1)
+    if outcome == "fault":
+        event.listen(engine, "before_cursor_execute", fail_read)
+    signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=interrupt)
+    manager.deliver = observe
+
+    async def press():
+        return await manager.cancel("ses_fsm", person_stop=True, wait_for_interrupt=True)
+
+    first = asyncio.create_task(press())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        followers = asyncio.gather(press(), press())
+        await asyncio.wait_for(both_joined.wait(), 3)
+        if outcome in ("accepted", "refused"):
+            assert not followers.done()
+            release.set()
+        elif outcome == "terminal":
+            # The work can finish before its interrupt has any receipt.
+            with engine.begin() as conn:
+                store.terminalize_turn(conn, tid, outcome="completed", settled_by="terminal_result",
+                                       evidence_kind="terminal_result")
+        elif outcome == "replaced":
+            with engine.begin() as conn:
+                conn.execute(session_turns.update().where(session_turns.c.id == tid).values(
+                    control_attempt_id="different", control_state="waiting_terminal", control_receipt_outcome="accepted"))
+        results = await asyncio.wait_for(followers, 2)
+    finally:
+        release.set()
+        if outcome == "fault":
+            event.remove(engine, "before_cursor_execute", fail_read)
+        initial = await first
+    ordinary = {"ok": True, "session_id": "ses_fsm", "status": "cancel_requested"}
+    expected = ordinary if outcome in ("accepted", "terminal") else {
+        **ordinary, "joined_existing_interrupt": True, "backend": "codex"}
+    assert results == [expected, expected]
+    if outcome == "refused":
+        assert not initial["ok"] and initial["backend"] == "codex"
+    signal.assert_awaited_once()
+
+
+@pytest.mark.parametrize("captured", [True, False])
+async def test_legacy_room_failure_never_reports_a_rebound_backend(managers, monkeypatch, captured):
+    from core.session_turns import Turn
+
+    manager, _, _, _, _ = managers
+    monkeypatch.setattr(manager, "_durable_schema_available", lambda: False)
+    manager.controller.resolve_agent_for_context = lambda _: "claude"
+    manager.controller.command_handler.handle_stop = AsyncMock(return_value=False)
+    ctx = _context()
+    if not captured:
+        ctx.platform_specific.pop("agent_session_target")
+    manager.in_flight["ses_fsm"] = Turn(task=asyncio.current_task(), context=ctx)
+    result = await manager.cancel("ses_fsm", person_stop=True, wait_for_interrupt=True)
+    assert not result["ok"] and result.get("backend") == ("codex" if captured else None)
+
+
+async def test_room_does_not_wait_for_a_finished_ambiguous_interrupt(managers):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == tid).values(
+            control_state="reconciling", control_mode="stop_only", control_attempt_id="old",
+            control_receipt_outcome="unknown"))
+    manager._joined_interrupt_accepted = AsyncMock()
+    result = await manager.cancel("ses_fsm", person_stop=True, wait_for_interrupt=True)
+    assert result["joined_existing_interrupt"] and result["backend"] == "codex"
+    manager._joined_interrupt_accepted.assert_not_awaited()
+
+
 @pytest.mark.parametrize("case", ["im", "web", "cleanup", "refusal", "not_person", "completed", "refresh"])
 async def test_control_winner_and_accepted_native_successor(managers, case):
     manager, restarted, db, _, starts = managers
