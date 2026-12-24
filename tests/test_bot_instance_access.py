@@ -90,6 +90,20 @@ def installed_state(monkeypatch, tmp_path):
     return config
 
 
+def test_member_cannot_change_bot_route_through_either_resource(installed_state, monkeypatch):
+    from storage import resource_access_service
+
+    monkeypatch.setattr(resource_access_service, "can_manage_resource_acl", lambda *a, **kw: True)
+    client = signed_client(installed_state, "member")
+    for path in ("/api/agents/visible", "/api/sessions/ses_visible"):
+        refused = call(client, "PATCH", path, json={"model": "other"})
+        assert refused.status_code == 403, (path, refused.get_json())
+    with BotService() as service:
+        assert service.store.require("visible").model != "other"
+        with service.engine.connect() as conn:
+            assert conn.scalar(select(agent_sessions.c.model).where(agent_sessions.c.id == "ses_visible")) != "other"
+
+
 @pytest.mark.parametrize("role,can_chat", [("viewer", False), ("member", True), ("owner", True)])
 def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatch):
     client = signed_client(installed_state, role)

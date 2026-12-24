@@ -230,41 +230,41 @@ def _apply_session_speed(metadata: dict[str, Any], speed: Any) -> None:
 
 
 def sync_bot_route(conn: Connection, session_id: str, *, agent_id=None, model=_UNSET,
-                   reasoning_effort=_UNSET, speed=_UNSET, seed=False) -> dict | None:
+                   reasoning_effort=_UNSET, speed=_UNSET, seed=False) -> bool | None:
     """Under the caller's writer lock, keep both released representations of a live Bot's route equal.
 
     The chat wins on upgrade and reconnect. A missing model inherits; an explicitly cleared effort
-    does not (even mid-Turn or on a fork). Return the Session invalidation for publication after commit.
+    does not (even mid-Turn or on a fork). Return None for a non-pair, otherwise whether it changed.
     """
+    from core.vibe_agents import _clean_optional as clean
+
     row = bot_route_row(conn, session_id)
     if not row or (agent_id and agent_id != row.bot_agent_id):
         return None
     before = _load_metadata(row.metadata_json)
     metadata = dict(before)
-    pinned = explicit_override_names(metadata)
-    chosen = row.model or row.agent_model
-    if model is not _UNSET and model and not (seed and chosen):
-        chosen = model
-    effort = row.reasoning_effort
-    if not effort and "reasoning_effort" not in pinned:
-        effort = row.agent_effort
-    if reasoning_effort is not _UNSET and (not seed or not (row.model or effort or "reasoning_effort" in pinned)):
-        effort = reasoning_effort or None
+    pinned = "reasoning_effort" in explicit_override_names(metadata)
+    chosen = clean(row.model) or clean(row.agent_model)
+    effort = clean(row.reasoning_effort) or (None if pinned else clean(row.agent_effort))
+    if model is not _UNSET and not (seed and chosen):
+        chosen = clean(model) or chosen
+    if reasoning_effort is not _UNSET and not (seed and (clean(row.model) or effort or pinned)):
+        effort = clean(reasoning_effort)
     if speed is not _UNSET:
         _apply_session_speed(metadata, speed)
-    explicit = ["reasoning_effort"] if effort is None and (
-        chosen or reasoning_effort is not _UNSET or "reasoning_effort" in pinned
-    ) else []
-    metadata = reconcile_explicit_overrides(metadata, cleared=("model", "reasoning_effort"), explicit=explicit)
+    pin = effort is None and (chosen or reasoning_effort is not _UNSET or pinned)
+    metadata = reconcile_explicit_overrides(metadata, cleared=("model", "reasoning_effort"),
+                                            explicit=["reasoning_effort"] if pin else [])
     route = dict(model=chosen, reasoning_effort=effort, updated_at=_utc_now_iso())
-    if (row.agent_model, row.agent_effort) != (chosen, effort):
+    agent_changed = (row.agent_model, row.agent_effort) != (chosen, effort)
+    if agent_changed:
         conn.execute(agents.update().where(agents.c.id == row.bot_agent_id).values(**route))
     if before != metadata:
         route["metadata_json"] = _dumps_metadata(metadata)
-    if before != metadata or (row.model, row.reasoning_effort) != (chosen, effort):
+    if "metadata_json" in route or (row.model, row.reasoning_effort) != (chosen, effort):
         conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(**route))
-    return dict(event="updated", session_id=session_id, scope_id=None, title=row.title,
-                visibility=row.visibility, pinned=bool(row.pinned))
+        return True
+    return agent_changed
 
 
 def _not_bot_session(conn: Connection):
@@ -1711,7 +1711,10 @@ def update_session(
     if agent_variant is not _UNSET:
         values["agent_variant"] = str(agent_variant or "default")
     if is_bot_session_row and requested_fields.intersection({"model", "reasoning_effort", "speed"}):
-        if sync_bot_route(conn, session_id, model=model, reasoning_effort=reasoning_effort, speed=speed):
+        synced = sync_bot_route(conn, session_id, model=model, reasoning_effort=reasoning_effort, speed=speed)
+        if synced is not None:
+            if pinned is _UNSET:
+                return get_session(conn, session_id, authorization_context=authorization)
             model = reasoning_effort = speed = _UNSET
     # ``model`` / ``reasoning_effort`` use a sentinel default so a PRESENT
     # ``None`` clears the column (switching to an agent whose default model /

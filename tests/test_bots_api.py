@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 
@@ -78,6 +79,102 @@ def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, mo
     assert response.status_code == 200, response.get_json()
     assert response.get_json()["agent"]["speed"] is None
     check(settings)
+    for path in ("/api/sessions/ses_main", "/api/agents/main"):
+        response = client.patch(path, json={"model": None}, headers=csrf_headers(client))
+        body = response.get_json()
+        assert body.get("agent", body)["model"] == "from-settings"
+    events.clear()
+    for name, speed in (("main", "turbo"), ("vibey", "fast")):
+        refused = client.patch(f"/api/agents/{name}", json={"speed": speed}, headers=csrf_headers(client))
+        assert refused.status_code == 400 and "speed" in refused.get_json()["message"]
+    assert not events
+    pinned = client.patch("/api/sessions/ses_main", json={"pinned": True}, headers=csrf_headers(client))
+    assert pinned.status_code == 200
+    assert [kind for kind, _ in events] == ["session.activity"]
+
+
+def test_bot_before_chat_keeps_model_and_can_save_only_agent_settings(client, monkeypatch):
+    from core import inbox_events
+    from core.vibe_agents import VibeAgentStore
+    from vibe import internal_client
+    from vibe.sse_broker import broker
+
+    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
+    monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
+    store = VibeAgentStore()
+    try:
+        store.ensure_main_bot_agent()
+    finally:
+        store.close()
+    events = []
+    monkeypatch.setattr(broker, "publish", lambda event, data: events.append((event, data)))
+    path = "/api/agents/main"
+    for fields in ({"model": "initial"}, {"reasoning_effort": "high"}):
+        assert client.patch(path, json=fields, headers=csrf_headers(client)).status_code == 200
+        assert events == [("bots.changed", {"handle": "main"})]
+        events.clear()
+    response = client.patch(path, json={"model": None}, headers=csrf_headers(client))
+    assert response.get_json()["agent"]["model"] == "initial"
+    refused = client.patch(path, json={"model": "other", "speed": "fast"}, headers=csrf_headers(client))
+    assert refused.status_code == 400 and refused.get_json()["code"] == "bot_chat_not_ready"
+    agent = client.get(path).get_json()["agent"]
+    assert (agent["model"], agent["reasoning_effort"], agent["speed"]) == ("initial", "high", None)
+    assert not events
+
+
+@pytest.mark.parametrize("writer", ["web", "controller", "cli"])
+def test_bot_event_bridge_derives_exactly_one_real_chat_update(client, monkeypatch, writer):
+    from collections import deque
+
+    from core import inbox_events
+    from core.vibe_agents import VibeAgentStore
+    from vibe import inbox_bridge, internal_client
+
+    client.get("/api/bots")
+    _change_bot_session("ses_main", title=None, pinned=1)
+    wire, page = [], []
+    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: writer == "controller")
+    monkeypatch.setattr(internal_client, "publish_event_sync", lambda kind, data, **kw: inbox_events.bus.publish(kind, data))
+    monkeypatch.setattr(inbox_bridge, "_bridge_connected", False)
+    monkeypatch.setattr(inbox_bridge, "_local_event_ids", set())
+    monkeypatch.setattr(inbox_bridge, "_local_event_order", deque())
+    monkeypatch.setattr(inbox_bridge.broker, "publish", lambda kind, data: page.append((kind, data)))
+    sub = inbox_events.bus.subscribe_callback(lambda kind, data: wire.append((kind, data)))
+    try:
+        if writer == "web":
+            assert client.patch("/api/agents/main", json={"model": writer}, headers=csrf_headers(client)).status_code == 200
+        else:
+            with monkeypatch.context() as process:
+                # A separate process has its own broker and echo suppression state.
+                process.setattr(inbox_bridge.broker, "publish", lambda *args: None)
+                process.setattr(inbox_bridge, "_local_event_ids", set())
+                process.setattr(inbox_bridge, "_local_event_order", deque())
+                store = VibeAgentStore()
+                try:
+                    store.update("main", model=writer)
+                finally:
+                    store.close()
+    finally:
+        inbox_events.bus.unsubscribe(sub)
+    assert [(kind, {k: v for k, v in data.items() if k != "_event_id"}) for kind, data in wire] == [
+        ("bots.changed", {"handle": "main"})
+    ]
+    if writer != "web":
+        wire[0][1]["_session_activity"] = {"event": "archived", "session_id": "unrelated"}
+
+    async def stream():
+        for frame in wire:
+            yield frame
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(internal_client, "stream_events", stream)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(asyncio.wait_for(inbox_bridge.run_inbox_bridge(), timeout=3))
+    assert page == [
+        ("bots.changed", {"handle": "main"}),
+        ("session.activity", dict(session_id="ses_main", scope_id=None, event="updated",
+                                  title=None, visibility="foreground", pinned=True)),
+    ]
 
 
 def test_the_bot_lifecycle_over_http(client, tmp_path):

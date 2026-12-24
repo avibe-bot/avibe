@@ -9,8 +9,9 @@ from sqlalchemy import case, func, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from core.bots import bot_from_agent, bot_handle_for_session_id, is_valid_handle
-from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
-from storage.agent_session_rows import decode_metadata_object
+from core.inbox_events import publish_bots_changed
+from core.vibe_agents import VibeAgentStore, _clean_optional, is_builtin_default_agent
+from storage.agent_session_rows import SYSTEM_BOT_HANDLES, decode_metadata_object
 from storage.bot_session_paths import BotSessionHome
 from storage.db import get_cached_sqlite_engine, try_admitted_sqlite_writer
 from storage.models import agents, agent_sessions
@@ -61,6 +62,7 @@ def _repairs(conn, agent_id, session_id, location):
                                    legacy_builtin=bool(old and old.backend == "vibey" and is_builtin_default_agent(old)))
     pins = explicit_override_names(decode_metadata_object(row["metadata_json"]))
     if ((row["model"], row["reasoning_effort"]) != (agent.model, agent.reasoning_effort)
+            or any(value != _clean_optional(value) for value in (agent.model, agent.reasoning_effort))
             or "model" in pins or (row["model"] and not row["reasoning_effort"] and "reasoning_effort" not in pins)):
         repairs["route"] = True
     return repairs
@@ -88,7 +90,7 @@ def _screen_page(engine, home, after, cancel, deadline):
                 if _stop(cancel, deadline):
                     break
                 handle = bot_handle_for_session_id(session_id)
-                if not is_valid_handle(handle):
+                if not is_valid_handle(handle) or handle in SYSTEM_BOT_HANDLES:
                     continue
                 try:
                     location = home.location(handle)  # lstat only the present Bot directory, before any writer.
@@ -104,20 +106,17 @@ def _screen_page(engine, home, after, cancel, deadline):
 
 
 def _repair_one(agent_id, session_id, location, cancel, deadline):
-    activity = None
+    changed = False
     with try_admitted_sqlite_writer() as conn:
         if not _expired(cancel, deadline):
             repairs = _repairs(conn, agent_id, session_id, location)
             if repairs and not _expired(cancel, deadline):
-                route = repairs.pop("route", False)
+                repairs.pop("route", None)
                 if repairs:
                     _apply_bot_session_repairs(conn, session_id, repairs)
-                if route:
-                    activity = sync_bot_route(conn, session_id, agent_id=agent_id)
-    if activity:
-        from core.inbox_events import publish_bots_changed
-
-        publish_bots_changed(location.handle, activity=activity)
+                changed = sync_bot_route(conn, session_id, agent_id=agent_id)
+    if changed:
+        publish_bots_changed(location.handle)
 
 
 def repair_existing_bot_sessions(cancel: Event) -> None:

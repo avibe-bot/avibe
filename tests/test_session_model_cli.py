@@ -257,6 +257,11 @@ def test_cli_session_and_agent_updates_share_the_bot_route(monkeypatch, tmp_path
                                "--model", "gpt-6.1-sol"], capsys)
         assert status == 1 and payload["code"] == "bot_model_is_users"
         assert bots.store.require(bot.agent.name).model == "claude-opus-5-5"
+        monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
+        status, payload = _run(cli.cmd_agent_update, ["agent", "update", bot.agent.name,
+                               "--model", "gpt-6.1-sol"], capsys)
+        assert status == 0, payload
+        assert _row(engine, bot.session_id)[0] == "gpt-6.1-sol"
 
 
 def test_session_models_shows_current_settings_and_the_menu(monkeypatch, tmp_path, capsys):
