@@ -1397,6 +1397,11 @@ class SessionTurnManager:
                 evidence = {}
         except (TypeError, ValueError, json.JSONDecodeError):
             evidence = {}
+        if str(turn.get("initial_delivery_id") or "").startswith(delivery_store.TOPIC_INPUT):
+            with self._sqlite_engine().connect() as conn:
+                if delivery_store.topic_only(conn, turn_id):
+                    # As in the dispatcher: the answer stands in the topic, not in the Runs everybody may list.
+                    evidence["result_text"] = ""
         try:
             accepts_retire_job = False
             if not retire_job:

@@ -163,9 +163,10 @@ def definition_topic(source):
         if not turn or not topic_list_setting.enabled(conn):
             return None
         rows = [row for row in deliveries.deliveries_for_turn(conn, turn['id']) if row['state'] == 'accepted']
-        rooms = {origin(row) for row in rows}
+        # His message and a wake of the same topic are still one topic.
+        rooms = {origin(row) or wake_topic([row]) for row in rows}
         if len(rooms) == 1:
-            return rooms.pop() or wake_topic(rows)
+            return rooms.pop()
 
 
 def _wake_title(conn, source, sid):

@@ -221,6 +221,57 @@ async def test_wake_routes_from_admission_through_restart(talk, case, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_task_made_from_topic_and_its_own_wake(talk):
+    engine, owner, wakes = talk
+    sid, row, _, _ = await queue_wake(talk)
+    wakes.clear()
+    send(owner, sid, 'and add one more', key='two')
+    tid = start(engine, [row], 'both')
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+    steer, = wakes
+    with engine.begin() as conn:
+        assert store.open_steer_attempt(conn, steer['id'], expected_version=steer['version'], turn_id=tid,
+                                        attempt_id='steer', expected_native_turn_id='native')
+        assert store.materialize_acceptance(conn, delivery_id=steer['id'], expected_attempt_id='steer', turn_id=tid,
+                                            evidence={'kind': 'accepted'})
+    assert definition_facts().get('wake_topic_id') == sid
+
+
+@pytest.mark.asyncio
+async def test_late_settlement_keeps_the_private_answer_out(talk, management_http):
+    from types import SimpleNamespace
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+    from storage.models import agent_runs
+
+    engine, _, _ = talk
+    sid, row, gate, context = await queue_wake(talk)
+    rid = context.platform_specific['task_execution_id']
+    tid = start(engine, [row], 'wake')
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+    await consume_topic(engine, row['id'])
+    answer = 'Zebrafink answer'
+    with run_update_event_transaction(engine) as conn:
+        assert store.terminalize_turn(conn, tid, outcome='completed', settled_by='done', evidence_kind='result',
+                                      evidence={'result_text': answer, 'settles_run': True})['changed']
+    # The service dies here: the Turn is terminal but the Run is still running.
+    gate.controller.scheduled_task_service = ScheduledTaskService(
+        controller=SimpleNamespace(platform_settings_managers={}, agent_service=None),
+        store=ScheduledTaskStore(), request_store=TaskExecutionStore())
+    with engine.connect() as conn:
+        turn = store.get_turn(conn, tid)
+    gate._settle_agent_run_ids_from_terminal_turn([rid], turn)
+    with engine.connect() as conn:
+        state, result = conn.execute(select(agent_runs.c.status, agent_runs.c.result_text).where(
+            agent_runs.c.id == rid)).one()
+    assert history(engine, sid)[2:] == [('result', answer)]
+    assert state == 'succeeded' and not result
+    response = management_http('member')('GET', f'/api/harness/runs/{rid}')
+    assert response.status_code == 200 and answer not in response.text
+
+
+@pytest.mark.asyncio
 async def test_failure_reports_for_distinct_topics_cannot_merge(talk):
     from core.session_turns import _collect_delivery_segment
 
