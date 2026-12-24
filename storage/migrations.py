@@ -41,6 +41,7 @@ from storage.compatibility import (
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.installed_head import HEAD_EPOCH, installed_head
+from storage.interrupted_first_start import InterruptedFirstStartError, interrupted_first_start
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
@@ -746,12 +747,17 @@ def run_migrations(
                     require_upgrade_space(target_db, decision)
                     return decision
                 cfg = alembic_config(original, binding=binding)
-            return _run_migrations_locked(
-                target_db,
-                revision=revision,
-                prune_backups_after_upgrade=prune_backups_after_upgrade,
-                **({'cfg': cfg} if cfg is not None else {}),
-            )
+            try:
+                return _run_migrations_locked(
+                    target_db,
+                    revision=revision,
+                    prune_backups_after_upgrade=prune_backups_after_upgrade,
+                    **({'cfg': cfg} if cfg is not None else {}),
+                )
+            except Exception as exc:
+                if bootstrap and binding is not None and interrupted_first_start(binding, exc, cfg):
+                    raise InterruptedFirstStartError(target_db, exc) from exc
+                raise
 
 
 _DB_FILES = ('', '-wal', '-shm', '-journal')
