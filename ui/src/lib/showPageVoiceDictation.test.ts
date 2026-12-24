@@ -752,6 +752,36 @@ describe('ShowPageVoiceDictation', () => {
       dictation.abort();
       await expect(dictation.done).rejects.toMatchObject({ code: 'cancelled' });
     });
+
+    it('forwards pipeline onAudio once for Bluetooth zero-flow headsets (Ruling 8)', async () => {
+      const { stream } = fakeStream();
+      const onAudio = vi.fn();
+      let pipelineOptions: VoiceRecordingPipelineOptions | null = null;
+      const dictation = new ShowPageVoiceDictation({ before: '', after: '', onAudio }, {
+        getUserMedia: async () => stream,
+        createRealtime: () => ({
+          start: async () => undefined,
+          sendPcm: vi.fn(() => true),
+          finish: async () => ({ text: 'ok', cleanup: 'success' as const }),
+          abort: vi.fn(),
+        }),
+        createQueue: () => ({ enqueue: async () => undefined }),
+        createPipeline: (options) => {
+          pipelineOptions = options;
+          return { start: async () => true, abort: vi.fn(), finish: vi.fn() };
+        },
+      });
+      await dictation.start();
+      pipelineOptions!.onAudio?.();
+      expect(onAudio).toHaveBeenCalledTimes(1);
+      // Subsequent non-zero PCM does not fire onAudio a second time.
+      const nonZero = new Int16Array(160);
+      nonZero[0] = 50;
+      pipelineOptions!.onPcm?.(nonZero);
+      expect(onAudio).toHaveBeenCalledTimes(1);
+      dictation.abort();
+      await expect(dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+    });
   });
 });
 

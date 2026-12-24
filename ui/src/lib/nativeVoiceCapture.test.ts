@@ -93,6 +93,7 @@ const pcm = (samples: number[]) => {
 const handlers = () => ({
   onSamples: vi.fn(),
   onLevel: vi.fn(),
+  onAudio: vi.fn(),
   onCaptureState: vi.fn(),
   onStopped: vi.fn(),
   onError: vi.fn(),
@@ -586,6 +587,38 @@ describe('NativePcmCapture', () => {
     expect(call.mock.calls.filter(([method]) => method === 'voice.captureStop')).toHaveLength(2);
     emit({ ended: true });
     expect(on.onStopped).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts 300 ms of zeros as live audio on Bluetooth headsets, and never on built_in or missing inputPort (Ruling 8)', async () => {
+    // 1) Bluetooth headset: 200 ms of zeros is not live yet; 300 ms (4,800 samples at 16 kHz) fires onAudio once.
+    startAnswer = async () => ({ sampleRate: 16_000, inputPort: 'bluetooth' });
+    const btOn = handlers();
+    const btCapture = new NativePcmCapture(btOn, 5_000);
+    await btCapture.start();
+    emit({ pcm: pcm(new Array(1_600).fill(0)) });
+    emit({ pcm: pcm(new Array(1_600).fill(0)) });
+    expect(btOn.onAudio).not.toHaveBeenCalled();
+    emit({ pcm: pcm(new Array(1_600).fill(0)) });
+    expect(btOn.onAudio).toHaveBeenCalledTimes(1);
+    emit({ pcm: pcm([100, 200]) });
+    expect(btOn.onAudio).toHaveBeenCalledTimes(1);
+    btCapture.stop();
+    emit({ ended: true });
+
+    // 2) Built-in microphone and missing inputPort (older App): zeros never fire onAudio; first non-zero sample does.
+    for (const answer of [{ sampleRate: 16_000, inputPort: 'built_in' }, { sampleRate: 16_000 }]) {
+      install();
+      startAnswer = async () => answer;
+      const on = handlers();
+      const capture = new NativePcmCapture(on, 5_000);
+      await capture.start();
+      for (let i = 0; i < 10; i += 1) emit({ pcm: pcm(new Array(1_600).fill(0)) });
+      expect(on.onAudio, JSON.stringify(answer)).not.toHaveBeenCalled();
+      emit({ pcm: pcm([0, 0, 5, 0]) });
+      expect(on.onAudio, JSON.stringify(answer)).toHaveBeenCalledTimes(1);
+      capture.stop();
+      emit({ ended: true });
+    }
   });
 
   it("drives the take's pipeline: its segments are the App's audio", async () => {

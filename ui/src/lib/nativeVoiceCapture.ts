@@ -45,6 +45,10 @@ import {
 
 export const NATIVE_CAPTURE_SAMPLE_RATE = 16_000;
 
+/** Samples of continuous zeros that count as live audio on a Bluetooth headset (300 ms at 16 kHz,
+ *  Ruling 8): silent Bluetooth headsets may emit exact zeros while the user waits for the cue. */
+export const BLUETOOTH_ZERO_LIVE_SAMPLES = Math.round(NATIVE_CAPTURE_SAMPLE_RATE * 300 / 1000);
+
 /** Samples per loudness reading, as the page's own capture reports them. */
 const LEVEL_SAMPLES = Math.round(NATIVE_CAPTURE_SAMPLE_RATE * VOICE_LEVEL_INTERVAL_MS / 1000);
 
@@ -340,6 +344,9 @@ export class NativePcmCapture implements VoicePcmCapture {
   private started = false;
   private stopping = false;
   private stopped = false;
+  private bluetoothInput = false;
+  private zeroSamples = 0;
+  private audioLive = false;
 
   constructor(
     handlers: VoicePcmCaptureHandlers,
@@ -405,6 +412,13 @@ export class NativePcmCapture implements VoicePcmCapture {
         const started = await nativeVoiceCaptureStart(this.take, deviceUid ? { deviceUid } : undefined);
         if (started.deviceFallback === true && typeof window !== 'undefined') {
           window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));
+        }
+        if (started.inputPort === 'bluetooth') {
+          this.bluetoothInput = true;
+          if (!this.audioLive && !this.stopping && !this.stopped && this.zeroSamples >= BLUETOOTH_ZERO_LIVE_SAMPLES) {
+            this.audioLive = true;
+            this.handlers.onAudio?.();
+          }
         }
         // The App's own steps: activating its session, and starting the microphone.
         if (attempt) {
@@ -488,6 +502,18 @@ export class NativePcmCapture implements VoicePcmCapture {
 
   private deliver(samples: Int16Array<ArrayBuffer>): void {
     if (this.attempt) this.trace?.frames(this.attempt);
+    if (!this.audioLive && !this.stopping && !this.stopped) {
+      if (samples.some((sample) => sample !== 0)) {
+        this.audioLive = true;
+        this.handlers.onAudio?.();
+      } else {
+        this.zeroSamples += samples.length;
+        if (this.bluetoothInput && this.zeroSamples >= BLUETOOTH_ZERO_LIVE_SAMPLES) {
+          this.audioLive = true;
+          this.handlers.onAudio?.();
+        }
+      }
+    }
     this.handlers.onSamples(samples);
     if (!this.handlers.onLevel) return;
     for (const sample of samples) {

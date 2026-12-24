@@ -299,6 +299,11 @@ export class ShowPageVoiceDictation {
         this.realtimeFailed();
       });
 
+      const notifyAudio = () => {
+        if (this.sawAudio || this.abortController.signal.aborted) return;
+        this.sawAudio = true;
+        this.input.onAudio?.();
+      };
       const pipeline = this.dependencies.createPipeline({
         stream,
         trace: this.trace,
@@ -317,11 +322,11 @@ export class ShowPageVoiceDictation {
           if (metadata.unjudged) this.unjudgedAudio = true;
           this.queueSegment(blob, metadata.durationMs, metadata.overlapMs, metadata.final);
         },
+        ...(this.input.onAudio ? { onAudio: notifyAudio } : {}),
         onPcm: (samples) => {
           if (this.abortController.signal.aborted && !this.setAsideRequested) return;
           if (!this.sawAudio && this.input.onAudio && samples.some((sample) => sample !== 0)) {
-            this.sawAudio = true;
-            this.input.onAudio();
+            notifyAudio();
           }
           // What would be transcribed, its flushed tail included, is what the gate judges.
           this.activity.observePcm(samples);
