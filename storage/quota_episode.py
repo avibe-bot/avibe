@@ -272,6 +272,11 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     if quiet:
         if conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic")).rowcount != 1:
             raise RuntimeError("missing diagnostic")
+    elif staged and not first and not trial and _agent_dispatch(conn, turn, inputs):
+        # The caller gets its own Run notice. Keep the Session's existing line.
+        if conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "notify")
+                        .values(type="quota_diagnostic")).rowcount != 1:
+            raise RuntimeError("missing dispatch notice")
     else:
         receipt["anchor"] = mid
         if staged:
@@ -285,6 +290,17 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     # Assign to the returned Turn only after RELEASE has succeeded.
     result["evidence"] = saved
     return result
+
+
+def _agent_dispatch(conn: Connection, turn: Row, inputs: list[Row]) -> bool:
+    # The Run has already moved to the wait. Check the initiating input, not
+    # the mere presence of a Run (which could be steering a person's Turn).
+    if len(inputs) != 1 or inputs[0]["id"] != turn["initial_delivery_id"]:
+        return False
+    origin = store.scheduled_delivery_provenance(store.execution_delivery_payload(conn, inputs[0]))
+    spec = origin["platform_specific"] if origin else {}
+    return (spec.get("task_trigger_kind") == "agent_run" and spec.get("source_kind") == "agent"
+            and not store.turn_has_unresolved_steer(conn, turn["id"]))
 
 
 def _held_bot_notice(conn: Connection, turn: Row) -> str | None:
@@ -405,9 +421,13 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
             elif owner:
                 ids = quota_notices._notice_ids(conn, turn)
                 if not ids and not staged:
-                    staged = _held_bot_notice(conn, turn)
-                    if staged:
-                        ids = [staged]
+                    # A suppressed Task/Watch failure still became the newest
+                    # cut. Point it at the existing notice, even after Stop.
+                    anchor = _read(conn, sid).get("anchor")
+                    if not anchor:
+                        staged = _held_bot_notice(conn, turn)
+                    if anchor or staged:
+                        ids = [anchor or staged]
                 if ids and (not staged or staged == ids[0]):
                     bound = _bind(conn, turn, inputs, ids[0], staged=bool(staged))
                 else:

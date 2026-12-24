@@ -862,6 +862,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
     def capture(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("SELECT") and any(term in statement for term in (
             "WHERE message_deliveries.dedupe_key =", "WHERE agent_events.turn_id =", "session_turns.created_at >=",
+            "min(message_deliveries.submitted_at)",
         )):
             plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + statement, parameters))
 
@@ -883,7 +884,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
         retired = store.get_delivery(conn, seen.delivery_id)
         assert retired["state"] == "retired" and "quota_ending_superseded" not in retired["delivery_history_json"]
     assert all("SEARCH" in plan for plan in plans), plans
-    for key in ("dedupe_key=?", "turn_id=?", "session_id=? AND created_at>"):
+    for key in ("dedupe_key=?", "turn_id=?", "session_id=? AND created_at>", "session_id=? AND state=?"):
         assert any(key in plan for plan in plans), plans
 
 
