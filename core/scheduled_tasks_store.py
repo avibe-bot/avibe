@@ -26,6 +26,7 @@ from core.scheduled_tasks_models import (
 )
 from storage.background_definitions import DefinitionReceipt
 from storage.background import (
+    BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
     DefinitionWriteConflict,
     DefinitionWriteExpectation,
@@ -562,6 +563,8 @@ class ScheduledTaskStore:
             )
         expect = self._read_state(task)
         task.enabled = enabled
+        task.metadata = dict(task.metadata or {})
+        task.metadata.pop(BOT_PAUSE, None)
         if not enabled and task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
             task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
         task.updated_at = _utc_now_iso()

@@ -58,6 +58,11 @@ class DefinitionReceipt:
         return rows
 
 
+def _without_bot_pause(raw):
+    path = f"$.{_background().BOT_PAUSE}"
+    return case((func.json_valid(raw) == 1, func.json_remove(raw, path)), else_=raw)
+
+
 def _reconcile_browser_successors(conn, definition_id):
     import time
 
@@ -243,7 +248,8 @@ class _BackgroundDefinitionsMixin:
                 update(run_definitions)
                 .where(run_definitions.c.id == definition_id)
                 .where(run_definitions.c.deleted_at.is_(None))
-                .values(deleted_at=deleted_at or bg._utc_now_iso())
+                .values(deleted_at=deleted_at or bg._utc_now_iso(),
+                        metadata_json=_without_bot_pause(run_definitions.c.metadata_json))
             )
             if result.rowcount:
                 conn.execute(command_failure_incidents.delete().where(command_failure_incidents.c.definition_id == definition_id))
@@ -317,6 +323,8 @@ class _BackgroundDefinitionsMixin:
                                 resumed_at=values["updated_at"],
                             )
                         )
+            raw = values.get("metadata_json", run_definitions.c.metadata_json)
+            values["metadata_json"] = _without_bot_pause(raw)
             stmt = (
                 update(run_definitions)
                 .where(run_definitions.c.id == definition_id)

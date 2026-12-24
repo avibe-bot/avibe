@@ -78,6 +78,7 @@ from storage.pagination import PageRequest, PageResult, page_result_from_limit_p
 from core.read_attribution import count_logical, track_read_op
 from core.watch_protocol import DONE_EXIT_CODE, NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
+    BOT_PAUSE,
     DEFINITION_AGENT_BINDING_REVISION_KEY,
     SESSION_SETTINGS_SNAPSHOT_KEY,
 )
@@ -192,6 +193,7 @@ CALLBACK_TERMINAL_TURN_ID_METADATA_KEY = "callback_terminal_turn_id"
 RUN_LAST_ACTIVITY_METADATA_KEY = "last_activity_at"
 TASK_PAUSED_AFTER_CONSUMPTION = "paused_after_consumption"
 TASK_RETIREMENT_SCHEDULE_CONSUMED = "schedule_consumed"
+BOT_CRON_RESUMED = "_avibe_bot_cron_resumed"
 TASK_RETIREMENT_SCHEDULE_MISSED = "schedule_missed"
 TASK_SCHEDULE_CONSUMED_METADATA_KEY = "task_schedule_consumed"
 _VISIBLE_MESSAGE_RECEIPT_TYPES = types_with("inboxPreview")
@@ -992,6 +994,7 @@ class DefinitionWriteExpectation:
     snapshot_captured_at: Optional[str] = None
     agent_binding_revision: Optional[str] = None
     paused_after_consumption: Optional[str] = None
+    bot_pause: Optional[str] = None
 
     @classmethod
     def from_read(
@@ -1010,6 +1013,7 @@ class DefinitionWriteExpectation:
             deleted_at=str(deleted_at) if deleted_at else None,
             snapshot_captured_at=reclaim_snapshot_marker(metadata),
             agent_binding_revision=definition_agent_binding_revision(metadata),
+            bot_pause=metadata.get(BOT_PAUSE) if isinstance(metadata, dict) else None,
             paused_after_consumption=(metadata.get(TASK_PAUSED_AFTER_CONSUMPTION) if isinstance(metadata, dict) else None),
         )
 
@@ -1085,6 +1089,11 @@ def definition_state_unchanged(expect: DefinitionWriteExpectation) -> list[Any]:
             case((func.json_valid(run_definitions.c.metadata_json) == 1,
                   func.json_extract(run_definitions.c.metadata_json, f"$.{TASK_PAUSED_AFTER_CONSUMPTION}"))),
             expect.paused_after_consumption,
+        ),
+        unchanged_text(
+            case((func.json_valid(run_definitions.c.metadata_json) == 1,
+                  func.json_extract(run_definitions.c.metadata_json, f"$.{BOT_PAUSE}"))),
+            expect.bot_pause,
         ),
         run_definitions.c.enabled == (1 if expect.enabled else 0),
         unchanged_text(run_definitions.c.deleted_at, expect.deleted_at),
@@ -2903,6 +2912,11 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 metadata = _json_loads(definition["metadata_json"], {})
                 if not isinstance(metadata, dict):
                     metadata = {}
+                if cron_due_at and definition["schedule_type"] == "cron":
+                    # A scheduler callback submitted while the Bot was away can arrive after its return.
+                    resumed = _parse_iso_instant(metadata.get(BOT_CRON_RESUMED))
+                    if resumed and (due := _parse_iso_instant(cron_due_at)) and due <= resumed:
+                        return None
                 if (
                     drop_definition_resource_context
                     and values.get("run_type") == "scheduled"

@@ -54,6 +54,7 @@ from core.runtime_work import (
 from core.scheduled_tasks import TaskExecutionRequest, TaskExecutionStore
 from storage.background_definitions import DefinitionReceipt
 from storage.background import (
+    BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
     DEFINITION_CYCLE_COLUMNS,
     WATCH_CIRCUIT_BREAKER_METADATA_KEY as CIRCUIT_BREAKER_METADATA_KEY,
@@ -1056,6 +1057,8 @@ class ManagedWatchStore:
                 )
                 watch.metadata = resumed_metadata
             watch.enabled = enabled
+            watch.metadata = dict(watch.metadata or {})
+            watch.metadata.pop(BOT_PAUSE, None)
             watch.updated_at = _utc_now_iso()
             if not self._write_watch(watch, expect):
                 # Same as the task side: this payload also restores ``last_error`` and the
