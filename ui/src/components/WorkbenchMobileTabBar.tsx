@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Plus } from 'lucide-react';
@@ -7,12 +7,33 @@ import { useApi } from '../context/ApiContext';
 import { useBots } from '../context/BotsContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
+import { usePendingVaultRequestsList } from '../context/PendingVaultRequestsContext';
+import { usePendingDeviceRequestsList } from '../context/PendingDeviceRequestsContext';
 import { mainBotStartsAtRecognition } from '../lib/appVoice';
 import { MAIN_BOT_SESSION_ID, botSessionPath, type BotAvatar as BotAvatarSpec } from '../lib/bots';
 import { loadVoiceContext } from '../lib/voiceContext';
 import { MobileTabBar, type BotCenterPhase, type ShellNavItem } from './MobileChrome';
 import { MainBotHoldOverlay, MainBotVoiceToast } from './voice/MainBotVoice';
 import { isAvatarEditing, useHoldToTalk, type HoldOver, type HoldPhase } from './voice/useHoldToTalk';
+
+function useItemsWithLiveInboxBadge(items: ShellNavItem[]): ShellNavItem[] {
+  const needsLiveInboxBadge = items.some((item) => item.to === '/inbox' && item.badge === undefined);
+  const inbox = useWorkbenchInbox({ feed: false });
+  const { requests: pendingVaultRequests } = usePendingVaultRequestsList();
+  const { requests: pendingDeviceRequests } = usePendingDeviceRequestsList();
+  const liveBadge = needsLiveInboxBadge
+    ? (inbox.totalUnread ?? 0) + pendingVaultRequests.length + pendingDeviceRequests.length
+    : 0;
+
+  return useMemo(() => {
+    if (!needsLiveInboxBadge) return items;
+    return items.map((item) =>
+      item.to === '/inbox' && item.badge === undefined
+        ? { ...item, badge: liveBadge }
+        : item,
+    );
+  }, [items, liveBadge, needsLiveInboxBadge]);
+}
 
 // The Workbench's phone tab bar and what sits in its middle. For everyone who can
 // read the instance it is the main Bot: a tap opens its conversation, and pressing
@@ -31,15 +52,16 @@ export const WorkbenchMobileTabBar: React.FC<{
   const { t } = useTranslation();
   const { enabled, canManage, mainBot, mainBotUnavailable } = useBots();
   const { capabilities } = useInstanceAuthorization();
+  const resolvedItems = useItemsWithLiveInboxBadge(items);
   if (enabled && !mainBotUnavailable && (canManage || mainBot !== null)) {
     return capabilities.can_chat
-      ? <MainBotTabBar items={items} barHidden={barHidden} />
-      : <ReadOnlyMainBotTabBar items={items} barHidden={barHidden} />;
+      ? <MainBotTabBar items={resolvedItems} barHidden={barHidden} />
+      : <ReadOnlyMainBotTabBar items={resolvedItems} barHidden={barHidden} />;
   }
   if (barHidden) return null;
   return (
     <MobileTabBar
-      items={items}
+      items={resolvedItems}
       center={onNewSession ? { onClick: onNewSession, label: t('appShell.newSession'), icon: Plus } : undefined}
     />
   );
@@ -75,7 +97,7 @@ const ReadOnlyMainBotTabBar: React.FC<{ items: ShellNavItem[]; barHidden: boolea
 
 function centerPhase(phase: HoldPhase, progress: number, over: HoldOver | undefined): BotCenterPhase {
   if (phase === 'pressing') return progress <= 0 ? 'idle' : 'pressed';
-  if (phase === 'listening' || phase === 'recording') {
+  if (phase === 'starting' || phase === 'listening' || phase === 'recording') {
     return over && over !== 'home' ? 'away' : 'recording';
   }
   if (phase === 'armed') return over === 'away' ? 'armed' : 'away';

@@ -32,9 +32,11 @@ import { AppShell } from '@/components/AppShell';
 import { ChatPage } from '@/components/workbench/ChatPage';
 import { InboxPage } from '@/components/workbench/InboxPage';
 
-import '../../src/i18n';
+import i18n from '../../src/i18n';
 import '../../src/index.css';
 import type { WorkbenchMessage } from '../../src/context/ApiContext';
+import { InstanceAuthorizationProvider } from '../../src/context/InstanceAuthorizationProvider';
+import { normalizeSessionInfo } from '../../src/lib/sessionInfo';
 import { useWorkbenchInbox, WorkbenchInboxContext } from '../../src/context/WorkbenchInboxContext';
 import { setLocalSnapshotPrincipal } from '../../src/lib/localSnapshots';
 import { DesignShell } from '../../design/shell/DesignShell';
@@ -73,6 +75,15 @@ const entryInbox = params.get('entry') === 'inbox';
 const cardLag = Math.max(0, Number(params.get('cardLag') ?? 0));
 const liveBootstrap = params.get('liveBootstrap') === '1';
 const harnessTail = Math.max(0, Number(params.get('harnessTail') ?? 0));
+const reviseLatest = params.get('reviseLatest') === '1';
+const themeParam = params.get('theme') === 'dark' ? 'dark' : 'light';
+const langParam = params.get('lang');
+const sessionTitleParam = params.get('sessionTitle');
+const botNameParam = params.get('botName');
+const botEmojiParam = params.get('botEmoji') ?? '⛵';
+document.documentElement.dataset.theme = themeParam;
+if (themeParam === 'dark') document.documentElement.classList.add('dark');
+else document.documentElement.classList.remove('dark');
 
 const realRows = (window as unknown as { __realRows?: Array<Record<string, string | null>> }).__realRows;
 const parseJson = (raw: string | null | undefined) => { try { return raw ? JSON.parse(raw) : {}; } catch { return {}; } };
@@ -121,6 +132,7 @@ let serverUnreadCount = initialUnreadCount;
 let serverFirstUnreadId = initialFirstUnreadId;
 let markReadCalls = 0;
 let aroundReads = 0;
+const sentMessagePayloads: Array<{ text?: string; metadata?: Record<string, unknown> }> = [];
 
 installDesignNetwork();
 
@@ -137,28 +149,45 @@ const secondHistory = conversation(Math.min(count, 120)).map((message, index) =>
 }));
 const secondTail = secondHistory.slice(-PAGE);
 const latest = (() => { let i = history.length - 1 - cardLag; while (i > 0 && history[i].author !== 'agent') i -= 1; return history[Math.max(0, i)]; })();
-const fixtures = chatFixtures({
-  session: { id: LAB_SESSION_ID, title: 'Scroll lab' },
-  extra: (inbox || entryInbox) ? {
-    projects: demoProjects,
-    inboxSessions: [{
+const labBot = botNameParam
+  ? {
+      handle: 'lab-bot',
+      display_name: botNameParam,
+      role: langParam === 'en' ? 'Release partner' : '发版协作者',
       session_id: LAB_SESSION_ID,
-      scope_id: latest.scope_id,
-      project_id: 'proj_avibe',
-      project_name: 'avibe',
-      title: 'Scroll lab',
-      last_activity_at: latest.created_at,
-      last_message_author: latest.author === 'agent' ? 'agent' : 'user',
-      replied: true,
-      preview_text: latest.text,
-      preview_at: latest.created_at,
-      unread_count: viewerMode ? 0 : initialUnreadCount,
-      unread: !viewerMode && initialUnreadCount > 0,
-    }],
-    unreadBySession: !viewerMode && initialUnreadCount > 0 ? { [LAB_SESSION_ID]: initialUnreadCount } : {},
-  } : (!viewerMode && initialUnreadCount > 0 ? {
-    unreadBySession: { [LAB_SESSION_ID]: initialUnreadCount },
-  } : undefined),
+      builtin: false,
+      avatar: { kind: 'emoji' as const, emoji: botEmojiParam, hue: 165 },
+      agent_name: 'vibey',
+      hide_details: false,
+    }
+  : null;
+const fixtures = chatFixtures({
+  session: { id: LAB_SESSION_ID, title: botNameParam ?? sessionTitleParam ?? 'Scroll lab' },
+  extra: {
+    ...(labBot ? { bots: [labBot] } : {}),
+    ...((inbox || entryInbox)
+      ? {
+          projects: demoProjects,
+          inboxSessions: [{
+            session_id: LAB_SESSION_ID,
+            scope_id: latest.scope_id,
+            project_id: 'proj_avibe',
+            project_name: 'avibe',
+            title: botNameParam ?? sessionTitleParam ?? 'Scroll lab',
+            last_activity_at: latest.created_at,
+            last_message_author: latest.author === 'agent' ? 'agent' : 'user',
+            replied: true,
+            preview_text: latest.text,
+            preview_at: latest.created_at,
+            unread_count: viewerMode ? 0 : initialUnreadCount,
+            unread: !viewerMode && initialUnreadCount > 0,
+          }],
+          unreadBySession: !viewerMode && initialUnreadCount > 0 ? { [LAB_SESSION_ID]: initialUnreadCount } : {},
+        }
+      : (!viewerMode && initialUnreadCount > 0
+          ? { unreadBySession: { [LAB_SESSION_ID]: initialUnreadCount } }
+          : {})),
+  },
   messages: tail,
   unreadCount: viewerMode ? 0 : initialUnreadCount,
   firstUnreadMessageId: viewerMode ? null : initialFirstUnreadId,
@@ -255,6 +284,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     await new Promise((resolve) => setTimeout(resolve, sendDelay));
     if (sendFails) return new Response(JSON.stringify({ error: 'The agent is not available.' }), { status: 503, headers: { 'content-type': 'application/json' } });
     const sent = JSON.parse(String(init?.body ?? '{}')) as { text?: string; metadata?: Record<string, unknown> };
+    sentMessagePayloads.push(sent);
     const row = { ...messageAt(history.length), author: 'user', type: 'user', source: 'user', author_id: 'local', id: `msg_sent_${history.length}`, text: sent.text ?? '', metadata: sent.metadata ?? {} } as WorkbenchMessage;
     history.push(row);
     return json(row);
@@ -336,6 +366,10 @@ declare global {
       turnStateReads(): number;
       /** A row the conversation already has, changed over the event stream (its text replaced). */
       update(id: string, text: string): WorkbenchMessage;
+      /** A row the conversation already has, patched with arbitrary fields over the event stream (`message.updated`). */
+      updateRow(id: string, patch: Partial<WorkbenchMessage>): WorkbenchMessage;
+      /** Payloads sent via POST /messages in this session. */
+      sentMessages(): Array<{ text?: string; metadata?: Record<string, unknown> }>;
       /** Any row over the event stream: the next one of the conversation with `fields` over it. A live
        *  activity row (a tool call, the agent's narration) is not stored with the conversation. */
       arrive(fields: Partial<WorkbenchMessage>): WorkbenchMessage;
@@ -461,6 +495,18 @@ window.__scrollLab = Object.assign(recorder, {
     }
     return row;
   },
+  updateRow(id: string, patch: Partial<WorkbenchMessage>) {
+    const index = history.findIndex((row) => row.id === id);
+    const row = { ...history[index], ...patch } as WorkbenchMessage;
+    history[index] = row;
+    for (const source of LabEventSource.live) {
+      source.dispatchEvent(new MessageEvent('message.updated', { data: JSON.stringify({ type: 'message.updated', data: row }) }));
+    }
+    return row;
+  },
+  sentMessages() {
+    return sentMessagePayloads.slice();
+  },
 });
 
 // record=1: record from the first frame, to see how the chat opens.
@@ -505,13 +551,34 @@ const InboxPhone = () => (
   </Routes>
 );
 const Phone = entryInbox ? InboxPhone : chatPhone;
-createRoot(document.getElementById('root')!).render(
-  <div className="h-dvh">
-    <DesignShell fixtures={fixtures} route={entryInbox ? '/inbox' : `/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}>
-      <LiveInboxBridge>
-        <NavigationBridge />
-        <Phone />
-      </LiveInboxBridge>
-    </DesignShell>
-  </div>,
+const reviseSessionInfo = reviseLatest
+  ? normalizeSessionInfo({ remote: false, revise_latest: true })
+  : null;
+const content = (
+  <LiveInboxBridge>
+    <NavigationBridge />
+    <Phone />
+  </LiveInboxBridge>
 );
+const mountApp = () => {
+  createRoot(document.getElementById('root')!).render(
+    <div className="h-dvh">
+      <DesignShell
+        fixtures={fixtures}
+        theme={themeParam}
+        route={entryInbox ? '/inbox' : `/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}
+      >
+        {reviseSessionInfo ? (
+          <InstanceAuthorizationProvider session={reviseSessionInfo}>{content}</InstanceAuthorizationProvider>
+        ) : (
+          content
+        )}
+      </DesignShell>
+    </div>,
+  );
+};
+if (langParam) {
+  void i18n.changeLanguage(langParam).then(mountApp);
+} else {
+  mountApp();
+}

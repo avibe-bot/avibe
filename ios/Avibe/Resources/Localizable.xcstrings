@@ -469,22 +469,6 @@
         }
       }
     },
-    "health.waiting_secure_connection" : {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for a secure connection."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等待安全连接。"
-          }
-        }
-      }
-    },
     "health.connection_failed" : {
       "localizations": {
         "en": {

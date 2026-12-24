@@ -19,7 +19,7 @@ import os
 import secrets
 import time
 from collections import deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
@@ -420,7 +420,7 @@ class Agent:
         retry: RetryPolicy = RetryPolicy(),
         rehydrate: Optional[Callable[[Mapping[str, Any]], Sequence[Message]]] = None,
         context: Optional[ContextConfig] = None,
-        retry_silent_reply: Optional[Callable[[AssistantMessage], Awaitable[bool]]] = None,
+        discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> None:
         self.session_id = session_id
         self.models = models
@@ -433,7 +433,7 @@ class Agent:
             raise ValueError("max_tokens must be positive")
         self.max_tokens, self.reasoning_effort = max_tokens, reasoning_effort
         self.retry = retry
-        self._retry_silent_reply = retry_silent_reply
+        self._discard_blank_final = discard_blank_final
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
             # Hooks with context management are a post-v1 design item (plan section 10).
@@ -701,7 +701,7 @@ class Agent:
 
         # Bounded delivery applies backpressure to provider streaming. No emit
         # awaits this queue while holding the input-admission lock.
-        events: asyncio.Queue[AgentEvent] = asyncio.Queue(maxsize=64)
+        events: asyncio.Queue[AgentEvent | None] = asyncio.Queue(maxsize=64)
         # Concurrent tool calls emit too, and a put can overtake one that waits for room in the full queue: events
         # enter it one at a time, in ``seq`` order.
         ordered = asyncio.Lock()
@@ -715,33 +715,27 @@ class Agent:
                 await events.put(event)
                 return event
 
+        def wake_consumer(_: asyncio.Task) -> None:
+            # Only an empty queue can have a sleeping consumer. Otherwise
+            # draining it will expose worker.done(), even when all 64 slots are full.
+            if events.empty():
+                events.put_nowait(None)
+
         worker = asyncio.create_task(drive(emit))
-        receive: Optional[asyncio.Task] = None
+        worker.add_done_callback(wake_consumer)
         try:
             while True:
-                if worker.done() and events.empty():
-                    await worker
+                try:
+                    event = events.get_nowait()
+                except asyncio.QueueEmpty:
+                    if worker.done():
+                        break
+                    event = await events.get()
+                if event is None:
                     break
-                receive = asyncio.create_task(events.get())
-                ready, _ = await asyncio.wait({worker, receive}, return_when=asyncio.FIRST_COMPLETED)
-                if receive in ready:
-                    yield receive.result()
-                    receive = None
-                elif worker.done() and events.empty():
-                    receive.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await receive
-                    receive = None
-                    await worker
-                    break
-                else:
-                    yield await receive
-                    receive = None
+                yield event
+            await worker
         finally:
-            if receive is not None:
-                receive.cancel()
-                with suppress(asyncio.CancelledError):
-                    await receive
             if not worker.done():
                 self._consumer_closed = True
                 self.abort("event consumer closed")
@@ -1215,21 +1209,18 @@ class Agent:
                 relieve = False
                 model_stream_opened()
                 try:
-                    while True:
-                        try:
-                            event = await self._scope.call(lambda: anext(stream))
-                        except StopAsyncIteration:
-                            break
-                        if isinstance(event, (Done, ProviderError)):
-                            terminal = event
-                            break
-                        streamed = True
-                        if isinstance(event, TextDelta):
-                            if event.delta and event.delta.strip():
-                                streamed_text = True
-                            await emit(AssistantTextDelta, delta=event.delta)
-                        elif isinstance(event, ThinkingDelta):
-                            await emit(AssistantThinkingDelta, delta=event.delta)
+                    async with aclosing(self._scope.iter_stream(stream)) as events:
+                        async for event in events:
+                            if isinstance(event, (Done, ProviderError)):
+                                terminal = event
+                                break
+                            streamed = True
+                            if isinstance(event, TextDelta):
+                                if event.delta and event.delta.strip():
+                                    streamed_text = True
+                                await emit(AssistantTextDelta, delta=event.delta)
+                            elif isinstance(event, ThinkingDelta):
+                                await emit(AssistantThinkingDelta, delta=event.delta)
                     if terminal is None:
                         terminal = ProviderError("unknown", "Provider stream ended without a terminal event.", False)
                     if isinstance(terminal, UnsupportedResume):
@@ -1437,7 +1428,7 @@ class Agent:
         replied: bool,
         keep_open: bool = False,
         discard_silent_final: bool = False,
-        retry_silent_reply: Optional[Callable[[AssistantMessage], Awaitable[bool]]] = None,
+        discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> tuple[Optional[ContextEntry], bool]:
         """Commit the response and return whether it is final.
 
@@ -1462,7 +1453,7 @@ class Agent:
                 if (final or failed) and not keep_open:
                     self._open = False
                 discard = final and (
-                    discard_silent_final or (retry_silent_reply is not None and await retry_silent_reply(message))
+                    discard_silent_final or (discard_blank_final is not None and await discard_blank_final())
                 )
                 if not discard:
                     row = await self._response(message, final=final, replied=replied, superseded=superseded)
@@ -1567,15 +1558,16 @@ class Agent:
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
                     replied = has_reply(message)
-                    normal_unanswered_stop = message.stop_reason == "stop"
                     # A tool_use stop with only thinking or whitespace has no call to execute.
-                    blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
+                    blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message) and not replied
                     response, final = await self._commit_model_message(
                         message,
                         emit,
                         replied=replied,
                         discard_silent_final=discard_silent_final and blank_stop,
-                        retry_silent_reply=self._retry_silent_reply if normal_unanswered_stop and (replied or blank_stop) else None,
+                        discard_blank_final=(
+                            self._discard_blank_final if blank_stop and not discard_silent_final else None
+                        ),
                     )
                     discarded_final = final and response is None
                     empty_reply = final and (not replied or discarded_final)
@@ -1589,7 +1581,7 @@ class Agent:
                             "source",
                             cause=decided,
                             # Only the original attempt grants a continuation. A second
-                            # silent-only final goes to the existing Retry-capable notice.
+                            # blank final on a direct-reply Turn goes to the Retry-capable notice.
                             continuable=discard_silent_final,
                         )
                     elif empty_reply or truncated_reply:

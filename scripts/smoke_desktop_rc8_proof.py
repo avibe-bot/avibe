@@ -21,6 +21,8 @@ real `vibe`, and real signed/notarized `Avibe.app` binaries with zero screenshot
   AX click "Not now" -> dialog closes, `offer_dismissed=true`, relaunch shows 0 ask ->
   Settings > General shows take-over row -> AX click Settings row re-opens Ask dialog ->
   dismissing leaves script service untouched.
+- R1c (`r1c_network_access_takeover`): Repeat R1a on a separate home with network access
+  enabled, verifying the script UI's wildcard TCP listener before attach and acceptance.
 - R2 (`r2_desktop_only_home`): Fresh Desktop-only home starts cleanly -> Workbench +
   Settings > General + Desktop-shell settings hydrated -> 0 ask, 0 take-over row, and
   0 `desktop-migration.json` created.
@@ -49,6 +51,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import stat
@@ -214,7 +217,7 @@ def _send_cmd_comma() -> None:
         time.sleep(0.08)
 
 
-def _seed_workbench_config(avibe_home: Path) -> None:
+def _seed_workbench_config(avibe_home: Path, *, network_access: bool = False) -> None:
     cfg_dir = avibe_home / "config"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = cfg_dir / "config.json"
@@ -223,9 +226,23 @@ def _seed_workbench_config(avibe_home: Path) -> None:
     data.setdefault("platforms", {"enabled": [], "primary": "avibe"})
     ui = data.setdefault("ui", {})
     if isinstance(ui, dict):
-        ui.setdefault("setup_host", "127.0.0.1")
+        if network_access:
+            ui["setup_host"] = "0.0.0.0"
+        else:
+            ui.setdefault("setup_host", "127.0.0.1")
         ui["setup_port"] = base.PORT
     cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _require_wildcard_ui(avibe_home: Path) -> None:
+    pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-i4TCP:{base.PORT}", "-sTCP:LISTEN", "-Fn"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    fields = [line for line in result.stdout.splitlines() if line.startswith(("p", "n"))]
+    if result.returncode or fields != [f"p{pid}", f"n*:{base.PORT}"]:
+        raise base.AttachAssertionError("script_ui_wildcard_unproved")
 
 
 def _probe_ready_status(timeout: float = 2.0) -> tuple[int | None, dict[str, Any]]:
@@ -357,8 +374,12 @@ def evaluate_r1a_script_accept(
     settings_managed_visible: bool,
     settings_offer_action_absent: bool,
     relaunch_ask_absent: bool,
+    cli_autostart_enabled_before: bool = True,
+    login_agent_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     failures: list[str] = []
+    if not cli_autostart_enabled_before:
+        failures.append("r1a_cli_autostart_not_enabled_before")
     if not ask_seen:
         failures.append("r1a_ask_dialog_not_shown")
     if pre_accept_destructive_events:
@@ -386,6 +407,17 @@ def evaluate_r1a_script_accept(
     in_progress = home_record.get("in_progress") if isinstance(home_record, dict) else None
     if not (isinstance(migrated_at, str) and migrated_at.strip()) or in_progress is not None:
         failures.append("r1a_migration_state_not_completed")
+    if (
+        not isinstance(home_record, dict)
+        or home_record.get("autostart_was_on") is not True
+        or bool(home_record.get("desktop_autostart_pending"))
+    ):
+        failures.append("r1a_autostart_handoff_state_invalid")
+    agent_state = login_agent_state if isinstance(login_agent_state, dict) else {}
+    if not (agent_state.get("old_plist_absent") and agent_state.get("old_agent_unloaded")):
+        failures.append("r1a_old_login_agent_still_present")
+    if not (agent_state.get("desktop_plist_present") and agent_state.get("desktop_plist_valid")):
+        failures.append("r1a_desktop_login_agent_missing_or_invalid")
     if not trampoline_version_ok:
         failures.append("r1a_trampoline_version_failed")
     if not (
@@ -412,6 +444,11 @@ def evaluate_r1a_script_accept(
         "running_version": version_payload.get("current") if isinstance(version_payload, dict) else None,
         "migrated_at_recorded": isinstance(migrated_at, str) and bool(migrated_at.strip()),
         "in_progress_cleared": in_progress is None,
+        "cli_autostart_enabled_before": cli_autostart_enabled_before,
+        "autostart_was_on_recorded": isinstance(home_record, dict) and home_record.get("autostart_was_on") is True,
+        "desktop_autostart_pending_cleared": isinstance(home_record, dict)
+        and not bool(home_record.get("desktop_autostart_pending")),
+        "login_agent_state": agent_state,
         "trampoline_version_ok": trampoline_version_ok,
         "trampoline_stop_refusal": trampoline_stop_summary,
         "settings_managed_visible": settings_managed_visible,
@@ -892,6 +929,9 @@ R7_MAX_INVENTORY = 5000
 R7_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp", ".pid")
 R7_SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 R7_LOGIN_AGENT_REL = Path("Library/LaunchAgents/bot.avibe.autostart.plist")
+CLI_LOGIN_AGENT_LABEL = "bot.avibe.autostart"
+DESKTOP_LOGIN_AGENT_LABEL = "Avibe"
+DESKTOP_LOGIN_AGENT_REL = Path("Library/LaunchAgents/Avibe.plist")
 # Tags whose checked-out install.sh predates #6017; R7 is not run for exactly these.
 R7_NOT_RUN_TAGS = frozenset({"gh-v3.2.15rc8", "v3.2.15rc8", "gh-v3.2.15rc9", "v3.2.15rc9"})
 
@@ -1254,8 +1294,89 @@ def _r7_same_file(before: Any, after: Any, *, same_bytes: bool) -> bool:
     return type(after.get("size")) is int and after["size"] > 0
 
 
+def _r7_parse_file_size(entry: Any) -> int | None:
+    if isinstance(entry, str) and entry.startswith("f:") and entry[2:].isascii() and entry[2:].isdigit():
+        return int(entry[2:])
+    return None
+
+
+def _r7_safe_kind_token(entry: Any) -> str | None:
+    if entry in {"d", "l", "o"}:
+        return entry
+    size = _r7_parse_file_size(entry)
+    return f"f:{size}" if size is not None else None
+
+
+def _r7_path_outcome(full_path: str, before_entry: Any, after_entry: Any) -> str:
+    """Classify one protected path across snapshots using closed kind/size tokens only."""
+    rel_path = full_path.split("/", 1)[1] if "/" in full_path else full_path
+    if rel_path.endswith(R7_TRANSIENT_SUFFIXES):
+        return "transient"
+    before_tok = _r7_safe_kind_token(before_entry)
+    after_tok = _r7_safe_kind_token(after_entry)
+    if before_entry is None and after_tok is not None:
+        return "added"
+    if before_tok is None:
+        return "invalid"
+    if after_tok is None:
+        return "missing"
+    before_size = _r7_parse_file_size(before_tok)
+    after_size = _r7_parse_file_size(after_tok)
+    if before_size is not None:
+        if after_size is None:
+            return "kind_changed"
+        if full_path == R7_DATABASE_REL.as_posix():
+            if after_size == 0:
+                return "truncated_to_zero"
+            return "unchanged" if after_size == before_size else "size_changed"
+        if before_size > 0 and after_size == 0:
+            return "truncated_to_zero"
+        return "unchanged" if after_size == before_size else "size_changed"
+    return "unchanged" if after_tok == before_tok else "kind_changed"
+
+
+def _r7_compare_protected_paths(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Closed-field before/after kind+size report for every protected config/ and state/ path (no content)."""
+    before_inventory = before.get("protected_inventory")
+    after_inventory = after.get("protected_inventory")
+    paths: dict[str, dict[str, str | None]] = {}
+    changed: dict[str, dict[str, str | None]] = {}
+    unreadable_dirs: list[str] = []
+    for name in R7_PROTECTED_DIRS:
+        kept = before_inventory.get(name) if isinstance(before_inventory, dict) else None
+        now = after_inventory.get(name) if isinstance(after_inventory, dict) else None
+        if not (isinstance(kept, dict) and kept and isinstance(now, dict)):
+            unreadable_dirs.append(name)
+        all_rels = sorted(
+            (set(kept) if isinstance(kept, dict) else set()) | (set(now) if isinstance(now, dict) else set())
+        )
+        for rel in all_rels:
+            if not isinstance(rel, str):
+                continue
+            full_path = f"{name}/{rel}"
+            b_raw = kept.get(rel) if isinstance(kept, dict) else None
+            a_raw = now.get(rel) if isinstance(now, dict) else None
+            b_tok = _r7_safe_kind_token(b_raw)
+            a_tok = _r7_safe_kind_token(a_raw)
+            outcome = _r7_path_outcome(full_path, b_raw, a_raw)
+            paths[full_path] = {"before": b_tok, "after": a_tok}
+            if b_tok != a_tok or outcome not in {"unchanged", "transient"}:
+                changed[full_path] = {"before": b_tok, "after": a_tok, "outcome": outcome}
+    return {
+        "paths": paths,
+        "changed": changed,
+        "unreadable_dirs": unreadable_dirs,
+    }
+
+
 def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
-    """Nothing the user had is gone: entries, every config/state path, config, sentinel, database."""
+    """Nothing the user had is gone or truncated: home entries, every config/state path, config, sentinel, database.
+
+    A path under config/ or state/ that stays present with the same kind may
+    change size while the live service runs, except a non-empty file may never
+    shrink to 0 bytes (truncated), config and sentinel stay byte-identical, and
+    the database stays the same non-empty file.
+    """
     entries = before.get("home_entries")
     if not (
         after.get("home_is_dir") is True
@@ -1276,11 +1397,7 @@ def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
         for path, kind in kept.items():
             if path.endswith(R7_TRANSIENT_SUFFIXES):
                 continue
-            if f"{name}/{path}" == R7_DATABASE_REL.as_posix():
-                # The live database grows and shrinks; it stays a file.
-                if not (isinstance(now.get(path), str) and now[path].startswith("f:")):
-                    return False
-            elif now.get(path) != kind:
+            if _r7_path_outcome(f"{name}/{path}", kind, now.get(path)) not in {"unchanged", "size_changed"}:
                 return False
     return (
         _r7_same_file(before.get("config"), after.get("config"), same_bytes=True)
@@ -1394,8 +1511,16 @@ def evaluate_r7_plain(
     return failures
 
 
-def _r7_details(phase: str, failures: list[str], **runs: dict[str, Any]) -> dict[str, Any]:
-    """Closed-field evidence: the phase reached, failure codes, and each run's exit code, booleans and count."""
+def _r7_details(
+    phase: str,
+    failures: list[str],
+    *,
+    before: dict[str, Any] | None = None,
+    after_purge: dict[str, Any] | None = None,
+    after_plain: dict[str, Any] | None = None,
+    **runs: dict[str, Any],
+) -> dict[str, Any]:
+    """Closed-field evidence: phase, failure codes, each run's facts, and before/after kind+size per protected path."""
     details: dict[str, Any] = {"phase": phase, "failures": list(failures)}
     for name, run in runs.items():
         details[name] = {
@@ -1408,6 +1533,15 @@ def _r7_details(phase: str, failures: list[str], **runs: dict[str, Any]) -> dict
             if type(run.get("listed_process_count")) is int
             else None,
         }
+    if before is not None:
+        protected_paths: dict[str, Any] = {}
+        if after_purge is not None:
+            protected_paths["purge"] = _r7_compare_protected_paths(before, after_purge)
+        if after_plain is not None:
+            protected_paths["plain"] = _r7_compare_protected_paths(before, after_plain)
+        if not protected_paths:
+            protected_paths["preflight"] = _r7_compare_protected_paths(before, before)
+        details["protected_paths"] = protected_paths
     return details
 
 
@@ -1442,7 +1576,7 @@ def _run_r7_uninstall_after_takeover(
     before = _r7_snapshot(avibe_home, trampoline)
     failures = evaluate_r7_preflight(isolation_failures=isolation, before=before, expected_runtime_id=expected_runtime_id)
     if failures:
-        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures))
+        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures, before=before))
 
     purge_run = _r7_run_uninstall(purge=True, env=env, case_root=case_root)
     after_purge = _r7_snapshot(avibe_home, trampoline)
@@ -1450,7 +1584,9 @@ def _run_r7_uninstall_after_takeover(
         before=before, purge_run=purge_run, after_purge=after_purge, expected_runtime_id=expected_runtime_id
     )
     if failures:
-        raise base.AttachAssertionError(failures[0], _r7_details("purge", failures, purge=purge_run))
+        raise base.AttachAssertionError(
+            failures[0], _r7_details("purge", failures, before=before, after_purge=after_purge, purge=purge_run)
+        )
 
     plain_run = _r7_run_uninstall(purge=False, env=env, case_root=case_root)
     time.sleep(1.0)
@@ -1458,7 +1594,9 @@ def _run_r7_uninstall_after_takeover(
     failures = evaluate_r7_plain(
         before=before, plain_run=plain_run, after_plain=after_plain, expected_runtime_id=expected_runtime_id
     )
-    details = _r7_details("plain", failures, purge=purge_run, plain=plain_run)
+    details = _r7_details(
+        "plain", failures, before=before, after_purge=after_purge, after_plain=after_plain, purge=purge_run, plain=plain_run
+    )
     if failures:
         raise base.AttachAssertionError(failures[0], details)
     return {
@@ -1493,6 +1631,210 @@ def _r7_not_run(release_tag: str) -> dict[str, Any]:
     }
 
 
+def _launchctl_gui_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _bootout_gui_agent(label: str) -> None:
+    subprocess.run(
+        ["/bin/launchctl", "bootout", f"{_launchctl_gui_domain()}/{label}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+
+
+def _enable_isolated_cli_autostart(
+    *,
+    home: Path,
+    avibe_home: Path,
+    vibe_bin: Path,
+    service_env: dict[str, str],
+    case_root: Path,
+) -> bool:
+    """Seed and load the CLI login LaunchAgent inside the isolated case home.
+
+    Pins EnvironmentVariables to the isolated home so launchd's RunAtLoad check
+    never touches the runner's real `~/.avibe`, while still exercising real
+    `launchctl bootstrap`, `vibe autostart status --json`, and `vibe autostart off`.
+    """
+    plist_path = home / R7_LOGIN_AGENT_REL
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = avibe_home / "logs" / "autostart.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    definition: dict[str, Any] = {
+        "Label": CLI_LOGIN_AGENT_LABEL,
+        "ProgramArguments": [str(vibe_bin), "__login-start"],
+        "RunAtLoad": True,
+        "LimitLoadToSessionType": "Aqua",
+        "StandardOutPath": str(log_file),
+        "StandardErrorPath": str(log_file),
+        "EnvironmentVariables": {
+            key: service_env[key]
+            for key in ("HOME", "AVIBE_HOME", "PATH", "TMPDIR", "LANG", "LC_ALL")
+            if key in service_env
+        },
+    }
+    with plist_path.open("wb") as handle:
+        plistlib.dump(definition, handle, sort_keys=True)
+    os.chmod(plist_path, 0o644)
+    _bootout_gui_agent(CLI_LOGIN_AGENT_LABEL)
+    boot = subprocess.run(
+        ["/bin/launchctl", "bootstrap", _launchctl_gui_domain(), str(plist_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    if boot.returncode != 0:
+        return False
+    status = subprocess.run(
+        [str(vibe_bin), "autostart", "status", "--json"],
+        cwd=case_root,
+        env=service_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=False,
+    )
+    if status.returncode != 0:
+        return False
+    try:
+        payload = json.loads(status.stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return False
+    return bool(payload.get("enabled") is True and payload.get("loaded") is True)
+
+
+def _inspect_r1a_login_agents(home: Path, expected_binary: Path) -> dict[str, bool]:
+    old_plist = home / R7_LOGIN_AGENT_REL
+    old_plist_absent = not old_plist.exists() and not old_plist.is_symlink()
+    old_loaded_probe = subprocess.run(
+        ["/bin/launchctl", "print", f"{_launchctl_gui_domain()}/{CLI_LOGIN_AGENT_LABEL}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    old_agent_unloaded = old_loaded_probe.returncode != 0
+
+    desktop_plist = home / DESKTOP_LOGIN_AGENT_REL
+    desktop_plist_present = desktop_plist.is_file() and not desktop_plist.is_symlink()
+    desktop_plist_valid = False
+    if desktop_plist_present:
+        try:
+            with desktop_plist.open("rb") as handle:
+                parsed = plistlib.load(handle)
+            args = parsed.get("ProgramArguments")
+            desktop_plist_valid = (
+                isinstance(parsed, dict)
+                and parsed.get("Label") == DESKTOP_LOGIN_AGENT_LABEL
+                and parsed.get("RunAtLoad") is True
+                and isinstance(args, list)
+                and len(args) == 1
+                and isinstance(args[0], str)
+                and os.path.realpath(args[0]) == os.path.realpath(expected_binary)
+            )
+        except Exception:
+            desktop_plist_valid = False
+    return {
+        "old_plist_absent": old_plist_absent,
+        "old_agent_unloaded": old_agent_unloaded,
+        "desktop_plist_present": desktop_plist_present,
+        "desktop_plist_valid": desktop_plist_valid,
+    }
+
+
+def _verify_desktop_login_agent_launch(
+    *,
+    home: Path,
+    manifest: dict[str, Any],
+    desktop_env: dict[str, str],
+    case_root: Path,
+    runtime_id: str,
+    timeout: float = 90.0,
+) -> dict[str, bool]:
+    """Load Desktop's generated `Avibe.plist` via `launchctl bootout/bootstrap` in the GUI session.
+
+    Copies the generated plist's LaunchAgent definition verbatim into a case-scoped
+    plist with `EnvironmentVariables` pinned to the isolated home so launchd never
+    writes into the runner's real home, proves the app starts and the taken-over
+    bundled Runtime serves `/ready`, then boots out and stops cleanly.
+    """
+    desktop_plist = home / DESKTOP_LOGIN_AGENT_REL
+    with desktop_plist.open("rb") as handle:
+        definition = dict(plistlib.load(handle))
+    definition["EnvironmentVariables"] = {
+        key: desktop_env[key]
+        for key in ("HOME", "CFFIXED_USER_HOME", "AVIBE_HOME", "TMPDIR", "PATH", "LANG", "LC_ALL", "LOGNAME", "USER")
+        if key in desktop_env
+    }
+    launch_plist = case_root / "avibe-login-agent-launch.plist"
+    with launch_plist.open("wb") as handle:
+        plistlib.dump(definition, handle, sort_keys=True)
+    os.chmod(launch_plist, 0o644)
+
+    bootstrapped = False
+    app_started = False
+    runtime_ready = False
+    domain = _launchctl_gui_domain()
+    try:
+        _bootout_gui_agent(DESKTOP_LOGIN_AGENT_LABEL)
+        boot = subprocess.run(
+            ["/bin/launchctl", "bootstrap", domain, str(launch_plist)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        bootstrapped = boot.returncode == 0
+        if bootstrapped:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if not app_started:
+                    probe = subprocess.run(
+                        ["/bin/launchctl", "print", f"{domain}/{DESKTOP_LOGIN_AGENT_LABEL}"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                        check=False,
+                    )
+                    if probe.returncode == 0 and re.search(
+                        r"\bpid\s*=\s*[1-9]\d*\b", probe.stdout.decode("utf-8", errors="replace")
+                    ):
+                        app_started = True
+                _, ready_payload = _probe_ready_status()
+                if (
+                    isinstance(ready_payload, dict)
+                    and ready_payload.get("ready") is True
+                    and ready_payload.get("desktop_runtime_id") == runtime_id
+                ):
+                    runtime_ready = True
+                    if app_started:
+                        break
+                time.sleep(0.5)
+    finally:
+        _bootout_gui_agent(DESKTOP_LOGIN_AGENT_LABEL)
+        time.sleep(1.0)
+        try:
+            intel_smoke.stop_bundled_runtime(home, manifest, desktop_env)
+            intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        except Exception:
+            pass
+    return {
+        "bootstrapped": bootstrapped,
+        "app_started": app_started,
+        "runtime_ready": runtime_ready,
+    }
+
+
 def _run_r1a(
     *,
     main_bundle: matrix.VerifiedReleaseBundle,
@@ -1501,6 +1843,7 @@ def _run_r1a(
     uv_python: Path,
     copy: dict[str, Any],
     r7_sink: dict[str, Any] | None = None,
+    network_access: bool = False,
 ) -> dict[str, Any]:
     intel_smoke.require(not intel_smoke.occupied())
     home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
@@ -1508,7 +1851,7 @@ def _run_r1a(
     )
     case_d._seed_disable_auto_update(home)
     vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
-    _seed_workbench_config(avibe_home)
+    _seed_workbench_config(avibe_home, network_access=network_access)
     runtime_id = str(main_bundle.manifest["archive_sha256"])
 
     app_proc: subprocess.Popen[bytes] | None = None
@@ -1518,7 +1861,16 @@ def _run_r1a(
     try:
         case_d._start_cli_service(vibe_bin, case_root, service_env)
         service_started = True
+        cli_autostart_enabled_before = _enable_isolated_cli_autostart(
+            home=home,
+            avibe_home=avibe_home,
+            vibe_bin=vibe_bin,
+            service_env=service_env,
+            case_root=case_root,
+        )
         app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        if network_access:
+            _require_wildcard_ui(avibe_home)
         bootstrap_log = home / base.BOOTSTRAP_LOG_REL
         pre_bootstrap = matrix._wait_desktop_attach(app_proc, bootstrap_log)
         app_known.update(base.pgid_member_entries(app_pgid))
@@ -1609,6 +1961,7 @@ def _run_r1a(
         time.sleep(3.0)
         relaunch_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
         relaunch_ask_absent = not _contains_label(relaunch_nodes, copy["dialog_title"])
+        login_agent_state = _inspect_r1a_login_agents(home, main_bundle.binary)
 
         details = evaluate_r1a_script_accept(
             ask_seen=ask_seen,
@@ -1628,7 +1981,11 @@ def _run_r1a(
             settings_managed_visible=settings_managed_visible,
             settings_offer_action_absent=settings_offer_action_absent,
             relaunch_ask_absent=relaunch_ask_absent,
+            cli_autostart_enabled_before=cli_autostart_enabled_before,
+            login_agent_state=login_agent_state,
         )
+        if network_access:
+            details["script_listener"] = f"*:{base.PORT}"
 
         # R7: the old install's uninstall on this taken-over home, Desktop still running it.
         if r7_sink is not None:
@@ -1653,19 +2010,34 @@ def _run_r1a(
         app_proc, app_pgid, app_known = None, None, {}
         intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
         intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+
+        # Simulate desktop login via launchctl bootout/bootstrap of Desktop's Avibe.plist.
+        login_launch = _verify_desktop_login_agent_launch(
+            home=home,
+            manifest=main_bundle.manifest,
+            desktop_env=desktop_env,
+            case_root=case_root,
+            runtime_id=runtime_id,
+        )
+        details["login_agent_launch"] = login_launch
+        if not (login_launch.get("bootstrapped") and login_launch.get("app_started") and login_launch.get("runtime_ready")):
+            raise base.AttachAssertionError("r1a_desktop_login_agent_launch_failed", details)
         return {
-            "id": "R1a",
+            "id": "R1c" if network_access else "R1a",
             "status": "pass",
             "what_a_user_gets": (
                 f"Script home showed Ask once; AX click ({accept_res.get('method')}) ran all 3 steps "
                 f"(stop_script/start_bundled/install_trampoline), showed completion toast, switched to Desktop-managed "
-                f"{main_bundle.package_version}, wired trampoline (`vibe stop` refused exit {plain_stop['exit_code']}), "
+                f"{main_bundle.package_version}, replaced CLI LaunchAgent with Desktop Start at Login and launched "
+                f"serving via launchctl, wired trampoline (`vibe stop` refused exit {plain_stop['exit_code']}), "
                 "showed Settings managed state, and stayed quiet on relaunch."
             ),
             "details": details,
         }
     finally:
         cleanup_error: BaseException | None = None
+        _bootout_gui_agent(DESKTOP_LOGIN_AGENT_LABEL)
+        _bootout_gui_agent(CLI_LOGIN_AGENT_LABEL)
         try:
             base.cleanup_app_process_group(app_proc, app_pgid, app_known)
         except BaseException as exc:
@@ -2743,6 +3115,7 @@ def run_rc8_proof(
         ("r1a_script_home_accept", "R1a", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1a", uv_cache=uv_cache, uv_python=uv_python, copy=copy, r7_sink=r7_sink if r7_runs else None)),
         ("r7_old_install_uninstall_after_takeover", "R7", lambda: _r7_from_r1a(r7_sink) if r7_runs else _r7_not_run(main_bundle.tag)),
         ("r1b_script_home_decline_and_settings", "R1b", lambda: _run_r1b(main_bundle=main_bundle, case_root=root / "rc8-r1b", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r1c_network_access_takeover", "R1c", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1c", uv_cache=uv_cache, uv_python=uv_python, copy=copy, network_access=True)),
         ("r2_desktop_only_home", "R2", lambda: _run_r2(main_bundle=main_bundle, case_root=root / "rc8-r2", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r3_unrecovered_fault_and_literal_recovery", "R3", lambda: _run_r3(main_bundle=main_bundle, case_root=root / "rc8-r3", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r5_desktop_upgrade_from_prev", "R5", lambda: _run_r5(prev_bundle=peer_bundle, main_bundle=main_bundle, case_root=root / "rc8-r5", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),

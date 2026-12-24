@@ -918,6 +918,28 @@ def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
     ), violations
 
 
+def test_ui_route_registration_keeps_claim_transport_and_agent_stack_cold(tmp_path):
+    _child(tmp_path, """
+        from vibe import assistant_settings, ui_assistant_routes, ui_device_channel_routes
+        from vibe.personal_claim_client import ClaimError
+
+        assert ClaimError('invalid_backend').code == 'invalid_backend'
+        # The route modules alone need no database. The server still loads Show storage.
+        storage = {'sqlalchemy', 'storage.db', 'storage.compatibility', 'storage.migrations'}
+        assert not (loaded := storage.intersection(sys.modules)), loaded
+
+        from vibe.ui_server import app
+        posts = {route.path for route in app.routes if 'POST' in (getattr(route, 'methods', None) or ())}
+        assert '/api/settings/assistants/trial' in posts
+        assert '/api/device/v1/requests/claim' in posts
+        deferred = {
+            'vibe.remote_access', 'vibe.api', 'httpx', 'requests', 'markdown_it',
+            'modules.agents.base', 'modules.agents.acp.trial', 'storage.device_channel_registry',
+        }
+        assert not (loaded := deferred.intersection(sys.modules)), loaded
+    """)
+
+
 @pytest.mark.parametrize("module", ["core.controller", "vibe.ui_server"])
 def test_optional_imports_are_cold_until_first_use(tmp_path, module):
     _child(tmp_path, """

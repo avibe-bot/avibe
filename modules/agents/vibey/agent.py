@@ -105,7 +105,7 @@ from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
-from core.message_dispatcher import should_retry_silent_reply, turn_owes_direct_reply
+from core.message_dispatcher import turn_owes_direct_reply
 from core.reply_enhancer import process_reply, strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
@@ -323,8 +323,6 @@ class VibeyAgent(BaseAgent):
             response_metadata=self._response_metadata,
             file_write=self._record_instruction_write,
         )
-        from core.handlers.session_digest import Digests
-        self.digests = Digests(self._engine, controller)
         self._providers = providers or registry_providers(media_loader=self.media)
         # The client of the Turn's other gateway calls (the hosted-tool executor); None opens one per call.
         self._gateway_client = gateway_client
@@ -741,10 +739,7 @@ class VibeyAgent(BaseAgent):
                 # Finish T3 under the lock so recovery cannot admit both copies.
                 for item in await self._recovered_inputs(session_id, turn_id=stopped_turn_id):
                     await self.store.consume_input(session_id, item.message_id, item.message)
-            result = await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
-            if result.get('ok'):
-                self.digests.forget(session_id)
-            return result
+            return await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
 
     def runtime_turn_keys(self) -> set[str]:
         return {self.runtime_turn_key(rt.run.request) for rt in self._runtimes.values() if rt.run is not None}
@@ -1224,13 +1219,7 @@ class VibeyAgent(BaseAgent):
             selection, finish = await resolve()
             return await finish() if finish else selection
 
-        await self.digests.initialize()
-        router = HubModelRouter(resolve_next, self._providers, first=first, activate_first=finish_first)
-        if self.digests.sent is not None:
-            router.capture_request = lambda request, seq, projection: self.digests.sent.capture(
-                session_id, turn.route.model, request, seq, projection,
-            ) if self.digests.sent is not None else None
-        return router
+        return HubModelRouter(resolve_next, self._providers, first=first, activate_first=finish_first)
 
     async def _follow_session(self, turn: _Run) -> None:
         """Before each model request after the Turn's first: take what the Session asks for now.
@@ -1406,15 +1395,13 @@ class VibeyAgent(BaseAgent):
         """
         suite = self._tools()
 
-        async def retry_silent_reply(message: AssistantMessage) -> bool:
+        async def discard_blank_final() -> bool:
             turn_id = (request.context.platform_specific or {}).get("turn_token")
-            return bool(turn_id) and await should_retry_silent_reply(
-                request.context, self._engine, turn_id, render_text(message),
-            )
+            return bool(turn_id) and await turn_owes_direct_reply(request.context, self._engine, turn_id)
 
         agent = Agent(
             session_id=session_id,
-            retry_silent_reply=retry_silent_reply,
+            discard_blank_final=discard_blank_final,
             models=router,
             tools=(),
             hooks=(),

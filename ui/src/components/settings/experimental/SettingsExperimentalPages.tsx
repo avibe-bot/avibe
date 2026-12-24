@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, MessageSquareDiff, TriangleAlert } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useAppLaunch } from '@/apps/useAppLaunch';
@@ -19,13 +19,19 @@ import { formatDayTime } from '../models/format';
 import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { announceExperimentsChanged, EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
 import { restorePointsSettingApi } from '@/components/workbench/restorePointsApi';
+import {
+  isUnclearReviseLatestSaveError,
+  reviseLatestSettingApi,
+} from './reviseLatestApi';
 import {
   contextRewriteSettingApi,
   getCachedContextRewriteEnabled,
   onContextRewriteSettingChanged,
 } from './contextRewriteApi';
 import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
+import { TopicListExperimentRow } from './SettingsTopicListPage';
 import {
   SOURCE_FILTER_HOOKS,
   SourceFilterApiError,
@@ -161,58 +167,159 @@ function useSourceFilter() {
   };
 }
 
-function useRestorePointsSetting(owner: boolean) {
+type ExperimentalToggleApi = {
+  get: (signal?: AbortSignal) => Promise<{ enabled: boolean }>;
+  setEnabled: (enabled: boolean) => Promise<{ enabled: boolean }>;
+};
+
+type ExperimentalToggleOptions = {
+  syncWithExperiments?: boolean;
+  isUnclearFailure?: (cause: unknown) => boolean;
+};
+
+function useExperimentalToggleSetting(
+  owner: boolean,
+  api: ExperimentalToggleApi,
+  options?: ExperimentalToggleOptions,
+) {
+  const syncWithExperiments = options?.syncWithExperiments === true;
+  const isUnclearFailure = options?.isUnclearFailure;
   const [enabled, setEnabledState] = useState<boolean | null>(null);
   const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
   const [saving, setSaving] = useState(false);
   const liveRef = useRef(true);
+  const enabledRef = useRef<boolean | null>(null);
   const mutationChain = useRef<Promise<void>>(Promise.resolve());
   const pendingMutations = useRef(0);
   const mutated = useRef(false);
+  const eventAppliedRef = useRef(false);
+  const eventDuringMutationRef = useRef(false);
+  const notifyingSelfRef = useRef(false);
+  const eventReadControllerRef = useRef<AbortController | null>(null);
+  const eventReadEpochRef = useRef(0);
+
+  const announce = useCallback(() => {
+    notifyingSelfRef.current = true;
+    try {
+      announceExperimentsChanged();
+    } finally {
+      notifyingSelfRef.current = false;
+    }
+  }, []);
+
+  const refreshFromEvent = useCallback(() => {
+    if (!liveRef.current || pendingMutations.current > 0) return;
+    eventReadControllerRef.current?.abort();
+    const controller = new AbortController();
+    eventReadControllerRef.current = controller;
+    const epoch = ++eventReadEpochRef.current;
+    void api.get(controller.signal).then(
+      (next) => {
+        if (
+          !liveRef.current
+          || controller.signal.aborted
+          || eventReadEpochRef.current !== epoch
+          || pendingMutations.current > 0
+        ) {
+          return;
+        }
+        const changed = enabledRef.current !== next.enabled;
+        eventAppliedRef.current = true;
+        enabledRef.current = next.enabled;
+        setEnabledState(next.enabled);
+        if (changed) setErrorKind(null);
+      },
+      () => undefined,
+    );
+  }, [api]);
 
   useEffect(() => {
     if (!owner) return;
     liveRef.current = true;
     const controller = new AbortController();
-    restorePointsSettingApi.get(controller.signal).then(
+    api.get(controller.signal).then(
       (next) => {
-        if (!liveRef.current || mutated.current || controller.signal.aborted) return;
+        if (!liveRef.current || mutated.current || eventAppliedRef.current || controller.signal.aborted) return;
+        enabledRef.current = next.enabled;
         setEnabledState(next.enabled);
         setErrorKind(null);
       },
       () => {
-        if (liveRef.current && !mutated.current && !controller.signal.aborted) setErrorKind('load');
+        if (liveRef.current && !mutated.current && !eventAppliedRef.current && !controller.signal.aborted) setErrorKind('load');
       },
     );
     return () => {
       liveRef.current = false;
       controller.abort();
     };
-  }, [owner]);
+  }, [api, owner]);
+
+  useEffect(() => {
+    if (!owner || !syncWithExperiments) return;
+    const onChanged = () => {
+      if (!liveRef.current || notifyingSelfRef.current) return;
+      if (pendingMutations.current > 0) {
+        eventDuringMutationRef.current = true;
+        return;
+      }
+      refreshFromEvent();
+    };
+    window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
+    return () => {
+      eventReadControllerRef.current?.abort();
+      eventReadControllerRef.current = null;
+      window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
+    };
+  }, [owner, refreshFromEvent, syncWithExperiments]);
 
   const setEnabled = useCallback((nextEnabled: boolean): Promise<boolean> => {
     mutated.current = true;
+    eventReadEpochRef.current += 1;
+    eventReadControllerRef.current?.abort();
+    eventReadControllerRef.current = null;
     pendingMutations.current += 1;
     setSaving(true);
     const task = mutationChain.current.then(async () => {
       try {
-        const next = await restorePointsSettingApi.setEnabled(nextEnabled);
+        const next = await api.setEnabled(nextEnabled);
+        enabledRef.current = next.enabled;
         if (liveRef.current) {
           setEnabledState(next.enabled);
           setErrorKind(null);
         }
+        if (syncWithExperiments) announce();
         return next.enabled;
       } catch (cause) {
-        if (liveRef.current) setErrorKind('save');
+        if (syncWithExperiments && isUnclearFailure?.(cause)) {
+          announce();
+          try {
+            const latest = await api.get();
+            enabledRef.current = latest.enabled;
+            if (liveRef.current) {
+              setEnabledState(latest.enabled);
+              setErrorKind(latest.enabled === nextEnabled ? null : 'save');
+            }
+          } catch {
+            if (liveRef.current) setErrorKind('save');
+          }
+        } else if (liveRef.current) {
+          setErrorKind('save');
+        }
         throw cause;
       } finally {
         pendingMutations.current -= 1;
-        if (liveRef.current && pendingMutations.current === 0) setSaving(false);
+        if (pendingMutations.current === 0) {
+          if (liveRef.current) setSaving(false);
+          if (syncWithExperiments && eventDuringMutationRef.current) {
+            eventDuringMutationRef.current = false;
+            refreshFromEvent();
+          }
+        }
       }
     });
     mutationChain.current = task.then(() => undefined, () => undefined);
     return task;
-  }, []);
+  }, [announce, api, isUnclearFailure, refreshFromEvent, syncWithExperiments]);
 
   return { enabled, errorKind, saving, setEnabled };
 }
@@ -285,11 +392,15 @@ function useContextRewriteSetting(owner: boolean) {
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
-  // Voice hardware, Restore points, and Context rewrite are the instance Owner's alone; gate on capability, never role name.
+  // Voice hardware, Restore points, Context rewrite, and Rewrite the last message are the instance Owner's alone; gate on capability, never role name.
   const { capabilities, provisional } = useInstanceAuthorization();
   const owner = capabilities.is_instance_owner && !provisional;
-  const restorePoints = useRestorePointsSetting(owner);
+  const restorePoints = useExperimentalToggleSetting(owner, restorePointsSettingApi);
   const contextRewrite = useContextRewriteSetting(owner);
+  const reviseLatest = useExperimentalToggleSetting(owner, reviseLatestSettingApi, {
+    syncWithExperiments: true,
+    isUnclearFailure: isUnclearReviseLatestSaveError,
+  });
   return (
     <SettingsPageShell
       activeTab="experimental"
@@ -377,7 +488,30 @@ export const SettingsExperimentalPage: React.FC = () => {
             />
           </div>
         )}
+        {owner && (
+          <div
+            data-experiment="revise-latest"
+            className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
+          >
+            <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
+              <MessageSquareDiff className="size-4 text-mint-ink" />
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+              <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.reviseLatest.title')}</span>
+              <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.reviseLatest.description')}</span>
+            </span>
+            <ToggleSwitch
+              enabled={reviseLatest.enabled ?? false}
+              disabled={reviseLatest.enabled === null || reviseLatest.saving}
+              onClick={() => {
+                if (reviseLatest.enabled !== null) void reviseLatest.setEnabled(!reviseLatest.enabled).catch(() => undefined);
+              }}
+              label={t('settings.experimental.reviseLatest.title')}
+            />
+          </div>
+        )}
         {owner && <VoiceboxExperimentRow />}
+        {owner && <TopicListExperimentRow />}
       </div>
       {owner && restorePoints.errorKind && (
         <p role="alert" className="text-[12px] text-destructive">
@@ -394,6 +528,15 @@ export const SettingsExperimentalPage: React.FC = () => {
             contextRewrite.errorKind === 'save'
               ? 'settings.experimental.contextRewrite.saveFailed'
               : 'settings.experimental.contextRewrite.loadFailed',
+          )}
+        </p>
+      )}
+      {owner && reviseLatest.errorKind && (
+        <p role="alert" className="text-[12px] text-destructive">
+          {t(
+            reviseLatest.errorKind === 'save'
+              ? 'settings.experimental.reviseLatest.saveFailed'
+              : 'settings.experimental.reviseLatest.loadFailed',
           )}
         </p>
       )}

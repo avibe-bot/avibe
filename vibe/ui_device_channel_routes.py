@@ -9,21 +9,11 @@ from functools import partial
 from sqlite3 import DatabaseError as SQLiteError
 
 from fastapi import Request
-from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, Response
 
 from core import device_channel_release
 from core.mobile_health_contract import HeldPollStillLocked, MobileError, object_fields
-from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.health_refusal_log import log_device_503, log_refusal
-from storage import device_channel_registry as registry
-from storage.compatibility import CompatibilityEpochError
-from storage.db import get_cached_sqlite_engine
-from storage.migrations import (
-    DatabaseDiskFullError,
-    IncompatibleDatabaseRevisionError,
-    UnsafeDefaultStateMigrationError,
-)
 
 PREFIX = "/api/device/v1"
 LINK_PATH = PREFIX + "/link"
@@ -48,6 +38,8 @@ NO_STORE = {"Cache-Control": "no-store"}
 
 
 def credential(request: Request) -> str:
+    from storage import device_channel_registry as registry
+
     values = request.headers.getlist("authorization")
     if len(values) != 1 or not values[0].startswith("Bearer ") or not registry.TOKEN.fullmatch(values[0][7:]):
         # Not a typed authoritative registry lookup.
@@ -93,6 +85,9 @@ async def body(request, *, optional=False, limit=16384):
 def _close(token, code):
     if not device_channel_release.SHIPS_V1:
         raise MobileError('not_found', 404)
+    from storage import device_channel_registry as registry
+    from storage.db import get_cached_sqlite_engine
+
     # Complete the commit before emitting an ACK; an uncertain commit is retryable.
     with get_cached_sqlite_engine().begin() as main:
         main.exec_driver_sql("BEGIN IMMEDIATE")
@@ -155,7 +150,15 @@ def register_device_channel_routes(app):
     async def dispatch(request: Request):
         async def handler():
             started = time.monotonic()
+            from sqlalchemy.exc import SQLAlchemyError
+            from storage.compatibility import CompatibilityEpochError
+            from storage.migrations import (
+                DatabaseDiskFullError,
+                IncompatibleDatabaseRevisionError,
+                UnsafeDefaultStateMigrationError,
+            )
             from vibe.ui_server import device_listener_ticket
+
             path = request.scope['path']
             native = (request.method, path) in CHANNEL_NATIVE_ROUTES
             proved = False
@@ -176,13 +179,6 @@ def register_device_channel_routes(app):
                 from storage.device_cutover import open_paired_source
                 if request.scope.get('raw_path') != path.encode('ascii') or request.scope.get('query_string'):
                     raise MobileError('device_unauthorized', 401)
-                direct_ingress = request.scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None
-                if (native and device_channel_release.REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL
-                        and not direct_ingress):
-                    # The ingress supplies this ASGI scope value after terminating TLS.
-                    # Refuse before reading the credential or the request body.
-                    return reply({'ok': False, 'code': 'secure_connection_required'}, 503,
-                                 {**NO_STORE, 'Retry-After': '2'})
                 signed = path in {SIGNED_LINK_PATH, SIGNED_APPROVAL_PATH}
                 if signed:
                     # Signed session, origin and CSRF checks ran in the shared dispatcher.
@@ -205,7 +201,7 @@ def register_device_channel_routes(app):
                     prior = credential(request) if 'authorization' in request.headers else None
                     data = await body(request, limit=4096)
                     result = await asyncio.to_thread(
-                        devices.redeem_link, data, prior, open_source=open_paired_source, direct_ingress=direct_ingress,
+                        devices.redeem_link, data, prior, open_source=open_paired_source,
                     )
                 elif path in {MANIFEST_PATH, CONSENT_PATH, DAYS_PATH}:
                     token = credential(request)
@@ -233,6 +229,8 @@ def register_device_channel_routes(app):
                     else:
                         result = await asyncio.to_thread(operation, token, data, open_source=open_paired_source)
                 elif path == LINK_PATH:
+                    from storage import device_channel_registry as registry
+
                     token = credential(request)
                     data = await body(request, optional=True, limit=4096)
                     object_fields(data, set(), {'code'})

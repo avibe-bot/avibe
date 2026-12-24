@@ -499,6 +499,7 @@ AvibeTests	DirectPathAppTests	testASignOutStillRefusesTheRegistrationWhileAProvi
 AvibeTests	DirectPathAppTests	testAStatusWithNothingCurrentToAnswerForIsAnErrorNotATunnel	NIGHTLY	1.3	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATapOnARemovalClaimsItsOwnRequestOnly	NIGHTLY	7.7	notification-tap routing the person sees: a removal tap claims its own request with no wait and no second question; the removal decision is pinned in the RC set
 AvibeTests	DirectPathAppTests	testATapSupersededByANewerOpenClaimsNothingLate	NIGHTLY	7.4	notification-tap ordering the person sees: a tap superseded by a newer open claims nothing late; no boundary
+AvibeTests	DirectPathAppTests	testATapWaitsForItsLinkBeforeItClaims	NIGHTLY	8.0	notification-tap routing the person sees: a tap waits for its link before it claims; no boundary
 AvibeTests	DirectPathAppTests	testATappedInstanceOpensAcrossThePushUpdateItStartsWithATransport	NIGHTLY	13.6	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATappedInstanceOpensAcrossThePushUpdateItStartsWithoutATransport	NIGHTLY	11.8	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATransportChangeIsDeliveredOnlyToInstanceDocumentsOfALiveRuntime	NIGHTLY	2.3	direct-path behaviour/timing
@@ -517,7 +518,7 @@ AvibeTests	DirectPathAppTests	testAnAppAlivePastTheConfirmationsLifetimeClosesIt
 AvibeTests	DirectPathAppTests	testAnAppRequestInTheBackgroundReopensFailoverForTheCurrentStoreOnly	NIGHTLY	5.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens	NIGHTLY	2.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnEarlierVersionsFaultNoteIsRemovedUnreadAndOnlyWithATransport	NIGHTLY	10.1	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testAnInFrontCreateOfAnotherInstanceWaitsForItsSecureRoute	NIGHTLY	7.1	alarm/reminder flow
+AvibeTests	DirectPathAppTests	testAnInFrontCreateOfAnotherInstanceComesUpOverTheOpenOne	NIGHTLY	7.1	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testAnInFrontDeliveryLeasesNothingItCannotShow	NIGHTLY	6.4	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnInstanceListedOfflineKeepsOnlyACachedPageThatKeepsItsShell	NIGHTLY	86.6	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnOpenReplacedWhileItsRouteWasPreparedNeverShowsItsBrowser	NIGHTLY	5.4	direct-path behaviour/timing
@@ -892,7 +893,6 @@ AvibeTests	HealthSyncTests	testApprovedHeartExpansionUsesExistingTerminalManifes
 AvibeTests	HealthSyncTests	testAuthenticatedEventRestartsPausedObserversOnlyOnce	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAuthenticationFinishesAStalledRestorationOnlyWhileItIsUnconverged	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAuthenticationWaitsForActiveConsentAndCannotReviveCleanup	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testBackgroundWakeSecureConnectionFailureNeverRaisesNotice	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testBackgroundingOrCancellationStopsTheRetry	NIGHTLY	0.4	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testBeforeTheGrantIsKnownAStampedOutboxIsKept	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testBootstrapRevalidatesAlreadyLoadedIdentityWhileEarlierResumeIsSuspended	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -931,7 +931,6 @@ AvibeTests	HealthSyncTests	testFailedLogoutCleanupCannotRestoreEvenForTheSameAcc
 AvibeTests	HealthSyncTests	testFailedSetupCleanupRetriesAfterRelaunch	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testFirstConnectionOffersOptionalHelpOnlyForACompleteEmptyStepWindow	NIGHTLY	0.6	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testForegroundRestorationPollsDespiteTheManifestAndRetriesAFailedManifest	NIGHTLY	6.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testForegroundSecureConnectionRetriesNeverRaiseNoticeAndStillRetry	NIGHTLY	5.5	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testGrantRetiredDropsTheEntryAndReadsAgain	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthAuthorizationWaitsForTheActualConsentSheetDismissal	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthClaimArgsAreExactlyTheContractsAndTheNameNeverFailsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
@@ -971,6 +970,7 @@ AvibeTests	HealthSyncTests	testPresentedConsentHostDismissesBeforeAuthorizingHea
 AvibeTests	HealthSyncTests	testPreviouslyDeterminedAuthorizationCanConnectWithEmptyReadResults	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testProtectedStartupWaitsForUnlockedAuthoritativeAccountBeforeBindingComparison	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testReadableCorruptStateClearsCapturedCredentialWithoutQuerying	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testRealUploadDelegateFinishesSystemEventsAfterLocalAckWithoutWaitingForNetwork	NIGHTLY	1.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testReconcileAfterAdoptionDiscardsTheLegacyOutboxAndSendsOneFreshWindow	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testReconnectingReplacesADelistedDeviceWithoutRevokingItAtItsOldOrigin	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testRepeatedClaimsUseTheDurableResultWithoutQueryingAgain	NIGHTLY	0.1	Health flow the owner walks in an RC
@@ -978,7 +978,6 @@ AvibeTests	HealthSyncTests	testRestartReconcilesAnApprovedExpansionAfterItsManif
 AvibeTests	HealthSyncTests	testRestoreQueriesAnInterruptedReservationAndWaitsForTheNewPayloadAck	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testRestoreReplaysDurablePayloadWithoutRequeryAndConsumesItsAck	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testResumeDoesNotCleanActiveProvisionalConnect	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testRetiredBackgroundCompletionCannotAcknowledgeAQueuedUpload	NIGHTLY	0.1	The retired background transport cannot acknowledge a durable Health entry.
 AvibeTests	HealthSyncTests	testRevokedSuspendedPausedOrBackgroundContinuationsSendNothingFurther	GATING	6.8	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testRollbackWithAHeldSystemCallbackReturnsFailureAndKeepsCleanupPending	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testSequenceAndOutboxSurviveReopenAndAreExcludedFromBackup	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -1017,7 +1016,6 @@ AvibeTests	HealthSyncTests	testUnknownAccountNeverRestoresAndLaterAccountWithout
 AvibeTests	HealthSyncTests	testUnreadableStorageWithoutCleanupIntentIsRetained	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testUnreturnedConsentDismissalFailsWithoutClaimingUserDeclined	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testUploadsCarryTheirGrantAndOnlyAMatchingAckClearsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testUserInitiatedConnectSecureConnectionFailureRaisesNoticeOnce	NIGHTLY	0.5	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWhileTheReleaseSwitchIsOffAnOfferChangesNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWithoutAUsablePageApprovalNothingIsSentAndNoDeviceStays	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	InstanceSessionCopyTests	testAClientTakesTheSessionOfASignInMadeSinceItWasCopied	NIGHTLY	9.0	voice-capture client takes a later sign-in on its next request (401 retry); functional and visible as a sign-in prompt; the cookie-scope boundary is in the class defaults
@@ -1211,6 +1209,7 @@ AvibeTests	NativeHoldCaptureTests	testAPressThatEndsWhileItsCueWaitsGetsNone	NIG
 AvibeTests	NativeHoldCaptureTests	testAPressThatMovesOrIsNotOnASurfaceIsNotAHold	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAPressWithdrawnWithTheFingerStillDownIsNotATap	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testARefitTapsTheOutputsLayoutAtTheHardwaresRate	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testASecondInterruptionOrOneAfterAudioNeverRestarts	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testASecondPageCannotTakeTheMicrophoneButTheSamePageReplacesItsTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testASurfaceMarkedAtRecognitionStartsItsInputOnlyWithTheCue	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testASurfaceThatPreparesAtTheStartActivatesNothingBeforeIt	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
@@ -1232,18 +1231,31 @@ AvibeTests	NativeHoldCaptureTests	testAWithdrawalSentRightAfterAListIsNotOvertak
 AvibeTests	NativeHoldCaptureTests	testAfterItsFirstAudioATakeCarriesAbout100msAnEvent	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAfterTheCueTheFingersSlidesAreThePages	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAnEngineWhoseConfigurationChangesStartsAgainWhileAnInputRemains	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testAnInterruptionBeforeFirstAudioWithFingerDownRestartsOnceAndRecordsOutcome	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testAnInterruptionBeforeFirstAudioWithFingerUpOrRefusedActivationEndsAsToday	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAnUntakenHoldsAudioIsDroppedHoweverItEnds	NIGHTLY	0.2	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAudioForAPageThatWentAwayEndsTheTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testAudioOfATouchThatIsNotAHoldNeverLeavesMemory	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testBluetoothZerosCountAfter300msWithoutConfigChangeWhileBuiltInZerosNeverCount	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testBluetoothZerosRequireAnsweredInputPortAndClearPortAcrossRestart	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testConfigurationChangeAfterRecognitionAndBeforeVibration	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testGoingToTheBackgroundEndsTheTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testHeadsetConnectingAfterArmUsesArmedChoiceWithoutReArming	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testHeldInputEnforcesUnadoptedBoundAndPreservesUnlimitedAcrossRestart	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testHeldInputGivesSessionBackAfterFailedRestart	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testLeavingTheFrontEndsAPressButNotATakeItsPageHas	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testLockedTakeSendsLiveWithoutVibrationAndRestartsOnceOnInterruption	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testNoPressIsFollowedWithoutThePermissionInTheBackgroundOrUnderAnActionButtonTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testNoTakeStartsWithoutThePermissionOrWhileTheActionButtonRecords	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testNonBluetoothOutputOmitsAllowBluetoothAndTracksRouteChanges	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testOnlyItsOwnWebViewTakesOrRefusesAHold	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnDocumentReachesTheMicrophone	GATING	3.6	class default
 AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnMainFrameNamesSurfacesAndTakesAHold	GATING	4.7	class default
 AvibeTests	NativeHoldCaptureTests	testOtherAudioOrABluetoothRoutePreparesNothingAtTouchDown	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testPrepareSetsTheSessionUpWithoutStartingAnything	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testRecognisedComesAtThresholdAndVibrationWaitsForAudio	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testRecognisedComesAtThresholdWhileEarlyStartHasNotAnswered	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testReleaseAndAdoptionWhileInterruptionRestartIsInFlight	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testStartingAtTouchDownDropsATapsAudioAndKeepsAHolds	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testSurfacesBelongToTheWebViewThatNamedThem	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTakeIdentifiersAreShortAndPlain	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
@@ -1251,8 +1263,6 @@ AvibeTests	NativeHoldCaptureTests	testTapsAreCountedByDurationToJudgeTheThreshol
 AvibeTests	NativeHoldCaptureTests	testTapsOfUnknownLengthAreCountedApartAndOldPagesStillReadTheCounts	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheBoundHoldsWhileTheMainThreadIsStalled	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheConverterTurnsTheInputInto16kHzMonoInt16AndLosesNone	NIGHTLY	0.1	cut to reach the 10 minute gate: class default
-AvibeTests	NativeHoldCaptureTests	testTheCueComesAtRecognitionWhateverTheMicrophoneIsDoing	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
-AvibeTests	NativeHoldCaptureTests	testTheCueComesAtRecognitionWhileAStartBeforeItHasNotAnswered	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheEventCarriesTheTakeAndItsAudioAsBase64	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheFirstAudioGoesAtOnceWhenThePageTookTheHoldBeforeIt	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheHoldThresholdIsTheOneThePageNames	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
@@ -1268,6 +1278,8 @@ AvibeTests	NativeHoldCaptureTests	testTheSwitchForStartingAtRecognitionIsOffAndF
 AvibeTests	NativeHoldCaptureTests	testTheSystemEndingTheInputEndsTheTakeWithItsReason	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheTapCountsKeepOpenAndWouldOpenAndAHoldCarriesThem	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testTheWaitForTouchesEndsOnAnIdleMainThreadAndCanBeCancelled	NIGHTLY	0.3	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testTraceCarriesTimingHapticsAllowanceAndPostCuePeakDbfs	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
+AvibeTests	NativeHoldCaptureTests	testVibrationAndLiveWaitForFirstRealAudioAndFireOnce	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativePushCoordinatorTests	testAPNsCallbackDuringLogoutCreateReconciliationKeepsTheNewestTuple	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testAPersistedBulkRevokeIsRetriedWithItsStagedReason	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testARevokeStagedBeforeReasonsIsSentAsUnspecified	GATING	0.0	class default

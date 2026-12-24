@@ -2139,6 +2139,82 @@ describe('desktop mini v2 interaction contract', () => {
     });
   });
 
+  it('holds Pet quick replies for ~530 ms when a visible message revision rises (both N->N and 0->N buttons)', async () => {
+    reviseLatest = true;
+    // 1. N -> N buttons on rev 1 -> rev 2.
+    const rev1 = message('q_hold', 'S', {
+      text: 'Version 1 question',
+      revision: 1,
+      content: { quick_replies: ['Confirm', 'Cancel'] },
+    });
+    const rev2 = message('q_hold', 'S', {
+      text: 'Version 2 revised question',
+      revision: 2,
+      revised_at: '2026-12-23T04:42:00Z',
+      content: { quick_replies: ['Confirm', 'Cancel'] },
+    });
+    tails.S = [message('u1', 'S', { author: 'user', type: 'user' }), rev1];
+    mainSession('S');
+    const view1 = render(<PetPage />);
+    await showDetail();
+    const confirmBtn = (await screen.findByRole('button', { name: 'Confirm' })) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await emit((h) => h.onMessageUpdated?.(rev2));
+      await waitFor(() =>
+        expect(view1.container.querySelector('[data-quick-replies-held]')).not.toBeNull(),
+      );
+      const btnDuring = view1.container.querySelector('[data-quick-replies] button') as HTMLButtonElement;
+      expect(btnDuring.disabled).toBe(true);
+      fireEvent.click(btnDuring);
+      expect(api.sendSessionMessage).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(560);
+      });
+      expect(view1.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      expect(btnDuring.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      view1.unmount();
+    }
+
+    // 2. 0 -> N buttons appearing on rev 1 -> rev 2.
+    const noBtnRev1 = message('q_hold_0n', 'S', {
+      text: 'Version 1 without buttons',
+      revision: 1,
+      content: {},
+    });
+    const withBtnRev2 = message('q_hold_0n', 'S', {
+      text: 'Version 2 with new buttons',
+      revision: 2,
+      revised_at: '2026-12-23T04:43:00Z',
+      content: { quick_replies: ['Approve'] },
+    });
+    tails.S = [message('u2', 'S', { author: 'user', type: 'user' }), noBtnRev1];
+    mainSession('S');
+    const view2 = render(<PetPage />);
+    await showDetail();
+    expect(view2.container.querySelector('[data-quick-replies]')).toBeNull();
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await emit((h) => h.onMessageUpdated?.(withBtnRev2));
+      await waitFor(() =>
+        expect(view2.container.querySelector('[data-quick-replies-held]')).not.toBeNull(),
+      );
+      act(() => {
+        vi.advanceTimersByTime(560);
+      });
+      expect(view2.container.querySelector('[data-quick-replies-held]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      view2.unmount();
+    }
+  });
+
   it('sends metadata.held_revision on Pet typed and dictated submits when revise_latest is on, and exact today bodies when off', async () => {
     const rev1 = message('m_pet_bot', 'S', {
       text: 'Version 1',
@@ -2543,6 +2619,56 @@ describe('desktop mini v2 interaction contract', () => {
     await emit((h) => h.onRunsUpdated?.({}));
     await waitFor(() => expect(pose()).toBe('team'));
     expect(screen.queryByLabelText('pet.stop.stop')).toBeNull();
+  });
+
+  it('refreshes the Pet tail in place when revise_latest flips off -> on without extra reads on mount or turn-off', async () => {
+    reviseLatest = false;
+    tails.S = [
+      message('u1', 'S', { author: 'user', type: 'user', text: 'hi' }),
+      message('a1', 'S', { text: 'Initial v1' }),
+    ];
+    mainSession('S');
+    const view = render(<PetPage />);
+    await showDetail();
+    expect((await screen.findAllByText('Initial v1')).length).toBeGreaterThan(0);
+    const tailCallsAfterMount = api.listSessionMessages.mock.calls.length;
+
+    // Server now serves revision metadata on a1 when revise_latest turns ON.
+    tails.S = [
+      message('u1', 'S', { author: 'user', type: 'user', text: 'hi' }),
+      message('a1', 'S', {
+        text: 'Revised v2',
+        revision: 2,
+        revised_at: '2026-12-23T04:15:00Z',
+        content: { text: 'Revised v2', quick_replies: ['Go'] },
+      }),
+    ];
+    reviseLatest = true;
+    view.rerender(<PetPage />);
+
+    expect((await screen.findAllByText('Revised v2')).length).toBeGreaterThan(0);
+    expect(api.listSessionMessages.mock.calls.length).toBe(tailCallsAfterMount + 1);
+
+    // Clicking the refreshed quick reply (once #6154's ~530 ms revision-rise safety hold releases)
+    // carries held_revision for the newly adopted revision.
+    const goButton = (await screen.findByRole('button', { name: 'Go' })) as HTMLButtonElement;
+    await waitFor(() => expect(goButton.disabled).toBe(false));
+    await userEvent.click(goButton);
+    expect(api.sendSessionMessage).toHaveBeenCalledWith('S', {
+      text: 'Go',
+      metadata: {
+        quick_reply_for: 'a1',
+        held_revision: { message_id: 'a1', revision: 2 },
+        input_surface: 'mini',
+      },
+    });
+
+    // Turning back OFF does not issue an extra tail read.
+    const callsBeforeOff = api.listSessionMessages.mock.calls.length;
+    reviseLatest = false;
+    view.rerender(<PetPage />);
+    await Promise.resolve();
+    expect(api.listSessionMessages.mock.calls.length).toBe(callsBeforeOff);
   });
 
 

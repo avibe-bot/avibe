@@ -41,7 +41,9 @@ from config.json_time import (
     utc_now_iso as _utc_now_iso,
 )
 from config.platform_registry import PLATFORM_REGISTRY
+from storage import task_clock
 from storage.agent_session_rows import (
+    require_runnable_session,
     INBOX_SESSION_VISIBILITIES,
     reserve_write_lock,
     session_openable_in_chat,
@@ -76,7 +78,7 @@ from storage.models import (
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 from core.read_attribution import count_logical, track_read_op
-from core.watch_protocol import NO_EVENT_EXIT_CODE
+from core.watch_protocol import DONE_EXIT_CODE, NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
     DEFINITION_AGENT_BINDING_REVISION_KEY,
     SESSION_SETTINGS_SNAPSHOT_KEY,
@@ -1699,7 +1701,7 @@ def definition_lifecycle_detail(
     # it had nothing worth an Agent turn. Reading it as an ending that "went wrong"
     # made a quiet watch — the whole point of the code — look broken in
     # ``vibe watch show/list`` and in the Harness UI.
-    if last_exit_code not in (None, 0, NO_EVENT_EXIT_CODE):
+    if last_exit_code not in (None, 0, NO_EVENT_EXIT_CODE, DONE_EXIT_CODE):
         return "error"
     # Scheduled tasks never write an exit code, so the code alone would report
     # every failed one as a normal ending; ``last_error`` is where their failure
@@ -2070,6 +2072,8 @@ def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> boo
         "count": history["count"] + 1, "samples": samples,
         "first_due_at": samples[0]["due_at"], "last_due_at": tick["due_at"],
     }
+    if due_at:
+        task_clock.record_fire(conn, definition, values["definition_id"], tick["due_at"], metadata, blocked=True)
     conn.execute(update(agent_runs).where(r.id == blocker.id).values(metadata_json=_json_dumps(metadata)))
     return True
 
@@ -2813,6 +2817,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         definition_id = str(values.get("definition_id") or "").strip()
         if not definition_id:
             raise ValueError("definition id is required")
+        cron_due = None
         with run_update_event_transaction(self.engine) as conn:
             # Cron callbacks carry no one-shot identity. Recheck the current
             # definition below only after obtaining the writer, as before.
@@ -2918,6 +2923,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 # cannot claim that this enqueue owned the lifecycle transition.
                 metadata.pop(TASK_SCHEDULE_CONSUMED_METADATA_KEY, None)
                 metadata.pop("held_for_restart", None)
+                metadata.pop(task_clock.CLOCK_KEY, None)
+                metadata.pop(task_clock.SKIP_KEY, None)
                 if values.get("source_kind") == "scheduler" and (payload.get("metadata") or {}).get("held_for_restart") is True:
                     metadata["held_for_restart"] = True
                 # A run is an immutable record of one execution, so WHAT it executed
@@ -2932,16 +2939,17 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     metadata[COMMAND_SNAPSHOT_METADATA_KEY] = snapshot
                 else:
                     metadata.pop(COMMAND_SNAPSHOT_METADATA_KEY, None)
+                if (cron_due_at and suppress_scheduler_successor and values["source_kind"] == "scheduler"
+                        and values["run_type"] == definition["definition_type"] == "scheduled"
+                        and definition["schedule_type"] == "cron"):
+                    cron_due = _cron_tick_time(cron_due_at, values["created_at"])
                 if (suppress_scheduler_successor and values["source_kind"] == "scheduler"
                         and values["run_type"] == definition["definition_type"] == "scheduled"
                         and definition["schedule_type"] == "cron" and snapshot is None):
-                    from storage.state_switches import quota_auto_continue_enabled
-
-                    if quota_auto_continue_enabled(conn):
-                        metadata.pop("quota_skipped_ticks", None)
-                        # This extends, rather than replaces, the scheduler guard below.
-                        if _skip_unstarted_cron(conn, definition, values, cron_due_at):
-                            return None
+                    metadata.pop("quota_skipped_ticks", None)
+                    # This extends, rather than replaces, the scheduler guard below.
+                    if _skip_unstarted_cron(conn, definition, values, cron_due_at):
+                        return None
                 run_prompt = definition["prompt"] or message
                 session_policy = definition["session_policy"]
                 values.update(
@@ -3017,7 +3025,12 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                             == expected_job_id
                         )
                     )
-                if conn.execute(unstarted_stmt.limit(1)).scalar_one_or_none() is not None:
+                blocker = conn.execute(unstarted_stmt.limit(1)).scalar_one_or_none()
+                if blocker is not None:
+                    if cron_due:
+                        task_clock.cover_blocker(
+                            conn, definition, definition_id, cron_due, blocker, command=snapshot is not None,
+                        )
                     return None
             schedule_consumed = bool(
                 definition is not None
@@ -3102,6 +3115,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         if notice_metadata.get(OWED_FAILURE_NOTICE_KEY):
                             notice_metadata[OWED_FAILURE_NOTICE_KEY]["schedule_missed"] = True
                             values["metadata_json"] = _json_dumps(notice_metadata)
+            if cron_due and task_clock.record_fire(conn, definition, definition_id, cron_due, metadata):
+                values["metadata_json"] = _json_dumps(metadata)
             enqueue_run_in_connection(conn, values)
         return {
             "agent_name": values["agent_name"],
@@ -4669,6 +4684,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if session_key is not None:
             values["legacy_session_key"] = session_key
         if session_id is not None:
+            require_runnable_session(session_id)
             values["session_id"] = session_id
         if result_text is not None:
             values["result_text"] = result_text
@@ -5907,6 +5923,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             if session_key is not None:
                 identity["legacy_session_key"] = session_key
             if session_id is not None:
+                require_runnable_session(session_id)
                 identity["session_id"] = session_id
             if identity:
                 conn.execute(
@@ -7405,6 +7422,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 )
                 retry_is_healthy = bool(row.get("enabled")) and exit_code in retry_codes
                 successful_exit_codes = {0, NO_EVENT_EXIT_CODE}
+                if row.get("mode") == "forever" and row.get("retired_at") and not row.get("enabled"):
+                    successful_exit_codes.add(DONE_EXIT_CODE)
                 waiter_failed = bool(
                     (
                         exit_code is not None
@@ -7616,21 +7635,18 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             and isinstance(wait := metadata.get("quota_wait"), dict) and isinstance(wait.get("leader"), str)
         ]
         if waits:
-            from storage.state_switches import quota_auto_continue_enabled
-
-            if quota_auto_continue_enabled(conn):
-                c = message_deliveries.c
-                try:
-                    held = set(conn.execute(select(c.session_id, c.id).where(
-                        c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
-                        c.dedupe_key == "quota:" + c.session_id,
-                    )))
-                except Exception:
-                    logger.warning("Quota wait view unavailable for Runs")
-                    held = set()
-                for run, leader in waits:
-                    if (run["session_id"], leader) in held:
-                        run["wait_state"] = "waiting_for_quota"
+            c = message_deliveries.c
+            try:
+                held = set(conn.execute(select(c.session_id, c.id).where(
+                    c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
+                    c.dedupe_key == "quota:" + c.session_id,
+                )))
+            except Exception:
+                logger.warning("Quota wait view unavailable for Runs")
+                held = set()
+            for run, leader in waits:
+                if (run["session_id"], leader) in held:
+                    run["wait_state"] = "waiting_for_quota"
         session_sites = [site for site in _RUN_PROJECTIONS if site.source == "session"]
         definition_sites = [site for site in _RUN_PROJECTIONS if site.source == "definition"]
         try:

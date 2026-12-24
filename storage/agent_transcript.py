@@ -697,10 +697,16 @@ class SQLiteTranscriptStore:
                     return {"ok": True, "changed": False, "message": existing}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
-            from storage import message_revisions, person_stop
+            from storage import message_revisions, person_stop, quota_continuations, quota_episode
 
-            # Cleanup follows the reset, not the switch: a previously recorded
-            # pointer must not leak across this cut if the switch is re-enabled.
+            # A reset must not admit a prompt about the discarded conversation.
+            wait = quota_continuations.pending(conn, session_id)
+            if wait and (wait["state"] != "queued" or not delivery_store.retire_not_written(
+                conn, session_id, wait["id"], reason="conversation_reset",
+            )):
+                return {"ok": False, "code": "session_reset_busy"}
+            quota_episode.clear(conn, session_id)
+            # A pending Stop pointer must not leak across a reset.
             person_stop.clear(conn, session_id)
             message_revisions.clear_head(conn, session_id)
             payload = compaction_payload(
@@ -730,7 +736,12 @@ class SQLiteTranscriptStore:
         """A non-context audit row (C-9 ``ModelAttempt`` or C-10 ``ForkTurn``); its id. Never loaded as context."""
         if kind not in _AUDIT_EVENT_TYPE:
             raise ValueError(f"not an audit kind: {kind!r}")
-        data = _canonical(dict(payload), f"{kind} audit")
+        audit = dict(payload)
+        if kind == "fork_turn":
+            # The loop keeps the side conversation in memory. Recovery and
+            # diagnostics need only the outcome, cache and checkpoint facts.
+            audit.pop("messages", None)
+        data = _canonical(audit, f"{kind} audit")
 
         def work(conn: Connection) -> str:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)

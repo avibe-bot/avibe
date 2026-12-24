@@ -316,13 +316,12 @@ def _project_for_context(
 ) -> dict[str, Any]:
     """Return the Project fields and capabilities safe for this caller."""
 
+    effective_role = project_access_service.get_effective_project_role(conn, context, str(project.get("id") or ""))
+    return _with_role(project, effective_role)
+
+
+def _with_role(project: Mapping[str, Any], effective_role: str | None) -> dict[str, Any]:
     payload = dict(project)
-    project_id = str(project.get("id") or "")
-    effective_role = project_access_service.get_effective_project_role(
-        conn,
-        context,
-        project_id,
-    )
     payload["capabilities"] = {
         "can_chat": project_access_service.role_allows(effective_role, "editor"),
         "has_folder": bool(payload.get("folder_path")),
@@ -394,6 +393,10 @@ def list_projects(
     if navigation_order:
         positions = {project_id: index for index, project_id in enumerate(_saved_project_order(conn))}
         out.sort(key=lambda project: positions.get(project["id"], len(positions)))
+    if not include_archived:
+        roles = project_access_service.active_project_roles(conn, context, [project["id"] for project in out])
+        return [_with_role(project, roles[project["id"]]) for project in out
+                if project_access_service.role_allows(roles[project["id"]], "viewer")]
     return [
         _project_for_context(conn, context, project)
         for project in project_access_service.filter_accessible_projects(conn, context, out)

@@ -71,6 +71,7 @@ import {
   DEFINITION_STATUS_FILTERS,
   definitionActiveCount,
   definitionChipLabel,
+  definitionEndedByWaiter,
   definitionExitCodeTone,
   definitionHealth,
   definitionFailureSummaryKey,
@@ -167,6 +168,8 @@ const DEFINITION_STATUS_OPTIONS = DEFINITION_STATUS_FILTERS.map((value) => ({
 type RunTypeFilter = string;
 
 const PAGE_LIMIT = 30;
+const SSE_REFRESH_DEBOUNCE_MS = 250;
+const SSE_REFRESH_MAX_WAIT_MS = 1_000;
 const EMPTY_DEFINITION_COUNTS: HarnessDefinitionCounts = {
   total: 0,
   running: 0,
@@ -361,12 +364,30 @@ export const HarnessPage: React.FC = () => {
     );
   }, [setSearchParams]);
 
-  const refresh = useCallback(async () => {
+  const sseRefreshTimerRef = useRef<number | null>(null);
+  const sseRefreshMaxTimerRef = useRef<number | null>(null);
+
+  const clearScheduledSseRefresh = useCallback(() => {
+    if (sseRefreshTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = null;
+    }
+    if (sseRefreshMaxTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshMaxTimerRef.current);
+      sseRefreshMaxTimerRef.current = null;
+    }
+  }, []);
+
+  const refresh = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    clearScheduledSseRefresh();
     const seq = refreshSeq.current + 1;
     refreshSeq.current = seq;
     const isCurrent = () => refreshSeq.current === seq;
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const query = debouncedSearch || undefined;
     try {
       const result = await api.getHarnessBootstrap({
@@ -381,6 +402,7 @@ export const HarnessPage: React.FC = () => {
         limit: PAGE_LIMIT,
       });
       if (!isCurrent()) return;
+      setError(null);
       setTaskCounts(result.counts.tasks);
       setWatchCounts(result.counts.watches);
       setRunCounts(result.counts.runs);
@@ -409,6 +431,7 @@ export const HarnessPage: React.FC = () => {
     }
   }, [
     api,
+    clearScheduledSseRefresh,
     tab,
     debouncedSearch,
     statusFilter,
@@ -419,6 +442,7 @@ export const HarnessPage: React.FC = () => {
     watchesPage,
     runsPage,
   ]);
+  const refreshRef = useLatestRef(refresh);
 
   useEffect(() => {
     refresh();
@@ -434,6 +458,7 @@ export const HarnessPage: React.FC = () => {
       // Harness data remains usable when the optional Agent metadata lookup fails.
     }
   }, [api]);
+  const refreshAgentsRef = useLatestRef(refreshAgents);
 
   useEffect(() => {
     void refreshAgents();
@@ -442,20 +467,41 @@ export const HarnessPage: React.FC = () => {
     };
   }, [refreshAgents]);
 
+  const scheduleSseRefresh = useCallback(() => {
+    if (sseRefreshTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshTimerRef.current);
+    }
+    const flush = () => {
+      clearScheduledSseRefresh();
+      void refreshRef.current({ silent: true });
+      void refreshAgentsRef.current();
+    };
+    sseRefreshTimerRef.current = window.setTimeout(flush, SSE_REFRESH_DEBOUNCE_MS);
+    if (sseRefreshMaxTimerRef.current === null) {
+      sseRefreshMaxTimerRef.current = window.setTimeout(flush, SSE_REFRESH_MAX_WAIT_MS);
+    }
+  }, [clearScheduledSseRefresh, refreshAgentsRef, refreshRef]);
+
   useEffect(() => {
-    return api.connectWorkbenchEvents({
-      // A definition row changed somewhere else -- another surface, the CLI, or
-      // the scheduler retiring a schedule. The list this page shows IS that row,
-      // so it refetches; the Agent catalog is unaffected by a definition edit.
-      onDefinitionsUpdated: () => {
-        void refresh();
+    const disconnect = api.connectWorkbenchEvents({
+      // Refresh the Agent catalog on reconnect or Bot changes.
+      onConnected: () => {
+        void refreshAgentsRef.current();
       },
-      onRunsUpdated: () => {
-        void refresh();
-        void refreshAgents();
+      onBotsChanged: () => {
+        void refreshAgentsRef.current();
       },
+      // A definition or run row changed somewhere else -- coalesce bursts into
+      // one silent bootstrap refetch and one Agent catalog refresh without
+      // flickering the loading indicator or polling per frame.
+      onDefinitionsUpdated: scheduleSseRefresh,
+      onRunsUpdated: scheduleSseRefresh,
     });
-  }, [api, refresh, refreshAgents]);
+    return () => {
+      disconnect();
+      clearScheduledSseRefresh();
+    };
+  }, [api, clearScheduledSseRefresh, refreshAgentsRef, scheduleSseRefresh]);
 
   const markPending = useCallback((id: string, value: boolean) => {
     setPendingMutation((prev) => {
@@ -466,7 +512,6 @@ export const HarnessPage: React.FC = () => {
     });
   }, []);
 
-  const refreshRef = useLatestRef(refresh);
   const statusFilterRef = useLatestRef(statusFilter);
   const tasksCountRef = useLatestRef(tasks.length);
   const tasksPageRef = useLatestRef(tasksPage);
@@ -1673,6 +1718,7 @@ export const WatchDetail: React.FC<WatchDetailProps> = memo(function WatchDetail
   const { t } = useTranslation();
   const cmd = formatCommandLine(watch.shell_command, watch.command) || '—';
   const title = definitionRowTitle(watch, t('harness.kind.watch'));
+  const endedByWaiter = definitionEndedByWaiter(watch);
   const showRuntime =
     watch.process_alive === true || (watch.process_alive === false && waiterExpectedAlive(watch));
   return (
@@ -1741,6 +1787,16 @@ export const WatchDetail: React.FC<WatchDetailProps> = memo(function WatchDetail
             <span className="ml-2 font-mono text-[10px] text-muted">
               pid {watch.runtime.pid}
               {watch.runtime.started_at && ` · ${formatLocalDateTime(watch.runtime.started_at)}`}
+            </span>
+          )}
+        </DetailField>
+      )}
+      {endedByWaiter && (
+        <DetailField label={t('harness.detail.finished')}>
+          <span className="text-[12px] text-foreground">{t('harness.detail.endedByWaiter')}</span>
+          {watch.retired_at && (
+            <span className="ml-2 font-mono text-[10px] text-muted">
+              {formatLocalDateTime(watch.retired_at)}
             </span>
           )}
         </DetailField>

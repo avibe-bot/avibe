@@ -349,18 +349,24 @@ struct Registry {
 type CleanupResult = Result<(), String>;
 type CleanupCompletion = Shared<BoxFuture<'static, CleanupResult>>;
 
-/// One detached result owner per physical object. Callers only join it: dropping
-/// a waiter cannot abandon the cache while native cleanup is still running.
+/// One detached result owner per physical object. Concurrent callers join an
+/// in-flight run and success is terminal; a failure is NOT cached forever, so
+/// a later settle or close can verify whether the view and its directory are
+/// now gone instead of wedging the app until restart.
 #[derive(Default)]
 struct Cleanup {
-    result: tokio::sync::Mutex<Option<CleanupResult>>,
-    completion: OnceLock<CleanupCompletion>,
+    state: Mutex<CleanupState>,
+}
+#[derive(Default)]
+enum CleanupState {
+    #[default]
+    Idle,
+    Running(CleanupCompletion),
+    Succeeded,
 }
 impl Cleanup {
     fn succeeded(&self) -> bool {
-        self.result
-            .try_lock()
-            .is_ok_and(|result| matches!(*result, Some(Ok(()))))
+        matches!(*self.state.lock().expect("cleanup"), CleanupState::Succeeded)
     }
 
     fn start(
@@ -368,25 +374,60 @@ impl Cleanup {
         work: impl std::future::Future<Output = CleanupResult> + Send + 'static,
         settled: impl FnOnce(&CleanupResult) + Send + 'static,
     ) -> CleanupCompletion {
-        self.completion
-            .get_or_init(|| {
-                let cache = self.clone();
-                let task = tauri::async_runtime::spawn(async move {
-                    let mut cached = cache.result.lock().await;
-                    let result = work.await;
-                    *cached = Some(result.clone());
-                    // Publish before reclamation, so registration racing with
-                    // success cannot reinsert an already reclaimed object.
-                    drop(cached);
-                    settled(&result);
-                    result
-                });
-                async move { task.await.map_err(|error| error.to_string()).and_then(|result| result) }
-                    .boxed()
-                    .shared()
-            })
-            .clone()
+        let mut state = self.state.lock().expect("cleanup");
+        match &*state {
+            CleanupState::Succeeded => return futures_util::future::ready(Ok(())).boxed().shared(),
+            CleanupState::Running(completion) => return completion.clone(),
+            CleanupState::Idle => {}
+        }
+        let cache = self.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let result = work.await;
+            {
+                let mut state = cache.state.lock().expect("cleanup");
+                *state = if result.is_ok() {
+                    CleanupState::Succeeded
+                } else {
+                    CleanupState::Idle
+                };
+            }
+            settled(&result);
+            result
+        });
+        let completion = async move { task.await.map_err(|error| error.to_string()).and_then(|result| result) }
+            .boxed()
+            .shared();
+        *state = CleanupState::Running(completion.clone());
+        completion
     }
+}
+
+fn retire_window_step<V, W>(
+    observed: &AtomicBool,
+    directory: &Mutex<Option<tempfile::TempDir>>,
+    remove_timeout: std::time::Duration,
+    find_webview: impl Fn() -> Option<V>,
+    find_window: impl Fn() -> Option<W>,
+    retire_webview: impl FnOnce(V) -> Result<(), String>,
+    destroy_window: impl FnOnce(W) -> Result<(), String>,
+) -> Result<(), String> {
+    let step = if let Some(view) = find_webview() {
+        observed.store(true, Ordering::SeqCst);
+        let physical = find_window();
+        let erased = retire_webview(view);
+        let destroyed = physical.or_else(&find_window).map_or(Ok(()), destroy_window);
+        erased.and(destroyed)
+    } else if !observed.load(Ordering::SeqCst) {
+        return Err("app_window_retirement_unobserved".to_owned());
+    } else {
+        find_window().map_or(Ok(()), destroy_window)
+    };
+    let removed = if find_webview().is_none() && find_window().is_none() {
+        crate::instance_store::remove_store_directory_within(&mut directory.lock().expect("directory"), remove_timeout)
+    } else {
+        Err("app_window_still_registered".to_owned())
+    };
+    step.and(removed)
 }
 
 /// Shared discovery, independent of the live label index. Snapshots retain the
@@ -482,6 +523,8 @@ struct AppWindow {
     snapshot: Mutex<Snapshot>,
     directory: Mutex<Option<tempfile::TempDir>>,
     retired: AtomicBool,
+    /// True once retirement has observed and acted on this window's WebView.
+    observed: AtomicBool,
     /// A close or quit is asking this window's page; one question at a time.
     asking: AtomicBool,
     cleanup: Arc<Cleanup>,
@@ -1112,7 +1155,11 @@ async fn launch_owned(
         base
     };
     let directory = if source.runtime.disposable {
-        let Ok(root) = app.path().app_local_data_dir().map(|path| path.join("instance-stores")) else {
+        let Ok(root) = app
+            .path()
+            .app_local_data_dir()
+            .map(|path| path.join(crate::instance_store::INSTANCE_STORES_DIR))
+        else {
             return Status::Fallback;
         };
         if std::fs::create_dir_all(&root).is_err() {
@@ -1136,6 +1183,7 @@ async fn launch_owned(
         snapshot: Mutex::new(snapshot.clone()),
         directory: Mutex::new(directory),
         retired: AtomicBool::new(false),
+        observed: AtomicBool::new(false),
         asking: AtomicBool::new(false),
         cleanup: Arc::new(Cleanup::default()),
     });
@@ -1458,20 +1506,26 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
     entry.cleanup.start(
         async move {
             tokio::task::spawn_blocking(move || {
-                let window = app_owned
-                    .get_webview_window(&label_owned)
-                    .ok_or("app_window_retirement_unobserved")?;
-                if !owned.document.owns(window.as_ref()) {
-                    return Err("app_window_retirement_stale".to_owned());
-                }
-                let _ = window.hide();
-                let erased = if owned.runtime.disposable {
-                    crate::instance_store::retire(window.as_ref())
-                } else {
-                    crate::instance_store::destroy_completed(window.as_ref())
-                };
-                let destroyed = crate::instance_store::destroy_window_completed(&window);
-                erased.and(destroyed)
+                retire_window_step(
+                    &owned.observed,
+                    &owned.directory,
+                    crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,
+                    || {
+                        app_owned
+                            .get_webview_window(&label_owned)
+                            .filter(|window| owned.document.owns(window.as_ref()))
+                    },
+                    || app_owned.get_window(&label_owned),
+                    |window| {
+                        let _ = window.hide();
+                        if owned.runtime.disposable {
+                            crate::instance_store::retire(window.as_ref())
+                        } else {
+                            crate::instance_store::destroy_completed(window.as_ref())
+                        }
+                    },
+                    |window| crate::instance_store::destroy_window_completed(&window),
+                )
             })
             .await
             .map_err(|error| error.to_string())
@@ -1479,7 +1533,6 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
         },
         move |result| {
             if result.is_ok() {
-                cleanup_entry.directory.lock().expect("directory").take();
                 let reg = registry(&cleanup_app);
                 let mut reg = reg.0.lock().expect("app windows");
                 if remove_owned(&mut reg.windows, &cleanup_label, &cleanup_entry) {
@@ -1668,8 +1721,9 @@ pub(crate) async fn settle_retired(app: &AppHandle) -> Result<(), String> {
     }
     failure.map_or(Ok(()), Err)
 }
-/// Replacement waits for all of the parent's stores. Failed native completion
-/// stays owned and fails the replacement; no timer or automatic retry erases it.
+/// Replacement waits for all of the parent's stores. A failed native
+/// completion stays owned and fails the replacement, while a later settle or
+/// close retries and clears it once the view and its directory are both gone.
 pub(crate) async fn close_runtime_completed(app: &AppHandle, parent: &str, physical: u64) -> Result<(), String> {
     let entries = {
         let reg = registry(app);
@@ -1961,15 +2015,28 @@ mod tests {
             release_tx.send(()).unwrap();
             assert_eq!(first.await, result);
             assert_eq!(second.await, result);
-            // Future settlers see a failed result, even after the live label
-            // index is gone. Success has no residual discovery/debt.
+            // Future settlers do not repeat a settled success; a failure stays
+            // in discovery so a later settle retries rather than wedging forever.
             assert_eq!(records.lock().unwrap().snapshot().len(), usize::from(result.is_err()));
-            assert_eq!(
-                begin_synthetic(&records, "same-label", &entry, async { panic!("cleanup retried") }).await,
-                result
-            );
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert_eq!(records.lock().unwrap().snapshot().len(), usize::from(result.is_err()));
+            if result.is_ok() {
+                assert_eq!(
+                    begin_synthetic(&records, "same-label", &entry, async { panic!("cleanup retried") }).await,
+                    Ok(())
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            } else {
+                let retried = calls.clone();
+                assert_eq!(
+                    begin_synthetic(&records, "same-label", &entry, async move {
+                        retried.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await,
+                    Ok(())
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert!(records.lock().unwrap().snapshot().is_empty());
+            }
         }
     }
 
@@ -1993,10 +2060,8 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(successor.await, Err("preserved failure".into()));
         assert_eq!(records.lock().unwrap().snapshot().len(), 1);
-        assert_eq!(
-            entry.cleanup.result.lock().await.as_ref().unwrap(),
-            &Err("preserved failure".into())
-        );
+        assert!(!entry.cleanup.succeeded());
+        assert!(matches!(*entry.cleanup.state.lock().unwrap(), CleanupState::Idle));
     }
 
     #[tokio::test]
@@ -2040,22 +2105,291 @@ mod tests {
         })
         .await;
         assert!(records.lock().unwrap().snapshot().is_empty());
-        assert!(entry.cleanup.completion.get().is_none());
+        assert!(matches!(*entry.cleanup.state.lock().unwrap(), CleanupState::Idle));
+        let observed = Arc::new(AtomicBool::new(false));
+        let directory = Arc::new(Mutex::new(None));
+        let run_step = |obs: &Arc<AtomicBool>, dir: &Arc<Mutex<Option<tempfile::TempDir>>>| {
+            let obs = obs.clone();
+            let dir = dir.clone();
+            async move {
+                retire_window_step(
+                    &obs,
+                    &dir,
+                    std::time::Duration::ZERO,
+                    || Option::<()>::None,
+                    || Option::<()>::None,
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )
+            }
+        };
         settle_close(&entry.retired, &asking, async { true }, || async {
-            let result = begin_synthetic(&records, "closed", &entry, async {
-                Err("app_window_retirement_unobserved".into())
-            })
-            .await;
+            let result = begin_synthetic(&records, "closed", &entry, run_step(&observed, &directory)).await;
             assert_eq!(result, Err("app_window_retirement_unobserved".into()));
         })
         .await;
-        // Destroyed / physical-only absence does not fabricate a successful
-        // store cleanup, and another observer joins the original failure.
+        // Destroyed / physical-only absence before retirement ever observed the
+        // window keeps failing closed on later retries too.
         assert_eq!(records.lock().unwrap().snapshot().len(), 1);
         assert_eq!(
-            begin_synthetic(&records, "closed", &entry, async { Ok(()) }).await,
+            begin_synthetic(&records, "closed", &entry, run_step(&observed, &directory)).await,
             Err("app_window_retirement_unobserved".into())
         );
+        assert_eq!(records.lock().unwrap().snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn closed_window_settles_on_retry_only_when_view_and_directory_are_both_gone() {
+        // 1. Erasure times out on Attempt 1 while the window is destroyed and
+        // its directory removed; Attempt 2 settles and clears retired_work.
+        let records = Arc::new(Mutex::new(RetiredWork::default()));
+        let entry = Arc::new(SyntheticWindow::default());
+        let observed = Arc::new(AtomicBool::new(false));
+        let present = Arc::new(AtomicBool::new(true));
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let directory = Arc::new(Mutex::new(Some(dir)));
+
+        let first = {
+            let observed = observed.clone();
+            let present = present.clone();
+            let directory = directory.clone();
+            begin_synthetic(&records, "show-1", &entry, async move {
+                retire_window_step(
+                    &observed,
+                    &directory,
+                    std::time::Duration::ZERO,
+                    || present.load(Ordering::SeqCst).then_some(()),
+                    || present.load(Ordering::SeqCst).then_some(()),
+                    |()| Err("instance store erasure timed out".into()),
+                    |()| {
+                        present.store(false, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+            })
+            .await
+        };
+        assert_eq!(first, Err("instance store erasure timed out".into()));
+        assert!(!dir_path.exists());
+        assert_eq!(records.lock().unwrap().snapshot().len(), 1);
+
+        let second = {
+            let observed = observed.clone();
+            let present = present.clone();
+            let directory = directory.clone();
+            begin_synthetic(&records, "show-1", &entry, async move {
+                retire_window_step(
+                    &observed,
+                    &directory,
+                    std::time::Duration::ZERO,
+                    || present.load(Ordering::SeqCst).then_some(()),
+                    || present.load(Ordering::SeqCst).then_some(()),
+                    |()| panic!("webview is already gone"),
+                    |()| panic!("window is already gone"),
+                )
+            })
+            .await
+        };
+        assert_eq!(second, Ok(()));
+        assert!(records.lock().unwrap().snapshot().is_empty());
+
+        // 2. While the WebView is still registered, retries keep failing closed
+        // and never drop or delete the directory.
+        let live_records = Arc::new(Mutex::new(RetiredWork::default()));
+        let live_entry = Arc::new(SyntheticWindow::default());
+        let live_observed = Arc::new(AtomicBool::new(false));
+        let live_dir = tempfile::tempdir().unwrap();
+        let live_path = live_dir.path().to_path_buf();
+        let live_directory = Arc::new(Mutex::new(Some(live_dir)));
+        for _ in 0..2 {
+            let obs = live_observed.clone();
+            let dir = live_directory.clone();
+            let res = begin_synthetic(&live_records, "still-live", &live_entry, async move {
+                retire_window_step(
+                    &obs,
+                    &dir,
+                    std::time::Duration::ZERO,
+                    || Some(()),
+                    || Some(()),
+                    |()| Err("instance store erasure timed out".into()),
+                    |()| Ok(()),
+                )
+            })
+            .await;
+            assert!(res.is_err());
+            assert!(live_path.exists());
+            assert_eq!(live_records.lock().unwrap().snapshot().len(), 1);
+        }
+
+        // 3. If WebView destruction succeeds but physical window destruction
+        // times out, retries keep trying physical window destruction and fail
+        // closed until both registrations disappear.
+        let win_records = Arc::new(Mutex::new(RetiredWork::default()));
+        let win_entry = Arc::new(SyntheticWindow::default());
+        let win_observed = Arc::new(AtomicBool::new(false));
+        let view_alive = Arc::new(AtomicBool::new(true));
+        let phys_alive = Arc::new(AtomicBool::new(true));
+        let destroy_calls = Arc::new(AtomicU64::new(0));
+        let win_dir = tempfile::tempdir().unwrap();
+        let win_path = win_dir.path().to_path_buf();
+        let win_directory = Arc::new(Mutex::new(Some(win_dir)));
+        for attempt in 0..2 {
+            let obs = win_observed.clone();
+            let v_alive = view_alive.clone();
+            let p_alive = phys_alive.clone();
+            let calls = destroy_calls.clone();
+            let dir = win_directory.clone();
+            let res = begin_synthetic(&win_records, "phys-stuck", &win_entry, async move {
+                retire_window_step(
+                    &obs,
+                    &dir,
+                    std::time::Duration::ZERO,
+                    || v_alive.load(Ordering::SeqCst).then_some(()),
+                    || p_alive.load(Ordering::SeqCst).then_some(()),
+                    |()| {
+                        v_alive.store(false, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |()| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err("app window destruction timed out".into())
+                    },
+                )
+            })
+            .await;
+            assert_eq!(
+                res,
+                Err("app window destruction timed out".into()),
+                "attempt {attempt} must fail while physical window remains"
+            );
+            assert!(win_path.exists());
+            assert_eq!(win_records.lock().unwrap().snapshot().len(), 1);
+        }
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 2);
+        let settled_win = {
+            let obs = win_observed.clone();
+            let v_alive = view_alive.clone();
+            let p_alive = phys_alive.clone();
+            let calls = destroy_calls.clone();
+            let dir = win_directory.clone();
+            begin_synthetic(&win_records, "phys-stuck", &win_entry, async move {
+                retire_window_step(
+                    &obs,
+                    &dir,
+                    std::time::Duration::ZERO,
+                    || v_alive.load(Ordering::SeqCst).then_some(()),
+                    || p_alive.load(Ordering::SeqCst).then_some(()),
+                    |()| panic!("webview is already gone"),
+                    |()| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        p_alive.store(false, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+            })
+            .await
+        };
+        assert_eq!(settled_win, Ok(()));
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 3);
+        assert!(!win_path.exists());
+        assert!(win_records.lock().unwrap().snapshot().is_empty());
+
+        // 4. While the directory cannot be removed, retries keep failing closed
+        // even after the view and window are gone; once removable, the next retry settles.
+        let locked_records = Arc::new(Mutex::new(RetiredWork::default()));
+        let locked_entry = Arc::new(SyntheticWindow::default());
+        let locked_observed = Arc::new(AtomicBool::new(false));
+        let locked_present = Arc::new(AtomicBool::new(true));
+        let parent = tempfile::tempdir().unwrap();
+        let locked_dir = tempfile::tempdir_in(parent.path()).unwrap();
+        let locked_path = locked_dir.path().to_path_buf();
+        std::fs::write(locked_path.join("profile.dat"), b"cookie").unwrap();
+        #[cfg(unix)]
+        let unlock_parent = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o500)).unwrap();
+            std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            parent.path().to_path_buf()
+        };
+        #[cfg(windows)]
+        let windows_lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(locked_path.join("profile.dat"))
+                .unwrap()
+        };
+        let locked_directory = Arc::new(Mutex::new(Some(locked_dir)));
+
+        for attempt in 0..2 {
+            let obs = locked_observed.clone();
+            let pres = locked_present.clone();
+            let dir = locked_directory.clone();
+            let res = begin_synthetic(&locked_records, "locked", &locked_entry, async move {
+                tokio::task::spawn_blocking(move || {
+                    retire_window_step(
+                        &obs,
+                        &dir,
+                        std::time::Duration::from_millis(80),
+                        || pres.load(Ordering::SeqCst).then_some(()),
+                        || pres.load(Ordering::SeqCst).then_some(()),
+                        |()| Err("instance store erasure timed out".into()),
+                        |()| {
+                            pres.store(false, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                })
+                .await
+                .unwrap()
+            })
+            .await;
+            assert!(res.is_err(), "attempt {attempt} must fail while directory is locked");
+            assert!(locked_path.exists());
+            assert_eq!(locked_records.lock().unwrap().snapshot().len(), 1);
+        }
+
+        // Release the lock briefly after the retry starts to prove the
+        // blocking retry loop clears transient locks (e.g. msedgewebview2.exe)
+        // on the same attempt without reporting failure.
+        let path_to_unlock = locked_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&unlock_parent, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(&path_to_unlock, std::fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(windows)]
+            {
+                let _ = path_to_unlock;
+                drop(windows_lock);
+            }
+        });
+
+        let final_res = begin_synthetic(&locked_records, "locked", &locked_entry, async move {
+            tokio::task::spawn_blocking(move || {
+                retire_window_step(
+                    &locked_observed,
+                    &locked_directory,
+                    std::time::Duration::from_secs(2),
+                    || locked_present.load(Ordering::SeqCst).then_some(()),
+                    || locked_present.load(Ordering::SeqCst).then_some(()),
+                    |()| panic!("webview is already gone"),
+                    |()| panic!("window is already gone"),
+                )
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(final_res, Ok(()));
+        assert!(!locked_path.exists());
+        assert!(locked_records.lock().unwrap().snapshot().is_empty());
     }
 
     #[tokio::test]

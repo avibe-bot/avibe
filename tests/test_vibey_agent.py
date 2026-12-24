@@ -2070,29 +2070,21 @@ async def test_search_history_repair_after_partial_output_does_not_republish_or_
 
 
 @pytest.mark.parametrize(("scenario", "input_kind"), [
-    *(pytest.param(scenario, "original", id=scenario) for scenario in (
-        "recovery", "exhaustion", "exhaustion-blank", "harness", "receipt", "mixed", "harness-first",
-        "harness-first-forwarded",
-        "queued-after-harness", "group", "show-annotation",
-    )),
-    # The old delivery rule handled typed originals only. Prove the new inputs
-    # owe the same reply at start and in both mixed orders.
-    *(pytest.param(scenario, kind, id=f"{kind}-{scenario}")
-      for kind in ("dictated", "quick_reply", "edited")
-      for scenario in (
-          "exhaustion", "mixed", "harness-first",
-      )),
-    pytest.param("exhaustion", "unknown", id="unknown-exhaustion"),
-    pytest.param("direct", "forwarded", id="forwarded-direct"),
-    pytest.param("direct", "system", id="system-direct"),
+    pytest.param("direct", "original", id="direct-original"),
+    pytest.param("direct", "dictated", id="direct-dictated"),
+    pytest.param("direct", "quick_reply", id="direct-quick-reply"),
+    pytest.param("direct", "edited", id="direct-edited"),
+    pytest.param("harness", "original", id="harness"),
+    pytest.param("receipt", "original", id="receipt"),
+    pytest.param("mixed", "original", id="mixed"),
+    pytest.param("harness-first", "original", id="harness-first"),
+    pytest.param("group", "original", id="group"),
+    pytest.param("show-annotation", "original", id="show-annotation"),
 ])
-async def test_silent_only_result_for_accepted_turn_inputs(
+async def test_silent_only_result_completes_without_forced_retry_or_notice(
     engine, session, tmp_path, published, continuation_policy, scenario, input_kind,
 ):
-    """Unlike blank output, silent markup looked like a reply until delivery stripped it."""
-    from storage import messages_service
-    from tests.backend_failure_retry_helpers import reserve_failure_retry
-
+    """Explicit <silent> blocks are honored as intentional silence rather than retried as blank failures."""
     continuation_policy(initial_delay_s=0)
     silent = Done(assistant("<silent>no visible answer</silent>"))
     harness_input = (
@@ -2101,8 +2093,7 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     human_input = "Please answer"
     human_kind = "original" if input_kind == "dictated" else input_kind
     human_metadata = {"input": "voice"} if input_kind == "dictated" else None
-    mixed = scenario.startswith(("mixed", "harness-first"))
-    mixed_exhaustion = mixed and scenario != "harness-first-forwarded"
+    mixed = scenario in {"mixed", "harness-first"}
     if mixed:
         entered, steered = asyncio.Event(), asyncio.Event()
 
@@ -2112,29 +2103,12 @@ async def test_silent_only_result_for_accepted_turn_inputs(
             yield silent
 
         scripts = [answer, [silent]]
-        if mixed_exhaustion:
-            scripts.append([silent])
-    elif scenario == "queued-after-harness":
-        async def queue_human(_request, _cancel):
-            assert harness.controller.started
-            with engine.begin() as conn:
-                harness.add_input(
-                    conn, "dlv_queued_human", human_input, author="user", message_kind="original", state="queued",
-                )
-            yield silent
-
-        scripts = [queue_human, [silent], [Done(assistant("Recovered answer"))]]
-    elif scenario == "recovery":
-        scripts = [[silent], [Done(assistant("Recovered answer"))]]
-    elif scenario.startswith("exhaustion"):
-        # The existing empty-response policy allows one transcript continuation.
-        scripts = [[silent], [Done(assistant("")) if scenario == "exhaustion-blank" else silent]]
     else:
         scripts = [[silent]]
 
     platform = "telegram" if scenario == "group" else "avibe"
     harness = _Harness(engine, tmp_path, platform, scripts)
-    harness_starts = scenario.startswith("harness") or scenario in {"receipt", "queued-after-harness"}
+    harness_starts = scenario in {"harness", "harness-first", "receipt"}
     show_annotation = scenario == "show-annotation"
     if show_annotation:
         from storage.session_delegations import turn_took_person_input
@@ -2149,8 +2123,6 @@ async def test_silent_only_result_for_accepted_turn_inputs(
         request = harness.request(human_input, message_kind=human_kind, metadata=human_metadata)
     if harness_starts and scenario != "receipt":
         request.context.platform_specific.update(task_trigger_kind="watch", task_execution_id="watch-run")
-    if scenario == "harness-first":
-        request.context.platform_specific["delivery_override"] = {"platform": "telegram", "channel_id": "watch-output"}
     turn_id = _turn(request.context)
     if scenario == "group":
         request.context.thread_id = "group-thread"
@@ -2161,7 +2133,7 @@ async def test_silent_only_result_for_accepted_turn_inputs(
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             native = harness.controller.started[0]
-            kind = "forwarded" if scenario == "harness-first-forwarded" else human_kind if harness_starts else "system"
+            kind = human_kind if harness_starts else "system"
             delivery, attempt = harness.open_steer(
                 body, turn_id, native, author=author, message_kind=kind,
                 metadata=human_metadata if harness_starts else None,
@@ -2178,47 +2150,13 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     else:
         await harness.agent.handle_message(request)
 
-    if scenario == "queued-after-harness":
-        assert harness.controller.im_client.sent == []
-        assert len(harness.provider.requests) == 1
-        queued = harness.request(human_input, queued_id="dlv_queued_human")
-        assert _turn(queued.context) != turn_id
-        await harness.agent.handle_message(queued)
-
     assert len(harness.provider.requests) == len(scripts)
     if show_annotation:
-        # It counts as a person for the broader privacy policy, but is not a chat input.
         with engine.connect() as conn:
             assert turn_took_person_input(conn, turn_id)
-    if scenario in {"recovery", "queued-after-harness"}:
-        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
-        assert harness.controller.im_client.sent == ["Recovered answer"]
-        assert not harness.rows("notify")
-    elif mixed_exhaustion or scenario.startswith("exhaustion"):
-        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
-        with engine.begin() as conn:
-            message_deliveries.terminalize_turn(
-                conn, turn_id, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
-                evidence=harness.controller.terminal_evidence[-1],
-            )
-        with engine.connect() as conn:
-            [notice] = [
-                row for row in messages_service.list_session_messages(conn, session_id=SESSION)["messages"]
-                if row["type"] == "notify"
-            ]
-        assert i18n_t("vibeyAgent.error.emptyResponse", "en") in notice["text"]
-        if scenario == "harness-first":
-            assert all(channel != "watch-output" for channel, _, _ in harness.controller.im_client.routes)
-        with engine.begin() as conn:
-            retry = reserve_failure_retry(conn, notice)
-        assert message_deliveries.delivery_payload(retry)["type"] == "harness"
-        assert i18n_t("vibeyAgent.error.emptyResponse", "en").rstrip(".") in retry["dispatch_text"]
-    else:
-        assert harness.controller.im_client.sent == []
-        assert not harness.rows("notify") and not harness.rows("result")
-    assert [terminal["is_error"] for terminal in harness.controller.terminals] == (
-        [False, False] if scenario == "queued-after-harness" else [mixed_exhaustion or scenario.startswith("exhaustion")]
-    )
+    assert harness.controller.im_client.sent == []
+    assert not harness.rows("notify") and not harness.rows("result")
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
 
 
 async def test_a_silent_stop_resumes_the_same_transcript_without_a_notice(
@@ -3546,7 +3484,7 @@ async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tm
 
 @pytest.mark.parametrize(
     ("stop_reason", "final"),
-    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", "<silent>noted</silent>")],
+    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", "")],
     ids=["visible", "silent", "truncated"],
 )
 async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_after_both(
@@ -3599,7 +3537,7 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         if name == "turn.end" or (name == "message.new" and payload.get("type") == "result")
     ]
     if stop_reason == "length":
-        # Truncated narration was not a reply; the silent stop after it must retry.
+        # Truncated narration was not a reply; a genuine blank stop after it must retry.
         [reply_row] = harness.rows("result")
         assert reply_row["content_text"] == "Recovered answer"
         assert [push["message_id"] for push in pushes] == [reply_row["id"]]
@@ -3673,9 +3611,9 @@ def test_on_windows_the_command_tool_is_powershell_with_its_own_rule(finds_rg) -
 
     text = coding_prompt(["read", "powershell", "edit", "write"], builtin_agent=True, rg=finds_rg)
 
-    assert "- powershell: Execute PowerShell commands (Get-ChildItem, Select-String, etc.)" in text
-    assert ("Use powershell for file operations like Get-ChildItem, rg" in text) is finds_rg
-    assert ("Use powershell for file operations like Get-ChildItem, Select-String" in text) is not finds_rg
+    assert "Available tools:" not in text
+    assert ("Use powershell for commands and searches (Get-ChildItem, rg)." in text) is finds_rg
+    assert ("Use powershell for commands and searches (Get-ChildItem, Select-String)." in text) is not finds_rg
     assert text.count(RG_HINT) == int(finds_rg)
     assert "bash" not in text
 
@@ -3700,11 +3638,15 @@ async def test_the_system_prompt_lists_every_tool_the_run_offers(engine, session
 
     await harness.agent.handle_message(harness.request("hi"))
 
-    system = harness.provider.requests[0].system
-    assert all(f"- {name}: " in system for name in ("read", "bash", "edit", "write"))
-    assert "Use edit for precise changes" in system
+    sent = harness.provider.requests[0]
+    system = sent.system
+    # Tools are declared structurally on the request rather than duplicated as a prose bullet list.
+    assert [tool.name for tool in sent.tools] == ["read", "bash", "edit", "write"]
+    assert "Available tools:" not in system
+    assert "Use read to inspect files instead of cat or sed." in system
+    assert "Use write only for new files or complete rewrites." in system
     # Short text between tool calls may never reach the user's transcript (the shared interim threshold).
-    assert "- Only your final reply is reliably shown to the user; put anything the user must see in it" in system
+    assert "- Only your final reply is reliably shown to the user; put anything the user must see in it." in system
     # Response verbosity follows user preference and context, not a hardcoded coding-CLI default.
     assert "Be concise in your responses" not in system
 
@@ -3740,8 +3682,8 @@ async def test_the_bash_rule_names_rg_only_when_the_turns_commands_find_it(
     await harness.agent.handle_message(harness.request("find the TODOs"))
 
     system = harness.provider.requests[0].system
-    assert ("- Use bash for file operations like ls, rg, find" in system) is finds_rg
-    assert ("- Use bash for file operations like ls, grep, find" in system) is not finds_rg
+    assert ("- Use bash for commands and searches (ls, rg, find)." in system) is finds_rg
+    assert ("- Use bash for commands and searches (ls, grep, find)." in system) is not finds_rg
     assert system.count(RG_HINT) == int(finds_rg)
 
 
@@ -3777,9 +3719,8 @@ async def test_the_built_in_agent_knows_it_is_vibey_on_every_turn(engine, sessio
     await harness.agent.handle_message(_as_agent(harness.request("and now?"), vibey))
 
     first, second = (request.system for request in harness.provider.requests)
-    head = first.split("\n\nAvailable tools:", 1)[0]
-    # The owner's wording, stated here rather than read from the constant it checks.
-    assert head.startswith("You are Vibey, the official agent of Avibe, a local-first Agent OS")
+    head = first.split("\n\nGuidelines:", 1)[0]
+    assert head == "You are Vibey, the built-in AI partner of Avibe, a local-first Agent OS on the user's machine."
     assert "expert coding assistant" not in first and f"- {CONCURRENT_CALLS_RULE}" in first
     assert second == first
 
@@ -3799,7 +3740,7 @@ async def test_another_agent_on_the_backend_is_not_told_it_is_vibey(engine, sess
     await harness.agent.handle_message(_as_agent(harness.request("who are you?"), reviewer))
 
     system = harness.provider.requests[0].system
-    head = system.split("\n\nAvailable tools:", 1)[0]
+    head = system.split("\n\nGuidelines:", 1)[0]
     assert head == "You are an agent running inside Avibe, a local-first Agent OS on the user's machine."
     assert "You are Vibey" not in system and "expert coding assistant" not in system
     assert "You are Rex, a careful code reviewer." in system and f"- {CONCURRENT_CALLS_RULE}" in system
@@ -3811,7 +3752,7 @@ async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_
     # C-7: global edits refresh immediately; project edits are read every Turn but
     # stay pending while the conversation cache is warm.
     from config import paths
-    from modules.agents.vibey.prompt import FINAL_REPLY_RULE
+    from modules.agents.vibey.prompt import INSTRUCTIONS_RELOAD_HINT
 
     # The Avibe home holds the state database too, so only the global file's path moves.
     global_path = tmp_path / "avibe-home/AGENTS.md"
@@ -3844,16 +3785,22 @@ async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_
         f'<project_instructions path="{tmp_path / "AGENTS.md"}">\nRun tests under the sandbox.\n'
         "</project_instructions>\n</project_context>"
     )
-    # With no file, the section holds only the rule to look below the cwd.
-    head_end = without.index(FINAL_REPLY_RULE) + len(FINAL_REPLY_RULE)
+    # Product-static Avibe principles precede <project_context> for stronger attention and cross-project caching.
+    principles = prompt_text("agent-working-principles").strip()
+    principles_end = without.index(principles) + len(principles)
     empty = f"\n\n<project_context>\n{subtree}\n</project_context>"
-    assert without[head_end:].startswith(empty)
-    assert first == f"{without[:head_end]}\n\n{section}{without[head_end + len(empty):]}"
+    assert without[principles_end:].startswith(empty)
+    assert first == f"{without[:principles_end]}\n\n{section}{without[principles_end + len(empty):]}"
+    assert first.index(principles) < first.index("<project_context>") < first.index("Avibe is the local-first Agent OS:")
     assert again == first
     assert edited == first and "Never push to master." not in edited
+    assert INSTRUCTIONS_RELOAD_HINT not in first
     rows = await harness.context_rows()
-    last_input = [row.message for row in rows if row.kind == "input"][-1]
+    inputs = [row.message for row in rows if row.kind == "input"]
+    assert all("<instructions_notice>" not in block.text for block in inputs[0].content if block.text)
+    last_input = inputs[-1]
     assert f"instructions: pending {tmp_path / 'AGENTS.md'}@" in last_input.content[0].text
+    assert INSTRUCTIONS_RELOAD_HINT in last_input.content[1].text
     # Diagnostics belong to actual snapshot transitions, not every warm no-op Turn.
     with engine.connect() as conn:
         events = conn.execute(select(agent_events.c.event_type, agent_events.c.content_json).where(
@@ -4731,7 +4678,7 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
     assert sorted(row["id"] for row in agent_rows) == sorted(responses)
     [row] = [row for row in agent_rows if row["type"] == site]
     body = json.loads(row["content_json"])
-    assert body["kind"] == site and body["text"] == row["content_text"]
+    assert body["kind"] == site and "text" not in body
     # The model payload is untouched: the context still reads the raw reply.
     assert responses[row["id"]].content[0] == text(_SHIP)
     assert json.loads(row["metadata_json"]).get("delivery_suppressed", False) is suppressed
@@ -6444,6 +6391,9 @@ async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     monkeypatch.setattr(engine_client, "_VIBEY_GEMINI_OUTPUT_IDLE_SECONDS", idle)
     monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
     continuation_policy(max_elapsed_s=0.2, initial_delay_s=0)
+    # Keep the real HTTP idle and request-retry clocks, but don't charge runner
+    # scheduling to the Turn's separate post-cut continuation window.
+    monkeypatch.setattr("modules.agents.vibey.agent.time", SimpleNamespace(monotonic=lambda: 0.0))
     source = _source("src_gemini01", "Gemini", vendor="gemini", protocol="openai_chat")
     source.base_url = "https://example.invalid/v1"
     service = _vibey_service(tmp_path, [source])
@@ -6533,7 +6483,7 @@ async def test_a_turns_bash_runs_the_managed_rg_when_the_service_path_has_none(
 
     result = (await harness.context_rows())[2].message
     assert not result.is_error and "ripgrep 15.2.0" in result.content[0].text
-    assert "- Use bash for file operations like ls, rg, find" in harness.provider.requests[0].system
+    assert "- Use bash for commands and searches (ls, rg, find)." in harness.provider.requests[0].system
     assert harness.provider.requests[0].system.count(RG_HINT) == 1
 
 

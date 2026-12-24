@@ -61,6 +61,8 @@ import { MobileProjectCardsSkeleton, MobileSessionRowsSkeleton, SkeletonHandover
 import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { FlipList } from '../ui/flip-list';
 import { Presence } from '../ui/presence';
+import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
+import { TopicsWorkbenchPage } from './topics/TopicsHome';
 import { treeMotion } from './treeMotion';
 
 // Same status → colour mapping the desktop sidebar draws, and the same pulse
@@ -491,7 +493,7 @@ MobileSessionRow.displayName = 'MobileSessionRow';
 // to open the chat, ＋ to start a Session there, ⋯ for the rename/archive/
 // edit-AGENTS.md actions the desktop exposes via right-click + hover. Shares the
 // same data provider (useWorkbenchProjectsTree) as the sidebar (ui/design: mobile/projects/expanded).
-export const ProjectsPage: React.FC = () => {
+const LegacyProjectsPage: React.FC = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const {
@@ -750,4 +752,12 @@ export const ProjectsPage: React.FC = () => {
     </div>
     </div>
   );
+};
+
+export const ProjectsPage: React.FC = () => {
+  const topicListEnabled = useTopicListEnabled();
+  if (topicListEnabled) {
+    return <TopicsWorkbenchPage />;
+  }
+  return <LegacyProjectsPage />;
 };

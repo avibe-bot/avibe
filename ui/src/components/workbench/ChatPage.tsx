@@ -39,7 +39,7 @@ import { canMarkConversationRead, usePageActive, usePagePresented } from '../../
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
-import { needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
+import { isRetryInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
 import { RestorePointsPanel } from './RestorePointsPanel';
@@ -71,6 +71,10 @@ import {
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
+import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
+import type { TopicPlace } from '../../lib/topicList/types';
+import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
+import { isMovableTopicSession } from './topics/topicMenuPolicy';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -627,6 +631,8 @@ export const ChatPage: React.FC = () => {
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
   const reviseLatestEnabled = useReviseLatestEnabled();
+  const topicListEnabled = useTopicListEnabled();
+  const [moveDialogSessionId, setMoveDialogSessionId] = useState<string | null>(null);
   const chatSurfaceVisible =
     pagePresented &&
     routeSurfaceActive &&
@@ -970,10 +976,17 @@ export const ChatPage: React.FC = () => {
   // until the next reconcile poll (Codex P2).
   const graceResyncRef = useRef<number | null>(null);
   const syncTurnStateRef = useRef<(() => void) | null>(null);
+  const clearGraceResync = useCallback(() => {
+    if (graceResyncRef.current !== null) {
+      window.clearTimeout(graceResyncRef.current);
+      graceResyncRef.current = null;
+    }
+  }, []);
   // Mark a turn as live: bump the epoch + stamp the time, then show Stop. Used by
   // every "a turn is starting now" path so clear-on-idle stays race-safe. Also sets
   // ``workingRef`` synchronously so a settle refresh in the same tick reads it.
   const markWorking = useCallback(() => {
+    clearGraceResync();
     if (!workingRef.current) {
       setRuntimeState((current) => ({ ...current, model_recovery: [] }));
     }
@@ -989,7 +1002,7 @@ export const ChatPage: React.FC = () => {
     turnKnownRef.current = true;
     workingRef.current = true;
     setWorking(true);
-  }, [dispatchLive]);
+  }, [clearGraceResync, dispatchLive]);
 
   // ----- Agent Activity: the live buffer feeds ONLY the in-flight running card, as
   // a pure generation state machine (see liveActivityReducer). Settled groups come
@@ -1315,11 +1328,7 @@ export const ChatPage: React.FC = () => {
     // A run the list already shows opens as running: the dots and Stop are in
     // place at once, and the bootstrap's turn state corrects them. The list's
     // live row wins over the snapshot's; a Session it shows idle opens idle.
-    const projectsTree = getProjectsTree();
-    const projectId = snapshot.session.project_id;
-    const listed = projectId
-      ? projectsTree?.sessionsOf(projectId).sessions?.find((row) => row.id === snapshot.session.id)
-      : undefined;
+    const listed = listedSession(getProjectsTree(), snapshot.session.id, snapshot.session.project_id);
     if (!turnKnownRef.current && (listed ?? snapshot.session).agent_status === 'running') {
       workingSeededRef.current = true;
       // Not a send: no registration grace holds back an idle answer.
@@ -1461,11 +1470,26 @@ export const ChatPage: React.FC = () => {
   // before a render is in what that render shows unless it was dropped.
   const liveMessageIdsRef = useRef(new Set<string>());
   const isLiveMessage = useCallback((id: string) => liveMessageIdsRef.current.has(id), []);
+  // Revisions raised by a LIVE `message.updated` SSE event (never reads/bootstrap/catch-up).
+  // Cleared in `useLayoutEffect` below, which runs right after Transcript's `afterCommit`.
+  const liveRevisionsRef = useRef(new Map<string, number>());
+  const isLiveRevision = useCallback(
+    (id: string, revision: number) => liveRevisionsRef.current.get(id) === revision,
+    [],
+  );
+  const getPendingLiveRevisions = useCallback(
+    (): ReadonlyMap<string, number> => liveRevisionsRef.current,
+    [],
+  );
   useLayoutEffect(() => {
     const live = liveMessageIdsRef.current;
-    if (live.size === 0) return;
-    const shown = new Set(transcriptRows.map((row) => row.id));
-    for (const id of live) if (!shown.has(id)) live.delete(id);
+    if (live.size > 0) {
+      const shown = new Set(transcriptRows.map((row) => row.id));
+      for (const id of live) if (!shown.has(id)) live.delete(id);
+    }
+    if (liveRevisionsRef.current.size > 0) {
+      liveRevisionsRef.current.clear();
+    }
   }, [transcriptRows]);
   const appendMessage = useCallback((msg: WorkbenchMessage) => {
     liveMessageIdsRef.current.add(msg.id);
@@ -1785,6 +1809,18 @@ export const ChatPage: React.FC = () => {
     // turn keeps/re-hydrates its card). Coalesced + no-op when the toggle is off.
     scheduleActivityRefresh();
   }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
+
+  // When `revise_latest` turns on while a Bot chat is already open, re-read its
+  // tail in place so rows fetched while the switch was off pick up revision
+  // metadata without remounting the shell or disturbing scroll/composer state.
+  const prevReviseLatestRef = useRef(reviseLatestEnabled);
+  useEffect(() => {
+    const prev = prevReviseLatestRef.current;
+    prevReviseLatestRef.current = reviseLatestEnabled;
+    if (!prev && reviseLatestEnabled && botConversation && sessionId && !historicalWindowRef.current) {
+      void reconcile({ force: true });
+    }
+  }, [botConversation, reconcile, reviseLatestEnabled, sessionId]);
 
   // The send-while-busy queue (pending messages shown above the composer).
   // Re-fetched on mount + on every ``queue.updated`` (enqueue / flush / remove).
@@ -2272,7 +2308,8 @@ export const ChatPage: React.FC = () => {
       // Idle cannot carry live recovery, even inside the optimistic send grace.
       backgroundActivitySigRef.current = backgroundActivitySignature(res);
       setRuntimeState({ ...res, model_recovery: [] });
-      if (sinceSet > WORKING_SETTLE_GRACE_MS) {
+      if (!workingRef.current || sinceSet > WORKING_SETTLE_GRACE_MS) {
+        clearGraceResync();
         const previousForeground = activityForegroundRef.current;
         const recoveredDroppedTurnEnd = workingRef.current;
         if (recoveredDroppedTurnEnd) turnEpochRef.current += 1;
@@ -2310,10 +2347,11 @@ export const ChatPage: React.FC = () => {
         }
         if (recoveredDroppedTurnEnd) void refreshSessionRow();
       } else if (graceResyncRef.current === null) {
-        // Idle INSIDE the grace: either the registration gap (don't clear) or a
-        // quick turn that already finished and whose turn.end we missed (a
-        // backgrounded tab). Re-check once the grace expires so the latter clears
-        // instead of waiting out the next reconcile poll. One pending retry at a time.
+        // Idle INSIDE the grace while working is still true: either the
+        // registration gap (don't clear) or a quick turn that already finished
+        // and whose turn.end we missed (a backgrounded tab). Re-check once the
+        // grace expires so the latter clears instead of waiting out the next
+        // reconcile poll. One pending retry at a time.
         graceResyncRef.current = window.setTimeout(() => {
           graceResyncRef.current = null;
           syncTurnStateRef.current?.();
@@ -2322,7 +2360,7 @@ export const ChatPage: React.FC = () => {
     } catch {
       /* controller unreachable — leave the indicator as-is */
     }
-  }, [api, sessionId, markWorking, dispatchLive, scheduleActivityRefresh, refreshSessionRow]);
+  }, [api, sessionId, markWorking, clearGraceResync, dispatchLive, scheduleActivityRefresh, refreshSessionRow]);
 
   // Keep a ref to the latest syncTurnState so the grace-resync timer can call the
   // current closure without baking it into a dependency cycle.
@@ -2609,6 +2647,7 @@ export const ChatPage: React.FC = () => {
     liveRowRouteRef.current = null;
     setSessionCanChat(false);
     liveMessageIdsRef.current = new Set();
+    liveRevisionsRef.current.clear();
     pendingUnheldRevisionsRef.current.clear();
     setMessages([]);
     setHydratedTranscriptSessionId(null);
@@ -2672,12 +2711,11 @@ export const ChatPage: React.FC = () => {
       activityRetryTimerRef.current = null;
     }
     // Drop any pending grace-resync so it can't fire against the new session.
-    if (graceResyncRef.current !== null) {
-      window.clearTimeout(graceResyncRef.current);
-      graceResyncRef.current = null;
-    }
+    clearGraceResync();
     paintKnownChatSnapshot();
-  }, [api, sessionId, applyLocalSession, dispatchLive, paintKnownChatSnapshot]);
+  }, [api, sessionId, applyLocalSession, clearGraceResync, dispatchLive, paintKnownChatSnapshot]);
+
+  useEffect(() => clearGraceResync, [clearGraceResync]);
 
   // Persistent per-session subscription: append every transcript-visible
   // ``message.new`` for THIS session for as long as the page is open. An agent
@@ -2693,6 +2731,7 @@ export const ChatPage: React.FC = () => {
     syncTurnState,
     refreshSessionRow,
     markWorking,
+    clearGraceResync,
     goBack,
     ingestActivityRow,
     scheduleActivityRefresh,
@@ -2735,23 +2774,21 @@ export const ChatPage: React.FC = () => {
         } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
-          if (
-            nextRev !== null &&
-            nextRev > 1 &&
-            msg.withdrawn !== true &&
-            (heldRev === null || nextRev > heldRev)
-          ) {
-            const scroller = transcriptScrollRef.current;
-            const rowEl =
-              cb.chatSurfaceVisible && scroller
-                ? scroller.querySelector(`[data-message-id="${CSS.escape(msg.id)}"]`)
-                : null;
-            // Withdrawn rows render head-only with no bubble; fall back to the
-            // row itself so a restore after withdrawal counts as watched.
-            const target = rowEl?.querySelector('[data-message-bubble]') ?? rowEl;
-            if (isElementPartlyInScrollViewport(target, scroller)) {
-              if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
-                scheduleSeenRevisionsFlushRef.current();
+          if (nextRev !== null && nextRev > 1 && (heldRev === null || nextRev > heldRev)) {
+            liveRevisionsRef.current.set(msg.id, nextRev);
+            if (msg.withdrawn !== true) {
+              const scroller = transcriptScrollRef.current;
+              const rowEl =
+                cb.chatSurfaceVisible && scroller
+                  ? scroller.querySelector(`[data-message-id="${CSS.escape(msg.id)}"]`)
+                  : null;
+              // Withdrawn rows render head-only with no bubble; fall back to the
+              // row itself so a restore after withdrawal counts as watched.
+              const target = rowEl?.querySelector('[data-message-bubble]') ?? rowEl;
+              if (isElementPartlyInScrollViewport(target, scroller)) {
+                if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
+                  scheduleSeenRevisionsFlushRef.current();
+                }
               }
             }
           }
@@ -2838,6 +2875,7 @@ export const ChatPage: React.FC = () => {
         // no turn-duration timeout, so this only fires on a REAL terminal signal.
         if (data.session_id === sessionIdRef.current) {
           const cb = workbenchEventsCallbacksRef.current;
+          cb.clearGraceResync();
           turnEpochRef.current += 1;
           activityForegroundRef.current = 'idle';
           setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [] }));
@@ -4263,6 +4301,18 @@ export const ChatPage: React.FC = () => {
     // keep any newly materialized route in the header.
     void refreshSessionRowRef.current();
   }, [installServerSession, refreshSessionRowRef]);
+  const canMoveTopic = topicListEnabled && metadataWritable && isMovableTopicSession(session, botConversation);
+  const handleSessionMoveStart = useCallback(() => {
+    const id = sessionIdRef.current;
+    if (id) setMoveDialogSessionId(id);
+  }, []);
+  const handleTopicMoved = useCallback(
+    (movedSessionId: string, to: TopicPlace) => {
+      handleSessionPatched({ project_id: to }, movedSessionId);
+    },
+    [handleSessionPatched],
+  );
+  const moveDialogOpen = canMoveTopic && session != null && moveDialogSessionId === session.id;
   const {
     actions: sessionActions,
     archiveDialog: sessionArchiveDialog,
@@ -4276,6 +4326,7 @@ export const ChatPage: React.FC = () => {
     // Rename focuses the header's existing click-to-edit title instead of adding
     // a second editor for the same field.
     onRenameStart: handleSessionRenameStart,
+    onMoveStart: canMoveTopic ? handleSessionMoveStart : undefined,
     onOpenSession: handleSessionOpen,
     onArchived: handleSessionArchived,
     // The provider cache feeds the sidebar, not this page's own session copy. The
@@ -4492,10 +4543,14 @@ export const ChatPage: React.FC = () => {
   }, [setSearchParams]);
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
   // what the user sent, and anything else, stays in the strip. Only the rows drawn
-  // change: Send now still acts on the real queue head.
+  // change: Send now still acts on the real queue head, and a hidden row that is held
+  // still makes the strip say why (QueueStrip).
   const shownQueueRows = useMemo(() => {
     if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
-    const strip = stripRows.filter((row) => !isSendingRow(row));
+    // A Retry input stays out of the strip unless it is held, when it carries the hold's reason.
+    const strip = stripRows.filter(
+      (row) => !isSendingRow(row) && !(isRetryInput(row) && row.requires_explicit_retry !== true),
+    );
     const visible = details.harnessMessages
       ? strip
       : strip.filter((row) => chatRowKind(row).kind !== 'harness');
@@ -4966,6 +5021,8 @@ export const ChatPage: React.FC = () => {
           findOverlay={transcriptFindOverlay}
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
+          isLiveRevision={isLiveRevision}
+          getPendingLiveRevisions={getPendingLiveRevisions}
           skeleton={Boolean(chatSnapshotView?.partial)}
           pendingIds={pendingRowIds}
           sentRowFollow={sentRowFollow}
@@ -5092,6 +5149,13 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {moveDialogOpen && session && (
+        <ChatTopicMoveHost
+          session={session}
+          onClose={() => setMoveDialogSessionId(null)}
+          onMoved={handleTopicMoved}
+        />
+      )}
       {conversationBotName && (
         <ResetConversationDialog
           open={resetDialogOpen}

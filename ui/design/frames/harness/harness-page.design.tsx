@@ -30,6 +30,17 @@ const designFrames = frames([
     render: consolePage(page),
   },
   {
+    name: 'watch-retired',
+    title: 'Harness · 已自行结束的等待器',
+    width: 1192,
+    height: 1050,
+    status: 'shipped',
+    route: '/harness?tab=watches',
+    fixtures: workbenchFixtures(harnessApi('watches')),
+    click: ['button:has-text("{t:harness.statusFilter.finished}")', 'text=PR #6182'],
+    render: consolePage(page),
+  },
+  {
     name: 'run-detail',
     title: 'Harness · 运行记录与运行详情',
     width: 1192,

@@ -1780,6 +1780,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         caller_context_binding_renewal: asyncio.Task[None] | None = None
         active_poll_persisted = False
         active_poll_removal_pending = False
+        registered_poll = stopped_poll = None
         resource_failure: AgentResourceFailure | None = None
 
         def remove_active_poll() -> None:
@@ -2176,7 +2177,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # Persist the complete recovery address before the first native write.
             # A crash after OpenCode accepts the exact attempt part can now rebuild
             # the poll and Turn owner even if no post-prompt Python statement ran.
-            await run_owned_in_thread(
+            registered_poll = await run_owned_in_thread(
                 self.sessions.add_active_poll,
                 opencode_session_id=session_id,
                 base_session_id=request.base_session_id,
@@ -2198,6 +2199,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 session_key=request.session_key,
             )
             active_poll_persisted = True
+            getattr(self, "_pending_poll_deletes", {}).pop(session_id, None)  # new poll owns this native id
             prompt_text = self.render_input(prompt_text, getattr(request, "input_metadata", None))
             async with dispatch_fence.lock if dispatch_fence is not None else nullcontext():
                 if dispatch_fence is not None and dispatch_fence.stopped:
@@ -2350,6 +2352,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # thing that tells the user this turn ended on their command. Every
             # other cancellation (shutdown, clear_sessions, supersede) leaves the
             # plain removal, because none of those are the user's doing.
+            stopped_poll = registered_poll if request.base_session_id in self._user_stopped_sessions else None
             await self._remove_ack_reaction(
                 request,
                 terminal_emoji=(
@@ -2456,6 +2459,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 active_poll_persisted = not await self._retire_active_poll(
                     server,
                     session_id,
+                    stopped_poll=stopped_poll,
                 )
             elif active_poll_removal_pending and session_id:
                 await self._remove_active_poll_off_loop(session_id)
@@ -2480,9 +2484,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
 
     async def _retire_active_poll(
-        self,
-        server: Any,
-        session_id: str,
+        self, server: Any, session_id: str, *, stopped_poll: Any = None,
     ) -> bool:
         try:
             await server.mark_run_inactive(session_id)
@@ -2492,7 +2494,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 session_id,
             )
             return False
-        await self._remove_active_poll_off_loop(session_id)
+        if stopped_poll is None:
+            await self._remove_active_poll_off_loop(session_id)
+        else:
+            await self._remove_settled_poll(stopped_poll, stopped=True)
         # A retiring generation may have just drained.
         self._schedule_reap()
         return True
@@ -2988,10 +2993,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     base_session_id=request.base_session_id,
                     generation=generation,
                 ):
-                    should_retire = True
+                    should_retire = opencode_session_id not in getattr(self, "_pending_poll_deletes", {})
 
             if should_retire:
-                await self._retire_active_poll(generation, opencode_session_id)
+                await self._retire_active_poll(generation, opencode_session_id, stopped_poll=current_poll)
 
             # A user-initiated stop is terminal but intentional, so it carries NO
             # user-facing message: a single SILENT result settles the dot to idle +
@@ -3157,23 +3162,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
     @staticmethod
     def _workbench_session_id_for_poll(poll_info) -> Optional[str]:
-        """Resolve the avibe workbench session id a restored poll belongs to, or
-        ``None`` for an IM poll.
-
-        Mirrors how the inbound chokepoint resolves it
-        (``Controller._session_id_from_context`` reads
-        ``platform_specific["agent_session_id"]``): for an avibe turn the dispatch
-        stamps ``agent_session_id`` = the workbench session PK, which equals the
-        session's anchor and therefore the OpenCode ``base_session_id`` the poll
-        ran under (see ``internal_server._build_session_context`` +
-        ``SessionHandler.get_base_session_id``). The persisted poll snapshot does
-        not carry ``agent_session_id``, so we recover it from ``base_session_id``
-        for avibe polls only — IM polls return ``None`` and get no status dot.
-        """
+        """Restore status by Session id. Only older polls need the anchor fallback."""
         if restored_platform_from_poll_info(poll_info) != "avibe":
             return None
-        base_session_id = poll_info.base_session_id or ""
-        return base_session_id or None
+        return restored_agent_session_id_from_poll_info(poll_info, platform="avibe")
 
     async def restore_active_polls(self, platforms: set[str] | None = None) -> int:
         """Restore active poll loops that were interrupted by vibe-remote restart.
@@ -3271,6 +3263,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             server: OpenCodeGeneration | None = None
             try:
                 try:
+                    # A surviving poll cannot reattach a terminal Turn after restart.
+                    read_status = getattr(turns, "read_turn_status_async", None)
+                    status = await read_status(logical_turn_id) if logical_turn_id and callable(read_status) else None
+                    if status and status[0] == "terminal":
+                        async with self._session_manager.get_session_lock(poll_info.base_session_id):
+                            await self._remove_settled_poll(poll_info, retry=True)
+                        continue
                     binding, can_reattach = await self._acquire_restored_poll_binding(poll_info)
                     server = binding.generation.runtime
                 except RuntimeUnitStopping:
@@ -3964,11 +3963,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             snapshot.get("delivery_start_attempt_id"), steering.get("logical_turn_id"),
         )
 
-    async def _remove_settled_poll(self, poll_info: Any, *, retry: bool = False) -> None:
+    async def _remove_settled_poll(self, poll_info: Any, *, retry: bool = False, stopped: bool = False) -> None:
         """Retry only the delete after settlement and binding release, under admission."""
         sid = poll_info.opencode_session_id
         try:
             if retry:
+                # Admission holds the Session lock, but a request already
+                # registered can still publish a new poll outside that lock.
+                active = self._active_requests.get(poll_info.base_session_id)
+                if active is not None and not active.done():
+                    self._polls_awaiting_restore.add(sid)
+                    return
                 current = await asyncio.to_thread(self.sessions.get_active_poll, sid)
                 self._pending_poll_deletes.pop(sid, None)
                 if current is None:
@@ -3976,6 +3981,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if self._poll_owner(current) != self._poll_owner(poll_info):
                     self._polls_awaiting_restore.add(sid)
                     return
+            if stopped:
+                await run_owned_in_thread(self.sessions.remove_active_poll, sid, stopped=True)
+                return
             await self._remove_active_poll_off_loop(sid)
         except Exception:
             logger.exception("Deferring settled OpenCode poll deletion for %s", sid)

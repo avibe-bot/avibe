@@ -2,7 +2,7 @@
 
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useEffect, useLayoutEffect } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 
@@ -12,12 +12,18 @@ import { Summary } from './components/steps/Summary';
 import { useInstanceAuthorization } from './context/InstanceAuthorizationContext';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from './lib/sessionInfo';
 import { isOwnerOnlyPath } from './lib/adminNavigation';
+import { announceExperimentsChanged } from './lib/experimentsChanged';
 import { reportRemoteAuthorizationState, REMOTE_AUTH_STATE_EVENT } from './lib/remoteAuth';
+import { useTopicListEnabled } from './lib/topicList/useTopicListEnabled';
 import { apiFetch } from './lib/apiFetch';
 import { DESKTOP_OPEN_SETTINGS_EVENT } from './lib/desktopShell';
 import { DesktopSettingsCommand } from './components/DesktopSettingsCommand';
 import { SettingsOverlayNavigationBoundary } from './components/settings/SettingsOverlayNavigationBoundary';
 import { BOOT_SESSION_MAX_AGE_MS, readBootSession, recordBootSession } from './lib/bootSession';
+import i18n from 'i18next';
+import zhCatalog from './i18n/zh.json';
+import topicListZhCatalog from './i18n/topicList/zh.json';
+import * as topicListCopy from './i18n/topicList';
 
 vi.hoisted(() => {
   vi.stubGlobal('matchMedia', vi.fn().mockImplementation((query: string) => ({
@@ -529,6 +535,45 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
     await signal('changed');
     expect(await screen.findByText('remoteAuthorization.revoked.title')).toBeTruthy();
     expect(screen.queryByText('shell with projects')).toBeNull();
+  });
+
+  it('turns an experiment over in the mounted shell, both ways, and the last of two quick turns counts', async () => {
+    const TopicListProbe = () => {
+      useEffect(() => { mounts += 1; }, []);
+      return <label>{useTopicListEnabled() ? 'topics' : 'projects'}<input aria-label="draft" /></label>;
+    };
+    mounts = 0;
+    api.getAuthSession.mockResolvedValueOnce(member);
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AuthGuard><TopicListProbe /></AuthGuard>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('projects')).toBeTruthy();
+    // Wait for passive effects so AuthGuard's guardStatusRef has committed 'ready' before the event.
+    await waitFor(() => expect(mounts).toBe(1));
+    const draft = screen.getByLabelText('draft') as HTMLInputElement;
+    draft.value = 'half a sentence';
+
+    const answers: ((value: unknown) => void)[] = [];
+    api.getAuthSession.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+    const change = () => act(async () => { announceExperimentsChanged(); });
+    await change();
+    await act(async () => { answers[0]({ ...member, topic_list: true }); });
+    expect(screen.getByText('topics')).toBeTruthy();
+
+    // Off, and on again before the first answer: it lands late and is not taken.
+    await change();
+    await change();
+    await act(async () => { answers[2]({ ...member, topic_list: true }); });
+    await act(async () => { answers[1](member); });
+    expect(screen.getByText('topics')).toBeTruthy();
+    await change();
+    await act(async () => { answers[3](member); });
+    expect(screen.getByText('projects')).toBeTruthy();
+    expect(mounts).toBe(1);
+    expect(screen.getByLabelText('draft')).toBe(draft);
+    expect(draft.value).toBe('half a sentence');
   });
 
   it('AUTH-SETUP-192 starts three checks a minute for signals that keep coming, holds the rest, and follows them once', async () => {
@@ -1199,5 +1244,198 @@ describe('AuthGuard during service startup and database migration', () => {
     });
     expect(screen.getByText('setup wizard')).toBeTruthy();
     fetchSpy.mockRestore();
+  });
+});
+
+describe('AuthGuard topicList copy readiness', () => {
+  it('waits for the topicList overlay before rendering the shell on cold start, and skips loading when off', async () => {
+    const ownerSession = {
+      remote: false as const,
+      instance_kind: 'personal' as const,
+      instance_role: 'owner' as const,
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+    };
+    let finishPreload!: (ok: boolean) => void;
+    const preloadSpy = vi.spyOn(topicListCopy, 'preloadTopicListCopy').mockImplementation(
+      () => new Promise<boolean>((resolve) => { finishPreload = resolve; }),
+    );
+    const applySpy = vi.spyOn(topicListCopy, 'applyTopicListCopySync').mockImplementation(() => undefined);
+
+    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
+    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AuthGuard>
+          <CapabilityProbe />
+        </AuthGuard>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
+    // Still behind BootSkeleton while the overlay chunk is in flight — never paints old words first.
+    expect(screen.queryByText('owner-shell')).toBeNull();
+    expect(applySpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      finishPreload(true);
+    });
+
+    expect(await screen.findByText('owner-shell')).toBeTruthy();
+    expect(applySpy).toHaveBeenCalledWith(true);
+
+    // Switch off: never preloads the overlay chunk.
+    preloadSpy.mockClear();
+    applySpy.mockClear();
+    cleanup();
+    window.localStorage.clear();
+    api.getAuthSession.mockResolvedValue(ownerSession);
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AuthGuard>
+          <CapabilityProbe />
+        </AuthGuard>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('owner-shell')).toBeTruthy();
+    expect(preloadSpy).not.toHaveBeenCalled();
+
+    preloadSpy.mockRestore();
+    applySpy.mockRestore();
+  });
+
+  it('keeps a replayed shell provisional until the topicList overlay preload settles', async () => {
+    const ownerSession = {
+      remote: false as const,
+      instance_kind: 'personal' as const,
+      instance_role: 'owner' as const,
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+    };
+    // Boot record predates topic_list being enabled.
+    recordBootSession(ownerSession);
+
+    const ProvisionalProbe = () => {
+      const { provisional } = useInstanceAuthorization();
+      const on = useTopicListEnabled();
+      return <div data-testid="replay-probe">{`${provisional ? 'provisional' : 'confirmed'}:${on ? 'on' : 'off'}`}</div>;
+    };
+
+    let finishPreload!: (ok: boolean) => void;
+    const preloadSpy = vi.spyOn(topicListCopy, 'preloadTopicListCopy').mockImplementation(
+      () => new Promise<boolean>((resolve) => { finishPreload = resolve; }),
+    );
+    const applySpy = vi.spyOn(topicListCopy, 'applyTopicListCopySync').mockImplementation(() => undefined);
+
+    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
+    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AuthGuard>
+          <ProvisionalProbe />
+        </AuthGuard>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
+    // While the overlay preload is pending, the replayed shell must stay provisional
+    // rather than declaring old replayed capabilities confirmed prematurely.
+    expect(screen.getByTestId('replay-probe').textContent).toBe('provisional:off');
+    expect(applySpy).not.toHaveBeenCalled();
+
+    await act(async () => { finishPreload(true); });
+    await waitFor(() => expect(screen.getByTestId('replay-probe').textContent).toBe('confirmed:on'));
+    expect(applySpy).toHaveBeenCalledWith(true);
+
+    preloadSpy.mockRestore();
+    applySpy.mockRestore();
+  });
+
+  it('flips list and words together in one commit in both directions on live experiments.changed without remounting', async () => {
+    const ownerSession = {
+      remote: false as const,
+      instance_kind: 'personal' as const,
+      instance_role: 'owner' as const,
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+    };
+    if (!i18n.isInitialized) {
+      await i18n.init({
+        lng: 'zh',
+        fallbackLng: false,
+        resources: { zh: { translation: zhCatalog } },
+      });
+    } else {
+      i18n.addResourceBundle('zh', 'translation', zhCatalog, true, true);
+      await i18n.changeLanguage('zh');
+    }
+    topicListCopy.applyTopicListCopySync(false);
+
+    let mounts = 0;
+    const commits: Array<[boolean, string]> = [];
+    const LiveProbe = () => {
+      const on = useTopicListEnabled();
+      const [, bump] = useState(0);
+      useEffect(() => {
+        const onLanguageChanged = () => bump((count) => count + 1);
+        i18n.on('languageChanged', onLanguageChanged);
+        return () => { i18n.off('languageChanged', onLanguageChanged); };
+      }, []);
+      const word = i18n.t('workbench.nav.newChat');
+      commits.push([on, word]);
+      useEffect(() => { mounts += 1; }, []);
+      return <div data-testid="live-topic-list">{`${on ? 'on' : 'off'}:${word}`}</div>;
+    };
+
+    let releasePreload!: () => void;
+    const realPreload = topicListCopy.preloadTopicListCopy;
+    const preloadSpy = vi.spyOn(topicListCopy, 'preloadTopicListCopy').mockImplementation(
+      () => new Promise<boolean>((resolve) => {
+        releasePreload = () => { void realPreload().then(resolve); };
+      }),
+    );
+
+    api.getAuthSession.mockResolvedValue(ownerSession);
+    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AuthGuard>
+          <LiveProbe />
+        </AuthGuard>
+      </MemoryRouter>,
+    );
+
+    expect((await screen.findByTestId('live-topic-list')).textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`);
+    // Wait for passive effects so AuthGuard's guardStatusRef has committed 'ready' before the event.
+    await waitFor(() => expect(mounts).toBe(1));
+    expect(preloadSpy).not.toHaveBeenCalled();
+
+    // Turn on live: stays off + old word while overlay preloads, then flips both in one commit.
+    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
+    act(() => { announceExperimentsChanged(); });
+
+    await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('live-topic-list').textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`);
+
+    await act(async () => { releasePreload(); });
+    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe(`on:${topicListZhCatalog.workbench.nav.newChat}`));
+    expect(mounts).toBe(1);
+
+    // Turn back off live: flips both off in one commit without remounting.
+    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: false });
+    act(() => { announceExperimentsChanged(); });
+
+    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`));
+    expect(mounts).toBe(1);
+
+    // Zero render commits may ever hold a mixed pair (list on with old word, or list off with new word).
+    for (const [on, word] of commits) {
+      expect(word).toBe(on ? topicListZhCatalog.workbench.nav.newChat : zhCatalog.workbench.nav.newChat);
+    }
+
+    topicListCopy.applyTopicListCopySync(false);
+    preloadSpy.mockRestore();
   });
 });

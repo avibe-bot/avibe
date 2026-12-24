@@ -371,7 +371,9 @@ final class DeviceRequestsTests: XCTestCase {
         try await eventually { self.channel.requests.count > before }
     }
 
-    /// A lapse while receipts are going out keeps every one not yet sent.
+    /// A lapse while receipts are going out keeps every one: an answer that
+    /// comes after it is not acted on, and nothing more goes out. Both go out
+    /// once the link is usable again (the instance takes a repeated receipt).
     func testALapseDuringAFlushKeepsTheRest() async throws {
         let loop = makeLoop()
         let first = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(lease: "lease-a"), link: try use()))
@@ -392,7 +394,13 @@ final class DeviceRequestsTests: XCTestCase {
         links.suspend()
         await held.deliver()
         await flushed
-        XCTAssertEqual(try results.load().count, 1, "the one not yet sent is kept")
+        XCTAssertEqual(try results.load().count, 2, "neither is settled")
+        XCTAssertEqual(channel.requests.filter { $0.path == .result }.count, sentBefore + 1, "nothing more goes out")
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        confirmLinks()
+        await loop.flushResults()
+        XCTAssertTrue(try results.load().isEmpty)
+        XCTAssertEqual(channel.requests.filter { $0.path == .result }.count, sentBefore + 3)
     }
 
     /// A typed refusal of the request itself on progress says nothing is

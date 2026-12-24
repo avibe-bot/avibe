@@ -52,6 +52,10 @@ export type UpdatePanelModel = {
   /** A desktop-managed host whose desktop app is too old to take a check or a setting from here. */
   legacyHost?: boolean;
   checkedAt: string | null;
+  /** When an in-progress Runtime install started (server timestamp or local click time). */
+  installStartedAt?: string | null;
+  /** Suppresses the slow-network notice while the instance is not answering. */
+  suppressSlowInstallNotice?: boolean;
   /** None for a source build, which has no release to check. */
   status: UpdatePanelStatus | null;
 };
@@ -254,12 +258,14 @@ export function modelFromDesktopRelay(
 
 /** A standalone Runtime's own package check. */
 export function modelFromRuntime(info: VersionInfo, {
-  checking, installing, restarting, migrating = false, result, prereleases, autoUpdate = null, checkedAt,
+  checking, installing, restarting, migrating = false, disconnected = false, installStartedAt = null, result, prereleases, autoUpdate = null, checkedAt,
 }: {
   checking: boolean;
   installing: boolean;
   restarting: boolean;
   migrating?: boolean;
+  disconnected?: boolean;
+  installStartedAt?: string | null;
   result: { ok: boolean; target: string | null; outcome?: UpgradeOutcome | null } | null;
   prereleases: boolean | null;
   autoUpdate?: boolean | null;
@@ -324,6 +330,10 @@ export function modelFromRuntime(info: VersionInfo, {
     prereleases: prereleases === null ? null : { enabled: prereleases },
     autoUpdate: activeBlock || autoUpdate === null ? null : { enabled: autoUpdate },
     checkedAt,
+    installStartedAt: reported?.phase === 'installing'
+      ? reported.started_at
+      : installing ? installStartedAt : null,
+    suppressSlowInstallNotice: disconnected,
     status,
   };
 }

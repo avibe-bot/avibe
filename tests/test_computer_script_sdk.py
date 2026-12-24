@@ -1592,6 +1592,48 @@ export default async () => {
     assert calls[-1]["arguments"]["frame_id"] == "old-frame"
 
 
+def test_desktop_sdk_forwards_cross_display_drag_action(tmp_path: Path) -> None:
+    frame_response = _result(
+        {"frame_id": "drag-frame", "displays": [{"id": 1}, {"id": 2}]},
+        image=True,
+    )
+    result, _, requests = _run_node_script(
+        tmp_path,
+        '''
+import { computer } from "@avibe/computer";
+export default async () => {
+  const frame = await computer.desktop.observe();
+  return computer.desktop.input(frame.frame_id, {
+    kind: "drag",
+    from: { display_id: 1, x: 120, y: 80 },
+    to: { display_id: 2, x: 400, y: 240 },
+    steps: 10,
+    duration_ms: 250,
+  });
+};
+''',
+        desktop_responses={
+            "get_avibe_desktop_state": frame_response,
+            "avibe_desktop_input": _result({"effect": "unverifiable"}),
+        },
+    )
+    assert result["ok"] is True, result
+    assert result["result"]["effect"] == "unverifiable"
+    calls = [entry["payload"] for entry in requests if entry["path"].endswith("/request")]
+    assert [call["tool"] for call in calls] == ["get_avibe_desktop_state", "avibe_desktop_input"]
+    assert calls[-1]["descriptor"] is None
+    assert calls[-1]["arguments"] == {
+        "frame_id": "drag-frame",
+        "action": {
+            "kind": "drag",
+            "from": {"display_id": 1, "x": 120, "y": 80},
+            "to": {"display_id": 2, "x": 400, "y": 240},
+            "steps": 10,
+            "duration_ms": 250,
+        },
+    }
+
+
 def test_sdk_keeps_the_released_desktop_busy_alias(tmp_path: Path) -> None:
     payload, _server, _requests = _run_node_script(
         tmp_path,

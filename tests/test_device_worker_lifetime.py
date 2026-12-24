@@ -1,4 +1,5 @@
 """A dead preparing service must not leave optional work holding the next start's lock."""
+import contextlib
 import json
 import math
 import os
@@ -14,6 +15,7 @@ from config import paths
 from config.v2_config import V2Config
 from core import device_channel_release
 from storage.importer import repair_sqlite_state
+from tests.process_helpers import process_exited
 
 
 _START = '''
@@ -155,6 +157,8 @@ def test_parent_death_releases_optional_lock_for_next_service(tmp_path, monkeypa
             if parent.poll() is None:
                 parent.kill()
                 parent.wait(timeout=3)
-            if child is not None and child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
-                child.kill()
-                child.wait(timeout=3)
+            if child is not None:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    if not process_exited(child):
+                        child.kill()
+                        child.wait(timeout=3)

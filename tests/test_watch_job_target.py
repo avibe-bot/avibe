@@ -249,7 +249,8 @@ def _end_by_new(store: ManagedWatchStore, watch_id: str) -> None:
 )
 def test_ending_ownership_kills_the_job_process_tree(tmp_path: Path, end, reason: str) -> None:
     child_pid_file = tmp_path / "child.pid"
-    command = f"sleep 60 & echo $! > {child_pid_file}; wait"
+    child_pid_tmp = tmp_path / "child.pid.tmp"
+    command = f"sleep 60 & echo $! > {child_pid_tmp} && mv {child_pid_tmp} {child_pid_file}; wait"
 
     async def run() -> tuple[LocalJobHost, str, str]:
         store = ManagedWatchStore()
@@ -258,7 +259,7 @@ def test_ending_ownership_kills_the_job_process_tree(tmp_path: Path, end, reason
         watch_id = await host.hand_over(job_id)
         service = _service(store)
         await _start_service(service)
-        await _until(lambda: child_pid_file.exists() and child_pid_file.read_text().strip(), "no background child")
+        await _until(lambda: child_pid_file.exists(), "no background child")
         await _until(lambda: watch_id in service._active_tasks, "the job Watch never started")
         end(store, watch_id)
         await _until(lambda: host.status(job_id).state != "running", "the job outlived its Watch")
@@ -1005,10 +1006,16 @@ def test_vibe_stop_finds_a_foreground_job_after_wrapper_loss(tmp_path: Path) -> 
     # Use Python as the shell: macOS hides /bin/sleep's environment.
     host = LocalJobHost(str(watches_module.agent_jobs_dir()), shell=Shell(sys.executable))
     ready = tmp_path / "pid"
-    script = f"import os,time; open({str(ready)!r},'w').write(str(os.getpid())); time.sleep(30)"
+    ready_tmp = tmp_path / "pid.tmp"
+    script = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(ready_tmp)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        f"os.replace({str(ready_tmp)!r}, {str(ready)!r}); "
+        "time.sleep(30)"
+    )
     job_id = asyncio.run(_start_job(host, tmp_path, script))
     try:
-        asyncio.run(_until(lambda: ready.exists() and ready.stat().st_size, "child did not start"))
+        asyncio.run(_until(lambda: ready.exists(), "child did not start"))
         wrapper = host.meta(job_id)["process"]["pid"]
         os.kill(wrapper, signal.SIGKILL)
         asyncio.run(_until(lambda: not psutil.pid_exists(wrapper), "wrapper was not reaped"))

@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.engine import Connection
 
 from core.agent_input import RETRY_HARNESS_SOURCE, format_harness_time
@@ -70,7 +70,7 @@ def notice_retryable(notice: dict[str, Any] | None) -> bool:
 
 
 def _notice(conn: Connection, session_id: str, notice_id: str) -> dict[str, Any]:
-    notice = messages_service.get_message(conn, notice_id, session_id=session_id)
+    notice = messages_service.get_message(conn, notice_id, session_id=session_id, plain_quota=False)
     if notice is None:
         notice = _workspace_notice(conn, session_id, notice_id)
     if not notice_retryable(notice):
@@ -108,6 +108,48 @@ def _retained_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, A
     return retained
 
 
+def work_finished_since(conn: Connection, turn: dict[str, Any]) -> bool:
+    """Every accepted input must have finished, including steers beside a carried report."""
+    from storage import quota_continuations
+
+    def root(row):
+        return (deliveries.turn_carry(row) or {}).get("original_id", row["id"])
+
+    sid = turn["session_id"]
+    later = conn.execute(text("""
+        SELECT later.rowid, later.id, later.terminal_outcome
+        FROM session_turns AS source CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
+        WHERE source.id=:tid AND later.rowid > source.rowid AND later.session_id=:sid
+        AND later.terminal_outcome IN ('failed', 'completed')
+    """), {"tid": turn["id"], "sid": sid}).all()
+    if not any(outcome == "completed" for _, _, outcome in later):
+        return False
+    pending = {root(row) for row in deliveries.deliveries_for_turn(conn, turn["id"]) if row["state"] == "accepted"}
+    if not pending:
+        return False
+    # A quota attempt takes all the work of each cut it continues. Ordinary
+    # carries take just their own inputs, possibly in separate Turns.
+    work = {turn["id"]: pending.copy()}
+    for _, tid, outcome in sorted(later):
+        taken = set()
+        for row in deliveries.deliveries_for_turn(conn, tid):
+            if row["state"] == "accepted":
+                taken.add(root(row))
+                for cut in quota_continuations.cuts(row):
+                    taken.update(work.get(cut["cut_turn_id"], ()))
+        if outcome == "completed":
+            pending.difference_update(taken)
+            if not pending:
+                # A late accepted report can have its own carry outside the wait.
+                with conn.execute(select(message_deliveries.c.id, message_deliveries.c.delivery_history_json).where(
+                    message_deliveries.c.session_id == sid, message_deliveries.c.state.in_(("queued", "reserved")),
+                )) as waiting:
+                    return not any(root(row) in work[turn["id"]] for row in waiting.mappings())
+        elif taken & pending:
+            work[tid] = taken & pending
+    return False
+
+
 def _validate_boundary(
     conn: Connection,
     notice: dict[str, Any],
@@ -131,6 +173,21 @@ def _validate_boundary(
         or (turn["backend"] != session["agent_backend"] and turn["terminal_outcome"] != "not_written")
     ):
         raise RetryUnavailable("retry_not_available")
+    if turn["backend"] == "claude" and turn["terminal_outcome"] == "failed" and notice.get("id"):
+        # The private receiver fact must still match at the press AND queue admission.
+        raw = conn.execute(select(messages.c.metadata_json).where(messages.c.id == notice["id"])).scalar_one()
+        exit_fact = json.loads(raw).get("claude_process_exited")
+        if isinstance(exit_fact, dict):
+            if not exit_fact.get("native") or exit_fact["native"] != session["native_session_id"]:
+                raise RetryUnavailable("retry_stale")
+            turn["claude_exit_code"] = exit_fact.get("code")
+    if has_newer_work(conn, turn) or work_finished_since(conn, turn):
+        raise RetryUnavailable("retry_stale")
+    return _validate_retry_inputs(conn, turn, exclude_ids)
+
+
+def has_newer_work(conn: Connection, turn: dict[str, Any]) -> bool:
+    session_id, turn_id = turn["session_id"], turn["id"]
     # Stale once anything newer than this failure ran or runs: a live Turn, or a
     # Turn that took an input no failed or stopped Turn carried, or one whose
     # inputs left it (a Turn stopped before its write). Turns of carried inputs
@@ -155,11 +212,11 @@ def _validate_boundary(
         ))
         .limit(1)
     )
-    latest = (
-        turn_id if source_created is not None and conn.execute(newer_work).first() is None else None
-    )
-    if latest != turn_id:
-        raise RetryUnavailable("retry_stale")
+    return source_created is None or conn.execute(newer_work).first() is not None
+
+
+def _validate_retry_inputs(conn: Connection, turn: dict[str, Any], exclude_ids: set[str]) -> dict[str, Any]:
+    session_id = turn["session_id"]
     if turn["state"] != "terminal":
         raise RetryUnavailable("retry_busy")
     if turn["terminal_outcome"] not in {"failed", "not_written"} or turn["settled_by"] in {
@@ -287,19 +344,26 @@ def _retry_inputs(conn: Connection, session_id: str, turn_id: str) -> tuple[list
 def _continuation_input(
     envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any], language: str,
 ) -> InputEnvelope:
-    if turn["backend"] != "vibey":
+    code = turn.get("claude_exit_code")
+    if turn["backend"] == "claude" and type(code) is int:
+        cause = f"signal {-code}" if code < 0 else f"exit code {code}"
+        reason = f"the Claude Code process ended ({cause})"
+    elif turn["backend"] == "vibey":
+        # Only Vibey uses the public notice. Claude's line includes advice for the person.
+        reason = " ".join(notice["text"].split()).rstrip(".。 ")
+        if len(reason) > 300:
+            reason = reason[:299] + "…"
+    else:
         return replace(envelope, dispatch_text="continue")
     terminal_at = turn.get("terminal_at") or notice["created_at"]
     failed_at = format_harness_time(datetime.fromisoformat(terminal_at.replace("Z", "+00:00")).astimezone())
     retry_at = format_harness_time(datetime.now().astimezone())
-    # The public notice, never local error detail, provider diagnostics or the POST body.
-    reason = " ".join(notice["text"].split()).rstrip(".。 ")
-    if len(reason) > 300:
-        reason = reason[:299] + "…"
     fact = HarnessFact(
         model_text=f"Your previous Turn failed at {failed_at}: {reason}. Retry was requested at {retry_at}.",
         display_key="harness.retried",
     )
+    if turn["backend"] == "claude":
+        return replace(envelope, dispatch_text=fact.model_text)
     return replace(
         envelope, sender=InputSender("harness", name=RETRY_HARNESS_SOURCE), kind="harness", message_kind="system",
         provenance=replace(envelope.provenance, origin="harness"),
@@ -371,14 +435,14 @@ def reserve_retry(
     else:
         retry_input = _continuation_input(envelope, turn, notice, language)
         admit_input(conn, retry_input, delivery_id=delivery_id, history=binding)
-    content = dict(notice["content"])
-    # ``failure_source`` is read, never stored (``messages_service._row_to_payload``).
-    content.pop("failure_source", None)
-    content["failure_retry"] = {"delivery_id": delivery_id}
+    # Patch only the binding. A projected notice can include display-only text
+    # and failure_source, and the stored JSON may hold a legacy row's only text.
     conn.execute(
         update(messages)
         .where(messages.c.id == notice_id, messages.c.session_id == notice.get("row_session_id", session_id))
-        .values(content_json=json.dumps(content, ensure_ascii=False))
+        .values(content_json=func.json_set(
+            messages.c.content_json, "$.failure_retry", func.json_object("delivery_id", delivery_id),
+        ))
     )
     saved = deliveries.get_delivery(conn, delivery_id)
     assert saved is not None
@@ -423,7 +487,8 @@ def workspace_notice_retry_available(
             {"session_id": session_id, "metadata": {"turn_id": turn_id}},
             exclude_ids={row["id"] for row in retained},
         )
-    except RetryUnavailable:
+    except Exception:
+        # A failed read is not permission to retry, nor a reason to lose the notices page.
         return False
     # A retained input bound to an Agent Run that has already ended can never
     # start: the start claim retires it (``SessionTurnManager._delivery_agent_runs_can_start``),
