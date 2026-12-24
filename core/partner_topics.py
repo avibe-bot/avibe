@@ -152,7 +152,26 @@ def addressed(rows):
     return result
 
 
-def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None):
+def _quota_notice(turn, cut):
+    """Explain this ending only. A private answer never inherits the main chat's wait."""
+    from storage.quota_notices import future_reset
+
+    if (turn['terminal_outcome'] != 'failed' or turn.get('start_receipt_outcome') != 'accepted'
+            or not isinstance(cut, dict) or cut.get('cause') != 'quota_cut'
+            or cut.get('turn_id') != turn['id'] or cut.get('at') != turn['terminal_at']
+            or cut.get('backend') != turn['backend'] or not cut.get('source_id')):
+        return None
+    source = cut.get('source_label')
+    if not isinstance(source, str) or not source.strip():
+        return None
+    notice = {'source': source, 'waiting': False}
+    if future_reset(cut):
+        notice['reset_at'] = cut['reset_at']
+    return notice
+
+
+def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
+            quota_notice=None):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
@@ -177,15 +196,22 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
     if not silent:
-        parsed = process_reply(text, include_quick_replies=True)
-        error = failed or not parsed.text.strip()
-        body = error_text(None if failed else 'empty_response', lang) if error else parsed.text
-        options = buttons or [item.text for item in parsed.buttons]
-        buttons = {'quick_replies': options} if options and not error else {}
+        if failed and match and quota_notice:
+            from vibe.i18n import t
+
+            error = True
+            body = t('modelHub.recovery.quota', lang, source=quota_notice['source'])
+            content = {'quota_notice': quota_notice}
+        else:
+            parsed = process_reply(text, include_quick_replies=True)
+            error = failed or not parsed.text.strip()
+            body = error_text(None if failed else 'empty_response', lang) if error else parsed.text
+            options = buttons or [item.text for item in parsed.buttons]
+            content = {'quick_replies': options} if options and not error else {}
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
             author_id=agent, author_name=handle, message_type='error' if error else 'result',
-            text=body, content=buttons, native_message_id=native)
+            text=body, content=content, native_message_id=native)
         update = update.values(last_active_at=row['created_at'], updated_at=row['created_at'])
     conn.execute(update)
     return sid, status, row
@@ -247,6 +273,7 @@ def settle(conn, turn, rows):
             if inputs.difference(json.loads(pending or '{}')):
                 silent = False
                 break
+    quota_notice = _quota_notice(turn, facts.get('ending'))
     said = _said(conn, turn)
     for sid, inputs in rooms.items():
         for earlier in said:
@@ -254,7 +281,7 @@ def settle(conn, turn, rows):
             _defer(conn, _answer(conn, sid, turn['session_id'], heard, earlier.content_text))
             inputs = inputs - heard
         _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
-                             buttons=facts.get('topic_buttons')))
+                             buttons=facts.get('topic_buttons'), quota_notice=quota_notice))
 
 
 def publish(engine, change):

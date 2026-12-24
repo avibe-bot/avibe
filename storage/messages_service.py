@@ -28,6 +28,7 @@ from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
     WORKSPACE_NOTICE_SESSION_ID,
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
+    is_partner_topic,
     visible_bot_session_ids,
 )
 from core.agent_input import RETRY_HARNESS_SOURCE
@@ -137,6 +138,18 @@ def _row_to_payload(
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
         content.pop("retry_done", None)
+        if row.get('type') == 'error' and row.get('author') == 'agent' and is_partner_topic(row.get('session_id')):
+            # A topic's stored quota error can explain the cut, never grant an action.
+            content.pop('quota_continuation', None)
+            notice = content.pop('quota_notice', None)
+            if isinstance(notice, dict) and notice.get('waiting') is False:
+                from storage.quota_notices import future_reset
+
+                source = notice.get('source')
+                if isinstance(source, str) and source.strip():
+                    content['quota_notice'] = {'source': source, 'waiting': False}
+                    if future_reset(notice):
+                        content['quota_notice']['reset_at'] = notice['reset_at']
         # The public payload (also used for revision receipts) still has both spellings.
         if row.get("content_text") is not None:
             content.setdefault("text", row["content_text"])
@@ -2783,7 +2796,6 @@ def get_inbox_session(
     """Return one session's inbox row (or None if it has no agent ``result`` /
     terminal ``notify`` yet). Used to build realtime ``inbox.session.updated``
     payloads."""
-    from storage.agent_session_rows import is_partner_topic
     from storage import topic_list_setting
     topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
     rows = list_inbox_sessions(conn, platform=platform, topics=topics, only_session=session_id, limit=1)["sessions"]
