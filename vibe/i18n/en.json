@@ -1153,6 +1153,7 @@
     },
     "stop": {
       "noActiveSession": "No active session to stop for this channel.",
+      "noActiveSessionSlackSlash": "No active session to stop for this channel. Slack doesn't say which thread /stop was typed in; to stop work in a thread, mention Avibe there with \"stop\".",
       "waitCanceled": "Stopped. It will not continue when the quota returns."
     }
   },
@@ -1602,9 +1603,15 @@
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
-      "quota_reset": "{source} quota used up. Expected back {month} {day}, {time}.",
+      "quota_reset": "{source} quota used up. Back {duration}.",
       "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
-      "quota_continue_reset": "{source} quota used up. Expected back {month} {day}, {time}; this Session continues by itself then.",
+      "quota_continue_reset": "{source} quota used up. Back {duration}; this Session continues by itself then.",
+      "quota_duration_few_minutes": "in a few minutes",
+      "quota_duration_minutes": "in about {count} minutes",
+      "quota_duration_hour": "in about an hour",
+      "quota_duration_hours": "in about {count} hours",
+      "quota_duration_day": "in about a day",
+      "quota_duration_days": "in about {count} days",
       "ended": "This model request could not complete. Automatic recovery has ended. You can retry later or choose another model."
     },
     "launch": {

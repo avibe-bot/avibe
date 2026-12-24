@@ -7218,6 +7218,12 @@
       "cancel": "不用继续",
       "cancelFailed": "没能取消，可以再点一次。"
     },
+    "quotaNotice": {
+      "plain": "{{source}} 额度已用完。",
+      "plainReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复。",
+      "waiting": "{{source}} 额度已用完，恢复后自动继续。",
+      "waitingReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复，届时自动继续。"
+    },
     "collapse": "收起",
     "harnessGroup": {
       "count": "{{count}} 条 Harness 消息",

@@ -346,7 +346,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
     <div
       ref={surfaceRef}
       data-new-topic-page=""
-      className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent"
+      className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[calc(var(--app-vvh)-var(--macos-stale-login-session-notice-h,0px))] md:bg-transparent"
     >
       {/* Header: Back, and whom it is with. Nothing to visualize, rename, or archive yet. */}
       <div

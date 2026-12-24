@@ -157,6 +157,7 @@ def _row_to_payload(
 
         # Only project live ownership; stored content cannot advertise a wait.
         content.pop("quota_continuation", None)
+        content.pop("quota_notice", None)
         try:
             text = quota_notices.project(conn, row, metadata, content, plain=plain_quota) or text
         except Exception:
@@ -1108,7 +1109,7 @@ def find_in_session(
                     from storage import quota_notices
 
                     if projected is None:
-                        projected = quota_notices.display_wait(conn, session_id)
+                        projected = quota_notices.display_wait(conn, session_id, timed=False)
                     if projected is not None:
                         text = projected.get(row["id"]) or quota_notices.plain_text(conn, session_id, row["id"], metadata) or text
                 if not text:
@@ -2702,7 +2703,7 @@ def list_inbox_sessions(
             from storage import quota_notices
 
             sid, mid = row["session_id"], row["preview_id"]
-            live = quota_notices.display_wait(conn, sid)
+            live = quota_notices.display_wait(conn, sid, timed=False)
             if live is not None:
                 preview = live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(row['preview_meta'])) or preview
         if not preview and row["preview_json"]:

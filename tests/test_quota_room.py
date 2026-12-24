@@ -949,5 +949,6 @@ async def test_timed_room_line_uses_existing_localized_projection(room):
     await room.person("go")
     reset = datetime.now(timezone.utc) + timedelta(minutes=12)
     await room.cut(reset=reset)
-    assert len(room.sends) == 1 and reset.astimezone().strftime("%H:%M") in room.sends[0][2]
-    assert "届时自动继续" in room.sends[0][2]
+    assert len(room.sends) == 1
+    assert room.sends[0][2] == "Fixture 额度已用完，约 15 分钟后恢复，届时自动继续。"
+    assert reset.astimezone().strftime("%H:%M") not in room.sends[0][2]
