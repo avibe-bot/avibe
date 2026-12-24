@@ -15,9 +15,38 @@ from storage.importer import ensure_sqlite_state
 from storage.models import mail_decisions, mail_friends, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
+from tests.test_mail_identity import synthetic_slots as synthetic_slots
 from tests.test_mail_peer import BINDING, BOB, HOME, OTHER, PRIVATE, ROTATED, _friend, _owner, _from_friend as _receive
 from vibe import binding_admission as gate, binding_reset as reset
 from vibe.mail_identity import mail_key_path
+
+
+def test_same_instance_repair_preserves_open_names_friends_and_key(pairing_host, synthetic_slots):
+    from config.v2_config import V2Config
+    from core.mail_pins import Binding
+    from storage.models import mail_names as names
+    from vibe import mail_identity, remote_access
+
+    origin = "https://backend.test"
+    assert remote_access.pair("key_A", origin)["ok"]
+    config = V2Config.load()
+    binding = Binding(origin, config.remote_access.vibe_cloud.instance_id)
+    installed = mail_identity.install_candidate(mail_identity.create_candidate())
+    key_file = mail_key_path().read_bytes()
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        mail_names.edit(conn, "open", {"bot": "main", "name": "desk"})
+        _friend(conn, BOB, binding)
+        before = conn.execute(select(names)).one(), conn.execute(select(mail_friends)).one()
+    assert remote_access.pair("rotate-in-place", origin)["ok"]
+    updated = V2Config.load()
+    assert updated.remote_access.vibe_cloud.instance_id == binding.local_instance_id
+    assert remote_access.device_binding(updated) != remote_access.device_binding(config)
+    assert mail_identity.read_snapshot().current == installed.current and mail_key_path().read_bytes() == key_file
+    with engine.connect() as conn:
+        assert (conn.execute(select(names)).one(), conn.execute(select(mail_friends)).one()) == before
+        assert mail_names.writer(conn, "main") == "desk"
 
 
 def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(paired_reset_base, monkeypatch):

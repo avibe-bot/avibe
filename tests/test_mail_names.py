@@ -113,6 +113,30 @@ def test_handle_stays_reserved_when_only_a_closed_mailbox_remains(management_htt
         assert exc.value.code == "bot_handle_taken"
 
 
+def test_reset_probe_reads_open_names_even_when_paused_without_creating_or_waiting(tmp_path, monkeypatch):
+    from config import paths
+    from contextlib import closing
+
+    path = tmp_path / "local #1.db"
+    monkeypatch.setattr(paths, "get_sqlite_state_path", lambda: path)
+    assert not mail_names.has_open_mailbox() and not path.exists()
+    path.write_bytes(b"not a database")
+    assert not mail_names.has_open_mailbox() and path.read_bytes() == b"not a database"
+    path.unlink()
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE state_meta (key TEXT)")
+        assert not mail_names.has_open_mailbox()
+        db.execute("CREATE TABLE mail_names (closed_at TEXT)")
+        db.execute("INSERT INTO mail_names VALUES ('closed')")
+        db.commit()
+        assert not mail_names.has_open_mailbox()
+        db.execute("INSERT INTO mail_names VALUES (NULL)")
+        db.commit()
+        assert mail_names.has_open_mailbox()
+        db.execute("BEGIN EXCLUSIVE")
+        assert not mail_names.has_open_mailbox()
+
+
 def test_names_have_one_exact_spelling_and_no_implicit_handles():
     for name in ("a", "", "9" * 33, "éx", "UP", "aa\n", "a_b", "-a", "a-", "postmaster", "abuse", "mailer-daemon", "noreply"):
         with pytest.raises(mail_names.Refused):

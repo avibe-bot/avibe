@@ -1382,7 +1382,7 @@ def test_same_owner_repair_can_settle_while_withdrawn(homes):
     server.devices["Two"] = uid()
     relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
     assert not relay.settle(key, [Receipt(first.id, first.lease_token, None)])
-    assert not relay.settle(key, [Receipt(second.id, second.lease_token, "no_such_bot")])
+    assert not relay.settle(key, [Receipt(second.id, second.lease_token, "refused")])
     assert not server.rows and len(server.notes) == 1
 
 

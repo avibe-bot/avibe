@@ -52,6 +52,22 @@ def advertises_mail(conn: Connection, bot: str) -> bool:
     return bool(conn.scalar(select(own if LETTERS_RELEASED else _preview() & own)))
 
 
+def has_open_mailbox() -> bool:
+    """Best-effort disclosure before reset, even during a preview pause. Never bootstrap or wait for SQLite."""
+    try:
+        import sqlite3
+        from contextlib import closing
+        from config.paths import get_sqlite_state_path
+
+        path = get_sqlite_state_path()
+        if not path.is_file():
+            return False
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            return db.execute("SELECT 1 FROM mail_names WHERE closed_at IS NULL LIMIT 1").fetchone() is not None
+    except Exception:
+        return False
+
+
 def open_generation(conn: Connection) -> str | None:
     """One covering index seek. Even an immediate close/reopen changes the fence."""
     return conn.scalar(select(names.c.generation).filter_by(closed_at=None).limit(1))

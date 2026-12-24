@@ -101,6 +101,10 @@ TEXT = {
     ),
     "reset_lose_links": "  - Every link already sent (Show Pages, files) stops working.",
     "reset_lose_health": "  - Health data already synced is deleted; connect Health again on the iPhone.",
+    "reset_lose_mail": (
+        "  - Every mailbox on this Avibe closes, and friends have to be added again.\n"
+        "    The letters stay on this computer."
+    ),
     "reset_lose_name": (
         "  - {host} does not move with this computer.\n"
         "    How to take a name back is shown after this step."
@@ -621,6 +625,8 @@ def _health_data_present() -> bool:
 
 def _print_reset_disclosure(ctx: _Context, intro: str | None, *, bound: bool) -> None:
     """Everything the reset discards and keeps, printed before the one question."""
+    from core.mail_names import has_open_mailbox
+
     host = ctx.host or TEXT["current_domain"]
     if intro is not None:  # Otherwise the list of the two ways has just named it.
         print()
@@ -640,6 +646,8 @@ def _print_reset_disclosure(ctx: _Context, intro: str | None, *, bound: bool) ->
         _say("reset_lose_way_back")
     if _health_data_present():
         _say("reset_lose_health")
+    if has_open_mailbox():
+        _say("reset_lose_mail")
     if bound:
         _say("reset_lose_name", host=ctx.host or TEXT["current_domain"].capitalize())
     print()
@@ -749,6 +757,8 @@ def _ask(key: str, **values) -> bool:
 
 def _print_unbind_disclosure(ctx: _Context, hint: str | None = None) -> None:
     """What deleting first discards and keeps; the two-ways list has just named it."""
+    from core.mail_names import has_open_mailbox
+
     host = ctx.host or TEXT["current_domain"]
     owner = TEXT["unbind_owner_hint"].format(hint=hint) if hint else TEXT["unbind_owner_unknown"].format(host=host)
     print()
@@ -760,6 +770,8 @@ def _print_unbind_disclosure(ctx: _Context, hint: str | None = None) -> None:
     _say("reset_lose_links")
     if _health_data_present():
         _say("reset_lose_health")
+    if has_open_mailbox():
+        _say("reset_lose_mail")
     _say("unbind_lose_name", host=host)
     print()
     _say("reset_keep")
@@ -895,6 +907,7 @@ def _offer_unbind(ctx: _Context) -> str:
 
 def run_reset() -> int:
     """`vibe remote reset`: clear the binding saved here; never a request to avibe.bot."""
+    from core.mail_names import has_open_mailbox
     from vibe import binding_reset
     from vibe.binding_admission import OperationBusy, reset_in_progress
     from vibe.desktop_local_instance import LocalInstanceError
@@ -920,6 +933,8 @@ def run_reset() -> int:
         _say("reset_lose_links")
         if _health_data_present():
             _say("reset_lose_health")
+        if has_open_mailbox():
+            _say("reset_lose_mail")
         print()
         _say("reset_keep")
         print()
