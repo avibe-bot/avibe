@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -41,6 +42,7 @@ def record_closed(conn: Connection, row: Row, run_ids: list[str], reason: str) -
 
 def cancel_queued(
     engine: Engine, session_id: str, delivery_id: str | None = None, *, stopped_by: str | None = None,
+    matches: Callable[[Row], bool] | None = None,
 ) -> bool:
     from storage.agent_session_rows import reserve_write_lock
 
@@ -48,6 +50,8 @@ def cancel_queued(
     with engine.connect() as conn:
         observed = pending(conn, session_id)
     if not observed or observed["state"] != "queued" or (delivery_id is not None and observed["id"] != delivery_id):
+        return False
+    if matches and not matches(observed):
         return False
     from storage.background import run_update_event_transaction
     from storage.db import SQLITE_WRITE_RETRY_DELAYS, _is_sqlite_busy
@@ -61,12 +65,17 @@ def cancel_queued(
                 writing = True
                 reserve_write_lock(conn)
                 row = pending(conn, session_id)
-                if not row or row["state"] != "queued" or row["id"] != observed["id"]:
+                # A later quota cut can reuse this very Delivery. Recheck its
+                # newest source while holding the same writer as retirement.
+                if (not row or row["state"] != "queued" or row["id"] != observed["id"]
+                        or (matches and not matches(row))):
                     writing = False
                     return False
                 retired = store.retire_not_written(
                     conn, session_id, row["id"], reason="quota_continuation_stopped", stopped_by=stopped_by,
                 )
+                if matches and not retired:
+                    raise RuntimeError("pinned quota wait retirement lost")
                 writing = False
             break
         except Exception as exc:
@@ -128,6 +137,11 @@ async def selected_route(controller: Any, session_id: str) -> tuple[str, str] | 
 def cuts(row: Row) -> list[Row]:
     return [event for event in store._history(row.get("delivery_history_json"))["events"]
             if isinstance(event, dict) and event.get("kind") == KIND]
+
+
+def latest_cut_turn_id(row: Row) -> str | None:
+    history = cuts(row)
+    return history[-1]["cut_turn_id"] if history else None
 
 
 def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
