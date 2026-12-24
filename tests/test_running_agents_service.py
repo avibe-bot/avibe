@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import types
+from contextlib import nullcontext
 
 import pytest
 
@@ -27,6 +28,17 @@ class _AsyncFlag:
     async def __call__(self, *args, **kwargs):
         self.called = True
         return self.ret
+
+
+def _stop_manager(**kwargs):
+    """No continuation; use the isolated test database for queued retirement."""
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    return types.SimpleNamespace(can_continue_after_stop=_AsyncFlag(ret=False), defer_room_during_stop=nullcontext,
+                                 _sqlite_engine=lambda: engine, **kwargs)
 
 
 class _FakeClaudeClient:
@@ -1159,7 +1171,7 @@ def test_end_opencode_cancels_active_task():
         return True
 
     controller = _make_controller(opencode=oc)
-    controller.session_turns = types.SimpleNamespace(is_in_flight=lambda sid: False)
+    controller.session_turns = _stop_manager(is_in_flight=lambda sid: False)
     controller.command_handler = types.SimpleNamespace(handle_stop=_handle_stop)
     res = asyncio.run(
         running_agents.end_running_agent(
@@ -1267,7 +1279,7 @@ def test_end_active_opencode_reports_a_retirement_that_failed():
         return True
 
     controller = _make_controller(opencode=agent)
-    controller.session_turns = types.SimpleNamespace(is_in_flight=lambda sid: False)
+    controller.session_turns = _stop_manager(is_in_flight=lambda sid: False)
     controller.command_handler = types.SimpleNamespace(handle_stop=_handle_stop)
 
     result = asyncio.run(
@@ -1332,7 +1344,7 @@ def test_end_opencode_settles_durable_owner_after_poll_is_gone(monkeypatch):
             return {"ok": True, "status": "stale_released", "reason": "runtime_gone"}
 
     cancel = _Cancel()
-    manager = types.SimpleNamespace(
+    manager = _stop_manager(
         is_in_flight=lambda sid: False,
         cancel=cancel,
     )
@@ -1399,7 +1411,7 @@ def test_end_active_workbench_turn_settles_via_manager(monkeypatch):
             platform_specific={"agent_session_target": {"agent_backend": "claude"}}
         ),
     )
-    manager = types.SimpleNamespace(
+    manager = _stop_manager(
         is_in_flight=lambda sid: sid == "ses-wb",
         cancel=cancel,
         in_flight={"ses-wb": wb_entry},
@@ -1426,7 +1438,7 @@ def test_end_active_im_turn_uses_canonical_stop_path(monkeypatch):
     # canonical /stop path so backend adapters release pending requests, runtime
     # gates, and terminal silent results before their registries change.
     cancel = _AsyncFlag()
-    manager = types.SimpleNamespace(is_in_flight=lambda sid: False, cancel=cancel)
+    manager = _stop_manager(is_in_flight=lambda sid: False, cancel=cancel)
     seen = {}
 
     async def _handle_stop(context):
@@ -1696,7 +1708,7 @@ def test_end_active_codex_frees_runtime_after_stop():
     transport = types.SimpleNamespace(is_alive=True, _process=None, stop=AsyncMock())
     install_codex_transport(agent, "/w", transport, sessions={"b1": "th1"})
     controller = _make_controller(codex=agent)
-    controller.session_turns = types.SimpleNamespace(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
+    controller.session_turns = _stop_manager(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
     controller.command_handler = types.SimpleNamespace(handle_stop=_handle_stop)
 
     res = asyncio.run(
@@ -1737,7 +1749,7 @@ def test_end_active_codex_reports_a_teardown_failure_after_a_successful_stop():
     # The app-server serves another Session.
     install_codex_transport(agent, "/w", transport, sessions={"b1": "th1", "b2": "th2"})
     controller = _make_controller(codex=agent)
-    controller.session_turns = types.SimpleNamespace(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
+    controller.session_turns = _stop_manager(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
     controller.command_handler = types.SimpleNamespace(handle_stop=_handle_stop)
 
     res = asyncio.run(
@@ -1810,7 +1822,7 @@ def test_end_active_codex_clears_stale_row_even_when_stop_fails():
     # The app-server is already gone.
     agent = _codex_shell(mgr, treg, _runtime_turn_key_for_base_session=lambda b: f"{b}:/w")
     controller = _make_controller(codex=agent)
-    controller.session_turns = types.SimpleNamespace(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
+    controller.session_turns = _stop_manager(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
     controller.command_handler = types.SimpleNamespace(handle_stop=_handle_stop)
 
     res = asyncio.run(
@@ -2022,7 +2034,7 @@ def test_end_does_not_cancel_unrelated_durable_owner_when_clicked_row_is_live(
         cancel_called["v"] = True
         return {"ok": True, "status": "stale_released", "reason": "runtime_gone"}
 
-    manager = types.SimpleNamespace(
+    manager = _stop_manager(
         is_in_flight=lambda sid: False,
         cancel=_cancel,
     )
@@ -2079,7 +2091,7 @@ def test_end_rechecks_live_state_idle_to_active(monkeypatch):
     cleanup = _AsyncFlag()
     controller = _make_controller()
     controller.claude_active_sessions = {"slack_z:/w"}  # live registry says ACTIVE now
-    controller.session_turns = types.SimpleNamespace(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
+    controller.session_turns = _stop_manager(is_in_flight=lambda sid: False, cancel=_AsyncFlag())
     controller.command_handler = types.SimpleNamespace(handle_stop=_handle_stop)
     controller.session_handler = types.SimpleNamespace(
         claude_sessions={"slack_z:/w": object()}, cleanup_session=cleanup
