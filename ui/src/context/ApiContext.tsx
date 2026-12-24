@@ -316,6 +316,8 @@ const HARNESS_DEFERRED_METHODS: Record<keyof HarnessApi, true> = {
   deleteHarnessWatch: true,
   listHarnessRuns: true,
   getHarnessRun: true,
+  listHarnessWaits: true,
+  runHarnessTaskNow: true,
 };
 
 export const useApi = () => {

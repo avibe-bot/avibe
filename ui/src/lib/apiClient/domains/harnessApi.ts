@@ -8,7 +8,10 @@ import type {
   HarnessRunsParams,
   HarnessRunsResult,
   HarnessTask,
+  HarnessTaskRunNowResult,
   HarnessTasksResult,
+  HarnessWaitsParams,
+  HarnessWaitsResult,
   HarnessWatch,
   HarnessWatchesResult,
 } from '../types';
@@ -19,6 +22,7 @@ export function createHarnessApi(transport: ApiTransport) {
     getCachedJson,
     deleteJson,
     patchJson,
+    postJson,
   } = transport;
 
   return {
@@ -134,6 +138,28 @@ export function createHarnessApi(transport: ApiTransport) {
     getHarnessRun: (runId: string): Promise<{ ok: boolean; run: HarnessRun }> =>
       getCachedJson<{ ok: boolean; run: HarnessRun }>(
         `/api/harness/runs/${encodeURIComponent(runId)}`,
+      ),
+    listHarnessWaits: (
+      params?: HarnessWaitsParams,
+      opts?: { handleError?: boolean; cache?: boolean },
+    ): Promise<HarnessWaitsResult> => {
+      const search = new URLSearchParams();
+      if (params?.group) search.set('group', params.group);
+      if (params?.owner) search.set('owner', params.owner);
+      if (params?.q) search.set('q', params.q);
+      if (params?.page) search.set('page', String(params.page));
+      if (params?.limit) search.set('limit', String(params.limit));
+      const qs = search.toString();
+      return getCachedJson<HarnessWaitsResult>(
+        qs ? `/api/harness/waits?${qs}` : '/api/harness/waits',
+        undefined,
+        opts,
+      );
+    },
+    runHarnessTaskNow: (taskId: string): Promise<HarnessTaskRunNowResult> =>
+      postJson<HarnessTaskRunNowResult>(
+        `/api/harness/tasks/${encodeURIComponent(taskId)}/run`,
+        {},
       ),
   };
 }

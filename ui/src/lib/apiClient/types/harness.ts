@@ -55,6 +55,8 @@ export type HarnessDefinitionState = {
 export type HarnessTask = HarnessSessionSummary & HarnessDefinitionState & {
   id: string;
   name: string | null;
+  owner?: HarnessWaitOwner | null;
+  wait_group?: HarnessWaitGroup | null;
   agent_name: string | null;
   agent_display_name?: string | null;
   backend_display_name?: string | null;
@@ -113,6 +115,8 @@ export type HarnessWatchRuntime = {
 export type HarnessWatch = HarnessSessionSummary & HarnessDefinitionState & {
   id: string;
   name: string | null;
+  owner?: HarnessWaitOwner | null;
+  wait_group?: HarnessWaitGroup | null;
   agent_name: string | null;
   agent_display_name?: string | null;
   backend_display_name?: string | null;
@@ -326,6 +330,60 @@ export type HarnessBootstrapResult = {
   counts: HarnessCountsResult;
   tab: 'tasks' | 'watches' | 'runs';
   page: HarnessTasksResult | HarnessWatchesResult | HarnessRunsResult;
+};
+
+export type HarnessWaitGroup = 'waiting' | 'problem' | 'paused' | 'finished';
+
+export type HarnessWaitOwner = {
+  session_id: string | null;
+  title: string | null;
+  handle: string | null;
+  deleted: boolean;
+};
+
+export type HarnessWaitRow = {
+  kind: 'task' | 'watch';
+  id: string;
+  name: string | null;
+  owner: HarnessWaitOwner;
+  lifecycle_state: HarnessLifecycleState | null;
+  health: HarnessDefinitionHealth | null;
+  consecutive_failures: number;
+  problem: boolean;
+  next_run_at: string | null;
+  waiting_since: string | null;
+  finished_at: string | null;
+  runtime: { running: boolean | null } | null;
+};
+
+export type HarnessWaitCounts = {
+  waiting: number;
+  problem: number;
+  paused: number;
+  finished: number;
+};
+
+export type HarnessWaitsParams = {
+  group?: HarnessWaitGroup;
+  owner?: string;
+  q?: string;
+  page?: number;
+  limit?: number;
+};
+
+export type HarnessWaitsResult = {
+  ok: boolean;
+  waits: HarnessWaitRow[];
+  counts: HarnessWaitCounts;
+  page: number;
+  limit: number;
+  total: number;
+};
+
+export type HarnessTaskRunNowResult = {
+  ok: boolean;
+  run?: { id: string } & Partial<HarnessRun>;
+  queued: boolean;
 };
 
 // =============================================================================

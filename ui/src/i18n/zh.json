@@ -6879,6 +6879,57 @@
       "weekdaySeparator": "、"
     }
   },
+  "waits": {
+    "title": "定时和等待",
+    "subtitle": "伙伴和会话约好的事：到点叫醒，或等一件事发生。",
+    "emptyAll": "还没有约过什么。要约，直接告诉一位伙伴。",
+    "kind": {
+      "task": "定时",
+      "watch": "等一件事"
+    },
+    "group": {
+      "problem": "出了问题"
+    },
+    "row": {
+      "lastRunFailed": "上次运行失败"
+    },
+    "runsRow": "运行记录",
+    "ownerFilter": {
+      "chip": "仅看：{{name}}",
+      "clear": "清除筛选"
+    },
+    "createDialog": {
+      "kindLabel": "创建哪一种"
+    },
+    "loadError": "暂时读不到列表，先显示上次读到的内容。",
+    "open": {
+      "loadError": "暂时读不到这一件的详情。",
+      "notFound": "找不到这一件，可能已经删除。",
+      "when": "什么时候",
+      "owner": "是谁的",
+      "lastRuns": "最近几次",
+      "noRuns": "还没有跑过",
+      "runOk": "成了",
+      "runFailed": "没成",
+      "why": "为什么停了，或者失败",
+      "consecutiveFailures": "连续失败 {{count}} 次。",
+      "lastExitCodeSentence": "最近退出码 {{code}}。",
+      "more": "更多",
+      "id": "编号",
+      "expand": "展开全部",
+      "collapse": "收起"
+    },
+    "action": {
+      "pause": "暂停",
+      "resume": "继续",
+      "runNow": "现在跑一次",
+      "runningNow": "正在启动…",
+      "runStarted": "已经开始跑了。",
+      "runQueued": "它的主人正在忙，这一次排在后面。",
+      "runFailed": "这次没能启动，请再试一次。",
+      "retry": "重试"
+    }
+  },
   "chat": {
     "browserHandover": {
       "online": "浏览器交出 · 在线",
