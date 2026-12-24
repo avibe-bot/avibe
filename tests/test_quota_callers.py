@@ -258,11 +258,11 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
         assert asyncio.run(h.gate.cancel("sesB", person_stop=path.endswith("person")))["ok"]
     assert not quota.cancel_queued(h.engine, "sesB")
     if path == "store":
-        # A canceled Run must not spend the next outage's alert.
+        # Run cancellation retires the action, not the outage's first-alert receipt.
         from storage import quota_episode
 
         with h.engine.connect() as conn:
-            assert not quota_episode._read(conn, "sesB")
+            assert quota_episode._read(conn, "sesB")["first"] == notice["id"]
     assert [row["content"].get("quota_continuation") for row in updates if row["id"] == notice["id"]] == [None]
     for request, notice in zip((first, second), notices, strict=True):
         assert not h.requests.claim(notice.id)

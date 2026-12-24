@@ -15248,11 +15248,20 @@ class SessionTurnManager:
                                 "reason": "quota_wait_not_canceled"}
                 return False
 
+        # Canceling a wait releases queued work. This press can also target
+        # a Turn already live, never the one that the retirement starts.
+        live_before = None
         if not agent_run_id and reset_turn_id is None:
+            if not _pinned:
+                def live_turn():
+                    with self._sqlite_engine().connect() as conn:
+                        return delivery_store.active_turn(conn, session_id)
+
+                live_before = await self._run_off_loop(live_turn)
             canceled_wait = await retire_wait()
         try:
             result = await self._cancel_durable_owner(
-                session_id, turn, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
+                session_id, turn, live_before=live_before, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
                 normalized_agent_run_id=normalized_agent_run_id, suppress_callback=suppress_callback,
                 reset_turn_id=reset_turn_id, person_stop=person_stop, stopped_by=stopped_by, pinned=_pinned,
             )
@@ -15276,7 +15285,7 @@ class SessionTurnManager:
         return wait_failure or result
 
     async def _cancel_durable_owner(
-        self, session_id: str, turn: Turn | None, *, canceled_wait: bool, wait_failed: bool,
+        self, session_id: str, turn: Turn | None, *, live_before: dict[str, Any] | None, canceled_wait: bool, wait_failed: bool,
         normalized_agent_run_id: str | None, suppress_callback: bool,
         reset_turn_id: str | None, person_stop: bool, stopped_by: str | None, pinned: _EarlyStop | None = None,
     ) -> dict:
@@ -15304,7 +15313,7 @@ class SessionTurnManager:
             )
             if terminal.get("changed"):
                 return {"ok": True, "session_id": session_id, "status": "run_detached", "reason": "prewrite_canceled"}
-        if canceled_wait and owner is None:
+        if canceled_wait and not pinned and (not owner or not live_before or owner["id"] != live_before["id"]):
             quota.try_wake(self.controller)
             return {"ok": True, "session_id": session_id, "status": "canceled"}
         if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):

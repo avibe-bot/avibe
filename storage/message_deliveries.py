@@ -1944,7 +1944,7 @@ def _insert_message(
         # its display order behind the anchor until there is real progress.
         from storage import quota_episode
 
-        values.update(type="agent_initiated", content_text=None,
+        values.update(type="agent_initiated", content_text=None, created_at=normalized_accepted_at,
                       delivered_at=quota_episode.trial_order(conn, snapshot["session_id"]) or normalized_accepted_at)
     if existing is None:
         conn.execute(messages.insert().values(**values))
@@ -2884,9 +2884,19 @@ def _outage_hold_query(route: tuple[str, str]) -> Select:
 
 def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any]]:
     """Live FIFO candidates; Session and route eligibility belong to the runtime owner."""
-    query = _outage_hold_query(route).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-    rows = conn.execute(query).mappings()
-    return [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
+    from storage.messages_service import canonical_message_timestamp
+    from storage.quota_continuations import cuts
+
+    def route_order(row):
+        # Keep a wait's Session position across re-cuts, but let other
+        # Sessions try the route before that same request gets another turn.
+        history = cuts(row) if is_quota_row(row) else []
+        cut_at = history[-1].get("at") if history else None
+        return canonical_message_timestamp(cut_at or row["submitted_at"]) or "", row["id"]
+
+    rows = conn.execute(_outage_hold_query(route)).mappings()
+    holds = [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
+    return sorted(holds, key=route_order)
 
 
 def queued_head_id(session_id: str | ColumnElement[str]) -> ColumnElement[str]:
@@ -4041,10 +4051,8 @@ def retire_for_run_cancellation(
         inline_return=inline_return,
         stopped_by=stopped_by,
     ):
-        if delivery and is_quota_row(delivery):
-            from storage import quota_episode
-
-            quota_episode.clear(conn, session_id)
+        # Retiring one Run ends that wait, not the outage. Keep the Session's
+        # first-alert receipt (including a still-owed push), just as for Stop.
         return True
     delivery = get_delivery(conn, delivery_id)
     if (

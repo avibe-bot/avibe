@@ -405,6 +405,119 @@ async def test_room_recut_chain(room, episode, progress):
     assert not episode[1]
 
 
+@pytest.fixture
+def room_queue(room, episode):
+    from tests.test_quota_wait_queue import CALLER, _Queue
+
+    _workbench_session(CALLER, project="proj_caller")
+    q = _Queue(*episode, SID)
+    ctl = q.gate.controller
+    ctl.config.platform = "slack"
+    ctl.im_client = room
+    ctl.im_clients = ctl.platform_clients = {"slack": room, "avibe": room}
+    ctl.platform_settings_managers = {"slack": object(), "avibe": object()}
+    ctl.get_im_client_for_context = lambda _: room
+    ctl._schedule_controller_callback = lambda callback, *args: room.calls.append((callback, args))
+    room.controller, room.gate = ctl, q.gate
+    room.gate.bind_context(_build_session_context)
+    return q
+
+
+async def _room_cut(room, q, *, output=False):
+    room.current = await asyncio.wait_for(q.started.get(), 3)
+    if output:
+        from core import message_mirror
+
+        message_mirror.persist_agent_message(room.current, "output", "Partial", metadata={"turn_id": q.turns[-1][0]})
+    tid = await room.cut()
+    await room.drain()
+    with room.engine.connect() as conn:
+        owner = quota.pending(conn, SID)
+        assert quota.latest_cut_turn_id(owner) == tid
+        return owner["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trial", [False, True])
+async def test_ten_room_callbacks_share_the_ack_across_a_recut(room, room_queue, trial):
+    q = room_queue
+    await room.person("Write the plan")
+    owner = await _room_cut(room, q)
+    ids = []
+    for n in range(10):
+        if trial and n == 5:
+            await q.recover()
+            replacement = await _room_cut(room, q)
+            assert replacement != owner
+            owner = replacement
+        ids.append(await q.fire("callback", f"Child {n} finished"))
+        assert await _room_cut(room, q) == owner
+    assert len(room.sends) == 1 and not q.asks
+    assert all(q.runs.get_run(rid)["wait_state"] == "waiting_for_quota" for rid in ids)
+    await q.recover()
+    await q.reply("quota_continuation", "All ten ready")
+    await room.drain()
+    assert room.sends[1:] == [("C1", THREAD, "All ten ready")]
+    assert all(q.runs.get_run(rid)["result_text"] == "All ten ready" for rid in ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["output", "person", "thread", "stop", "cli"])
+async def test_room_join_only_silences_its_own_empty_automatic_attempt(room, room_queue, change):
+    q = room_queue
+    await room.person("Write the plan")
+    original = await _room_cut(room, q)
+    thread = THREAD
+    if change == "person":
+        await room.person("Are you there?")
+        assert await _room_cut(room, q) == original
+        assert len(room.sends) == 2
+    elif change == "thread":
+        thread = "1700000000.000200"
+        with room.engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(session_anchor="slack_" + thread))
+    elif change == "stop":
+        assert (await q.gate.cancel(SID, person_stop=True))["ok"]
+    await q.fire("cli" if change == "cli" else "callback", "Check the build")
+    owner = await _room_cut(room, q, output=change == "output")
+    assert (owner != original) == (change == "stop")
+    assert [s[1] for s in room.sends] == [THREAD, thread]
+    assert all("continues by itself" in s[2] for s in room.sends)
+
+
+@pytest.mark.asyncio
+async def test_two_room_tasks_after_slash_stop_stay_quiet_and_stoppable(room, room_queue):
+    from tests.test_quota_continuation import _im_stop
+
+    q = room_queue
+    await room.person("Write the plan")
+    original = await _room_cut(room, q)
+    one = await q.fire("scheduled", "First report")
+    two = await q.fire("scheduled", "Second report")
+    q.queued(one, two)
+    handler, _, send = _im_stop(q.gate, AsyncMock())
+    handler.controller.session_handler.get_session_info = lambda _: (SID, "/", SID)
+    for press in (1, 2):
+        assert await handler.handle_im_stop(_build_session_context(SID, user_id="U1"))
+        await room.flush()
+        assert send.await_count == press and send.await_args.args[1] == "command.stop.waitCanceled"
+        with room.engine.connect() as conn:
+            assert not quota.pending(conn, SID)
+        if q.started.empty():
+            await q.gate.drain_delivery_queue(SID)
+        if press == 1:
+            assert await _room_cut(room, q) != original
+            q.queued(two)
+            await q.recover()
+            await _room_cut(room, q)
+            assert q.runs.get_run(one)["wait_state"] == "waiting_for_quota"
+    assert len(room.sends) == 1 and q.runs.get_run(one)["status"] == "canceled"
+    await q.reply("scheduled", "Second ready")
+    await room.drain()
+    assert room.sends[1:] == [("C1", THREAD, "Second ready")]
+    assert q.runs.get_run(two)["result_text"] == "Second ready"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["lookup_error", "stage_error", "ordinary"])
 async def test_no_positive_receipt_sends_directly(room, mode):

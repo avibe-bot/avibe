@@ -6,16 +6,16 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import format_harness_time
 from core.input_admission import HarnessFact, InputEnvelope, InputProvenance, InputSender, decide_admission, reserve_input
 from storage import message_deliveries as store
-from storage.models import agent_events, session_turns
+from storage.models import agent_events, message_deliveries, session_turns
 
 KIND = "quota_continuation"
 Row = dict[str, Any]
@@ -223,10 +223,21 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
             provenance=InputProvenance("harness", platform=first["platform"], origin="harness", trigger=KIND),
             metadata=preserved, requested_intent="queue",
         )
-        # The ordinary queue stamps to seconds. Sort after retained inputs in
-        # the same second, without changing the ordering of existing rows.
+        # Keep unfinished work ahead of queued automation, even if a P1 passed
+        # an older queue. .000000Z sorts before the ordinary whole-second Z.
+        c = message_deliveries.c
+        oldest = conn.scalar(select(func.min(c.submitted_at)).where(c.session_id == sid, c.state == "queued"))
+        submitted = accepted[0]["submitted_at"]
+        place = min(submitted, oldest or submitted)[:19] + ".000000Z"
+        if oldest and place >= oldest:
+            # A subsecond queue can have an exact .000000Z tie; ~quota_ loses
+            # the id tie-break. Move once, not another second on every trial.
+            place = (store._utc_instant(place) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
         owner = reserve_input(conn, envelope, decide_admission(envelope), delivery_id="~quota_" + store.new_delivery_id(),
                               dedupe_key=f"quota:{sid}", history=event)
+        if conn.execute(update(message_deliveries).where(c.id == owner["id"]).values(submitted_at=place)).rowcount != 1:
+            raise RuntimeError("lost quota reservation")
+        owner["submitted_at"] = place
     quota_callers.transfer(conn, owner, runs, cut)
     store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
     store.record_quota_distance(conn, route, cut, trial=store.is_outage_trial(accepted[0], turn["id"]),
