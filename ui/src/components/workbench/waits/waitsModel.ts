@@ -25,7 +25,6 @@ import {
   formatCommandLine,
   formatWallTime,
   humanizeCron,
-  humanizeGap,
   humanizeTime,
   isWallClockTimestamp,
   lifecycleLabel,
@@ -38,10 +37,141 @@ import {
 } from '../harnessLifecycle';
 import { harnessSessionState, runStatusLabel } from '../harnessRuns';
 
-function formatSchedule(task: HarnessTask, t: TFunction): string {
-  if (task.cron) return humanizeCron(task.cron, t);
+export const WAIT_GROUPS: readonly HarnessWaitGroup[] = [
+  'waiting',
+  'problem',
+  'paused',
+  'finished',
+] as const;
+
+export const DEFAULT_WAIT_GROUP: HarnessWaitGroup = 'waiting';
+
+/** Run types hidden from 「最近几次」: watcher process heartbeats and failure-report turns. */
+export const EXCLUDED_RECENT_RUN_TYPES: readonly string[] = [
+  'watch_runtime',
+  'task_escalation',
+];
+
+const VALID_WAIT_GROUPS = new Set<string>(WAIT_GROUPS);
+
+export type WaitKey = {
+  kind: 'task' | 'watch';
+  id: string;
+};
+
+export function waitSelectionKey(kind: 'task' | 'watch', id: string): string {
+  return `${kind}:${id}`;
+}
+
+/**
+ * Append a newly fetched page below existing rows.
+ * Existing rows stay in place; if a row arrives again (e.g. moved across pages),
+ * it is drawn once at its existing position with the newer fields.
+ */
+export function mergeWaitsPages(
+  existing: readonly HarnessWaitRow[],
+  incoming: readonly HarnessWaitRow[],
+): HarnessWaitRow[] {
+  const result = [...existing];
+  const indexByKey = new Map<string, number>();
+  for (let i = 0; i < result.length; i += 1) {
+    indexByKey.set(waitSelectionKey(result[i].kind, result[i].id), i);
+  }
+  for (const row of incoming) {
+    const key = waitSelectionKey(row.kind, row.id);
+    const existingIndex = indexByKey.get(key);
+    if (existingIndex !== undefined) {
+      result[existingIndex] = row;
+    } else {
+      indexByKey.set(key, result.length);
+      result.push(row);
+    }
+  }
+  return result;
+}
+
+/** Deduplicate rows across refreshed pages 1..N, keeping first position and newer words. */
+export function dedupeWaitsRows(rows: readonly HarnessWaitRow[]): HarnessWaitRow[] {
+  return mergeWaitsPages([], rows);
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+function calendarDayDelta(target: Date, now: Date): number {
+  const a = Date.UTC(target.getFullYear(), target.getMonth(), target.getDate());
+  const b = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((a - b) / 86_400_000);
+}
+
+/**
+ * Localized wall-clock timestamp for waits surfaces:
+ * today/tomorrow/yesterday via existing keys, and natural date forms
+ * (e.g. 「12 月 27 日 18:30」 in zh, 「12/27 18:30」 in en) for other dates.
+ */
+export function formatWaitTime(
+  iso: string | null | undefined,
+  t: TFunction,
+  now: number = Date.now(),
+): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const nowDate = new Date(now);
+  const delta = calendarDayDelta(d, nowDate);
+  if (delta === 0) return t('harness.when.today', { time });
+  if (delta === 1) return t('harness.when.tomorrow', { time });
+  if (delta === -1) return t('harness.when.yesterday', { time });
+  const month = String(d.getMonth() + 1);
+  const day = String(d.getDate());
+  if (d.getFullYear() === nowDate.getFullYear()) {
+    return t('waits.when.dateTime', { month, day, time });
+  }
+  return t('waits.when.yearDateTime', {
+    year: String(d.getFullYear()),
+    month,
+    day,
+    time,
+  });
+}
+
+/**
+ * Human duration for waiting times (「1 小时」, 「20 分钟」 in zh; 「1h」, 「20m」 in en).
+ */
+export function formatWaitGap(
+  iso: string | null | undefined,
+  now: number,
+  t: TFunction,
+): string | null {
+  if (!iso) return null;
+  const at = Date.parse(iso);
+  if (Number.isNaN(at)) return null;
+  const seconds = Math.max(0, Math.abs(at - now) / 1000);
+  if (seconds < 60) return t('waits.duration.seconds', { value: Math.round(seconds) });
+  if (seconds < 3600) return t('waits.duration.minutes', { value: Math.floor(seconds / 60) });
+  if (seconds < 86_400) return t('waits.duration.hours', { value: Math.floor(seconds / 3600) });
+  return t('waits.duration.days', { value: Math.floor(seconds / 86_400) });
+}
+
+function viewerTimeZone(): string | null {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+  } catch {
+    return null;
+  }
+}
+
+function formatSchedule(task: HarnessTask, t: TFunction, readerTimeZone?: string | null): string {
+  if (task.cron) {
+    const base = humanizeCron(task.cron, t);
+    const localZone = readerTimeZone === undefined ? viewerTimeZone() : readerTimeZone;
+    if (task.timezone && localZone && task.timezone !== localZone && !base.includes(task.timezone)) {
+      return t('waits.open.scheduleWithZone', { schedule: base, timezone: task.timezone });
+    }
+    return base;
+  }
   if (task.run_at) {
-    if (task.next_run_at) return humanizeTime(task.next_run_at, t);
+    if (task.next_run_at) return formatWaitTime(task.next_run_at, t);
     if (isWallClockTimestamp(task.run_at)) return formatWallTime(task.run_at, task.timezone, t);
     return humanizeTime(task.run_at, t);
   }
@@ -76,26 +206,6 @@ function deliveryLabel(postTo: string | null | undefined, t: TFunction): string 
   return t('harness.delivery.session');
 }
 
-export const WAIT_GROUPS: readonly HarnessWaitGroup[] = [
-  'waiting',
-  'problem',
-  'paused',
-  'finished',
-] as const;
-
-export const DEFAULT_WAIT_GROUP: HarnessWaitGroup = 'waiting';
-
-const VALID_WAIT_GROUPS = new Set<string>(WAIT_GROUPS);
-
-export type WaitKey = {
-  kind: 'task' | 'watch';
-  id: string;
-};
-
-export function waitSelectionKey(kind: 'task' | 'watch', id: string): string {
-  return `${kind}:${id}`;
-}
-
 export type WaitOwnerViewModel = {
   label: string;
   bot: Bot | null;
@@ -113,6 +223,8 @@ export type WaitRowViewModel = {
   owner: WaitOwnerViewModel;
   subtitle: string;
   problem: boolean;
+  /** True only for command Tasks when the server reports `is_command: true`. */
+  isCommand: boolean;
 };
 
 export type WaitDoesItem = {
@@ -140,6 +252,7 @@ export type WaitMoreFact = {
   value: string;
   mono?: boolean;
   tone?: 'failure' | 'neutral';
+  linkTo?: string | null;
 };
 
 export type WaitOpenViewModel = {
@@ -242,9 +355,9 @@ export function resolveWaitOwner(
 
 function problemPrefix(row: HarnessWaitRow, t: TFunction): string {
   const failures = row.consecutive_failures ?? 0;
-  if (failures >= 2) return t('harness.health.failing');
+  if (failures >= 2) return t('waits.row.repeatedFailures');
   if (failures === 1) return t('waits.row.lastRunFailed');
-  if (row.kind === 'watch' && row.runtime?.running === false) {
+  if (row.kind === 'watch' && row.lifecycle_state === 'waiting' && row.runtime?.running === false) {
     return t('harness.row.processDead');
   }
   if (row.lifecycle_state === 'paused') return t('harness.lifecycle.paused');
@@ -258,19 +371,33 @@ function formatWaitRowWhen(
   now: number,
 ): string {
   if (row.problem) {
-    const prefix = problemPrefix(row, t);
+    const failures = row.consecutive_failures ?? 0;
     if (row.lifecycle_state === 'paused') {
-      return prefix;
+      if (failures >= 2) {
+        return `${t('harness.lifecycle.paused')} · ${t('waits.row.repeatedFailures')}`;
+      }
+      if (failures === 1) {
+        return `${t('harness.lifecycle.paused')} · ${t('waits.row.lastRunFailed')}`;
+      }
+      return t('harness.lifecycle.paused');
+    }
+    const prefix = problemPrefix(row, t);
+    if (row.lifecycle_state === 'running') {
+      return `${prefix} · ${t('harness.lifecycle.running')}`;
     }
     if (row.kind === 'task' && row.next_run_at) {
-      return `${prefix} · ${t('harness.row.nextAt', { when: humanizeTime(row.next_run_at, t, now) })}`;
+      return `${prefix} · ${t('harness.row.nextAt', { when: formatWaitTime(row.next_run_at, t, now) })}`;
     }
     if (row.kind === 'watch') {
-      if (row.runtime?.running === false && prefix !== t('harness.row.processDead')) {
+      if (
+        row.lifecycle_state === 'waiting' &&
+        row.runtime?.running === false &&
+        prefix !== t('harness.row.processDead')
+      ) {
         return `${prefix} · ${t('harness.row.processDead')}`;
       }
       if (row.waiting_since) {
-        const gap = humanizeGap(row.waiting_since, now, t);
+        const gap = formatWaitGap(row.waiting_since, now, t);
         if (gap) return `${prefix} · ${t('harness.row.waitingFor', { duration: gap })}`;
       }
     }
@@ -282,31 +409,41 @@ function formatWaitRowWhen(
   }
 
   if (group === 'finished' || row.lifecycle_state === 'finished') {
-    return row.finished_at
-      ? humanizeTime(row.finished_at, t, now)
+    const detail = row.lifecycle_detail;
+    const reason =
+      detail && detail !== 'normal' ? lifecycleLabel('finished', detail, t) : null;
+    const timePart = row.finished_at
+      ? formatWaitTime(row.finished_at, t, now)
       : t('harness.lifecycle.finished');
+    if (reason) {
+      return row.finished_at ? `${reason} · ${timePart}` : reason;
+    }
+    return timePart;
+  }
+
+  // A Task or Watch that has fired and is currently being worked on says 「运行中」
+  // (never 「进程已退出」 for a one-time Watch whose waiter stopped on purpose).
+  if (row.lifecycle_state === 'running') {
+    return t('harness.lifecycle.running');
   }
 
   if (row.kind === 'task') {
-    if (row.lifecycle_state === 'running') {
-      return t('harness.lifecycle.running');
-    }
     if (row.next_run_at) {
-      return humanizeTime(row.next_run_at, t, now);
+      return formatWaitTime(row.next_run_at, t, now);
     }
     if (row.waiting_since) {
-      const gap = humanizeGap(row.waiting_since, now, t);
+      const gap = formatWaitGap(row.waiting_since, now, t);
       if (gap) return t('harness.row.waitingFor', { duration: gap });
     }
     return t('harness.lifecycle.waiting');
   }
 
   // Watch waiting
-  if (row.runtime?.running === false) {
+  if (row.lifecycle_state === 'waiting' && row.runtime?.running === false) {
     return t('harness.row.processDead');
   }
   if (row.waiting_since) {
-    const gap = humanizeGap(row.waiting_since, now, t);
+    const gap = formatWaitGap(row.waiting_since, now, t);
     if (gap) return t('harness.row.waitingFor', { duration: gap });
   }
   return t('harness.lifecycle.waiting');
@@ -332,6 +469,8 @@ export function formatWaitRow(
   });
   // Only rows with `problem: true` are red (`degraded` is never red on the new list).
   const problem = row.problem === true;
+  // Mark 命令 only on command Tasks (never Watches; absent field draws no mark).
+  const isCommand = row.kind === 'task' && row.is_command === true;
   const subtitle = [whenText, owner.label].filter(Boolean).join(' · ');
   return {
     key: waitSelectionKey(row.kind, row.id),
@@ -342,6 +481,7 @@ export function formatWaitRow(
     owner,
     subtitle,
     problem,
+    isCommand,
   };
 }
 
@@ -399,29 +539,36 @@ function formatOpenedWhen(
   kind: 'task' | 'watch',
   waitGroup: HarnessWaitGroup,
   isPaused: boolean,
+  isRunning: boolean,
   t: TFunction,
   now: number,
+  readerTimeZone?: string | null,
 ): { whenLines: string[]; rawSchedule: string | null } {
   if (kind === 'task') {
     const task = item as HarnessTask;
-    const scheduleLine = formatSchedule(task, t);
+    const scheduleLine = formatSchedule(task, t, readerTimeZone);
     const secondParts: string[] = [];
-    if (waitGroup === 'finished') {
+    if (isRunning) {
+      secondParts.push(t('harness.lifecycle.running'));
+      if (task.last_run_at) {
+        secondParts.push(t('harness.row.lastRun', { when: formatWaitTime(task.last_run_at, t, now) }));
+      }
+    } else if (waitGroup === 'finished') {
       secondParts.push(t('harness.lifecycle.finished'));
       if (task.last_run_at) {
-        secondParts.push(t('harness.row.lastRun', { when: humanizeTime(task.last_run_at, t, now) }));
+        secondParts.push(t('harness.row.lastRun', { when: formatWaitTime(task.last_run_at, t, now) }));
       }
     } else if (isPaused) {
       secondParts.push(t('harness.lifecycle.paused'));
       if (task.last_run_at) {
-        secondParts.push(t('harness.row.lastRun', { when: humanizeTime(task.last_run_at, t, now) }));
+        secondParts.push(t('harness.row.lastRun', { when: formatWaitTime(task.last_run_at, t, now) }));
       }
     } else {
       if (task.next_run_at) {
-        secondParts.push(t('harness.row.nextAt', { when: humanizeTime(task.next_run_at, t, now) }));
+        secondParts.push(t('harness.row.nextAt', { when: formatWaitTime(task.next_run_at, t, now) }));
       }
       if (task.last_run_at) {
-        secondParts.push(t('harness.row.lastRun', { when: humanizeTime(task.last_run_at, t, now) }));
+        secondParts.push(t('harness.row.lastRun', { when: formatWaitTime(task.last_run_at, t, now) }));
       }
     }
     const whenLines = [scheduleLine];
@@ -436,19 +583,21 @@ function formatOpenedWhen(
   const watch = item as HarnessWatch;
   const modeLabel = t(watch.mode === 'forever' ? 'harness.row.modeForever' : 'harness.row.modeOnce');
   const whenLines: string[] = [modeLabel];
-  if (waitGroup === 'finished') {
+  if (isRunning) {
+    whenLines.push(t('harness.lifecycle.running'));
+  } else if (waitGroup === 'finished') {
     const finishedAt = watch.retired_at || watch.lifecycle_finished_at || watch.last_finished_at;
     const parts = [
       t('harness.lifecycle.finished'),
-      finishedAt ? humanizeTime(finishedAt, t, now) : null,
+      finishedAt ? formatWaitTime(finishedAt, t, now) : null,
     ].filter(Boolean);
     whenLines.push(parts.join(' · '));
   } else if (isPaused) {
     whenLines.push(t('harness.lifecycle.paused'));
   } else if (watch.waiting_since) {
-    const gap = humanizeGap(watch.waiting_since, now, t);
+    const gap = formatWaitGap(watch.waiting_since, now, t);
     const parts = [
-      `${t('harness.detail.waitingSince')} ${humanizeTime(watch.waiting_since, t, now)}`,
+      `${t('harness.detail.waitingSince')} ${formatWaitTime(watch.waiting_since, t, now)}`,
       gap ? t('harness.row.waitingFor', { duration: gap }) : null,
     ].filter(Boolean);
     whenLines.push(parts.join(' · '));
@@ -465,7 +614,7 @@ function formatOpenedDoes(
 ): WaitDoesItem[] {
   if (kind === 'watch') {
     const watch = item as HarnessWatch;
-    const items: WaitDoesItem[] = [
+    return [
       {
         label: t('harness.detail.command'),
         text: formatCommandLine(watch.shell_command, watch.command) || '—',
@@ -477,7 +626,6 @@ function formatOpenedDoes(
         mono: false,
       },
     ];
-    return items;
   }
 
   const task = item as HarnessTask;
@@ -515,7 +663,7 @@ function formatOpenedDoes(
 }
 
 function formatRecentRun(run: HarnessRun, t: TFunction, now: number): WaitRecentRunViewModel {
-  const when = humanizeTime(run.started_at || run.created_at, t, now);
+  const when = formatWaitTime(run.started_at || run.created_at, t, now);
   let statusLabel: string;
   let tone: WaitRecentRunViewModel['tone'];
   if (run.status === 'succeeded') {
@@ -538,6 +686,12 @@ function formatRecentRun(run: HarnessRun, t: TFunction, now: number): WaitRecent
     tone,
     to: `/harness?tab=runs&run=${encodeURIComponent(run.id)}`,
   };
+}
+
+function joinLocalizedSentences(sentences: readonly string[]): string {
+  if (sentences.length === 0) return '';
+  const separator = sentences[0].endsWith('。') ? '' : ' ';
+  return sentences.join(separator);
 }
 
 function formatOpenedWhy(
@@ -568,6 +722,26 @@ function formatOpenedWhy(
     }
   }
 
+  // Check missed / canceled before the general failure summary so a missed one-shot
+  // or a canceled run never prints 「最近一次运行失败。」.
+  if (item.lifecycle_detail === 'missed') {
+    return {
+      summary: lifecycleLabel('finished', 'missed', t),
+      tone: 'error',
+      technicalDetails: item.last_error || null,
+    };
+  }
+  if (item.lifecycle_detail === 'canceled') {
+    return {
+      summary: lifecycleLabel('finished', 'canceled', t),
+      tone: 'neutral',
+      technicalDetails: item.last_error || null,
+    };
+  }
+  if (kind === 'task' && item.metadata?.last_result_status === 'canceled') {
+    return null;
+  }
+
   const summaryKey = definitionFailureSummaryKey(item, Boolean(item.last_error));
   if (summaryKey === 'harness.failure.circuitPaused') {
     return {
@@ -577,9 +751,8 @@ function formatOpenedWhy(
     };
   }
 
-  if (summaryKey || item.last_error) {
-    const sentences: string[] = [];
-    if (summaryKey) sentences.push(t(summaryKey));
+  if (summaryKey) {
+    const sentences: string[] = [t(summaryKey)];
     if ((item.consecutive_failures ?? 0) >= 2) {
       sentences.push(t('waits.open.consecutiveFailures', { count: item.consecutive_failures }));
     }
@@ -587,17 +760,17 @@ function formatOpenedWhy(
       sentences.push(t('waits.open.lastExitCodeSentence', { code: item.last_exit_code }));
     }
     return {
-      summary: sentences.join(' ') || t('harness.failure.generic'),
+      summary: joinLocalizedSentences(sentences),
       tone: 'error',
       technicalDetails: item.last_error || null,
     };
   }
 
-  if (waitGroup === 'finished' && item.lifecycle_detail === 'missed') {
+  if (waitGroup === 'finished' && item.lifecycle_detail === 'timeout') {
     return {
-      summary: lifecycleLabel('finished', 'missed', t),
+      summary: lifecycleLabel('finished', 'timeout', t),
       tone: 'error',
-      technicalDetails: null,
+      technicalDetails: item.last_error || null,
     };
   }
 
@@ -638,14 +811,38 @@ function formatAgentValue(
     .join(' · ');
 }
 
+function boundSessionMoreFact(
+  item: HarnessTask | HarnessWatch,
+  rawOwner: HarnessWaitOwner,
+  t: TFunction,
+): WaitMoreFact | null {
+  if (!item.session_id || item.session_id === rawOwner.session_id) return null;
+  const state = harnessSessionState(item, item.session_id);
+  if (state === 'none') return null;
+  if (state === 'deleted') {
+    return {
+      label: t('harness.detail.session'),
+      value: t('harness.detail.sessionDeleted'),
+    };
+  }
+  const label = item.session_label || item.session_title || item.session_id;
+  return {
+    label: t('harness.detail.session'),
+    value: label,
+    linkTo: item.session_openable ? `/chat/${encodeURIComponent(item.session_id)}` : null,
+  };
+}
+
 function formatOpenedMore(
   item: HarnessTask | HarnessWatch,
   kind: 'task' | 'watch',
+  rawOwner: HarnessWaitOwner,
   agent: VibeAgentBrief | undefined,
   effortMenus: Parameters<typeof displayEffortForMenu>[2] | undefined,
   t: TFunction,
 ): WaitMoreFact[] {
   const more: WaitMoreFact[] = [];
+  const boundSessionFact = boundSessionMoreFact(item, rawOwner, t);
 
   if (kind === 'task') {
     const task = item as HarnessTask;
@@ -656,6 +853,7 @@ function formatOpenedMore(
         value: t(`harness.onFailure.${taskOnFailureLabelKey(task)}`),
       });
     }
+    if (boundSessionFact) more.push(boundSessionFact);
     more.push({
       label: t('harness.detail.delivery'),
       value: deliveryLabel(task.post_to, t),
@@ -698,6 +896,7 @@ function formatOpenedMore(
   }
 
   const watch = item as HarnessWatch;
+  if (boundSessionFact) more.push(boundSessionFact);
   more.push({
     label: t('harness.detail.delivery'),
     value: deliveryLabel(watch.post_to, t),
@@ -788,6 +987,7 @@ export function formatOpenedWait(
     effortMenus?: Parameters<typeof displayEffortForMenu>[2];
     t: TFunction;
     now?: number;
+    readerTimeZone?: string | null;
   },
 ): WaitOpenViewModel {
   const {
@@ -798,15 +998,26 @@ export function formatOpenedWait(
     effortMenus,
     t,
     now = Date.now(),
+    readerTimeZone,
   } = opts;
   const waitGroup = openedWaitGroup(item, kind);
-  const isPaused = waitGroup === 'paused' || (waitGroup === 'problem' && item.enabled === false);
+  const isRunning = item.lifecycle_state === 'running';
+  const isPaused = !isRunning && (waitGroup === 'paused' || (waitGroup === 'problem' && item.enabled === false));
   const isCommandTask = kind === 'task' && taskIsCommand(item);
   const name = definitionRowTitle(
     item,
     isCommandTask ? taskCommandPreview(item) : waitKindLabel(kind, t),
   );
-  const { whenLines, rawSchedule } = formatOpenedWhen(item, kind, waitGroup, isPaused, t, now);
+  const { whenLines, rawSchedule } = formatOpenedWhen(
+    item,
+    kind,
+    waitGroup,
+    isPaused,
+    isRunning,
+    t,
+    now,
+    readerTimeZone,
+  );
   const rawOwner = ownerFromDetailItem(item, botsBySessionId);
   const owner = resolveWaitOwner(rawOwner, {
     botsByHandle,
@@ -818,13 +1029,18 @@ export function formatOpenedWait(
   const does = formatOpenedDoes(item, kind, t);
   const recentRuns = runs.slice(0, 5).map((run) => formatRecentRun(run, t, now));
   const why = formatOpenedWhy(item, kind, waitGroup, t);
+  // A wait that fired and is currently being worked on cannot be paused meaningfully.
   const pauseAction: 'pause' | 'resume' | null =
-    waitGroup === 'finished' ? null : isPaused ? 'resume' : 'pause';
+    waitGroup === 'finished' || (kind === 'watch' && isRunning)
+      ? null
+      : isPaused
+        ? 'resume'
+        : 'pause';
   const resumeBlocked = kind === 'task' && Boolean((item as HarnessTask).resume_blocked);
   // Run now is only on Tasks, and refused by the server (409 task_paused) while paused.
   // An ended one-time Task may still be run by hand.
   const canRunNow = kind === 'task' && !isPaused;
-  const more = formatOpenedMore(item, kind, agent, effortMenus, t);
+  const more = formatOpenedMore(item, kind, rawOwner, agent, effortMenus, t);
 
   return {
     id: item.id,

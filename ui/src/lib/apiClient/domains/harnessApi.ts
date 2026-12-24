@@ -129,11 +129,11 @@ export function createHarnessApi(transport: ApiTransport) {
       if (params?.page) search.set('page', String(params.page));
       if (params?.limit) search.set('limit', String(params.limit));
       const qs = search.toString();
-      return getCachedJson<HarnessRunsResult>(
-        qs ? `/api/harness/runs?${qs}` : '/api/harness/runs',
-        undefined,
-        opts,
-      );
+      const path = qs ? `/api/harness/runs?${qs}` : '/api/harness/runs';
+      if (opts?.handleError === false) {
+        return readHarnessDefinitionJson<HarnessRunsResult>(path, { handleError: false });
+      }
+      return getCachedJson<HarnessRunsResult>(path, undefined, opts);
     },
     getHarnessRun: (runId: string): Promise<{ ok: boolean; run: HarnessRun }> =>
       getCachedJson<{ ok: boolean; run: HarnessRun }>(

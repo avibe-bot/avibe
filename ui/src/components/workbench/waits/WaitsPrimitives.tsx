@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { ChevronRight, Clock, Eye } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
+import { Badge } from '@/components/ui/badge';
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { cn } from '@/lib/utils';
 import type { WaitRowViewModel } from './waitsModel';
@@ -97,11 +98,13 @@ export function WaitValueRow({
 export function WaitRowItem({
   row,
   kindLabel,
+  commandLabel,
   selected = false,
   onSelect,
 }: {
   row: WaitRowViewModel;
   kindLabel: string;
+  commandLabel?: string;
   selected?: boolean;
   onSelect: (kind: 'task' | 'watch', id: string) => void;
 }) {
@@ -119,8 +122,15 @@ export function WaitRowItem({
     >
       <Icon aria-label={kindLabel} className="size-5 shrink-0 text-muted" />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="truncate text-sm text-foreground" title={row.title}>
-          {row.title}
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="min-w-0 truncate text-sm text-foreground" title={row.title}>
+            {row.title}
+          </span>
+          {row.isCommand && commandLabel ? (
+            <Badge variant="secondary" className="shrink-0 font-mono text-[9px] uppercase">
+              {commandLabel}
+            </Badge>
+          ) : null}
         </span>
         <span className={cn('truncate text-xs', row.problem ? 'text-destructive-ink' : 'text-muted')}>
           {row.subtitle}

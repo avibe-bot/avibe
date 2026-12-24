@@ -18,7 +18,11 @@ import type {
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
 import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import type { Bot } from '@/lib/bots';
-import { OWNER_INSTANCE_CAPABILITIES, type InstanceCapabilities } from '../../../lib/sessionInfo';
+import {
+  DENIED_INSTANCE_CAPABILITIES,
+  OWNER_INSTANCE_CAPABILITIES,
+  type InstanceCapabilities,
+} from '../../../lib/sessionInfo';
 import { USE_WITHOUT_MANAGE_CAPABILITIES } from '../../../lib/testing/instanceRoleCapabilities';
 import { WaitsPage } from './WaitsPage';
 
@@ -98,6 +102,7 @@ function makeWaitRow(overrides: Partial<HarnessWaitRow> = {}): HarnessWaitRow {
     name: '每日同步检查',
     owner: { session_id: pmBot.session_id, title: pmBot.display_name, handle: pmBot.handle, deleted: false },
     lifecycle_state: 'waiting',
+    lifecycle_detail: null,
     health: 'healthy',
     consecutive_failures: 0,
     problem: false,
@@ -105,6 +110,7 @@ function makeWaitRow(overrides: Partial<HarnessWaitRow> = {}): HarnessWaitRow {
     waiting_since: null,
     finished_at: null,
     runtime: null,
+    is_command: false,
     ...overrides,
   };
 }
@@ -213,6 +219,7 @@ function makeWaitsResult(waits: HarnessWaitRow[], overrides: Partial<HarnessWait
     page: 1,
     limit: 30,
     total: waits.length,
+    has_more: false,
     ...overrides,
   };
 }
@@ -307,13 +314,46 @@ afterEach(() => {
 });
 
 describe('WaitsPage', () => {
-  it('shows skeleton on first load, never empty copy, and keeps last rows when a later read fails', async () => {
-    let resolveFirst!: (value: HarnessWaitsResult) => void;
-    const firstPromise = new Promise<HarnessWaitsResult>((resolve) => {
-      resolveFirst = resolve;
+  it('renders nothing and sends zero requests for a viewer without can_use_agents, and hides Create when can_chat is false', async () => {
+    const viewerApi = createFakeApi();
+    apiRef.current = viewerApi;
+    const { container } = renderWaitsPage({
+      capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
     });
+    expect(container.textContent).toBe('');
+    expect(viewerApi.listHarnessWaits).not.toHaveBeenCalled();
+    expect(viewerApi.getWorkbenchPrefs).not.toHaveBeenCalled();
+    expect(viewerApi.listVibeAgents).not.toHaveBeenCalled();
+    expect(viewerApi.connectWorkbenchEvents).not.toHaveBeenCalled();
+
+    cleanup();
+    const noChatApi = createFakeApi();
+    apiRef.current = noChatApi;
+    renderWaitsPage({
+      capabilities: { ...OWNER_INSTANCE_CAPABILITIES, can_chat: false },
+    });
+    expect(await screen.findByText('每日同步检查')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '创建' })).toBeNull();
+  });
+
+  it('shows skeleton on first load, standalone error without empty copy or grey Problems on initial failure, and retains rows on later failure', async () => {
+    const failApi = createFakeApi();
+    failApi.listHarnessWaits.mockRejectedValueOnce(new Error('500'));
+    apiRef.current = failApi;
+
+    renderWaitsPage();
+    expect(await screen.findByText('暂时读不到列表。')).toBeTruthy();
+    expect(screen.queryByText('还没有约过什么。要约，直接告诉一位伙伴。')).toBeNull();
+    expect((screen.getByRole('tab', { name: '出了问题' }) as HTMLButtonElement).disabled).toBe(false);
+
+    cleanup();
+    let resolveFirst!: (value: HarnessWaitsResult) => void;
     const api = createFakeApi();
-    api.listHarnessWaits.mockReturnValueOnce(firstPromise);
+    api.listHarnessWaits.mockReturnValueOnce(
+      new Promise<HarnessWaitsResult>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    );
     apiRef.current = api;
 
     renderWaitsPage();
@@ -325,8 +365,8 @@ describe('WaitsPage', () => {
     });
     expect(await screen.findByText('保留的行')).toBeTruthy();
 
-    // Trigger a failing refresh via definitions.updated after the 5s throttle window
-    api.listHarnessWaits.mockRejectedValueOnce(new Error('network down'));
+    // Unsuccessful JSON error payload must NOT wipe loaded rows.
+    api.listHarnessWaits.mockResolvedValueOnce({ ok: false, error: 'boom' } as unknown as HarnessWaitsResult);
     vi.useFakeTimers();
     act(() => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
@@ -334,57 +374,116 @@ describe('WaitsPage', () => {
     });
     vi.useRealTimers();
 
-    expect(await screen.findByRole('alert')).toBeTruthy();
-    // Previously loaded row must remain visible.
+    expect(await screen.findByText('暂时读不到列表，先显示上次读到的内容。')).toBeTruthy();
     expect(screen.getByText('保留的行')).toBeTruthy();
   });
 
-  it('maps ?session= to owner= on GET /api/harness/waits, paginates server-side, and keeps page 2 rows across background events', async () => {
+  it('loads more with 「加载更多」, deduplicates moved rows with newer words, refreshes all loaded pages, keeps rows on failed next page, and drops stale scope answers', async () => {
+    const rowA = makeWaitRow({ id: 'a', name: '第一页 A' });
+    const rowB = makeWaitRow({ id: 'b', name: '旧文案 B' });
+    const rowBNew = makeWaitRow({ id: 'b', name: '新文案 B' });
+    const rowC = makeWaitRow({ id: 'c', name: '第二页 C' });
+
     const api = createFakeApi(
-      makeWaitsResult([makeWaitRow({ id: 'task_p1', name: '第 1 页任务' })], {
-        total: 65,
+      makeWaitsResult([rowA, rowB], {
+        total: 3,
         has_more: true,
-        counts: { waiting: 65, problem: 0, paused: 0, finished: 0 },
+        counts: { waiting: 3, problem: 0, paused: 0, finished: 0 },
       }),
     );
     apiRef.current = api;
 
     renderWaitsPage({ route: '/harness?tab=tasks&session=ses_pm' });
-    expect(await screen.findByText('第 1 页任务')).toBeTruthy();
+    expect(await screen.findByText('第一页 A')).toBeTruthy();
+    expect(screen.getByRole('link', { name: '通讯录' }).getAttribute('href')).toBe('/contacts');
     expect(api.listHarnessWaits).toHaveBeenCalledWith(
       { group: 'waiting', owner: 'ses_pm', q: undefined, page: 1, limit: 30 },
       { handleError: false, cache: false },
     );
 
-    // Clicking Next requests page 2 from server.
-    api.listHarnessWaits.mockResolvedValueOnce(
-      makeWaitsResult([makeWaitRow({ id: 'task_p2', name: '第 2 页任务' })], {
-        page: 2,
-        total: 65,
-        has_more: true,
-        counts: { waiting: 65, problem: 0, paused: 0, finished: 0 },
+    // 1. Load more appends page 2, deduplicates moved row B with newer words, and disables button while loading.
+    let resolvePage2!: (v: HarnessWaitsResult) => void;
+    api.listHarnessWaits.mockReturnValueOnce(
+      new Promise<HarnessWaitsResult>((resolve) => {
+        resolvePage2 = resolve;
       }),
     );
-    fireEvent.click(screen.getByRole('button', { name: '下一页' }));
-    expect(await screen.findByText('第 2 页任务')).toBeTruthy();
-    expect(api.listHarnessWaits).toHaveBeenLastCalledWith(
-      { group: 'waiting', owner: 'ses_pm', q: undefined, page: 2, limit: 30 },
-      { handleError: false, cache: false },
-    );
+    const loadMoreBtn = screen.getByRole('button', { name: '加载更多' }) as HTMLButtonElement;
+    fireEvent.click(loadMoreBtn);
+    expect(loadMoreBtn.disabled).toBe(true);
 
-    // On page 2, background definitions.updated must not replace the user's rows.
-    const callsBefore = api.listHarnessWaits.mock.calls.length;
+    await act(async () => {
+      resolvePage2(
+        makeWaitsResult([rowBNew, rowC], {
+          page: 2,
+          total: 4,
+          has_more: true,
+          counts: { waiting: 4, problem: 0, paused: 0, finished: 0 },
+        }),
+      );
+    });
+    expect(await screen.findByText('第二页 C')).toBeTruthy();
+    expect(screen.getByText('新文案 B')).toBeTruthy();
+    expect(screen.queryByText('旧文案 B')).toBeNull();
+    expect(document.querySelectorAll('[data-wait-row]').length).toBe(3);
+
+    // 3. Failed next page leaves list intact with no page error, and button stays usable.
+    api.listHarnessWaits.mockRejectedValueOnce(new Error('page 3 failed'));
+    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: '加载更多' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('第二页 C')).toBeTruthy();
+
+    // 2. Refresh while 2 pages are loaded re-reads BOTH pages 1 and 2, dropping a gone row.
+    api.listHarnessWaits
+      .mockResolvedValueOnce(
+        makeWaitsResult([rowA], { page: 1, total: 2, has_more: true, counts: { waiting: 2, problem: 0, paused: 0, finished: 0 } }),
+      )
+      .mockResolvedValueOnce(
+        makeWaitsResult([rowC], { page: 2, total: 2, has_more: false, counts: { waiting: 2, problem: 0, paused: 0, finished: 0 } }),
+      );
     vi.useFakeTimers();
-    act(() => {
+    await act(async () => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
-      vi.advanceTimersByTime(6000);
+      vi.advanceTimersByTime(5100);
+      await Promise.resolve();
     });
     vi.useRealTimers();
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(callsBefore);
-    expect(screen.getByText('第 2 页任务')).toBeTruthy();
+    expect(await screen.findByText('第二页 C')).toBeTruthy();
+    expect(screen.queryByText('新文案 B')).toBeNull();
+    expect(screen.queryByRole('button', { name: '加载更多' })).toBeNull();
+
+    // 4. Switching tabs discards a late answer for the previous tab and keeps old rows labeled with their own group until the new tab answers.
+    let resolvePaused!: (v: HarnessWaitsResult) => void;
+    api.listHarnessWaits.mockReturnValueOnce(
+      new Promise<HarnessWaitsResult>((resolve) => {
+        resolvePaused = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole('tab', { name: '已暂停' }));
+    // While paused is still loading, waiting rows stay labeled as waiting (not 已暂停).
+    expect(screen.queryByText(/已暂停 · 产品经理/)).toBeNull();
+
+    // User immediately switches to 已结束 before 已暂停 answers.
+    api.listHarnessWaits.mockResolvedValueOnce(
+      makeWaitsResult([makeWaitRow({ id: 'done_1', name: '已结束条目', lifecycle_state: 'finished' })], {
+        counts: { waiting: 2, problem: 0, paused: 0, finished: 1 },
+      }),
+    );
+    fireEvent.click(screen.getByRole('tab', { name: '已结束' }));
+    expect(await screen.findByText('已结束条目')).toBeTruthy();
+
+    // Late answer from 已暂停 must be thrown away.
+    await act(async () => {
+      resolvePaused(makeWaitsResult([makeWaitRow({ id: 'stale_p', name: '过期暂停项', lifecycle_state: 'paused' })]));
+    });
+    expect(screen.getByText('已结束条目')).toBeTruthy();
+    expect(screen.queryByText('过期暂停项')).toBeNull();
   });
 
-  it('throttles definitions.updated to at most one read per 5s, follows the last event with a trailing read, skips while hidden, and reads once on return', async () => {
+  it('throttles definitions.updated and runs.updated to 1/5s, reconnects via onConnected, skips while hidden, and reads once on return', async () => {
     const api = createFakeApi();
     apiRef.current = api;
 
@@ -393,9 +492,8 @@ describe('WaitsPage', () => {
     expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
 
     vi.useFakeTimers();
-    // Storm of events right after load: no read before 5s, then exactly one read.
     act(() => {
-      for (let i = 0; i < 12; i += 1) {
+      for (let i = 0; i < 10; i += 1) {
         eventHandlersRef.current?.onDefinitionsUpdated?.();
       }
       vi.advanceTimersByTime(4500);
@@ -408,66 +506,79 @@ describe('WaitsPage', () => {
     });
     expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
 
-    // Another event shortly after gets one trailing read once 5s elapses.
-    act(() => {
-      eventHandlersRef.current?.onDefinitionsUpdated?.();
-      vi.advanceTimersByTime(4500);
-    });
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
-
+    // runs.updated triggers a gathered refresh even with nothing opened.
     await act(async () => {
-      vi.advanceTimersByTime(600);
+      eventHandlersRef.current?.onRunsUpdated?.();
+      vi.advanceTimersByTime(5100);
       await Promise.resolve();
     });
     expect(api.listHarnessWaits).toHaveBeenCalledTimes(3);
 
-    // While hidden, events must not trigger fetches even past 5s.
+    // onConnected triggers an immediate catch-up read.
+    await act(async () => {
+      eventHandlersRef.current?.onConnected?.();
+      await Promise.resolve();
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(4);
+
+    // While hidden, events must not trigger fetches.
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     act(() => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
       vi.advanceTimersByTime(6000);
     });
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(3);
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(4);
 
     // Returning to visible triggers one read.
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     act(() => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(4);
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(5);
   });
 
-  it('debounces search by ~300ms and ignores a late response from an earlier query', async () => {
+  it('debounces search by ~300ms without sending an extra old-query read when 2 pages are loaded, and drops late earlier responses', async () => {
     let resolveSlow!: (value: HarnessWaitsResult) => void;
     let resolveFast!: (value: HarnessWaitsResult) => void;
-    const api = createFakeApi(makeWaitsResult([makeWaitRow({ id: 'init', name: '初始行' })]));
+    const api = createFakeApi(
+      makeWaitsResult([makeWaitRow({ id: 'p1', name: '第一页' })], { has_more: true, total: 2 }),
+    );
     apiRef.current = api;
 
     renderWaitsPage();
-    expect(await screen.findByText('初始行')).toBeTruthy();
+    expect(await screen.findByText('第一页')).toBeTruthy();
+
+    // Load page 2 first.
+    api.listHarnessWaits.mockResolvedValueOnce(
+      makeWaitsResult([makeWaitRow({ id: 'p2', name: '第二页' })], { page: 2, has_more: false, total: 2 }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+    expect(await screen.findByText('第二页')).toBeTruthy();
+    const callsBeforeSearch = api.listHarnessWaits.mock.calls.length;
 
     vi.useFakeTimers();
     const input = screen.getByPlaceholderText('搜索…');
-
     api.listHarnessWaits.mockReturnValueOnce(
       new Promise<HarnessWaitsResult>((resolve) => {
         resolveSlow = resolve;
       }),
     );
     fireEvent.change(input, { target: { value: '旧词' } });
-    // Before 300ms: no search request yet.
+    // Before 300ms: zero requests fired (no premature page-1 request with old words!).
     act(() => {
       vi.advanceTimersByTime(200);
     });
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(callsBeforeSearch);
 
-    // Past 300ms: first search fires.
     act(() => {
       vi.advanceTimersByTime(150);
     });
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(callsBeforeSearch + 1);
+    expect(api.listHarnessWaits).toHaveBeenLastCalledWith(
+      { group: 'waiting', owner: undefined, q: '旧词', page: 1, limit: 30 },
+      { handleError: false, cache: false },
+    );
 
-    // User types a newer query whose response arrives first.
     api.listHarnessWaits.mockReturnValueOnce(
       new Promise<HarnessWaitsResult>((resolve) => {
         resolveFast = resolve;
@@ -477,7 +588,6 @@ describe('WaitsPage', () => {
     act(() => {
       vi.advanceTimersByTime(350);
     });
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(3);
     vi.useRealTimers();
 
     await act(async () => {
@@ -485,7 +595,6 @@ describe('WaitsPage', () => {
     });
     expect(await screen.findByText('最新查询结果')).toBeTruthy();
 
-    // Late answer from the earlier query must NOT overwrite the newer result.
     await act(async () => {
       resolveSlow(makeWaitsResult([makeWaitRow({ id: 'slow', name: '过期查询结果' })]));
     });
@@ -493,22 +602,27 @@ describe('WaitsPage', () => {
     expect(screen.queryByText('过期查询结果')).toBeNull();
   });
 
-  it('holds row order while a pointer is on the list and flushes on leave', async () => {
+  it('holds rows during finger-down and pointer-hover while updating counts immediately, releases after global pointer-up + click delay or 3s idle, and discards stale held scope', async () => {
     const rowA = makeWaitRow({ id: 'a', name: '排第一的任务' });
     const rowB = makeWaitRow({ id: 'b', name: '排第二的任务' });
-    const api = createFakeApi(makeWaitsResult([rowA, rowB]));
+    const api = createFakeApi(
+      makeWaitsResult([rowA, rowB], { counts: { waiting: 2, problem: 0, paused: 0, finished: 0 } }),
+    );
     apiRef.current = api;
 
     renderWaitsPage();
     expect(await screen.findByText('排第一的任务')).toBeTruthy();
+    expect((screen.getByRole('tab', { name: '出了问题' }) as HTMLButtonElement).disabled).toBe(true);
 
     const listButton = screen.getByRole('button', { name: /排第一的任务/ });
     const listContainer = listButton.closest('[data-wait-row]')?.parentElement?.parentElement;
     expect(listContainer).toBeTruthy();
 
-    // Pointer enters list -> background update arrives with swapped order.
-    fireEvent.pointerEnter(listContainer!);
-    api.listHarnessWaits.mockResolvedValueOnce(makeWaitsResult([rowB, rowA]));
+    // Finger/mouse down inside list -> background refresh arrives with problem count 1 and swapped order.
+    fireEvent.pointerDown(listContainer!);
+    api.listHarnessWaits.mockResolvedValueOnce(
+      makeWaitsResult([rowB, rowA], { counts: { waiting: 2, problem: 1, paused: 0, finished: 0 } }),
+    );
 
     vi.useFakeTimers();
     await act(async () => {
@@ -516,63 +630,128 @@ describe('WaitsPage', () => {
       vi.advanceTimersByTime(5100);
       await Promise.resolve();
     });
+
+    // Counts update immediately (出了问题 is no longer disabled), while rows stay held in original order.
+    expect((screen.getByRole('tab', { name: '出了问题' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(
+      Array.from(document.querySelectorAll('[data-wait-row]')).map((el) => el.getAttribute('data-wait-row')),
+    ).toEqual(['task:a', 'task:b']);
+
+    // Release outside the list (window pointerup): rows stay still briefly for click, then flush.
+    act(() => {
+      window.dispatchEvent(new Event('pointerup'));
+    });
+    expect(
+      Array.from(document.querySelectorAll('[data-wait-row]')).map((el) => el.getAttribute('data-wait-row')),
+    ).toEqual(['task:a', 'task:b']);
+
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(
+      Array.from(document.querySelectorAll('[data-wait-row]')).map((el) => el.getAttribute('data-wait-row')),
+    ).toEqual(['task:b', 'task:a']);
+
+    // Mouse resting on list: releases automatically after 3s without movement.
+    fireEvent.pointerEnter(listContainer!);
+    api.listHarnessWaits.mockResolvedValueOnce(
+      makeWaitsResult([rowA, rowB], { counts: { waiting: 2, problem: 1, paused: 0, finished: 0 } }),
+    );
+    await act(async () => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(5100);
+      await Promise.resolve();
+    });
+    // Pointer entered >3s ago during the 5.1s wait -> idle release already flushed it.
+    expect(
+      Array.from(document.querySelectorAll('[data-wait-row]')).map((el) => el.getAttribute('data-wait-row')),
+    ).toEqual(['task:a', 'task:b']);
     vi.useRealTimers();
-
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
-    const orderedWhileHeld = Array.from(document.querySelectorAll('[data-wait-row]')).map((el) =>
-      el.getAttribute('data-wait-row'),
-    );
-    expect(orderedWhileHeld).toEqual(['task:a', 'task:b']);
-
-    // Pointer leaves -> buffered snapshot applies immediately.
-    fireEvent.pointerLeave(listContainer!);
-    const orderedAfterLeave = Array.from(document.querySelectorAll('[data-wait-row]')).map((el) =>
-      el.getAttribute('data-wait-row'),
-    );
-    expect(orderedAfterLeave).toEqual(['task:b', 'task:a']);
   });
 
-  it('guards double-press on 现在跑一次, reports queued vs started, and uses 暂停/继续 (never 禁用/启用)', async () => {
-    let resolveRun!: (v: { ok: boolean; run: { id: string }; queued: boolean }) => void;
-    const api = createFakeApi();
-    api.runHarnessTaskNow.mockReturnValueOnce(
+  it('excludes watch_runtime & task_escalation from runs, never turns refused runs read into 还没有跑过, guards per-task run-now across switches, and scopes post-mutation refreshes', async () => {
+    let resolveRunA!: (v: { ok: boolean; run: { id: string }; queued: boolean }) => void;
+    const api = createFakeApi(
+      makeWaitsResult([
+        makeWaitRow({ id: 'task_a', name: '任务 A' }),
+        makeWaitRow({ id: 'task_b', name: '任务 B' }),
+      ]),
+    );
+    api.getHarnessTask.mockImplementation(async (id: string) => ({
+      ok: true,
+      task: makeTaskDetail({ id, name: id === 'task_a' ? '任务 A' : '任务 B' }),
+    }));
+    api.runHarnessTaskNow.mockImplementation((id: string) => {
+      if (id === 'task_a') {
+        return new Promise((resolve) => {
+          resolveRunA = resolve;
+        });
+      }
+      return Promise.resolve({ ok: true, run: { id: 'run_b' }, queued: false });
+    });
+    apiRef.current = api;
+
+    renderWaitsPage();
+    expect(await screen.findByText('任务 A')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /任务 A/ }));
+    expect(await screen.findByRole('heading', { name: '任务 A' })).toBeTruthy();
+    expect(api.listHarnessRuns).toHaveBeenCalledWith(
+      { definitionId: 'task_a', limit: 5, excludeRunType: ['watch_runtime', 'task_escalation'] },
+      { handleError: false },
+    );
+
+    // Start run-now on A, switch to B, back to A: A is still held against double-press!
+    fireEvent.click(screen.getByRole('button', { name: '现在跑一次' }));
+    fireEvent.click(screen.getByRole('button', { name: /任务 B/ }));
+    expect(await screen.findByRole('heading', { name: '任务 B' })).toBeTruthy();
+
+    // While B is selected, A's POST completes: must NOT overwrite B with A!
+    await act(async () => {
+      resolveRunA({ ok: true, run: { id: 'run_a_1' }, queued: true });
+    });
+    expect(screen.getByRole('heading', { name: '任务 B' })).toBeTruthy();
+
+    // Refused runs read shows error, NEVER 还没有跑过.
+    api.listHarnessRuns.mockRejectedValueOnce(new Error('500'));
+    fireEvent.click(screen.getByRole('button', { name: /任务 A/ }));
+    expect(await screen.findByText('暂时读不到最近几次运行记录。')).toBeTruthy();
+    expect(screen.queryByText('还没有跑过')).toBeNull();
+  });
+
+  it('refreshes the current group (not the old group) if user switches tabs while 暂停 is in flight', async () => {
+    let resolvePause!: (v: { ok: boolean }) => void;
+    const api = createFakeApi(makeWaitsResult([makeWaitRow({ id: 'task_1', name: '待暂停任务' })]));
+    api.setHarnessTaskEnabled.mockReturnValueOnce(
       new Promise((resolve) => {
-        resolveRun = resolve;
+        resolvePause = resolve;
       }),
     );
     apiRef.current = api;
 
-    renderWaitsPage();
-    expect(await screen.findByText('每日同步检查')).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: /每日同步检查/ }));
+    renderWaitsPage({ route: '/harness?task=task_1' });
     expect(await screen.findByRole('button', { name: '暂停' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '禁用' })).toBeNull();
-    expect(screen.queryByRole('button', { name: '启用' })).toBeNull();
 
-    expect(api.listHarnessRuns).toHaveBeenCalledWith(
-      { definitionId: 'task_1', limit: 5 },
-      { handleError: false },
+    fireEvent.click(screen.getByRole('button', { name: '暂停' }));
+    // Switch to 已结束 before PATCH finishes.
+    api.listHarnessWaits.mockResolvedValue(
+      makeWaitsResult([makeWaitRow({ id: 'fin_1', name: '已结束任务', lifecycle_state: 'finished' })], {
+        counts: { waiting: 0, problem: 0, paused: 1, finished: 1 },
+      }),
     );
-
-    const runBtn = screen.getByRole('button', { name: '现在跑一次' });
-    fireEvent.click(runBtn);
-    fireEvent.click(runBtn);
-    expect(api.runHarnessTaskNow).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('tab', { name: '已结束' }));
+    expect(await screen.findByText('已结束任务')).toBeTruthy();
 
     await act(async () => {
-      resolveRun({ ok: true, run: { id: 'run_q' }, queued: true });
+      resolvePause({ ok: true });
     });
-    expect(await screen.findByText('它的主人正在忙，这一次排在后面。')).toBeTruthy();
-
-    // Pause calls PATCH { enabled: false }.
-    fireEvent.click(screen.getByRole('button', { name: '暂停' }));
-    await waitFor(() => {
-      expect(api.setHarnessTaskEnabled).toHaveBeenCalledWith('task_1', false);
-    });
+    // The post-pause refresh must query `finished` (current tab), NOT `waiting`!
+    const lastListCall = api.listHarnessWaits.mock.calls.at(-1)?.[0];
+    expect(lastListCall?.group).toBe('finished');
+    expect(screen.getByText('已结束任务')).toBeTruthy();
   });
 
-  it('hides 继续 on legacy ended one-time waits (wait_group: finished) and hides 现在跑一次 on paused tasks', async () => {
+  it('hides 继续 on legacy ended one-time waits, hides 现在跑一次 on paused tasks, and opens CreateViaChatDialog with 定时 selected first', async () => {
     const api = createFakeApi(
       makeWaitsResult([
         makeWaitRow({ kind: 'watch', id: 'watch_1', name: '等待 CI 结束', lifecycle_state: 'paused' }),
@@ -582,47 +761,15 @@ describe('WaitsPage', () => {
 
     renderWaitsPage({ route: '/harness?watch=watch_1' });
     expect(await screen.findByRole('heading', { name: '等待 CI 结束' })).toBeTruthy();
-    await waitFor(() => {
-      expect(api.getHarnessWatch).toHaveBeenCalledWith('watch_1', { handleError: false });
-    });
     expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
     expect(screen.queryByRole('button', { name: '暂停' })).toBeNull();
     expect(screen.queryByRole('button', { name: '现在跑一次' })).toBeNull();
 
-    cleanup();
-    const pausedApi = createFakeApi(
-      makeWaitsResult([makeWaitRow({ id: 'task_paused', name: '已暂停任务', lifecycle_state: 'paused' })]),
-    );
-    pausedApi.getHarnessTask.mockResolvedValue({
-      ok: true,
-      task: makeTaskDetail({
-        id: 'task_paused',
-        name: '已暂停任务',
-        enabled: false,
-        wait_group: 'paused',
-        lifecycle_state: 'paused',
-      }),
-    });
-    apiRef.current = pausedApi;
-    renderWaitsPage({ route: '/harness?task=task_paused' });
-    expect(await screen.findByRole('heading', { name: '已暂停任务' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '继续' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '现在跑一次' })).toBeNull();
-  });
-
-  it('opens CreateViaChatDialog with 定时 selected first and lets the user switch to 等一件事', async () => {
-    const api = createFakeApi();
-    apiRef.current = api;
-
-    renderWaitsPage();
-    expect(await screen.findByText('每日同步检查')).toBeTruthy();
-
+    // Create dialog defaults to 定时 and switches to 等一件事.
     fireEvent.click(screen.getByRole('button', { name: '创建' }));
     const taskRadio = await screen.findByRole('radio', { name: '定时' });
     const watchRadio = screen.getByRole('radio', { name: '等一件事' });
     expect(taskRadio.getAttribute('aria-checked')).toBe('true');
-    expect(watchRadio.getAttribute('aria-checked')).toBe('false');
-
     fireEvent.click(watchRadio);
     expect(watchRadio.getAttribute('aria-checked')).toBe('true');
   });

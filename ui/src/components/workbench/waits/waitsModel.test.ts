@@ -8,7 +8,12 @@ import zh from '../../../i18n/zh.json';
 import en from '../../../i18n/en.json';
 import type { HarnessRun, HarnessTask, HarnessWaitRow, HarnessWatch } from '../../../context/ApiContext';
 import type { Bot } from '@/lib/bots';
-import { formatOpenedWait, formatWaitRow, openedWaitGroup } from './waitsModel';
+import {
+  formatOpenedWait,
+  formatWaitRow,
+  mergeWaitsPages,
+  openedWaitGroup,
+} from './waitsModel';
 
 const i18nZh = createInstance();
 void i18nZh.use(initReactI18next).init({
@@ -68,6 +73,7 @@ function makeRow(overrides: Partial<HarnessWaitRow> = {}): HarnessWaitRow {
     name: '周五发布前核对清单',
     owner: { session_id: pmBot.session_id, title: pmBot.display_name, handle: pmBot.handle, deleted: false },
     lifecycle_state: 'waiting',
+    lifecycle_detail: null,
     health: 'healthy',
     consecutive_failures: 0,
     problem: false,
@@ -75,6 +81,7 @@ function makeRow(overrides: Partial<HarnessWaitRow> = {}): HarnessWaitRow {
     waiting_since: null,
     finished_at: null,
     runtime: null,
+    is_command: false,
     ...overrides,
   };
 }
@@ -182,28 +189,73 @@ function makeWatch(overrides: Partial<HarnessWatch> = {}): HarnessWatch {
 }
 
 describe('waitsModel list row formatting', () => {
-  it('formats a waiting task with next run time and partner owner', () => {
-    const vm = formatWaitRow(makeRow(), {
+  it('formats a waiting task with next run time, natural zh date, command mark, and partner owner', () => {
+    const vm = formatWaitRow(
+      makeRow({ is_command: true, next_run_at: '2026-12-27T18:30:00+08:00' }),
+      {
+        group: 'waiting',
+        botsByHandle: BOTS_BY_HANDLE,
+        mainDefaultName: 'Vibey',
+        t: tZh,
+        now: NOW,
+      },
+    );
+    expect(vm.title).toBe('周五发布前核对清单');
+    expect(vm.problem).toBe(false);
+    expect(vm.isCommand).toBe(true);
+    expect(vm.owner.bot?.handle).toBe('pm');
+    expect(vm.owner.linkTo).toBe('/contacts/pm');
+    expect(vm.whenText).toBe('12 月 27 日 18:30');
+    expect(vm.subtitle).toBe('12 月 27 日 18:30 · 产品经理');
+
+    // Watches never draw the 命令 mark even if is_command is true; absent is_command draws no mark.
+    const watchVm = formatWaitRow(makeRow({ kind: 'watch', is_command: true }), {
       group: 'waiting',
       botsByHandle: BOTS_BY_HANDLE,
       mainDefaultName: 'Vibey',
       t: tZh,
       now: NOW,
     });
-    expect(vm.title).toBe('周五发布前核对清单');
-    expect(vm.problem).toBe(false);
-    expect(vm.owner.bot?.handle).toBe('pm');
-    expect(vm.owner.linkTo).toBe('/contacts/pm');
-    expect(vm.subtitle).toContain('产品经理');
+    expect(watchVm.isCommand).toBe(false);
   });
 
-  it('shows 连续失败 for >=2 consecutive failures and 上次运行失败 for exactly 1', () => {
-    const twoFails = formatWaitRow(
+  it('formats zh watch waiting durations with full units (已等 1 小时 / 已等 20 分钟)', () => {
+    const oneHour = formatWaitRow(
+      makeRow({
+        kind: 'watch',
+        next_run_at: null,
+        waiting_since: '2026-12-24T13:20:00+08:00',
+        runtime: { running: true },
+      }),
+      { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(oneHour.whenText).toBe('已等 1 小时');
+
+    const twentyMin = formatWaitRow(
+      makeRow({
+        kind: 'watch',
+        next_run_at: null,
+        waiting_since: '2026-12-24T14:00:00+08:00',
+        runtime: { running: true },
+      }),
+      { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(twentyMin.whenText).toBe('已等 20 分钟');
+  });
+
+  it('shows 连续失败 / failed several times in a row for >=2 failures, 上次运行失败 for 1, and 已暂停 · 上次运行失败 when self-paused after failure', () => {
+    const twoFailsZh = formatWaitRow(
       makeRow({ problem: true, health: 'failing', consecutive_failures: 2 }),
       { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
     );
-    expect(twoFails.problem).toBe(true);
-    expect(twoFails.subtitle).toContain('连续失败');
+    expect(twoFailsZh.problem).toBe(true);
+    expect(twoFailsZh.subtitle).toContain('连续失败');
+
+    const twoFailsEn = formatWaitRow(
+      makeRow({ problem: true, health: 'failing', consecutive_failures: 2 }),
+      { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tEn, now: NOW },
+    );
+    expect(twoFailsEn.subtitle).toContain('failed several times in a row');
 
     const oneFail = formatWaitRow(
       makeRow({ problem: true, health: 'failing', consecutive_failures: 1 }),
@@ -212,6 +264,12 @@ describe('waitsModel list row formatting', () => {
     expect(oneFail.problem).toBe(true);
     expect(oneFail.subtitle).toContain('上次运行失败');
     expect(oneFail.subtitle).not.toContain('连续失败');
+
+    const pausedAfterFail = formatWaitRow(
+      makeRow({ problem: true, lifecycle_state: 'paused', consecutive_failures: 1 }),
+      { group: 'problem', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(pausedAfterFail.whenText).toBe('已暂停 · 上次运行失败');
   });
 
   it('never marks degraded rows red or prints 近期失败 when problem is false', () => {
@@ -224,18 +282,64 @@ describe('waitsModel list row formatting', () => {
     expect(degraded.subtitle).not.toContain('连续失败');
   });
 
-  it('marks exited watch process with 进程已退出', () => {
-    const watch = formatWaitRow(
+  it('shows 运行中 (never 进程已退出) for a one-time watch that fired and is running, and 进程已退出 only while waiting', () => {
+    const firedRunning = formatWaitRow(
+      makeRow({
+        kind: 'watch',
+        name: '已触发正在处理的等待',
+        lifecycle_state: 'running',
+        next_run_at: null,
+        waiting_since: null,
+        runtime: { running: false },
+      }),
+      { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(firedRunning.whenText).toBe('运行中');
+
+    const deadWaiting = formatWaitRow(
       makeRow({
         kind: 'watch',
         name: '等待发布完成',
+        lifecycle_state: 'waiting',
         next_run_at: null,
         waiting_since: '2026-12-24T13:20:00+08:00',
         runtime: { running: false },
       }),
       { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
     );
-    expect(watch.whenText).toBe('进程已退出');
+    expect(deadWaiting.whenText).toBe('进程已退出');
+  });
+
+  it('renders lifecycle_detail reasons in 已结束 when present, and omits reason when null or normal', () => {
+    const errored = formatWaitRow(
+      makeRow({
+        lifecycle_state: 'finished',
+        lifecycle_detail: 'error',
+        finished_at: '2026-12-24T12:00:00+08:00',
+      }),
+      { group: 'finished', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(errored.whenText).toBe('出错结束 · 今天 12:00');
+
+    const missed = formatWaitRow(
+      makeRow({
+        lifecycle_state: 'finished',
+        lifecycle_detail: 'missed',
+        finished_at: '2026-12-24T12:00:00+08:00',
+      }),
+      { group: 'finished', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(missed.whenText).toBe('已错过 · 今天 12:00');
+
+    const clean = formatWaitRow(
+      makeRow({
+        lifecycle_state: 'finished',
+        lifecycle_detail: null,
+        finished_at: '2026-12-24T12:00:00+08:00',
+      }),
+      { group: 'finished', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(clean.whenText).toBe('今天 12:00');
   });
 
   it('labels deleted session owners as 会话已删除 with no link', () => {
@@ -252,6 +356,19 @@ describe('waitsModel list row formatting', () => {
     expect(deleted.owner.linkTo).toBeNull();
     expect(deleted.problem).toBe(true);
     expect(deleted.subtitle).toBe('已暂停 · 会话已删除');
+  });
+
+  it('mergeWaitsPages appends new rows and deduplicates moved rows in place with newer words', () => {
+    const a1 = makeRow({ id: 'a', name: '旧名字 A' });
+    const b1 = makeRow({ id: 'b', name: '旧名字 B' });
+    const b2 = makeRow({ id: 'b', name: '新名字 B' });
+    const c2 = makeRow({ id: 'c', name: '第二页 C' });
+    const merged = mergeWaitsPages([a1, b1], [b2, c2]);
+    expect(merged.map((r) => [r.id, r.name])).toEqual([
+      ['a', '旧名字 A'],
+      ['b', '新名字 B'],
+      ['c', '第二页 C'],
+    ]);
   });
 });
 
@@ -277,6 +394,32 @@ describe('waitsModel opened item formatting', () => {
     expect(vm.canRunNow).toBe(false);
     expect(vm.whenLines.join(' ')).toContain('已结束');
     expect(vm.whenLines.join(' ')).not.toContain('已暂停');
+  });
+
+  it('shows 运行中 and no 暂停 button on a fired running watch, and shows 运行中 on a running task', () => {
+    const runningWatch = formatOpenedWait(
+      makeWatch({
+        enabled: false,
+        wait_group: 'waiting',
+        lifecycle_state: 'running',
+        waiting_since: null,
+        process_alive: false,
+      }),
+      'watch',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(runningWatch.whenLines).toContain('运行中');
+    expect(runningWatch.whenLines.join(' ')).not.toContain('等待中');
+    expect(runningWatch.pauseAction).toBeNull();
+
+    const runningTask = formatOpenedWait(
+      makeTask({ wait_group: 'waiting', lifecycle_state: 'running' }),
+      'task',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(runningTask.whenLines.join(' ')).toContain('运行中');
   });
 
   it('hides run-now on paused tasks and watches, but allows run-now on waiting and finished one-time tasks', () => {
@@ -319,13 +462,20 @@ describe('waitsModel opened item formatting', () => {
     expect(waitingWatch.canRunNow).toBe(false);
   });
 
-  it('formats failure reason, recent runs, and every remaining detail field under 更多', () => {
+  it('formats zh failure sentence without spaces after 。, adds zone beside non-local cron time, and adds 关联会话 in 更多 when bound session differs from owner', () => {
     const failingTask = makeTask({
-      wait_group: 'problem',
+      wait_group: 'waiting',
       health: 'failing',
       consecutive_failures: 2,
       last_exit_code: 1,
       last_error: 'HTTP 503 upstream',
+      cron: '0 1 * * *',
+      timezone: 'UTC',
+      owner: { session_id: csoBot.session_id, title: csoBot.display_name, handle: csoBot.handle, deleted: false },
+      session_id: 'ses_deploy_target',
+      session_title: '发布通道会话',
+      session_label: '发布通道会话',
+      session_openable: true,
     });
     const runs: HarnessRun[] = [
       {
@@ -347,37 +497,53 @@ describe('waitsModel opened item formatting', () => {
       mainDefaultName: 'Vibey',
       t: tZh,
       now: NOW,
+      readerTimeZone: 'Asia/Shanghai',
     });
 
     expect(vm.kindLabel).toBe('定时');
-    expect(vm.whenLines[0]).toBe('每 30 分钟');
-    expect(vm.rawSchedule).toBe('*/30 * * * * (Asia/Shanghai)');
-    expect(vm.does).toEqual([
-      { label: '命令', text: 'python3 ~/.avibe/bots/cso/check.py', mono: true },
-    ]);
-    expect(vm.recentRuns.map((r) => [r.statusLabel, r.to])).toEqual([
-      ['没成', '/harness?tab=runs&run=run_fail'],
-      ['成了', '/harness?tab=runs&run=run_ok'],
-    ]);
-    expect(vm.why?.summary).toContain('最近一次运行失败。');
-    expect(vm.why?.summary).toContain('连续失败 2 次。');
-    expect(vm.why?.summary).toContain('最近退出码 1。');
+    expect(vm.whenLines[0]).toBe('每天 01:00（UTC）');
+    expect(vm.why?.summary).toBe('最近一次运行失败。连续失败 2 次。最近退出码 1。');
     expect(vm.why?.technicalDetails).toBe('HTTP 503 upstream');
 
-    const moreLabels = vm.more.map((f) => f.label);
-    expect(moreLabels).toEqual([
-      '失败处理',
-      '投递目标',
-      '会话模式',
-      '工作目录',
-      'Agent',
-      '超时',
-      '最近退出码',
-      '编号',
-    ]);
+    const boundSession = vm.more.find((f) => f.label === '关联会话');
+    expect(boundSession).toEqual({
+      label: '关联会话',
+      value: '发布通道会话',
+      linkTo: '/chat/ses_deploy_target',
+    });
   });
 
-  it('keeps waiter-ended, circuit-paused, and owner-session-unavailable reasons intact', () => {
+  it('handles missed and canceled before generic failure, and keeps waiter-ended / circuit-paused / orphan reasons intact', () => {
+    const missedTask = formatOpenedWait(
+      makeTask({
+        enabled: false,
+        wait_group: 'finished',
+        lifecycle_state: 'finished',
+        lifecycle_detail: 'missed',
+        last_exit_code: null,
+        last_error: null,
+      }),
+      'task',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(missedTask.why?.summary).toBe('已错过');
+    expect(missedTask.why?.summary).not.toContain('最近一次运行失败');
+
+    const canceledTask = formatOpenedWait(
+      makeTask({
+        wait_group: 'waiting',
+        lifecycle_state: 'waiting',
+        lifecycle_detail: null,
+        last_error: 'canceled by user',
+        metadata: { last_result_status: 'canceled' },
+      }),
+      'task',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(canceledTask.why).toBeNull();
+
     const endedWatch = formatOpenedWait(
       makeWatch({
         enabled: false,
@@ -399,7 +565,7 @@ describe('waitsModel opened item formatting', () => {
     const circuitWatch = formatOpenedWait(
       makeWatch({
         enabled: false,
-        wait_group: 'problem',
+        wait_group: 'paused',
         lifecycle_state: 'paused',
         metadata: { watch_circuit_breaker: { status: 'tripped' } },
       }),
@@ -413,7 +579,7 @@ describe('waitsModel opened item formatting', () => {
     const orphanTask = formatOpenedWait(
       makeTask({
         enabled: false,
-        wait_group: 'problem',
+        wait_group: 'paused',
         lifecycle_state: 'paused',
         owner: { session_id: 'ses_gone', title: null, handle: null, deleted: true },
         resume_blocked: { code: 'task_owner_session_unavailable', owner_session_id: 'ses_gone' },

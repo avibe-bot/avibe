@@ -347,6 +347,7 @@ export type HarnessWaitRow = {
   name: string | null;
   owner: HarnessWaitOwner;
   lifecycle_state: HarnessLifecycleState | null;
+  lifecycle_detail?: HarnessLifecycleDetail | null;
   health: HarnessDefinitionHealth | null;
   consecutive_failures: number;
   problem: boolean;
@@ -354,6 +355,7 @@ export type HarnessWaitRow = {
   waiting_since: string | null;
   finished_at: string | null;
   runtime: { running: boolean | null } | null;
+  is_command?: boolean;
 };
 
 export type HarnessWaitCounts = {

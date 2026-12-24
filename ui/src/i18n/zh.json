@@ -6965,7 +6965,18 @@
       "problem": "出了问题"
     },
     "row": {
-      "lastRunFailed": "上次运行失败"
+      "lastRunFailed": "上次运行失败",
+      "repeatedFailures": "连续失败"
+    },
+    "duration": {
+      "seconds": "{{value}} 秒",
+      "minutes": "{{value}} 分钟",
+      "hours": "{{value}} 小时",
+      "days": "{{value}} 天"
+    },
+    "when": {
+      "dateTime": "{{month}} 月 {{day}} 日 {{time}}",
+      "yearDateTime": "{{year}} 年 {{month}} 月 {{day}} 日 {{time}}"
     },
     "runsRow": "运行记录",
     "ownerFilter": {
@@ -6982,9 +6993,11 @@
       "loadError": "暂时读不到这一件的详情。",
       "notFound": "找不到这一件，可能已经删除。",
       "when": "什么时候",
+      "scheduleWithZone": "{{schedule}}（{{timezone}}）",
       "owner": "是谁的",
       "lastRuns": "最近几次",
       "noRuns": "还没有跑过",
+      "runsLoadError": "暂时读不到最近几次运行记录。",
       "runOk": "成了",
       "runFailed": "没成",
       "why": "为什么停了，或者失败",

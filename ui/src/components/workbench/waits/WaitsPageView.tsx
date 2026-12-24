@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react';
-import { Filter, Plus, X } from 'lucide-react';
+import type { ReactNode, RefObject } from 'react';
+import { ChevronDown, ChevronLeft, Filter, Loader2, Plus, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 
 import type { HarnessWaitCounts, HarnessWaitGroup } from '../../../context/ApiContext';
 import { Button } from '@/components/ui/button';
@@ -24,18 +25,23 @@ export interface WaitsPageViewProps {
   onGroupChange: (group: HarnessWaitGroup) => void;
   search: string;
   onSearchChange: (value: string) => void;
+  /** Phone back link to 通讯录 (`/contacts`), hidden on desktop. */
+  backTo?: string | null;
   /** Active owner/session scope label when ?owner= or ?session= is set. */
   ownerFilterLabel?: string | null;
   onClearOwnerFilter?: () => void;
-  /** True only before the first server answer arrives (shows skeleton, never "0" or empty). */
+  /** True while the first server answer is still in flight (shows skeleton). */
   initialLoading?: boolean;
-  /** Error message while keeping previously loaded rows visible. */
+  /** True only after at least one list read has succeeded (prevents false empty/grey state on first-read error). */
+  hasLoadedOnce?: boolean;
+  /** Error message while keeping previously loaded rows visible (or standalone on initial failure). */
   error?: string | null;
   onRetry?: () => void;
-  /** Pagination. */
-  page: number;
+  /** Load-more pagination (matches TopicsPlacePage). */
   hasMore: boolean;
-  onPageChange: (page: number) => void;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  loadMoreSentinelRef?: RefObject<HTMLDivElement | null>;
   /** Selected row key (`task:<id>` or `watch:<id>`). */
   selectedKey?: string | null;
   onSelect: (kind: 'task' | 'watch', id: string) => void;
@@ -53,6 +59,7 @@ export interface WaitsPageViewProps {
   onToggleBanner: (next: boolean) => void;
   /** Pointer/touch hold handlers so rows never shift under a pointer or finger. */
   onListPointerEnter?: () => void;
+  onListPointerMove?: () => void;
   onListPointerLeave?: () => void;
   onListPointerDown?: () => void;
   onListPointerUp?: () => void;
@@ -86,14 +93,17 @@ export function WaitsPageView({
   onGroupChange,
   search,
   onSearchChange,
+  backTo = '/contacts',
   ownerFilterLabel = null,
   onClearOwnerFilter,
   initialLoading = false,
+  hasLoadedOnce = !initialLoading,
   error = null,
   onRetry,
-  page,
   hasMore,
-  onPageChange,
+  loadingMore = false,
+  onLoadMore,
+  loadMoreSentinelRef,
   selectedKey = null,
   onSelect,
   detail = null,
@@ -105,6 +115,7 @@ export function WaitsPageView({
   canManageBanner,
   onToggleBanner,
   onListPointerEnter,
+  onListPointerMove,
   onListPointerLeave,
   onListPointerDown,
   onListPointerUp,
@@ -114,10 +125,23 @@ export function WaitsPageView({
   const handoverClass = useSkeletonHandover(initialLoading);
   const totalAcrossGroups = counts.waiting + counts.problem + counts.paused + counts.finished;
   const hasActiveFilter = Boolean(search.trim() || ownerFilterLabel);
-  const isTrulyEmpty = !initialLoading && rows.length === 0 && totalAcrossGroups === 0 && !hasActiveFilter;
+  const isTrulyEmpty =
+    !initialLoading && hasLoadedOnce && rows.length === 0 && totalAcrossGroups === 0 && !hasActiveFilter;
+  const commandLabel = t('harness.taskKind.command');
 
   const listColumn = (
     <div className="flex min-w-0 flex-col gap-4">
+      {/* Phone back link to 通讯录 (matches PartnerCardView in #6282) */}
+      {backTo ? (
+        <Link
+          to={backTo}
+          className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground lg:hidden"
+        >
+          <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
+          <span>{t('waits.backToContacts')}</span>
+        </Link>
+      ) : null}
+
       {/* Header */}
       <div className="flex items-start gap-3">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -150,7 +174,9 @@ export function WaitsPageView({
         >
           {WAIT_GROUPS.map((item) => {
             const active = group === item;
-            const problemEmpty = item === 'problem' && !initialLoading && counts.problem === 0 && !active;
+            // Never grey out 出了问题 before any read has succeeded.
+            const problemEmpty =
+              item === 'problem' && !initialLoading && hasLoadedOnce && counts.problem === 0 && !active;
             return (
               <button
                 key={item}
@@ -195,7 +221,7 @@ export function WaitsPageView({
         ) : null}
       </div>
 
-      {/* Inline error (keeps previous rows visible) */}
+      {/* Inline error (standalone on first-load failure; banner keeping previous rows on refresh failure) */}
       {error ? (
         <div
           role="alert"
@@ -210,13 +236,14 @@ export function WaitsPageView({
         </div>
       ) : null}
 
-      {/* Rows / Skeleton / Empty */}
+      {/* Rows / Skeleton / Empty (nothing rendered below error when nothing has ever been loaded) */}
       {initialLoading ? (
         <WaitsListSkeleton />
-      ) : rows.length > 0 ? (
+      ) : !hasLoadedOnce ? null : rows.length > 0 ? (
         <div
           className={cn('flex flex-col gap-2', handoverClass)}
           onPointerEnter={onListPointerEnter}
+          onPointerMove={onListPointerMove}
           onPointerLeave={onListPointerLeave}
           onPointerDown={onListPointerDown}
           onPointerUp={onListPointerUp}
@@ -228,39 +255,29 @@ export function WaitsPageView({
                 key={row.key}
                 row={row}
                 kindLabel={waitKindLabel(row.kind, t)}
+                commandLabel={commandLabel}
                 selected={selectedKey === row.key}
                 onSelect={onSelect}
               />
             ))}
+            {hasMore ? (
+              <div ref={loadMoreSentinelRef}>
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={onLoadMore}
+                  className="flex w-full items-center justify-center gap-1.5 px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06] disabled:cursor-default disabled:opacity-50"
+                >
+                  {loadingMore ? (
+                    <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
+                  ) : (
+                    <ChevronDown aria-hidden="true" className="pointer-events-none size-3.5" />
+                  )}
+                  <span className="pointer-events-none">{t('projects.loadMore')}</span>
+                </button>
+              </div>
+            ) : null}
           </WaitGroupCard>
-
-          {(page > 1 || hasMore) ? (
-            <div className="flex items-center justify-end gap-2 px-1 pt-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={page <= 1}
-                onClick={() => onPageChange(page - 1)}
-                className="h-7 px-2 font-mono text-[10px]"
-              >
-                {t('common.previous')}
-              </Button>
-              <span className="font-mono text-[10px] text-muted">
-                {t('harness.pageLabel', { page })}
-              </span>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={!hasMore}
-                onClick={() => onPageChange(page + 1)}
-                className="h-7 px-2 font-mono text-[10px]"
-              >
-                {t('common.next')}
-              </Button>
-            </div>
-          ) : null}
         </div>
       ) : (
         <div

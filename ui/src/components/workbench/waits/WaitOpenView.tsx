@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -30,12 +30,16 @@ export interface WaitOpenViewProps {
   model: WaitOpenViewModel | null;
   loading?: boolean;
   runsLoading?: boolean;
+  /** Error message when recent runs failed to load (never falls back to 「还没有跑过」). */
+  runsError?: string | null;
   error?: string | null;
   onRetry?: () => void;
   /** Back action on phone (or close action on desktop when passed). */
   onBack?: () => void;
   /** Whether the back button stays phone-only (`lg:hidden`) or always visible. */
   backMobileOnly?: boolean;
+  /** Move keyboard focus to the opened item's title on mount (for phone view handoff). */
+  autoFocusTitle?: boolean;
   /** Whether the current viewer may pause, resume, run now, or delete. */
   canEdit?: boolean;
   mutating?: boolean;
@@ -129,10 +133,12 @@ export function WaitOpenView({
   model,
   loading = false,
   runsLoading = false,
+  runsError = null,
   error = null,
   onRetry,
   onBack,
   backMobileOnly = true,
+  autoFocusTitle = false,
   canEdit = true,
   mutating = false,
   runningNow = false,
@@ -146,9 +152,18 @@ export function WaitOpenView({
   const { t } = useTranslation();
   const [moreOpen, setMoreOpen] = useState(defaultMoreOpen);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const titleRef = useRef<HTMLHeadingElement | null>(null);
+  const focusedIdRef = useRef<string | null>(null);
 
   const showingSkeleton = loading && !model;
   const handoverClass = useSkeletonHandover(showingSkeleton);
+  const modelKey = model ? `${model.kind}:${model.id}` : null;
+
+  useEffect(() => {
+    if (!autoFocusTitle || !modelKey || focusedIdRef.current === modelKey) return;
+    focusedIdRef.current = modelKey;
+    titleRef.current?.focus({ preventScroll: true });
+  }, [autoFocusTitle, modelKey]);
 
   const backButton = onBack ? (
     <Button
@@ -240,7 +255,13 @@ export function WaitOpenView({
           <Icon aria-hidden="true" className="size-5" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <h2 className="break-words text-lg font-bold leading-snug text-foreground">{model.name}</h2>
+          <h2
+            ref={titleRef}
+            tabIndex={-1}
+            className="break-words text-lg font-bold leading-snug text-foreground focus:outline-none"
+          >
+            {model.name}
+          </h2>
           <span className="text-sm text-muted">{model.kindLabel}</span>
         </div>
       </div>
@@ -290,30 +311,51 @@ export function WaitOpenView({
             ))}
           </SkeletonShimmer>
         ) : model.recentRuns.length > 0 ? (
-          <WaitGroupCard>
-            {model.recentRuns.map((run) => (
-              <Link
-                key={run.id}
-                to={run.to}
-                className="flex min-h-10 items-center gap-3 px-3.5 py-2 transition-colors hover:bg-foreground/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              >
-                <span className="min-w-0 flex-1 truncate text-sm text-foreground">{run.when}</span>
-                <span
-                  className={cn(
-                    'shrink-0 text-xs',
-                    run.tone === 'failed'
-                      ? 'text-destructive-ink'
-                      : run.tone === 'active'
-                        ? 'text-mint-ink'
-                        : 'text-muted',
-                  )}
+          <>
+            {runsError ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-xs text-destructive-ink">
+                <span>{runsError}</span>
+                {onRetry ? (
+                  <Button type="button" variant="ghost" size="xs" onClick={onRetry} className="h-6 px-2 text-xs">
+                    {t('waits.action.retry')}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+            <WaitGroupCard>
+              {model.recentRuns.map((run) => (
+                <Link
+                  key={run.id}
+                  to={run.to}
+                  className="flex min-h-10 items-center gap-3 px-3.5 py-2 transition-colors hover:bg-foreground/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
-                  {run.statusLabel}
-                </span>
-                <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
-              </Link>
-            ))}
-          </WaitGroupCard>
+                  <span className="min-w-0 flex-1 truncate text-sm text-foreground">{run.when}</span>
+                  <span
+                    className={cn(
+                      'shrink-0 text-xs',
+                      run.tone === 'failed'
+                        ? 'text-destructive-ink'
+                        : run.tone === 'active'
+                          ? 'text-mint-ink'
+                          : 'text-muted',
+                    )}
+                  >
+                    {run.statusLabel}
+                  </span>
+                  <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
+                </Link>
+              ))}
+            </WaitGroupCard>
+          </>
+        ) : runsError ? (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-edge bg-surface px-3.5 py-3 text-xs text-destructive-ink shadow-elevation-0">
+            <span>{runsError}</span>
+            {onRetry ? (
+              <Button type="button" variant="ghost" size="xs" onClick={onRetry} className="h-6 px-2 text-xs">
+                {t('waits.action.retry')}
+              </Button>
+            ) : null}
+          </div>
         ) : (
           <div className="rounded-xl border border-edge bg-surface px-3.5 py-3 text-sm text-muted shadow-elevation-0">
             {t('waits.open.noRuns')}
@@ -449,15 +491,25 @@ export function WaitOpenView({
           {moreOpen
             ? model.more.map((fact) => (
                 <WaitFact key={fact.label} label={fact.label}>
-                  <span
-                    className={cn(
-                      'break-words',
-                      fact.mono && 'break-all font-mono text-xs',
-                      fact.tone === 'failure' ? 'text-destructive-ink' : 'text-foreground',
-                    )}
-                  >
-                    {fact.value}
-                  </span>
+                  {fact.linkTo ? (
+                    <Link
+                      to={fact.linkTo}
+                      className="inline-flex items-center gap-1 break-words text-foreground underline-offset-2 hover:underline"
+                    >
+                      <span>{fact.value}</span>
+                      <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted/70" />
+                    </Link>
+                  ) : (
+                    <span
+                      className={cn(
+                        'break-words',
+                        fact.mono && 'break-all font-mono text-xs',
+                        fact.tone === 'failure' ? 'text-destructive-ink' : 'text-foreground',
+                      )}
+                    >
+                      {fact.value}
+                    </span>
+                  )}
                 </WaitFact>
               ))
             : null}

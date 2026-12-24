@@ -6965,7 +6965,18 @@
       "problem": "Problems"
     },
     "row": {
-      "lastRunFailed": "Last run failed"
+      "lastRunFailed": "Last run failed",
+      "repeatedFailures": "failed several times in a row"
+    },
+    "duration": {
+      "seconds": "{{value}}s",
+      "minutes": "{{value}}m",
+      "hours": "{{value}}h",
+      "days": "{{value}}d"
+    },
+    "when": {
+      "dateTime": "{{month}}/{{day}} {{time}}",
+      "yearDateTime": "{{year}}-{{month}}-{{day}} {{time}}"
     },
     "runsRow": "Run history",
     "ownerFilter": {
@@ -6982,9 +6993,11 @@
       "loadError": "Couldn't load this item.",
       "notFound": "This item could not be found; it may have been deleted.",
       "when": "When",
+      "scheduleWithZone": "{{schedule}} ({{timezone}})",
       "owner": "Owner",
       "lastRuns": "Recent runs",
       "noRuns": "No runs yet",
+      "runsLoadError": "Couldn't load recent runs.",
       "runOk": "Succeeded",
       "runFailed": "Failed",
       "why": "Why it stopped or failed",

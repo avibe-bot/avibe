@@ -27,9 +27,9 @@ function castBots(): Bot[] {
   const [mainBot, csoBot, pmBot] = demoBots;
   return [
     mainBot,
-    { ...csoBot, display_name: pick(csoBot.display_name, 'Security Officer') },
-    { ...pmBot, display_name: pick(pmBot.display_name, 'Product Manager') },
-    { ...researchBot, display_name: pick(researchBot.display_name, 'Market Analyst') },
+    { ...csoBot, display_name: pick(csoBot.display_name, 'Security lead') },
+    { ...pmBot, display_name: pick(pmBot.display_name, 'Product manager') },
+    { ...researchBot, display_name: pick(researchBot.display_name, 'Market analyst') },
   ];
 }
 
@@ -66,6 +66,7 @@ function demoWaitingRows(bots: Bot[]): HarnessWaitRow[] {
       waiting_since: null,
       finished_at: null,
       runtime: null,
+      is_command: true,
     },
     {
       kind: 'task',
@@ -181,7 +182,7 @@ function demoOpenedTask(bots: Bot[]): HarnessTask {
     id: 'f174b7eac4e6',
     name: pick('依赖与构建状态巡检', 'Dependency & build health check'),
     owner: { session_id: csoBot.session_id, title: csoBot.display_name, handle: csoBot.handle, deleted: false },
-    wait_group: 'problem',
+    wait_group: 'waiting',
     agent_name: csoBot.agent_name,
     agent_display_name: csoBot.display_name,
     session_policy: 'existing',
@@ -341,9 +342,9 @@ export function WaitsListFrame({
       onGroupChange={noop}
       search=""
       onSearchChange={noop}
-      page={1}
+      backTo="/contacts"
       hasMore={false}
-      onPageChange={noop}
+      onLoadMore={noop}
       selectedKey={selectedId ? waitSelectionKey('task', selectedId) : null}
       onSelect={noop}
       detail={
