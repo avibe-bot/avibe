@@ -950,6 +950,7 @@ class BalanceBook:
         host_wide: Optional[BalanceError] = None
         refs = group.refs
         may_ask_twice = True
+        rest = timedelta(0)
         if site == "new-api":
             # The keys read longest ago first; what is over waits for the next round.
             read_at = {sid: reading.fetched_at for sid, reading in account.readings.items()}
@@ -958,7 +959,8 @@ class BalanceBook:
             failures = {ref.source_id: "rate_limited" for ref in refs[_NEW_API_ROUND:]}
             refs = refs[:_NEW_API_ROUND]
             may_ask_twice = len(refs) < _NEW_API_ROUND
-            self._rests[group.key] = self._now() + max(_NEW_API_REST, _NEW_API_REST_PER_READ * (len(refs) + may_ask_twice))
+            rest = max(_NEW_API_REST, _NEW_API_REST_PER_READ * (len(refs) + may_ask_twice))
+            self._rests[group.key] = self._now() + rest
         # One key after another: a relay sums each key's log to answer.
         for ref in refs:
             if host_wide is not None:
@@ -975,6 +977,9 @@ class BalanceBook:
         amounts, host_wide = await self._same_wallets(
             group, account, site, fresh, host_wide, rereads=len(refs) if site != "new-api" else int(may_ask_twice),
         )
+        if rest:
+            # Counted again from the last read, so that a slow round and the next one never share twenty minutes.
+            self._rests[group.key] = self._now() + rest
         account.readings.update(fresh)
         self._served.difference_update(fresh)
         account.failures = failures

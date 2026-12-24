@@ -859,6 +859,8 @@ async def test_nothing_shortens_the_rest_of_a_relay_that_counts_reads_with_sign_
 
     async def fetch(ref, site, _root):
         reads.append(ref.source_id)
+        # A slow relay: the rest counts from the end of the round.
+        host.now += timedelta(seconds=30)
         if fails:
             raise BalanceError("malformed")
         # Every key another wallet, so each asks for a second look.
