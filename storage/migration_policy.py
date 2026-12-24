@@ -408,13 +408,7 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
         emitted.append(operation)
     if not emitted:
         raise UnprovenMigration("no proven additive operations")
-    # A single indexed update of a retired setting, for readers of the
-    # preceding schema. No general SQL or migration-wide exemption.
-    raw = [item.sqltext for item in emitted if isinstance(item, ops.ExecuteSQLOp)]
-    if raw and not (_literal_value(tree, "revision") == "20261224_0139" and raw == [
-        "UPDATE state_meta SET value_json = '{}' WHERE key = 'experimental.mailbox'"
-    ]):
-        _validate_search_journal_operations(emitted)
+    _validate_search_journal_operations(emitted)
     return emitted
 
 

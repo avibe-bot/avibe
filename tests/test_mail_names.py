@@ -26,17 +26,14 @@ from vibe.authorization import (
 ROOT = "/api/mail/mailboxes"
 
 
-def test_upgrade_disables_the_old_writer_and_preserves_history_on_reopen(tmp_path):
+def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_path):
     path = tmp_path / "letters.sqlite"
     parent, revision = "20261223_0138", "20261224_0139"
     source = (Path(__file__).parents[1] / "storage/alembic/versions/20261224_0139_mail_names.py").read_text()
     assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
-    for mutation in (source.replace("experimental.mailbox", "another"), source.replace(revision, "20261224_0140")):
-        assert classify_migration_source(mutation).permitted == "breaking" and startup_migration_problem(mutation)
     migrations.run_migrations(path, revision=parent)
     with sqlite3.connect(path) as db:
-        for key in ("another", "experimental.mailbox"):
-            db.execute("INSERT INTO state_meta VALUES (?, ?, 'before')", (key, '{"enabled":true}'))
+        db.execute("INSERT INTO state_meta VALUES ('another', ?, 'before')", ('{"enabled":true}',))
     migrations.run_migrations(path, revision=revision)
     engine = create_sqlite_engine(path)
     with engine.begin() as conn:
@@ -131,10 +128,11 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
 
     post("open", name="desk", note="first")
     assert events == [(mail_names.UPDATED, {})]
+    assert post("close", 409, name="desk")["error"] == "last_name"
     post("add", name="second")
     post("change", 409, name="second", new_name="desk", writes_from=True)
     assert len(events) == 2
-    assert post("close", 409, name="desk")["error"] == "last_name"
+    assert post("close", 409, name="desk")["error"] == "writes_from"
     post("change", name="second", writes_from=True, new_name="second-2")
     post("close", name="desk")
     assert not post("close")["open"]

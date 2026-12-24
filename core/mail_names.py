@@ -146,13 +146,11 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
         row = conn.execute(select(names).filter_by(name=name, bot=bot, closed_at=None)).first()
         if row is None:
             raise Refused("changed")
-        if action == "close":
-            if row.writes_from:
-                raise Refused("last_name")
-        else:
+        if row.writes_from and (action == "close" or data.get("writes_from") is False):
+            another = conn.scalar(select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=False).limit(1))
+            raise Refused("writes_from" if another else "last_name")
+        if action == "change":
             primary = data.get("writes_from", row.writes_from)
-            if not primary and row.writes_from:
-                raise Refused("last_name")
             if primary and not row.writes_from:
                 conn.execute(active.where(names.c.name == writer).values(writes_from=False))
             note = data.get("note", row.note)

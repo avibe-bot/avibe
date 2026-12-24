@@ -11,9 +11,6 @@ MIGRATION_COMPATIBILITY = "additive"
 
 
 def upgrade() -> None:
-    # A predecessor opening this database must not resume handle-based mail.
-    # Change only an existing experimental opt-in; never create one.
-    op.execute("UPDATE state_meta SET value_json = '{}' WHERE key = 'experimental.mailbox'")
     op.create_table(
         "mail_names",
         sa.Column("name", sa.String(), primary_key=True),
