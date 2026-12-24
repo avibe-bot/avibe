@@ -542,6 +542,7 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
     # second deadline check is inside the worker, after any executor queue wait.
     @track_read_op("cli_admit")
     def enqueue():
+        from core.send_address import SendConfirmationLost
         from vibe import cli
         from vibe.authorization import invocation_authority
 
@@ -564,6 +565,9 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
                     hub_agent_reader=_bound_hub_agent_reader(controller, loop),
                 )
                 return result(response), (authority, request_store, callback_session_id)
+        except SendConfirmationLost:
+            return failure("execution_unknown", "Agent Run may have been enqueued; its result could not be confirmed",
+                           execution="execution_unknown"), None
         except Exception as exc:
             return result(cli._task_error_payload(exc, help_command="vibe agent run --help")), None
 

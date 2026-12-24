@@ -31,6 +31,10 @@ class SendAddress:
         return {"bot": self.name}
 
 
+class SendConfirmationLost(RuntimeError):
+    """A direct send committed but its reply could not be projected."""
+
+
 class AddressError(ValueError):
     def __init__(self, code: str, name: str, suffix: str = "") -> None:
         super().__init__(code)
@@ -42,9 +46,10 @@ class AddressError(ValueError):
 def parse_address(value: str) -> SendAddress:
     """Also used to split explicit --bot/--session-id targets without changing their kind."""
     name, slash, suffix = value.strip().partition("/")
-    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name.isdecimal()
-            or name.startswith("top_") or (slash and not suffix)):
+    if "::" in name or name.startswith("top_") or re.fullmatch(r"[^@\s]+@[^@\s]+", name):
         raise AddressError("foreign_address", value)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name.isdecimal() or (slash and not suffix):
+        raise AddressError("unknown_address", value)
     if not slash:
         return SendAddress(name)
     if not re.fullmatch(r"[1-9][0-9]{0,18}", suffix) or int(suffix) >= 2**63:
@@ -58,7 +63,7 @@ def unknown_address(conn: Connection, *, authorization_context=None) -> dict:
     from vibe.authorization import default_authorization_context
 
     ctx = default_authorization_context() if authorization_context is None else authorization_context
-    bots = sorted(b.handle for b in list_visible_bots_in(conn)) if ctx.can_read_instance else []
+    bots = sorted(b.handle for b in list_visible_bots_in(conn)) if ctx.is_instance_owner else []
     return {"ok": False, "code": "unknown_address", "bots": bots}
 
 
@@ -67,17 +72,31 @@ def resolve_run_address(args) -> SendAddress | None:
     from storage.db import get_cached_sqlite_engine
 
     if hasattr(args, "send_address"):
+        from core.bots import bot_session_id
+        from storage.agent_session_rows import visible_bot_session_agent_id
+        from storage.project_access_service import can_chat_session
+        from vibe.authorization import default_authorization_context, require_instance_role
+
         address = parse_address(args.send_address)
+        ctx = default_authorization_context()
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             target = address.target(conn)
+            if not ctx.is_instance_owner:
+                sid = target.get("session_id") or bot_session_id(address.name)
+                if visible_bot_session_agent_id(conn, sid):
+                    require_instance_role(ctx, "owner")
+                if "bot" in target or not can_chat_session(conn, ctx, sid):
+                    raise AddressError("unknown_address", address.name)
         vars(args).update(target)
         return address
     for key in ("bot", "session_id"):
-        value = getattr(args, key, None)
-        if value and value.strip():
-            address = parse_address(value)
-            setattr(args, key, address.name)
-            return address
+        value = (getattr(args, key, None) or "").strip()
+        if re.fullmatch(r"[^/]+/[0-9]+", value):
+            name, suffix = value.split("/")
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", suffix) or int(suffix) >= 2**63:
+                raise AddressError("wrong_answer", name, suffix)
+            setattr(args, key, name)
+            return SendAddress(name, int(suffix))
     return None
 
 

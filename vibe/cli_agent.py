@@ -1063,10 +1063,10 @@ def _enqueue_agent_run(
     from storage.agent_messages import WrongAnswer
     from storage.db import get_cached_sqlite_engine
     from vibe import cli
-    from vibe.authorization import default_authorization_context
     from vibe.cli_send import refusal_text
 
     reserved_session_id: Optional[str] = None
+    request = None
     address = None
     sending = hasattr(args, "send_address")
     try:
@@ -1153,15 +1153,6 @@ def _enqueue_agent_run(
         fork_result = None
         session_metadata = cli._session_creation_metadata_from_caller(caller_context)
         if session_policy in {"existing", "fork"} and session_id:
-            # Don't disclose lifecycle or Agent state to a caller who can't see this Session.
-            if sending and not default_authorization_context().is_instance_owner:
-                from core.services import sessions as sessions_service
-
-                with get_cached_sqlite_engine(read_only=True).connect() as conn:
-                    try:
-                        sessions_service.get_session(conn, session_id)
-                    except LookupError:
-                        return unknown_address(conn), None
             target = resolve_session_id_target(session_id)
             session_key = target.session_key.to_key()
             agent = cli._resolve_agent_for_target(
@@ -1351,6 +1342,11 @@ def _enqueue_agent_run(
                 reserved_session_id,
                 reason="Agent Run enqueue failed before its Session reservation was adopted",
             )
+        if sending and request is not None:
+            # The Run is committed. A failed projection cannot turn it into a refusal.
+            from core.send_address import SendConfirmationLost
+
+            raise SendConfirmationLost from exc
         if isinstance(exc, WrongAnswer) and address:
             raise cli.TaskCliError(refusal_text("wrong_answer", address.name, address.answers), code="wrong_answer") from exc
         if sending:

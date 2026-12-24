@@ -23,7 +23,7 @@ def test_unknown_address_lists_only_authorized_visible_handles(tmp_path, sqlite_
                 create_agent_session_row(conn, session_id='ses_'+handle, session_anchor=handle, agent_id=handle, scope_id=None,
                                          metadata={'kind':'bot'}, agent_backend='vibey', workdir=str(tmp_path))
             member = AuthorizationContext(instance_role='member', is_remote=True)
-            assert unknown_address(conn, authorization_context=member) == dict(ok=False, code='unknown_address', bots=['alice', 'zed'])
+            assert unknown_address(conn, authorization_context=member) == dict(ok=False, code='unknown_address', bots=[])
             assert unknown_address(conn, authorization_context=None)['bots'] == ['alice', 'zed']
             remote = AuthorizationContext(is_remote=True)
             assert unknown_address(conn, authorization_context=remote)['bots'] == []
@@ -68,6 +68,23 @@ def test_session_exact_match_wins_even_for_a_valid_bot_handle(tmp_path, sqlite_s
 def test_invalid_addresses_never_become_new_messages(value):
     with pytest.raises(AddressError):
         parse_address(value)
+
+
+@pytest.mark.parametrize('value', ['@product', '@<bot:product>', '#<sesabc1234567>', '产品伙伴', 'Display Name'])
+def test_mentions_and_display_names_use_the_unknown_name_refusal(value):
+    with pytest.raises(AddressError, match='unknown_address'):
+        parse_address(value)
+
+
+@pytest.mark.parametrize('kind,value', [('bot', '产品'), ('session_id', 'nonexistent/value'), ('bot', 'name/'),
+                                         ('session_id', 'top_01KD'), ('session_id', 'name/-1')])
+def test_ordinary_explicit_targets_reach_the_legacy_resolver_unchanged(kind, value):
+    from argparse import Namespace
+    from core.send_address import resolve_run_address
+
+    args = Namespace(**{kind: value})
+    assert resolve_run_address(args) is None
+    assert vars(args) == {kind: value}
 
 
 def test_only_the_four_wire_fields_are_allowed():

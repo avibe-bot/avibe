@@ -5290,6 +5290,13 @@ class ScheduledTaskService:
         private_message = private_turn_result_message(status) if privacy is not TurnResultPrivacy.SHAREABLE else None
         if status in {"failed", "canceled"}:
             terminal_message = private_message or self._did_not_complete_text(run, status=status)
+            if isinstance(run_metadata, Mapping) and run_metadata.get("message_number"):
+                from core.send_address import sender_address
+                from storage.db import get_cached_sqlite_engine
+
+                with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                    callback_metadata["failed_message_target"] = sender_address(conn, run["session_id"])
+                callback_metadata["failed_message_number"] = run_metadata["message_number"]
             # No callback was asked for on a failure-only Run. An explicit
             # callback failure uses the very same incomplete-run notice.
             terminal_callback = enqueue_session_callback(
@@ -8934,7 +8941,8 @@ class ScheduledTaskService:
                 ),
                 "source_kind": source_kind,
                 "source_actor": source_actor,
-                **{key: metadata[key] for key in ("message_number", "message_sender", "answers")
+                **{key: metadata[key] for key in ("message_number", "message_sender", "answers",
+                                                 "failed_message_number", "failed_message_target")
                    if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),
