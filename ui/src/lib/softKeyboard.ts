@@ -93,7 +93,7 @@ function dropCarrier(): void {
 
 /** Raise the on-screen keyboard within a tap that leads to a page whose own field is not there
  *  yet: iOS raises it for no focus outside the tap. An unseen field holds it until the page calls
- *  `takeCarriedKeyboard`, or for a moment if none does. Does nothing without a touch screen. */
+ *  `takeCarriedKeyboard`, or for a while if none does. Does nothing without a touch screen. */
 export function carrySoftKeyboard(): void {
   if (!isTouchDevice || typeof document === 'undefined') return;
   dropCarrier();
@@ -108,7 +108,7 @@ export function carrySoftKeyboard(): void {
   field.focus({ preventScroll: true });
   setTimeout(() => {
     if (carrier === field) dropCarrier();
-  }, 3000);
+  }, 15_000);
 }
 
 /** Hand a carried keyboard to the page's field: `focus` runs while the keyboard is still held.

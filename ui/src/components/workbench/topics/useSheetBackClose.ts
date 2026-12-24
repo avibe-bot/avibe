@@ -35,6 +35,10 @@ function ensureOrphanSheetSkipper(): void {
   );
 }
 
+// From the start, not from the first sheet: a page the phone loaded again on the chat has the
+// entry a sheet left behind in its history, and no sheet of its own yet.
+ensureOrphanSheetSkipper();
+
 function readSheetToken(state: unknown): string | null {
   if (typeof state !== 'object' || state === null) return null;
   const value = (state as Record<string, unknown>)[SHEET_HISTORY_KEY];

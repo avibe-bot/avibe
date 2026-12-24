@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
@@ -53,7 +53,7 @@ const mocks = vi.hoisted(() => ({
     onMessageNew: (message: WorkbenchMessage) => void;
     onMessageUpdated: (message: WorkbenchMessage) => void;
     onQueueUpdated: (data: { session_id: string }) => void;
-    onConnected: () => void;
+    onSessionStatus: (data: { session_id: string; agent_status: string }) => void;
   },
   composer: null as ComposerProps | null,
   bot: null as Bot | null,
@@ -345,7 +345,7 @@ describe('a topic with a partner', () => {
         act(() => { vi.advanceTimersByTime(5_000); });
         expect(mark()?.textContent).toBe('bots.conversation.undelivered');
 
-        act(() => mocks.events!.onMessageUpdated!(mine()));
+        act(() => mocks.events!.onMessageUpdated(mine()));
         expect(mark()).toBeNull();
       } finally {
         vi.useRealTimers();
@@ -353,14 +353,36 @@ describe('a topic with a partner', () => {
     });
 
     it('is not said when the partner had it before this page held the row', async () => {
-      mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
-      await screen.findByText('I looked.');
-      act(() => mocks.events!.onMessageUpdated!(mine()));
-      act(() => mocks.events!.onMessageNew!(mine({ delivery_pending: true, created_at: '2026-12-25T01:00:00Z' })));
-      await screen.findByText('Can you hear me?');
-      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
-      expect(mark()).toBeNull();
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        act(() => mocks.events!.onMessageUpdated(mine()));
+        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
+        await screen.findByText('Can you hear me?');
+        await act(async () => { await vi.advanceTimersByTimeAsync(6_000); });
+        expect(mark()).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
     });
+  });
+
+  it('follows the status of the topic, which has no Turn of its own', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(mocks.composer!.busy).toBe(false);
+    mocks.api.getTurnState.mockResolvedValue(state('running'));
+    act(() => mocks.events!.onSessionStatus({ session_id: 'ses_cso', agent_status: 'running' }));
+    act(() => mocks.events!.onSessionStatus({ session_id: TOPIC, agent_status: 'running' }));
+    await waitFor(() => expect(mocks.composer!.busy).toBe(true));
+  });
+
+  it('offers no mention, which a partner could not be sent', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    expect(mocks.composer!.onSearchAgents).toBeUndefined();
+    expect(mocks.composer!.onSearchSessions).toBeUndefined();
   });
 
   it('keeps the answer buttons', async () => {

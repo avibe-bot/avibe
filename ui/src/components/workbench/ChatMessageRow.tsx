@@ -276,15 +276,14 @@ const UNDELIVERED_AFTER_MS = 5_000;
 
 /** Under a message the partner of a topic has not received yet. Every send waits for a moment, so
  *  it is said only when it lasts (no model to run on, or busy with a step that takes no input). */
-function UndeliveredMark({ since }: { since: string }) {
+function UndeliveredMark() {
   const { t } = useTranslation();
   const [due, setDue] = useState(false);
+  // Counted from when the row stands here: this device's clock is not the server's.
   useEffect(() => {
-    const waited = Date.now() - Date.parse(since);
-    const rest = Math.min(UNDELIVERED_AFTER_MS, Math.max(0, UNDELIVERED_AFTER_MS - (Number.isFinite(waited) ? waited : 0)));
-    const timer = setTimeout(() => setDue(true), rest);
+    const timer = setTimeout(() => setDue(true), UNDELIVERED_AFTER_MS);
     return () => clearTimeout(timer);
-  }, [since]);
+  }, []);
   return due ? <span data-undelivered="" role="status" className="px-0.5 text-[11px] text-muted">{t('bots.conversation.undelivered')}</span> : null;
 }
 
@@ -826,7 +825,7 @@ const MessageRowInner = memo(function MessageRowInner({
             )}
           </div>
         ) : senderHead ? null : time}
-        {message.delivery_pending ? <UndeliveredMark since={message.created_at} /> : null}
+        {message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
     );
     if (omitOuterWrapper) return userInner;

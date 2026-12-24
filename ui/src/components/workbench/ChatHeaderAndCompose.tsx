@@ -498,7 +498,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             this session will never run — is omitted there rather than invented. */}
         {!showPageMode && readOnly && (!isBotTarget || readOnlyReason !== null) && (
           <div className="flex min-w-0 shrink-0 items-center gap-1.5">
-            {readOnlyReason !== 'system' && !isBotTarget && (
+            {readOnlyReason !== 'system' && !isBotTarget && !topicPartner && (
               <span className="truncate text-[12px] font-medium text-muted">
                 {sessionAgentLabel || (defaultAgent ? agentDisplayLabel(defaultAgent, t('common.removedAssistant')) : t('newSession.defaultAgent'))}
               </span>

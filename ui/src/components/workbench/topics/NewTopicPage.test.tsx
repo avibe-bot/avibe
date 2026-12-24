@@ -826,6 +826,20 @@ describe('NewTopicPage', () => {
       expect(readNewTopicDraft('product')).toBe('');
     });
 
+    it('keeps the words begun in one Project out of another, and of none', async () => {
+      const first = renderNewTopic(['/projects', '/topics/new?with=product&project=proj_older']);
+      fireEvent.change(input(), { target: { value: 'About Older Studio' } });
+      first.unmount();
+      for (const address of ['/topics/new?with=product', '/topics/new?with=product&project=proj_recent']) {
+        const other = renderNewTopic(['/projects', address]);
+        expect(input().value).toBe('');
+        other.unmount();
+      }
+      renderNewTopic(['/projects', '/topics/new?with=product&project=proj_older']);
+      expect(input().value).toBe('About Older Studio');
+      act(() => { forgetLocalSnapshots(); });
+    });
+
     it('does not lock the page of one partner while a send to another is under way', async () => {
       mocks.createSessionForProject.mockImplementationOnce(() => new Promise(() => {}));
       const first = renderNewTopic(['/projects', '/topics/new?with=product']);

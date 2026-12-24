@@ -28,6 +28,7 @@ import {
   clearNewTopicDraft,
   isNewTopicSendInFlight,
   isSameNewTopicReader,
+  newTopicAddressee,
   readNewTopicDraft,
   readNewTopicDraftResetVersion,
   readNewTopicFailedError,
@@ -79,6 +80,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
   const location = useLocation();
   const isDesktop = useIsDesktop();
   const surfaceActive = useRouteSurfaceActive();
+  const addressee = newTopicAddressee(who, initialProjectId);
   const { capabilities } = useInstanceAuthorization();
   const { bots, listed: botsListed, canManage: canTalkInTopics, displayName, botForHandle } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
@@ -88,33 +90,33 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
 
   const sendInFlight = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    () => isNewTopicSendInFlight(who),
+    () => isNewTopicSendInFlight(addressee),
     () => false,
   );
   const storedUncertain = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    () => readNewTopicUncertain(who),
+    () => readNewTopicUncertain(addressee),
     () => null,
   );
   const storedFailedError = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    () => readNewTopicFailedError(who),
+    () => readNewTopicFailedError(addressee),
     () => null,
   );
   const draftResetVersion = useSyncExternalStore(
     subscribeNewTopicDraftState,
-    () => readNewTopicDraftResetVersion(who),
+    () => readNewTopicDraftResetVersion(addressee),
     () => 0,
   );
 
   const handleUncertain = useCallback((sessionId: string, errorMessage: string) => {
-    writeNewTopicFailedError(who, null);
-    writeNewTopicUncertain(who, { sessionId, error: errorMessage });
-  }, [who]);
+    writeNewTopicFailedError(addressee, null);
+    writeNewTopicUncertain(addressee, { sessionId, error: errorMessage });
+  }, [addressee]);
 
   const handleFailed = useCallback((errorMessage: string) => {
-    writeNewTopicFailedError(who, errorMessage);
-  }, [who]);
+    writeNewTopicFailedError(addressee, errorMessage);
+  }, [addressee]);
 
   // Only the owner opens topics with partners, and one removed meanwhile is nobody to write
   // to. While the partners are not read yet he can write and send: the server knows them.
@@ -149,10 +151,10 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
 
   const [draftSeed, setDraftSeed] = useState<{ version: number; text: string }>(() => ({
     version: draftResetVersion,
-    text: readNewTopicDraft(who),
+    text: readNewTopicDraft(addressee),
   }));
   if (draftSeed.version !== draftResetVersion) {
-    setDraftSeed({ version: draftResetVersion, text: readNewTopicDraft(who) });
+    setDraftSeed({ version: draftResetVersion, text: readNewTopicDraft(addressee) });
   }
   const initialDraft = draftSeed.text;
   const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation | null>(null);
@@ -240,11 +242,11 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
   }, [isDesktop, navigate]);
 
   const handleDraftChange = useCallback((text: string) => {
-    if (text !== readNewTopicDraft(who)) {
-      writeNewTopicFailedError(who, null);
+    if (text !== readNewTopicDraft(addressee)) {
+      writeNewTopicFailedError(addressee, null);
     }
-    writeNewTopicDraft(who, text);
-  }, [who]);
+    writeNewTopicDraft(addressee, text);
+  }, [addressee]);
 
   const activeUncertain = useMemo(
     () =>
@@ -269,7 +271,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
       if (
         !currentRef.current.surfaceActive
         || sendingGuardRef.current
-        || isNewTopicSendInFlight(who)
+        || isNewTopicSendInFlight(addressee)
         || pendingNavigation !== null
         || activeUncertain !== null
       ) {
@@ -280,7 +282,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
       if (!hasPayload) return false;
 
       // Keep the draft in storage in case send fails, even after leaving.
-      writeNewTopicDraft(who, text);
+      writeNewTopicDraft(addressee, text);
 
       if (!ns.loaded || partnerGone || projectGone || ns.sending) return false;
 
@@ -288,11 +290,11 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
       if (authorization === null) return false;
 
       sendingGuardRef.current = true;
-      writeNewTopicFailedError(who, null);
+      writeNewTopicFailedError(addressee, null);
       const startSignOut = readNewTopicSignOutVersion();
       const startPrincipal = getLocalSnapshotPrincipal();
       const sameReader = () => isSameNewTopicReader(startPrincipal, startSignOut);
-      const endSend = beginNewTopicSend(who);
+      const endSend = beginNewTopicSend(addressee);
       try {
         const result = await ns.send(text, attachments, metadata);
         // Never mutate draft/uncertain storage after sign-out or an account switch;
@@ -302,7 +304,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
         if (result) {
           // Clear draft unconditionally on success — even if the user left this
           // page while the send was in flight — so reopening never offers a duplicate.
-          clearNewTopicDraft(who);
+          clearNewTopicDraft(addressee);
           if (currentRef.current.mounted) {
             setPendingNavigation({ sessionId: result.sessionId, authorization });
           }
@@ -310,7 +312,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
         }
         // Failed (or uncertain): ensure the words remain in the draft even if the
         // user left the page while the request was in flight.
-        writeNewTopicDraft(who, text);
+        writeNewTopicDraft(addressee, text);
         return false;
       } finally {
         sendingGuardRef.current = false;
@@ -322,16 +324,16 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
       authorizeRouteAction,
       ns,
       pendingNavigation,
+      addressee,
       partnerGone,
       projectGone,
-      who,
     ],
   );
 
   const handleDismissUncertain = useCallback(() => {
-    writeNewTopicUncertain(who, null);
+    writeNewTopicUncertain(addressee, null);
     ns.clearUncertain();
-  }, [ns, who]);
+  }, [addressee, ns]);
 
   // Ready to write at once, also when the same face is tapped again. On a phone only while
   // the keyboard that tap raised is held: a page opened by its address raises none.
@@ -372,7 +374,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
           {partnerName !== null
             ? <BotAvatar avatar={partner?.avatar ?? null} name={partnerName} size={28} />
             : <NeutralAgentFace size={28} />}
-          <h1 className="-ml-1 min-w-0 truncate text-[15px] font-semibold text-foreground">
+          <h1 className="-ml-1 min-w-0 truncate text-sm font-semibold text-foreground">
             {partnerName ?? t('topics.new.title')}
           </h1>
         </div>

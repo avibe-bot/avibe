@@ -12,15 +12,20 @@ export interface NewTopicUncertainState {
   error: string;
 }
 
-/** Whom the words are for: a partner's handle, or `null` for a temporary Agent. Everything
- *  below is kept per addressee, so words begun for one never stand in another's page. */
+/** Which topic not yet begun: whom it is with and the Project it goes into, or `null` for a
+ *  temporary Agent in none (`newTopicAddressee`). Everything below is kept apart by it, so words
+ *  begun for one never stand in another's page. */
 export type NewTopicAddressee = string | null;
+
+export function newTopicAddressee(partner: string | null, projectId: string | null): NewTopicAddressee {
+  return projectId === null ? partner : `${partner ?? ''}@${projectId}`;
+}
 
 const memoryDrafts = new Map<string, string>();
 const memoryUncertain = new Map<string, NewTopicUncertainState>();
 const memoryFailedError = new Map<string, string>();
 let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
-const inFlightSends = new Map<string, number>();
+let inFlightSends = new Map<string, number>();
 let draftResetVersion = 0;
 const draftResetVersions = new Map<string, number>();
 let signOutVersion = 0;
@@ -109,6 +114,10 @@ subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
   if (lastKnownPrincipal === null) {
     lastKnownPrincipal = next;
+    // What another account left in this tab, which was loaded again since.
+    for (const scope of knownScopes()) {
+      if (!belongsTo(scope, next) && !belongsTo(scope, '__anon__')) clearScope(scope);
+    }
     if (![...memoryDrafts.keys()].some((scope) => belongsTo(scope, '__anon__'))) {
       draftResetVersion += 1;
       notify();
@@ -117,6 +126,7 @@ subscribeLocalSnapshotPrincipal((next) => {
   }
   if (next !== lastKnownPrincipal) {
     clearReader(lastKnownPrincipal);
+    inFlightSends = new Map();
     draftResetVersion += 1;
     notify();
   }
@@ -125,6 +135,7 @@ subscribeLocalSnapshotPrincipal((next) => {
 
 subscribeLocalSnapshotForget(() => {
   signOutVersion += 1;
+  inFlightSends = new Map();
   clearAllScopes();
   lastKnownPrincipal = getLocalSnapshotPrincipal();
 });
@@ -166,13 +177,15 @@ export function isSameNewTopicReader(
 
 export function beginNewTopicSend(who: NewTopicAddressee): () => void {
   const key = who ?? '';
-  inFlightSends.set(key, (inFlightSends.get(key) ?? 0) + 1);
+  // Another reader starts with a map of their own: a send of the one before ends in the old one.
+  const sends = inFlightSends;
+  sends.set(key, (sends.get(key) ?? 0) + 1);
   notify();
   let ended = false;
   return () => {
     if (ended) return;
     ended = true;
-    inFlightSends.set(key, Math.max(0, (inFlightSends.get(key) ?? 0) - 1));
+    sends.set(key, Math.max(0, (sends.get(key) ?? 0) - 1));
     notify();
   };
 }

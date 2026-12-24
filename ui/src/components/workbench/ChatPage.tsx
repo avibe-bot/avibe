@@ -2745,6 +2745,7 @@ export const ChatPage: React.FC = () => {
     reviseLatestEnabled,
     visitRevisions,
     chatSurfaceVisible,
+    partnerTopic,
   });
 
   useEffect(() => {
@@ -2769,6 +2770,11 @@ export const ChatPage: React.FC = () => {
       void cb.refreshSessionRow();
     };
     const disconnect = api.connectWorkbenchEvents({
+      onSessionStatus: (data) => {
+        // A topic with a partner has no Turn of its own to start or end: its status says who works on it.
+        const cb = workbenchEventsCallbacksRef.current;
+        if (cb.partnerTopic && data.session_id === sessionIdRef.current) void cb.syncTurnState({ quiet: true });
+      },
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
         const cb = workbenchEventsCallbacksRef.current;
@@ -5127,8 +5133,9 @@ export const ChatPage: React.FC = () => {
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
-          onSearchAgents={searchAgents}
-          onSearchSessions={searchSessions}
+          // A partner's topic takes words only: a mention would be refused.
+          onSearchAgents={partnerTopic ? undefined : searchAgents}
+          onSearchSessions={partnerTopic ? undefined : searchSessions}
           readOnlyReason={readOnlyReason}
           botName={heardByName}
           sendsNow={steerSetting}

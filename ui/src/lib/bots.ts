@@ -257,6 +257,7 @@ export function parseBot(value: unknown): Bot | null {
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
     ...(status ? { agent_status: status } : {}),
+    ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),
     ...(typeof raw.last_user_message_at === 'string' ? { last_user_message_at: raw.last_user_message_at } : {}),
   };
 }

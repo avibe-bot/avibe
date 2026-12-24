@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import '@/i18n';
@@ -117,17 +118,25 @@ describe('the plus of the one list', () => {
     expect(faces()).toEqual(before);
   });
 
-  it('raises the keyboard within the tap, once the sheet has let go of focus; the desktop raises none', () => {
-    const phone = show(<TopicPlusMenu variant="phone" />);
+  it.each(['phone', 'sidebar'] as const)('raises the keyboard within the tap, once the picker has let go of focus (%s)', (variant) => {
+    show(<TopicPlusMenu variant={variant} />);
     pressPlus();
     fireEvent.click(face('main'));
     expect(mocks.carry.mock.calls).toEqual([[false]]);
-    phone.unmount();
+  });
 
-    show(<TopicPlusMenu variant="sidebar" />);
-    pressPlus();
-    fireEvent.click(face('main'));
-    expect(mocks.carry).toHaveBeenCalledTimes(1);
+  it('gives focus back to the plus only when it has nowhere to be', async () => {
+    show(<><TopicPlusMenu variant="sidebar" /><textarea aria-label="composer" /></>);
+    const plus = document.querySelector<HTMLElement>('[data-topics-plus]')!;
+    await userEvent.click(plus);
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => expect(document.activeElement).toBe(plus));
+
+    await userEvent.click(plus);
+    await userEvent.click(screen.getByLabelText('composer'));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(document.querySelector('[data-new-topic-picker]')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByLabelText('composer'));
   });
 
   it('leads to a temporary Agent, with nobody in the address', () => {
@@ -146,11 +155,12 @@ describe('the plus of the one list', () => {
     expect(where()).toBe('/topics/new?with=cso&project=proj_a');
   });
 
-  it('closes with a second press of the same plus', () => {
+  it('closes with a second press of the same plus', async () => {
     show(<ProjectPlus />);
-    fireEvent.click(screen.getByText('project plus'));
+    await userEvent.click(screen.getByText('project plus'));
     expect(faces()).toHaveLength(4);
-    fireEvent.click(screen.getByText('project plus'));
+    // The whole press, whose first half already counts as one outside the popover.
+    await userEvent.click(screen.getByText('project plus'));
     expect(document.querySelector('[data-new-topic-picker][data-state="open"]')).toBeNull();
     expect(where()).toBe('/projects');
   });

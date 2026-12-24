@@ -96,11 +96,11 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
       // The sheet lets go of focus first, then the keyboard is up within the tap itself: iOS
       // raises it at no other time, and the page's own input is not there yet.
       flushSync(() => setOpen(null));
-      if (presentation === 'sheet') carrySoftKeyboard();
+      carrySoftKeyboard();
       onLeave?.();
       authorization.runNavigation(() => navigate(newTopicPath({ partner, projectId: project?.id ?? null })));
     },
-    [authorizeRouteAction, navigate, onLeave, presentation, setOpen],
+    [authorizeRouteAction, navigate, onLeave, setOpen],
   );
 
   useImperativeHandle(
@@ -113,6 +113,8 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
         }
         leavingRef.current = false;
         anchorRef.current = next.anchor ?? null;
+        // The page behind the faces is there by the time one is tapped.
+        void import('./NewTopicPage').catch(() => undefined);
         const offersProject = canNewProject && next.project === null;
         if (offersProject) void LazyNewProjectDialog.preload().catch(() => undefined);
         if (partners.length === 0 && !partnersUnknown && !offersProject) enter(null, next.project);
@@ -166,7 +168,11 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
 
   const onCloseAutoFocus = (event: Event) => {
     event.preventDefault();
-    if (!leavingRef.current && anchorRef.current?.isConnected) anchorRef.current.focus();
+    // Only focus that has nowhere to be goes back to the ＋: he may be typing elsewhere by now, or have
+    // opened another ＋, which this one's fading out must not close.
+    const focused = document.activeElement;
+    if (leavingRef.current || (focused && focused !== document.body)) return;
+    if (anchorRef.current?.isConnected) anchorRef.current.focus();
   };
 
   return (
@@ -183,7 +189,7 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
             closeLabel={t('common.close')}
             onCloseAutoFocus={onCloseAutoFocus}
           >
-            <DialogTitle className="truncate text-base font-semibold leading-snug">{title}</DialogTitle>
+            <DialogTitle className="truncate pr-0 text-base font-semibold leading-snug">{title}</DialogTitle>
             <div className="flex flex-col gap-4">{body}</div>
           </DialogContent>
         </Dialog>
@@ -285,8 +291,8 @@ function PickerFaces({
             <span
               className={clsx(
                 'text-center text-xs text-foreground',
-                // The temporary Agent's name is never cut: on one line in the sheet, on two in the popover.
-                entry.handle !== null ? 'w-full truncate' : large ? 'whitespace-nowrap' : 'w-full leading-tight',
+                // The temporary Agent's name is never cut: where it is too long for its place, on two lines.
+                entry.handle !== null ? 'w-full truncate' : large ? 'w-full' : 'w-full leading-tight',
               )}
             >
               {entry.name}

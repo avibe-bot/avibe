@@ -313,7 +313,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
               <button
                 type="button"
                 data-settings-interaction-owner="true"
-                aria-label={t('workbench.addSession')}
+                aria-label={t('topics.new.inProject', { name: project.display_name })}
                 aria-haspopup="dialog"
                 aria-expanded={newTopicOpen}
                 onClick={(event) => onNewTopic(project.id, event.currentTarget)}

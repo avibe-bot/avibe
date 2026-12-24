@@ -50,8 +50,13 @@ import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { useViewportHeightVar } from '../lib/useViewportHeightVar';
 import {
   APP_SHELL_SCROLL_ID,
+  appShellScrollElement,
   forgetMobileProjectsListUnlessPreserved,
+  holdMobileProjectsListForChatReturn,
+  isProjectsRoutePath,
   isWorkbenchTabPath,
+  readAppShellScrollTop,
+  readMobileProjectsListSnapshot,
 } from '../lib/mobileProjectsListMemory';
 import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
@@ -592,6 +597,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   useEffect(() => {
     forgetMobileProjectsListUnlessPreserved(location.pathname);
   }, [location.pathname]);
+  // The bar's ＋ leaves the list as the list's own ＋ does: Back from the topic finds it where it was.
+  const leaveListForNewTopic = useCallback(() => {
+    if (!isProjectsRoutePath(location.pathname)) return;
+    holdMobileProjectsListForChatReturn({
+      visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+      scrollTop: readAppShellScrollTop(appShellScrollElement()),
+    });
+  }, [location.pathname]);
   // The shell is up: fetch the other routed pages in idle time, and stop when
   // it goes, so nothing it scheduled runs after it.
   useEffect(() => prefetchRoutePages(), []);
@@ -1115,7 +1128,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
 
       {/* The bar's ＋ is the list's own ＋: with whom, then the topic. */}
       {showBottomNav && topicListEnabled && capabilities.can_chat && (
-        <NewTopicPicker ref={newTopicPickerRef} presentation="sheet" offerNewProject />
+        <NewTopicPicker ref={newTopicPickerRef} presentation="sheet" offerNewProject onLeave={leaveListForNewTopic} />
       )}
 
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only

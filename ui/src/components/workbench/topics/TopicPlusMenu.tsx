@@ -40,7 +40,7 @@ export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({ variant = 'phone',
         onClick={(event) => pickerRef.current?.open({ project: null, anchor: event.currentTarget })}
         className={clsx('shrink-0 text-muted hover:text-foreground', variant === 'sidebar' ? 'size-7' : 'size-8')}
       >
-        <Plus className={variant === 'sidebar' ? 'size-4' : 'size-4.5'} />
+        <Plus className={variant === 'sidebar' ? 'size-4' : 'size-5'} />
       </Button>
       <NewTopicPicker
         ref={pickerRef}
