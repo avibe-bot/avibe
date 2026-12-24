@@ -35,6 +35,8 @@ type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.
   mobileSheetHeight?: 'content' | 'tall';
   /** Accessible label for the built-in close control. */
   closeLabel?: string;
+  /** Extra classes for the scrim behind it. */
+  overlayClassName?: string;
   /** How a phone shows it: a bottom `sheet` (the default) rises from the bottom edge and can be dragged
    *  down to dismiss it; a `card` the caller places itself (away from the bottom edge) grows in place,
    *  as a desktop dialog does (docs/plans/web-ui-motion.md M6). */
@@ -48,7 +50,7 @@ type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.
 export const DialogContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
   DialogContentProps
->(({ className, children, mobileSheetHeight = 'content', closeLabel = 'Close', mobilePresentation = 'sheet', keepOnOutsideClick = false, onCloseAutoFocus, onPointerDownOutside, ...props }, ref) => {
+>(({ className, children, mobileSheetHeight = 'content', closeLabel = 'Close', overlayClassName, mobilePresentation = 'sheet', keepOnOutsideClick = false, onCloseAutoFocus, onPointerDownOutside, ...props }, ref) => {
   const active = useRouteSurfaceActive();
   const activeRef = useLatestRef(active);
   const previousFocusRef = React.useRef<HTMLElement | null>(null);
@@ -67,7 +69,7 @@ export const DialogContent = React.forwardRef<
   if (!active) return null;
   return (
     <DialogPortal>
-      <DialogOverlay />
+      <DialogOverlay className={overlayClassName} />
       <DialogPrimitive.Content
         ref={setRefs}
         className={cn(

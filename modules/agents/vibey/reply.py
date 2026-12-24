@@ -128,13 +128,15 @@ class ReplyTool:
         if not body or strip_silent_blocks(body) != body:
             raise Refused("unsupported")
         parsed = process_reply("\n" + body)
-        if parsed.files or parsed.buttons or parsed.secret_requests:
+        from storage.agent_session_rows import is_partner_topic
+        partner_topic = room.platform == 'avibe' and is_partner_topic(room.scope_id)
+        if parsed.files or (parsed.buttons and not partner_topic) or parsed.secret_requests:
             raise Refused("unsupported")
         if parsed.envelope:
             body = parsed.text.strip()
             if not body and (parsed.envelope.get('subject') or not parsed.envelope.get('closes')):
                 raise Refused("unsupported")
-        elif parsed.visible_text.strip() != body:
+        elif not partner_topic and parsed.visible_text.strip() != body:
             raise Refused("unsupported")
         platform = room.platform
         # A silent close has no native I/O. Authorize and apply it in the same

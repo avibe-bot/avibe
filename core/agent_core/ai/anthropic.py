@@ -971,7 +971,6 @@ class AnthropicAdapter(ProviderAdapter):
                         repair=observation.ordinary_retry or bool(prepared.hosted_render_omitted),
                         ordinary=plain_replay,
                         create_only=replacement,
-                        retain_full=request.on_upload is not None,
                     )
                     if replacement and attempt.mode == "create":
                         attempt.record["reason"] = "recovery_create"
@@ -985,11 +984,6 @@ class AnthropicAdapter(ProviderAdapter):
                 def remember_body(body: bytes) -> None:
                     nonlocal encoded_body
                     encoded_body = body
-
-                async def uploaded(body: bytes, source: str | None) -> None:
-                    if attempt and attempt.full_body:
-                        body, attempt.full_body = attempt.full_body, None
-                    await request.on_upload(body, source)
 
                 def binding(reason: str) -> None:
                     nonlocal parent_state
@@ -1053,7 +1047,6 @@ class AnthropicAdapter(ProviderAdapter):
                     successful_wires=request.successful_wires,
                     stream_requests=request.stream_requests,
                     on_encoded=remember_body,
-                    on_upload=uploaded if request.on_upload and not continuations else None,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
                     bound_pin_handback=speculative,
                     on_send=record_send if attempt else None,

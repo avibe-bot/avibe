@@ -50,8 +50,13 @@ import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { useViewportHeightVar } from '../lib/useViewportHeightVar';
 import {
   APP_SHELL_SCROLL_ID,
+  appShellScrollElement,
   forgetMobileProjectsListUnlessPreserved,
+  holdMobileProjectsListForChatReturn,
+  isProjectsRoutePath,
   isWorkbenchTabPath,
+  readAppShellScrollTop,
+  readMobileProjectsListSnapshot,
 } from '../lib/mobileProjectsListMemory';
 import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
@@ -86,6 +91,7 @@ import {
   LazyWorkbenchSidebar,
   prefetchRoutePages,
 } from '../routePages';
+import { NewTopicPicker, type NewTopicPickerHandle } from './workbench/topics/NewTopicPicker';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
@@ -94,7 +100,14 @@ import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
 
-const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = false }) => {
+// `overlay`: a full-screen page on a phone lies under the notice. `above`: a page as tall as the
+// window stands below it. Both pages give up what the notice takes (`MACOS_SESSION_NOTICE_HEIGHT_VAR`).
+// `toolbar`: the Desktop app's fixed chat toolbar covers the top of the page; the notice stands below it.
+const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; toolbar?: boolean }> = ({
+  overlay = false,
+  above = false,
+  toolbar = false,
+}) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
   const [state, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
@@ -138,10 +151,15 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
   useLayoutEffect(() => {
     const notice = noticeRef.current;
     const main = notice?.closest('main');
-    if (!overlay || !message || !notice || !main) return undefined;
+    if (!(overlay || above) || !message || !notice || !main) return undefined;
 
     const updateHeight = () => {
-      main.style.setProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR, `${notice.getBoundingClientRect().height}px`);
+      const box = notice.getBoundingClientRect();
+      // In the flow, the page begins below the notice's gap; laid over a phone's page, right at its edge.
+      const taken = above
+        ? box.bottom - main.getBoundingClientRect().top + (Number.parseFloat(getComputedStyle(notice).marginBottom) || 0)
+        : box.height;
+      main.style.setProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR, `${taken}px`);
     };
     updateHeight();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateHeight);
@@ -150,10 +168,10 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
       observer?.disconnect();
       main.style.removeProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR);
     };
-  }, [overlay, message]);
+  }, [overlay, above, toolbar, message]);
 
   if (!message) return null;
-  return (
+  const line = (
     <div
       ref={noticeRef}
       role="alert"
@@ -167,6 +185,7 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
       <span>{message}</span>
     </div>
   );
+  return toolbar ? <div className="pt-[var(--desktop-chat-toolbar-h)]">{line}</div> : line;
 };
 
 type ConfigRecoveryProjection = {
@@ -498,6 +517,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
   const topicListEnabled = useTopicListEnabled();
+  const newTopicPickerRef = useRef<NewTopicPickerHandle>(null);
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -589,6 +609,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const settingsCoversSidebar = settingsOpen && standaloneSettingsMenu;
   useEffect(() => {
     forgetMobileProjectsListUnlessPreserved(location.pathname);
+  }, [location.pathname]);
+  // The bar's ＋ leaves the list as the list's own ＋ does: Back from the topic finds it where it was.
+  const leaveListForNewTopic = useCallback(() => {
+    if (!isProjectsRoutePath(location.pathname)) return;
+    holdMobileProjectsListForChatReturn({
+      visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+      scrollTop: readAppShellScrollTop(appShellScrollElement()),
+    });
   }, [location.pathname]);
   // The shell is up: fetch the other routed pages in idle time, and stop when
   // it goes, so nothing it scheduled runs after it.
@@ -776,7 +804,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
       label: t('nav.capabilities'),
       icon: LayoutGrid,
-      match: (p: string) => ['/agents', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
+      match: (p: string) => ['/agents', '/balance', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
     }] : []),
     // Apps (§7.1b): replaces the old 更多 route tab. Tapping toggles the Dock
     // drawer (the mobile Dock) rather than navigating; `grid-2x2` distinguishes
@@ -1073,7 +1101,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 : undefined
         )}
       >
-        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} />
+        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic) && isDesktop} toolbar={windowChrome} />
         <div className={clsx(
           'w-full',
           isFullHeightApp
@@ -1105,10 +1133,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           barHidden={!bottomNavVisible}
           onNewSession={
             capabilities.can_chat
-              ? () => (topicListEnabled ? navigate('/topics/new') : openNewSessionSheet())
+              ? () => (topicListEnabled ? newTopicPickerRef.current?.open({ project: null }) : openNewSessionSheet())
               : undefined
           }
         />
+      )}
+
+      {/* The bar's ＋ is the list's own ＋: with whom, then the topic. */}
+      {showBottomNav && topicListEnabled && capabilities.can_chat && (
+        <NewTopicPicker ref={newTopicPickerRef} presentation="sheet" offerNewProject onLeave={leaveListForNewTopic} />
       )}
 
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only

@@ -393,6 +393,8 @@ def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids:
 def partner_topic_owner(context: AuthorizationContext) -> bool:
     from vibe.authorization import InstanceAuthorizationError, require_room_owner
 
+    if not isinstance(context, (AuthorizationContext, Mapping)):
+        return False
     try:
         require_room_owner(context)
     except InstanceAuthorizationError:
@@ -435,6 +437,8 @@ def can_chat_session(
     if not context.can_chat:
         return False
     role = get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation)
+    if is_partner_topic(session_id):
+        return role is not None
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
         return role is not None
     return role_allows(role, "editor")

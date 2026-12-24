@@ -1,5 +1,5 @@
 // What a balance reading says, before any copy (`balance-summary.schema.json`).
-import type { AccountBalance, BalanceAccount, BalanceLimit, BalanceSource, BalanceSummary } from './types';
+import type { AccountBalance, BalanceAccount, BalanceLimit, BalanceSource, Source } from './types';
 import { DAY_MS } from './quotaProjection';
 
 /** Below this many days a balance reads as running out. */
@@ -38,6 +38,29 @@ export const shownBalances = (account: BalanceAccount): AccountBalance[] => (
 /** The ones read at the last try. One key's answer does not make another wallet's old figure new. */
 export const freshBalances = (account: BalanceAccount): AccountBalance[] => shownBalances(account).filter((item) => item.state === 'ok');
 
+/** The daily fall is called 「近 7 天」 from the seventh day of readings on. */
+export const coversAWeek = (balance: AccountBalance): boolean => (balance.pace_days ?? 0) >= 6;
+
+/** Providers whose API tells an ordinary key no balance at all; for any other, it is Avibe that cannot check. */
+const TELLS_NO_BALANCE: ReadonlySet<string> = new Set([
+  'openai', 'anthropic', 'gemini', 'xai', 'qwen', 'volcengine', 'together', 'fireworks', 'groq',
+]);
+
+export const providerTellsNoBalance = (source: Pick<Source, 'vendor' | 'base_url'>): boolean => (
+  !source.base_url && TELLS_NO_BALANCE.has(source.vendor)
+);
+
+/** When a limit is reset, by the reader's clock: 「21:30」, 「明天 00:00」, a weekday, then a date. */
+export function resetClock(at: number, now: number, locale: string, tomorrow: (time: string) => string): string {
+  const time = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
+  const start = (value: number) => new Date(value).setHours(0, 0, 0, 0);
+  const days = Math.round((start(at) - start(now)) / DAY_MS);
+  if (days <= 0) return time;
+  if (days === 1) return tomorrow(time);
+  const day = new Intl.DateTimeFormat(locale, days < 7 ? { weekday: 'short' } : { month: 'numeric', day: 'numeric' }).format(at);
+  return `${day} ${time}`;
+}
+
 /** A key the host turned away, whatever became of the others: only a person can mend that. */
 export const keyRefused = (source: BalanceSource): boolean => source.state !== 'ok' && source.error_key === 'models.balance.error.refused';
 
@@ -62,16 +85,4 @@ export function keyExpiry(source: BalanceSource, now: number): KeyExpiry | null 
   if (at <= now) return { kind: 'past', at };
   const days = Math.ceil((at - now) / DAY_MS);
   return days <= EXPIRY_SOON_DAYS ? { kind: 'soon', at, days } : { kind: 'date', at };
-}
-
-export type SourceBalance =
-  | { kind: 'account'; account: BalanceAccount }
-  | { kind: 'unsupported' };
-
-/** What a Source's own detail says of its balance: a direct account, or that the vendor tells none. */
-export function sourceBalance(summary: BalanceSummary | null, sourceId: string): SourceBalance | null {
-  if (summary === null) return null;
-  if (summary.unsupported.includes(sourceId)) return { kind: 'unsupported' };
-  const account = summary.accounts.find((item) => item.kind === 'direct' && item.sources.some((source) => source.source_id === sourceId));
-  return account ? { kind: 'account', account } : null;
 }
