@@ -509,9 +509,14 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only revise-latest setting methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
     # + 1 Member chat restore.
-    assert len(endpoints) == 501
+    # Combined waits list, counts, and manual fire share the Harness namespace.
+    assert len(endpoints) == 504
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
     assert http_authorization_policy("POST", "/api/sessions/ses_test/restore").minimum_role == "member"
+    for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
+                         ("POST", "/api/harness/tasks/{task_id}/run")):
+        assert (method, path) in endpoints
+        assert http_authorization_policy(method, path).minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
