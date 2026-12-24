@@ -7,25 +7,45 @@ from random import Random
 import pytest
 from sqlalchemy import create_engine, func, select
 
-from core import mail, mail_holds, mail_notice, mail_peer
+from core import mail, mail_holds, mail_notice, mail_peer, mail_pins
 from core.mail import MailError
 from core.mail_holds import MailOwner
 from core.mail_peer import Decision, PeerMailStore, Wait
 from storage import models
 from tests.test_mail import NOW, _at
 from tests.test_mail_peer import (
-    BINDING, BOB, HEADER, HOME, OTHER, ROTATED, _frame, _opened, _owner, _receive, client as client, clients as clients,
+    BINDING, BOB, HEADER, HOME, OTHER, ROTATED, _frame, _opened, _owner, _friend,
+    _from_friend as _receive, _legacy_hold, client as client, clients as clients,
 )
 from vibe.authorization import AuthorizationContext, instance_owner_context, invocation_authority
 
 NEXT = replace(BOB, seal_key="x4", sign_key="a4", key_id="k4")
 
 
+def _legacy_outbox(client, queued, peer):
+    """Only pre-upgrade submissions can still await a decision about the pin."""
+    with client.store.engine.begin() as conn:
+        mail_pins.ask(conn, mail_pins.snapshot(conn, client.binding, peer))
+        conn.execute(models.mail_outbox.update().filter_by(letter_id=queued.letter_id).values(state="held"))
+
+
+def test_friend_pair_settles_a_question_for_an_intervening_key(client):
+    old = client.queue("ses_alice", BOB, "bob", "", "")
+    _legacy_outbox(client, old, ROTATED)
+    _legacy_hold(client, ROTATED)
+    assert _receive(client, NEXT).action == "stored"
+    assert not _owner(client).questions() and not client.ready_holds()
+    assert client.status(old.letter_id).reason == "withdrawn"
+    with client.store.engine.connect() as conn:
+        assert conn.scalar(select(models.mail_held.c.state)) == "aging"
+
+
 def test_block_fails_queued_work_survives_rotation_and_undo_releases_only_matching_key(client, monkeypatch):
     owner = _owner(client)
     waiting = client.queue("ses_alice", BOB, "bob", "", "")
-    changed = client.queue("ses_alice", ROTATED, "bob", "", "")
-    first = _receive(client, ROTATED)
+    changed = client.queue("ses_alice", BOB, "bob", "", "")
+    _legacy_outbox(client, changed, ROTATED)
+    first = _legacy_hold(client, ROTATED)
     question, = owner.questions()
     owner.block(question.instance_id)
     for queued in (waiting, changed):
@@ -34,10 +54,10 @@ def test_block_fails_queued_work_survives_rotation_and_undo_releases_only_matchi
         assert client.status(queued.letter_id, session_id="ses_bob") is None
     with pytest.raises(MailError, match="blocked"):
         client.queue("ses_alice", NEXT, "bob", "", "")
-    assert _receive(client, NEXT, to_bot="missing").reason == "no_such_bot"
+    assert _receive(client, NEXT, to_bot="missing").reason == "refused"
     assert _receive(client, NEXT, hops=True).reason == "unreadable"
     opened = _opened(NEXT)
-    second = _receive(client, NEXT, opened=opened)
+    second = _legacy_hold(client, NEXT, opened=opened)
     assert first.reason is second.reason is None and not client.store.list_for("alice")
     assert owner.questions() == [replace(question, blocked=True, held_count=2)]
     assert client.has_held(HOME.key_id) and not client.has_held("different")
@@ -65,7 +85,7 @@ def test_instance_block_leaves_the_former_owner_and_a_third_claimant_independent
     renamed = replace(BOB, label="renamed")
     assert _receive(client, renamed).action == "stored"
     new = replace(OTHER, label=BOB.label)
-    assert _receive(client, new).action == "held"
+    assert _legacy_hold(client, new).action == "held"
     owner = _owner(client)
     question, = owner.questions()
     assert question.change.previous_address_owner == renamed
@@ -74,9 +94,9 @@ def test_instance_block_leaves_the_former_owner_and_a_third_claimant_independent
     assert _receive(client, renamed).action == "stored"
     assert _receive(client, BOB).action == "stored"  # Known former owner returns.
     assert client.queue("ses_alice", BOB, "bob", "", "").state == "waiting"
-    assert _receive(client, OTHER).action == "held"  # blocked instance, different label
+    assert _legacy_hold(client, OTHER).action == "held"  # blocked instance, different label
     third = replace(new, instance_id="third")
-    assert _receive(client, third).action == "held"
+    assert _legacy_hold(client, third).action == "held"
     assert {q.instance_id: q.blocked for q in owner.questions()} == {OTHER.instance_id: True, "third": False}
     with pytest.raises(MailError, match="stale_change"):
         owner.unblock(question.instance_id, question.key_id, question.change.current.label, renamed)
@@ -84,16 +104,16 @@ def test_instance_block_leaves_the_former_owner_and_a_third_claimant_independent
     assert len(owner.approve(third.instance_id, third.key_id, third.label, third)) == 1
 
 
-def test_former_local_label_is_not_first_contact(client):
+def test_friend_may_use_our_former_local_label(client):
     client.remember_address()
     after = PeerMailStore(client.store, BINDING, "new")
     stranger = replace(BOB, label=HOME.label)
-    assert _receive(after, stranger).action == "held"
-    assert after.queue("ses_alice", stranger, "bob", "", "").state == "held"
+    assert _legacy_hold(after, stranger).action == "held"
     owner = _owner(after)
     question, = owner.questions()
     assert question.change.former_local
-    assert len(owner.approve(question.instance_id, question.key_id, question.change.current.label, stranger)) == 1
+    assert after.queue("ses_alice", stranger, "bob", "", "").state == "waiting"
+    assert not owner.questions() and len(after.ready_holds()) == 1
     assert after.pending() and _receive(after, stranger).action == "stored"
 
 
@@ -101,14 +121,14 @@ def test_stale_no_is_safe_and_unblock_without_a_directory_record_never_pins(clie
     _receive(client)
     first = replace(OTHER, label=BOB.label)
     second = replace(NEXT, instance_id="third")
-    _receive(client, first)
-    _receive(client, second)
+    _legacy_hold(client, first)
+    _legacy_hold(client, second)
     owner = _owner(client)
     owner.approve(first.instance_id, first.key_id, first.label, first)
     owner.block(second.instance_id)  # Previous owner is no longer the one in the question.
     assert owner.unblock(second.instance_id, second.key_id, second.label, None) == []
     assert not owner.questions() and not client.ready_holds(second.instance_id)
-    assert _receive(client, second).action == "held"
+    assert _legacy_hold(client, second).action == "held"
     assert owner.questions()[0].change.previous_address_owner == first
 
 
@@ -116,7 +136,7 @@ def test_stale_no_is_safe_and_unblock_without_a_directory_record_never_pins(clie
 def test_answer_never_approves_an_unseen_reassigned_label(client, undo):
     _receive(client, OTHER)
     _receive(client, BOB)
-    _receive(client, ROTATED)
+    _legacy_hold(client, ROTATED)
     owner = _owner(client)
     shown, = owner.questions()
     if undo:
@@ -135,13 +155,13 @@ def test_answer_never_approves_an_unseen_reassigned_label(client, undo):
 def test_ordinary_delivery_after_offline_undo_recovers_only_matching_unexpired_holds(client, monkeypatch):
     _receive(client, BOB)
     old = replace(OTHER, label=BOB.label)
-    _receive(client, old)
+    _legacy_hold(client, old)
     owner = _owner(client)
     owner.block(old.instance_id)
     _at(monkeypatch, days=1)
     matching = _opened(old)
-    _receive(client, old, opened=matching)
-    _receive(client, replace(NEXT, instance_id=old.instance_id))
+    _legacy_hold(client, old, opened=matching)
+    _legacy_hold(client, replace(NEXT, instance_id=old.instance_id))
     owner.unblock(old.instance_id, old.key_id, old.label, None)
     assert not client.ready_holds()
     _at(monkeypatch, days=14)
@@ -154,11 +174,11 @@ def test_ordinary_delivery_after_offline_undo_recovers_only_matching_unexpired_h
 def test_no_starts_fourteen_days_for_old_holds_and_new_arrivals_get_their_own_clock(client, monkeypatch):
     owner = _owner(client)
     _receive(client)
-    _receive(client, ROTATED)
+    _legacy_hold(client, ROTATED)
     _at(monkeypatch, days=20)
     owner.block(BOB.instance_id)
     _at(monkeypatch, days=25)
-    _receive(client, NEXT)
+    _legacy_hold(client, NEXT)
     _at(monkeypatch, days=33)
     assert not client.expire_holds() and owner.questions()[0].held_count == 2
     _at(monkeypatch, days=34)
@@ -171,10 +191,11 @@ def test_recover_approved_holds_after_newer_pin_or_bot_disappears(client):
     owner = _owner(client)
     _receive(client)
     first, second = _opened(ROTATED), _opened(ROTATED)
-    _receive(client, ROTATED, opened=first)
-    _receive(client, ROTATED, opened=second, to_bot="bob")
+    _legacy_hold(client, ROTATED, opened=first)
+    _legacy_hold(client, ROTATED, opened=second)
     owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
-    pending = client.queue("ses_alice", NEXT, "bob", "", "")
+    pending = client.queue("ses_alice", ROTATED, "bob", "", "")
+    _legacy_outbox(client, pending, NEXT)
     owner.approve(BOB.instance_id, NEXT.key_id, NEXT.label, replace(NEXT, label="present"))
     assert client.status(pending.letter_id).state == "waiting"
     restarted = PeerMailStore(client.store, BINDING, HOME.label)
@@ -185,7 +206,7 @@ def test_recover_approved_holds_after_newer_pin_or_bot_disappears(client):
     assert result.arrival.from_addr == "bob@present.avibe.email"
     with client.store.engine.begin() as conn:
         conn.execute(models.agents.update().where(models.agents.c.id == "bob").values(enabled=False))
-    outcome = restarted.release(second, _frame(HEADER | {"to_bot": "bob"}), sealed=ready[second.letter_id].sealed)
+    outcome = restarted.release(second, _frame(HEADER | {"to": "bob"}), sealed=ready[second.letter_id].sealed)
     assert outcome == Decision("discarded") and not restarted.has_held(HOME.key_id)
     assert _receive(restarted, ROTATED, opened=second) == outcome and not client.store.list_for("bob")
 
@@ -193,7 +214,7 @@ def test_recover_approved_holds_after_newer_pin_or_bot_disappears(client):
 def test_accepted_send_in_flight_outlives_block_and_foreign_binding_work_is_retired(client):
     active, waiting = [client.queue("ses_alice", BOB, "bob", "", "") for _ in range(2)]
     client.prepare(active.letter_id, BOB)
-    _receive(client, ROTATED)
+    _legacy_hold(client, ROTATED)
     owner = _owner(client)
     owner.block(BOB.instance_id)
     client.finish(active.letter_id)
@@ -210,7 +231,7 @@ def test_rejected_reopen_only_ends_the_exact_approved_hold(client):
     _receive(client)
     first, second = _opened(ROTATED), _opened(ROTATED)
     for opened in (first, second):
-        _receive(client, ROTATED, opened=opened)
+        _legacy_hold(client, ROTATED, opened=opened)
     hold, other = _owner(client).approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     for stale in (replace(hold, sealed=b"other"), replace(hold, binding=replace(BINDING, local_instance_id="else")),
                   replace(hold, sender=NEXT), replace(hold, letter_id=second.letter_id)):
@@ -232,9 +253,11 @@ def test_owner_release_restarts_wait_but_never_erases_a_prior_relay_attempt(clie
     assert client.status(key).waiting_since == NOW.isoformat() and client.status(key).attempted_at is None
     _at(monkeypatch, minutes=1)
     client.attempting(key)
-    assert client.prepare(key, ROTATED) is None
+    _legacy_outbox(client, queued, ROTATED)
     _at(monkeypatch, days=2)
     _owner(client).approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
+    with client.store.engine.begin() as conn:
+        _friend(conn, ROTATED)
     assert client.prepare(key, ROTATED)
     client.attempting(key)
     status = client.status(key, session_id="ses_alice")
@@ -252,6 +275,8 @@ def test_newest_acceptance_excludes_failed_letters_and_other_bindings(client, mo
     _at(monkeypatch, minutes=1)
     client.finish(last.letter_id)
     _at(monkeypatch, minutes=2)
+    with other.store.engine.begin() as conn:
+        _friend(conn, BOB, other.binding)
     other.finish(other.queue("ses_alice", BOB, "bob", "", "").letter_id)
     assert client.last_accepted() == NOW + timedelta(minutes=1)
     client.finish(last.letter_id, reason="expired")
@@ -260,20 +285,18 @@ def test_newest_acceptance_excludes_failed_letters_and_other_bindings(client, mo
     assert client.last_accepted() is None
 
 
-def test_only_refusals_expire_and_never_admit_a_replay_twice(client, monkeypatch):
+def test_local_time_never_expires_a_decision(client, monkeypatch):
     rejected, unknown = _opened(), _opened()
     assert _receive(client, opened=rejected, content=b"?").action == "refused"
-    assert client.receive(unknown, b"?", relay_row_id="unknown", sealed=b"?", directory=None).reason == "unverified_sender"
-    client.reject_unreadable(recipient_key_id=HOME.key_id, relay_row_id="unauthenticated")
+    assert client.receive(unknown, b"?", relay_row_id="unknown").reason == "unreadable"
     stored, discarded, held, dropped = _opened(), _opened(ROTATED), _opened(NEXT), _opened(NEXT)
     saved = _receive(client, opened=stored)
     assert saved.action == "stored"
-    assert _receive(client, ROTATED, opened=discarded).action == "held"
+    assert _legacy_hold(client, ROTATED, opened=discarded).action == "held"
     hold, = _owner(client).approve(ROTATED.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     client.reject_hold(hold)
-    assert _receive(client, NEXT, opened=held).action == "held"
-    monkeypatch.setattr(mail_holds, "MAX_HELD", 1)
-    assert _receive(client, NEXT, opened=dropped).action == "dropped"
+    assert _legacy_hold(client, NEXT, opened=held).action == "held"
+    assert _legacy_hold(client, NEXT, opened=dropped, dropped=True).action == "dropped"
 
     def refusals():
         table = models.mail_decisions
@@ -282,22 +305,17 @@ def test_only_refusals_expire_and_never_admit_a_replay_twice(client, monkeypatch
 
     _at(monkeypatch, days=20)
     client.expire_holds()
-    assert refusals() == {"unauthenticated", rejected.letter_id, unknown.letter_id}
+    assert refusals() == {rejected.letter_id, unknown.letter_id}
     assert not _receive(client, opened=rejected).arrival
     for day in (22, 365):
         _at(monkeypatch, days=day)
         client.expire_holds()
-        assert not refusals()
-        assert _receive(client, opened=stored) == Decision("stored", row_id=saved.row_id)
+        assert refusals() == {rejected.letter_id, unknown.letter_id}
+        assert _receive(client, opened=stored) == saved
         assert _receive(client, ROTATED, opened=discarded) == Decision("discarded")
         assert _receive(client, NEXT, opened=held) == Decision("held")
         assert _receive(client, NEXT, opened=dropped) == Decision("dropped")
-        # A refusal had no arrival. After the refusal expires a now-valid
-        # retry can be admitted once, and that admission outlives all trims.
-        admitted = _receive(client, ROTATED, opened=replace(rejected, sender_seal_key=ROTATED.seal_key,
-            sender_sign_key=ROTATED.sign_key, sender_key_id=ROTATED.key_id))
-        assert admitted.action == "stored" and bool(admitted.arrival) == (day == 22)
-    assert len(client.store.log(full=True)) == 2
+        assert _receive(client, opened=rejected) == Decision("refused", "unreadable")
 
 
 def _other_work(client, excluded):
@@ -373,7 +391,7 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
             directory[peer.instance_id] = peer
             facts = _opened(peer)
             opened[facts.letter_id] = facts
-            assert _receive(client, peer, opened=facts).action == "held"
+            assert _legacy_hold(client, peer, opened=facts).action == "held"
             _check_transitions(client, directory, opened, scratch)
         directory["third"] = replace(directory["third"], seal_key="seal", sign_key="sign", key_id="changed")
         _check_transitions(client, directory, opened, scratch)
@@ -414,7 +432,13 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
                         with pytest.raises(MailError, match="blocked"):
                             client.queue("ses_alice", peer, "bob", "", "")
                     else:
-                        client.queue("ses_alice", peer, "bob", "", "")
+                        with client.store.engine.connect() as conn:
+                            friend = conn.execute(select(models.mail_friends).filter_by(instance_id=peer.instance_id)).one()
+                        if peer.keys() != (friend.seal_key, friend.sign_key, friend.key_id):
+                            with pytest.raises(MailError, match="key_changed"):
+                                client.queue("ses_alice", peer, "bob", "", "")
+                        else:
+                            assert client.queue("ses_alice", peer, "bob", "", "").state == "waiting"
                 else:
                     facts = _opened(peer)
                     opened[facts.letter_id] = facts
@@ -431,7 +455,7 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
 
 def test_decisions_require_an_explicit_owner_outside_sessions(client):
     _receive(client)
-    _receive(client, ROTATED)
+    _legacy_hold(client, ROTATED)
     question, = _owner(client).questions()
     for sid in ("ses_alice", "ordinary"):
         caller = MailOwner(client.store, BINDING, HOME.label, authority=instance_owner_context(), session_id=sid)
@@ -451,19 +475,18 @@ def test_decisions_require_an_explicit_owner_outside_sessions(client):
 
 
 @pytest.mark.parametrize("count,size", [(100, 4144), (64, 65536)])
-def test_hold_caps_are_private_per_peer_and_replay_never_double_counts(client, monkeypatch, count, size):
+def test_legacy_hold_counts_are_private_per_peer_and_replay_never_double_counts(client, monkeypatch, count, size):
     owner = _owner(client)
     assert _receive(client).reason is None
     for index in range(count):
         _at(monkeypatch, hours=index // 20)
-        result = client.receive(_opened(ROTATED), _frame(HEADER), relay_row_id=str(index), directory=ROTATED,
-                                sealed=b"a" * size)
-        assert result.action == "held" and result.reason is None
+        _legacy_hold(client, ROTATED, sealed=b"a" * size)
     opened = _opened(ROTATED)
+    _legacy_hold(client, ROTATED, opened=opened, dropped=True)
     for _ in range(2):
         assert _receive(client, ROTATED, opened=opened) == Decision("dropped")
     assert owner.dropped(BOB.instance_id) == 1 and not owner.dropped(OTHER.instance_id)
-    assert _receive(client, replace(OTHER, label=BOB.label)).action == "held"
+    assert _legacy_hold(client, replace(OTHER, label=BOB.label)).action == "held"
     _at(monkeypatch, days=30)
     assert not client.expire_holds()  # Unanswered, so no clock yet.
     question = next(q for q in owner.questions() if q.change.current == ROTATED)
@@ -476,7 +499,7 @@ def test_hold_caps_are_private_per_peer_and_replay_never_double_counts(client, m
 
 def test_prepare_observes_an_approved_rotation_and_joins_replies_before_send_result(client):
     waiting = client.queue("ses_alice", BOB, "bob", "", "")
-    _receive(client, ROTATED)
+    _legacy_hold(client, ROTATED)
     owner = _owner(client)
     question, = owner.questions()
     owner.approve(question.instance_id, question.key_id, question.change.current.label, ROTATED)
@@ -490,7 +513,8 @@ def test_prepare_observes_an_approved_rotation_and_joins_replies_before_send_res
 
 def test_purge_keeps_pending_and_recent_acceptance_then_reaps_receipts(client, monkeypatch):
     waiting, accepted, noted = [client.queue("ses_alice", BOB, "bob", "", "") for _ in range(3)]
-    changed = client.queue("ses_alice", ROTATED, "bob", "", "")
+    changed = client.queue("ses_alice", BOB, "bob", "", "")
+    _legacy_outbox(client, changed, ROTATED)
     _at(monkeypatch, days=30)
     client.finish(accepted.letter_id)
     client.finish(noted.letter_id)
@@ -522,15 +546,12 @@ def test_missing_predecessor_rows_do_not_wedge_outbox_or_hide_live_references(cl
     assert client.pending() == [(live.letter_id, BOB)]
     assert _receive(client, in_reply_to=live.envelope.message_id).arrival.in_reply_to == live.envelope.message_id
     assert client.prepare(live.letter_id, ROTATED) is None
-    assert client.status(live.letter_id).state == "held"
-    assert _owner(client).questions()[0].instance_id == BOB.instance_id
+    assert client.status(live.letter_id).reason == "key_changed" and not _owner(client).questions()
 
 
 def test_unusable_directory_answer_retries_without_pin_or_disposition(client):
     msg = client.queue("ses_alice", BOB, "bob", "", "")
     for bad in (replace(BOB, label="-bad"), replace(BOB, label="local"), replace(BOB, label=HOME.label), HOME):
-        with pytest.raises(MailError, match="directory_unusable"):
-            _receive(client, bad)
         with pytest.raises(MailError, match="directory_unusable"):
             client.prepare(msg.letter_id, bad)
         with pytest.raises(MailError, match="directory_unusable"):
@@ -543,27 +564,27 @@ def test_unusable_directory_answer_retries_without_pin_or_disposition(client):
             client.queue("ses_alice", BOB, "bob", subject, body)
 
 
-def test_unopened_rows_and_slot_changes_have_disjoint_replay_keys(client):
+def test_unopened_rows_are_separate_but_slot_changes_keep_the_decision(client):
     opened = _opened()
-    for _ in range(2):
-        assert client.reject_unreadable(recipient_key_id=HOME.key_id, relay_row_id=opened.letter_id) == Decision(
-            "refused", "unreadable")
+    assert client.reserve_open(opened.letter_id) is None
     one = _receive(client, opened=opened)
     two = _receive(client, opened=replace(opened, recipient_key_id="next"))
-    assert one.row_id and two.row_id and one.row_id != two.row_id
+    assert one.row_id and one == two and not two.arrival and one.receipt == HEADER["receipt"]
     with client.store.engine.connect() as conn:
-        assert conn.scalar(select(func.count()).select_from(models.mail_decisions)) == 3
+        assert conn.scalar(select(func.count()).select_from(models.mail_decisions)) == 1
 
 
-def test_budget_is_per_verified_key_and_later_wait_wins(client, monkeypatch):
+def test_budget_follows_the_sending_instance_across_key_changes(client, monkeypatch):
     monkeypatch.setattr(mail_peer, "PEER_HOURLY", 1)
     assert _receive(client).action == "stored"
     assert _receive(client) == Wait(NOW + timedelta(hours=1))
     _at(monkeypatch, minutes=20)
-    assert _receive(client, ROTATED, to_bot="missing").reason == "no_such_bot"
-    assert _receive(client, ROTATED) == Wait(NOW + timedelta(minutes=80))
+    assert _receive(client, ROTATED, to_bot="missing") == Wait(NOW + timedelta(hours=1))
+    assert client.reserve_open("row") == Wait(NOW + timedelta(hours=1))
     _at(monkeypatch, minutes=60)
-    assert client.reserve_open("row") == Wait(NOW + timedelta(minutes=80))
+    assert client.reserve_open("row") is None
+    assert _receive(client, ROTATED, to_bot="missing").reason == "refused"
+    assert _receive(client, ROTATED) == Wait(NOW + timedelta(hours=2))
 
 
 def test_bad_future_clock_cannot_permanently_block_opens_or_arrivals(client, monkeypatch):

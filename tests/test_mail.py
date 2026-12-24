@@ -17,14 +17,18 @@ from core.mail import Address, MailError, MailStore, instance_label, mailbox_ena
 from storage import migrations
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.db import create_sqlite_engine
-from storage.models import agent_sessions, agents, mail_letters, metadata, runtime_records, scopes, state_meta
+from storage.models import agent_sessions, agents, mail_letters, mail_names, mail_outbox, metadata, runtime_records, scopes, state_meta
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 
 NOW = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
 
 
 def _seed(conn):
-    conn.execute(state_meta.insert().values(key="experimental.mailbox", value_json='{"enabled":true}', updated_at="t"))
+    conn.execute(state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+    mail_names.create(conn, checkfirst=True)
+    conn.execute(mail_names.insert(), [dict(name=bot, bot=bot, note="", writes_from=True, removed=False,
+                                           since=NOW.isoformat(), generation=bot)
+                                      for bot in ("alice", "bob", "carol", "dave", "main")])
     for bot in ("alice", "bob", "carol", "dave", "main", "disabled", "other", "memory", "ops"):
         main = bot == "main"
         record = {"bot": {"handle": bot}}
@@ -47,7 +51,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(mail, "_now", lambda: NOW)
     engine = create_sqlite_engine(tmp_path / "mail.db")
     try:
-        metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, runtime_records])
+        metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, mail_outbox, runtime_records])
         with engine.begin() as conn:
             _seed(conn)
         yield MailStore(engine, V2Config.default())
@@ -77,7 +81,8 @@ def test_paired_label_uses_only_final_suffix_and_letters_keep_their_written_addr
     assert root.content_type == "text/plain; charset=utf-8" and root.headers_json == "{}"
     assert (root.route, root.verified) == ("local", "instance")
     assert store.create("ses_alice", "bob@local.avibe.email", "", "").to_addr == "bob@local.avibe.email"
-    assert store.create("ses_alice", "work-app.avibe.email", "", "").to_bot == "main"
+    with pytest.raises(MailError, match="bare_avibe"):
+        store.create("ses_alice", "work-app.avibe.email", "", "")
     cloud.public_url = "https://new-app.example.org"
     assert root in store.list_for("bob")
     with pytest.raises(MailError, match="not_this_instance"):
@@ -85,6 +90,45 @@ def test_paired_label_uses_only_final_suffix_and_letters_keep_their_written_addr
     for url in ("https://[broken", "https://127.0.0.1:8080", "https://[::1]"):
         cloud.public_url = url
         assert instance_label(store.config) == "local"
+
+
+def test_explicit_local_addresses_resolve_open_names_but_handles_and_replies_do_not(store):
+    from core import mail_names as names
+    from core.handlers.mail import _resolve_send_target
+
+    store.config.remote_access.vibe_cloud = VibeCloudRemoteAccessConfig(
+        enabled=True, public_url="https://here-app.example.org", instance_id="example", instance_secret="fixture",
+    )
+    with store.engine.begin() as conn:
+        # Bob's writing name is desk. The separate name bob belongs to Carol.
+        conn.execute(mail_names.update().filter_by(bot="bob").values(name="desk"))
+        conn.execute(mail_names.update().filter_by(bot="dave").values(name="day"))
+        for name in ("bob", "7--desk"):
+            names.edit(conn, "add", {"bot": "carol", "name": name})
+
+    def deliver(to, session="ses_alice"):
+        target, remote = _resolve_send_target(to, "here")
+        assert remote is None
+        return store.create(session, target, "", "")
+
+    for addr in ("bob@here", "BOB@LOCAL.AVIBE.EMAIL", "7--desk@here.avibe.email", "7--desk@local"):
+        envelope = deliver(addr)
+        assert envelope.to_bot == "carol" and envelope.to_addr.partition("@")[0] == "carol"
+    assert store.unread_count("carol") == 4 and not store.unread_count("bob")
+    assert deliver("bob").to_bot == "bob"
+    with pytest.raises(MailError, match="unknown_bot"):
+        deliver("7--desk")
+    with pytest.raises(MailError, match="self_address"):
+        deliver("bob@here", "ses_carol")
+    parent = deliver("alice", "ses_bob")
+    assert store.create("ses_alice", parent.from_bot, "", "", reply_to=parent.id).to_bot == "bob"
+    with store.engine.begin() as conn:
+        names.edit(conn, "close", {"bot": "carol"})
+    for addr in ("bob@here", "bob@local", "7--desk@local"):
+        with pytest.raises(MailError, match="unknown_bot"):
+            deliver(addr)
+    assert deliver("bob").to_bot == "bob"
+    assert deliver("dave@here").to_bot == "dave"
 
 
 @pytest.mark.parametrize("label", ["local", "one-2", "3"])
@@ -97,7 +141,7 @@ def test_address_roundtrip(label):
 @pytest.mark.parametrize("text,code", [
     ("BOB", "unknown_bot"), ("bob-", "unknown_bot"), ("@local.avibe.email", "unknown_bot"),
     ("bob@example.org", "not_this_instance"), ("bob@Other.avibe.email", "not_this_instance"),
-    ("bob@not_here.avibe.email", "not_this_instance"), ("other.avibe.email", "not_this_instance"),
+    ("bob@not_here.avibe.email", "not_this_instance"), ("other.avibe.email", "bare_avibe"),
     ("bob@local.avibe.email\n", "not_this_instance"), ("bob@local.avibe.email.extra", "not_this_instance"),
 ])
 def test_refuse_malformed_and_remote_addresses(text, code):
@@ -105,20 +149,32 @@ def test_refuse_malformed_and_remote_addresses(text, code):
         Address.parse(text)
 
 
-def test_switch_is_live_strict_and_off_never_touches_letters(store):
-    store.create("ses_alice", "bob", "", "")
+def test_only_open_names_enable_mail_but_old_reads_survive_close(store, monkeypatch):
+    letter = store.create("ses_alice", "bob", "", "body")
     with store.engine.begin() as conn:
-        for value in ('{"enabled":1}', '{"enabled":true,"enabled":true}', 'null', 'bad', '{"enabled":false}'):
-            conn.execute(state_meta.update().values(value_json=value))
-            assert not mailbox_enabled(conn)
-        conn.execute(state_meta.delete())
+        conn.execute(state_meta.insert().values(key="experimental.mailbox", value_json='{"enabled":true}', updated_at="t"))
+        conn.execute(mail_names.update().filter_by(bot="alice").values(closed_at="now"))
+        assert mailbox_enabled(conn)
+    with pytest.raises(MailError, match="no_own_mailbox"):
+        store.create("ses_alice", "bob", "", "")
+    with store.engine.begin() as conn:
+        conn.execute(mail_names.update().values(closed_at="now"))
         assert not mailbox_enabled(conn)
+    with pytest.raises(MailError, match="no_own_mailbox"):
+        store.create("ses_alice", "bob", "", "")
+    assert store.list_for("bob")[0].id == letter.id
+    assert store.read("bob", [letter.id], "ses_bob")[0].body == "body"
+    assert store.list_for("alice", sent=True)[0].id == letter.id
+    assert store.caller("", owner=True, history=True) == ""
+    assert store.log()[0].id == letter.id
+    _at(monkeypatch, days=2)
+    assert store.purge(1) == 1
+    with store.engine.begin() as conn:
+        conn.execute(state_meta.delete().filter_by(key="letters.preview"))
     sql = []
     event.listen(store.engine, "before_cursor_execute", lambda c, cur, stmt, *rest: sql.append(stmt))
-    for call in (lambda: store.create("", "bob", "", ""), lambda: store.list_for("bob"), store.log,
-                 lambda: store.purge(1), lambda: store.read_unread("bob", 5, "ses_bob"),
-                 lambda: store.read("bob", ["id"], "ses_bob"), lambda: store.unread_count("bob"),
-                 lambda: store.inherited_hops("ses_bob")):
+    for call in (lambda: store.create("", "bob", "", ""), store.log, lambda: store.purge(1),
+                 lambda: store.unread_count("bob"), lambda: store.inherited_hops("ses_bob")):
         with pytest.raises(MailError, match="mailbox_disabled"):
             call()
     assert sql and all("mail_letters" not in stmt for stmt in sql)
@@ -132,7 +188,7 @@ def test_only_active_bot_sessions_send_and_only_enabled_vibey_bots_receive(store
         with pytest.raises(MailError, match="unknown_bot"):
             store.create("ses_alice", target, "", "")
     with pytest.raises(MailError, match="self_address"):
-        store.create("ses_main", "local.avibe.email", "", "")
+        store.create("ses_main", "main", "", "")
     assert not store.log()
 
 
