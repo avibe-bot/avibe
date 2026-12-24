@@ -757,7 +757,7 @@ You are `@<bot:memory>`, the background memory of the user's Bots, above all of 
 
 The roster and avatar reads require instance read access. Bot writes and
 initialization remain owner-only. Only the owner roster adds role, Agent name,
-`hide_details`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
+`hide_details`, `created_at`, `last_user_message_at`, and `limit` (`count` of `max`, D12).
 
 All Bot mutations publish one `bots.changed` invalidation after commit,
 from the shared service rather than the Web routes. CLI writers use the existing

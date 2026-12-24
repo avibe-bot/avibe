@@ -50,8 +50,13 @@ import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { useViewportHeightVar } from '../lib/useViewportHeightVar';
 import {
   APP_SHELL_SCROLL_ID,
+  appShellScrollElement,
   forgetMobileProjectsListUnlessPreserved,
+  holdMobileProjectsListForChatReturn,
+  isProjectsRoutePath,
   isWorkbenchTabPath,
+  readAppShellScrollTop,
+  readMobileProjectsListSnapshot,
 } from '../lib/mobileProjectsListMemory';
 import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
@@ -86,6 +91,7 @@ import {
   LazyWorkbenchSidebar,
   prefetchRoutePages,
 } from '../routePages';
+import { NewTopicPicker, type NewTopicPickerHandle } from './workbench/topics/NewTopicPicker';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
@@ -498,6 +504,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
   const topicListEnabled = useTopicListEnabled();
+  const newTopicPickerRef = useRef<NewTopicPickerHandle>(null);
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -589,6 +596,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const settingsCoversSidebar = settingsOpen && standaloneSettingsMenu;
   useEffect(() => {
     forgetMobileProjectsListUnlessPreserved(location.pathname);
+  }, [location.pathname]);
+  // The bar's ＋ leaves the list as the list's own ＋ does: Back from the topic finds it where it was.
+  const leaveListForNewTopic = useCallback(() => {
+    if (!isProjectsRoutePath(location.pathname)) return;
+    holdMobileProjectsListForChatReturn({
+      visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+      scrollTop: readAppShellScrollTop(appShellScrollElement()),
+    });
   }, [location.pathname]);
   // The shell is up: fetch the other routed pages in idle time, and stop when
   // it goes, so nothing it scheduled runs after it.
@@ -776,7 +791,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
       label: t('nav.capabilities'),
       icon: LayoutGrid,
-      match: (p: string) => ['/agents', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
+      match: (p: string) => ['/agents', '/balance', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
     }] : []),
     // Apps (§7.1b): replaces the old 更多 route tab. Tapping toggles the Dock
     // drawer (the mobile Dock) rather than navigating; `grid-2x2` distinguishes
@@ -1105,10 +1120,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           barHidden={!bottomNavVisible}
           onNewSession={
             capabilities.can_chat
-              ? () => (topicListEnabled ? navigate('/topics/new') : openNewSessionSheet())
+              ? () => (topicListEnabled ? newTopicPickerRef.current?.open({ project: null }) : openNewSessionSheet())
               : undefined
           }
         />
+      )}
+
+      {/* The bar's ＋ is the list's own ＋: with whom, then the topic. */}
+      {showBottomNav && topicListEnabled && capabilities.can_chat && (
+        <NewTopicPicker ref={newTopicPickerRef} presentation="sheet" offerNewProject onLeave={leaveListForNewTopic} />
       )}
 
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only
