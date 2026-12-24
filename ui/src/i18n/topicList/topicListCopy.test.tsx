@@ -473,6 +473,8 @@ const ALLOWED_SESSION_WORDING: Record<string, string> = {
   'channelList.telegramDiscoveryEmptyTitle': 'Telegram empty discovery state',
   'channelList.newSessionHint': 'IM /new command session hint',
   'summary.tipStartCommandDesc': 'IM /start command tip',
+  // Partner card row linking to running Agent sessions (/agents?tab=running; texts-1942.md #3)
+  'contacts.card.runningSessions': 'partner card running Agent sessions row',
   'summary.tipThread': 'IM Thread = session tip',
   'summary.tipThreadDesc': 'IM Thread = session description',
   // Technical Session ID (explicitly kept unchanged per rule)

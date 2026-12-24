@@ -43,43 +43,55 @@ def _notice_ids(conn: Connection, turn: Row) -> list[str]:
 def project(conn: Connection, row: Row, metadata: Row, content: Row, *, plain: bool = True) -> str | None:
     """Use the most recent cut on this owner; a join moves the action, never copies it."""
     sid, turn_id = row.get("session_id"), metadata.get("turn_id")
-    if not sid or not turn_id or not metadata.get("failure_id") or metadata.get("detached"):
+    if not sid or not metadata.get("failure_id") or metadata.get("detached"):
         return None
-    projected = _projection(conn, sid)
+    projected = _projection(conn, sid, timed=not plain) if turn_id else None
     if not projected or row["id"] != projected[0]:
         text = plain_text(conn, sid, row["id"], metadata, content) if plain else None
         if text:
             content["text"] = text
         return text
-    _, text, field = projected
+    _, text, field, notice = projected
     content["text"] = text
+    content["quota_notice"] = notice
     if field:
         content["quota_continuation"] = field
     return text
 
 
 def plain_text(conn: Connection, sid: str, mid: str, metadata: Row, content: Row | None = None) -> str | None:
-    """Display only: a proven cut that reserved a wait, on its own failure line."""
-    if metadata.get("event") != "backend_failure" or not metadata.get("turn_id") or metadata.get("detached"):
+    """Display only: a proven quota cut on its own failure line."""
+    if metadata.get("event") != "backend_failure" or metadata.get("detached"):
         return None
     try:
-        turn = deliveries.get_turn(conn, metadata["turn_id"])
-        if not turn or turn["session_id"] != sid or turn["terminal_outcome"] != "failed":
-            return None
-        cut = deliveries._json_object(turn["terminal_evidence_json"]).get("ending") or {}
-        if (cut.get("cause") == "quota_cut" and cut.get("turn_id") == turn["id"] and cut.get("quota_delivery_id")
-                and cut.get("at") == turn["terminal_at"] and mid in _notice_ids(conn, turn)):
-            if content is not None:
-                try:
-                    from core.backend_failure_retry import has_newer_work, work_finished_since
+        turn = deliveries.get_turn(conn, metadata["turn_id"]) if metadata.get("turn_id") else None
+        if turn and turn["session_id"] == sid and turn["terminal_outcome"] == "failed":
+            cut = deliveries._json_object(turn["terminal_evidence_json"]).get("ending") or {}
+            if (cut.get("cause") == "quota_cut" and cut.get("turn_id") == turn["id"] and cut.get("quota_delivery_id")
+                    and cut.get("at") == turn["terminal_at"] and mid in _notice_ids(conn, turn)):
+                if content is not None:
+                    try:
+                        from core.backend_failure_retry import has_newer_work, work_finished_since
 
-                    if not has_newer_work(conn, turn) and work_finished_since(conn, turn):
-                        content["retry_done"] = True
-                except Exception:
-                    logger.warning("Could not check completion for Message=%s", mid)
-            return t("modelHub.recovery.quota", cut.get("notice_language", "en"), source=cut["source_label"])
+                        if not has_newer_work(conn, turn) and work_finished_since(conn, turn):
+                            content["retry_done"] = True
+                    except Exception:
+                        logger.warning("Could not check completion for Message=%s", mid)
+                    notice: Row = {"source": cut["source_label"], "waiting": False}
+                    if not content.get("retry_done") and future_reset(cut):
+                        notice["reset_at"] = cut["reset_at"]
+                    content["quota_notice"] = notice
+                return t("modelHub.recovery.quota", cut.get("notice_language", "en"), source=cut["source_label"])
     except Exception:
         logger.warning("Could not read quota ending for Message=%s", mid)
+    meta_notice = metadata.get("quota_notice")
+    if isinstance(meta_notice, dict) and isinstance(meta_notice.get("source"), str) and meta_notice["source"]:
+        if content is not None:
+            notice = {"source": meta_notice["source"], "waiting": False}
+            if future_reset(meta_notice):
+                notice["reset_at"] = meta_notice["reset_at"]
+            content["quota_notice"] = notice
+        return t("modelHub.recovery.quota", meta_notice.get("language", "en"), source=meta_notice["source"])
     return None
 
 
@@ -88,10 +100,10 @@ def text_by_id(conn: Connection, sid: str) -> dict[str, str]:
     return display_wait(conn, sid) or {}
 
 
-def display_wait(conn: Connection, sid: str) -> dict[str, str] | None:
+def display_wait(conn: Connection, sid: str, *, timed: bool = True) -> dict[str, str] | None:
     """One live lookup per Session. On failure show stored text, not a guessed ending."""
     try:
-        projected = _projection(conn, sid)
+        projected = _projection(conn, sid, timed=timed)
         return {projected[0]: projected[1]} if projected else {}
     except Exception:
         logger.warning("Could not project quota ending for Session=%s", sid)
@@ -106,7 +118,7 @@ def future_reset(cut: Row, now: datetime | None = None) -> datetime | None:
     return reset if reset and reset.tzinfo is not None and reset > (now or datetime.now(timezone.utc)) else None
 
 
-def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
+def _projection(conn: Connection, sid: str, *, timed: bool = True) -> tuple[str, str, Row, Row] | None:
     owner = quota.pending(conn, sid)
     running = False
     if not owner:
@@ -132,19 +144,40 @@ def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
         return None
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
              "source": cut["source_label"], "since": cut["at"]}
+    notice: Row = {"source": cut["source_label"], "waiting": True}
     reset = future_reset(cut)
     if reset:
         field["reset_at"] = cut["reset_at"]
-    return ids[0], waiting_text(cut, reset), {} if running else field
+        notice["reset_at"] = cut["reset_at"]
+    text = waiting_text(cut, reset) if timed else waiting_text(cut, None)
+    return ids[0], text, {} if running else field, notice
 
 
 def waiting_text(cut: Row, reset: datetime | None) -> str:
+    from core.handlers.model_hub.provenance import quota_reset_duration
+
     language = cut.get("notice_language", "en")
-    if reset:
-        local = reset.astimezone()
-        return t("modelHub.recovery.quota_continue_reset", language, source=cut["source_label"],
-                 month=local.month if language == "zh" else local.strftime("%b"), day=local.day, time=local.strftime("%H:%M"))
+    duration = (
+        quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language)
+        if reset and reset.tzinfo is not None else None
+    )
+    if duration:
+        return t("modelHub.recovery.quota_continue_reset", language, source=cut["source_label"], duration=duration)
     return t("modelHub.recovery.quota_continue", language, source=cut["source_label"])
+
+
+def plain_room_text(cut: Row, reset: datetime | None) -> str:
+    """Room-only fallback for a deferred quota notice whose wait already ended."""
+    from core.handlers.model_hub.provenance import quota_reset_duration
+
+    language = cut.get("notice_language", "en")
+    duration = (
+        quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language)
+        if reset and reset.tzinfo is not None else None
+    )
+    if duration:
+        return t("modelHub.recovery.quota_reset", language, source=cut["source_label"], duration=duration)
+    return t("modelHub.recovery.quota", language, source=cut["source_label"])
 
 
 def refresh_new(engine: Engine, row: Row) -> Row:

@@ -307,6 +307,18 @@ export type HarnessCountsResult = {
   runs: HarnessRunCounts;
 };
 
+/** Compact waits summary from `GET /api/harness/waits/counts`.
+ *  `null` means the field was absent or invalid (not known, never "none"). */
+export type HarnessWaitsCounts = {
+  waiting: number | null;
+  problem: number | null;
+};
+
+export type HarnessWaitsCountsResult = {
+  ok: boolean;
+  counts: HarnessWaitsCounts;
+};
+
 export type HarnessBootstrapParams = {
   tab?: 'tasks' | 'watches' | 'runs';
   status?: HarnessDefinitionStatus | HarnessRunStatus;
