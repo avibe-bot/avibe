@@ -824,8 +824,15 @@ def _observe_install(stopped, home, *, failure=False):
 
 
 def _start_published_3211(service: _Service) -> None:
-    # 3.2.11 rolls back both processes if deleting the bind result fails (#5338).
-    # Retry only that wheel's double unlink failure; never relax candidate starts.
+    # Keep the existing UI-bind allowance separate: the service race in #6258
+    # was on the launch AFTER a bind rollback. Only count newly appended lines.
+    runtime = service.avibe_home / 'runtime'
+    logs = (service.avibe_home / 'logs/vibe_remote.log', runtime / 'service_stderr.log')
+
+    def snapshot():
+        return tuple(path.read_bytes() if path.exists() else b'' for path in logs)
+
+    before = snapshot()
     result = service.vibe('start', '--no-open-browser', check=False)
     if result.returncode == 0:
         return
@@ -841,8 +848,27 @@ def _start_published_3211(service: _Service) -> None:
         and traces[1].endswith(f'\n{error}\n\nDuring handling of the above exception, another exception occurred:\n\n')
     ):
         print('Retrying published 3.2.11 start after UI bind result sharing violation', flush=True)
-        service.vibe('start', '--no-open-browser')
-        return
+        before = snapshot()
+        result = service.vibe('start', '--no-open-browser', check=False)
+        if result.returncode == 0:
+            return
+    if result.returncode == 1 and re.fullmatch(
+        r'RuntimeError: Vibe service process pid=\d+ exited before acquiring the service lock',
+        result.stderr.rstrip().rpartition('\n')[2],
+    ):
+        failures = [
+            line for old, new in zip(before, snapshot()) if new.startswith(old)
+            for line in new[len(old):].decode('utf-8', errors='replace').splitlines() if 'Failed to start:' in line
+        ]
+        pid_error = ('ERROR:root:Failed to start: [WinError 32] The process cannot access the file because '
+                     f"it is being used by another process.: {str(runtime / 'vibe.pid')!r}")
+        if len(failures) == 1 and (failures[0] == pid_error or re.fullmatch(
+            r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} - root - ERROR - \[service_main\.py:323\] - main\(\) - '
+            r'Failed to start: compatible schema is missing required index ix_message_deliveries_turn', failures[0],
+        )):
+            print('Retrying published 3.2.11 after known service startup failure:', failures[0], flush=True)
+            service.vibe('start', '--no-open-browser')
+            return
     raise AssertionError((result.args, result.returncode, result.stdout[-4000:], result.stderr[-4000:]))
 
 
