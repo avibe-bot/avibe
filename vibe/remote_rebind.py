@@ -103,7 +103,7 @@ TEXT = {
     "reset_lose_health": "  - Health data already synced is deleted; connect Health again on the iPhone.",
     "reset_lose_mail": (
         "  - Every mailbox on this Avibe closes, and friends have to be added again.\n"
-        "    The letters stay on this computer."
+        "    Letters still on their way are lost; those already here stay."
     ),
     "reset_lose_name": (
         "  - {host} does not move with this computer.\n"

@@ -854,7 +854,7 @@ async def test_ordinary_inputs_have_no_late_callback_or_mail_io_with_switch_off(
     manager = handler.manager
     with store.engine.begin() as conn:
         conn.execute(mail_names.update().values(closed_at="now"))
-    with pytest.raises(MailError, match="mailbox_disabled"):
+    with pytest.raises(MailError, match="no_own_mailbox"):
         _send(store)
     assert not _items(handler)
     with store.engine.connect() as conn:

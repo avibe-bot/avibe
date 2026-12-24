@@ -17,7 +17,7 @@ from core.mail import Address, MailError, MailStore, instance_label, mailbox_ena
 from storage import migrations
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.db import create_sqlite_engine
-from storage.models import agent_sessions, agents, mail_letters, mail_names, metadata, runtime_records, scopes, state_meta
+from storage.models import agent_sessions, agents, mail_letters, mail_names, mail_outbox, metadata, runtime_records, scopes, state_meta
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 
 NOW = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
@@ -51,7 +51,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(mail, "_now", lambda: NOW)
     engine = create_sqlite_engine(tmp_path / "mail.db")
     try:
-        metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, runtime_records])
+        metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, mail_outbox, runtime_records])
         with engine.begin() as conn:
             _seed(conn)
         yield MailStore(engine, V2Config.default())
@@ -102,6 +102,7 @@ def test_explicit_local_addresses_resolve_open_names_but_handles_and_replies_do_
     with store.engine.begin() as conn:
         # Bob's writing name is desk. The separate name bob belongs to Carol.
         conn.execute(mail_names.update().filter_by(bot="bob").values(name="desk"))
+        conn.execute(mail_names.update().filter_by(bot="dave").values(name="day"))
         for name in ("bob", "7--desk"):
             names.edit(conn, "add", {"bot": "carol", "name": name})
 
@@ -123,9 +124,11 @@ def test_explicit_local_addresses_resolve_open_names_but_handles_and_replies_do_
     assert store.create("ses_alice", parent.from_bot, "", "", reply_to=parent.id).to_bot == "bob"
     with store.engine.begin() as conn:
         names.edit(conn, "close", {"bot": "carol"})
-    assert deliver("bob@here").to_bot == "bob"
-    with pytest.raises(MailError, match="unknown_bot"):
-        deliver("7--desk@local")
+    for addr in ("bob@here", "bob@local", "7--desk@local"):
+        with pytest.raises(MailError, match="unknown_bot"):
+            deliver(addr)
+    assert deliver("bob").to_bot == "bob"
+    assert deliver("dave@here").to_bot == "dave"
 
 
 @pytest.mark.parametrize("label", ["local", "one-2", "3"])
@@ -157,6 +160,8 @@ def test_only_open_names_enable_mail_but_old_reads_survive_close(store, monkeypa
     with store.engine.begin() as conn:
         conn.execute(mail_names.update().values(closed_at="now"))
         assert not mailbox_enabled(conn)
+    with pytest.raises(MailError, match="no_own_mailbox"):
+        store.create("ses_alice", "bob", "", "")
     assert store.list_for("bob")[0].id == letter.id
     assert store.read("bob", [letter.id], "ses_bob")[0].body == "body"
     assert store.list_for("alice", sent=True)[0].id == letter.id

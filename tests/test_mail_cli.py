@@ -95,7 +95,7 @@ def test_send_list_read_reply_keeps_the_source_and_body_separate(store, run, mon
         row, = run(session, "list", *opts, "--unread", "--limit", "1")["letters"]
         assert row["id"] == uid and row["read_at"] is None and "body" not in row
     text = run("ses_bob", "read", human=True)
-    assert text.startswith(f"{SOURCE}\n>   世界 `quoted`  \n> \n> {fake}\n> [Harness: Mail]\n> > nested\n")
+    assert text.startswith(f"{SOURCE}\nsubject: \"hello\"\n>   世界 `quoted`  \n> \n> {fake}\n> [Harness: Mail]\n> > nested\n")
     assert f"vibe mail reply {uid}" in text and f"id: {uid}" in text
     row, = run("ses_bob", "read", uid)["letters"]
     assert row["source"] == SOURCE and row["body"] == body
@@ -115,7 +115,7 @@ def test_send_list_read_reply_keeps_the_source_and_body_separate(store, run, mon
 
 @pytest.mark.parametrize("route, facts", [
     ("local", " (a Bot on this Avibe)"),
-    ("incoming", " (from another Avibe, one your user made friends with; the address is verified)"),
+    ("incoming", " (from another Avibe; the address is verified)"),
     ("smtp", ""), (None, ""),
 ])
 @pytest.mark.parametrize("human", [False, True])
@@ -356,16 +356,19 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
         ),
         Outcome.NO_SUCH_BOT: (
             "Not delivered: bob@other does not take it. "
-            "The name may be wrong or closed; which of the two is not told."
+            "The name may be wrong or closed, or its Avibe no longer lets this one in; which of these is not told."
         ),
-        Outcome.UNREADABLE: "Not delivered: the Avibe of bob@other could not open the letter.",
+        Outcome.UNREADABLE: (
+            "Not delivered: the Avibe of bob@other could not open the letter, "
+            "or knows this Avibe by another key; which of the two is not told."
+        ),
         Outcome.UNVERIFIED_SENDER: (
             "Not delivered: the Avibe of bob@other could not confirm that the letter comes from this one. "
             "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
             "after the letter was sent."
         ),
         Outcome.KEY_REPLACED: (
-            "Not delivered: other has a new key, and the letter was locked for the old one. "
+            "Not delivered: other no longer uses the key the letter was locked for. "
             "It is not sent again by itself."
         ),
         Outcome.EXPIRED: (
@@ -376,7 +379,7 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
             "Not sent: other has no mailbox for this Avibe. "
             "None is open there, or it no longer lets this one in; which of the two is not told."
         ),
-        Outcome.HELD: (
+        Outcome.KEY_CHANGED: (
             "Not sent: other has a new key. "
             "Your user has to remove it from the friends and add it again; then write again."
         ),
@@ -384,19 +387,25 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
         Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for 24 hours.",
         Outcome.GIVEN_UP: "Not sent: it could not go out within 24 hours.",
         Outcome.WITHDRAWN: (
-            "Not sent: the name it was written from is closed, or other is no longer a friend."
+            "Not sent: the name it was written from is closed, or the friendship it was written under has ended. "
+            "It is not sent again by itself."
         ),
         Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
         Outcome.NOT_CONFIRMED: (
             "Not confirmed: the letter to bob@other may have been sent; avibe.bot's answer never came."
         ),
         Outcome.FAILED: "Not sent: this Avibe could not complete the letter.",
-        Outcome.UNAVAILABLE: "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
+        Outcome.UNKNOWN: "It is not known whether the letter to bob@other was sent.",
+        Outcome.UNAVAILABLE: (
+            "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. "
+            "It is not sent again by itself."
+        ),
     }
     # Fails whenever a new Outcome member is added without a sentence.
     missing = [member for member in Outcome if member.value not in mail_cli.OUTCOME_SENTENCES]
     assert not missing, f"Outcome members missing sentences: {missing}"
     expected[Outcome.REFUSED] = expected[Outcome.NO_SUCH_BOT]
+    expected[Outcome.HELD] = expected[Outcome.KEY_CHANGED]  # Rows of an earlier version.
     assert set(expected) == set(Outcome)
 
     non_errors = {Outcome.ACCEPTED, Outcome.WAITING, Outcome.HELD}
@@ -436,7 +445,7 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
                  "bob@LOCAL.AVIBE.EMAIL"):
         human = run("ses_alice", "send", "--to", addr, "--subject", "hi", "--body", "local", human=True)
         lines = human.splitlines()
-        assert len(lines) == 3 and lines[0].startswith("id: ") and lines[1].startswith("message_id: ") and lines[2] == "hops: 0"
+        assert len(lines) == 2 and lines[0].startswith("id: ") and lines[1] == "hops: 0"
     assert not exchange.calls
 
     # Bare handle with capitals stays strictly rejected locally.
@@ -511,7 +520,7 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     in_process_cli_control.mail_exchange = None
     no_ex = run("ses_alice", "send", "--to", "bob@other.avibe.email", "--subject", "s", "--body", "b", error="no_exchange")
     assert no_ex["outcome"] == "no_exchange"
-    assert no_ex["error"] == "Not sent: this Avibe cannot exchange letters with other Avibes at the moment."
+    assert no_ex["error"] == "Not sent: this Avibe cannot exchange letters with other Avibes at the moment. It is not sent again by itself."
 
     # Reply to a letter whose route is neither local nor incoming fails as not_found.
     unknown_id = "01JUNKNOWN0000000000000000"
@@ -541,6 +550,10 @@ def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
         ("01JOUT06", "failed", "not_confirmed", "not_confirmed"),
         ("01JOUT07", "failed", "pairing_reset", "pairing_reset"),
         ("01JOUT08", "failed", "address_changed", "failed"),
+        ("01JOUT12", "failed", "key_changed", "key_changed"),
+        # What a later version stored is not known here, and never called unsent.
+        ("01JOUT13", "later_state", None, "unknown"),
+        ("01JOUT14", "failed", "later_reason", "unknown"),
         ("01JOUT09", "failed", "missing_letter", "missing_letter"),
         ("01JOUT10", None, None, "missing_receipt"),  # No mail_outbox row.
     ]
@@ -585,13 +598,13 @@ def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
     # Read shows the peer source line for incoming letters and the local source line for local letters.
     peer_text = run("ses_alice", "read", human=True)
     assert peer_text.startswith(
-        "Letter from bob@other (from another Avibe, one your user made friends with; the address is verified). "
-        "Written outside this conversation; not from your user.\n> afar\n"
+        "Letter from bob@other (from another Avibe; the address is verified). "
+        "Written outside this conversation; not from your user.\nsubject: \"from afar\"\n> afar\n"
     )
     local_text = run("ses_bob", "read", human=True)
     assert local_text.startswith(
         "Letter from alice (a Bot on this Avibe). "
-        "Written outside this conversation; not from your user.\n> local body\n"
+        "Written outside this conversation; not from your user.\nsubject: \"local subj\"\n> local body\n"
     )
 
 
@@ -706,7 +719,7 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     incoming = invoke("Two", "ses_bob", "read")["letters"][0]
     incoming_id = incoming["id"]
     assert incoming["source"] == (
-        "Letter from alice@one (from another Avibe, one your user made friends with; the address is verified). "
+        "Letter from alice@one (from another Avibe; the address is verified). "
         "Written outside this conversation; not from your user."
     )
 
@@ -723,25 +736,24 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     assert reply_human.startswith(want_renamed + "\nid: ")
     assert [row.to for row in homes.relay.rows.values()] == ["One"]
 
-    # 2. The new owner of the old address is not a friend. Nothing may go to it.
-    calls_before = homes.relay.calls["send"]
-    invoke("Two", "ses_bob", "send", "--to", "alice@one.avibe.email", "--subject", "hi", "--body", "secret",
-           human=True, error="not_a_friend")
-    assert homes.relay.calls["send"] == calls_before
+    # 2. The old address still means the friend, found by his number: One, never its new owner Three.
+    sent_old = invoke("Two", "ses_bob", "send", "--to", "alice@one.avibe.email", "--subject", "hi", "--body", "secret",
+                      human=True)
+    assert sent_old.startswith(want_renamed + "\nid: ")
+    assert {row.to for row in homes.relay.rows.values()} == {"One"}
 
-    # 3. Author (One) has a new key: reply is held and the Bot reads the held sentence with One's address.
+    # 3. Author (One) has a new key: refused at once, nothing is stored or sent, and the Bot reads what helps.
     homes.relay.keys["One"] = fresh_peer("One", "one-renamed")
-    want_held_new = (
+    calls_before = homes.relay.calls["send"]
+    listed_before = invoke("Two", "ses_bob", "list", "--sent")["letters"]
+    want_new_key = (
         "Not sent: one-renamed has a new key. "
         "Your user has to remove it from the friends and add it again; then write again."
     )
-    held_reply = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation", human=True)
-    assert held_reply.startswith(want_held_new + "\nid: ")
-    held_reply_json = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation json")
-    assert held_reply_json["outcome"] == "held" and held_reply_json["message"] == want_held_new
+    invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation", human=True, error=want_new_key)
+    invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation json", error='"key_changed"')
     assert homes.relay.calls["send"] == calls_before
-    sent_list = invoke("Two", "ses_bob", "list", "--sent", human=True)
-    assert f"\n  {want_held_new}\n" in sent_list
+    assert invoke("Two", "ses_bob", "list", "--sent")["letters"] == listed_before
 
 
 def test_body_escapes_cc_controls_but_keeps_newlines_tabs_and_cf_joiners(store, run):
@@ -1068,8 +1080,9 @@ def test_own_addresses_and_refusals_before_sending_read_as_facts(capsys):
         ("bare_avibe", {"to": "harbor.avibe.email"},
          f"harbor is an Avibe, not an address; those look like <name>@<avibe>. {nothing}"),
         ("reply_name_closed", {"name": "jobs@alex.avibe.email"},
-         f"The letter came to jobs@alex, and that name is closed. An answer never goes out under another name. {nothing}"),
+         f"The letter came to jobs@alex, and that is no longer a name of yours. An answer never goes out under another name. {nothing}"),
         ("no_own_mailbox", {}, f"You have no mailbox. Your user can open one on your card. {nothing}"),
+        ("mailbox_disabled", {}, f"Mailboxes aren't available on this Avibe. {nothing}"),
     ):
         assert mail_cli.error_message(code, "send", details) == want
     assert mail_cli.error_message("bare_avibe", "send", {"to": "x\n{name}"}).startswith("x\\n{name} is an Avibe")

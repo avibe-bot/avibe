@@ -7,7 +7,7 @@ from random import Random
 import pytest
 from sqlalchemy import create_engine, func, select
 
-from core import mail, mail_holds, mail_notice, mail_peer
+from core import mail, mail_holds, mail_notice, mail_peer, mail_pins
 from core.mail import MailError
 from core.mail_holds import MailOwner
 from core.mail_peer import Decision, PeerMailStore, Wait
@@ -22,10 +22,29 @@ from vibe.authorization import AuthorizationContext, instance_owner_context, inv
 NEXT = replace(BOB, seal_key="x4", sign_key="a4", key_id="k4")
 
 
+def _legacy_outbox(client, queued, peer):
+    """Only pre-upgrade submissions can still await a decision about the pin."""
+    with client.store.engine.begin() as conn:
+        mail_pins.ask(conn, mail_pins.snapshot(conn, client.binding, peer))
+        conn.execute(models.mail_outbox.update().filter_by(letter_id=queued.letter_id).values(state="held"))
+
+
+def test_friend_pair_settles_a_question_for_an_intervening_key(client):
+    old = client.queue("ses_alice", BOB, "bob", "", "")
+    _legacy_outbox(client, old, ROTATED)
+    _legacy_hold(client, ROTATED)
+    assert _receive(client, NEXT).action == "stored"
+    assert not _owner(client).questions() and not client.ready_holds()
+    assert client.status(old.letter_id).reason == "withdrawn"
+    with client.store.engine.connect() as conn:
+        assert conn.scalar(select(models.mail_held.c.state)) == "aging"
+
+
 def test_block_fails_queued_work_survives_rotation_and_undo_releases_only_matching_key(client, monkeypatch):
     owner = _owner(client)
     waiting = client.queue("ses_alice", BOB, "bob", "", "")
-    changed = client.queue("ses_alice", ROTATED, "bob", "", "")
+    changed = client.queue("ses_alice", BOB, "bob", "", "")
+    _legacy_outbox(client, changed, ROTATED)
     first = _legacy_hold(client, ROTATED)
     question, = owner.questions()
     owner.block(question.instance_id)
@@ -85,16 +104,16 @@ def test_instance_block_leaves_the_former_owner_and_a_third_claimant_independent
     assert len(owner.approve(third.instance_id, third.key_id, third.label, third)) == 1
 
 
-def test_former_local_label_is_not_first_contact(client):
+def test_friend_may_use_our_former_local_label(client):
     client.remember_address()
     after = PeerMailStore(client.store, BINDING, "new")
     stranger = replace(BOB, label=HOME.label)
     assert _legacy_hold(after, stranger).action == "held"
-    assert after.queue("ses_alice", stranger, "bob", "", "").state == "held"
     owner = _owner(after)
     question, = owner.questions()
     assert question.change.former_local
-    assert len(owner.approve(question.instance_id, question.key_id, question.change.current.label, stranger)) == 1
+    assert after.queue("ses_alice", stranger, "bob", "", "").state == "waiting"
+    assert not owner.questions() and len(after.ready_holds()) == 1
     assert after.pending() and _receive(after, stranger).action == "stored"
 
 
@@ -175,7 +194,8 @@ def test_recover_approved_holds_after_newer_pin_or_bot_disappears(client):
     _legacy_hold(client, ROTATED, opened=first)
     _legacy_hold(client, ROTATED, opened=second)
     owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
-    pending = client.queue("ses_alice", NEXT, "bob", "", "")
+    pending = client.queue("ses_alice", ROTATED, "bob", "", "")
+    _legacy_outbox(client, pending, NEXT)
     owner.approve(BOB.instance_id, NEXT.key_id, NEXT.label, replace(NEXT, label="present"))
     assert client.status(pending.letter_id).state == "waiting"
     restarted = PeerMailStore(client.store, BINDING, HOME.label)
@@ -233,7 +253,7 @@ def test_owner_release_restarts_wait_but_never_erases_a_prior_relay_attempt(clie
     assert client.status(key).waiting_since == NOW.isoformat() and client.status(key).attempted_at is None
     _at(monkeypatch, minutes=1)
     client.attempting(key)
-    assert client.prepare(key, ROTATED) is None
+    _legacy_outbox(client, queued, ROTATED)
     _at(monkeypatch, days=2)
     _owner(client).approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     with client.store.engine.begin() as conn:
@@ -412,7 +432,13 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
                         with pytest.raises(MailError, match="blocked"):
                             client.queue("ses_alice", peer, "bob", "", "")
                     else:
-                        client.queue("ses_alice", peer, "bob", "", "")
+                        with client.store.engine.connect() as conn:
+                            friend = conn.execute(select(models.mail_friends).filter_by(instance_id=peer.instance_id)).one()
+                        if peer.keys() != (friend.seal_key, friend.sign_key, friend.key_id):
+                            with pytest.raises(MailError, match="key_changed"):
+                                client.queue("ses_alice", peer, "bob", "", "")
+                        else:
+                            assert client.queue("ses_alice", peer, "bob", "", "").state == "waiting"
                 else:
                     facts = _opened(peer)
                     opened[facts.letter_id] = facts
@@ -487,7 +513,8 @@ def test_prepare_observes_an_approved_rotation_and_joins_replies_before_send_res
 
 def test_purge_keeps_pending_and_recent_acceptance_then_reaps_receipts(client, monkeypatch):
     waiting, accepted, noted = [client.queue("ses_alice", BOB, "bob", "", "") for _ in range(3)]
-    changed = client.queue("ses_alice", ROTATED, "bob", "", "")
+    changed = client.queue("ses_alice", BOB, "bob", "", "")
+    _legacy_outbox(client, changed, ROTATED)
     _at(monkeypatch, days=30)
     client.finish(accepted.letter_id)
     client.finish(noted.letter_id)
@@ -519,8 +546,7 @@ def test_missing_predecessor_rows_do_not_wedge_outbox_or_hide_live_references(cl
     assert client.pending() == [(live.letter_id, BOB)]
     assert _receive(client, in_reply_to=live.envelope.message_id).arrival.in_reply_to == live.envelope.message_id
     assert client.prepare(live.letter_id, ROTATED) is None
-    assert client.status(live.letter_id).state == "held"
-    assert _owner(client).questions()[0].instance_id == BOB.instance_id
+    assert client.status(live.letter_id).reason == "key_changed" and not _owner(client).questions()
 
 
 def test_unusable_directory_answer_retries_without_pin_or_disposition(client):

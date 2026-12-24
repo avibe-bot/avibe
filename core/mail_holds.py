@@ -51,11 +51,10 @@ def expire(conn: Connection, binding: Binding, now: datetime, sender_id: str | N
 def follow_friend(conn: Connection, binding: Binding, local_label: str, peer: Peer, now: datetime) -> None:
     """The authorized pair settles its own pin, never a pending letter from an old friendship."""
     scope = asdict(binding)
+    _install(conn, snapshot(conn, binding, peer), local_label=local_label)
     remember_local(conn, binding, local_label)
-    _install(conn, snapshot(conn, binding, peer))
     mark_ready(conn, binding, peer, now)
-    resolved = conn.execute(changes.delete().filter_by(**scope, instance_id=peer.instance_id,
-                                                       state="pending", key_id=peer.key_id))
+    resolved = conn.execute(changes.delete().filter_by(**scope, instance_id=peer.instance_id, state="pending"))
     if resolved.rowcount:
         conn.execute(held.update().filter_by(**scope, sender_id=peer.instance_id, state="pending").values(
             state="aging", expires_at=(now + RETENTION).isoformat()))

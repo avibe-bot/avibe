@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 
 from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_bots_in
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
-from storage.models import mail_names as names, state_meta
+from storage.models import mail_letters, mail_names as names, mail_outbox, state_meta
 
 _RESERVED = frozenset({"postmaster", "abuse", "mailer-daemon", "noreply"})
 _KEEP = timedelta(days=30)
@@ -81,6 +81,14 @@ def recipient(conn: Connection, name: str) -> str | None:
     return conn.scalar(select(names.c.bot).filter_by(name=name, closed_at=None))
 
 
+def local_recipient(conn: Connection, name: str) -> str | None:
+    # Only a never-claimed name falls back to the old local handle syntax.
+    row = conn.execute(select(names.c.bot, names.c.closed_at).filter_by(name=name)).first()
+    if row is None:
+        return name
+    return row.bot if row.closed_at is None else None
+
+
 def _until(closed: str) -> str:
     return (datetime.fromisoformat(closed) + _KEEP).isoformat()
 
@@ -120,12 +128,26 @@ def suggest(conn: Connection, bot: str) -> str:
     return candidate
 
 
+def _withdraw(conn: Connection, bot: str, name: str | None = None) -> None:
+    from core.mail import outbox_end
+
+    c = mail_outbox.c
+    source = select(mail_letters.c.id).correlate(mail_outbox).where(
+        mail_letters.c.id == c.row_id, mail_letters.c.route == "outgoing", mail_letters.c.from_bot == bot)
+    if name is not None:
+        source = source.where(mail_letters.c.from_addr.startswith(name + "@"))
+    outbox_end(conn, c.state.in_(("waiting", "held")) & source.exists(), "withdrawn")
+
+
 def close_mailbox(conn: Connection, bot: str | None, now: datetime) -> bool:
     # Individually removed names must not come back on a whole-mailbox reopen.
     active = names.update().filter_by(closed_at=None)
     if bot is not None:  # Pairing reset closes all mailboxes in one transaction.
         active = active.filter_by(bot=bot)
-    return bool(conn.execute(active.values(closed_at=now.isoformat())).rowcount)
+    changed = bool(conn.execute(active.values(closed_at=now.isoformat())).rowcount)
+    if changed and bot is not None:  # Reset ends all outstanding letters as pairing_reset itself.
+        _withdraw(conn, bot)
+    return changed
 
 
 def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from: bool, now: datetime) -> None:
@@ -209,4 +231,5 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
                 return mailbox(conn, bot)
             _claim(conn, bot, data["new_name"], note, primary, now)
         conn.execute(active.where(names.c.name == name).values(closed_at=now.isoformat(), removed=True, writes_from=False))
+        _withdraw(conn, bot, name)
     return mailbox(conn, bot)

@@ -78,8 +78,8 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     # above never left the machine, so only that one can say pairing_reset.
     reset_key = attempted()
     by_block = attempted(BOB)
-    held = attempted(BOB)
-    assert client.prepare(held, ROTATED) is None and client.status(held).state == "held"
+    rotated = attempted(BOB)
+    assert client.prepare(rotated, ROTATED) is None and client.status(rotated).reason == "not_confirmed"
     by_change = attempted()
     assert client.prepare(by_change, BOB) is None
     by_expiry = attempted()
@@ -102,7 +102,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     assert _legacy_hold(client, BOB).action == "held"
     owner.block(BOB.instance_id)
-    for key in (by_block, held, by_change, by_expiry):
+    for key in (by_block, rotated, by_change, by_expiry):
         assert client.status(key).reason == "not_confirmed"
     with engine.connect() as conn:
         # Owner block, another pairing, deadline and failure note all use the same unseen set.
@@ -150,7 +150,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
             assert receipt.request is receipt.receipt is None
             assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
     assert client.status(reset_key, session_id="ses_main").reason == "not_confirmed"
-    with pytest.raises(ValueError, match="mailbox_disabled"):
+    with pytest.raises(ValueError, match="no_own_mailbox"):
         client.pending()
     status = client.status(queued.letter_id, session_id="ses_main")
     assert status.state == "failed" and status.reason == "pairing_reset"

@@ -83,6 +83,7 @@ class ExchangeWork:
         self.stopped = False
         self._hint = self._handled = None
         self._due = 0.0
+        self._generation: str | None = None
         self._resume_pending = self._links_pending = False
         self._last_idle = 0.0
         self._sample: tuple[float, float] | None = None
@@ -120,8 +121,14 @@ class ExchangeWork:
         with self.engine.connect() as conn:
             if not letters_released(conn):
                 self.service = None
+                self._generation = None
                 return [], False
-            if self.service is None and open_generation(conn) is None:
+            generation = open_generation(conn)
+            if generation != self._generation:
+                self._generation = generation
+                self._due = 0.0
+                self._resume_pending = True
+            if self.service is None and generation is None:
                 marker = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
                 if not read_marker(marker).get("withdraw"):
                     return [], False

@@ -311,16 +311,19 @@ class MailStore:
 
     @contextmanager
     def _connection(self, *, write: bool = False, history: bool = False) -> Iterator[Connection]:
-        allowed = mail_names.letters_released if history else mailbox_enabled
-        with transaction(self.engine) as conn:
-            if not allowed(conn):
+        def check(conn: Connection) -> None:
+            if not mail_names.letters_released(conn):
                 raise MailError("mailbox_disabled")
+            if not history and mail_names.open_generation(conn) is None:
+                raise MailError("no_own_mailbox")
+
+        with transaction(self.engine) as conn:
+            check(conn)
             if write:
                 # Off takes no writer slot. Recheck under the reservation before
                 # any decision about Bots, parentage, limits or read state.
                 reserve_write_lock(conn)
-                if not allowed(conn):
-                    raise MailError("mailbox_disabled")
+                check(conn)
             yield conn
 
     def caller(self, session_id: str, *, owner: bool = False, history: bool = False) -> str:
@@ -351,7 +354,7 @@ class MailStore:
 
     def create(self, session_id: str, to: str, subject: str, body: str, *, reply_to: str | None = None) -> Envelope:
         config = self.config or V2Config.load(recover=False)
-        with self._connection(write=True) as conn:
+        with self._connection(write=True, history=True) as conn:
             sender = _sender(conn, session_id)
             if not mail_names.writer(conn, sender):
                 raise MailError("no_own_mailbox")
@@ -359,9 +362,10 @@ class MailStore:
             target = Address.parse(to, label)
             # A local reply supplies the parent's bare handle, not a name to resolve again.
             if "@" in to:
-                recipient = mail_names.recipient(conn, target.bot)
-                if recipient is not None:
-                    target = Address(recipient, target.label)
+                recipient = mail_names.local_recipient(conn, target.bot)
+                if recipient is None:
+                    raise MailError("unknown_bot")
+                target = Address(recipient, target.label)
             if target.bot == sender:
                 raise MailError("self_address")
             if not _recipient_enabled(conn, target.bot):
