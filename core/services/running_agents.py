@@ -895,17 +895,21 @@ async def _settle_workbench_turn(
     if not _workbench_turn_matches_row(controller, session_id, backend, base_session_id):
         return None
     try:
+        # A busy writer can leave an earlier Stop inside the signal lock,
+        # before there is any durable control for cancel() to join.
+        if signals := getattr(manager, "_signaling_stops", None):
+            owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+            if owner and owner["id"] in signals:
+                return {"ok": True, "action": "stopped", "unconfirmed": owner["id"]}
         result = await manager.cancel(session_id, person_stop=True)
-        if isinstance(result, dict) and result.get("ok"):
-            # Joining a previous Stop only waits for its receipt. It does not
-            # authorize reaping a live client after an unanswered interrupt.
-            if result.get("status") == "cancel_requested" and not result.get("interrupt_accepted"):
-                try:
-                    owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
-                except _OwnerReadFailed:
-                    return {"ok": False, "error": "stop_failed", "unconfirmed": True}
+        if isinstance(result, dict) and (result.get("ok") or result.get("code") == "stop_unknown"
+                                         or result.get("reason") == "refused"):
+            # Teardown and evidence are separate. Free the runtime even when
+            # an earlier interrupt still has no answer.
+            if not result.get("ok") or (result.get("status") == "cancel_requested" and not result.get("interrupt_accepted")):
+                owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
                 if owner and owner.get("control_receipt_outcome") != "accepted":
-                    return {"ok": False, "error": "stop_failed", "unconfirmed": True}
+                    return {"ok": True, "action": "stopped", "backend": result.get("backend"), "unconfirmed": owner["id"]}
             return {
                 "ok": True,
                 "action": "stopped",
@@ -913,13 +917,11 @@ async def _settle_workbench_turn(
                 "stop_status": result.get("status"),
                 "backend": result.get("backend"),
             }
-        if isinstance(result, dict) and result.get("code") == "stop_unknown":
-            return {"ok": False, "error": "stop_failed", "turn_settled": False, "detail": result}
         # Only the held graph path excludes a successor between the owner
         # check and cancel. If that Turn finished, stop the residual adapter.
         hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
         if (isinstance(result, dict) and result.get("code") == "not_in_flight"
-                and hold and asyncio.current_task() in hold.rows.values()):
+                and hold and asyncio.current_task() in hold.tasks):
             return None
         return {
             "ok": False,
@@ -927,6 +929,8 @@ async def _settle_workbench_turn(
             "turn_settled": False,
             "detail": result,
         }
+    except _OwnerReadFailed:
+        return {"ok": False, "error": "stop_failed", "unconfirmed": True}
     except Exception:  # noqa: BLE001
         logger.debug("end: workbench turn cancel failed for %s", session_id, exc_info=True)
         return {"ok": False, "error": "stop_failed", "turn_settled": False}
@@ -1444,6 +1448,21 @@ async def _continuation_cleared(manager: Any, session_id: str) -> bool:
         return False
 
 
+async def _turn_over(manager: Any, session_id: str, turn_id: str) -> bool:
+    """A freed runtime settles its Turn a moment later, through its own receiver."""
+    async def check() -> bool:
+        while True:
+            owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+            if owner is None or owner["id"] != turn_id or owner.get("control_receipt_outcome") == "accepted":
+                return True
+            await asyncio.sleep(0.1)
+
+    try:
+        return await asyncio.wait_for(check(), 2.0)
+    except (_OwnerReadFailed, asyncio.TimeoutError):
+        return False
+
+
 async def _end_active_agent(
     controller: "Controller", *, backend: Optional[str], session_id: Optional[str], clicked_session_id: Optional[str],
     composite_key: Optional[str], base_session_id: Optional[str], base: Optional[str], owner_unknown: bool,
@@ -1476,9 +1495,10 @@ async def _end_active_agent(
         stop_result = await _stop_runtime_agent(
             controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base,
         )
-    if stop_result.pop("unconfirmed", False):
-        return stop_result
+    unconfirmed = stop_result.pop("unconfirmed", None)
     stop_ok = bool(stop_result.get("ok"))
+    if session_id and hasattr(manager, "end_lost_its_hold") and manager.end_lost_its_hold(session_id):
+        return {"ok": False, "error": "stop_failed"}
     # The canonical stop interrupts the turn (and releases its runtime gate via
     # the turn's own context — verified in Incus) but does NOT free the rest of
     # the runtime. Finish the teardown so the row clears instead of forcing a
@@ -1491,10 +1511,6 @@ async def _end_active_agent(
             return teardown if isinstance(teardown, dict) else stop_result
         if teardown.get("process_killed"):
             stop_result["process_killed"] = True
-    elif not stop_ok:
-        if owner_unknown:
-            return {**stop_result, "error": "stop_failed"}
-        return stop_result
     elif backend == "opencode":
         teardown = await _end_opencode(controller, base_session_id)
         if isinstance(teardown, dict) and not teardown.get("ok"):
@@ -1513,8 +1529,11 @@ async def _end_active_agent(
                 stop_result["process_killed"] = True
         except Exception:  # noqa: BLE001
             logger.debug("end: claude reap after stop failed for %s", claude_pid, exc_info=True)
-    # Neither a successful interrupt nor a freed process proves that a
-    # Session's queued work is gone. Check after the last teardown await.
+    # The receiver can settle the pressed Turn during this wait. Check for
+    # a surviving continuation *after* that final await, including a new cut.
+    if unconfirmed is True or (unconfirmed and not await _turn_over(manager, session_id, unconfirmed)):
+        stop_result.pop("action", None)
+        return {**stop_result, "ok": False, "error": "stop_failed"}
     if session_id and manager is not None:
         cleared = await _continuation_cleared(manager, session_id)
         if clicked_session_id and clicked_session_id != session_id:
@@ -1524,6 +1543,8 @@ async def _end_active_agent(
         if owner_unknown or not cleared:
             stop_result.pop("action", None)
             return {**stop_result, "ok": False, "error": "stop_failed"}
+    if not stop_ok and end_session is None:
+        return stop_result
     if not stop_ok:  # Only a successful stale-runtime teardown reaches here.
         result = {"ok": True, "action": "ended", "backend": backend}
         if stop_result.get("process_killed"):

@@ -812,7 +812,8 @@ class _InFlightTerminalize:
 
 @dataclass
 class _EndQueueHold:
-    rows: dict[tuple[str | None, ...], asyncio.Task[dict]] = field(default_factory=dict)
+    rows: dict[tuple[str | None, ...], asyncio.Task[dict]] = field(default_factory=dict)  # Joinable: not answered yet.
+    tasks: set[asyncio.Task] = field(default_factory=set)
     released: asyncio.Event = field(default_factory=asyncio.Event)
     expiry: asyncio.TimerHandle | None = None
     resumed: asyncio.Task | None = None
@@ -15015,26 +15016,37 @@ class SessionTurnManager:
             try:
                 return await end()
             finally:
-                del hold.rows[row]
-                if not hold.rows:
+                hold.tasks.discard(asyncio.current_task())
+                if not hold.tasks:
                     self._release_end_hold(session_id, hold)
                     if hold.resumed is not None:
                         await hold.resumed
 
-        # A second press joins only this row and only in this generation of the hold.
+        # A double click joins this row's End. Once that has answered "failed", the next
+        # press runs its own: it cannot interrupt again, but it frees the runtime.
         task = hold.rows.get(row)
-        if task is None:
+        if task is None or task.done():
             task = hold.rows[row] = asyncio.create_task(held())
+            hold.tasks.add(task)
             self._end_tasks.add(task)
             task.add_done_callback(self._end_tasks.discard)
             task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         done, _ = await asyncio.wait({task}, timeout=self.END_ANSWER_SECONDS)
-        return task.result() if done else {"ok": False, "error": "stop_failed"}
+        if done:
+            return task.result()
+        if hold.rows.get(row) is task:
+            del hold.rows[row]
+        return {"ok": False, "error": "stop_failed"}
+
+    def end_lost_its_hold(self, session_id: str) -> bool:
+        """After the far limit the next work may run: a late End must not tear down its runtime."""
+        hold, task = self._end_queue_holders.get(session_id), asyncio.current_task()
+        return task in self._end_tasks and (hold is None or task not in hold.tasks)
 
     def _release_end_hold(self, session_id: str, hold: _EndQueueHold) -> None:
         if self._end_queue_holders.get(session_id) is not hold:
             return
-        if hold.rows:
+        if hold.tasks:
             logger.warning("End still running; releasing queue for Session=%s", session_id)
         hold.expiry.cancel()
         del self._end_queue_holders[session_id]
