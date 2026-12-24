@@ -1993,7 +1993,17 @@ class MessageHandler(BaseHandler):
                 result = await cancel(session_id, person_stop=True)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
                 if handled:
-                    if (
+                    if result.get("joined_existing_interrupt") is True:
+                        logger.warning("Inline Stop joined an unconfirmed interrupt for session=%s", session_id)
+                        if not (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
+                            try:
+                                await self._get_im_client(context).send_message(
+                                    context,
+                                    self._t("error.stopFailed"),
+                                )
+                            except Exception:
+                                logger.warning("Failed to send inline joined-interrupt stop notice", exc_info=True)
+                    elif (
                         result.get("status") == "canceled"
                         and not result.get("interrupt_accepted")
                         and not (context.platform_specific or {}).get("suppress_stop_no_active_notice")
@@ -2005,16 +2015,29 @@ class MessageHandler(BaseHandler):
                             )
                         except Exception:
                             logger.warning("Failed to send inline wait-stop confirmation", exc_info=True)
-                else:
-                    code = result.get("code") if isinstance(result, dict) else None
-                    if code == "not_in_flight":
-                        notice = f"ℹ️ {self._t('command.stop.noActiveSession')}"
-                    else:
-                        reason = result.get("reason") if isinstance(result, dict) else None
-                        detail = str(reason or code or "stop_failed").strip() or "stop_failed"
-                        notice = f"❌ {self._t('error.stopFailed', error=detail)}"
-                    await self._get_im_client(context).send_message(context, notice)
-                return handled
+                    return True
+                code = result.get("code") if isinstance(result, dict) else None
+                if code == "not_in_flight":
+                    await self._get_im_client(context).send_message(
+                        context,
+                        f"ℹ️ {self._t('command.stop.noActiveSession')}",
+                    )
+                    return False
+                reason = result.get("reason") if isinstance(result, dict) else None
+                logger.warning(
+                    "Inline Stop failed for session=%s (code=%s, reason=%s)",
+                    session_id,
+                    code,
+                    reason,
+                )
+                try:
+                    await self._get_im_client(context).send_message(
+                        context,
+                        self._t("error.stopFailed"),
+                    )
+                except Exception as send_error:
+                    logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
+                return True
             if working_path is None:
                 resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
                 working_path_getter = getattr(self.session_handler, "get_working_path", None)
@@ -2053,11 +2076,11 @@ class MessageHandler(BaseHandler):
             try:
                 await self._get_im_client(context).send_message(
                     context,
-                    f"❌ {self._t('error.stopFailed', error='stop_failed')}",
+                    self._t("error.stopFailed"),
                 )
             except Exception as send_error:
                 logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
-            return False
+            return True
 
     async def _configured_failure_reason(self, context, target, *, backend_missing=False):
         """Render the admitted route, not the raw backend key or archive label."""
