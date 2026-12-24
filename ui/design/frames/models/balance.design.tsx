@@ -2,6 +2,7 @@
 // with keys that have limits instead, and after a read that failed; and the block in a direct source's
 // own detail, with a vendor that tells no balance beside it. Every figure is made up.
 import { RelayBalance, SourceBalance } from '@/components/settings/models/Balance';
+import { modelsApi } from '@/components/settings/models/modelsApi';
 import { readyRegion } from '@/components/settings/models/regionRead';
 import type { BalanceAccount, BalanceSource, BalanceSummary, Source, UsageReport } from '@/components/settings/models/types';
 import type { BalanceRead } from '@/components/settings/models/useBalance';
@@ -90,9 +91,11 @@ const sources = [
   { id: 'src_gpt', models: models(['gpt-6.3-astra', 'gpt-6.3']) },
   { id: 'src_grok', models: models(['grok-5']) },
 ] as Source[];
-const month = async () => ({
+const month = {
   sources: [{ source_id: 'src_deepseek', api_cost_usd: 118.2, excluded_tokens: 0 }, { source_id: 'src_xai', api_cost_usd: 42.75, api_cost_lower_bound: true, excluded_tokens: 1200 }],
-}) as unknown as UsageReport;
+} as unknown as UsageReport;
+
+const readMonth = () => modelsApi.getUsageSummary('30d');
 
 const panel = 'mx-auto w-full max-w-lg rounded-xl border border-edge bg-popover p-6 shadow-elevation-3';
 const relay = (account: BalanceAccount) => () => (
@@ -102,7 +105,7 @@ const sourceBlocks = (ids: string[]) => () => (
   <div className="flex flex-col gap-6 p-6">
     {ids.map((id) => (
       <div key={id} className="mx-auto w-full max-w-[720px] overflow-hidden rounded-xl border border-edge bg-popover shadow-elevation-3">
-        <SourceBalance sourceId={id} balance={balance} readMonth={month} onOpenUsage={() => undefined} now={DESIGN_NOW} />
+        <SourceBalance sourceId={id} balance={balance} readMonth={readMonth} onOpenUsage={() => undefined} now={DESIGN_NOW} />
       </div>
     ))}
   </div>
@@ -114,18 +117,20 @@ const detail = (name: string, width: number, height: number): FrameSpec => ({
   fixtures: settingsFixtures({ ...hubApi({ agents: demoAgents }), '/api/models/balance': ok({ balance: summary }), '/api/models/usage': ok({ usage: { sources: [{ source_id: deepseek.id, api_cost_usd: 118.2, excluded_tokens: 0 }] } }) }),
   render: settingsPage('models', <SettingsModelsPage />),
 });
-const both = (name: string, title: string, height: number, render: FrameSpec['render']): FrameSpec[] => [
-  { name, title: `余额 · ${title}`, width: 720, height, status: 'shipped', fixtures: { api: baseApi }, render },
-  { name: `${name}-phone`, title: `余额 · ${title} · 手机`, width: 390, height, status: 'shipped', fixtures: { api: baseApi }, render },
+const both = (name: string, title: string, height: number, render: FrameSpec['render'], fixtures: FrameSpec['fixtures'] = { api: baseApi }): FrameSpec[] => [
+  { name, title: `余额 · ${title}`, width: 720, height, status: 'shipped', fixtures, render },
+  { name: `${name}-phone`, title: `余额 · ${title} · 手机`, width: 390, height, status: 'shipped', fixtures, render },
 ];
+
+const usageFixture = { api: { ...baseApi, '/api/models/usage': ok({ usage: month }) } };
 
 const designFrames = frames([
   ...both('relay', '中转站', 560, relay(wallet)),
   ...both('relay-limits', '密钥有限额', 640, relay(limits)),
   ...both('relay-stale', '没查到', 640, relay(stale)),
   ...both('relay-mixed', '一把密钥被拒', 640, relay(mixed)),
-  ...both('direct', '直连的供应商', 420, sourceBlocks(['src_deepseek', 'src_xai'])),
-  ...both('direct-limits', '直连的供应商只报限额', 720, sourceBlocks(['src_zhipu', 'src_openrouter'])),
+  ...both('direct', '直连的供应商', 420, sourceBlocks(['src_deepseek', 'src_xai']), usageFixture),
+  ...both('direct-limits', '直连的供应商只报限额', 720, sourceBlocks(['src_zhipu', 'src_openrouter']), usageFixture),
   detail('detail', 1280, 860),
   detail('detail-phone', 390, 844),
   detail('detail-phone-short', 375, 667),

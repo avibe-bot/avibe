@@ -593,7 +593,7 @@ describe('SettingsModelsPage surface branches', () => {
     }
   });
 
-  it('an account address waits for a quota read newer than itself', async () => {
+  it.each([['from another tab', true], ['on the open tab', false]])('an account address %s waits for a quota read newer than itself', async (_where, leaves) => {
     vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource]);
     vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([takeoverAgent]);
     vi.spyOn(modelsApi, 'getRuntimeStatus').mockResolvedValue(runtime);
@@ -621,7 +621,7 @@ describe('SettingsModelsPage surface branches', () => {
     const tab = await screen.findByRole('tab', { name: /^Subscription quota$|^订阅额度$/ });
     await waitFor(() => expect(tab.getAttribute('aria-selected')).toBe('true'));
     await waitFor(() => expect(quota).toHaveBeenCalled());
-    await userEvent.click(screen.getAllByRole('tab')[0]);
+    if (leaves) await userEvent.click(screen.getAllByRole('tab')[0]);
     let land: (summary: Awaited<ReturnType<typeof modelsApi.getQuota>>) => void = () => undefined;
     quota.mockReturnValue(new Promise((resolve) => { land = resolve; }));
     await userEvent.click(screen.getByText('to the account'));

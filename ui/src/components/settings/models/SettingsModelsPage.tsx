@@ -794,6 +794,8 @@ export const SettingsModelsPage: React.FC<{
   // Counts settled reads, so a re-read that lands with the same pending set
   // still re-arms the timer below.
   const [quotaSettled, setQuotaSettled] = React.useState(0);
+  // The navigation that last named an account: it is read for at once, also on the open tab.
+  const [quotaAskedBy, setQuotaAskedBy] = React.useState<string | null>(null);
   const [quotaReadAuthority] = React.useState(() => createLatestAsyncAuthority<RegionRead<QuotaSummary>>((incoming) => {
     if (!aliveRef.current) return;
     setQuotaRead((previous) => settleRegionRead(previous, incoming));
@@ -852,7 +854,7 @@ export const SettingsModelsPage: React.FC<{
     void readQuota(false);
     const timer = window.setInterval(() => { void readQuota(false); }, QUOTA_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [tab, readQuota, resetQuotaRereads]);
+  }, [tab, readQuota, resetQuotaRereads, quotaAskedBy]);
 
   const refreshQuotaNow = React.useCallback(async (sourceId: string | null = null) => {
     resetQuotaRereads();
@@ -1316,6 +1318,7 @@ export const SettingsModelsPage: React.FC<{
   const requestedAccountId = searchParams.get(MODEL_HUB_ACCOUNT_PARAM);
   const quotaKnown = quotaRead.kind === 'ready' || quotaRead.kind === 'unread' || (quotaRead.kind === 'degraded' && quotaRead.cause === 'read_failed');
   if (requestedTab === 'quota' && runtimeConfigurationVisible && tab !== 'quota') setTab('quota');
+  if (requestedTab === 'quota' && requestedAccountId !== null && quotaAskedBy !== location.key) setQuotaAskedBy(location.key);
   const quotaAccountRef = React.useRef<{ id: string; settled: number } | null>(null);
   React.useEffect(() => {
     if (requestedTab !== 'quota' || tab !== 'quota') return;
