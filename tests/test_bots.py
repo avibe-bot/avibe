@@ -642,9 +642,11 @@ def test_bot_sessions_are_reserved_but_members_can_chat(service):
     member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
     with create_sqlite_engine().begin() as conn:
         assert update_session(conn, bot.session_id, model="other-model")["model"] == "other-model"
-        for fields in ({"title": "x"}, {"agent_name": "vibey"}, {"visibility": "background"}, {"scope_id": None}):
+        for fields in ({"title": "x"}, {"title": "x", "speed": "fast"}, {"title": "x", "reasoning_effort": None},
+                       {"agent_name": "vibey"}, {"visibility": "background"}, {"scope_id": None}):
             with pytest.raises(ReservedSessionError):
                 update_session(conn, bot.session_id, **fields)
+        assert update_session(conn, bot.session_id, pinned=True, speed="fast")["speed"] == "fast"
         with pytest.raises(ReservedSessionError):
             archive_session(conn, bot.session_id)
         listed = {row["id"] for row in list_sessions(conn, status="all")["sessions"]}
