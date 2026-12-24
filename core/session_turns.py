@@ -6565,12 +6565,15 @@ class SessionTurnManager:
         if current is None and delivery_id:
             return self._committed_delivery_result(delivery_id)
         if joined:
+            # Use the receipt at the join, not a later read that might see a different Turn.
+            unconfirmed = (request.person_stop and delivery_id is None and early is None
+                           and current["control_receipt_outcome"] != "accepted")
             return DeliveryResult(
                 delivery_id,
                 None,
                 "queued" if delivery_id else "interrupt_waiting",
                 interrupt_target_id,
-                "joined_existing_interrupt",
+                "joined_unconfirmed_interrupt" if unconfirmed else "joined_existing_interrupt",
             )
         if should_cancel_prewrite:
             canceled = await self._cancel_prewrite_durable_turn(
@@ -15500,7 +15503,10 @@ class SessionTurnManager:
                 "reason": result.reason or "shared_turn",
             }
         if result.state in {"waiting_terminal", "interrupt_waiting"}:
-            return {"ok": True, "session_id": session_id, "status": "cancel_requested"}
+            receipt = {"ok": True, "session_id": session_id, "status": "cancel_requested"}
+            if person_stop and result.reason == "joined_unconfirmed_interrupt":
+                receipt["joined_existing_interrupt"] = True
+            return receipt
         # ``claimed``: a pre-write stop settled the Turn and started its successor.
         if result.state in {"settled", "claimed"}:
             if normalized_agent_run_id and result.reason == "prewrite_canceled":

@@ -196,6 +196,33 @@ async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(
         assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"pending_stop:{session}"))
 
 
+async def test_only_person_joining_an_unconfirmed_interrupt_gets_the_join_flag(managers):
+    manager, _, _, _, _ = managers
+    await _activate(manager)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(_):
+        entered.set()
+        await release.wait()
+        return True
+
+    signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=interrupt)
+    first = asyncio.create_task(manager.cancel("ses_fsm", person_stop=True))
+    ordinary = {"ok": True, "session_id": "ses_fsm", "status": "cancel_requested"}
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        joined = await manager.cancel("ses_fsm", person_stop=True)
+        assert await manager.cancel("ses_fsm") == ordinary
+    finally:
+        release.set()
+        initial = await first
+    assert joined == {**ordinary, "joined_existing_interrupt": True}
+    assert initial == ordinary
+    # Still waiting for the Turn to finish, but the interrupt is already accepted.
+    assert await manager.cancel("ses_fsm", person_stop=True) == ordinary
+    signal.assert_awaited_once()
+
+
 @pytest.mark.parametrize("case", ["im", "web", "cleanup", "refusal", "not_person", "completed", "refresh"])
 async def test_control_winner_and_accepted_native_successor(managers, case):
     manager, restarted, db, _, starts = managers
