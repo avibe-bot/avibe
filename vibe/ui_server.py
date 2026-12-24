@@ -6033,7 +6033,6 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
-_REVISE_LATEST_SETTING = "/api/settings/experimental/revise-latest"
 _TOPIC_LIST_SETTING = "/api/settings/experimental/topic-list"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
@@ -6216,7 +6215,7 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING, _TOPIC_LIST_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _TOPIC_LIST_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
 
@@ -6243,38 +6242,6 @@ async def topic_list_setting_route(starlette_request: FastAPIRequest):
             return jsonify({"code": "unavailable"}), 503
         broker.publish("experiments.changed", {"topic_list": result["enabled"]})
         return jsonify(result)
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.get(_REVISE_LATEST_SETTING, include_in_schema=False)
-@app.put(_REVISE_LATEST_SETTING, include_in_schema=False)
-async def revise_latest_setting(starlette_request: FastAPIRequest):
-    async def handler():
-        from core.handlers.request_preview import preview_caller
-        from storage import message_revisions
-        from vibe import internal_client
-        from vibe.sse_broker import broker
-
-        authority = getattr(g, 'authorization_context', None)
-        if not authority or not authority.is_instance_owner:
-            return jsonify({'ok': False, 'code': 'not_owner'}), 403
-        try:
-            if request.method == 'GET':
-                value = await _session_db(lambda: _projects_engine().connect(), message_revisions.enabled)
-                return jsonify({'enabled': value})
-            result = await internal_client.revise_latest_settings({
-                'authority': preview_caller(authority), 'settings': request.json,
-            })
-        except Exception as exc:
-            logger.warning('Revise-latest setting unavailable: %s', type(exc).__name__)
-            if request.method == 'PUT':
-                broker.publish('experiments.changed', {})
-            return jsonify({'ok': False, 'code': 'unavailable'}), 503
-        status = 200 if 'enabled' in result else {'invalid_payload': 400, 'not_owner': 403}.get(result.get('code'), 503)
-        if status in (200, 503):
-            broker.publish('experiments.changed', {})
-        return jsonify(result), status
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -11425,7 +11392,7 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
-    from storage import message_revisions, topic_list_setting
+    from storage import topic_list_setting
     from vibe import mailboxes
     from vibe.authorization import InstanceAuthorizationError
 
@@ -11441,9 +11408,8 @@ def _session_experiments(context) -> dict[str, bool]:
             flags['letters'] = True
     try:
         with _projects_engine().connect() as conn:
-            if context.has_role('member'):
-                flags['revise_latest'] = message_revisions.enabled(conn)
             if topic_list_setting.enabled(conn):
+                flags['revise_latest'] = context.has_role('member')
                 flags['topic_list'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.

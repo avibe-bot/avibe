@@ -102,6 +102,32 @@ async def test_owner_reservation_beats_new_edit_but_not_replay(live, queue):
                                     (queue[0],)).one() == ('pending', 2)
 
 
+async def test_controller_follows_topic_switch_written_by_another_engine(bot):
+    from storage.db import create_sqlite_engine
+
+    engine = get_cached_sqlite_engine()
+    ui = create_sqlite_engine()
+    try:
+        assert ui is not engine
+        await persist_agent_message_async(bot, 'result', 'while off', final_reply=True)
+        _put(ui, True)
+        row = await persist_agent_message_async(bot, 'result', 'original', final_reply=True)
+        ref = row['id'] + '@1'
+        assert _head(engine)['message_id'] == row['id']
+        turn = _start(engine, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+        on = await _start_facts(engine, turn)
+        assert on.room_ref == ref
+        _put(ui, False)
+        off = await _start_facts(engine, turn)
+        assert off.room_ref is None and ref not in off.render('wake', None)
+        await persist_agent_message_async(bot, 'result', 'while off again', final_reply=True)
+        _put(ui, True)
+        assert (await _start_facts(engine, turn)).room_ref is None
+        assert _call(engine, ref, 'too late')['code'] == 'superseded'
+    finally:
+        ui.dispose()
+
+
 @pytest.mark.parametrize('case', ['idle', 'other', 'missing', 'im', 'nested', 'off', 'generation', 'later'])
 async def test_command_revalidates_caller_route_and_live_head(live, bot, case):
     engine, mid = live
@@ -165,7 +191,7 @@ async def test_only_current_stored_harness_delivery_can_offer_and_probes_are_bou
     with monkeypatch.context() as patch:
         def lost(*args):
             raise RuntimeError('optional read')
-        patch.setattr(message_revisions, '_settings', lost)
+        patch.setattr(message_revisions, 'writer_generation', lost)
         assert (await manager._steer_input_metadata(claimed)).room_ref is None
     assert _call(engine, f'{mid}@2')['withdrawn']
     assert (await manager._steer_input_metadata(claimed)).room_ref is None

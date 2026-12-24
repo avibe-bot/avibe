@@ -2,58 +2,17 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
 import json
 import logging
-import uuid
-from weakref import WeakSet
 
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session_id, visible_bot_session_agent_id
 from storage.context_boundary import latest
 
-_KEY = 'experimental.revise-latest'
-# Only controller receipt writers use this cache. The only PUT runs in the same
-# process and invalidates it under the same writer lock, before commit. Readers
-# in other processes never rely on it. A stale positive could authorize a write.
-_disabled: WeakSet[Engine] = WeakSet()
+from storage import topic_list_setting
 
-
-def _settings(conn: Connection) -> dict:
-    return _decode(conn.exec_driver_sql('SELECT value_json FROM state_meta WHERE key=?', (_KEY,)).scalar())
-
-
-def _decode(raw: str | None) -> dict:
-    try:
-        data = json.loads(raw) if raw is not None else {}
-        if isinstance(data, dict) and type(data.get('enabled', False)) is bool:
-            return data
-    except (TypeError, ValueError, RecursionError):
-        data = None
-    logging.getLogger(__name__).warning('Invalid revise-latest setting; disabled')
-    return {**data, 'enabled': False} if isinstance(data, dict) else {}
-
-
-def enabled(conn: Connection) -> bool:
-    return _settings(conn).get('enabled') is True
-
-
-def update_settings(conn: Connection, patch: dict) -> dict:
-    if not isinstance(patch, dict) or set(patch) != {'enabled'} or type(patch['enabled']) is not bool:
-        raise ValueError('invalid_payload')
-    data = _settings(conn)
-    if patch['enabled'] and not data.get('enabled'):
-        # A newer message or a reply may have landed while disabled.
-        data['generation'] = uuid.uuid4().hex
-    data.update(patch)
-    conn.exec_driver_sql(
-        'INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) '
-        'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at',
-        (_KEY, json.dumps(data), datetime.now(timezone.utc).isoformat()),
-    )
-    _disabled.clear()
-    return patch
+enabled = topic_list_setting.enabled
 
 
 def setting_column():
@@ -61,27 +20,21 @@ def setting_column():
     from sqlalchemy import select
     from storage.models import state_meta
 
-    return select(state_meta.c.value_json).where(state_meta.c.key == _KEY).scalar_subquery().label('_revision_setting')
+    return select(state_meta.c.value_json).where(state_meta.c.key == topic_list_setting.KEY).scalar_subquery().label('_revision_setting')
 
 
 def web_generation(raw: str | None) -> str | None:
-    data = _decode(raw)
-    return _generation(data) if data.get('enabled') else None
+    return _generation(topic_list_setting.decode(raw))
 
 
 def _generation(data: dict) -> str | None:
     generation = data.get('generation', 'initial')
-    return generation if isinstance(generation, str) and generation else None
+    return generation if data.get('enabled') is True and isinstance(generation, str) and generation else None
 
 
 def writer_generation(conn: Connection) -> str | None:
-    if conn.engine in _disabled:
-        return None
-    data = _settings(conn)
-    if not data.get('enabled'):
-        _disabled.add(conn.engine)
-        return None
-    return _generation(data)
+    # UI writes the setting, controller records the receipt. Never cache a negative across writers.
+    return _generation(topic_list_setting.settings(conn))
 
 
 def revision_author(conn: Connection, sid: str) -> str | None:
@@ -129,7 +82,7 @@ def guard_replay(conn: Connection, sid: str) -> bool:
 
     On a lookup fault keep the conservative duplicate check, not edit authority.
     """
-    if not is_bot_session_id(sid) or conn.engine in _disabled:
+    if not is_bot_session_id(sid):
         return False
     with optional(conn):
         return bool(writer_generation(conn) and revision_author(conn, sid))
@@ -138,7 +91,7 @@ def guard_replay(conn: Connection, sid: str) -> bool:
 
 def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
     """Forget edit authority, not history. Lifecycle cuts survive a disabled switch."""
-    if not is_bot_session_id(sid) or (notice and conn.engine in _disabled):
+    if not is_bot_session_id(sid):
         return
     with optional(conn, invalidate=sid):
         if not notice or writer_generation(conn):
@@ -282,12 +235,11 @@ def pending(conn: Connection, row: dict) -> None:
     if (row['platform'] != 'avibe' or row['scope_id'] is not None or row['author'] != 'agent'
             or row['source'] != 'agent' or row['type'] not in ('result', 'error') or not is_bot_session_id(sid)):
         return
-    if conn.engine not in _disabled:
-        with optional(conn, invalidate=sid):
-            generation = writer_generation(conn)
-            if generation and (author := revision_author(conn, sid)):
-                cut = latest(conn, [(sid, None)])
-                _replace(conn, sid, row['id'], author, generation, cut.event_id if cut else None, 'pending')
+    with optional(conn, invalidate=sid):
+        generation = writer_generation(conn)
+        if generation and (author := revision_author(conn, sid)):
+            cut = latest(conn, [(sid, None)])
+            _replace(conn, sid, row['id'], author, generation, cut.event_id if cut else None, 'pending')
 
 
 def _has_envelope(conn: Connection, row: dict) -> bool:
@@ -315,7 +267,7 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
 
 def receipt(conn: Connection, row: dict, **facts) -> dict | None:
     sid = row['session_id']
-    if is_bot_session_id(sid) and conn.engine not in _disabled:
+    if is_bot_session_id(sid):
         with optional(conn, invalidate=sid):
             return _receipt(conn, row, **facts)
     return None
@@ -413,11 +365,10 @@ def visible_revision(row, author, cut, *, pending=False):
 
 def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
     """Execution-only hint; never cache a positive read or authorize from it."""
-    if not turn_id or not is_bot_session_id(sid) or conn.engine in _disabled:
+    if not turn_id or not is_bot_session_id(sid):
         return None
     try:
-        data = _settings(conn)
-        generation = _generation(data) if data.get('enabled') else None
+        generation = writer_generation(conn)
         if not generation or not (author := revision_author(conn, sid)):
             return None
         cut = latest(conn, [(sid, None)])

@@ -484,7 +484,7 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
     with engine.begin() as conn:
         # Fixture: simulate a fresh eligible receipt in the new generation.
         conn.exec_driver_sql('''UPDATE message_revision_heads SET generation=(SELECT json_extract(value_json,'$.generation')
-            FROM state_meta WHERE key='experimental.revise-latest') WHERE session_id=?''', (SID,))
+            FROM state_meta WHERE key='experimental.topic-list') WHERE session_id=?''', (SID,))
     assert (await asyncio.to_thread(_post, mid, key='late')).status_code == 202
     prepared, _ = await _input(engine, queue)
     fact, = prepared.replies
