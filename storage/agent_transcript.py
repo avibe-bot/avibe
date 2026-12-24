@@ -523,7 +523,7 @@ class SQLiteTranscriptStore:
             # commit a visible (even briefly unread) copy in the shared chat.
             private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
             kind = 'assistant' if private else resolved_type
-            if private and kind != resolved_type:
+            if private and superseded and kind != resolved_type:
                 row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
             row = messages_service.append(
                 conn,

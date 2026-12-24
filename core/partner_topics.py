@@ -217,12 +217,12 @@ def retire(conn, row):
 
 
 def _said(conn, turn):
-    """The last answer written before anything of the shared chat joined: the Turn's end speaks to that chat."""
+    """Answers finished before the end, oldest first. A steer turned each from the Turn's last word into an earlier one."""
     m = messages.c
     return conn.execute(select(m.content_text, m.context_seq).where(
         m.session_id == turn['session_id'], m.id.like(deliveries.TOPIC_INPUT + '%'),
         literal_column(MESSAGE_TURN_ID_SQL) == turn['id'],
-        func.json_extract(m.metadata_json, '$.topic_answer') == 1).order_by(m.context_seq.desc()).limit(1)).first()
+        func.json_extract(m.metadata_json, '$.topic_answer') == 1).order_by(m.context_seq)).all()
 
 
 def _heard(conn, did):
@@ -247,10 +247,11 @@ def settle(conn, turn, rows):
             if inputs.difference(json.loads(pending or '{}')):
                 silent = False
                 break
-    said = None if deliveries.topic_only(conn, turn['id']) else _said(conn, turn)
+    said = _said(conn, turn)
     for sid, inputs in rooms.items():
-        if said and (heard := {did for did in inputs if (_heard(conn, did) or said.context_seq) < said.context_seq}):
-            _defer(conn, _answer(conn, sid, turn['session_id'], heard, said.content_text))
+        for earlier in said:
+            heard = {did for did in inputs if (_heard(conn, did) or earlier.context_seq) < earlier.context_seq}
+            _defer(conn, _answer(conn, sid, turn['session_id'], heard, earlier.content_text))
             inputs = inputs - heard
         _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
                              buttons=facts.get('topic_buttons')))
