@@ -43,6 +43,8 @@ from _github_wait_common import (  # noqa: E402
     list_paginated_with_count,
     max_id,
     min_interval_for_unauthenticated,
+    POLL_WAIT_ENV,
+    POLL_WAIT_PREFIX,
     REQUEST_TIMEOUT_SECONDS,
     RETRY_EXIT_CODE,
     retry_initial_request,
@@ -2753,6 +2755,35 @@ def main() -> int:
     watch_id = _managed_watch_id()
     delivery_stamp = _last_delivery()
     two_phase = watch_id is not None
+    http_cache_path = Path(f"{args.state_file}.http-cache.json.gz") if args.state_file else None
+    has_explicit_since = (
+        (
+            args.pr is not None
+            and any(
+                value is not None
+                for value in (
+                    args.since_review_id,
+                    args.since_review_comment_id,
+                    args.since_issue_comment_id,
+                    args.since_reaction_id,
+                    args.since_pr_status,
+                )
+            )
+        )
+        or (args.pr is None and args.since_pr_id is not None)
+    )
+    # Release worker+waiter memory between polls when running under a supervisor
+    # that supports poll-wait delays, with durable on-disk cursors and no finite
+    # in-process timeout or one-off catch-up/replay flags.
+    stateless_poll = (
+        two_phase
+        and args.state_file is not None
+        and args.timeout == 0
+        and not args.catch_up
+        and not args.seed_state
+        and not has_explicit_since
+        and os.getenv(POLL_WAIT_ENV) == "1"
+    )
 
     can_retire = (
         two_phase and args.coalesce_success and args.actionable_only
@@ -2793,7 +2824,10 @@ def main() -> int:
             file=sys.stderr,
         )
         _deliver(replay_output)
-        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        code = finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        if code == 65:
+            ResponseCache.remove_file(http_cache_path)
+        return code
     token = get_token()
     if token is None and not args.allow_unauthenticated:
         print(
@@ -2809,6 +2843,16 @@ def main() -> int:
     start = time.monotonic()
     quota_deadline = start + args.timeout if args.timeout > 0 else float("inf")
     token_fingerprint = _token_fingerprint(token)
+    if stateless_poll:
+        cache.load_file(http_cache_path, owner=watch_id, token_fingerprint=token_fingerprint)
+
+    def _finish_http_cache(exit_code: int) -> None:
+        if not stateless_poll:
+            return
+        if exit_code == 65:
+            ResponseCache.remove_file(http_cache_path)
+        else:
+            cache.save_file(http_cache_path, owner=watch_id, token_fingerprint=token_fingerprint)
     viewer_login = None
     if args.pr is not None and not args.include_self_comments:
         # The stored login spares a /user request on every cycle of a forever watch,
@@ -2946,7 +2990,9 @@ def main() -> int:
     )
     if replay_output is not None:
         _deliver(replay_output)
-        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        code = finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        _finish_http_cache(code)
+        return code
 
     resume_cursors = {key: _saved_int(saved, key) for key in STATE_CURSOR_KEYS}
     resumed = not args.catch_up and all(value is not None for value in resume_cursors.values())
@@ -3719,7 +3765,13 @@ def main() -> int:
                 print(f"Seeded GitHub PR baseline in {args.state_file}", file=sys.stderr)
                 return 0
             if done := finish(pr_status):
+                _finish_http_cache(done)
                 return done
+            if stateless_poll:
+                _finish_http_cache(RETRY_EXIT_CODE)
+                print(cache.summary(), file=sys.stderr)
+                print(f"{POLL_WAIT_PREFIX}{effective_interval:.3f}", file=sys.stderr)
+                return RETRY_EXIT_CODE
         else:
             _write_cursor_output(
                 args.cursor_output,
@@ -3730,7 +3782,9 @@ def main() -> int:
                 pr_status=pr_status,
             )
             _report_pr(initial_output, pre_event_fields)
-            return finish(pr_status, reported=True)
+            code = finish(pr_status, reported=True)
+            _finish_http_cache(code)
+            return code
     else:
         pr_cursor = since_pr_id if since_pr_id is not None else (0 if args.catch_up else max_id(state["pull_requests"]))
         print(
@@ -3783,9 +3837,15 @@ def main() -> int:
             if args.seed_state:
                 print(f"Seeded GitHub repository PR baseline in {args.state_file}", file=sys.stderr)
                 return 0
+            if stateless_poll:
+                _finish_http_cache(RETRY_EXIT_CODE)
+                print(cache.summary(), file=sys.stderr)
+                print(f"{POLL_WAIT_PREFIX}{effective_interval:.3f}", file=sys.stderr)
+                return RETRY_EXIT_CODE
         else:
             _write_new_pr_cursor_output(args.cursor_output, pr_cursor=pr_cursor)
             _report_new_pr(initial_output, pre_event_pr_cursor)
+            _finish_http_cache(0)
             return 0
 
     while True:

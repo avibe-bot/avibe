@@ -1,0 +1,513 @@
+"""End-to-end contracts for stateless PR polling (wait_pr.py + ManagedWatchService).
+
+Proves:
+1. Pre-existing Watches created before the upgrade (legacy command, pre-update
+   state file, no HTTP cache file) automatically transition to stateless polling
+   on restart without being recreated.
+2. Between polls, both the watch_worker supervisor and the wait_pr.py process
+   exit cleanly while the Watch stays healthy/waiting (`process_alive=True`,
+   `_active_pids` empty, no `watch_waiter_missing` anomaly).
+3. Cross-cycle ETag revalidation preserves 304 Not Modified (`0` downloads on
+   quiet polls) while delivering every event exactly once across restarts and
+   replaying staged undelivered reports without loss.
+4. Terminal PR merge/close retirement (`exit 65` + `avibe-watch: done`) cleans
+   up the sibling `.http-cache.json.gz`.
+5. Standalone runs, finite `--timeout`, `--catch-up`, explicit `--since-*`, and
+   `--seed-state` keep existing behavior; `--new-prs` supports stateless polling.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import json
+import os
+import sys
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from core.scheduled_tasks import TaskExecutionStore
+from core.services.harness_status import build_harness_status
+from core.watch_protocol import DONE_EXIT_CODE, POLL_WAIT_ENV, POLL_WAIT_PREFIX
+from core.watches import ManagedWatchService, ManagedWatchStore, WatchRuntimeStateStore
+import core.watches as watches_module
+from storage.background import SQLiteBackgroundTaskStore
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WAIT_PR_SCRIPT = REPO_ROOT / "skills" / "background-watch-hook" / "scripts" / "wait_pr.py"
+
+
+def _load_wait_pr():
+    spec = importlib.util.spec_from_file_location("wait_pr_stateless_test", WAIT_PR_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    with patch("sys.dont_write_bytecode", True):
+        spec.loader.exec_module(module)
+    return module
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload, *, etag: str | None = None) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+        self.headers = {"ETag": etag} if etag else {}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc_info) -> bool:
+        return False
+
+
+class _FakeGitHubPRServer:
+    """In-memory GitHub REST+GraphQL server with real ETag/304 behavior."""
+
+    def __init__(self) -> None:
+        self.version = 1
+        self.pr_state = "open"
+        self.merged_at: str | None = None
+        self.head_sha = "a" * 40
+        self.issue_comments: list[dict] = []
+        self.pull_requests: list[dict] = [
+            {
+                "id": 100,
+                "number": 10,
+                "state": "open",
+                "title": "Existing PR",
+                "user": {"login": "alice"},
+                "html_url": "https://github.com/avibe-bot/avibe/pull/10",
+                "created_at": "2026-12-24T00:00:00Z",
+            }
+        ]
+        self.rest_200 = 0
+        self.rest_304 = 0
+        self.graphql_calls = 0
+
+    def bump_comment(self, comment_id: int, body: str) -> None:
+        self.issue_comments.append(
+            {
+                "id": comment_id,
+                "body": body,
+                "user": {"login": "reviewer"},
+                "html_url": f"https://github.com/avibe-bot/avibe/pull/77#issuecomment-{comment_id}",
+                "created_at": "2026-12-25T01:00:00Z",
+                "updated_at": "2026-12-25T01:00:00Z",
+            }
+        )
+        self.version += 1
+
+    def merge_pr(self) -> None:
+        self.pr_state = "closed"
+        self.merged_at = "2026-12-25T02:00:00Z"
+        self.version += 1
+
+    def add_repo_pr(self, pr_id: int, number: int, title: str) -> None:
+        self.pull_requests.insert(
+            0,
+            {
+                "id": pr_id,
+                "number": number,
+                "state": "open",
+                "title": title,
+                "user": {"login": "bob"},
+                "html_url": f"https://github.com/avibe-bot/avibe/pull/{number}",
+                "created_at": "2026-12-25T01:30:00Z",
+            },
+        )
+        self.version += 1
+
+    def urlopen(self, request, timeout=None):
+        url = request.full_url
+        if url == "https://api.github.com/graphql":
+            self.graphql_calls += 1
+            return _FakeHTTPResponse(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviewThreads": {
+                                    "nodes": [],
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                },
+                                "timelineItems": {
+                                    "nodes": [],
+                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                },
+                            }
+                        }
+                    }
+                }
+            )
+        if url == "https://api.github.com/user":
+            self.rest_200 += 1
+            return _FakeHTTPResponse({"login": "me"})
+
+        if "/actions/workflows" in url:
+            payload = {"workflows": [{"id": 101, "name": "lint", "state": "active"}]}
+            tag = 'W/"workflows-v1"'
+        elif "/actions/runs" in url:
+            payload = {"workflow_runs": []}
+            tag = f'W/"runs-{self.head_sha}"'
+        elif "/pulls/77/reviews" in url:
+            payload, tag = [], f'W/"reviews-v1"'
+        elif "/pulls/77/comments" in url:
+            payload, tag = [], f'W/"rcomments-v1"'
+        elif "/issues/77/comments" in url:
+            payload, tag = list(self.issue_comments), f'W/"icomments-{len(self.issue_comments)}"'
+        elif "/issues/77/reactions" in url:
+            payload, tag = [], f'W/"reactions-v1"'
+        elif "/pulls/77" in url:
+            payload = {
+                "number": 77,
+                "state": self.pr_state,
+                "draft": False,
+                "merged_at": self.merged_at,
+                "head": {"sha": self.head_sha},
+                "html_url": "https://github.com/avibe-bot/avibe/pull/77",
+            }
+            tag = f'W/"pr-{self.pr_state}-{self.merged_at}"'
+        elif "/pulls?state=all" in url:
+            payload, tag = list(self.pull_requests), f'W/"repo-prs-{len(self.pull_requests)}"'
+        else:
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        if request.get_header("If-none-match") == tag:
+            self.rest_304 += 1
+            raise urllib.error.HTTPError(url, 304, "Not Modified", hdrs=None, fp=None)
+        self.rest_200 += 1
+        return _FakeHTTPResponse(payload, etag=tag)
+
+
+def _run_wait_pr(module, server: _FakeGitHubPRServer, argv: list[str], env: dict[str, str]):
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with (
+        patch.dict(os.environ, env, clear=False),
+        patch.object(sys, "argv", ["wait_pr.py", *argv]),
+        patch.object(module.urllib.request, "urlopen", side_effect=server.urlopen),
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        code = module.run_cli()
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def test_old_watch_lifecycle_stateless_poll_304_replay_and_retire(tmp_path: Path) -> None:
+    """An existing seeded PR state file transitions seamlessly to stateless polling."""
+    module = _load_wait_pr()
+    server = _FakeGitHubPRServer()
+    state_file = tmp_path / "pr-77.json"
+    cache_file = Path(f"{state_file}.http-cache.json.gz")
+    common_args = [
+        "--repo", "avibe-bot/avibe",
+        "--pr", "77",
+        "--workflow", "lint",
+        "--coalesce-success",
+        "--actionable-only",
+        "--state-file", str(state_file),
+        "--interval", "90",
+        "--timeout", "0",
+    ]
+
+    # Pre-upgrade seed: manual run without AVIBE_WATCH_POLL_WAIT; no http cache yet.
+    seed_env = {
+        "GH_TOKEN": "test-token",
+        "AVIBE_WATCH_ID": "",
+        "AVIBE_WATCH_LAST_DELIVERY": "",
+        "AVIBE_WATCH_DONE_EXIT_CODE": "",
+        POLL_WAIT_ENV: "",
+    }
+    code, out, err = _run_wait_pr(module, server, [*common_args, "--seed-state"], seed_env)
+    assert code == 0, err
+    assert out == ""
+    assert state_file.exists()
+    assert not cache_file.exists()
+
+    # Upgraded supervisor starts the pre-existing watch without recreating it.
+    managed_env = {
+        "GH_TOKEN": "test-token",
+        "AVIBE_WATCH_ID": "wlegacy12345",
+        "AVIBE_WATCH_LAST_DELIVERY": "",
+        "AVIBE_WATCH_DONE_EXIT_CODE": str(DONE_EXIT_CODE),
+        POLL_WAIT_ENV: "1",
+    }
+
+    # Cycle 1: quiet poll -> writes .http-cache.json.gz and exits 75 with poll-wait 90.000.
+    # Combined PR+CI calls: /pulls/77 (2x, second already 304 in-cycle), reviews, comments,
+    # issue comments, reactions, workflows, runs = 7 unique URLs downloaded + 1 in-cycle 304.
+    server.rest_200 = server.rest_304 = 0
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 75, err
+    assert out == ""
+    assert f"{POLL_WAIT_PREFIX}90.000" in err.splitlines()
+    assert cache_file.exists()
+    assert server.rest_200 == 7 and server.rest_304 == 1
+
+    # Cycle 2: quiet poll -> loads .http-cache.json.gz and revalidates all 8 REST requests as 304.
+    server.rest_200 = server.rest_304 = 0
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 75, err
+    assert out == ""
+    assert f"{POLL_WAIT_PREFIX}90.000" in err.splitlines()
+    assert server.rest_200 == 0 and server.rest_304 == 8
+    assert "8 revalidated as 304" in err
+
+    # Cycle 3: new comment arrives -> reports once, stages cursors, exits 0.
+    server.bump_comment(501, "Please add a test")
+    server.rest_200 = server.rest_304 = 0
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 0, err
+    assert "Please add a test" in out
+    assert server.rest_200 == 1 and server.rest_304 == 7
+
+    # Simulated crash/restart BEFORE supervisor acknowledged delivery (same LAST_DELIVERY=""):
+    # replays exact staged report without hitting GitHub at all.
+    server.rest_200 = server.rest_304 = server.graphql_calls = 0
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 0, err
+    assert "Please add a test" in out
+    assert (server.rest_200, server.rest_304, server.graphql_calls) == (0, 0, 0)
+
+    # Delivery acknowledged (AVIBE_WATCH_LAST_DELIVERY="1"): promotes staged cursors,
+    # revalidates with 304, does NOT double-report, returns poll-wait 90.000.
+    acked_env = {**managed_env, "AVIBE_WATCH_LAST_DELIVERY": "1"}
+    server.rest_200 = server.rest_304 = 0
+    code, out, err = _run_wait_pr(module, server, common_args, acked_env)
+    assert code == 75, err
+    assert out == ""
+    assert f"{POLL_WAIT_PREFIX}90.000" in err.splitlines()
+    assert server.rest_200 == 0 and server.rest_304 == 8
+
+    # PR merges: reports once, retires with exit 65 + done marker, and deletes cache file.
+    server.merge_pr()
+    code, out, err = _run_wait_pr(module, server, common_args, acked_env)
+    assert code == DONE_EXIT_CODE, err
+    assert "pr_status #77 open -> merged" in out
+    assert "avibe-watch: done" in err.splitlines()
+    assert not cache_file.exists()
+
+
+def test_new_prs_stateless_poll_revalidates_and_reports(tmp_path: Path) -> None:
+    module = _load_wait_pr()
+    server = _FakeGitHubPRServer()
+    state_file = tmp_path / "repo-prs.json"
+    cache_file = Path(f"{state_file}.http-cache.json.gz")
+    common_args = [
+        "--repo", "avibe-bot/avibe",
+        "--new-prs",
+        "--state-file", str(state_file),
+        "--interval", "120",
+        "--timeout", "0",
+    ]
+    seed_env = {"GH_TOKEN": "test-token", "AVIBE_WATCH_ID": "", POLL_WAIT_ENV: ""}
+    code, _, err = _run_wait_pr(module, server, [*common_args, "--seed-state"], seed_env)
+    assert code == 0, err
+
+    managed_env = {
+        "GH_TOKEN": "test-token",
+        "AVIBE_WATCH_ID": "wrepo1234567",
+        "AVIBE_WATCH_LAST_DELIVERY": "",
+        POLL_WAIT_ENV: "1",
+    }
+    server.rest_200 = server.rest_304 = 0
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 75 and out == ""
+    assert f"{POLL_WAIT_PREFIX}120.000" in err.splitlines()
+    assert cache_file.exists()
+    assert (server.rest_200, server.rest_304) == (1, 0)
+
+    server.rest_200 = server.rest_304 = 0
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 75 and out == ""
+    assert (server.rest_200, server.rest_304) == (0, 1)
+
+    server.add_repo_pr(101, 11, "New feature")
+    code, out, err = _run_wait_pr(module, server, common_args, managed_env)
+    assert code == 0 and "pull_request #11" in out
+
+
+def test_stateless_poll_stays_off_for_standalone_or_finite_timeout(tmp_path: Path) -> None:
+    module = _load_wait_pr()
+    server = _FakeGitHubPRServer()
+    state_file = tmp_path / "pr-77-finite.json"
+    seed_env = {"GH_TOKEN": "test-token", "AVIBE_WATCH_ID": "", POLL_WAIT_ENV: ""}
+    code, _, err = _run_wait_pr(
+        module,
+        server,
+        ["--repo", "avibe-bot/avibe", "--pr", "77", "--state-file", str(state_file), "--seed-state"],
+        seed_env,
+    )
+    assert code == 0, err
+
+    # With finite --timeout > 0, wait_pr.py must keep its in-process timeout contract (exit 124),
+    # never returning poll-wait 75 early.
+    managed_env = {
+        "GH_TOKEN": "test-token",
+        "AVIBE_WATCH_ID": "wfinite12345",
+        "AVIBE_WATCH_LAST_DELIVERY": "",
+        POLL_WAIT_ENV: "1",
+    }
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += max(seconds, 10.0)
+
+    with (
+        patch.object(module.time, "monotonic", side_effect=fake_monotonic),
+        patch.object(module.time, "sleep", side_effect=fake_sleep),
+    ):
+        code, out, err = _run_wait_pr(
+            module,
+            server,
+            [
+                "--repo", "avibe-bot/avibe",
+                "--pr", "77",
+                "--state-file", str(state_file),
+                "--interval", "30",
+                "--timeout", "10",
+            ],
+            managed_env,
+        )
+    assert code == 124, err
+    assert out == ""
+    assert POLL_WAIT_PREFIX not in err
+
+
+@pytest.mark.asyncio
+async def test_preexisting_watch_row_runs_stateless_under_real_supervisor_with_zero_idle_pids(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Real ManagedWatchService + watch_worker subprocess upgrade proof.
+
+    Simulates an existing SQLite Watch row created before the upgrade (unchanged
+    command, no special metadata), verifies it receives AVIBE_WATCH_POLL_WAIT=1,
+    releases all child worker/waiter processes while sleeping between polls,
+    stays healthy (`process_alive=True`, zero `watch_waiter_missing` anomalies),
+    and delivers cleanly when an event appears on a subsequent cycle.
+    """
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(watches_module, "POLL_WAIT_MIN_SECONDS", 0.05)
+
+    marker_file = tmp_path / "cycles.jsonl"
+    event_trigger = tmp_path / "emit_event"
+    waiter_script = tmp_path / "fake_pr_waiter.py"
+    waiter_script.write_text(
+        "\n".join(
+            [
+                "import json, os, pathlib, sys",
+                f"log = pathlib.Path({str(marker_file)!r})",
+                f"trigger = pathlib.Path({str(event_trigger)!r})",
+                "entry = {",
+                "    'poll_wait_env': os.getenv('AVIBE_WATCH_POLL_WAIT'),",
+                "    'watch_id': os.getenv('AVIBE_WATCH_ID'),",
+                "    'last_delivery': os.getenv('AVIBE_WATCH_LAST_DELIVERY'),",
+                "    'pid': os.getpid(),",
+                "}",
+                "with log.open('a', encoding='utf-8') as fp:",
+                "    fp.write(json.dumps(entry) + '\\n')",
+                "if trigger.exists():",
+                "    print('GitHub PR activity detected: new review')",
+                "    sys.exit(0)",
+                "if os.getenv('AVIBE_WATCH_POLL_WAIT') == '1':",
+                "    print('avibe-watch: poll-wait 0.25', file=sys.stderr)",
+                "    sys.exit(75)",
+                "sys.exit(1)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    store = ManagedWatchStore()
+    request_store = TaskExecutionStore()
+    runtime_store = WatchRuntimeStateStore()
+    watch = store.add_watch(
+        name="Pre-upgrade PR Watch",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "-S", "-B", str(waiter_script)],
+        shell_command=None,
+        prefix="PR event",
+        cwd=str(tmp_path),
+        mode="forever",
+        timeout_seconds=0,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=30,
+        post_to=None,
+        deliver_key=None,
+    )
+
+    service = ManagedWatchService(
+        controller=SimpleNamespace(config=SimpleNamespace(language="en")),
+        store=store,
+        request_store=request_store,
+        runtime_store=runtime_store,
+    )
+    service._requires_service_lease = False
+    service._running = True
+    service._recovery_pending = False
+
+    task = asyncio.create_task(service._run_watch(watch.id))
+    service._active_tasks[watch.id] = task
+    try:
+        # Wait until cycle 1 completes and enters the 0.25s asyncio poll-wait sleep.
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while asyncio.get_running_loop().time() < deadline:
+            if marker_file.exists() and not service._active_pids.get(watch.id):
+                rows = [json.loads(line) for line in marker_file.read_text(encoding="utf-8").splitlines() if line]
+                if len(rows) >= 1 and store.get_watch(watch.id).last_exit_code == 75:
+                    break
+            await asyncio.sleep(0.02)
+
+        rows = [json.loads(line) for line in marker_file.read_text(encoding="utf-8").splitlines() if line]
+        assert len(rows) >= 1
+        assert rows[0]["poll_wait_env"] == "1"
+        assert rows[0]["watch_id"] == watch.id
+        # Between polls: ZERO worker/waiter PIDs held in memory!
+        assert watch.id not in service._active_pids
+        # Runtime projection and Harness status still show healthy & process_alive=True!
+        service._write_runtime_state()
+        sqlite = SQLiteBackgroundTaskStore()
+        try:
+            projected = sqlite.get_watch(watch.id)
+        finally:
+            sqlite.close()
+        assert projected is not None
+        assert projected["lifecycle_state"] == "waiting"
+        assert projected["health"] == "healthy"
+        assert projected["process_alive"] is True
+        status = build_harness_status(
+            runs=[],
+            watches=[projected],
+            tasks=[],
+            runtime_snapshot={"available": True, "ownership_available": True, "owned_run_ids": [], "agents": []},
+        )
+        assert status["anomalies"] == []
+
+        # Trigger an event and confirm the next stateless cycle delivers it cleanly.
+        event_trigger.write_text("go", encoding="utf-8")
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while asyncio.get_running_loop().time() < deadline:
+            pending = request_store.list_pending()
+            if pending:
+                break
+            await asyncio.sleep(0.02)
+        pending = request_store.list_pending()
+        assert len(pending) == 1
+        assert "GitHub PR activity detected: new review" in pending[0].prompt
+    finally:
+        service._running = False
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

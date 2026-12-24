@@ -6376,3 +6376,161 @@ def test_a_rearm_between_reload_and_write_is_refused_by_the_update_itself(tmp_pa
     assert not [run for run in request_store.list_pending() if "has been retrying" in run.prompt]
     other.maybe_reload()
     assert other.get_watch(watch.id).metadata.get(LIFETIME_STARTED_AT_METADATA_KEY) != token
+
+
+def test_cycle_env_exposes_poll_wait_only_when_retry_75_is_enabled(tmp_path: Path) -> None:
+    from core.watch_protocol import POLL_WAIT_ENV, WATCH_CYCLE_ENV_NAMES
+
+    assert POLL_WAIT_ENV in WATCH_CYCLE_ENV_NAMES
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    with_75 = store.add_watch(
+        name="default retry", session_key="slack::channel::C123", command=[sys.executable, "wait.py"],
+        shell_command=None, prefix=None, cwd=None, mode="forever", timeout_seconds=0, lifetime_timeout_seconds=0,
+        retry_exit_codes=[75], retry_delay_seconds=30, post_to=None, deliver_key=None,
+    )
+    without_75 = store.add_watch(
+        name="custom retry", session_key="slack::channel::C123", command=[sys.executable, "wait.py"],
+        shell_command=None, prefix=None, cwd=None, mode="once", timeout_seconds=0, lifetime_timeout_seconds=0,
+        retry_exit_codes=[], retry_delay_seconds=30, post_to=None, deliver_key=None,
+    )
+    assert watches_module._cycle_env(with_75).get(POLL_WAIT_ENV) == "1"
+    assert POLL_WAIT_ENV not in watches_module._cycle_env(without_75)
+
+
+@pytest.mark.parametrize("mode", ["once", "forever"])
+@pytest.mark.asyncio
+async def test_stateless_poll_wait_uses_requested_delay_without_retrying_notice(
+    tmp_path: Path,
+    monkeypatch,
+    mode: str,
+) -> None:
+    from core.watch_protocol import POLL_WAIT_PREFIX
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    store = ManagedWatchStore()
+    request_store = TaskExecutionStore()
+    watch = store.add_watch(
+        name=f"stateless-{mode}",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait_pr.py"],
+        shell_command=None,
+        prefix="PR update",
+        cwd=None,
+        mode=mode,
+        timeout_seconds=0,
+        lifetime_timeout_seconds=0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=30,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(config=SimpleNamespace(language="en")),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+    monkeypatch.setattr(watches_module, "WATCH_RETRY_NOTICE_SECONDS", 0.01)
+
+    delays: list[float] = []
+    # Seed an earlier transient retrying streak + failure backoff to prove a marked
+    # poll-wait cycle clears both, sleeps 90s instead of retry_delay_seconds=30s,
+    # never queues a retrying notice, and delivers cleanly once an event arrives.
+    cycles = iter([
+        _CycleResult(75, "", "transient blip", False),
+        _CycleResult(75, "", f"3 GitHub request(s)\n{POLL_WAIT_PREFIX}90.000", False),
+        _CycleResult(75, "", f"{POLL_WAIT_PREFIX}90.000", False),
+        _CycleResult(0, "PR comment #1", "", False),
+    ])
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    async def fake_run_cycle(_watch, *, timeout_seconds: float):
+        result = next(cycles, None)
+        if result is None:
+            service._running = False
+            return _CycleResult(75, "", f"{POLL_WAIT_PREFIX}90.000", False)
+        if result.exit_code == 0 and mode == "forever":
+            service._running = False
+        return result
+
+    monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+    monkeypatch.setattr(watches_module.asyncio, "sleep", fake_sleep)
+    service._running = True
+    service._requires_service_lease = False
+
+    await service._run_watch(watch.id)
+
+    assert delays == [30, 90.0, 90.0]
+    pending = request_store.list_pending()
+    assert [req.prompt for req in pending] == ["PR update\n\nPR comment #1"]
+    saved = store.get_watch(watch.id)
+    assert saved is not None
+    assert saved.metadata.get("watch_retrying_since") is None
+    assert saved.enabled is (mode == "forever")
+
+
+@pytest.mark.asyncio
+async def test_stateless_poll_wait_bounds_sleep_by_lifetime_and_rejects_malformed_marker(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from core.watch_protocol import POLL_WAIT_PREFIX
+
+    store = ManagedWatchStore(tmp_path / "watches.json")
+    request_store = TaskExecutionStore(tmp_path / "task_requests")
+    watch = store.add_watch(
+        name="bounded-stateless",
+        session_key="slack::channel::C123",
+        command=[sys.executable, "wait_pr.py"],
+        shell_command=None,
+        prefix=None,
+        cwd=None,
+        mode="forever",
+        timeout_seconds=0,
+        lifetime_timeout_seconds=45.0,
+        retry_exit_codes=[75],
+        retry_delay_seconds=12.0,
+        post_to=None,
+        deliver_key=None,
+    )
+    service = ManagedWatchService(
+        controller=SimpleNamespace(config=SimpleNamespace(language="en")),
+        store=store,
+        request_store=request_store,
+        runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
+    )
+
+    assert watches_module._poll_wait_delay(_CycleResult(75, "", f"{POLL_WAIT_PREFIX}nan", False)) is None
+    assert watches_module._poll_wait_delay(_CycleResult(75, "", f"{POLL_WAIT_PREFIX}-5", False)) is None
+    assert watches_module._poll_wait_delay(_CycleResult(75, "", f"{POLL_WAIT_PREFIX}60 seconds", False)) is None
+    assert watches_module._poll_wait_delay(_CycleResult(75, "", f"{POLL_WAIT_PREFIX}0.1", False)) == 1.0
+    assert watches_module._poll_wait_delay(_CycleResult(75, "", f"{POLL_WAIT_PREFIX}999999", False)) == 86400.0
+    assert watches_module._poll_wait_delay(_CycleResult(1, "", f"{POLL_WAIT_PREFIX}60", False)) is None
+    assert watches_module._poll_wait_delay(_CycleResult(75, "", f"{POLL_WAIT_PREFIX}60", True)) is None
+
+    delays: list[float] = []
+    cycles = iter([
+        _CycleResult(75, "", f"{POLL_WAIT_PREFIX}bad", False),  # falls back to retry_delay_seconds=12
+        _CycleResult(75, "", f"{POLL_WAIT_PREFIX}120.0", False),  # clamped to remaining lifetime <= 45
+    ])
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+        if len(delays) >= 2:
+            service._running = False
+
+    async def fake_run_cycle(_watch, *, timeout_seconds: float):
+        return next(cycles)
+
+    monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
+    monkeypatch.setattr(watches_module.asyncio, "sleep", fake_sleep)
+    service._running = True
+    service._requires_service_lease = False
+
+    await service._run_watch(watch.id)
+
+    assert len(delays) == 2
+    assert delays[0] == 12.0
+    assert 0.0 < delays[1] <= 45.0

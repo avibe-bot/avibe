@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -26,6 +27,10 @@ from core.watch_protocol import (
     LAST_DELIVERY_ENV,
     NO_EVENT_EXIT_CODE,
     NO_EVENT_MARKER,
+    POLL_WAIT_ENV,
+    POLL_WAIT_MAX_SECONDS,
+    POLL_WAIT_MIN_SECONDS,
+    POLL_WAIT_PREFIX,
     WATCH_ID_ENV,
 )
 from core import device_channel_release, watch_worker
@@ -1403,7 +1408,32 @@ def _cycle_env(watch: ManagedWatch) -> dict[str, str]:
     env = {WATCH_ID_ENV: watch.id, LAST_DELIVERY_ENV: str(delivered) if delivered else ""}
     if watch.mode == "forever":
         env[DONE_EXIT_CODE_ENV] = str(DONE_EXIT_CODE)
+    if DEFAULT_RETRY_EXIT_CODE in set(watch.retry_exit_codes):
+        env[POLL_WAIT_ENV] = "1"
     return env
+
+
+def _poll_wait_delay(result: _CycleResult) -> Optional[float]:
+    """Requested sleep between stateless polls, or ``None`` for an ordinary retry.
+
+    Requires BOTH exit 75 and an exact whole stderr line ``avibe-watch: poll-wait <seconds>``
+    so a plain transient retry-75 keeps its configured retry delay and prolonged-retrying notice.
+    """
+    if result.timed_out or result.exit_code != DEFAULT_RETRY_EXIT_CODE:
+        return None
+    for line in reversed((result.stderr or "").splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith(POLL_WAIT_PREFIX):
+            continue
+        raw = stripped[len(POLL_WAIT_PREFIX) :].strip()
+        try:
+            seconds = float(raw)
+        except ValueError:
+            return None
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+        return min(max(seconds, POLL_WAIT_MIN_SECONDS), POLL_WAIT_MAX_SECONDS)
+    return None
 
 
 def _is_done_cycle(watch: ManagedWatch, result: _CycleResult) -> bool:
@@ -2780,8 +2810,9 @@ class ManagedWatchService:
         watch: ManagedWatch,
         *,
         lifetime_started: float,
+        delay_override: Optional[float] = None,
     ) -> None:
-        delay = watch.retry_delay_seconds
+        delay = watch.retry_delay_seconds if delay_override is None else delay_override
         if watch.lifetime_timeout_seconds > 0:
             elapsed = asyncio.get_running_loop().time() - lifetime_started
             delay = min(
@@ -3063,6 +3094,26 @@ class ManagedWatchService:
                 return
 
             if result.exit_code in set(watch.retry_exit_codes):
+                poll_delay = _poll_wait_delay(result)
+                if poll_delay is not None:
+                    # Stateless quiet poll: worker and waiter processes have already
+                    # exited, cursors are durable on disk, and the service sleeps in
+                    # asyncio until the next look without triggering a retrying notice.
+                    if not await self._commit_cycle_result_async(
+                        watch,
+                        exit_code=result.exit_code,
+                        error=None,
+                        disable=False,
+                        metadata_updates=_end_retrying(watch),
+                        require_activation=cycle_activation,
+                    ):
+                        return
+                    await self._sleep_before_retry(
+                        watch,
+                        lifetime_started=lifetime_started,
+                        delay_override=poll_delay,
+                    )
+                    continue
                 # "Still waiting": the exit code is the whole verdict. ``last_error``
                 # stays for real failures, so a healthy waiter never reads as broken.
                 if not await self._commit_cycle_result_async(
