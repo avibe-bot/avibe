@@ -126,7 +126,7 @@ describe('devicesApi', () => {
     expect(fetched.mock.calls[1][1].headers).toBeUndefined();
   });
 
-  it('bounds unbindPreview by a 10s deadline across both fetch and response body reads', async () => {
+  it('bounds unbindPreview and previewReset by a 10s deadline across both fetch and response body reads', async () => {
     vi.useFakeTimers();
 
     // 1. Hanging fetch stays pending at 9,999ms and rejects as LostAnswer at 10,000ms.
@@ -150,5 +150,16 @@ describe('devicesApi', () => {
     expect(bodySettled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     expect(await hangingBody).toBeInstanceOf(LostAnswer);
+
+    // 3. previewReset shares the same 10s deadline.
+    fetched.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const hangingResetPreview = devicesApi.previewReset('c1', 'unbind').catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(9_999);
+    let resetSettled = false;
+    void hangingResetPreview.then(() => { resetSettled = true; });
+    await Promise.resolve();
+    expect(resetSettled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await hangingResetPreview).toBeInstanceOf(LostAnswer);
   });
 });

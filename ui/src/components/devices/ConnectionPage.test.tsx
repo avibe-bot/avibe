@@ -777,10 +777,14 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(within(slowDialog).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
-    // If unbindPreview times out (LostAnswer), the ordinary failure appears and a second try works.
+    // If unbindPreview fails/times out while devices() hangs, the button STILL recovers immediately for a second try.
+    const devicesSpy = vi.spyOn(devicesApi, 'devices');
+    const devicesCallsBefore = devicesSpy.mock.calls.length;
+    devicesSpy.mockImplementationOnce(() => new Promise(() => {}));
     unbindPreviewSpy.mockRejectedValueOnce(new LostAnswer());
     fireEvent.click(unbindBtn);
     expect(await screen.findByText(said('没有完成，请再试一次。'))).toBeTruthy();
+    await waitFor(() => expect(devicesSpy.mock.calls.length).toBeGreaterThan(devicesCallsBefore));
     await waitFor(() => expect(unbindBtn.getAttribute('aria-disabled')).toBeNull());
     unbindPreviewSpy.mockResolvedValueOnce('unbind-retry');
     fireEvent.click(unbindBtn);
@@ -788,15 +792,24 @@ describe('ConnectionPage · binding again', () => {
     expect(retryDialog.textContent).toContain(`解除 ${host} 的绑定？`);
     onMount.unmount();
 
-    // 3. asNewCloud and asNewLocal both show lostLetters when letters is on and a mailbox is open.
-    vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'predecessor_unrecoverable' });
+    // 3. asNewCloud and asNewLocal both show lostLetters when letters is on and a mailbox is open;
+    //    previewReset failure while rebind() hangs still frees the button for a second try.
+    const rebindSpy = vi.spyOn(devicesApi, 'rebind').mockResolvedValue({ state: 'asNewOffered', reason: 'predecessor_unrecoverable' });
     vi.spyOn(devicesApi, 'rebindClaim').mockResolvedValue({ state: 'error', code: 'installation_unverified', reasonCode: 'predecessor_unrecoverable' });
-    vi.spyOn(devicesApi, 'previewReset').mockResolvedValue({ confirmationId: 'reset-1', healthConnected: false });
+    const previewResetSpy = vi.spyOn(devicesApi, 'previewReset').mockResolvedValue({ confirmationId: 'reset-1', healthConnected: false });
     writeClaimMarker({ kind: 'rebind', id: 'rebind-1', at: Date.now() });
 
     const cloudMount = mount('/settings/remote-access/connection', false, true);
-    fireEvent.click(await screen.findByRole('button', { name: '作为一台新电脑重新绑定' }));
+    const asNewBtn = await screen.findByRole('button', { name: '作为一台新电脑重新绑定' });
+    const rebindCallsBefore = rebindSpy.mock.calls.length;
+    rebindSpy.mockImplementationOnce(() => new Promise(() => {}));
+    previewResetSpy.mockRejectedValueOnce(new LostAnswer());
+    fireEvent.click(asNewBtn);
+    await waitFor(() => expect(rebindSpy.mock.calls.length).toBeGreaterThan(rebindCallsBefore));
+    await waitFor(() => expect((asNewBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(asNewBtn);
     const cloudDialog = await screen.findByRole('dialog');
+    expect(previewResetSpy).toHaveBeenCalledTimes(2);
     expect(cloudDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。还在路上的信可能会丢，已经在这台电脑上的都留着。');
     cloudMount.unmount();
 

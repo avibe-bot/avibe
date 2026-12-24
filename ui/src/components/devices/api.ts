@@ -37,7 +37,16 @@ export class LostAnswer extends Error {
   }
 }
 
-const UNBIND_PREVIEW_DEADLINE_MS = 10_000;
+const PREVIEW_DEADLINE_MS = 10_000;
+
+async function postWithDeadline(path: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  try {
+    return await withApiDeadline(PREVIEW_DEADLINE_MS, signal, (reqSignal) => post(path, {}, reqSignal));
+  } catch (error) {
+    if (error instanceof DevicesApiError) throw error;
+    throw new LostAnswer();
+  }
+}
 
 function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -271,8 +280,8 @@ export const devicesApi = {
    * `localAfterRefusal`: after avibe.bot refused that because this computer's key no longer works,
    * clear this computer only. (The older local-only reset answers `reload_required` now.)
    */
-  previewReset: async (id: string, action: ResetAction): Promise<{ confirmationId: string; healthConnected: boolean }> => {
-    const body = await post(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}/reset${resetPath[action]}/preview`);
+  previewReset: async (id: string, action: ResetAction, signal?: AbortSignal): Promise<{ confirmationId: string; healthConnected: boolean }> => {
+    const body = await postWithDeadline(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}/reset${resetPath[action]}/preview`, signal);
     if (typeof body.confirmation_id !== 'string') throw new LostAnswer();
     return { confirmationId: body.confirmation_id, healthConnected: body.health_connected === true };
   },
@@ -285,17 +294,7 @@ export const devicesApi = {
 
   /** 「解除绑定」: a single-use confirmation, then the instance takes it over (202). */
   unbindPreview: async (signal?: AbortSignal): Promise<string> => {
-    let body: Record<string, unknown>;
-    try {
-      body = await withApiDeadline(
-        UNBIND_PREVIEW_DEADLINE_MS,
-        signal,
-        (reqSignal) => post('/api/remote-access/unbind/preview', {}, reqSignal),
-      );
-    } catch (error) {
-      if (error instanceof DevicesApiError) throw error;
-      throw new LostAnswer();
-    }
+    const body = await postWithDeadline('/api/remote-access/unbind/preview', signal);
     if (typeof body.confirmation_id !== 'string') throw new LostAnswer();
     return body.confirmation_id;
   },
