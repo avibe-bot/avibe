@@ -1628,6 +1628,13 @@ class Controller:
             logger.error(f"Failed to start update checker: {e}", exc_info=True)
 
         try:
+            await self.scheduled_task_service.prepare_cron_clocks()
+        except Exception:
+            # Coverage is not a prerequisite for an ordinary scheduler firing.
+            logger.exception("Failed to prepare cron clocks")
+        try:
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                return
             self.scheduled_task_service.start()
         except Exception as e:
             logger.error("Failed to start scheduled task service: %s", e, exc_info=True)
