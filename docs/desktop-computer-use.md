@@ -139,26 +139,32 @@ observation only.
 Computer Use does not control the Dock. To remove an icon, drag it out of the
 Dock manually.
 
-## Full desktop control on Mac
+## Full desktop control
 
-The instance owner can turn on **Allow full desktop control** in
-**Settings → Computer Use**, including from the owner's own remote login.
-While it is on, any active Turn can use it, including requests from another
-chat participant and scheduled runs. The Agent can observe all displays
+On macOS and Windows x64, the instance owner can turn on **Allow full desktop
+control** in **Settings → Computer Use**, including from the owner's own remote
+login. While it is on, any active Turn can use it, including requests from
+another chat participant and scheduled runs. The Agent can observe all displays
 (screenshots go to the model provider), move the real pointer, click or drag
-across windows and displays by screen position, and type or press keys in the
-verified focused window. Avibe's own
-windows are left out of the screenshots sent to the model: the desktop app and
-the Vault, and in a browser the local Workbench (including its Vault and Show
-pages), the addresses this Avibe is reached on, and every `*.avibe.bot` /
-`*.avibe.tech` page. Everything else on screen is captured, including a password
-manager if it is open. Blanking a browser page is best effort: a page whose URL
-cannot be identified in time is shown. Windows macOS cannot attribute to an app
-are left out of the image. System permission prompts, password fields, and Vault
-approvals are the Agent's to hand to the user rather than to answer itself.
-You can turn full desktop control off at any time.
-The switch prevents accidental activation and unauthorized changes via Avibe's
-remote routes. It does not isolate agents that already run as the Mac user.
+across windows and displays by screen position (including dropping a drag onto
+bare desktop), and type or press keys in the verified focused window.
+
+Avibe's own windows are left out of the screenshots sent to the model: the
+desktop app and the Vault, and in a browser the local Workbench (including its
+Vault and Show pages), the addresses this Avibe is reached on, and every
+`*.avibe.bot` / `*.avibe.tech` page. Everything else on screen is captured,
+including a password manager if it is open. Blanking a browser page is best
+effort: a page whose URL cannot be identified in time is shown. On macOS,
+windows macOS cannot attribute to an app are also left out of the image.
+
+Password fields, system permission prompts (macOS), and Vault approvals stay
+the user's to answer. Windows has no macOS permission prompts, and full desktop
+control keeps Windows' ordinary-user boundary: elevated administrator or
+higher-integrity windows are refused (`protected_window`), a locked or
+unavailable desktop is refused (`desktop_unavailable`), and Avibe never raises
+its own rights. You can turn full desktop control off at any time. The switch
+prevents accidental activation and unauthorized changes via Avibe's remote
+routes; it does not isolate agents that already run as the signed-in user.
 
 ## Stop computer use
 

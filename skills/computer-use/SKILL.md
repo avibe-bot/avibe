@@ -112,24 +112,24 @@ An explicit Dock target returns `dock_unsupported`. Computer Use cannot control
 the Dock; ask the user to remove an icon by dragging it out manually. Do not
 edit Dock preferences or use another input route to bypass this boundary.
 
-## Whole desktop on Mac
+## Whole desktop
 
-When the owner turns on **Allow full desktop control** in **Settings →
-Computer Use**, any active Turn on the instance can see every display and act
-on whatever is on screen. Only the owner changes that switch; never work
-around a refusal. Password fields, system permission prompts, and Vault
-approvals stay the user's to answer.
+On macOS and Windows, when the owner enables **Allow full desktop control** in
+**Settings → Computer Use**, any active Turn can see every display and act on
+screen. Only the owner changes that switch; never work around refusals.
+Passwords, system prompts, Vault approvals, and Windows administrator windows
+(`protected_window`) stay off-limits.
 
 ```js
 const frame = await computer.desktop.observe();
 await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_id: 1, x: 1200, y: 800 } });
 ```
 
-Read coordinates from each display's image (`point`, or `drag` `from`/`to`).
+Read coordinates from each display's PNG (`point`, or `drag` `from`/`to`).
 One frame, one input: observe before every action. `desktop_mode_disabled`
-means the switch is off. Before your first desktop action, read
-`references/desktop.md` in this Skill's directory for action shapes and
-refusals. Tell the user about a refusal in plain words, not the code.
+means the switch is off. Read `references/desktop.md` in this Skill's
+directory before your first desktop action for shapes and refusals. Report
+refusals in plain words, not codes.
 
 ## SDK cheat-sheet
 
