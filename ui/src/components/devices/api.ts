@@ -37,7 +37,7 @@ export class LostAnswer extends Error {
   }
 }
 
-export const UNBIND_PREVIEW_DEADLINE_MS = 10_000;
+const UNBIND_PREVIEW_DEADLINE_MS = 10_000;
 
 function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;

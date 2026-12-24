@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { DevicesApiError, LostAnswer, UNBIND_PREVIEW_DEADLINE_MS, devicesApi } from './api';
+import { DevicesApiError, LostAnswer, devicesApi } from './api';
 
 const fetched = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/apiFetch', async (importOriginal) => {
@@ -129,10 +129,10 @@ describe('devicesApi', () => {
   it('bounds unbindPreview by a 10s deadline across both fetch and response body reads', async () => {
     vi.useFakeTimers();
 
-    // 1. Hanging fetch rejects as LostAnswer at 10s.
+    // 1. Hanging fetch stays pending at 9,999ms and rejects as LostAnswer at 10,000ms.
     fetched.mockImplementationOnce(() => new Promise<Response>(() => {}));
     const hangingFetch = devicesApi.unbindPreview().catch((error: unknown) => error);
-    await vi.advanceTimersByTimeAsync(UNBIND_PREVIEW_DEADLINE_MS - 1);
+    await vi.advanceTimersByTimeAsync(9_999);
     let settled = false;
     void hangingFetch.then(() => { settled = true; });
     await Promise.resolve();
@@ -140,10 +140,15 @@ describe('devicesApi', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(await hangingFetch).toBeInstanceOf(LostAnswer);
 
-    // 2. Hanging response.json() also rejects as LostAnswer at 10s.
+    // 2. Hanging response.json() also rejects as LostAnswer at 10,000ms.
     fetched.mockResolvedValueOnce({ ok: true, status: 200, json: () => new Promise(() => {}) } as unknown as Response);
     const hangingBody = devicesApi.unbindPreview().catch((error: unknown) => error);
-    await vi.advanceTimersByTimeAsync(UNBIND_PREVIEW_DEADLINE_MS);
+    await vi.advanceTimersByTimeAsync(9_999);
+    let bodySettled = false;
+    void hangingBody.then(() => { bodySettled = true; });
+    await Promise.resolve();
+    expect(bodySettled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     expect(await hangingBody).toBeInstanceOf(LostAnswer);
   });
 });
