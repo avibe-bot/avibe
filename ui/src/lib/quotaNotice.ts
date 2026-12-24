@@ -73,6 +73,14 @@ export function formatQuotaNoticeBody(
 ): string | null {
   const payload = readQuotaNotice(message);
   if (!payload) return null;
+  // In a topic nothing goes on by itself unless the row says so, and there is no Retry beside it.
+  if (message.type === 'error' && !payload.waiting) {
+    return t('chat.quotaNotice.writeAgain', { line: quotaLine(payload, t, language, timed) });
+  }
+  return quotaLine(payload, t, language, timed);
+}
+
+function quotaLine(payload: QuotaNoticePayload, t: TFunction, language: string, timed: boolean): string {
   const reset = timed ? parseFutureLocalReset(payload.resetAt) : null;
   if (!reset) {
     return t(payload.waiting ? 'chat.quotaNotice.waiting' : 'chat.quotaNotice.plain', {

@@ -7220,6 +7220,7 @@
     },
     "quotaNotice": {
       "plain": "{{source}} 额度已用完。",
+      "writeAgain": "{{line}}恢复后再说一句，它才会接着做。",
       "plainReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复。",
       "waiting": "{{source}} 额度已用完，恢复后自动继续。",
       "waitingReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复，届时自动继续。"

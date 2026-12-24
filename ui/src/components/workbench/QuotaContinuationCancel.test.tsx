@@ -503,12 +503,13 @@ describe('the quota notice row', () => {
       const { cut_turn_id: _none, ...continuation } = pending;
       const view = render(row(inTopic({ quota_notice: { ...quota_notice, waiting: true }, quota_continuation: continuation }), vi.fn(async () => undefined)));
       expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复，届时自动继续。', { exact: false })).toBeTruthy();
+      expect(screen.queryByText(/再说一句/)).toBeNull();
       expect(retry()).toBeNull();
       fireEvent.click(cancelButton());
       await waitFor(() => expect(cancelCalls()).toHaveLength(1));
 
       view.rerender(row(inTopic({ quota_notice: { ...quota_notice, waiting: false } }), vi.fn()));
-      expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复。', { exact: false })).toBeTruthy();
+      expect(screen.getByText('Claude 额度已用完，预计 7 月 7 日 11:05 恢复。恢复后再说一句，它才会接着做。', { exact: false })).toBeTruthy();
       expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
       expect(retry()).toBeNull();
     } finally {
