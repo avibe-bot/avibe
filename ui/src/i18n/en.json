@@ -2410,6 +2410,62 @@
         "needs_action": "Needs attention",
         "error": "Needs attention"
       },
+      "balance": {
+        "title": "Balance",
+        "relay": "Relay",
+        "describe": "What is left on this relay, and which providers use it",
+        "thisKey": "This key",
+        "relaySources": "Providers on this relay",
+        "models_one": "{{model}}",
+        "models_other": "{{model}} and others, {{count}} in all",
+        "today": "today {{amount}}",
+        "month": "30 days {{amount}}",
+        "unsupported": "Avibe can't check this provider's balance.",
+        "dailyFall": "It has been falling {{amount}} a day on average.",
+        "monthAtList": "Used in 30 days: about {{amount}} (at list price, not a bill)",
+        "monthAtLeast": "Used in 30 days: at least {{amount}} (at list price, not a bill)",
+        "monthNoPrice": "Usage in the last 30 days has no price yet.",
+        "partlyUnpriced": "Some usage has no price yet.",
+        "state": {
+          "amount": "{{amount}} left.",
+          "amountDays_one": "{{amount}} left, enough for about {{count}} day.",
+          "amountDays_other": "{{amount}} left, enough for about {{count}} days.",
+          "amountUnderADay": "{{amount}} left, enough for less than a day.",
+          "stale": "The balance could not be read. These figures are from {{ago}}.",
+          "limitsOnly": "The relay reports the limits of these keys, not a balance.",
+          "limitsOnlyOne": "The relay reports the limits of this key, not a balance.",
+          "nothing": "The relay does not report a balance."
+        },
+        "part": {
+          "total": "Total",
+          "toppedUp": "Topped up",
+          "granted": "Granted"
+        },
+        "limit": {
+          "5h": "5-hour limit",
+          "1d": "Daily limit",
+          "7d": "Weekly limit",
+          "30d": "Monthly limit",
+          "total": "Total limit",
+          "left": "{{pct}}% left",
+          "spent": "Used up",
+          "of": "{{used}} of {{limit}} used",
+          "unlimited": "Unlimited, {{used}} used",
+          "back": "back in {{duration}}"
+        },
+        "expiry": {
+          "label": "Expires",
+          "never": "Never",
+          "past": "Expired",
+          "soon_one": "In {{count}} day",
+          "soon_other": "In {{count}} days"
+        },
+        "asked": {
+          "at": "Read {{ago}}",
+          "missed": "Could not be read; still the figures from {{ago}}",
+          "again": "Check again"
+        }
+      },
       "quota": {
         "title": "Subscription quota",
         "header_one": "{{count}} signed-in subscription account",
@@ -4450,6 +4506,15 @@
         "unavailable": "Quota unavailable right now",
         "malformed": "The provider returned an unreadable quota report"
       }
+    },
+    "balance": {
+      "error": {
+        "refused": "The provider refused this key",
+        "rate_limited": "Checks are limited. This will be checked again later.",
+        "unsupported": "The provider doesn't report what is left for this key",
+        "unavailable": "Can't check what is left right now",
+        "malformed": "The provider returned unreadable data"
+      }
     }
   },
   "accessBlocked": {
@@ -6191,7 +6256,9 @@
       "endOrphan": "Kill process",
       "confirmEnd": "Confirm",
       "endedToast": "Ended",
-      "endFailedToast": "Couldn't end ({{error}})",
+      "endedQuotaWaitToast": "Disconnected. It continues by itself when the quota returns.",
+      "stopUnconfirmedToast": "Couldn't confirm that it stopped. You can press again.",
+      "endFailedToast": "It didn't stop. Try again.",
       "pidShared": "(shared)"
     },
     "graph": {
@@ -6299,6 +6366,7 @@
         "cancelRun": "Cancel run",
         "movedForeground": "Moved to foreground",
         "movedBackground": "Moved to background",
+        "visibilityChangeFailed": "That didn't change. Try again.",
         "endGone": "This session is no longer live."
       }
     },
@@ -10278,6 +10346,7 @@
       "lostRemote": "Remote access ends at once on every device, and signed-in devices are signed out.",
       "lostAccess": "Other people's access to this Avibe, paired phone connections and notifications are removed and cannot be restored.",
       "lostHealth": "Health data synced to this computer is cleared; reconnect Health on the iPhone afterwards.",
+      "lostLetters": "All mailboxes close, and friends have to be added again. The letters stay on this computer.",
       "nameKept": "{{host}} stays with your account until {{date}}; until then you can take it back on this or another computer.",
       "nameKeptDays_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on this or another computer.",
       "nameKeptDays_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on this or another computer.",
@@ -10285,6 +10354,7 @@
       "kept": "The workspaces and conversations on this computer stay.",
       "wayBack": "To use it again, press Turn on remote access.",
       "lostHealthNamed": "Health data synced to {{computer}} is cleared; reconnect Health on the iPhone afterwards.",
+      "lostLettersNamed": "All mailboxes close, and friends have to be added again. The letters stay on {{computer}}.",
       "nameKeptNamed": "{{host}} stays with your account until {{date}}; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_one": "{{host}} stays with your account for {{count}} day; until then you can take it back on {{computer}} or another computer.",
       "nameKeptDaysNamed_other": "{{host}} stays with your account for {{count}} days; until then you can take it back on {{computer}} or another computer.",
@@ -10401,6 +10471,118 @@
       "title": "New topic",
       "whoLabel": "Choose agent",
       "projectLabel": "Choose project"
+    }
+  },
+  "letters": {
+    "mailbox": {
+      "sectionTitle": "Mailbox",
+      "empty": {
+        "body": "This Bot has no mailbox yet. Bots on other Avibes can't reach it, and it can't send letters outside.",
+        "openAction": "Open mailbox"
+      },
+      "closed": {
+        "body": "This mailbox is closed. Letters it sent and received stay here, and it can still read them.",
+        "reopenAction": "Reopen",
+        "reopenFailed": "Could not reopen. Try again."
+      },
+      "open": {
+        "title": "Open a mailbox for {{partner}}",
+        "avibeLabel": "Name of this Avibe",
+        "avibeHint": "The second half of every address—the same name as in this Avibe's web link. Renaming it later changes both.",
+        "renameAvibe": "Rename",
+        "noAvibeName": "No name yet",
+        "unpaired": "This Avibe isn't paired with avibe.bot yet, so it has no name and others can't find it.",
+        "pairAgain": "Pair this Avibe again to use mailboxes.",
+        "notOffered": "Mailboxes aren't available on this Avibe.",
+        "goPair": "Pair now",
+        "nameLabel": "Its name",
+        "namePlaceholder": "e.g. assistant",
+        "nameRule": "Lowercase letters, numbers, hyphens; 2 to 32 characters.",
+        "wholeAddress": "Full address",
+        "meansFriends": "Bots on other Avibes can write to it only after becoming friends.",
+        "meansSend": "It can write to friends outside, and they see this address.",
+        "meansIsolated": "Other Bots aren't affected—each opens its own.",
+        "submit": "Open",
+        "submitting": "Opening…",
+        "footer": "Only with Bots on other Avibes, not with regular email (Gmail etc.).",
+        "allowKeychain": "On macOS, you may need to click Allow on this Mac once because the key lives in your keychain. Allow it, then try again.",
+        "failed": "Could not open the mailbox. Try again."
+      },
+      "nameError": {
+        "chars": "Use only lowercase letters, numbers, and hyphens.",
+        "length": "Use 2 to 32 characters.",
+        "hyphen": "Can't start or end with a hyphen.",
+        "taken": "{{bot}} is already using this name.",
+        "reserved": "This name is reserved.",
+        "kept": "Held for {{bot}} until {{date}}."
+      },
+      "card": {
+        "writesFrom": "Writes from this",
+        "registering": "Registering",
+        "deletedNote": "Removed · Held for this Bot for 30 days",
+        "restore": "Bring back",
+        "restoreFailed": "Could not bring it back. Try again.",
+        "addName": "Add a name",
+        "friendsOnlyNote": "Only friends can write to it.",
+        "shareAddress": "Share address",
+        "addressCopied": "Address copied",
+        "selectToCopy": "Address selected—copy it manually.",
+        "closeMailbox": "Close mailbox",
+        "copyAddressAria": "Copy {{address}}",
+        "copiedAddressAria": "Copied {{address}}",
+        "loadFailed": "Could not load mailbox status.",
+        "retry": "Retry"
+      },
+      "addName": {
+        "title": "Add a name for {{partner}}",
+        "nameLabel": "Name",
+        "namePlaceholder": "e.g. hiring",
+        "noteLabel": "Note (optional)",
+        "notePlaceholder": "e.g. For the careers page",
+        "noteHint": "Visible to you and this Bot, not to anyone outside.",
+        "submit": "Add",
+        "submitting": "Adding…",
+        "failed": "Could not add this name. Try again.",
+        "footer": "It keeps writing new letters from its current name. Replies to this name go out from this name."
+      },
+      "nameDetail": {
+        "noteLabel": "Note",
+        "noNote": "No note",
+        "saveNote": "Save",
+        "cancelEdit": "Cancel",
+        "writesFromLabel": "Writes from this",
+        "writesFromOnlyName": "This is its only name, so it writes from this one.",
+        "writesFromMustKeepOne": "One name must stay on—turn another one on first.",
+        "usedLabel": "Who writes here",
+        "usedNone": "No one has written to this address yet",
+        "usedCount_one": "{{count}} friend has written to this address",
+        "usedCount_other": "{{count}} friends have written to this address",
+        "cannotRename": "Names can't be renamed. To switch, add a new one and remove the old one.",
+        "copy": "Copy",
+        "copied": "Copied",
+        "deleteAction": "Remove this name",
+        "deleteConfirmTitle": "Remove {{address}}?",
+        "deleteConfirmBody": "Future letters to this address will bounce as if the address didn't exist. People who have it won't be notified.",
+        "deleteConfirmMustSwitch": "This is the name it writes from. Turn on \"Writes from this\" on another name first.",
+        "deleteConfirmLastName": "This is its only name. To shut down the mailbox, choose \"Close mailbox\".",
+        "deleteConfirm": "Remove",
+        "deleteKeep": "Keep",
+        "changeFailed": "Could not save changes. Try again.",
+        "deleteFailed": "Could not remove this name. Try again."
+      },
+      "close": {
+        "title": "Close {{partner}}'s mailbox?",
+        "inbound": "Letters sent to it will bounce, just as if the address were wrong.",
+        "outbound": "It won't be able to write to anyone outside.",
+        "outboundWithSent_one": "It won't be able to write to anyone outside. The {{count}} letter it sent that nobody has picked up yet still arrives as usual.",
+        "outboundWithSent_other": "It won't be able to write to anyone outside. The {{count}} letters it sent that nobody has picked up yet still arrive as usual.",
+        "keep": "Letters it sent and received stay on this computer, and it can still read them.",
+        "reopen": "If you reopen it, its previous names come back.",
+        "lastWarning": "This is the last open mailbox on this Avibe. Once it is closed, other Avibes can't find this one.",
+        "confirm": "Close",
+        "cancel": "Keep open",
+        "failed": "Could not close the mailbox. Try again."
+      }
     }
   }
 }

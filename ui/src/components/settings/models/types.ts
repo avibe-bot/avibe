@@ -1172,6 +1172,75 @@ export type SourceQuota = {
   reset_cards?: ResetCards;
 };
 
+/** `balance-summary.schema.json` — what is left on API-key sources whose host
+ *  tells an ordinary key. A report: it lifts no pause and routes nothing. */
+export type BalanceState = 'ok' | 'stale' | 'error';
+
+export type AccountBalance = {
+  currency: string;
+  /** May be negative. Never added to another entry: they can be one wallet's. */
+  amount: number;
+  topped_up: number | null;
+  granted: number | null;
+  /** From the balance's own falls over at most seven days; null before a day of readings. */
+  daily_fall: number | null;
+  days_left: number | null;
+  state: 'ok' | 'stale';
+  fetched_at: string;
+  source_ids: string[];
+};
+
+export type BalanceLimit = {
+  period: '5h' | '1d' | '7d' | '30d' | 'total';
+  /** Null without such a limit, or when the host tells only the share used. */
+  limit: number | null;
+  used: number | null;
+  remaining: number | null;
+  /** Null means unlimited. */
+  used_pct: number | null;
+  resets_at: string | null;
+};
+
+export type BalanceSource = {
+  source_id: string;
+  display_name: string;
+  vendor: string;
+  state: BalanceState;
+  error_key: string | null;
+  fetched_at: string | null;
+  /** What the key was told. One with limits is told nothing of the wallet behind it. */
+  basis: 'balance' | 'key_limit' | 'plan' | null;
+  limits: BalanceLimit[];
+  expires_at: string | null;
+  /** False when the host does not say whether the key expires. */
+  expiry_known: boolean;
+  currency: string | null;
+  /** What the host really deducted for this key. */
+  today_spend: number | null;
+  month_spend: number | null;
+};
+
+export type BalanceAccount = {
+  id: string;
+  kind: 'relay' | 'direct';
+  host: string;
+  display_name: string | null;
+  state: BalanceState;
+  error_key: string | null;
+  fetched_at: string | null;
+  balances: AccountBalance[];
+  sources: BalanceSource[];
+};
+
+export type BalanceSummary = {
+  refresh_interval_seconds: number;
+  accounts: BalanceAccount[];
+  /** Sources whose host tells an ordinary key no balance. */
+  unsupported: string[];
+  /** Accounts still being read; absent when none is. */
+  pending?: string[];
+};
+
 /** What a card resets. `all`, `fable`, `session` and `weekly` are Anthropic's
  *  kinds; `account` is ChatGPT's one kind. */
 export type ResetCardKind = 'all' | 'fable' | 'session' | 'weekly' | 'account';

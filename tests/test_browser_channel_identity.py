@@ -340,6 +340,52 @@ def test_controller_registers_https_identity_without_a_local_endpoint(paired_con
                     "controller_generation": lifetime.number, "publish_sequence": 1}
 
 
+@pytest.mark.parametrize(("ready", "override", "expected_origin"), [
+    (True, None, "chrome-extension://badbncpidahpfhacoplbflhiagoknoem"),
+    (True, "", None),
+    (True, _ORIGIN, _ORIGIN),
+    (False, None, None),
+    (False, _ORIGIN, _ORIGIN),
+])
+def test_controller_local_listener_uses_the_instance_origin_policy(
+    paired_config, monkeypatch, ready, override, expected_origin,
+):
+    from vibe import browser_channel_setting as setting
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    device_channel_release.configure_browser_channel_at_startup()
+    lifetime = device_channel_release.start_browser_controller()
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", ready)
+    if override is None:
+        monkeypatch.delenv(account_channel.EXTENSION_ORIGINS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, override)
+    calls = Queue()
+
+    def put(_config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        calls.put(body)
+        return {"binding_id": "publication-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", put)
+    with browser_loopback.serving_browser_loopback(controller=lifetime):
+        sent = calls.get(timeout=4)
+        if expected_origin is None:
+            assert "loopback_port" not in sent and "lan_candidates" not in sent
+            return
+        url = f"http://127.0.0.1:{sent['loopback_port']}{_PATH}"
+        official = "chrome-extension://badbncpidahpfhacoplbflhiagoknoem"
+        with httpx.Client(timeout=3, trust_env=False) as http:
+            for origin in (official, _ORIGIN, _OTHER_ORIGIN):
+                response = http.options(url, headers={"Origin": origin, "Access-Control-Request-Method": "POST"})
+                assert response.status_code == (204 if origin == expected_origin else 403)
+                assert response.headers.get("Access-Control-Allow-Origin") == (
+                    origin if origin == expected_origin else None
+                )
+
+
 @pytest.mark.parametrize("reply", ["stale_publication", "publication_conflict", "publication_sequence_required"])
 def test_ordered_publication_retries_same_payload_and_preserves_receipt(paired_config, monkeypatch, reply):
     from vibe import browser_channel_setting as setting
@@ -1300,6 +1346,33 @@ def test_v2_preflight_exposes_only_protocol_headers(account_socket):
     assert response.headers["Access-Control-Allow-Methods"] == "GET, POST"
     assert response.headers["Access-Control-Max-Age"] == "600"
     assert "Access-Control-Allow-Credentials" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("ready", "override", "allowed"), [
+        (False, None, "neither"),
+        (True, None, "official"),
+        (False, _ORIGIN, "development"),
+        (True, _ORIGIN, "development"),
+        (True, "", "neither"),
+    ],
+)
+def test_browser_origin_default_obeys_release_gate_without_changing_overrides(
+    account_socket, monkeypatch, ready, override, allowed,
+):
+    official = "chrome-extension://badbncpidahpfhacoplbflhiagoknoem"
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", ready)
+    if override is None:
+        monkeypatch.delenv(account_channel.EXTENSION_ORIGINS_ENV)
+    else:
+        monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, override)
+    for kind, origin in (("official", official), ("development", _ORIGIN), ("other", _OTHER_ORIGIN)):
+        response = account_socket.client.options(_PATH, headers={
+            "Origin": origin, "Access-Control-Request-Method": "POST",
+        })
+        assert response.status_code == (204 if kind == allowed else 403)
+        assert response.headers.get("Access-Control-Allow-Origin") == (origin if kind == allowed else None)
+    assert not account_socket.calls
 
 
 @pytest.mark.parametrize(("method", "headers"), [("DELETE", "content-type"), ("POST", "authorization")])

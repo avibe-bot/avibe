@@ -80,6 +80,7 @@ from core.show_pages import (
     show_event_write_token,
     show_public_event_write_token,
 )
+from vibe.mail_ring import MailRing, PATH as MAIL_RING_PATH
 from core.show_session_events import (
     HUMAN_EVENT_TYPES,
     ShowSessionEventError,
@@ -329,7 +330,15 @@ _API_CACHE_DEFAULT = "private, no-store"
 class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
+    mail_ring: MailRing | None = None
+
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == MAIL_RING_PATH:
+            ring = self.mail_ring
+            if ring is not None and await ring.accept(scope):
+                await send({"type": "http.response.start", "status": 204, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
         if scope["type"] == "websocket":
             from vibe.ui_browser_channel_routes import refuse_upgrade
 
@@ -6663,6 +6672,55 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
+def _mail_owner(context) -> None:
+    from vibe.mailboxes import authorize
+
+    authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+
+
+@app.get("/api/mail/mailboxes", include_in_schema=False)
+@app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
+@app.post("/api/mail/mailboxes/open", include_in_schema=False)
+@app.post("/api/mail/mailboxes/add", include_in_schema=False)
+@app.post("/api/mail/mailboxes/change", include_in_schema=False)
+@app.post("/api/mail/mailboxes/close", include_in_schema=False)
+async def mailboxes_endpoint(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mailboxes import request_mailbox
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_owner, context)
+            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            query = starlette_request.query_params
+            if action == "suggest":
+                if len(query.multi_items()) != 1 or "bot" not in query:
+                    raise InstanceAuthorizationError("owner")
+            elif query:
+                raise InstanceAuthorizationError("owner")
+            if request.method == "GET":
+                if await starlette_request.body():
+                    raise InstanceAuthorizationError("owner")
+                data = dict(query)
+                if action != "suggest":
+                    action = "list"
+            else:
+                data = await request.load_json()
+                if isinstance(data, dict) and any("session" in k.lower() for k in data):
+                    raise InstanceAuthorizationError("owner")
+            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+        except InstanceAuthorizationError as exc:
+            result, status = {"error": exc.code}, 403
+        except StarletteHTTPException as exc:
+            result, status = {"error": "invalid_request"}, exc.status_code
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+
+    return await app.dispatch_native_request(starlette_request, handler, parse_json=False)
+
+
 async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
     async def handler():
         from core.handlers.topics import Refused, retired_send, topic_request
@@ -11338,10 +11396,19 @@ def instance_address_change():
 
 def _session_experiments(context) -> dict[str, bool]:
     from storage import message_revisions, topic_list_setting
+    from vibe import mailboxes
+    from vibe.authorization import InstanceAuthorizationError
 
     flags = {'revise_latest': False}
     if not context.can_read_instance:
         return flags
+    if mailboxes.LETTERS_RELEASED:
+        try:
+            _mail_owner(context)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            flags['letters'] = True
     try:
         with _projects_engine().connect() as conn:
             if context.has_role('member'):
@@ -13694,7 +13761,6 @@ async def sessions_update(session_id: str):
 async def _wake_quota_after_selection(session_id: str) -> None:
     """An update is a hint, not admission. A missed hint is covered by the delivery scan."""
     from storage.quota_continuations import pending
-    from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
     def parked_id():
@@ -13704,8 +13770,6 @@ async def _wake_quota_after_selection(session_id: str) -> None:
 
     try:
         engine = _projects_engine()
-        if not quota_auto_continue_enabled(engine):
-            return
         if delivery_id := await asyncio.to_thread(parked_id):
             await internal_client.dispatch_async({"session_id": session_id, "user_message_id": delivery_id}, timeout=1)
     except Exception:
@@ -15335,7 +15399,7 @@ async def sessions_messages_create(session_id: str):
                     language=retry_language,
                     allow_retained_input=allow_retained_input,
                 )
-                # Only the live, flag-gated Retry lookup can supply this owner.
+                # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
             else:
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
@@ -15719,19 +15783,14 @@ async def sessions_reset(session_id: str):
 @app.route("/api/sessions/<session_id>/quota-continuations/<delivery_id>/cancel", methods=["POST"])
 async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
     """Same Session-control authorization as Stop, but never interrupt a running Turn."""
-    from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
-    if not await asyncio.to_thread(lambda: quota_auto_continue_enabled(_projects_engine())):
-        return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
     try:
         result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
     except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
         return jsonify({"ok": False, "code": "internal_unavailable"}), 503
     if result.get("ok"):
         return jsonify(result), 200
-    if result.get("code") == "quota_auto_continue_disabled":
-        return jsonify(result), 404
     if result.get("code") == "stale_quota_continuation":
         return jsonify(result), 409
     return jsonify({"ok": False, "code": "internal_unavailable"}), 503
@@ -15749,15 +15808,10 @@ async def sessions_cancel(session_id: str):
 
     from vibe import internal_client
 
-    from storage.state_switches import quota_auto_continue_enabled
-
     logger.info("Workbench Stop requested for session=%s", session_id)
 
     try:
-        if await asyncio.to_thread(quota_auto_continue_enabled, _projects_engine()):
-            result = await internal_client.cancel_dispatch(session_id, person_stop=True)
-        else:
-            result = await internal_client.cancel_dispatch(session_id)
+        result = await internal_client.cancel_dispatch(session_id, person_stop=True)
     except internal_client.InternalServerUnavailable as exc:
         return jsonify({"ok": False, "code": "internal_unavailable", "detail": str(exc)}), 503
     status = result.get("status_code", 500)
@@ -21010,6 +21064,21 @@ async def _stop_account_signout_worker():
             pass
 
 
+async def _start_mail_ring() -> None:
+    if app.mail_ring is None:
+        ring = MailRing()
+        ring.start()
+        app.mail_ring = ring
+
+
+async def _stop_mail_ring() -> None:
+    ring, app.mail_ring = app.mail_ring, None
+    if ring is not None:
+        ring.stop()
+
+
+app.add_event_handler("startup", _start_mail_ring)
+app.add_event_handler("shutdown", _stop_mail_ring)
 app.add_event_handler('startup', _start_account_signout_worker)
 app.add_event_handler('shutdown', _stop_account_signout_worker)
 app.add_event_handler("startup", _start_direct_lifecycle)

@@ -4728,10 +4728,25 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
+        from core.bots import bot_handle_for_session_id
+        from core.inbox_events import publish_bots_changed
+        from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+
         engine = _open_session_engine(read_only=False)
         try:
+            handle = bot_handle_for_session_id(target)
+            changed = False
             with engine.begin() as conn:
+                if handle:
+                    reserve_write_lock(conn)
+                    if visible_bot_session_agent_id(conn, target):
+                        previous = conn.exec_driver_sql(
+                            "SELECT line FROM session_who_lines WHERE session_id=?", (target,)
+                        ).scalar()
+                        changed = previous != (line.strip() if line is not None else None)
                 set_line(conn, target, line, now)
+            if changed:
+                publish_bots_changed(handle)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
@@ -17147,7 +17162,7 @@ def build_parser(*, account_browser: bool = False):
         description=(
             "Inspect Model Hub, or generate and edit images through it. 'list' shows the models you can use; "
             "'sources', 'routes', 'tools', 'quota', 'usage' and 'status' show where they come from, how "
-            "requests are routed, hosted tool settings, subscription quota, token usage and engine status, "
+            "requests are routed, hosted tool settings, subscription quota and balances, token usage and engine status, "
             "and change nothing (use the Web UI to change settings). 'image' creates or edits images with an "
             "image model from 'vibe models list --type image' and saves them to disk."
         ),
@@ -17236,10 +17251,11 @@ def build_parser(*, account_browser: bool = False):
     tools = models_read_parser("tools", "Show hosted tool (web_search, x_search, web_fetch, image_generate) settings and status")
     tools.add_argument("--tool", choices=MODEL_HUB_TOOL_NAMES, help="Only this tool")
 
-    quota = models_read_parser("quota", "Show subscription quota windows")
-    quota.add_argument("--source", metavar="ID", help="Only print this source (does not limit --refresh)")
+    quota = models_read_parser("quota", "Show subscription quota windows and the balances of API-key sources")
+    quota.add_argument("--source", metavar="ID", help="Only print this source and the account it spends (does not limit --refresh)")
     quota.add_argument(
-        "--refresh", action="store_true", help="Fetch fresh quota from all subscriptions instead of the cached reading",
+        "--refresh", action="store_true",
+        help="Fetch fresh quota from all subscriptions instead of the cached reading (balances keep their own schedule)",
     )
 
     usage = models_read_parser("usage", "Show token usage and API-equivalent USD cost")

@@ -1087,6 +1087,79 @@ def test_removal_keeps_every_file_while_an_installer_cannot_be_shown_gone(monkey
     assert _install_lock_is_free(env)
 
 
+@pytest.mark.parametrize("end_state", ["gone", "zombie", "no_such_process"])
+def test_reap_abandoned_installs_accepts_access_denied_process_that_ends(monkeypatch, end_state):
+    """An exiting process whose /proc/PID/environ raises AccessDenied is treated as stopped once it ends."""
+
+    class FakeExitingProcess:
+        pid = 424242
+
+        def __init__(self) -> None:
+            self.checks = 0
+            self.signalled = False
+
+        def environ(self) -> dict[str, str]:
+            raise psutil.AccessDenied(self.pid)
+
+        def is_running(self) -> bool:
+            self.checks += 1
+            if self.checks == 1:
+                return True
+            return end_state != "gone"
+
+        def status(self) -> str:
+            if self.checks == 1:
+                return psutil.STATUS_RUNNING
+            if end_state == "zombie":
+                return psutil.STATUS_ZOMBIE
+            raise psutil.NoSuchProcess(self.pid)
+
+        def terminate(self) -> None:
+            self.signalled = True
+
+        def kill(self) -> None:
+            self.signalled = True
+
+    fake = FakeExitingProcess()
+    monkeypatch.setattr(desktop_backends, "processes_carrying_marker", lambda *args, **kwargs: [fake])
+
+    assert desktop_backends.reap_abandoned_desktop_backend_installs("runtime-1") is True
+    assert fake.checks >= 2
+    assert fake.signalled is False
+
+
+def test_reap_abandoned_installs_refuses_access_denied_process_that_stays_alive(monkeypatch):
+    """A still-alive unreadable process is refused unchanged and never signalled."""
+
+    class FakeAliveProcess:
+        pid = 424243
+
+        def __init__(self) -> None:
+            self.signalled = False
+
+        def environ(self) -> dict[str, str]:
+            raise psutil.AccessDenied(self.pid)
+
+        def is_running(self) -> bool:
+            return True
+
+        def status(self) -> str:
+            return psutil.STATUS_RUNNING
+
+        def terminate(self) -> None:
+            self.signalled = True
+
+        def kill(self) -> None:
+            self.signalled = True
+
+    fake = FakeAliveProcess()
+    monkeypatch.setattr(desktop_backends, "processes_carrying_marker", lambda *args, **kwargs: [fake])
+    monkeypatch.setattr(desktop_backends, "_EXITING_PROCESS_CONFIRM_TIMEOUT_SECONDS", 0.05, raising=False)
+
+    assert desktop_backends.reap_abandoned_desktop_backend_installs("runtime-1") is False
+    assert fake.signalled is False
+
+
 def test_removal_deletes_nothing_while_any_backend_is_being_installed(
     monkeypatch, capsys, tmp_path, owner_runtime_id, children
 ):

@@ -837,13 +837,10 @@ async def _publish_event_round_trip():
                     "data": {},
                 },
             )
+            mailbox = await client.post("/internal/events", json={"type": "mail.mailboxes.updated", "data": {}})
+            assert mailbox.status_code == 200
             bad_resp = await client.post("/internal/events", json={"type": "unsupported", "data": {}})
-        events = [
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-        ]
+        events = [await asyncio.wait_for(queue.get(), timeout=1.0) for _ in range(5)]
         return resp, queue_resp, definitions_resp, device_req_resp, bad_resp, events
     finally:
         inbox_events.bus.unsubscribe(sub_id)
@@ -870,6 +867,7 @@ def test_publish_event_endpoint_emits_allowlisted_bus_event():
         ("queue.updated", {"session_id": "ses_queue"}),
         ("definitions.updated", {"definition_type": "scheduled"}),
         ("device_requests.updated", {}),
+        ("mail.mailboxes.updated", {}),
     ]
 
 

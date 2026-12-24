@@ -33,6 +33,7 @@ export const InstanceAuthorizationProvider = ({
         provisional,
         reviseLatest: session.revise_latest === true,
         topicList: session.topic_list === true,
+        letters: session.letters === true,
       };
     }
     if (!session.authenticated || session.authorization_state !== 'current') {
@@ -43,6 +44,7 @@ export const InstanceAuthorizationProvider = ({
         capabilities: DENIED_INSTANCE_CAPABILITIES,
         reviseLatest: false,
         topicList: false,
+        letters: false,
       };
     }
     return {
@@ -54,6 +56,7 @@ export const InstanceAuthorizationProvider = ({
       provisional,
       reviseLatest: session.revise_latest === true,
       topicList: session.topic_list === true,
+      letters: session.letters === true,
     };
   }, [provisional, session]);
 

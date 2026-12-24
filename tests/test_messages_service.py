@@ -2781,15 +2781,15 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
     plan = [step for steps in plans for step in steps]
     expected_index = "ix_messages_unread_scope" if reader == "scope_counts" else "ix_messages_unread_session"
     unread_steps = [step for step in plan if expected_index in step]
-    assert len(unread_steps) == (1 if reader == "scope_counts" else 2), plan
+    assert len(unread_steps) == (1 if reader == "scope_counts" else 3), plan
     catalog = unread_steps[0]
     assert f"COVERING INDEX {expected_index} (" in catalog, catalog
     prefix = "platform=? AND type=? AND author=? AND read_at=?"
     assert all(prefix in step for step in unread_steps), unread_steps
-    # The extra JSON test can inspect only pending notices in the one reserved
-    # Session, never every ordinary notify or all communication history.
+    # Both metadata checks must seek a reserved or current Bot Session,
+    # never every ordinary notify or all communication history.
     if reader != "scope_counts":
-        assert "session_id=?" in unread_steps[1], unread_steps[1]
+        assert all("session_id=?" in step for step in unread_steps[1:]), unread_steps
     if reader == "single":
         # Publishers read on a plain connection: fetching the preview separately
         # from its count lets a concurrent commit produce a torn realtime card.
