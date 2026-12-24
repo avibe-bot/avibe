@@ -891,6 +891,12 @@ def _session_update(args, invocation: _ServiceInvocation):
             # Validate first so an archived/missing id is a clean not-found rather
             # than silently writing a title onto a soft-deleted row.
             previous_session = sessions_service.get_active_session(conn, session_id)
+            from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
+            if is_partner_topic(session_id):
+                caller = cli._default_session_id_from_caller(cli.caller_context_from_env(invocation.caller_env))
+                if caller and (not if_untitled or visible_bot_session_agent_id(conn, caller) !=
+                               previous_session['metadata']['partner_agent_id']):
+                    raise _session_not_found(session_id)
             title_source = (previous_session.get("metadata") or {}).get("title_source")
             updated = not (if_untitled and title_source in DELIBERATE_TITLE_SOURCES)
             route_fields: dict = {}

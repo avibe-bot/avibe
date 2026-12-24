@@ -6179,6 +6179,8 @@ class SessionTurnManager:
             )
 
         if materialized:
+            dispatcher = getattr(self.controller, 'message_dispatcher', None)
+            getattr(dispatcher, '_topic_privacy', {}).pop(target_turn_id, None)
             self._attach_accepted_agent_runs(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -10813,6 +10815,8 @@ class SessionTurnManager:
         """Publish one accepted immutable Message after its transaction commits."""
 
         if delivery_id.startswith(delivery_store.TOPIC_INPUT):
+            from core.partner_topics import publish_accepted
+            publish_accepted(self._sqlite_engine(), delivery_id)
             return
         if delivery_id.startswith("~quota_"):
             quota_notices.publish(self._sqlite_engine(), delivery_id)

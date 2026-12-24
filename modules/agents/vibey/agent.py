@@ -2690,6 +2690,9 @@ class VibeyAgent(BaseAgent):
             # A proxied hosted call shows once, as its card, when its result lands.
             return
         call = run.tool_calls.get(event.tool_call_id)
+        from core.tool_activity import private_topic_reply
+        if call and private_topic_reply(event.name, call.arguments):
+            return
         await self._emit_tool_line(run, event.name, dict(call.arguments) if call is not None else {}, call_id=event.tool_call_id)
 
     @staticmethod

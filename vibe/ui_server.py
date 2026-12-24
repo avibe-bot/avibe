@@ -13285,6 +13285,9 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         )
         from storage import message_deliveries
 
+        if is_partner_topic(session_id):
+            from core.partner_topics import project_pending
+            project_pending(conn, session_id, messages_result['messages'])
         queued = (
             _web_conversation_queue(conn, session_id, authorization_context)
             if can_chat
@@ -14216,6 +14219,9 @@ def sessions_messages_list(session_id: str):
             authorization_context=authorization_context,
             tail=tail,
         )
+        if is_partner_topic(session_id):
+            from core.partner_topics import project_pending
+            project_pending(conn, session_id, result['messages'])
         if tail and not any(
             (after_id, before_id, around_id, around_native_id, around_turn_id, around_run_id)
         ):
@@ -15151,6 +15157,8 @@ async def sessions_messages_create(session_id: str):
             return jsonify({'code': exc.code}), exc.status
         except (Refused, LookupError) as exc:
             return jsonify({'code': str(exc)}), 409
+        if delivery['state'] not in ('accepted', 'retired'):
+            row['delivery_pending'] = True
         if not row.pop('duplicate', False):
             if answered := row.pop('_answered', None):
                 broker.publish('message.updated', answered)

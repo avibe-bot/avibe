@@ -9,7 +9,7 @@ from core.im_reply import Refused
 from storage import message_deliveries as deliveries, messages_service, project_access_service as access
 from storage import topic_list, workbench_sessions_service as sessions
 from storage.agent_session_rows import is_bot_session, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import agent_sessions, messages
+from storage.models import agent_sessions, messages, message_deliveries
 
 PENDING = 'partner_topic_publications'
 
@@ -40,7 +40,7 @@ def send(engine, sid, context, payload, reader, author, language):
     topics._validate_text(text)
     try:
         answer = message_answers.parse(payload)
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
         raise topic_list.ListError(400, 'invalid_answer') from None
     client_id = answer.operation_id if answer and not answer.legacy else metadata.get('client_message_id')
     key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=None,
@@ -74,15 +74,51 @@ def send(engine, sid, context, payload, reader, author, language):
             facts[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [record]
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user',
                                       text=text, author_id=author, metadata=facts, native_message_id=mid)
-        delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text)
+        invite = not session['title'] and not session['metadata'].get('title_source')
+        delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite)
         now = deliveries.turn_now_iso()
         if answer:
             row['_answered'] = messages_service.get_message(conn, answer.request_id, session_id=sid)
         path = '$.pending_inputs."' + delivery['id'] + '"'
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(
             title=title, last_active_at=now, updated_at=now, agent_status='running',
-            metadata_json=func.json_set(agent_sessions.c.metadata_json, path, func.json(json.dumps([target, language])))))
+            metadata_json=func.json_set(agent_sessions.c.metadata_json, path, func.json(json.dumps([row['id'], language])))))
         return row, delivery
+
+
+def project_pending(conn, sid, rows):
+    # Probe only unsettled inputs, not history. Accepted inputs still owe an
+    # answer (the topic is running) but have reached the partner.
+    raw = conn.scalar(select(func.json_extract(agent_sessions.c.metadata_json, '$.pending_inputs')).where(
+        agent_sessions.c.id == sid))
+    pending = json.loads(raw or '{}')
+    if not pending:
+        return
+    c = message_deliveries.c
+    waiting = {pending[did][0] for did in conn.scalars(select(c.id).where(
+        c.id.in_(pending.keys()), c.state.not_in(('accepted', 'retired'))))}
+    for row in rows:
+        if row['id'] in waiting:
+            row['delivery_pending'] = True
+
+
+def publish_accepted(engine, mid):
+    """Clear the waiting mark for each input of a just-committed batch."""
+    from core import message_mirror
+
+    try:
+        with engine.connect() as conn:
+            meta = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == mid))
+            ids = json.loads(meta or '{}').get('merged_delivery_ids') or [mid]
+            for did in ids:
+                delivery = deliveries.get_delivery(conn, did)
+                if delivery and (sid := origin(delivery)):
+                    native = delivery['dedupe_key'].rsplit(':', 1)[-1]
+                    row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=native)
+                    if row and row['session_id'] == sid:
+                        message_mirror._publish_event('message.updated', row)
+    except Exception:
+        logging.getLogger(__name__).exception('Could not refresh accepted topic message')
 
 
 def origin(row):

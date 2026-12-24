@@ -429,6 +429,7 @@ class ConsolidatedMessageDispatcher:
 
     def __init__(self, controller):
         self.controller = controller
+        self._topic_privacy = OrderedDict()
         self._consolidated_message_ids: dict[str, str] = {}
         self._consolidated_message_buffers: dict[str, str] = {}
         self._consolidated_message_locks: dict[str, asyncio.Lock] = {}
@@ -3072,6 +3073,27 @@ class ConsolidatedMessageDispatcher:
         while len(self._harness_prompt_echo_order) > HARNESS_PROMPT_ECHO_MEMORY:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
+    def _topic_private(self, context, output):
+        from storage import message_deliveries as deliveries
+        from storage.db import get_cached_sqlite_engine
+
+        spec = context.platform_specific or {}
+        if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
+            return False
+        # The committed response is already classified in its writer. Otherwise
+        # use one indexed Turn probe, invalidated by any accepted steer.
+        if output.persisted_row_id and output.persisted_row_id.startswith(deliveries.TOPIC_INPUT):
+            return True
+        tid = spec.get('turn_token')
+        if not tid:
+            return True
+        if tid not in self._topic_privacy:
+            with get_cached_sqlite_engine().connect() as conn:
+                self._topic_privacy[tid] = deliveries.topic_only(conn, tid)
+            if len(self._topic_privacy) > 256:
+                self._topic_privacy.popitem(last=False)
+        return self._topic_privacy[tid]
+
     async def emit_agent_message(
         self,
         context: MessageContext,
@@ -3170,6 +3192,10 @@ class ConsolidatedMessageDispatcher:
             and not output_semantics.detached
             and current_runtime_turn
         )
+
+        topic_private = self._topic_private(context, output_semantics)
+        if topic_private and not mutates_turn_lifecycle:
+            return None
 
         # A native backend can finish with a visible error result (e.g. Vibey's
         # refused final row) rather than a separate backend_failure notice. It
@@ -3323,19 +3349,9 @@ class ConsolidatedMessageDispatcher:
                         "output_provenance": output_semantics.provenance(context),
                     },
                 )
-        # The durable result above belongs to the Turn. A topic-only reply
-        # has no second destination in the permanent conversation.
-        from storage import message_deliveries as deliveries
-        specific = context.platform_specific or {}
-        if visible_output_type and str(specific.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
-            def private_reply():
-                from storage.db import get_cached_sqlite_engine
-                with get_cached_sqlite_engine().connect() as conn:
-                    return deliveries.topic_only(conn, specific.get('turn_token'))
-
-            persisted = output_semantics.persisted_row_id
-            if (persisted.startswith(deliveries.TOPIC_INPUT) if persisted else await asyncio.to_thread(private_reply)):
-                enhanced, text, raw_text, level, result_footer = None, '', '', 'silent', None
+        if topic_private:
+            # Terminal evidence above belongs to the Turn, not the chat.
+            enhanced, text, raw_text, level, result_footer = None, '', '', 'silent', None
         # How an output with content is shown is decided once, by the presentation
         # policy (``core.presentation``); every branch below executes that decision,
         # and a decision outside what they can execute is refused rather than half-run.
