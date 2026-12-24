@@ -68,6 +68,9 @@ def lark_temp_ws_stop():
 # --- ASR (Voice Transcription, Telemetry, Status, Consent) ---
 
 
+_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+
+
 async def asr_transcribe():
     """Transcribe recorded audio (base64 JSON) via the avibe.bot ASR client and
     return the text for the composer to fill in. Reuses ``AudioAsrService`` — the
@@ -88,8 +91,14 @@ async def asr_transcribe():
     from modules.im.base import FileAttachment
 
     ui_server = _ui_server()
-    payload = request.json or {}
-    finalize_only = payload.get("finalize_only") is True
+    payload = request.json
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("finalize_only", False), bool)
+        or any(not isinstance(payload.get(key, ""), str) for key in ("name", "mime", "dictation_id"))
+    ):
+        return jsonify({"error": "invalid_dictation"}), 422
+    finalize_only = payload.get("finalize_only", False)
     data_b64 = payload.get("data") or ""
     raw = b""
     if not finalize_only:
@@ -97,13 +106,17 @@ async def asr_transcribe():
             return jsonify({"error": "data is required"}), 400
         if data_b64.startswith("data:") and "," in data_b64:
             data_b64 = data_b64.split(",", 1)[1]
+        # Each complete quartet yields three bytes minus the final padding.
+        padding = int(data_b64.endswith("=")) + int(data_b64.endswith("=="))
+        if len(data_b64) // 4 * 3 - padding > _MAX_AUDIO_BYTES:
+            return jsonify({"error": "file_too_large"}), 413
         try:
-            raw = base64.b64decode(data_b64)
+            raw = await asyncio.to_thread(base64.b64decode, data_b64, validate=True)
         except Exception:
             return jsonify({"error": "invalid base64"}), 400
         if not raw:
             return jsonify({"error": "empty audio"}), 400
-        if len(raw) > 25 * 1024 * 1024:
+        if len(raw) > _MAX_AUDIO_BYTES:
             return jsonify({"error": "file_too_large"}), 413
 
     name = (payload.get("name") or "voice.webm").strip() or "voice.webm"
@@ -156,14 +169,15 @@ async def asr_transcribe():
     ):
         return jsonify({"error": "invalid_dictation"}), 422
 
-    tmp_path = None
+    tmp_dir = None
     attachment = None
-    if raw:
-        suffix = Path(name).suffix or ".webm"
-        tmp_path = Path(tempfile.gettempdir()) / f"vibe_asr_{uuid.uuid4().hex[:8]}{suffix}"
-        tmp_path.write_bytes(raw)
-        attachment = FileAttachment(name=name, mimetype=mime, local_path=str(tmp_path), size=len(raw))
     try:
+        if raw:
+            # A cancelled request can remove the directory before a queued write starts.
+            tmp_dir = tempfile.TemporaryDirectory(prefix="vibe_asr_")
+            tmp_path = Path(tmp_dir.name) / ("voice" + (Path(name).suffix or ".webm"))
+            await asyncio.to_thread(tmp_path.write_bytes, raw)
+            attachment = FileAttachment(name=name, mimetype=mime, local_path=str(tmp_path), size=len(raw))
         try:
             result = await service.transcribe_voice_segment(
                 attachment,
@@ -191,9 +205,9 @@ async def asr_transcribe():
         except AudioAsrProtocolError:
             return jsonify({"error": "transcription_failed"}), 502
     finally:
-        if tmp_path is not None:
+        if tmp_dir is not None:
             try:
-                tmp_path.unlink()
+                await asyncio.to_thread(tmp_dir.cleanup)
             except OSError:
                 pass
     return jsonify(result)

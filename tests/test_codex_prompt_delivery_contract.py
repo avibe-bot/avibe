@@ -304,7 +304,7 @@ async def test_production_agent_instructions_are_last_in_native_baseline_and_ove
         assert baseline.startswith("# Avibe")
         assert baseline.endswith("\n\n" + custom)
         assert baseline.count(custom) == 1
-        guidance = prompt_text("codex-skill-reuse")
+        guidance = prompt_text("agent-working-principles")
         assert baseline.count(guidance) == 1
         assert "## Session Title" in baseline
         thread_id = await agent._start_or_resume_thread(

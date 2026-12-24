@@ -1160,10 +1160,10 @@ def test_web_title_prompt_defaults_to_current_session():
     assert '--title "' not in title_prompt
     assert "vibe session get" not in title_prompt
     assert "sesweb" not in title_prompt
-    assert "keeps a title the user or an Agent already set" in out
-    assert "silently set one concise, human-scannable Session title" in out
+    assert "leaves existing user/Agent titles intact" in out
+    assert "silently set one concise, human-scannable title" in out
     assert "without waiting for the user" in out
-    assert "do not rename it again" in out
+    assert "do not rename it unprompted once set" in out
     assert len(title_prompt.strip()) < 450
     assert "not set yet" not in out
     assert "auto-generated" not in out

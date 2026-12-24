@@ -334,13 +334,18 @@ def test_cli_default_for_a_caller_session_is_the_tree_and_its_json_keeps_the_new
 def test_the_who_sentence_in_the_prompt_names_flags_the_real_parser_takes():
     from vibe import cli
 
-    text = (ROOT / "core/prompts/harness-agents.md").read_text(encoding="utf-8")
-    (sentence,) = [ln for ln in text.splitlines() if ln.startswith("`vibe who` shows")]
+    roster = (ROOT / "core/prompts/harness-agents.md").read_text(encoding="utf-8")
+    (cli_line,) = [ln for ln in roster.splitlines() if ln.startswith("Collaborating via CLI:")]
+    skill = (ROOT / "skills/use-avibe-harness/SKILL.md").read_text(encoding="utf-8")
+    (who_row,) = [ln for ln in skill.splitlines() if "`vibe who`" in ln]
     parser = cli.build_parser()
-    for flag in re.findall(r"`(--[a-z-]+)(?: <id>)?`", sentence):
+    parser.parse_args(["who", "--all"])
+    parser.parse_args(["who", "set", "x"])
+    for flag in re.findall(r"`(--[a-z-]+)(?: <id>)?`", who_row):
         argv = ["who", flag] + (["x"] if flag == "--session-id" else [])
         parser.parse_args(argv)
-    assert "--all" in sentence and "--session-id" in sentence
+    assert "`vibe who --all`" in cli_line and "`vibe who set '<line>'`" in cli_line
+    assert "--all" in who_row and "--session-id" in who_row
 
 
 def test_tree_statement_count_does_not_grow_with_the_number_of_children(db):

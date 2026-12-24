@@ -247,6 +247,7 @@ def reserve_write_lock(conn: Connection) -> None:
     # caller for the busy timeout: the loop-writer census still counts it.
     loop_writers.mark_write_attempt(conn)
     conn.exec_driver_sql("BEGIN IMMEDIATE")
+    loop_writers.mark_writer_reserved(conn)
 
 
 def try_reserve_write_lock(conn: Connection) -> bool:
