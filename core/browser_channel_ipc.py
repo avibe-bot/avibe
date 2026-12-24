@@ -11,7 +11,7 @@ from fastapi import Request
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, StreamingResponse
 
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, HoldProof, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
@@ -20,6 +20,7 @@ from core.mobile_health_contract import MobileError, object_fields
 
 
 async def _events(service, ticket):
+    generation = service.generation
     try:
         connection = await service.attach(ticket)
     except MobileError as error:
@@ -30,6 +31,8 @@ async def _events(service, ticket):
         return
     supervisor = asyncio.create_task(service.supervise_account(connection)) if connection.admission.account else None
     try:
+        if connection.admission.account and not await asyncio.to_thread(device_channel_release.browser_account_channel_available, generation=generation):
+            return
         yield _frame({"type": "ready", "device_id": connection.admission.link.device_id, "connection_id": connection.id})
         while True:
             next_frame = asyncio.create_task(connection.frames.get())
@@ -37,7 +40,11 @@ async def _events(service, ticket):
             try:
                 await asyncio.wait((next_frame, closed), return_when=asyncio.FIRST_COMPLETED)
                 if closed.done():
-                    if connection.terminal_code is not None:
+                    if connection.admission.account and not await asyncio.to_thread(
+                        device_channel_release.browser_account_channel_available, generation=generation,
+                    ):
+                        break
+                    elif connection.terminal_code is not None:
                         yield _frame({"type": "error", "code": connection.terminal_code})
                     elif service.dropped_count(connection):
                         yield _frame({"type": "error", "code": "event_stream_overflow"})
@@ -52,7 +59,9 @@ async def _events(service, ticket):
                 frame = await service.offer_frame(connection, frame["request_id"])
             elif frame["type"] == "browser.read":
                 frame = await service.snapshot_frame(connection, frame)
-            if frame is not None:
+            if frame is not None and (connection.admission.account is None or await asyncio.to_thread(
+                device_channel_release.browser_account_channel_available, generation=generation,
+            )):
                 yield _frame(frame)
     finally:
         with CancelScope(shield=True):
@@ -84,9 +93,9 @@ def register_browser_channel_ipc(app, manager, read_body):
     service = manager.browser_channel = BrowserChannel(manager.browser_receiving_turn_live)
     envelopes = CredentialEnvelopes()
 
-    async def dispatch(request: Request, operation: str):
+    async def dispatch(request: Request, operation: str, *, account: bool):
         try:
-            if not device_channel_release.browser_channel_enabled():
+            if not (account or device_channel_release.SHIPS_BROWSER_CONNECTION):
                 raise MobileError("not_found", 404)
             # Leave room for the private IPC wrapper and its connection ID.
             limits = {"account-install": 24576, "snapshot-result": MAX_PROTECTED_FRAME_BYTES + 128}
@@ -95,7 +104,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 object_fields(data, {"ticket"})
                 return StreamingResponse(_events(service, data["ticket"]), media_type="application/x-ndjson")
             if operation == "ticket":
-                if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if account:
                     raise MobileError("not_found", 404)
                 object_fields(data, {"credential"})
                 return {"ticket": await service.issue_ticket(data["credential"])}
@@ -103,7 +112,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 "account-install", "account-recipient", "account-ticket", "account-revoke", "take-back",
                 "snapshot-result", "hold-recover",
             }:
-                if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if not account:
                     raise MobileError("not_found", 404)
                 if operation == "account-revoke":
                     object_fields(data, {"connection_id"})
@@ -141,7 +150,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 connection_id = data.pop("connection_id")
                 click = Click.from_frame(_frame({"type": "handover.click", **data}))
                 return await service.click(connection_id, click)
-            if operation == "chat" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            if operation == "chat" and account:
                 local = data.get("local_owner") is True
                 fields = {"local_owner"} if local else {"subject", "instance_id"}
                 object_fields(data, {"session_id"} | fields, {"hold_id"})
@@ -166,6 +175,10 @@ def register_browser_channel_ipc(app, manager, read_body):
                 if not isinstance(target, str) or not target or len(target) > 256:
                     raise MobileError("invalid_payload")
                 caller = _agent_caller(manager, data["caller_env"])
+                if account:
+                    from storage.browser_handover_receipts import reconcile
+
+                    await asyncio.to_thread(reconcile, caller.turn_id)
                 if verb == "request":
                     return await service.create(caller, target)
                 if verb == "cancel":
@@ -174,7 +187,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 if verb == "wait-for-user":
                     await service.wait_for_user(caller, target)
                     return {"hold_id": target, "code": "waiting_for_user"}
-                if verb == "continue-with" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if verb == "continue-with" and account:
                     occurrence = data.get("occurrence_id")
                     if not isinstance(occurrence, str) or not 0 < len(occurrence) <= 256:
                         raise MobileError("invalid_payload")
@@ -182,7 +195,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                     return {"hold_id": target, "code": "continuation_registered"}
                 if verb == "status":
                     return await service.status(caller, target)
-                if verb == "snapshot" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if verb == "snapshot" and account:
                     return JSONResponse(await service.snapshot(caller, target), headers={"Cache-Control": "no-store"})
             raise MobileError("not_found", 404)
         except MobileError as error:
@@ -190,7 +203,23 @@ def register_browser_channel_ipc(app, manager, read_body):
         except (SQLAlchemyError, SQLiteError, OSError):
             return JSONResponse({"code": "registry_unavailable"}, status_code=503)
 
-    app.add_api_route("/internal/browser-channel/{operation}", dispatch, methods=["POST"])
+    async def account_fenced_dispatch(request: Request, operation: str):
+        generation = service.generation
+        try:
+            if generation:
+                if (operation != "agent" and generation is not True
+                        and request.headers.getlist("X-Avibe-Browser-Generation") != [generation]):
+                    raise MobileError("authorization_unavailable", 503)
+                await asyncio.to_thread(device_channel_release.require_browser_account_channel, generation=generation)
+            response = await dispatch(request, operation, account=bool(generation))
+            if generation:
+                await asyncio.to_thread(device_channel_release.require_browser_account_channel, generation=generation)
+            return response
+        except MobileError as error:
+            return JSONResponse({"code": error.code}, status_code=error.status)
+
+    app.add_middleware(browser_channel_runtime.AccountOutput, path="/internal/browser-channel/")
+    app.add_api_route("/internal/browser-channel/{operation}", account_fenced_dispatch, methods=["POST"])
 
 
 async def _account_admission(service, envelopes, operation, data):
@@ -209,6 +238,7 @@ async def _account_admission(service, envelopes, operation, data):
     object_fields(data, fields)
     if type(data["key_version"]) is not int:
         raise MobileError("invalid_link", 403)
+    decision = await service.capture_decision()
     registration = await asyncio.to_thread(load_registered_browser_identity)
     if (data["binding_id"] != registration.binding_id or data["receipt_id"] != registration.receipt_id
             or data["key_version"] != registration.key_version):
@@ -218,12 +248,12 @@ async def _account_admission(service, envelopes, operation, data):
         raise MobileError("invalid_link", 403)
     if operation == "account-install":
         await asyncio.to_thread(
-            install_browser_link, registration, data["assertion"], data["challenge"], data["digest"],
+            install_browser_link, registration, data["assertion"], data["challenge"], data["digest"], decision=decision,
         )
         return {"ok": True}
     checked_at = time.monotonic()
     digest = credential_digest(envelopes.open_once(data["recipient"], data["sealed_credential"]))
-    result = await asyncio.to_thread(authenticate_browser_link, registration, digest)
+    result = await asyncio.to_thread(authenticate_browser_link, registration, digest, decision=decision)
     admission = replace(
         result.admission,
         account=AccountGrant(

@@ -4611,7 +4611,7 @@ def test_run_watch_stops_when_its_start_stamp_loses_to_a_reclaim(tmp_path: Path)
 #: never created, so ``_missing_watch_cwd_error`` fires on the real filesystem.
 _MISSING_CWD = "<missing-cwd>"
 
-#: One row per ``_run_watch`` branch that enqueues a completion hook. ALL FIVE of
+#: One row per ``_run_watch`` branch that enqueues a completion hook. All of
 #: them: every ``_commit_cycle_result`` call site that can produce a hook is a row
 #: here, so a branch cannot be added to production without a control below.
 #:
@@ -4624,6 +4624,14 @@ _MISSING_CWD = "<missing-cwd>"
 #: ``expect_cycle`` is False for the one branch that stops before the waiter spawns.
 _HOOK_BRANCHES: dict[str, dict] = {
     # exit 0 -> the event fired; the watch delivers the waiter's stdout.
+    # HFR-269: a forever waiter's last report and retirement are one transaction.
+    "done": {
+        "overrides": {"mode": "forever"},
+        "cycles": [_CycleResult(exit_code=65, stdout="merged", stderr="avibe-watch: done", timed_out=False)],
+        "occurrence": 2,
+        "expect_hook": "merged",
+        "expect_exit_code": 65,
+    },
     "success": {
         "overrides": {"mode": "once", "lifetime_timeout_seconds": 0},
         "cycles": [_CycleResult(exit_code=0, stdout="ci is green", stderr="", timed_out=False)],
@@ -4676,7 +4684,7 @@ _HOOK_BRANCHES: dict[str, dict] = {
 def _assert_branch_was_reached(branch: str, calls: list[str]) -> None:
     """The scenario is only wired if the branch under test was actually taken.
 
-    Four branches are reached by running a cycle. ``missing_cwd`` is reached by NOT
+    Any ordinary waiter branch is reached by running a cycle. ``missing_cwd`` is reached by NOT
     running one -- a spawned waiter there would mean the run took a different path --
     and the guarded result write the callers assert on is what proves it arrived.
     """
@@ -4999,6 +5007,9 @@ def test_the_atomic_stamp_and_its_hook_both_land_when_nothing_races_them(tmp_pat
 
     stored = ManagedWatchStore().get_watch(watch.id)
     assert stored is not None, f"the {branch} branch's definition is gone"
+    if branch == "done":
+        assert stored.last_error is None
+        assert _cycle_env(stored)[LAST_DELIVERY_ENV] == "1"
     assert stored.last_exit_code == _HOOK_BRANCHES[branch]["expect_exit_code"], (
         f"the {branch} branch's result transition did not commit: the definition records "
         f"exit {stored.last_exit_code!r}, not {_HOOK_BRANCHES[branch]['expect_exit_code']!r}"
@@ -5555,6 +5566,32 @@ def test_a_dropped_watch_mirror_recovers_with_no_unrelated_commit_to_wake_it() -
     )
 
 
+def test_replacing_a_done_waiter_rearms_it_but_renaming_does_not():
+    store = ManagedWatchStore()
+    command = {**_WATCH_FIXTURE_PAYLOAD, "session_id": None, "mode": "forever"}
+    watch = store.add_watch(**command)
+    store.mark_cycle_result(watch.id, exit_code=65, error=None, disable=True, event_detected=True)
+    renamed = store.update_watch(watch.id, **{**command, "name": "updated"})
+    assert not renamed.enabled
+    replaced = store.update_watch(watch.id, **{**command, "command": ["other-waiter"]})
+    assert replaced.enabled and replaced.retired_at is None and replaced.last_exit_code is None
+    assert _cycle_env(replaced)[LAST_DELIVERY_ENV] == "1"
+
+
+def test_done_requires_a_forever_waiter_and_an_exact_stderr_line():
+    once = SimpleNamespace(mode="once", id="wat_9", metadata={})
+    forever = SimpleNamespace(mode="forever", id="wat_9", metadata={})
+    assert "AVIBE_WATCH_DONE_EXIT_CODE" not in _cycle_env(once)
+    assert _cycle_env(forever)["AVIBE_WATCH_DONE_EXIT_CODE"] == "65"
+    marker = "avibe-watch: done"
+    done = watches_module._is_done_cycle
+    assert done(forever, _CycleResult(65, "", "log\n" + marker + "\n", False))
+    assert not done(once, _CycleResult(65, "", marker, False))
+    assert not done(forever, _CycleResult(65, marker, "", False))
+    assert not done(forever, _CycleResult(65, "", "missing " + marker, False))
+    assert not done(forever, _CycleResult(64, "", marker, False))
+
+
 def test_quiet_cycle_marker_must_be_a_line_of_its_own() -> None:
     """The marker is a protocol line, not a substring.
 
@@ -5746,16 +5783,16 @@ def test_the_cycle_environment_carries_the_watch_and_its_delivery_count() -> Non
     reads as "nothing delivered yet" -- the direction that reports a staged event twice
     rather than advancing past one that never left.
     """
-    assert _cycle_env(SimpleNamespace(id="wat_9", metadata={})) == {
+    assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={})) == {
         WATCH_ID_ENV: "wat_9",
         LAST_DELIVERY_ENV: "",
     }
-    assert _cycle_env(SimpleNamespace(id="wat_9", metadata={DELIVERY_ACK_METADATA_KEY: 3})) == {
+    assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={DELIVERY_ACK_METADATA_KEY: 3})) == {
         WATCH_ID_ENV: "wat_9",
         LAST_DELIVERY_ENV: "3",
     }
     for broken in ("3", True, 0, -1, None, {"count": 3}):
-        assert _cycle_env(SimpleNamespace(id="wat_9", metadata={DELIVERY_ACK_METADATA_KEY: broken})) == {
+        assert _cycle_env(SimpleNamespace(id="wat_9", mode="once", metadata={DELIVERY_ACK_METADATA_KEY: broken})) == {
             WATCH_ID_ENV: "wat_9",
             LAST_DELIVERY_ENV: "",
         }
@@ -5771,6 +5808,7 @@ def test_managed_watch_service_names_the_watch_in_the_cycle_environment(tmp_path
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
     echoed = tmp_path / "watch-id.txt"
+    echoed_tmp = tmp_path / "watch-id.txt.tmp"
     watch = store.add_watch(
         name="Identity echo waiter",
         session_key="slack::channel::C123",
@@ -5779,7 +5817,8 @@ def test_managed_watch_service_names_the_watch_in_the_cycle_environment(tmp_path
             "-c",
             (
                 "import os, pathlib; "
-                f"pathlib.Path({str(echoed)!r}).write_text(os.environ.get('AVIBE_WATCH_ID', ''))"
+                f"pathlib.Path({str(echoed_tmp)!r}).write_text(os.environ.get('AVIBE_WATCH_ID', ''), encoding='utf-8'); "
+                f"os.replace({str(echoed_tmp)!r}, {str(echoed)!r})"
             ),
         ],
         shell_command=None,

@@ -19,7 +19,7 @@ from config.v2_config import (
     ModelHubSourceConfig,
     ModelHubSourceStateConfig,
 )
-from core.os_errors import format_os_errno, local_error_detail
+from core.os_errors import format_os_errno, local_error_detail, local_os_errno
 from storage.models import MESSAGE_TURN_ID_SQL, agent_sessions, messages
 from vibe.i18n import t as i18n_t
 
@@ -269,6 +269,18 @@ def _runtime_payload(status: EngineStatus, *, enabled: bool) -> dict:
     }
 
 
+def _resume_cause(error: Exception) -> str:
+    # The public error suppresses its engine exception. Never log either one's text.
+    cause = error.__context__ if isinstance(error, ModelHubError) and error.__context__ is not None else error
+    reason = getattr(cause, "reason", None) or (cause.args[0] if cause.args else None)
+    if type(reason) is str and reason in {
+        "model_hub_engine_install_already_running", "engine_owner_busy", "engine_recovery_waiting_for_idle",
+        "engine_recovery_pending", "engine_withdrawn", "engine_updating", "previous_engine_alive"}:
+        return reason
+    code = local_os_errno(cause)
+    return type(cause).__name__ + (f":{code}" if code is not None else "")
+
+
 async def ensure_runtime_dependency(
     adapter: EngineAdapter,
     *,
@@ -369,7 +381,7 @@ class _ModelHubUsageAndProbeMixin:
                 name="model-hub-runtime-resume",
             )
 
-    async def _resume_runtime_intent(self) -> None:
+    async def _resume_runtime_intent(self) -> bool | None:
         while True:
             self._runtime_resume_retry_requested = False
             self._runtime_resume_failed = False
@@ -381,7 +393,7 @@ class _ModelHubUsageAndProbeMixin:
                 # Preparing may download the engine. Like every demand path, it
                 # holds no lifecycle lock, so an explicit start or stop is served
                 # meanwhile instead of after the download.
-                await self._prepare_engine_for_demand()
+                await self._prepare_engine_for_demand(wait_for_resume=False)
                 async with self._runtime_lifecycle_lock:
                     # An explicit stop clears the intent; `stop()` retires this
                     # resume. Either way it must not start the engine.
@@ -395,8 +407,8 @@ class _ModelHubUsageAndProbeMixin:
                     self._runtime_resume_deferred = (
                         getattr(status, "health", None) is EngineHealth.INSTALLING
                     )
-                return
-            except Exception:
+                return getattr(status, "health", None) is EngineHealth.OK
+            except Exception as exc:
                 if (
                     self._runtime_resume_retry_requested
                     and not self._runtime_resume_stopped
@@ -404,7 +416,7 @@ class _ModelHubUsageAndProbeMixin:
                     and self.store.load().enabled
                 ):
                     logger.info(
-                        "Model Hub runtime resume retrying after startup dependency reconcile"
+                        "Model Hub runtime resume retrying after startup dependency reconcile cause=%s", _resume_cause(exc)
                     )
                     continue
                 if (
@@ -413,7 +425,7 @@ class _ModelHubUsageAndProbeMixin:
                     and self.store.load().enabled
                 ):
                     self._runtime_resume_failed = True
-                logger.exception("Model Hub runtime resume failed; the engine is prepared on demand")
+                logger.error("Model Hub runtime resume failed; the engine is prepared on demand cause=%s", _resume_cause(exc))
                 return
 
     async def _ensure_runtime_dependency(
@@ -1979,7 +1991,7 @@ class _ModelHubUsageAndProbeMixin:
                 # marks come from the catalog copy of its last sync. Syncing
                 # here gives an explicit start the current copy's marks.
                 self._engine_synced = False
-            await self._prepare_engine_for_demand()
+            await self._prepare_engine_for_demand(wait_for_resume=False)
             status = await self._engine_call(self.adapter.start())
             self._runtime_resume_failed = False
             self._runtime_resume_deferred = (
@@ -2014,6 +2026,7 @@ class _ModelHubUsageAndProbeMixin:
                 updated.enabled = False
                 updated.runtime_default_applied = True
                 await self._save_projection_neutral(previous, updated)
+                self._startup_wait_stopped.set()
                 self._runtime_resume_failed = False
                 self._runtime_resume_deferred = False
                 self._runtime_resume_retry_requested = False

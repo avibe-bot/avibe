@@ -498,7 +498,7 @@
       "@typescript-eslint/no-explicit-any": 1
     },
     "src/components/workbench/search/SearchResultGroup.tsx": {
-      "avibe/localized-user-text": 2
+      "avibe/localized-user-text": 1
     },
     "src/components/workbench/skills/AddSkillDialog.tsx": {
       "avibe/localized-user-text": 1

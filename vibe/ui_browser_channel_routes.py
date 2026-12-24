@@ -95,7 +95,7 @@ def register_browser_channel_routes(app):
 
             try:
                 if (not device_channel_release.SHIPS_BROWSER_CONNECTION
-                        or device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL):
+                        or device_channel_release.browser_account_channel_enabled()):
                     raise MobileError("not_found", 404)
                 if request.url.scheme != "https":
                     raise MobileError("secure_transport_required", 403)

@@ -1057,6 +1057,85 @@ describe('WatchDetail runtime', () => {
     expect(html).toMatch(/<details(?![^>]*\bopen\b)[^>]*>/);
   });
 
+  it('renders a waiter-retired forever Watch (exit 65) as finished, not failed or paused', () => {
+    const html = render(
+      <WatchDetail
+        watch={watch({
+          mode: 'forever',
+          enabled: false,
+          retry_exit_codes: [75],
+          health: 'healthy',
+          lifecycle_state: 'finished',
+          lifecycle_detail: 'normal',
+          retired_at: '2026-12-23T12:00:00Z',
+          last_finished_at: '2026-12-23T12:00:00Z',
+          last_exit_code: 65,
+          last_error: null,
+          process_alive: false,
+        })}
+        onToggleEnabled={() => undefined}
+        pending={false}
+      />,
+    );
+
+    expect(html).toContain(`>${en.harness.lifecycle.normal}<`);
+    expect(html).not.toContain(`>${en.harness.lifecycle.paused}<`);
+    expect(html).not.toContain(en.harness.failure.generic);
+    expect(html).not.toContain(`>${en.harness.detail.failureSummary}<`);
+    expect(html).toContain(`>${en.harness.detail.finished}<`);
+    expect(html).toContain(en.harness.detail.endedByWaiter);
+    expect(html).toContain('<span class="font-mono text-[11px] text-muted">65</span>');
+    expect(html).not.toContain('text-pink-ink');
+    expect(zh.harness.detail.finished).toBeTruthy();
+    expect(zh.harness.detail.endedByWaiter).toBeTruthy();
+
+    const whileFinalFollowUpRuns = render(
+      <WatchDetail
+        watch={watch({
+          mode: 'forever',
+          enabled: false,
+          retry_exit_codes: [75],
+          health: 'healthy',
+          lifecycle_state: 'running',
+          lifecycle_detail: null,
+          retired_at: '2026-12-23T12:00:00Z',
+          last_finished_at: '2026-12-23T12:00:00Z',
+          last_exit_code: 65,
+          last_error: null,
+          process_alive: false,
+        })}
+        onToggleEnabled={() => undefined}
+        pending={false}
+      />,
+    );
+    expect(whileFinalFollowUpRuns).toContain(`>${en.harness.lifecycle.running}<`);
+    expect(whileFinalFollowUpRuns).not.toContain(en.harness.failure.generic);
+    expect(whileFinalFollowUpRuns).not.toContain(`>${en.harness.detail.failureSummary}<`);
+    expect(whileFinalFollowUpRuns).toContain('<span class="font-mono text-[11px] text-muted">65</span>');
+    expect(whileFinalFollowUpRuns).not.toContain('text-pink-ink');
+
+    const bare65 = render(
+      <WatchDetail
+        watch={watch({
+          mode: 'forever',
+          enabled: true,
+          retry_exit_codes: [75],
+          health: 'failing',
+          lifecycle_state: 'waiting',
+          lifecycle_detail: null,
+          retired_at: null,
+          last_exit_code: 65,
+          last_error: 'watch waiter exited with code 65',
+        })}
+        onToggleEnabled={() => undefined}
+        pending={false}
+      />,
+    );
+    expect(bare65).toContain(en.harness.failure.generic);
+    expect(bare65).toContain('<span class="font-mono text-[11px] text-pink-ink">65</span>');
+    expect(bare65).not.toContain(en.harness.detail.endedByWaiter);
+  });
+
   it('keeps configured retry and no-event exits neutral', () => {
     for (const last_exit_code of [64, 75]) {
       const html = render(
