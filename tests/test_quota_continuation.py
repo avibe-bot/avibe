@@ -897,6 +897,49 @@ async def test_clock_step_during_previous_turn_does_not_retire_due_wait(managers
     assert [tid for tid, _ in starts] == [trial]
 
 
+def test_unrelated_turn_growth_does_not_add_work_to_a_wait(managers):
+    from storage import quota_episode
+
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, "ses_other")
+    with engine.begin() as conn:
+        notice, _, _ = seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        owner = quota.pending(conn, SID)
+        _, _, inputs = seed_failed_notice(conn, session_id="ses_other")
+        params = {"sid": SID, "anchor": notice["id"], "current": ""}
+        db = conn.connection.driver_connection
+
+        def count_steps():
+            steps = 0
+
+            def step():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            db.set_progress_handler(step, 1)
+            try:
+                assert quota.current_cut(conn, owner)
+                assert quota.current_ending(conn, owner, for_notice=True)
+                assert conn.exec_driver_sql(quota_episode._COMPLETED_SINCE, params).scalar() == 0
+            finally:
+                db.set_progress_handler(None, 0)
+            return steps
+
+        before = count_steps()
+        conn.exec_driver_sql("""
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+            INSERT INTO session_turns(id, session_id, initial_delivery_id, backend, state, terminal_outcome,
+                                      start_receipt_outcome, created_at, updated_at, terminal_at)
+            SELECT 'other_'||i, 'ses_other', ?, 'codex', 'terminal', 'not_written', 'not_written', ?, ?, ? FROM n
+        """, (inputs[0]["id"], *([store.turn_now_iso()] * 3)))
+        assert count_steps() <= before + 10
+    assert _claim(gate, _observe(gate))
+    with engine.connect() as conn:
+        assert quota.current_ending(conn, owner, for_notice=True)
+        assert quota.current_cut(conn, owner) is None  # A live trial prevents a second claim.
+
+
 def test_scoped_read_plans_and_remote_authority_loss(managers):
     gate, _, engine, _, _ = managers
     plans = []
@@ -927,7 +970,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
         retired = store.get_delivery(conn, seen.delivery_id)
         assert retired["state"] == "retired" and "quota_ending_superseded" not in retired["delivery_history_json"]
     assert all("SEARCH" in plan for plan in plans), plans
-    for key in ("dedupe_key=?", "turn_id=?", "SEARCH later USING INTEGER PRIMARY KEY (rowid>?)", "session_id=? AND state=?"):
+    for key in ("dedupe_key=?", "turn_id=?", "ix_session_turns_session_outcome (session_id=?)", "session_id=? AND state=?"):
         assert any(key in plan for plan in plans), plans
 
 

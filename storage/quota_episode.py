@@ -29,11 +29,11 @@ def clear(conn: Connection, sid: str) -> None:
     conn.execute(state_meta.delete().where(state_meta.c.key == _key(sid)))
 
 
-# One live Turn per Session. Seek from the cut, not through the Session's
-# completed history. A completion being labelled cannot retire its own label.
+# One live Turn per Session. Use the Session's completed Turns, comparing
+# insertion order with the anchor. A completion cannot retire its own label.
 _COMPLETED_SINCE = """
     SELECT EXISTS (
-        SELECT 1 FROM session_turns AS later NOT INDEXED
+        SELECT 1 FROM session_turns AS later INDEXED BY ix_session_turns_session_outcome
         WHERE later.session_id=:sid AND later.rowid > cut.rowid
         AND later.terminal_outcome='completed' AND later.id<>:current
     ) FROM messages AS m JOIN session_turns AS cut ON cut.id=json_extract(m.metadata_json, '$.turn_id')

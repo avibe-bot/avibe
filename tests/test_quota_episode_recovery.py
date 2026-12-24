@@ -38,7 +38,7 @@ def test_spent_receipt_and_compaction_are_bounded_seeks(episode):
         completed = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + quota_episode._COMPLETED_SINCE,
                                          {"sid": "ses_main", "anchor": "notice", "current": ""})
         plans = [row[-1] for row in completed]
-        for seek in ("SEARCH later USING INTEGER PRIMARY KEY (rowid>?)", "SEARCH m USING", "SEARCH cut USING"):
+        for seek in ("ix_session_turns_session_outcome (session_id=? AND terminal_outcome=?)", "SEARCH m USING", "SEARCH cut USING"):
             assert any(seek in plan for plan in plans), plans
         edges = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + _QUOTA_EDGES, {"member": "ses_main", "bound": None})
         assert any("ix_agent_events_turn_sequence_id (turn_id=?)" in row[-1] for row in edges)

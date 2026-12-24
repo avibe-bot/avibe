@@ -293,11 +293,12 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
         return None
     # A definitive no-write (including a lost trial before its native fence)
     # never took the Session forward. Any other intervening ending did.
-    # Seek from the cut in insertion order. The Session index walks old Turns,
-    # and a clock step can put an earlier Turn on the wrong side of the cut.
-    later = conn.scalar(text("""SELECT 1 FROM session_turns AS cut CROSS JOIN session_turns AS later NOT INDEXED
+    # Seek this Session, then compare insertion order. The Turn shape constraint
+    # equates a non-null outcome with a terminal state; a claim also counts live work.
+    later = conn.scalar(text("""SELECT 1 FROM session_turns AS cut
+        CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
         WHERE cut.id=:tid AND later.rowid > cut.rowid AND later.session_id=:sid
-        AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.state='terminal') LIMIT 1
+        AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.terminal_outcome IS NOT NULL) LIMIT 1
     """), {"tid": turn["id"], "sid": owner["session_id"], "claim": not for_notice})
     return None if later else (turn, cut)
 
