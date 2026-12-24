@@ -27,21 +27,25 @@ export function countTopicUnread(
     counted.set(id, count);
     all += count;
   }
-  return numbers((id) => counted.get(id) ?? 0, places, all);
+  return numbers((id) => counted.get(id) ?? 0, state, places, all);
 }
 
 /** Before the page has its own map: what the list's answer counted. */
 function fromAnswer(state: TopicState): TopicUnread {
   const rows = new Map(Object.values(state.groups).flatMap((group) => (group.sessions ?? []).map((row) => [row.id, row.unread ?? 0] as const)));
-  return numbers((id) => rows.get(id) ?? 0, state.readUnread, Object.values(state.readUnread).reduce((sum, count) => sum + count, 0));
+  return numbers((id) => rows.get(id) ?? 0, state, state.readUnread, Object.values(state.readUnread).reduce((sum, count) => sum + count, 0));
 }
 
-function numbers(of: (id: string) => number, places: Record<string, number>, all: number): TopicUnread {
+function numbers(of: (id: string) => number, state: TopicState, places: Record<string, number>, all: number): TopicUnread {
   const total = (place: TopicPlace) => places[keyOf(place)] ?? 0;
   return {
     of,
     total,
-    beyond: (place, shownIds) => Math.max(0, total(place) - shownIds.reduce((sum, id) => sum + of(id), 0)),
+    // A row can be drawn a moment longer where its chat no longer stands (the list holds
+    // still under a finger). It is counted at its new place, so it takes nothing off here.
+    beyond: (place, shownIds) => Math.max(0, total(place) - [...new Set(shownIds)]
+      .filter((id) => placeOf(state, id) === place)
+      .reduce((sum, id) => sum + of(id), 0)),
     all: () => all,
   };
 }

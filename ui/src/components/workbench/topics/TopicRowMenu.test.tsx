@@ -599,15 +599,10 @@ describe('TopicRowMenu', () => {
     expect(commitOwnAction).toHaveBeenCalledWith({ topic: 'ses_demo_1' });
   });
 
-  it('swallows a stray post-long-press click on lift until the next pointerdown', async () => {
+  it('allows an immediate click without a preceding pointerdown (e.g. screen reader) since rows arm the long-press guard themselves', async () => {
     renderMenu({ mode: 'sheet' });
 
-    // Synthetic click immediately after long-press lift (no preceding pointerdown) is swallowed.
     fireEvent.click(screen.getByRole('button', { name: /Pin/i }));
-    expect(mocks.setSessionPinned).not.toHaveBeenCalled();
-
-    // Real next tap (pointerdown -> click) goes through normally.
-    tap(screen.getByRole('button', { name: /Pin/i }));
     expect(mocks.setSessionPinned).toHaveBeenCalledTimes(1);
   });
 
