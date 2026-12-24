@@ -48,8 +48,8 @@ vi.mock('../LazyNewProjectDialog', () => {
   return { LazyNewProjectDialog: Object.assign(Dialog, { preload: vi.fn(async () => undefined) }) };
 });
 
-const bot = (handle: string, name: string) =>
-  ({ handle, display_name: name, avatar: null, builtin: handle === 'main', session_id: `ses_${handle}` } as Bot);
+const bot = (handle: string, name: string, added = '2026-11-01T00:00:00Z') =>
+  ({ handle, display_name: name, avatar: null, builtin: handle === 'main', session_id: `ses_${handle}`, created_at: added } as Bot);
 
 function Where() {
   const location = useLocation();
@@ -88,7 +88,8 @@ describe('the plus of the one list', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     mocks.capabilities = { can_chat: true, can_manage_projects: true, can_use_files: true };
-    mocks.bots = [bot('main', 'Main'), bot('product', 'Product'), bot('cso', 'Security')];
+    // As the server lists them: by when he last wrote to each.
+    mocks.bots = [bot('main', 'Main', '2026-12-01T00:00:00Z'), bot('cso', 'Security', '2026-11-20T00:00:00Z'), bot('product', 'Product', '2026-11-08T00:00:00Z')];
     mocks.loaded = true;
     mocks.owner = true;
     mocks.mainBotUnavailable = null;
@@ -96,11 +97,11 @@ describe('the plus of the one list', () => {
   });
   afterEach(cleanup);
 
-  it.each(['phone', 'sidebar'] as const)('asks with whom, and one tap on a face leads to the topic (%s)', (variant) => {
+  it.each(['phone', 'sidebar'] as const)('asks with whom, the main partner first and then as they were added, and one tap on a face leads to the topic (%s)', (variant) => {
     show(<TopicPlusMenu variant={variant} />);
     pressPlus();
     expect(screen.getByRole('dialog', { name: '和谁聊' })).toBeTruthy();
-    expect(faces()).toEqual([expect.stringContaining('Main'), expect.stringContaining('Security'), expect.stringContaining('Product'), '临时 Agent']);
+    expect(faces()).toEqual([expect.stringContaining('Main'), expect.stringContaining('Product'), expect.stringContaining('Security'), '临时 Agent']);
 
     fireEvent.click(face('product'));
     expect(where()).toBe('/topics/new?with=product');
@@ -111,7 +112,7 @@ describe('the plus of the one list', () => {
     pressPlus();
     const before = faces();
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
-    mocks.bots = [bot('main', 'Main'), bot('cso', 'Security'), bot('product', 'Product')];
+    mocks.bots = [mocks.bots[0], mocks.bots[2], mocks.bots[1]];
     pressPlus();
     expect(faces()).toEqual(before);
   });

@@ -2,7 +2,7 @@ import * as React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, Folder, Loader2, MessageSquare, X } from 'lucide-react';
+import { ArrowLeft, Loader2, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -370,25 +370,16 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
             <ArrowLeft className="size-3.5" />
           </Button>
           {partnerName !== null
-            ? <BotAvatar avatar={partner?.avatar ?? null} name={partnerName} size={24} inList />
-            : <NeutralAgentFace backend={selectedAgent?.backend} size={24} />}
+            ? <BotAvatar avatar={partner?.avatar ?? null} name={partnerName} size={28} />
+            : <NeutralAgentFace size={28} />}
           <h1 className="-ml-1 min-w-0 truncate text-[15px] font-semibold text-foreground">
             {partnerName ?? t('topics.new.title')}
           </h1>
-          {activeProject ? (
-            <span data-new-topic-project={activeProject.id} className="ml-auto flex min-w-0 items-center gap-1 text-xs text-muted">
-              <Folder className="size-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate">{activeProject.display_name}</span>
-            </span>
-          ) : null}
         </div>
       </div>
 
-      {/* Empty transcript area (matches P10); overflow-hidden keeps landscape/keyboard tight viewports clean. */}
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 overflow-hidden px-6 text-center">
-        <MessageSquare className="size-8 shrink-0 text-muted/60" strokeWidth={1.6} aria-hidden="true" />
-        <p className="text-[13px] text-muted">{t('chat.transcriptEmpty')}</p>
-      </div>
+      {/* Nothing stands here before the first word (ui/design: the plus). */}
+      <div className="min-h-0 flex-1" />
 
       <div
         className="shrink-0 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 md:px-8 md:pb-4"

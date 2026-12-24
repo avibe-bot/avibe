@@ -414,7 +414,9 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         ...baseWritableActions.filter((action) => action.group === 'lifecycle'),
       ]
     : [];
-  const headerSessionActions = [...findActions, ...writableHeaderActions];
+  // A topic with a partner has no menu (ui/design: the plus): its title renames it, the rest is on its
+  // row in the list.
+  const headerSessionActions = topicPartner ? [] : [...findActions, ...writableHeaderActions];
   const hasSessionActions = headerSessionActions.length > 0;
   // Compact also serves narrow desktop windows, which keep their session menu.
   const mobileDevice = isNativeShell() || isIosDevice()
@@ -452,7 +454,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         </Button>
         {topicPartner && (
           <span role="img" aria-label={topicPartner.name} title={topicPartner.name} className="-mr-1 inline-grid shrink-0">
-            <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={24} inList />
+            <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={28} />
           </span>
         )}
         {conversationBot ? (
@@ -462,6 +464,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             key={session.id}
             ref={titleFieldRef}
             title={session.title}
+            caption={topicPartner?.name}
             onCommit={(title) => onPatch({ title })}
             readOnly={readOnly || botConversation}
           />
@@ -577,11 +580,13 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
 interface TitleFieldProps {
   title: string | null;
   onCommit: (next: string | null) => void;
+  /** Whom the chat is with, small under the title (a topic with a partner). */
+  caption?: string;
   // Archived session: render the title as plain text, with no edit affordance.
   readOnly?: boolean;
 }
 
-const TitleField = forwardRef<TitleFieldHandle, TitleFieldProps>(({ title, onCommit, readOnly }, ref) => {
+const TitleField = forwardRef<TitleFieldHandle, TitleFieldProps>(({ title, caption, onCommit, readOnly }, ref) => {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(title ?? '');
@@ -610,7 +615,15 @@ const TitleField = forwardRef<TitleFieldHandle, TitleFieldProps>(({ title, onCom
     [readOnly],
   );
 
+  const captioned = caption === undefined ? null : (
+    <>
+      <span className="max-w-full truncate text-sm font-semibold leading-tight text-foreground">{title || t('chat.untitled')}</span>
+      <span className="max-w-full truncate text-xs font-normal leading-tight text-muted">{caption}</span>
+    </>
+  );
+
   if (readOnly) {
+    if (captioned) return <span className="flex min-w-0 flex-1 flex-col items-start">{captioned}</span>;
     return (
       <span className="min-w-0 flex-1 truncate text-[16px] font-bold text-foreground">
         {title || t('chat.untitled')}
@@ -626,9 +639,12 @@ const TitleField = forwardRef<TitleFieldHandle, TitleFieldProps>(({ title, onCom
       <button
         type="button"
         onClick={() => setEditing(true)}
-        className="-mx-1.5 inline-flex min-w-0 items-center truncate rounded-md px-1.5 py-0.5 text-left text-[16px] font-bold text-foreground transition-colors hover:bg-wash"
+        className={clsx(
+          '-mx-1.5 inline-flex min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-foreground transition-colors hover:bg-wash',
+          captioned ? 'flex-col items-start' : 'items-center text-[16px] font-bold',
+        )}
       >
-        <span className="truncate">{title || t('chat.untitled')}</span>
+        {captioned ?? <span className="truncate">{title || t('chat.untitled')}</span>}
       </button>
     );
   }

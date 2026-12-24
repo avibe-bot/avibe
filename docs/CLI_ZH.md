@@ -905,7 +905,7 @@ vibe bot remove cso
 Turn 之前（他人的修改）和之后（伙伴自己的修改）自动提交，从不压缩历史。
 
 每个命令输出一个 `bot` 对象，包含 `handle`、`display_name`、`avatar`、`role`、
-`agent_name`、`session_id`、`builtin`、`hide_details`、`last_user_message_at`（你最近
+`agent_name`、`session_id`、`builtin`、`hide_details`、`created_at`、`last_user_message_at`（你最近
 一次给它发消息的时间，没有则为 `null`）和 `directory`（`list` 输出 `bots`，`remove`
 输出 `bot_removed`）。
 

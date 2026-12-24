@@ -27,6 +27,8 @@ export type Bot = {
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
+  /** When it was added (ISO); owner rows only. */
+  created_at?: string | null;
   /** When the user last wrote to it (ISO); owner rows only. */
   last_user_message_at?: string;
 };
@@ -270,9 +272,9 @@ function parseBotAvatar(value: unknown): BotAvatar | null {
   return null;
 }
 
-/** The Bots at places that never move, for a pick the hand learns: the main one first, then by
- *  handle. Lists that show who is talking keep the server's order instead (`BotsState.bots`). */
+/** The Bots at places that never move, for a pick the hand learns: the main one first, then as
+ *  they were added. Lists that show who is talking keep the server's order (`BotsState.bots`). */
 export function botsInFixedOrder(bots: readonly Bot[]): Bot[] {
-  return [...bots].sort((a, b) =>
-    a.builtin === b.builtin ? (a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0) : a.builtin ? -1 : 1);
+  const place = (bot: Bot) => `${bot.builtin ? 0 : 1} ${bot.created_at ?? ''} ${bot.handle}`;
+  return [...bots].sort((a, b) => (place(a) < place(b) ? -1 : place(a) > place(b) ? 1 : 0));
 }

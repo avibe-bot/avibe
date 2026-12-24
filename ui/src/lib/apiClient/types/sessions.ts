@@ -265,8 +265,8 @@ export type WorkbenchEventHandlers = {
 // One row from the platform-agnostic ``messages`` table.
 export type WorkbenchMessage = {
   id: string;
-  /** In a partner's main chat: everything in this row was said in a topic with it. */
-  owner_topic?: boolean;
+  /** His message in a topic with a partner, until the partner has received it; then absent. */
+  delivery_pending?: boolean;
   scope_id: string | null;
   session_id: string | null;
   platform: string;

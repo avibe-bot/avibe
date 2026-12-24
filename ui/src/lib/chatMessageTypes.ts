@@ -35,11 +35,6 @@ export const isAgentRenderedNotice = (message: {
 // becomes transcript-visible exactly once: when the flush mints it ``annotation``.
 export const isTranscriptMessage = (message: { type: string }): boolean => specFor(message.type).transcript;
 
-// What belongs to a topic with a partner reaches the partner in its main chat. It is said
-// in the topic, so the main chat does not show it a second time (Product, 2026-12-25). The
-// server marks a row only when everything in it came from a topic; a joined one is shown.
-export const isTopicEcho = (message: { owner_topic?: boolean }): boolean => message.owner_topic === true;
-
 type TerminalMessageCandidate = {
   type: string;
   metadata?: Record<string, unknown> | null;

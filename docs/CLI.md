@@ -1343,7 +1343,7 @@ commits it before each Turn of the Bot's Session (changes by others) and after
 it (the Bot's own changes), and never squashes its history.
 
 Each command prints a `bot` object with `handle`, `display_name`, `avatar`,
-`role`, `agent_name`, `session_id`, `builtin`, `hide_details`,
+`role`, `agent_name`, `session_id`, `builtin`, `hide_details`, `created_at`,
 `last_user_message_at` (when you last sent the Bot a message, or `null`), and
 `directory` (`list` prints `bots`; `remove` prints `bot_removed`).
 

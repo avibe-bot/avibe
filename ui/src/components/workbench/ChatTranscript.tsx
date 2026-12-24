@@ -378,7 +378,7 @@ export const Transcript = memo(function Transcript({
   const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
-  const { botForSession, displayName: botDisplayName } = useBots();
+  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
   const conversationBot = botForSession(session.id);
   const navigate = useNavigate();
   const launchApp = useAppLaunch('chat-attachment');
@@ -426,8 +426,10 @@ export const Transcript = memo(function Transcript({
     [messages],
   );
   const latestResetFailureIndex = useMemo(() => latestResettableFailureIndex(messages), [messages]);
-  const replyBotName = conversationBot ? botDisplayName(conversationBot) : null;
-  const replyBotAvatar = conversationBot?.avatar ?? null;
+  // Who answers here: the Bot whose conversation this is, or the partner a topic is with.
+  const replyBot = conversationBot ?? (session.visibility === 'topic' ? botForHandle(session.partner) : undefined);
+  const replyBotName = replyBot ? botDisplayName(replyBot) : null;
+  const replyBotAvatar = replyBot?.avatar ?? null;
   const forkSourceSessionId =
     typeof session.metadata?.fork_source_session_id === 'string'
       ? session.metadata.fork_source_session_id

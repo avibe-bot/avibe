@@ -364,7 +364,6 @@ describe('NewTopicPage', () => {
     expect(screen.getByTestId('mock-route-picker').getAttribute('data-agent-locked')).toBe('true');
     // Nothing about a Project: neither one chosen for him nor a way to choose.
     expect(document.querySelector('[data-new-topic-page]')!.textContent).not.toContain('Studio');
-    expect(document.querySelector('[data-new-topic-project]')).toBeNull();
 
     // Nor an Agent: the model is where every chat has it, and that is all.
     expect(document.querySelector('[data-new-topic-page]')!.textContent).not.toContain('codex');
@@ -398,9 +397,6 @@ describe('NewTopicPage', () => {
 
   it('puts the topic into the Project whose plus opened the page', async () => {
     renderNewTopic(['/projects', '/topics/new?project=proj_older']);
-    await waitFor(() =>
-      expect(document.querySelector('[data-new-topic-project]')?.textContent).toContain('Older Studio'),
-    );
     expect(mocks.createSessionForProject).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Kick off review' } });
@@ -626,10 +622,12 @@ describe('NewTopicPage', () => {
     }
   });
 
-  it('keeps the marked Project against activity elsewhere; one that is gone leaves the topic in none, never in another', async () => {
-    const entries = ['/projects', '/topics/new?project=proj_recent'];
+  it.each([
+    ['is no longer the latest', true, 'proj_recent'],
+    ['is gone, in none and never in another', false, null],
+  ])('puts the topic, when the Project of the plus %s, where it belongs', async (_when, stays, place) => {
     const tree = () => (
-      <MemoryRouter initialEntries={entries} initialIndex={1}>
+      <MemoryRouter initialEntries={['/projects', '/topics/new?project=proj_recent']} initialIndex={1}>
         <Routes>
           <Route path="/topics/new" element={<NewTopicPage />} />
           <Route path="/chat/:id" element={<div data-testid="chat-gone" />} />
@@ -637,26 +635,17 @@ describe('NewTopicPage', () => {
       </MemoryRouter>
     );
     const view = render(tree());
-    await waitFor(() =>
-      expect(document.querySelector('[data-new-topic-project]')?.textContent).toContain('Recent Studio'),
-    );
-
     mocks.projects = [
       makeProject('proj_older', 'Older Studio', '2026-12-23T20:00:00Z'),
-      makeProject('proj_recent', 'Recent Studio', '2026-12-23T12:00:00Z'),
+      ...(stays ? [makeProject('proj_recent', 'Recent Studio', '2026-12-23T12:00:00Z')] : []),
     ];
     view.rerender(tree());
-    expect(document.querySelector('[data-new-topic-project]')?.textContent).toContain('Recent Studio');
-
-    mocks.projects = [makeProject('proj_older', 'Older Studio', '2026-12-23T20:00:00Z')];
-    view.rerender(tree());
-    await waitFor(() => expect(document.querySelector('[data-new-topic-project]')).toBeNull());
-    expect(document.querySelector('[data-new-topic-page]')!.textContent).not.toContain('Older Studio');
 
     fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Where does it go' } });
+    await waitFor(() => expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByTestId('send-btn'));
     await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1));
-    expect(mocks.createSessionForProject.mock.calls[0][0]).toBeNull();
+    expect(mocks.createSessionForProject.mock.calls[0][0]).toBe(place);
   });
 
   it('pins a selectable Agent when a Project default is a Bot Agent or global default is unset', async () => {
@@ -812,7 +801,6 @@ describe('NewTopicPage', () => {
 
     it('goes into the Project of the plus', async () => {
       renderNewTopic(['/projects', '/topics/new?with=cso&project=proj_older']);
-      expect(document.querySelector('[data-new-topic-project]')?.textContent).toBe('Older Studio');
       write('Look at this');
       await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1));
       expect(mocks.createSessionForProject.mock.calls).toEqual([['proj_older', { partner: 'cso' }]]);

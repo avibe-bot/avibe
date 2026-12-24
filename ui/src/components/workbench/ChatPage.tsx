@@ -25,7 +25,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
-import { isAgentActivityBoundaryMessage, isTerminalAgentMessage, isTopicEcho, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isTerminalAgentMessage, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -1409,9 +1409,14 @@ export const ChatPage: React.FC = () => {
     move: movePendingSend,
     settle: settlePendingSend,
   } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || partnerTopic || steerSetting });
+  // A partner may have received a message of a topic before this page held its row (the answer to
+  // the send, or the first load, came later): that row still says it waits, and does not.
+  const [receivedEarly, setReceivedEarly] = useState<ReadonlySet<string>>(() => new Set());
   const transcriptRows = useMemo(
-    () => (botConversation && loadedRows.some(isTopicEcho) ? loadedRows.filter((row) => !isTopicEcho(row)) : loadedRows),
-    [botConversation, loadedRows],
+    () => (loadedRows.some((row) => row.delivery_pending && receivedEarly.has(row.id))
+      ? loadedRows.map((row) => (row.delivery_pending && receivedEarly.has(row.id) ? { ...row, delivery_pending: undefined } : row))
+      : loadedRows),
+    [loadedRows, receivedEarly],
   );
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
   // come from the strip's rows, which already leave out what the transcript shows.
@@ -2758,6 +2763,7 @@ export const ChatPage: React.FC = () => {
         const held = messagesRef.current.find((row) => row.id === msg.id);
         if (!held) {
           recordPendingUnheldRevision(pendingUnheldRevisionsRef.current, msg);
+          if (msg.author === 'user' && !msg.delivery_pending) setReceivedEarly((ids) => new Set(ids).add(msg.id));
         } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
@@ -5056,7 +5062,7 @@ export const ChatPage: React.FC = () => {
           readOnly={!writable}
           followingTailRef={followingTailRef}
           showHarnessMessages={details.harnessMessages}
-            activity={transcriptActivity}
+            activity={partnerTopic ? undefined : transcriptActivity}
             footer={transcriptFooter}
             visitRevisions={visitRevisions}
             onRevisionShown={handleRevisionShown}

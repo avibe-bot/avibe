@@ -21,7 +21,7 @@ import { NeutralAgentFace } from './NeutralAgentFace';
 import { newTopicPath } from './newTopicPath';
 import { useSheetBackClose } from './useSheetBackClose';
 
-const FACE_SIZE = 48;
+const FACE_SIZE = { sheet: 48, popover: 32 } as const;
 
 export interface NewTopicRequest {
   /** The Project whose ＋ was pressed; null for the ＋ on top of the list. */
@@ -137,26 +137,29 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
     <>
       <PickerFaces
         label={title}
+        faceSize={FACE_SIZE[presentation]}
         partners={partners}
         unknown={partnersUnknown}
         displayName={displayName}
         onPick={(partner) => enter(partner, project)}
       />
       {canNewProject && project === null ? (
-        <div className="mt-2 border-t border-border pt-2">
+        <>
+          <div className="h-px bg-border" />
           <button
             type="button"
             data-new-topic-project-row=""
             onClick={startNewProject}
             className={clsx(
-              'flex w-full items-center text-left text-foreground transition hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-              presentation === 'sheet' ? 'gap-3 rounded-lg px-3 py-3 text-sm' : 'gap-2 rounded px-2 py-2 text-scope-row',
+              // The row's own padding is for the finger: what is drawn stands where the sheet's gap puts it.
+              'flex items-center rounded-lg text-left text-sm text-foreground transition hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              presentation === 'sheet' ? '-my-3 gap-3 px-1 py-3' : '-m-1.5 gap-2 p-1.5',
             )}
           >
-            <FolderPlus className={clsx('shrink-0 text-muted', presentation === 'sheet' ? 'size-4.5' : 'size-4')} aria-hidden />
+            <FolderPlus className={clsx('shrink-0 text-muted', presentation === 'sheet' ? 'size-5' : 'size-4')} aria-hidden />
             <span className="min-w-0 flex-1 truncate">{t('topics.plus.newProject')}</span>
           </button>
-        </div>
+        </>
       ) : null}
     </>
   );
@@ -172,13 +175,16 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
         <Dialog open={open} onOpenChange={(next) => { if (!next) close(); }}>
           <DialogContent
             data-new-topic-picker=""
-            className="max-w-sm gap-3 max-md:px-3 max-md:pt-3"
+            // The drawn sheet: a light veil, and closed by a tap outside, a pull down or Back. The
+            // close button stays for a screen reader only.
+            overlayClassName="bg-background/60 backdrop-blur-none"
+            className="max-w-sm gap-4 bg-surface max-md:rounded-t-3xl max-md:px-4 max-md:pb-[calc(1.5rem+env(safe-area-inset-bottom))] max-md:pt-3 [&>button]:sr-only"
             aria-describedby={undefined}
             closeLabel={t('common.close')}
             onCloseAutoFocus={onCloseAutoFocus}
           >
-            <DialogTitle className="truncate pl-3 pr-9 text-sm font-semibold">{title}</DialogTitle>
-            <div>{body}</div>
+            <DialogTitle className="truncate text-base font-semibold leading-snug">{title}</DialogTitle>
+            <div className="flex flex-col gap-4">{body}</div>
           </DialogContent>
         </Dialog>
       ) : (
@@ -187,17 +193,17 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
           <PopoverContent
             data-new-topic-picker=""
             data-settings-interaction-owner="true"
-            align="start"
+            align="end"
             collisionPadding={8}
             aria-label={title}
-            className="w-80 p-2"
+            className="flex w-72 max-w-[calc(100vw-1rem)] flex-col gap-3 rounded-xl p-3"
             onCloseAutoFocus={onCloseAutoFocus}
             onInteractOutside={(event) => {
               // The ＋ itself closes it with its own click.
               if (event.target instanceof Node && anchorRef.current?.contains(event.target)) event.preventDefault();
             }}
           >
-            <h2 className="truncate px-2 pb-1.5 pt-0.5 text-xs font-semibold text-muted">{title}</h2>
+            <h2 className="truncate text-xs font-semibold text-muted">{title}</h2>
             {body}
           </PopoverContent>
         </Popover>
@@ -219,12 +225,14 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
 
 function PickerFaces({
   label,
+  faceSize,
   partners,
   unknown,
   displayName,
   onPick,
 }: {
   label: string;
+  faceSize: number;
   partners: readonly Bot[];
   unknown: boolean;
   displayName: (bot: Bot) => string;
@@ -235,20 +243,21 @@ function PickerFaces({
   const faces: Array<{ handle: string | null; name: string; face: React.ReactNode }> = [
     ...partners.map((bot) => {
       const name = displayName(bot);
-      return { handle: bot.handle, name, face: <BotAvatar avatar={bot.avatar} name={name} size={FACE_SIZE} inList /> };
+      return { handle: bot.handle, name, face: <BotAvatar avatar={bot.avatar} name={name} size={faceSize} /> };
     }),
-    { handle: null, name: t('topics.new.temporary'), face: <NeutralAgentFace size={FACE_SIZE} /> },
+    { handle: null, name: t('topics.new.temporary'), face: <NeutralAgentFace size={faceSize} /> },
   ];
 
+  const large = faceSize === FACE_SIZE.sheet;
   const step = (from: number, delta: number) => facesRef.current[(from + delta + faces.length) % faces.length]?.focus();
 
   return (
-    <div role="group" aria-label={label} className="grid grid-cols-4 gap-1">
+    <div role="group" aria-label={label} className={clsx('grid grid-cols-5 gap-x-1', large ? 'gap-y-4' : 'gap-y-1')}>
       {/* Their places are kept while the partners are read, so no face moves under the finger. */}
       {unknown
         ? Array.from({ length: 3 }, (_, index) => (
-          <span key={index} aria-hidden="true" data-new-topic-face-pending="" className="flex flex-col items-center gap-1.5 px-1 py-2">
-            <span className="size-12 animate-pulse rounded-full bg-wash motion-reduce:animate-none" />
+          <span key={index} aria-hidden="true" data-new-topic-face-pending="" className={clsx('flex flex-col items-center', large ? 'gap-1.5' : 'gap-1')}>
+            <span style={{ width: faceSize, height: faceSize }} className="animate-pulse rounded-full bg-wash motion-reduce:animate-none" />
             <span className="h-4 w-10 animate-pulse rounded bg-wash motion-reduce:animate-none" />
           </span>
         ))
@@ -267,10 +276,21 @@ function PickerFaces({
               event.preventDefault();
               step(index, delta);
             }}
-            className="flex min-w-0 flex-col items-center gap-1.5 rounded-xl px-1 py-2 transition hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={clsx(
+              'flex min-w-0 flex-col items-center rounded-lg transition-opacity hover:opacity-80 active:opacity-70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              large ? 'gap-1.5' : 'gap-1',
+            )}
           >
             {entry.face}
-            <span className="w-full truncate text-center text-xs text-foreground">{entry.name}</span>
+            <span
+              className={clsx(
+                'text-center text-xs text-foreground',
+                // The temporary Agent's name is never cut: on one line in the sheet, on two in the popover.
+                entry.handle !== null ? 'w-full truncate' : large ? 'whitespace-nowrap' : 'w-full leading-tight',
+              )}
+            >
+              {entry.name}
+            </span>
           </button>
         ))}
     </div>

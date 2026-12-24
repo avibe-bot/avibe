@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
@@ -13,7 +13,7 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localS
 
 // A topic with a partner (`visibility: 'topic'`): the partner answers here and works in its
 // own main chat. So the page offers what writing to it needs, and nothing that acts on a
-// run this chat does not have. What was written in a topic is not said again in the main chat.
+// run this chat does not have.
 
 const mocks = vi.hoisted(() => ({
   api: {
@@ -314,6 +314,53 @@ describe('a topic with a partner', () => {
     expect(JSON.parse((init as { body: string }).body).text).toBe('And the old tokens?');
   });
 
+  it('stands under its title and the name of the partner, and has no menu: the title renames it', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    const header = document.querySelector('[data-chat-header]')!;
+    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity']);
+    fireEvent.click(screen.getByRole('button', { name: /Audit/ }));
+    expect((header.querySelector('input') as HTMLInputElement).value).toBe('Audit');
+  });
+
+  it('names who is busy while the partner works on it', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
+    expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
+  });
+
+  describe('a message the partner has not received', () => {
+    const mine = (fields: Partial<WorkbenchMessage> = {}) => message('u1', TOPIC, {
+      author: 'user', type: 'user', source: 'user', text: 'Can you hear me?', created_at: new Date().toISOString(), ...fields,
+    });
+    const mark = () => document.querySelector('[data-undelivered]');
+
+    it('says so only when that lasts, and no longer once it is received', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        mount(topic, [mine({ delivery_pending: true })], 'running');
+        await screen.findByText('Can you hear me?');
+        expect(mark()).toBeNull();
+        act(() => { vi.advanceTimersByTime(5_000); });
+        expect(mark()?.textContent).toBe('bots.conversation.undelivered');
+
+        act(() => mocks.events!.onMessageUpdated!(mine()));
+        expect(mark()).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('is not said when the partner had it before this page held the row', async () => {
+      mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+      await screen.findByText('I looked.');
+      act(() => mocks.events!.onMessageUpdated!(mine()));
+      act(() => mocks.events!.onMessageNew!(mine({ delivery_pending: true, created_at: '2026-12-25T01:00:00Z' })));
+      await screen.findByText('Can you hear me?');
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+      expect(mark()).toBeNull();
+    });
+  });
+
   it('keeps the answer buttons', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'Shall I?', content: { quick_replies: ['Yes', 'No'] } })]);
     expect(await screen.findByRole('button', { name: 'Yes' })).toBeTruthy();
@@ -328,21 +375,4 @@ describe('a topic with a partner', () => {
     expect(mocks.composer!.attachable).toBe(true);
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });
-});
-
-it("does not say in the partner's main chat what was written in a topic", async () => {
-  const input = (id: string, fields: Partial<WorkbenchMessage>) => message(id, 'ses_cso', {
-    author: 'user', type: 'harness', source: 'harness', ...fields,
-  });
-  mount({ id: 'ses_cso', agent_name: 'cso', agent_backend: 'vibey' }, [
-    input('h1', { text: 'written in a topic', owner_topic: true }),
-    message('e1', 'ses_cso', { text: 'end of that turn', owner_topic: true }),
-    input('h2', { text: 'joined with a timer' }),
-    message('m1', 'ses_cso', { text: 'In the main chat.' }),
-  ]);
-  await screen.findByText('In the main chat.');
-  expect(document.body.textContent).not.toContain('written in a topic');
-  expect(document.body.textContent).not.toContain('end of that turn');
-  expect(document.querySelector('[data-message-id="h1"]')).toBeNull();
-  expect(document.querySelector('[data-message-id="h2"]')).toBeTruthy();
 });
