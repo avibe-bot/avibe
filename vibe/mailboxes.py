@@ -72,9 +72,11 @@ def owner_access(engine, context, *, write=False, history=False):
             yield conn, config
     else:
         with mail.transaction(engine, outer=config_file_lock()) as conn:
-            if write:
-                reserve_write_lock(conn)
             _released(conn)
+            if write:
+                # Off takes no writer slot. Recheck under the reservation.
+                reserve_write_lock(conn)
+                _released(conn)
             yield conn, owner_config(context)
 
 

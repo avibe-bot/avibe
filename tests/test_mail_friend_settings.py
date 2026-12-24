@@ -532,3 +532,28 @@ def test_friend_event_bypasses_the_exchange_deadline(homes, monkeypatch):
     supervisor._on_bus_event("mail.friends.updated", {})
     work._tick()
     work.service.tick.assert_called_once_with(wake=True, links_back=False)
+
+
+def test_owner_edit_reserves_only_when_released(homes, monkeypatch):
+    from vibe import mailboxes
+
+    one, _ = _two(homes)
+    engine = one.store.engine
+    reservations = []
+    reserve = mailboxes.reserve_write_lock
+
+    def counted(conn):
+        reservations.append(True)
+        reserve(conn)
+
+    monkeypatch.setattr(mailboxes, "reserve_write_lock", counted)
+    homes.use("One")
+    _pause(one)
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", False)
+    with pytest.raises(mail_names.Refused) as exc:
+        with mailboxes.owner_access(engine, instance_owner_context(), write=True):
+            pytest.fail("disabled edit admitted")
+    assert exc.value.body["error"] == "not_offered" and not reservations
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    with mailboxes.owner_access(engine, instance_owner_context(), write=True):
+        assert len(reservations) == 1
