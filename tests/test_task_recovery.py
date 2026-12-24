@@ -94,6 +94,26 @@ async def _dispatch(service, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_recovered_date_does_not_block_replacement_cron(service, monkeypatch):
+    task = _add(service, cron=None)
+    await service._recovery.poll(LATE)
+    assert await _dispatch(service, monkeypatch) == [('task', False)]
+    backend = service.request_store.sqlite_backend
+    date, = backend.list_runs()
+    assert date['metadata']['cron_fire']['first_due'] == FIRST.isoformat()
+
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    _edit(service.store, task, cron='10,11 * * * *')
+    owner = _restart(service)
+    await owner._recovery.poll(FIRST + timedelta(minutes=20))
+    assert await _dispatch(owner, monkeypatch) == [('replacement', False)]
+    cron, = [row for row in backend.list_runs() if row['id'] != date['id']]
+    facts = cron['metadata']['cron_fire']
+    assert facts['first_due'] == (FIRST + timedelta(minutes=10)).isoformat()
+    assert facts['missed_count'] == 2
+
+
+@pytest.mark.asyncio
 async def test_shutdown_refusal_leaves_cron_due_for_recovery(service, monkeypatch):
     task = _add(service, cron='0 * * * *')
     backend = service.request_store.sqlite_backend
@@ -658,7 +678,7 @@ async def test_first_idle_pass_reads_only_clocks_even_for_impossible_date(servic
 
 
 @pytest.mark.asyncio
-async def test_non_object_run_metadata_does_not_block_recovery(service):
+async def test_malformed_run_metadata_does_not_block_recovery(service):
     task = _add(service)
     backend = service.request_store.sqlite_backend
     with backend.engine.begin() as conn:
@@ -668,10 +688,15 @@ async def test_non_object_run_metadata_does_not_block_recovery(service):
                 ('bad-slot', 'other', 'queued', LATE.isoformat(), LATE.isoformat(), '[]'),
                 ('bad-owner', task.id, 'succeeded', FIRST.isoformat(), FIRST.isoformat(), '[]'),
                 ('bad-facts', task.id, 'succeeded', FIRST.isoformat(), FIRST.isoformat(), '{"cron_fire":[1]}'),
+                ('missing', task.id, 'succeeded', FIRST.isoformat(), FIRST.isoformat(), '{"cron_fire":{}}'),
+                ('invalid', task.id, 'succeeded', FIRST.isoformat(), FIRST.isoformat(), '{"cron_fire":{"through_utc":"?"}}'),
+                ('naive', task.id, 'succeeded', FIRST.isoformat(), FIRST.isoformat(), '{"cron_fire":{"through_utc":"2026-11-01"}}'),
             ])
     await service._recovery.poll(LATE)
     with backend.engine.connect() as conn:
-        assert conn.scalar(select(agent_runs.c.id).where(agent_runs.c.definition_id == task.id))
+        assert conn.scalar(select(agent_runs.c.id).where(
+            agent_runs.c.definition_id == task.id, agent_runs.c.status == 'queued',
+        ))
 
 
 @pytest.mark.asyncio

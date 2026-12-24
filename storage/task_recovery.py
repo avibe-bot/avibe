@@ -111,12 +111,18 @@ def covered_through(engine, key, generation, floor, before=None):
                 if row.source_kind != 'scheduler':
                     continue
                 meta = json_loads(row.metadata_json, {})
-                if not isinstance(meta, dict):
+                # Recovered dates share the timing envelope, not cron coverage.
+                if not isinstance(meta, dict) or (row.run_type == 'scheduled' and meta.get('task_schedule_consumed')):
                     continue
                 facts = meta.get(SKIP_KEY if row.run_type == 'task_escalation' else CLOCK_KEY)
                 if isinstance(facts, dict) and facts.get('generation') in (None, generation):
-                    point = datetime.fromisoformat(facts['through_utc'])
-                elif row.run_type == 'scheduled' and facts is None and not meta.get('task_schedule_consumed'):
+                    try:
+                        point = datetime.fromisoformat(facts.get('through_utc'))
+                    except (TypeError, ValueError):
+                        continue
+                    if point.tzinfo is None:
+                        continue
+                elif row.run_type == 'scheduled' and facts is None:
                     point = datetime.fromisoformat(row.created_at).replace(second=0, microsecond=0)
                 else:
                     continue
