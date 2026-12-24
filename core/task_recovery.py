@@ -21,23 +21,51 @@ class TaskRecovery:
         self.previous = self.last = None
         self.baseline = datetime.min.replace(tzinfo=timezone.utc)
         self.seed_pending = False
+        self.activation = None
+        self.confirmed = True  # Standalone schedulers have no install boundary.
 
     async def prepare(self):
         from storage import task_clock
 
-        if not self.seed_pending:
-            # Conservative floor even when the seed writer is busy. Retry with
-            # this same timestamp, never license work from before the update.
-            self.baseline = datetime.fromisoformat(task_clock.utc_now_iso())
+        now = datetime.fromisoformat(task_clock.utc_now_iso())
+        if self.activation is None:
+            self.confirmed = False
+        self.activation = min(self.activation or now, now)
         self.seed_pending = True
         engine = self.service.store.sqlite_backend.engine
-        stamp = await self.service._run_runtime_sync(task_clock.seed_cron_clocks, engine, self.baseline.isoformat())
+        stamp, complete = await self.service._run_runtime_sync(
+            task_clock.seed_cron_clocks, engine, self.activation.isoformat())
         if stamp:
             baseline = datetime.fromisoformat(stamp)
             if baseline.tzinfo is None:
                 raise ValueError('Invalid scheduler recovery baseline')
+            changed = not self.confirmed or self.baseline != baseline
             self.baseline = baseline
-            self.seed_pending = False
+            self.confirmed = True
+            if changed and self.service._job_reconcile_applied[0] is not None:
+                self.due.clear()
+                try:
+                    await self.service._reconcile_jobs_off_loop()
+                except Exception:
+                    self.confirmed = False  # Retry both the read and the skipped registrations.
+                    raise
+        self.seed_pending = not complete
+
+    def before_activation(self, due):
+        from storage import task_clock
+
+        # The live callback may beat the next UTC poll after a backward step.
+        floor = self.baseline if self.confirmed else self.activation
+        return due <= floor and floor <= datetime.fromisoformat(task_clock.utc_now_iso())
+
+    def deferred(self, task):
+        # Until a successful read, elapsed dates are neither missed nor runnable.
+        if not self.confirmed and task.schedule_type == 'at':
+            try:
+                return resolve_run_at(task.run_at, task.timezone) <= self.activation
+            except (TypeError, ValueError, KeyError):
+                pass
+        return False
 
     def sync(self, tasks):
         active = {}
@@ -75,7 +103,14 @@ class TaskRecovery:
 
     async def resolve(self, key, facts, command):
         engine = self.service.request_store.sqlite_backend.engine
-        return await self._steps(resolve(engine, key, facts, command, self.baseline))
+        baseline = self.baseline
+        if not self.confirmed:
+            # A committed Run can reach claim before the startup retry. A
+            # transient read failure must not erase its outage interval.
+            from storage.task_clock import recovery_start
+
+            baseline = await self.service._run_runtime_sync(recovery_start, engine, self.activation)
+        return await self._steps(resolve(engine, key, facts, command, baseline))
 
     async def run(self):
         while self.service._running and self.service._owns_service_instance():
@@ -90,6 +125,10 @@ class TaskRecovery:
 
     async def poll(self, now):
         service = self.service
+        if not self.confirmed:
+            return
+        if now < self.baseline:
+            await self.prepare()
         if self.previous and now < self.previous:
             self.due.clear()
             self.pending.clear()
@@ -115,6 +154,8 @@ class TaskRecovery:
                 date = task.schedule_type == 'at'
                 if date:
                     due = resolve_run_at(task.run_at, task.timezone).astimezone(timezone.utc)
+                    if due <= self.baseline:
+                        continue
                     if due > now:
                         self.due[key] = due
                         continue

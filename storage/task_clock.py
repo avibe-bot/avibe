@@ -31,33 +31,47 @@ def reset_cron_clock(conn: Connection, definition_id: str) -> None:
     conn.execute(text(_RESET + " AND d.id=:id"), {"now": utc_now_iso(), "id": definition_id})
 
 
-def seed_cron_clocks(engine: Engine, activation: str | None = None) -> str | None:
+_START = 'task_recovery.started_at'
+
+
+def recovery_start(engine: Engine, fallback: datetime) -> datetime:
+    with engine.connect() as conn:
+        stamp = conn.scalar(select(state_meta.c.updated_at).where(state_meta.c.key == _START))
+    return min(datetime.fromisoformat(stamp), fallback) if stamp else fallback
+
+
+def seed_cron_clocks(engine: Engine, activation: str | None = None) -> tuple[str | None, bool]:
     """Seed missing clocks and latch the first recovery startup, not the migration date."""
     # The common restart must not join the writer queue. Even on the first
     # start give up immediately on contention, not after SQLite's busy timeout.
     with engine.begin() as conn:
-        key = 'task_recovery.started_at'
-        read = select(state_meta.c.updated_at).where(state_meta.c.key == key)
+        read = select(state_meta.c.updated_at).where(state_meta.c.key == _START)
         baseline = conn.scalar(read)
+        now = utc_now_iso()
+        future = baseline is not None and datetime.fromisoformat(baseline) > datetime.fromisoformat(now)
         missing = conn.execute(text("SELECT 1 " + _ARMED + _MISSING + " LIMIT 1")).first()
-        if not missing and baseline is not None:
-            return baseline
+        if not missing and baseline is not None and not future:
+            return baseline, True
         previous = int(conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
         try:
             conn.exec_driver_sql("PRAGMA busy_timeout=0")
             if missing:
                 conn.execute(text(_RESET + _MISSING), {"now": activation or utc_now_iso()})
-            if baseline is None:
+            if future:
+                conn.execute(update(state_meta).where(state_meta.c.key == _START, state_meta.c.updated_at == baseline)
+                             .values(updated_at=now))
+                baseline = conn.scalar(read)
+            elif baseline is None:
                 conn.execute(state_meta.insert().prefix_with('OR IGNORE').values(
-                    key=key, value_json='true', updated_at=activation or utc_now_iso(),
+                    key=_START, value_json='true', updated_at=activation or now,
                 ))
                 baseline = conn.scalar(read)
-            return baseline
+            return baseline, True
         except Exception as exc:
             if conn.invalidated or not _is_sqlite_busy(exc):
                 raise
             logger.warning("Cron clock seed deferred: writer busy")
-            return baseline
+            return now if future else baseline, False
         finally:
             if not conn.invalidated:
                 try:

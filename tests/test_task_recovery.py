@@ -166,6 +166,82 @@ async def test_busy_activation_does_not_replay_or_move_the_baseline(service, mon
 
 
 @pytest.mark.asyncio
+async def test_activation_read_failure_cannot_retire_a_valid_date(service, monkeypatch):
+    task = _add(service, cron=None)
+    await service.prepare_cron_clocks()
+    owner = _restart(service)
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    with monkeypatch.context() as patch:
+        def unreadable(*args):
+            raise OSError('read failed')
+
+        patch.setattr(task_clock, 'seed_cron_clocks', unreadable)
+        with pytest.raises(OSError):
+            await owner.prepare_cron_clocks()
+        owner.reconcile_jobs()
+        await owner._recovery.poll(LATE)
+        assert not owner.request_store.sqlite_backend.list_runs()
+        assert task.id not in owner._job_ids
+    await owner.prepare_cron_clocks()
+    await owner._recovery.poll(LATE)
+    assert await _dispatch(owner, monkeypatch) == [('task', False)]
+
+
+@pytest.mark.asyncio
+async def test_another_activation_wins_while_writer_busy(service, monkeypatch):
+    task = _add(service, cron=None)
+    backend = service.request_store.sqlite_backend
+    with backend.engine.connect() as writer:
+        writer.exec_driver_sql('BEGIN IMMEDIATE')
+        await service.prepare_cron_clocks()
+        service.reconcile_jobs()
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    await _restart(service).prepare_cron_clocks()
+    await service.prepare_cron_clocks()
+    await service._recovery.poll(LATE)
+    assert not backend.list_runs()
+    assert task.id not in service._recovery.definitions
+
+
+@pytest.mark.asyncio
+async def test_existing_activation_does_not_cancel_busy_missing_seed_retry(service, monkeypatch):
+    task = _add(service)
+    await service.prepare_cron_clocks()
+    engine = service.request_store.sqlite_backend.engine
+    with engine.begin() as conn:
+        conn.execute(clocks.delete())
+    owner = _restart(service)
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    with engine.connect() as writer:
+        writer.exec_driver_sql('BEGIN IMMEDIATE')
+        await owner.prepare_cron_clocks()
+    assert owner._recovery.seed_pending
+    await owner.prepare_cron_clocks()
+    with engine.connect() as conn:
+        assert conn.scalar(select(clocks.c.through_utc).where(clocks.c.definition_id == task.id)) == LATE.isoformat()
+    assert not owner._recovery.seed_pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True])
+async def test_fast_first_clock_cannot_suppress_new_work(service, monkeypatch, restart):
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    await service.prepare_cron_clocks()
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: BASE.isoformat())
+    if restart:
+        service = _restart(service)
+        await service.prepare_cron_clocks()
+    await service._recovery.poll(BASE)
+    task = _add(service, cron=None)
+    await service._run_task(task.id, task.run_at, task.timezone, task.updated_at, service._job_ids[task.id])
+    assert await _dispatch(service, monkeypatch) == [('task', False)]
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    owner = _restart(service)
+    await owner.prepare_cron_clocks()
+    assert owner._recovery.baseline == BASE
+
+
+@pytest.mark.asyncio
 async def test_older_writer_in_between_does_not_replay_covered_ticks(service, monkeypatch):
     task = _add(service, cron='0-3 * * * *')
     await service.prepare_cron_clocks()

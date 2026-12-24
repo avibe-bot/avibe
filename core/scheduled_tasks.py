@@ -2575,7 +2575,7 @@ class ScheduledTaskService:
         desired_ids = set()
         desired_job_ids = set()
         for task in tasks:
-            if not task.enabled or task.retired_at is not None:
+            if not task.enabled or task.retired_at is not None or self._recovery.deferred(task):
                 continue
             desired_ids.add(task.id)
             signature = _job_signature(task)
@@ -2709,7 +2709,8 @@ class ScheduledTaskService:
             )
             return
         missed = event.code == EVENT_JOB_MISSED
-        if missed and task_id in self._recovery.definitions and self.request_store.sqlite_backend is not None:
+        if (missed and scheduled > self._recovery.baseline and task_id in self._recovery.definitions
+                and self.request_store.sqlite_backend is not None):
             # An enabled Agent date is durable evidence. Only the applying
             # writer can consume it. A command still follows retirement below.
             registered = self._recovery.definitions[task_id]
@@ -2882,11 +2883,11 @@ class ScheduledTaskService:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
             return
-        if due and due <= self._recovery.baseline:
+        if due and self._recovery.before_activation(due):
             return
         if expected_run_at is not None and expected_job_id is not None:
             scheduled = resolve_run_at(expected_run_at, expected_timezone)
-            if scheduled <= self._recovery.baseline:
+            if self._recovery.before_activation(scheduled):
                 # APS can submit a pre-install date inside its ordinary grace.
                 await self._handle_scheduler_event(JobExecutionEvent(
                     EVENT_JOB_MISSED, expected_job_id, 'default', scheduled))
