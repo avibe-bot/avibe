@@ -139,19 +139,25 @@ def test_inbox_read_verbatim_text_remaining_and_verb_precedence(invoke):
 
     submit.reset_mock()
     submit.return_value = result({"ok": False, "code": "not_to_you", "number": 50414})
-    assert run("inbox", "read", "product/50414") == (1, "50414 is not a message to you.\n")
+    assert run("inbox", "read", "product/50414") == (1, "There is no message 50414 for you.\n")
     submit.assert_called_once()
 
 
 def test_outbox_list_columns_empty_and_withdrawn_without_text(invoke):
     run, submit, _ = invoke
-    t1, t2, t3 = "2026-12-24T01:12:00+00:00", "2026-12-24T02:01:00+00:00", "2026-12-24T02:10:00+00:00"
+    t1, t2, t3, t4 = (
+        "2026-12-24T01:12:00+00:00",
+        "2026-12-24T02:01:00+00:00",
+        "2026-12-24T03:20:00+00:00",
+        "2026-12-24T03:30:00+00:00",
+    )
     submit.return_value = result({
         "ok": True,
         "items": [
             {"number": 50415, "address": "product", "at": t1, "state": "waiting", "text": "The build is done."},
             {"number": 50420, "address": "sesr3l8q5w2n7", "at": t2, "state": "not_delivered", "text": "Please check the log."},
-            {"number": 50421, "address": "product", "at": t3, "state": "withdrawn"},
+            {"number": 50431, "address": "main", "at": t3, "state": "not_certain", "text": "The report is ready."},
+            {"number": 50432, "address": "product", "at": t4, "state": "withdrawn"},
         ],
         "remaining": 0,
     })
@@ -159,7 +165,8 @@ def test_outbox_list_columns_empty_and_withdrawn_without_text(invoke):
         0,
         f"50415  {_at(t1)}  product        waiting        The build is done.\n"
         f"50420  {_at(t2)}  sesr3l8q5w2n7  not delivered  Please check the log.\n"
-        f"50421  {_at(t3)}  product        withdrawn\n",
+        f"50431  {_at(t3)}  main           not certain    The report is ready.\n"
+        f"50432  {_at(t4)}  product        withdrawn\n",
     )
     submit.assert_called_once()
     assert submit.call_args.args[0]["operation"] == "outbox.list"
@@ -174,6 +181,12 @@ def test_outbox_list_columns_empty_and_withdrawn_without_text(invoke):
     submit.return_value = result({"ok": True, "items": [], "remaining": 0})
     assert run("outbox", "product") == (0, "Nothing found.\n")
     submit.assert_called_once()
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "items": [], "remaining": 0})
+    assert run("outbox", "--q", "missing") == (0, "Nothing found.\n")
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == {"address": None, "q": "missing", "all": False}
 
 
 @pytest.mark.parametrize("payload, expected_rc, expected", [
@@ -236,7 +249,7 @@ def test_help_and_usage_for_all_four_commands(invoke, capsys):
     expected_helps = {
         ("inbox", "--help"): (
             "usage: vibe inbox [ADDRESS] [--q WORDS] [--all]\n"
-            "Show unread counts or messages sent to this Session.\n"
+            "Show what is unread for this Session: from whom, how many, since when; never the text.\n"
             "  ADDRESS    filter by sender (Bot, Session id, or pattern with *)\n"
             "  --q WORDS  search messages you have read in the last 30 days\n"
             "  --all      list messages from the last 30 days instead of unread counts\n"
@@ -251,9 +264,9 @@ def test_help_and_usage_for_all_four_commands(invoke, capsys):
         ),
         ("outbox", "--help"): (
             "usage: vibe outbox [ADDRESS] [--q WORDS] [--all]\n"
-            "Show waiting or failed messages sent by this Session.\n"
+            "Show what the other one does not have yet, or what could not be delivered.\n"
             "  ADDRESS    filter by receiver (Bot, Session id, or pattern with *)\n"
-            "  --q WORDS  search your sent messages\n"
+            "  --q WORDS  search what you have sent in the last 30 days\n"
             "  --all      list all sent messages from the last 30 days\n"
             "  withdraw   take back a waiting --when later message by NUMBER\n"
             "example: vibe outbox --all\n"

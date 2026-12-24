@@ -12,7 +12,7 @@ from vibe.cli_send import _error, _safe
 
 _HELP = {
     "inbox.list": """usage: vibe inbox [ADDRESS] [--q WORDS] [--all]
-Show unread counts or messages sent to this Session.
+Show what is unread for this Session: from whom, how many, since when; never the text.
   ADDRESS    filter by sender (Bot, Session id, or pattern with *)
   --q WORDS  search messages you have read in the last 30 days
   --all      list messages from the last 30 days instead of unread counts
@@ -23,9 +23,9 @@ Read unread messages for this Session, or reread one by ADDRESS/NUMBER.
   ADDRESS  sender (product, sesr3l8q5w2n7, or *), or product/50414 for one message
 example: vibe inbox read product/50414\n""",
     "outbox.list": """usage: vibe outbox [ADDRESS] [--q WORDS] [--all]
-Show waiting or failed messages sent by this Session.
+Show what the other one does not have yet, or what could not be delivered.
   ADDRESS    filter by receiver (Bot, Session id, or pattern with *)
-  --q WORDS  search your sent messages
+  --q WORDS  search what you have sent in the last 30 days
   --all      list all sent messages from the last 30 days
   withdraw   take back a waiting --when later message by NUMBER
 example: vibe outbox --all\n""",
@@ -90,7 +90,7 @@ def _refusal(op: str, payload: dict[str, Any], args: argparse.Namespace) -> int:
         return _error(f'Invalid address "{_safe(args.address)}".' if isinstance(getattr(args, "address", None), str) else "Invalid address.")
     if code in {"not_to_you", "not_later", "not_yours", "not_delivered"}:
         n = _pos(payload.get("number", getattr(args, "number", None)))
-        return _error({"not_to_you": f"{n} is not a message to you.",
+        return _error({"not_to_you": f"There is no message {n} for you.",
                        "not_later": f"Not withdrawn: {n} was not sent with --when later, so it cannot be taken back.",
                        "not_yours": f"Not withdrawn: {n} is not a message of yours.",
                        "not_delivered": f"Not withdrawn: {n} was not delivered, so there is nothing to take back."}[code])

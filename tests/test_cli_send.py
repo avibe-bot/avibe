@@ -112,18 +112,24 @@ def test_input_forms_refuse_locally_without_submission(invoke, tmp_path):
     submit.assert_not_called()
 
 
-@pytest.mark.parametrize("address, code, expected", [
-    ("prodcut", "bot_not_found", 'there is no Bot or Session "prodcut" here. `vibe who --all` lists them.'),
-    ("Product", "unknown_address", 'there is no Bot or Session "Product" here. `vibe who --all` lists them.'),
-    ("sesr3l8q5w2n7", "session_not_found", 'there is no Bot or Session "sesr3l8q5w2n7" here. `vibe who --all` lists them.'),
-    ("sesr3l8q5w2n7", "archived", "sesr3l8q5w2n7 is archived."),
-    ("product/50414", "wrong_answer", "50414 is not a message from product to you. The header of a message shows the address to answer."),
-    ("product", "unsupported_operation", "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."),
-    ("product", "role_required", "Owner only."),
+@pytest.mark.parametrize("address, code, bots, expected", [
+    ("prodcut", "bot_not_found", ["main", "money", "product", "woodpecker"],
+     'there is no Bot or Session "prodcut" here. The Bots are main, money, product, woodpecker; a Session goes by its id.'),
+    ("prodcut", "bot_not_found", [], 'there is no Bot or Session "prodcut" here. A Session goes by its id.'),
+    ("Product", "unknown_address", ["product"],
+     'there is no Bot or Session "Product" here. The Bots are product; a Session goes by its id.'),
+    ("sesr3l8q5w2n7", "session_not_found", [], 'there is no Bot or Session "sesr3l8q5w2n7" here. A Session goes by its id.'),
+    ("sesr3l8q5w2n7", "archived", None, "sesr3l8q5w2n7 is archived."),
+    ("product/50414", "wrong_answer", None, "50414 is not a message from product to you. The header of a message shows the address to answer."),
+    ("product", "unsupported_operation", None, "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."),
+    ("product", "role_required", None, "Owner only."),
 ])
-def test_service_refusals_preserve_the_decision(invoke, address, code, expected):
+def test_service_refusals_preserve_the_decision(invoke, address, code, bots, expected):
     run, submit = invoke
-    submit.return_value = failure(code, "Owner only.")
+    res = failure(code, "Owner only.")
+    if bots is not None:
+        res["payload"]["bots"] = bots
+    submit.return_value = res
     assert run(address) == (1, f"Not sent: {expected}\n")
     submit.assert_called_once()
 
@@ -135,24 +141,14 @@ def test_unreachable_is_not_a_timeout(invoke):
     submit.assert_called_once()
 
 
-@pytest.mark.parametrize("address, receiver", [("sesame", "ses_sesame"), ("sesr3l8q5w2n7/14", "sesr3l8q5w2n7")])
-def test_unknown_submission_points_to_correct_registry_without_retry(invoke, address, receiver):
-    from storage.db import create_sqlite_engine
-    from storage.models import agent_sessions
-
-    db = create_sqlite_engine()
-    try:
-        with db.begin() as conn:
-            conn.execute(agent_sessions.insert().values(
-                id="sesr3l8q5w2n7", status="active", agent_backend="vibey", agent_variant="vibey", session_anchor="anchor",
-                native_session_id="native", metadata_json="{}", created_at="before", updated_at="before",
-            ))
-    finally:
-        db.dispose()
+@pytest.mark.parametrize("address", ["sesame", "sesr3l8q5w2n7/14", "Product"])
+def test_timeout_points_to_outbox_without_retry(invoke, address):
     run, submit = invoke
     submit.side_effect = internal_client.InternalServerTimeout
-    assert run(address) == (1, "Not certain: no clear answer came from the service, so this may have been sent. "
-                        f"Look for it in `vibe runs list --session-id {receiver}` before you send it again.\n")
+    assert run(address) == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
+    )
     submit.assert_called_once()
 
 
@@ -168,16 +164,8 @@ def test_unclear_service_answers_report_uncertainty_once(invoke, response):
     submit.return_value = response
     assert run("product") == (
         1,
-        "Not certain: no clear answer came from the service, so this may have been sent. "
-        "Look for it in `vibe runs list --session-id ses_product` before you send it again.\n",
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
     )
-    submit.assert_called_once()
-
-
-def test_unclear_answer_omits_list_when_receiver_is_unknown(invoke):
-    run, submit = invoke
-    submit.return_value = failure("timeout", "lost", execution="execution_unknown")
-    assert run("Product") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
     submit.assert_called_once()
 
 
@@ -186,8 +174,8 @@ def test_send_when_later_kept_and_when_advice(invoke):
     submit.return_value = result({"ok": True, "number": 50415, "kept": True, "when": "now if something is broken, else later"})
     assert run("product", "--when", "later") == (
         0,
-        "Kept for product as 50415. It wakes nobody: product sees with its next input that something is unread.\n"
-        "product on when to write to it: now if something is broken, else later\n",
+        "Kept for product as 50415, until it reads its inbox.\n"
+        "product's when: now if something is broken, else later\n",
     )
     submit.assert_called_once()
     args = submit.call_args.args[0]["arguments"]
@@ -200,7 +188,7 @@ def test_send_when_later_kept_as_answer(invoke):
     submit.return_value = result({"ok": True, "number": 50415, "kept": True})
     assert run("product/50414", "--when", "later") == (
         0,
-        "Kept for product as 50415, answering 50414. It wakes nobody: product sees with its next input that something is unread.\n",
+        "Kept for product as 50415, answering 50414, until it reads its inbox.\n",
     )
     submit.assert_called_once()
     assert submit.call_args.args[0]["arguments"] == dict(address="product/50414", message="brief\n", no_reply=False, later=True)
@@ -211,7 +199,7 @@ def test_send_now_and_next_print_when_advice_and_strip_controls(invoke):
     submit.return_value = result({"ok": True, "run": {"number": 50415}, "when": "now\x1b[31m\tif broken\n"})
     assert run("product", "--when", "next") == (
         0,
-        "Sent to product as 50415.\nproduct on when to write to it: now[31m if broken \n",
+        "Sent to product as 50415.\nproduct's when: now[31m if broken \n",
     )
     submit.assert_called_once()
     assert submit.call_args.args[0]["arguments"] == dict(address="product", message="brief\n", no_reply=False, queue=True)
@@ -219,7 +207,7 @@ def test_send_now_and_next_print_when_advice_and_strip_controls(invoke):
 
 @pytest.mark.parametrize("address, argv, payload, expected", [
     ("product", ("--when", "later"), {"ok": False, "code": "waiting_for_answer"},
-     "product waits for an answer from you, and later would wake nobody."),
+     "product is waiting for your answer, and later wakes nobody. Send it without --when later."),
     ("product/50414", ("--when", "later"), {"ok": False, "code": "unread_answer", "number": 50414},
      "you have not read 50414 yet. `vibe inbox read product/50414` shows it."),
     ("product", ("--when", "later"), {"ok": False, "code": "needs_session"},
