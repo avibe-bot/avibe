@@ -298,6 +298,11 @@ def _connector_requested_path() -> Path:
     return paths.get_runtime_dir() / "remote-access-connector-requested"
 
 
+def connector_requested() -> bool:
+    """The owner's remote access setting, independent of pairing or a transient restart."""
+    return _connector_requested_path().is_file()
+
+
 def _intent_marker() -> Path:
     # Separate from connector process records, which are removed on shutdown.
     return paths.get_state_dir() / "remote-access-connector-intent-v1"

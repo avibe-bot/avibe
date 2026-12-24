@@ -4302,3 +4302,251 @@ exit 0
         assert_reinstall_then_vibe_start_then_fenced_retry_adopts(&sc, probe, "4b-iii").await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn stop_new_runtime_for_rollback_covers_broken_cli_ready_slow_runtime_and_occupation() {
+    use avibe_runtime_host::RollbackStopOutcome;
+
+    let orig = origin();
+    let fail_stop = |_: &str| CliOutcome::Failed {
+        part: "cli_broken".into(),
+    };
+    let ok_stop = |_: &str| CliOutcome::Completed;
+    let refused_stop = |_: &str| CliOutcome::Refused {
+        reason: "other_owner".into(),
+    };
+
+    // Red test (a1, Finding 3): broken new CLI never launched anything ->
+    // stop nothing and return Clear when absent or when old predecessor still serves.
+    for served in [Served::Nothing, Served::Ready(Some(predecessor()))] {
+        let launcher = FakeLauncher::bundled();
+        let host = runtime_host(FakeProbe::serving([served]), launcher, fast_settings());
+        assert_eq!(
+            host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), fail_stop)
+                .await,
+            RollbackStopOutcome::Clear
+        );
+    }
+
+    // Red test (a2, Finding 3): new Runtime WAS launched and failed, new CLI's stop is broken ->
+    // stop via OLD bundle's command with new bundle_id and return Clear.
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    launcher.answer_stop(CliOutcome::Failed {
+        part: "cli_broken".into(),
+    });
+    let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher.clone(), fast_settings());
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    let old_stopped = Arc::new(Mutex::new(Vec::<String>::new()));
+    let old_stopped_rec = old_stopped.clone();
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), move |id| {
+            old_stopped_rec.lock().unwrap().push(id.to_owned());
+            CliOutcome::Completed
+        })
+        .await,
+        RollbackStopOutcome::Clear
+    );
+    assert_eq!(*old_stopped.lock().unwrap(), vec![bundle_id()]);
+    assert!(launcher.stops().is_empty());
+
+    // Red test (b, Finding 1b): probes 0..1 during boot see Nothing; probe 2 (rollback initial)
+    // sees healthy slow new Runtime is now Ready -> return NewRuntimeReady and NEVER stop it!
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    let host = runtime_host(
+        FakeProbe::serving([Served::Nothing, Served::Nothing, Served::Ready(Some(bundle_id()))]),
+        launcher,
+        fast_settings(),
+    );
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), |_| {
+            panic!("must never stop a ready new Runtime")
+        })
+        .await,
+        RollbackStopOutcome::NewRuntimeReady
+    );
+
+    // Port held by another non-Avibe process (Unknown) => Occupied (Req 5).
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Starting]), launcher, fast_settings());
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), ok_stop)
+            .await,
+        RollbackStopOutcome::Occupied
+    );
+
+    // Another service holds service.lock (stop Refused) while port is Absent, Unmanaged, or other Foreign => Occupied.
+    for served in [
+        Served::Nothing,
+        Served::Ready(None),
+        Served::Ready(Some("other-desktop-id".into())),
+    ] {
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+        let host = runtime_host(
+            FakeProbe::serving([Served::Nothing, Served::Nothing, Served::Nothing, served]),
+            launcher,
+            fast_settings(),
+        );
+        assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+        assert_eq!(
+            host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), refused_stop)
+                .await,
+            RollbackStopOutcome::Occupied
+        );
+    }
+
+    // Active database migration => Occupied BEFORE issuing stop (probes 0..1 boot, probe 2 Migrating).
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    let host = runtime_host(
+        FakeProbe::serving([Served::Nothing, Served::Nothing, Served::Migrating, Served::Nothing]),
+        launcher,
+        fast_settings(),
+    );
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), |_| {
+            panic!("must not stop a Runtime while a database migration is active")
+        })
+        .await,
+        RollbackStopOutcome::Occupied
+    );
+
+    // New Runtime still answering unready (UiMismatch) after stop => StopFailed.
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    let host = runtime_host(
+        FakeProbe::serving([
+            Served::Nothing,
+            Served::Nothing,
+            Served::UiMismatch(bundle_id()),
+            Served::UiMismatch(bundle_id()),
+        ]),
+        launcher,
+        fast_settings(),
+    );
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), ok_stop)
+            .await,
+        RollbackStopOutcome::StopFailed
+    );
+
+    // Launch helper still pending after timeout => StopFailed without issuing stop.
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher, fast_settings());
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), |_| {
+            panic!("must not stop or accept Clear while a launch helper is still pending")
+        })
+        .await,
+        RollbackStopOutcome::StopFailed
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_before_rollback() {
+    use avibe_runtime_host::update_rollback::{
+        run_rollback_if_eligible, RollbackDecision, RollbackOps, UpdateRollbackRecord, UpdateRollbackStore,
+        UPDATE_ROLLBACK_FILE,
+    };
+    use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
+    use std::path::Path;
+
+    struct HostRollbackOps<'a>(&'a RuntimeHost);
+    impl RollbackOps for HostRollbackOps<'_> {
+        fn is_exiting(&self) -> bool {
+            false
+        }
+        fn has_uncollected_launch(&self) -> bool {
+            self.0.has_uncollected_launch()
+        }
+        fn check_old_bundle_and_db(&self, _: &Path, _: &str) -> Option<DatabaseRevisionCheck> {
+            Some(DatabaseRevisionCheck::Compatible)
+        }
+        fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
+            RollbackStopOutcome::Clear
+        }
+        fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn swap_and_launch_old(&self, _: &Path, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let app_parent = root.path().join("Applications");
+    std::fs::create_dir_all(&app_parent).unwrap();
+    let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+    store
+        .write(&UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some(predecessor())))
+        .unwrap();
+
+    // Case 1: helper still pending across timeout -> never counts, never rolls back (1 launch).
+    let pending_launcher = FakeLauncher::bundled();
+    let pending_host = runtime_host(
+        FakeProbe::never_healthy(),
+        pending_launcher.clone(),
+        immediate_timeout_settings(),
+    );
+    let s1 = boot(&pending_host, Launch).await;
+    assert_eq!(
+        run_rollback_if_eligible(
+            &store,
+            "3.2.16",
+            Launch,
+            &s1,
+            Some(&app_parent),
+            &HostRollbackOps(&pending_host),
+        ),
+        RollbackDecision::WaitPendingLaunch
+    );
+    assert_eq!(pending_launcher.calls(), 1);
+    assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+    // Case 2: helper #1 timed out with uncollected exit, Run 2 collects it (still 1 launch -> failed_starts = 1),
+    // then Run 3 performs a REAL 2nd launch -> collected on Run 4 -> only NOW may rollback proceed (2 real launches).
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    let host = runtime_host(
+        FakeProbe::never_healthy(),
+        launcher.clone(),
+        immediate_timeout_settings(),
+    );
+    let ops = HostRollbackOps(&host);
+
+    let r1 = boot(&host, Launch).await;
+    assert_eq!(r1.notice.code, BootstrapNoticeCode::ReadyTimeout);
+    assert_eq!(launcher.calls(), 1);
+    assert_eq!(
+        run_rollback_if_eligible(&store, "3.2.16", Launch, &r1, Some(&app_parent), &ops),
+        RollbackDecision::WaitPendingLaunch
+    );
+    assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+    let r2 = boot(&host, Launch).await;
+    assert_eq!(r2.notice.code, BootstrapNoticeCode::LauncherExited);
+    assert_eq!(launcher.calls(), 1, "collecting helper #1 must not launch helper #2");
+    assert_eq!(
+        run_rollback_if_eligible(&store, "3.2.16", Launch, &r2, Some(&app_parent), &ops),
+        RollbackDecision::RetryBeforeRollback
+    );
+    assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+
+    let r3 = boot(&host, Launch).await;
+    assert_eq!(
+        launcher.calls(),
+        2,
+        "must make a real second launch before any rollback"
+    );
+    assert_eq!(
+        run_rollback_if_eligible(&store, "3.2.16", Launch, &r3, Some(&app_parent), &ops),
+        RollbackDecision::WaitPendingLaunch
+    );
+
+    let r4 = boot(&host, Launch).await;
+    assert_eq!(launcher.calls(), 2);
+    assert_eq!(
+        run_rollback_if_eligible(&store, "3.2.16", Launch, &r4, Some(&app_parent), &ops),
+        RollbackDecision::RolledBack
+    );
+}

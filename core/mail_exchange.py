@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import random
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -33,7 +32,8 @@ from storage.state_switches import _enabled
 from vibe import mail_custody as custody, mail_identity as identity, runtime
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
-from vibe.remote_access import device_binding
+from vibe.connection_settings import suspend_elapsed
+from vibe.remote_access import connector_requested, device_binding
 
 
 class State(str, Enum):
@@ -186,6 +186,13 @@ class _InHand:
             del self.sealed[next(iter(self.sealed))]
 
 
+@dataclass(frozen=True)
+class _Delay:
+    until: float = 0
+    count: int = 0
+    network: bool = False
+
+
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
@@ -260,10 +267,10 @@ class _Round:
             raise _Pause(State.OFF)
         delays = self.exchange.delays
         key = kind, item
-        until, count = delays.get(key, (0, 0))
-        if _future(until):
+        delay = delays.get(key, _Delay())
+        if _future(delay.until):
             return False
-        state, retry = State.RETRY, 0
+        state, retry, network = State.RETRY, 0, False
         try:
             operation(*args)
         except (_Pause, identity.MailIdentityUnavailableError):
@@ -273,6 +280,7 @@ class _Round:
                 raise
             if exc.code == Failure.NETWORK:
                 self.network_failed = True
+                network = not exc.retry_after
             if exc.code == Failure.STATE:
                 self.exchange.active = None
             retry = exc.retry_after
@@ -288,8 +296,8 @@ class _Round:
             return True
         if self.state == State.READY or state == State.KEYCHAIN:
             self.state = state
-        count = min(count + 1, 6)
-        delays[key] = _now() + max(retry, _SLOW.get(state, 15 * 2 ** count)), count
+        count = min(delay.count + 1, 6)
+        delays[key] = _Delay(_now() + max(retry, _SLOW.get(state, 15 * 2 ** count)), count, network)
         while len(delays) > 2048:
             delays.pop(next(iter(delays)))
         return False
@@ -447,6 +455,7 @@ class _Round:
 
     def pull(self) -> None:
         service = self.exchange
+        service.polled_at = None
         if wait := self.store.open_budget():
             service.next_pull = wait.retry_at.timestamp()
             return
@@ -460,12 +469,20 @@ class _Round:
             identity.attest_snapshot(self.snapshot, target="current", config=self.config)
         self.attested = True
         answer = self.relay.pull(key)
-        service.next_pull = _now() + min(3600, answer.poll_after_seconds * random.uniform(0.95, 1.05))
         if answer.letters:
+            # Even a short page can be byte-limited. Drain until an empty
+            # answer, observing the same quiet window as a fresh wake.
+            service.next_pull = 0
             if service.in_hand is None:
                 service.in_hand = _InHand(self.snapshot.revision, key)
             service.in_hand.add(answer.letters)
             self.decide()
+        else:
+            # Only the relay knows whether the last ring arrived. Local
+            # connector intent can shorten that interval, never extend it.
+            service.polled_at = _now()
+            ceiling = 300 if connector_requested() else 30
+            service.next_pull = service.polled_at + max(30, min(ceiling, answer.poll_after_seconds))
 
     def decide(self) -> None:
         pending = self.exchange.in_hand
@@ -499,8 +516,7 @@ class _Round:
         last = self.store.last_note_source()
         if last is None:
             return False
-        age = mail._now() - last
-        return age < timedelta(days=21) and (age < timedelta(minutes=10) or not _future(self.exchange.notes_at))
+        return mail._now() - last < timedelta(days=21)
 
     def notes(self) -> None:
         kept = []
@@ -513,7 +529,6 @@ class _Round:
                 self.marker.collecting = bool(notes)
                 self.commit(self.marker.save, self.engine)
             if not notes:
-                self.exchange.notes_at = _now() + 900
                 return
             kept = []
             for note in notes:
@@ -761,10 +776,21 @@ class _Round:
         self.work("holds", self.release_holds)
         if service.submitting.is_set():
             return None
+        if service.polled_at is not None and not connector_requested():
+            service.next_pull = min(service.next_pull, service.polled_at + 30)
         if not _future(service.next_pull):
-            self.work("notes", self.collect)
-            self.work("pull", self.pull)
+            if suspend_elapsed() < service.quiet_until:
+                return None
+            try:
+                self.work("notes", self.collect)
+                self.work("pull", self.pull)
+            finally:
+                # Count from completion, including a slow or ambiguous answer.
+                # A wake during this window stays due for the trailing edge.
+                service.quiet_until = suspend_elapsed() + 5
         self.work("outbox", self.outbox)
+        if not self.network_failed:
+            self.work("expiry", self.expire)
         return None
 
 
@@ -785,37 +811,45 @@ class MailExchange:
         self.in_hand: _InHand | None = None
         self.next_pull = self.retry_at = self.address_until = 0.0
         self.failures = 0
-        self.delays: dict[tuple, tuple[float, int]] = {}
+        self.network_pause = False
+        self.delays: dict[tuple, _Delay] = {}
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
-        self.cleanup_at = self.notes_at = 0.0
+        self.cleanup_at = self.quiet_until = 0.0
+        self.polled_at: float | None = None
+        self.lane_busy = False
         self._scope = None
 
-    def _pause(self, state: State, retry: float = 0) -> None:
+    def _pause(self, state: State, retry: float = 0, *, network=False) -> None:
+        self.network_pause = network and not retry
         self.state = state
         self.failures = min(6, self.failures + 1)
         self.retry_at = _now() + max(retry, _SLOW.get(state, 15 * 2 ** self.failures))
         if state not in (State.RETRY, State.CUSTODY, State.KEYCHAIN):
             self.active = None
 
-    def _cycle(self, submit=None, *, wake=False, deadline=None) -> Result | None:
+    def _cycle(self, submit=None, *, wake=False, links_back=False, deadline=None) -> Result | None:
         round_ = _Round(self, deadline)
         scope = (round_.scope, round_.switch, round_.label)
         if self._scope != scope:
             self._scope = scope
             self.active = self.label = None
-            self.next_pull = self.retry_at = self.address_until = self.notes_at = self.cleanup_at = 0
+            self.polled_at = None
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = 0
             self.failures = 0
             self.delays.clear()
             self.limits.clear()
             self.misses.clear()
-        if round_.enabled and not submit:
-            # The outbox clock runs even when the directory or helper is down.
-            round_.work("expiry", round_.expire)
+        if links_back:
+            # Only a newly usable local link can shorten a network-only
+            # retry. Preserve server, custody and admission deadlines.
+            if self.network_pause:
+                self.retry_at = 0
+            self.delays = {key: delay for key, delay in self.delays.items() if not delay.network}
+        if wake and self.polled_at is not None:
+            self.next_pull = 0  # Only the ordinary poll. Leave every failure and rate deadline intact.
         if _future(self.retry_at):
             return None
-        if wake:
-            self.next_pull = 0
         try:
             result = round_.run(submit)
         except RelayError as exc:
@@ -841,7 +875,7 @@ class MailExchange:
                     return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
-            self._pause(state, exc.retry_after)
+            self._pause(state, exc.retry_after, network=exc.code == Failure.NETWORK)
         except _Pause as exc:
             self._pause(exc.state)
             if exc.state == State.ABSENT:
@@ -861,16 +895,27 @@ class MailExchange:
             self._pause(State.RETRY)
         else:
             self.state = round_.state
+            self.network_pause = False
             self.failures = self.retry_at = 0
             return result
+        # After a prolonged outage, still close expired local work. The first
+        # network failure may just be a wake before Wi-Fi has come back.
+        if (not submit and round_.enabled and not self.stop.is_set() and self.state not in (State.OFF, State.UNPAIRED)
+                and not (self.network_pause and self.failures == 1)):
+            try:
+                round_.work("expiry", round_.expire)
+            except Exception as secondary:
+                _unexpected("expiry", secondary)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
-    def tick(self, *, wake: bool = False) -> float:
+    def tick(self, *, wake: bool = False, links_back: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
+        self.lane_busy = False
         try:
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
-                self._cycle(wake=wake)
+                self._cycle(wake=wake, links_back=links_back)
         except MigrationLockTimeout:
+            self.lane_busy = True
             return 2
         except _Pause as exc:
             self._pause(exc.state)
@@ -879,11 +924,11 @@ class MailExchange:
             self._pause(State.RETRY)
         if _future(self.retry_at):
             return max(1, self.retry_at - _now())
-        due = self.delays.get(("pull", ""), (self.next_pull, 0))[0]
+        due = self.delays.get(("pull", ""), _Delay(self.next_pull)).until
         if self.resume:
             self.resume = False
             return 1
-        return max(1, min(30, due - _now()))
+        return max(1, min(30, max(due - _now(), self.quiet_until - suspend_elapsed())))
 
     def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""

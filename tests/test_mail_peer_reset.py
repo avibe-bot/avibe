@@ -1,18 +1,18 @@
 """The sealed reset retires exchange state while retaining the local mailbox."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 from sqlalchemy import select
 
 from config.v2_config import config_file_lock
-from core import mail_failures
+from core import mail_failures, mail_names
 from core.bots import ensure_bot_directory, list_bots_in
 from core.mail import MailStore
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_decisions, mail_outbox, state_meta
+from storage.models import mail_decisions, mail_friends, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
 from tests.test_mail_peer import BINDING, BOB, HOME, OTHER, PRIVATE, ROTATED, _owner, _receive
@@ -27,6 +27,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     directory = ensure_bot_directory("main")
     with engine.begin() as conn:
         conn.execute(state_meta.insert().values(key="experimental.mailbox", value_json='{"enabled":true}', updated_at="t"))
+        mail_names.edit(conn, "open", {"bot": "main", "name": "desk"})
+        mail_names.edit(conn, "add", {"bot": "main", "name": "side"})
+        mail_names.edit(conn, "close", {"bot": "main", "name": "side"})
         main = next(bot for bot in list_bots_in(conn) if bot.handle == "main")
         ensure_bot_session(conn, session_id=main.session_id, agent={"id": main.agent.id, "name": main.agent.name},
                            workdir=str(directory), title="Main")
@@ -77,6 +80,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     slot = mail_key_path()
     slot.write_bytes(b"synthetic")
     with engine.begin() as conn:
+        request = "1d5894ab-1524-454c-a47f-43ec7c3bf431"
+        conn.execute(mail_friends.insert().values(**asdict(BINDING), **asdict(OTHER), state="friend", request=request))
+        conn.execute(mail_outbox.update().filter_by(letter_id=reset_key).values(request=request, receipt="A" * 43))
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
     with gate.admitted("reset"), config_file_lock():
         reset._seal(cfg)
@@ -96,6 +102,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert gate.reset_in_progress() and slot.exists()
     with engine.connect() as conn:
         assert conn.execute(select(mail_decisions)).first()
+        box = mail_names.mailbox(conn, "main")
+        assert not box["open"] and not conn.execute(select(mail_friends)).first()
+        assert {n["name"]: n["returns"] for n in box["names"]} == {"desk": True, "side": False}
     assert reset.resume() == {"state": "unpaired"}
     assert not slot.exists()
     with engine.connect() as conn:
@@ -105,7 +114,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         for table in PRIVATE:
             if table is not mail_outbox:
                 assert not conn.execute(select(table)).first(), table.name
+        assert mail_names.mailbox(conn, "main") == box
         for receipt in conn.execute(select(mail_outbox)):
+            assert receipt.request is receipt.receipt is None
             assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
     assert client.status(reset_key, session_id="ses_main").reason == "not_confirmed"
     assert not client.pending() and not owner.questions()

@@ -1474,6 +1474,13 @@
   gap: var(--model-hub-source-gap);
 }
 
+/* On a phone what stands above the models can fill the sheet, so all of it scrolls, not the table alone. */
+@media (max-width: 767px) {
+  .model-hub-source-detail { overflow-y: auto; overscroll-behavior: contain; }
+  .model-hub-source-detail > .model-hub-source-table { flex: none; overflow: visible; }
+  .model-hub-source-detail > .model-hub-source-table > .model-hub-source-table-scroll { flex: none; overflow: visible; }
+}
+
 .model-hub-source-dialog { display: flex; }
 .model-hub-source-notices {
   --model-hub-source-notices-max-height: min(160px, 25dvh);

@@ -81,6 +81,7 @@ from vibe.model_hub_runtime.client import RESPONSE_TOO_LARGE
 from vibe.model_hub_runtime.api_key_vendors import (
     api_key_vendor_catalog,
     catalog_api_key_vendor_label,
+    official_api_key_hosts,
     pinned_api_key_protocol,
     search_service,
 )
@@ -238,6 +239,7 @@ from .pricing import (
 )
 from . import card_action
 from .card_fences import CardFences
+from .balance import BalanceBook
 from .quota import QuotaSourceRef, SubscriptionQuotaCache, SubscriptionQuotaError
 from .provenance import (
     PROVENANCE_WRITE_COALESCE_SECONDS,
@@ -509,6 +511,7 @@ _SOURCE_PROBE_TIMEOUT_SECONDS = 60
 _BACKGROUND_DISCOVERY_INTERVAL = timedelta(hours=6)
 _BACKGROUND_DISCOVERY_JITTER = 0.2
 _BACKGROUND_DISCOVERY_TICK = timedelta(minutes=5)
+_BALANCE_TICK = timedelta(minutes=5)
 _BACKGROUND_DISCOVERY_RETRY_BASE = timedelta(minutes=15)
 _BACKGROUND_DISCOVERY_RETRY_CAP = timedelta(hours=6)
 # A viewer of Source inventory asks for listings at most this old.
@@ -1150,6 +1153,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             monotonic=lambda: self.monotonic(),
             cache_path=events.path.parent / "model_hub_quota_cache.json",
         )
+        self.balance = BalanceBook(
+            recognize=self._recognize_relay,
+            fetch=self._fetch_balance,
+            now=lambda: self.now(),
+            official_hosts=official_api_key_hosts,
+            cache_path=events.path.parent / "model_hub_balances.json",
+        )
+        self._balance_task: asyncio.Task[None] | None = None
         # A cached copy only: the picker read must not wait on the network.
         self.models_dev_catalog: Callable[[], Mapping[str, Any]] = models_dev_catalog or (
             lambda: _cached_models_dev_catalog()
@@ -1928,18 +1939,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             await await_owned_task(resume)
         discovery, self._background_discovery_task = self._background_discovery_task, None
         viewed, self._viewed_discovery_task = self._viewed_discovery_task, None
+        balance, self._balance_task = self._balance_task, None
         if self._background_discovery_stop is not None:
             self._background_discovery_stop.set()
         # Background listings never start the engine, and an upstream listing
         # is cancelled outright. An engine listing's worker is owned and
         # bounded, so these return only once nothing still uses the engine
         # that `adapter.stop()` retires.
-        retiring = [task for task in (discovery, viewed, *self._search_reenable_checks.values())
+        retiring = [task for task in (discovery, viewed, balance, *self._search_reenable_checks.values())
                     if task is not None and not task.done()]
         for task in retiring:
             task.cancel()
         await asyncio.gather(*retiring, return_exceptions=True)
         await self.quota.close()
+        await self.balance.close()
         close_provenance = getattr(self.provenance, "close", None)
         if callable(close_provenance):
             await asyncio.to_thread(close_provenance)
@@ -8100,6 +8113,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     ) -> None:
         target = target_model_id or model_id
         observed_at = None
+        self.balance.served(source_id)
         if tested_source is None and generation is not None and not self.recovery.has_pending_state(source_id, target):
             # A probe may yield. Never let its latency qualify an observation
             # for a newer hold, and check live and persisted health after it.

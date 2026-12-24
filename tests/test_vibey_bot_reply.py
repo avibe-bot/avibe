@@ -465,9 +465,20 @@ def test_reply_offer_checks_the_live_bot_and_only_its_enabled_settings(engine, b
     bind(engine, "wechat::user::B", chat=None)
     BotService(store).update_bot("research", display_name="Renamed")
     assert has_bound_room(engine, sid)
+    from core.im_reply import bound_room_counts
+
+    bind(engine, "telegram::channel::G")
+    bind(engine, "telegram::thread::G/3")
+    def counts():
+        with engine.connect() as conn:
+            return bound_room_counts(conn, ["research"])["research"]
+
+    # Only an explicit enabled topic counts separately from its group.
+    assert counts() == {"groups": 2, "direct": 1}
     with engine.begin() as conn:
         conn.execute(agents.update().where(agents.c.id == research.agent.id).values(archived_at="today"))
     assert not has_bound_room(engine, sid)
+    assert counts() == {"groups": 2, "direct": 1}
 
 
 def test_reply_offer_searches_settings_by_room_key(engine, bot):
