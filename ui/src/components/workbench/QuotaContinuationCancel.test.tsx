@@ -15,7 +15,6 @@ import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
 import { buildLocalFindMatches } from '../../lib/chatFind';
-import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { MessageRow } from './ChatPage';
 import { QuotaContinuationCancel } from './QuotaContinuationCancel';
@@ -43,10 +42,10 @@ const pending = {
 const json = (status: number, body: Record<string, unknown>) => new Response(JSON.stringify(body), { status });
 const CANCELED = () => json(200, { ok: true, status: 'canceled' });
 
-// Relative fallback text from the server; the page formats the device clock time from reset_at.
+// Timeless transcript text from the server (shared with Find); the page formats the device clock time from reset_at.
 const NOTICE_TEXT = {
-  zh: 'Claude 额度已用完，约 2 小时后恢复，届时自动继续。',
-  en: 'Claude quota used up. Back in about 2 hours; this Session continues by itself then.',
+  zh: 'Claude 额度已用完，恢复后自动继续。',
+  en: 'Claude quota used up. This Session continues by itself when it is back.',
 } as const;
 const RESTORED_TEXT = 'Claude 额度已用完。';
 
@@ -489,7 +488,7 @@ describe('the quota notice row', () => {
     expect(screen.getByText(legacyText, { exact: false })).toBeTruthy();
   });
 
-  it('keeps local chat Find timeless for quota notices', async () => {
+  it('keeps local chat Find timeless and aligns highlighting with the searched text', async () => {
     await i18n.changeLanguage('zh');
     const msg = notice(
       {
@@ -498,9 +497,22 @@ describe('the quota notice row', () => {
       },
       NOTICE_TEXT.zh,
     );
-    const resolve = (m: WorkbenchMessage) => formatQuotaNoticeBody(m, i18n.t, i18n.language, { timed: false });
-    expect(buildLocalFindMatches([msg], '恢复后自动继续', false, resolve)).toEqual([{ message_id: 'msg_cut', count: 1 }]);
-    expect(buildLocalFindMatches([msg], '2 小时', false, resolve)).toEqual([]);
-    expect(buildLocalFindMatches([msg], '11:05', false, resolve)).toEqual([]);
+    expect(buildLocalFindMatches([msg], '恢复后自动继续', false)).toEqual([{ message_id: 'msg_cut', count: 1 }]);
+    expect(buildLocalFindMatches([msg], '11:05', false)).toEqual([]);
+    expect(buildLocalFindMatches([msg], '预计', false)).toEqual([]);
+    const { container } = render(
+      wrap(
+        <MessageRow
+          message={msg}
+          messageFontSize={13}
+          onFailureRetry={vi.fn().mockResolvedValue(true)}
+          onQuotaContinuationSettled={vi.fn().mockResolvedValue(undefined)}
+          findQuery="恢复后自动继续"
+          findActiveOccurrence={0}
+        />,
+      ),
+    );
+    const mark = container.querySelector('mark[data-chat-find-mark="active"]');
+    expect(mark?.textContent).toBe('恢复后自动继续');
   });
 });

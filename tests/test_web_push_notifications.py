@@ -4117,7 +4117,7 @@ def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monk
         web_push_notifications._send_to_enabled_subscriptions({**payload, "body": "before settlement"})
         clock.now.return_value = boundary
         untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
-        assert untimed != notice["text"]
+        assert notice["text"] == untimed
         web_push_notifications._send_to_enabled_subscriptions({**payload, "body": notice["text"]})
         assert quota.cancel_queued(engine, sid)
         with engine.connect() as conn:

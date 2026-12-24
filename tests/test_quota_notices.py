@@ -73,9 +73,15 @@ def test_notice_before_terminal_is_projected_after_commit_and_plain_after_stop(m
     assert live["content"]["quota_notice"] == notice_field
     key = "modelHub.recovery.quota_continue" + ("_reset" if trusted else "")
     duration = t("modelHub.recovery.quota_duration_few_minutes", language)
-    expected = t(key, language, source="Fixture", duration=duration)
+    push_expected = t(key, language, source="Fixture", duration=duration)
     untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
-    assert live["text"] == live["content"]["text"] == expected and expected != key
+    assert live["text"] == live["content"]["text"] == untimed and push_expected != key
+    with other.connect() as conn:
+        from storage import quota_notices
+
+        # Push paths use rounded-up relative duration; Web transcript, Inbox preview, and Find stay timeless.
+        assert quota_notices.text_by_id(conn, SID)[original["id"]] == push_expected
+        assert messages_service.get_message(conn, original["id"], session_id=SID, plain_quota=False)["text"] == push_expected
     if trusted:
         with other.connect() as conn:
             # Inbox preview and Find stay without a time even while reset_at is future.

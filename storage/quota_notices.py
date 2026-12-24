@@ -45,7 +45,7 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row, *, plain: b
     sid, turn_id = row.get("session_id"), metadata.get("turn_id")
     if not sid or not metadata.get("failure_id") or metadata.get("detached"):
         return None
-    projected = _projection(conn, sid) if turn_id else None
+    projected = _projection(conn, sid, timed=not plain) if turn_id else None
     if not projected or row["id"] != projected[0]:
         text = plain_text(conn, sid, row["id"], metadata, content) if plain else None
         if text:

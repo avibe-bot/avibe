@@ -1,11 +1,9 @@
 // State & lifecycle hook for Find within the current conversation (avibe-bot/avibe#4238).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
 
 import { useApi, type WorkbenchMessage } from '@/context/ApiContext';
 import { isTranscriptMessage } from '@/lib/chatMessageTypes';
 import { fenceWindowAgainstHeld } from '@/lib/messageRevision';
-import { formatQuotaNoticeBody } from '@/lib/quotaNotice';
 import {
   buildLocalFindMatches,
   findFlatIndexForAnchor,
@@ -303,14 +301,6 @@ export function useChatFind({
   onFocusFallback,
 }: UseChatFindOptions): ChatFindController {
   const api = useApi();
-  const { t, i18n } = useTranslation();
-  // Match server Find: quota notices search without a time.
-  const resolveFindNotifyBody = useCallback(
-    (message: WorkbenchMessage) => formatQuotaNoticeBody(message, t, i18n.language, { timed: false }),
-    [t, i18n.language],
-  );
-  const resolveFindNotifyBodyRef = useRef(resolveFindNotifyBody);
-  resolveFindNotifyBodyRef.current = resolveFindNotifyBody;
   // Anchor the active match by (messageId, occurrenceInMessage) instead of flat index so
   // live arrivals, Hide-details toggles, or server reconciliation never drift the highlight.
   const [findSession, setFindSession] = useState<{
@@ -320,7 +310,6 @@ export function useChatFind({
     localSeed?: {
       messages: readonly WorkbenchMessage[];
       showHarnessMessages: boolean;
-      language: string;
       matches: FindMessageMatch[];
     } | null;
   } | null>(null);
@@ -450,11 +439,11 @@ export function useChatFind({
   const localMatches = useMemo(() => {
     if (!open || !query.trim()) return EMPTY_FIND_MATCHES;
     const seed = findSession?.localSeed;
-    if (seed && seed.messages === messages && seed.showHarnessMessages === showHarnessMessages && seed.language === i18n.language) {
+    if (seed && seed.messages === messages && seed.showHarnessMessages === showHarnessMessages) {
       return seed.matches;
     }
-    return buildLocalFindMatches(messages, query, showHarnessMessages, resolveFindNotifyBody);
-  }, [open, query, messages, showHarnessMessages, findSession?.localSeed, i18n.language, resolveFindNotifyBody]);
+    return buildLocalFindMatches(messages, query, showHarnessMessages);
+  }, [open, query, messages, showHarnessMessages, findSession?.localSeed]);
   const latestLocalMatchesRef = useRef<{
     messages: readonly WorkbenchMessage[];
     query: string;
@@ -636,7 +625,7 @@ export function useChatFind({
       }
       const currentMessages = messagesRef.current;
       const liveLoadedIds = new Set(currentMessages.map((m) => m.id));
-      const immediateLocal = buildLocalFindMatches(currentMessages, next, showHarnessMessages, resolveFindNotifyBody);
+      const immediateLocal = buildLocalFindMatches(currentMessages, next, showHarnessMessages);
       const initialIndex = pickInitialFlatIndex(immediateLocal, liveLoadedIds);
       const initialMatch = resolveMatchAtIndex(immediateLocal, initialIndex);
       setFindSession({
@@ -648,13 +637,12 @@ export function useChatFind({
         localSeed: {
           messages: currentMessages,
           showHarnessMessages,
-          language: i18n.language,
           matches: immediateLocal,
         },
       });
       if (initialMatch) setScrollNonce((n) => n + 1);
     },
-    [i18n.language, resolveFindNotifyBody, sessionId, showHarnessMessages],
+    [sessionId, showHarnessMessages],
   );
 
   const step = useCallback(
@@ -738,7 +726,7 @@ export function useChatFind({
             cachedLocal.query === requestQuery &&
             cachedLocal.showHarnessMessages === requestIncludeHarness
               ? cachedLocal.matches
-              : buildLocalFindMatches(currentMessages, requestQuery, requestIncludeHarness, resolveFindNotifyBodyRef.current);
+              : buildLocalFindMatches(currentMessages, requestQuery, requestIncludeHarness);
           const nextMerged = mergeFindMatches(serverMatches, liveLocal, liveIds);
           setFindSession((prev) => {
             if (!prev || prev.sessionId !== requestSessionId || prev.query !== requestQuery) return prev;

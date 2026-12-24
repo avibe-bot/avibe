@@ -684,7 +684,9 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
-    const notifyBody = formatQuotaNoticeBody(message, t, i18n.language) ?? resultPresentation.body;
+    const notifyBody = findQuery
+      ? resultPresentation.body
+      : (formatQuotaNoticeBody(message, t, i18n?.language ?? '') ?? resultPresentation.body);
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
