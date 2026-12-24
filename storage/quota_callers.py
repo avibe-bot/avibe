@@ -12,6 +12,7 @@ from sqlalchemy.engine import Connection
 
 from core.agent_input import format_harness_time
 from storage import message_deliveries as store
+from storage.optional_step import StepFailed, optional_step
 from storage.models import agent_runs, message_deliveries, session_delegations
 
 Row = dict[str, Any]
@@ -246,7 +247,7 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
 
 def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
     try:
-        with conn.begin_nested():
+        with optional_step(conn):
             runs = candidates(conn, [row])
             if runs is None:
                 # A terminal input is never revived through an ordinary carry.
@@ -269,7 +270,7 @@ def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
                 cut = ending
             transfer(conn, owner, runs, cut)
         return True
-    except Exception:
+    except StepFailed:
         logging.getLogger(__name__).warning("Quota late transfer failed for Turn=%s", cut["turn_id"])
         return False
 

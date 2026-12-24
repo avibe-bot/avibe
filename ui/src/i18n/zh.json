@@ -6256,7 +6256,9 @@
       "endOrphan": "杀进程",
       "confirmEnd": "确认",
       "endedToast": "已结束",
-      "endFailedToast": "无法结束（{{error}}）",
+      "endedQuotaWaitToast": "已断开。额度恢复后会自动继续。",
+      "stopUnconfirmedToast": "没能确认它已停下，可以再点一次。",
+      "endFailedToast": "没有停下，再试一次。",
       "pidShared": "（共享）"
     },
     "graph": {
@@ -6364,6 +6366,7 @@
         "cancelRun": "取消 Run",
         "movedForeground": "已移到前台",
         "movedBackground": "已移到后台",
+        "visibilityChangeFailed": "没有改成，再试一次。",
         "endGone": "该会话已不在运行。"
       }
     },

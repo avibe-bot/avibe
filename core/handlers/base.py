@@ -24,6 +24,12 @@ def agent_room_command(handler):
     return guarded
 
 
+def stop_failed_suggests_new(backend: object) -> bool:
+    """Return True only when the stopped work's backend is known and /new can clear it."""
+    name = backend.strip().lower() if isinstance(backend, str) else ""
+    return bool(name) and name != "codex"
+
+
 class BaseHandler:
     """Provide shared controller references and common helper methods."""
 
