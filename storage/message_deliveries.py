@@ -76,6 +76,7 @@ WEB_BOT_CONVERSATION = "web_bot_conversation"
 # ``ui.steer_session_messages``; the steer reads it back from the Delivery's history.
 STEER_SESSION_MESSAGES_REASON = "setting:steer_session_messages"
 OWNER_TOPIC_REASON = "owner_topic"
+TOPIC_INPUT = "topic:"
 
 
 def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1020,6 +1021,10 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
     metadata = value.get("metadata")
     if not isinstance(metadata, dict):
         metadata = _json_object(value.get("metadata_json"))
+    from storage.agent_session_rows import is_partner_topic
+    provenance = scheduled_delivery_provenance({'metadata': metadata, 'source': value.get('source')}) or {}
+    spec = provenance.get('platform_specific')
+    origin = spec.get('im_origin') if isinstance(spec, dict) else None
     kind = (
         normalize_message_kind(value.get("message_kind"))
         if "message_kind" in value
@@ -1036,6 +1041,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         legacy_admitted_user_id(metadata)
         if value.get("platform") == "avibe" and not value.get("author_id") else None,
         _delegated_authority_merge_identity(metadata),
+        # A private topic and a public Harness input cannot share one display row.
+        isinstance(origin, dict) and is_partner_topic(origin.get('channel_id')),
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
@@ -1395,6 +1402,9 @@ def cas_delivery(
     if (result.rowcount == 1 and values.get('state') in ('retired', 'reserved')
             and revision_replies.FACTS in (current.get('delivery_history_json') or '')):
         revision_replies.transition(conn, current, values['state'], history_event or {})
+    if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
+        from core import partner_topics
+        partner_topics.retire(conn, current)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -3270,6 +3280,10 @@ def carry_accepted_inputs(
     to write in the same transaction (``SessionTurnManager._record_turn_carry_notices``).
     """
     turn_id = str(turn["id"])
+    # Both the terminal writer and a steer receipt arriving after it meet here.
+    if any(row['id'].startswith(TOPIC_INPUT) for row in rows):
+        from core import partner_topics
+        partner_topics.settle(conn, turn, rows)
     reason = _carry_reason(turn)
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
@@ -4288,6 +4302,18 @@ def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | N
         .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(1),
     )
+
+
+def topic_only(conn, turn_id, *, read=False):
+    """``read``: only what the model had in its context. A steer accepted while a
+    response is being written opens the Turn for the next one, not for this one."""
+    ids = select(message_deliveries.c.id).where(
+        message_deliveries.c.turn_id == turn_id, message_deliveries.c.state == 'accepted')
+    if read:
+        ids = ids.join(messages, messages.c.id == message_deliveries.c.message_id).where(messages.c.context_seq.is_not(None))
+    # Callers have established a topic start. Before acceptance, including
+    # start failure and recovery, no shared input has opened this Turn.
+    return all(mid.startswith(TOPIC_INPUT) for mid in conn.scalars(ids))
 
 
 def turn_has_delivery_owner(conn: Connection, turn_id: str) -> bool:

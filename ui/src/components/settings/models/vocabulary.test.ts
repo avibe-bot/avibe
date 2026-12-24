@@ -17,7 +17,8 @@ describe('Models page vocabulary', () => {
   });
 
   it('contains none of the retired user-facing terms', () => {
-    const copy = leaves(zh.settings.models).join('\n');
+    // The balance page says 「来源」, as the owner approved it; it is a page of its own.
+    const copy = leaves({ ...zh.settings.models, balance: null }).join('\n');
     expect(copy).not.toMatch(/菜单固定|跟随推荐|中枢 Hub|按量\s*\$|映射|供给|来源|型号|自定义顺序|已改为手动|恢复默认/);
     expect(copy).not.toMatch(/按量(?!付费)/);
     // 「透传」 is jargon; the page says 「原样转发」.
