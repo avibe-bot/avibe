@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import type { ReactNode } from 'react';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VersionInfo } from '../../context/ApiContext';
@@ -8,7 +9,7 @@ import {
   READY_SERVICE_READINESS,
   ServiceReadinessContext,
 } from '../../lib/useServiceReadiness';
-import { RECONNECT_LIMIT_MS, useFollowInstall } from './useFollowInstall';
+import { RECONNECT_LIMIT_MS, SILENCE_LIMIT_MS, useFollowInstall } from './useFollowInstall';
 
 const api = vi.hoisted(() => ({ getVersion: vi.fn() }));
 vi.mock('../../context/ApiContext', () => ({
@@ -113,5 +114,56 @@ describe('useFollowInstall reconnect timeout pausing during database migration',
       await vi.advanceTimersByTimeAsync(1_000);
     });
     expect(result.current.timedOut).toBe(true);
+  });
+
+  it('stops following a standalone Runtime after 30 minutes without an answer, and resets on a good answer', async () => {
+    vi.useFakeTimers();
+    const standaloneInstallInfo: VersionInfo = {
+      current: '3.2.12',
+      latest: '3.2.13',
+      has_update: true,
+      error: null,
+      install: {
+        phase: 'installing',
+        target: '3.2.13',
+        started_at: '2026-12-23T04:00:00Z',
+      },
+    };
+    const onRead = vi.fn();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <ServiceReadinessContext.Provider value={READY_SERVICE_READINESS}>
+        {children}
+      </ServiceReadinessContext.Provider>
+    );
+
+    // Silent for 30 minutes -> stops following at 30m00s.
+    api.getVersion.mockRejectedValue(new TypeError('Failed to fetch'));
+    const first = renderHook(() => useFollowInstall(standaloneInstallInfo, onRead, true), { wrapper });
+    await act(async () => { await vi.advanceTimersByTimeAsync(SILENCE_LIMIT_MS - 1_000); });
+    expect(first.result.current.running).toBe(true);
+    expect(first.result.current.timedOut).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(first.result.current.running).toBe(false);
+    expect(first.result.current.timedOut).toBe(true);
+    first.unmount();
+
+    // One good answer at 20 minutes -> 30 minutes begin anew (50 minutes total).
+    const t0 = Date.now();
+    let answered = false;
+    api.getVersion.mockImplementation(() => {
+      if (!answered && Date.now() >= t0 + 20 * 60_000) {
+        answered = true;
+        return Promise.resolve(standaloneInstallInfo);
+      }
+      return Promise.reject(new TypeError('Failed to fetch'));
+    });
+    const second = renderHook(() => useFollowInstall(standaloneInstallInfo, onRead, true), { wrapper });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20 * 60_000 + SILENCE_LIMIT_MS - 1_000); });
+    expect(answered).toBe(true);
+    expect(second.result.current.running).toBe(true);
+    expect(second.result.current.timedOut).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(second.result.current.running).toBe(false);
+    expect(second.result.current.timedOut).toBe(true);
   });
 });

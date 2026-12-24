@@ -74,6 +74,38 @@ def test_the_startup_sync_leaves_the_built_in_vibey_agent_enabled(tmp_path, sqli
         store.close()
 
 
+def test_startup_sync_follows_saved_switches_not_registered_runtimes(tmp_path, sqlite_db_factory):
+    path = tmp_path / "config.json"
+    config = V2Config.default()
+    config.agents.claude.enabled = False
+    config.save(path)
+    controller = Controller.__new__(Controller)
+    # Startup always registers Claude, even with its backend switched off.
+    controller.agent_service = SimpleNamespace(agents={"claude": object(), "vibey": object()})
+    store = VibeAgentStore(sqlite_db_factory(tmp_path / "agents.sqlite"))
+
+    def startup():
+        controller.config = to_app_config(V2Config.load(path), resolve_agent_paths=False)
+        store.ensure_builtin_default_agents(controller._enabled_agent_backends())
+        return store.require("claude")
+
+    try:
+        store.ensure_builtin_default_agents(["claude"])
+        store.ensure_builtin_default_agents([])
+        before = store.require("claude")
+        after = startup()
+        assert not after.enabled and after.metadata["backend_enabled"] is False
+        assert after.updated_at == before.updated_at
+
+        config.agents.claude.enabled = True
+        config.save(path)
+        assert startup().enabled
+        store.set_enabled("claude", False)
+        assert not startup().enabled
+    finally:
+        store.close()
+
+
 def test_the_built_in_vibey_agent_is_described_as_the_agent_its_preamble_names(tmp_path, sqlite_db_factory):
     """The Agents roster in the system prompt lists this description beside the preamble's identity, so the two
     must agree; the native backends' built-in Agents keep the generic description."""

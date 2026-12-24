@@ -27,10 +27,15 @@ from config import paths
 from config.atomic_io import read_snapshot, write_atomic
 
 logger = logging.getLogger(__name__)
-# Windows psutil serializes the system handle walk and resolves filenames
-# on dedicated native threads. Even healthy x64 and ARM runners exceed 5s.
-_PROCESS_SCAN_SECONDS = 45 if os.name == "nt" else 5
+# On Windows we skip open_files() and scan exe, cwd and cmdline (~1-2s per pass).
+_PROCESS_SCAN_SECONDS = 10 if os.name == "nt" else 5
 _MAX_RETIREMENTS = 16
+_WINDOWS_MAX_RETIREMENTS = 2
+_WINDOWS_SYSTEM_PIDS = frozenset({0, 4})
+_WINDOWS_WATCHED_EXECUTABLES = re.compile(
+    r"^(?:pythonw?(?:\d+(?:\.\d+)*)?|node|vibe|cloudflared)(?:\.exe)?$",
+    re.IGNORECASE,
+)
 INSTALLER_PID = ".avibe-installing"
 
 
@@ -324,8 +329,17 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
 
     cwd = read(process.cwd)
     exe = read(process.exe)
-    argv = read(process.cmdline) or []
-    files = read(process.open_files)
+    raw_argv = read(process.cmdline)
+    argv = raw_argv or []
+    # psutil==7.2.2 Process.open_files() can deadlock Windows processes via
+    # TerminateThread (psutil#1967/#2894) and reports 0 generation hits on
+    # Windows (loaded .exe/.pyd are sections, not file handles).
+    files = [] if os.name == "nt" else read(process.open_files)
+    if os.name == "nt":
+        if exe is None and process.pid not in _WINDOWS_SYSTEM_PIDS:
+            raise PermissionError("process executable inaccessible")
+        if raw_argv is None and exe and _WINDOWS_WATCHED_EXECUTABLES.fullmatch(ntpath.basename(exe)):
+            raise PermissionError("watched process arguments inaccessible")
     tunnel = any(_is_cloudflared_name(value) for value in (exe or "", *argv[:1]))
     if connector and not tunnel:
         command = ["tunnel", "--metrics"]
@@ -408,7 +422,7 @@ def _live_generations(
             try:
                 process = psutil.Process(pid)
             except (psutil.AccessDenied, PermissionError):
-                if pid in anchors:
+                if pid in anchors or (os.name == "nt" and pid not in _WINDOWS_SYSTEM_PIDS):
                     raise
                 logger.debug("Unregistered process inaccessible during install collection")
                 continue
@@ -416,7 +430,7 @@ def _live_generations(
                 if process.status() == psutil.STATUS_ZOMBIE:
                     continue
             except (psutil.AccessDenied, PermissionError):
-                if pid in anchors:
+                if pid in anchors or (os.name == "nt" and pid not in _WINDOWS_SYSTEM_PIDS):
                     raise
             cwd, exe, argv, files = _inspect_process(process, registered=pid in official, connector=pid in connectors)
             inspect(cwd)
@@ -521,12 +535,6 @@ def collect_install_generations(
     launcher: str | Path | None = None, *, cancel_event: threading.Event | None = None,
 ) -> list[Path]:
     """Best-effort retirement at activation, successful startup and idle sweeps."""
-    if os.name == "nt":
-        # psutil 7.2.2 Process.open_files() can deadlock on Windows (psutil#1967/#2894).
-        # Retain old generations on Windows until cleanup no longer relies on open_files().
-        logger.debug("Install generation collection skipped on Windows")
-        return []
-
     from vibe import upgrade
 
     try:
@@ -593,8 +601,9 @@ def collect_install_generations(
                 return []
             removed = []
             # Finish any deletion already in progress, but don't start another
-            # on shutdown. Background passes hold the install lock for less work.
-            limit = 2 if cancel_event is not None else _MAX_RETIREMENTS
+            # on shutdown. Cap Windows at 2 per pass (each ~10k-file generation
+            # takes seconds to unlink) so activation never appears hung.
+            limit = _WINDOWS_MAX_RETIREMENTS if (cancel_event is not None or os.name == "nt") else _MAX_RETIREMENTS
             for generation in sorted(idle)[:limit]:
                 if cancel_event is not None and cancel_event.is_set():
                     break

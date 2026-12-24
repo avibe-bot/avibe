@@ -495,14 +495,20 @@ async def test_read_stats_stay_behind_control_ipc_auth():
         assert "operations" in response.json()
 
 
-def test_health_endpoint(monkeypatch):
+@pytest.mark.parametrize("channel_active", [False, True])
+def test_health_endpoint(monkeypatch, channel_active):
+    from core import device_channel_release
+
     monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    monkeypatch.setattr(device_channel_release, "browser_account_channel_state", lambda *, generation: channel_active)
     resp = asyncio.run(_health_round_trip())
     assert resp.status_code == 200
     assert resp.json() == {
         "ok": True,
         "service": "vibe-remote-internal",
         "version": 1,
+        "browser_account_channel_active": channel_active,
+        "browser_account_loaded_generation": None,
         "supported_offline_actions": ["storage_compact"],
     }
 
@@ -517,6 +523,7 @@ def test_health_endpoint_reports_the_controller_runtime_identity(monkeypatch):
         "ok": True,
         "service": "vibe-remote-internal",
         "version": 1,
+        "browser_account_loaded_generation": None,
         "desktop_runtime_id": "a" * 64,
         "supported_offline_actions": ["storage_compact"],
     }
@@ -830,13 +837,10 @@ async def _publish_event_round_trip():
                     "data": {},
                 },
             )
+            mailbox = await client.post("/internal/events", json={"type": "mail.mailboxes.updated", "data": {}})
+            assert mailbox.status_code == 200
             bad_resp = await client.post("/internal/events", json={"type": "unsupported", "data": {}})
-        events = [
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-        ]
+        events = [await asyncio.wait_for(queue.get(), timeout=1.0) for _ in range(5)]
         return resp, queue_resp, definitions_resp, device_req_resp, bad_resp, events
     finally:
         inbox_events.bus.unsubscribe(sub_id)
@@ -863,6 +867,7 @@ def test_publish_event_endpoint_emits_allowlisted_bus_event():
         ("queue.updated", {"session_id": "ses_queue"}),
         ("definitions.updated", {"definition_type": "scheduled"}),
         ("device_requests.updated", {}),
+        ("mail.mailboxes.updated", {}),
     ]
 
 
@@ -8542,7 +8547,7 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
             "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
             # Where the result goes, once per distinct target (docs/plans/bots.md D4).
             ["[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-             "not for progress. Open with which of the three it is. Report to #<sescaller01> with "
+             "not for progress. Report to #<sescaller01> with "
              "`vibe agent run --session-id sescaller01 --message-file - <<'MSG_END'`.]"],
             id="agent-runs-from-one-caller",
         ),

@@ -26,6 +26,11 @@ import { VOICE_LEVEL_INTERVAL_MS } from './voiceActivity';
 import type {
   VoiceCaptureAttempt,
   VoiceCaptureTrace,
+  VoiceHoldCueSource,
+  VoiceHoldHaptics,
+  VoiceHoldInputPort,
+  VoiceHoldInterruptReason,
+  VoiceHoldInterruptRestart,
   VoiceHoldRoute,
   VoiceHoldWhy,
   VoiceInputPort,
@@ -39,6 +44,10 @@ import {
 } from './voiceRecording';
 
 export const NATIVE_CAPTURE_SAMPLE_RATE = 16_000;
+
+/** Samples of continuous zeros that count as live audio on a Bluetooth headset (300 ms at 16 kHz,
+ *  Ruling 8): silent Bluetooth headsets may emit exact zeros while the user waits for the cue. */
+export const BLUETOOTH_ZERO_LIVE_SAMPLES = Math.round(NATIVE_CAPTURE_SAMPLE_RATE * 300 / 1000);
 
 /** Samples per loudness reading, as the page's own capture reports them. */
 const LEVEL_SAMPLES = Math.round(NATIVE_CAPTURE_SAMPLE_RATE * VOICE_LEVEL_INTERVAL_MS / 1000);
@@ -65,6 +74,28 @@ const NATIVE_ENDS = new Set<VoiceNativeEnd>(['interrupted', 'route', 'background
 const nativeEnd = (reason: string | undefined): VoiceNativeEnd => (
   NATIVE_ENDS.has(reason as VoiceNativeEnd) ? reason as VoiceNativeEnd : 'other'
 );
+
+const NATIVE_CAPTURE_ENDED_MESSAGE = /^native voice capture ended: ([a-z_]+)$/;
+
+/** Builds the capture error for a take the App ended on its own (`interrupted`, `route`, …),
+ *  carrying `nativeEnd` non-enumerably so error equality keeps its shape. */
+export const nativeCaptureEndedError = (reason: VoiceNativeEnd): Error => {
+  const error = new Error(`native voice capture ended: ${reason}`);
+  Object.defineProperty(error, 'nativeEnd', { value: reason, enumerable: false });
+  return error;
+};
+
+/** Why the App ended a capture on its own, or null for any other error. */
+export const nativeCaptureEndReason = (error: unknown): VoiceNativeEnd | null => {
+  if (!error || typeof error !== 'object') return null;
+  const tagged = (error as { nativeEnd?: unknown }).nativeEnd;
+  if (typeof tagged === 'string') return nativeEnd(tagged);
+  if (error instanceof Error) {
+    const match = NATIVE_CAPTURE_ENDED_MESSAGE.exec(error.message);
+    if (match) return nativeEnd(match[1]);
+  }
+  return null;
+};
 
 /** The most samples handed on at once: 100 ms, what the App sends at a time. A take the App
  *  began at touch-down arrives first as everything since then, in one event (over a second of
@@ -120,6 +151,10 @@ export const isNativeHoldGone = (error: unknown): boolean => (
 
 const count = (value: unknown): number | undefined => (
   typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+);
+
+const dbfs = (value: unknown): number | undefined => (
+  typeof value === 'number' && Number.isInteger(value) && value >= -200 && value <= 0 ? value : undefined
 );
 
 /** The App's counts of the touches that were not holds (`taps`: `50:3 75:12 moved=2 open=1
@@ -202,6 +237,43 @@ const inputPort = (value: unknown): VoiceInputPort | undefined => (
   typeof value === 'string' ? (INPUT_PORTS.has(value as VoiceInputPort) ? value as VoiceInputPort : 'other') : undefined
 );
 
+const HOLD_INTERRUPT_REASONS = new Set<VoiceHoldInterruptReason>([
+  'default', 'app_suspended', 'mic_muted', 'route_disconnected', 'none', 'other',
+]);
+const holdInterruptReason = (value: unknown): VoiceHoldInterruptReason | undefined => (
+  typeof value === 'string' && HOLD_INTERRUPT_REASONS.has(value as VoiceHoldInterruptReason)
+    ? value as VoiceHoldInterruptReason
+    : undefined
+);
+
+const HOLD_INTERRUPT_RESTARTS = new Set<VoiceHoldInterruptRestart>(['helped', 'no_audio', 'failed']);
+const holdInterruptRestart = (value: unknown): VoiceHoldInterruptRestart | undefined => (
+  typeof value === 'string' && HOLD_INTERRUPT_RESTARTS.has(value as VoiceHoldInterruptRestart)
+    ? value as VoiceHoldInterruptRestart
+    : undefined
+);
+
+const HOLD_HAPTICS = new Set<VoiceHoldHaptics>(['allowed', 'failed', 'refused']);
+const holdHaptics = (value: unknown): VoiceHoldHaptics | undefined => (
+  typeof value === 'string' && HOLD_HAPTICS.has(value as VoiceHoldHaptics)
+    ? value as VoiceHoldHaptics
+    : undefined
+);
+
+const HOLD_INPUT_PORTS = new Set<VoiceHoldInputPort>(['built_in', 'bluetooth', 'wired', 'other']);
+const holdInputPort = (value: unknown): VoiceHoldInputPort | undefined => (
+  typeof value === 'string' && HOLD_INPUT_PORTS.has(value as VoiceHoldInputPort)
+    ? value as VoiceHoldInputPort
+    : undefined
+);
+
+const HOLD_CUE_SOURCES = new Set<VoiceHoldCueSource>(['audio', 'bluetooth_zeros']);
+const holdCueSource = (value: unknown): VoiceHoldCueSource | undefined => (
+  typeof value === 'string' && HOLD_CUE_SOURCES.has(value as VoiceHoldCueSource)
+    ? value as VoiceHoldCueSource
+    : undefined
+);
+
 /** The App's own timings of a hold, as the capture trace keeps them (ms from touch-down, except
  *  the two durations). Unknown values are left out. */
 const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<VoiceCaptureAttempt> => {
@@ -226,15 +298,23 @@ const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<Voice
     holdPrepMs: count(timings.prepareMs),
     ...tapCounts(timings.taps),
     ...lostTapCounts(timings.tapsLost),
-    // The engine's configuration changed under the take: how often it started again, and the
-    // last change's input before and after.
+    // The engine's configuration changed under the take: how often it started again, when it
+    // changed, and the last change's input before and after.
     holdRestarts: count(timings.restarts),
+    holdCfgMs: count(timings.cfgAt),
     holdCfgFrom: inputPort(timings.cfgFrom),
     holdCfgFromHz: count(timings.cfgFromHz),
     holdCfgFromCh: count(timings.cfgFromCh),
     holdCfgTo: inputPort(timings.cfgTo),
     holdCfgToHz: count(timings.cfgToHz),
     holdCfgToCh: count(timings.cfgToCh),
+    cueMs: count(timings.cueMs),
+    holdInput: holdInputPort(timings.inputPort),
+    holdCueSource: holdCueSource(timings.cueSource),
+    holdInterruptReason: holdInterruptReason(timings.interruptReason),
+    holdInterruptRestart: holdInterruptRestart(timings.interruptRestart),
+    holdHaptics: holdHaptics(timings.haptics),
+    holdCuePeakDbfs: dbfs(timings.cuePeakDbfs),
   };
   for (const key of Object.keys(fields) as (keyof VoiceCaptureAttempt)[]) {
     if (fields[key] === undefined) delete fields[key];
@@ -264,6 +344,9 @@ export class NativePcmCapture implements VoicePcmCapture {
   private started = false;
   private stopping = false;
   private stopped = false;
+  private bluetoothInput = false;
+  private zeroSamples = 0;
+  private audioLive = false;
 
   constructor(
     handlers: VoicePcmCaptureHandlers,
@@ -330,12 +413,21 @@ export class NativePcmCapture implements VoicePcmCapture {
         if (started.deviceFallback === true && typeof window !== 'undefined') {
           window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));
         }
+        if (started.inputPort === 'bluetooth') {
+          this.bluetoothInput = true;
+          if (!this.audioLive && !this.stopping && !this.stopped && this.zeroSamples >= BLUETOOTH_ZERO_LIVE_SAMPLES) {
+            this.audioLive = true;
+            this.handlers.onAudio?.();
+          }
+        }
         // The App's own steps: activating its session, and starting the microphone.
         if (attempt) {
           Object.assign(attempt, holdTimings({
             activateMs: started.activateMs,
             startMs: started.engineMs,
             firstBufferAt: started.firstBufferMs,
+            haptics: started.haptics,
+            inputPort: started.inputPort,
           }));
         }
       }
@@ -402,7 +494,7 @@ export class NativePcmCapture implements VoicePcmCapture {
           this.attempt.nativeEnd = reason;
           this.trace?.ended(this.attempt, 'error', null);
         }
-        this.handlers.onError(new Error(`native voice capture ended: ${reason}`));
+        this.handlers.onError(nativeCaptureEndedError(reason));
       }
       this.finish();
     }
@@ -410,6 +502,18 @@ export class NativePcmCapture implements VoicePcmCapture {
 
   private deliver(samples: Int16Array<ArrayBuffer>): void {
     if (this.attempt) this.trace?.frames(this.attempt);
+    if (!this.audioLive && !this.stopping && !this.stopped) {
+      if (samples.some((sample) => sample !== 0)) {
+        this.audioLive = true;
+        this.handlers.onAudio?.();
+      } else {
+        this.zeroSamples += samples.length;
+        if (this.bluetoothInput && this.zeroSamples >= BLUETOOTH_ZERO_LIVE_SAMPLES) {
+          this.audioLive = true;
+          this.handlers.onAudio?.();
+        }
+      }
+    }
     this.handlers.onSamples(samples);
     if (!this.handlers.onLevel) return;
     for (const sample of samples) {

@@ -403,6 +403,9 @@ class ModelHubRemoteService:
     async def quota_summary(self, *, force: bool = False) -> dict:
         return await _rpc("quota_summary", {"force": force})
 
+    async def balance_summary(self, *, force: bool = False) -> dict:
+        return await _rpc("balance_summary", {"force": force})
+
     async def generate_image(self, arguments: dict[str, Any]) -> dict:
         return await _rpc("generate_image", {"arguments": arguments})
 
@@ -438,6 +441,9 @@ class ModelHubRemoteService:
             "get_agent_chain",
             {"backend": backend, "model_id": model_id},
         )
+
+    async def bot_supply(self) -> list[dict]:
+        return await _rpc("get_bot_supply")
 
     def agent_chains(self, backend: str) -> list[dict]:
         return _rpc_sync("get_agent_chains", {"backend": backend})

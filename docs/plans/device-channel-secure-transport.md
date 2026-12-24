@@ -1,45 +1,41 @@
-# Native device secure transport (#5199)
+# Native device transport (#5199)
 
 ## Change contract
 
-The native device channel must use authenticated, instance-terminated iroh
-transport for credentialed requests and private data. Ordinary Web requests
-continue to follow the existing routing policy.
+Every remote path to an instance — iroh direct, iroh relay, and the Cloudflare
+tunnel — is equally secure for native device requests and Health data, exactly
+as it is for Web, chat and other remote traffic. The native device channel
+follows the same routing policy as the page: the choice between direct, relay
+and tunnel is only about connection experience, and when direct and relay are
+unavailable, device requests and Health data fall back to the tunnel like any
+other remote traffic. There is no iroh-only route for the device channel, no
+native route admission gate, and no `secure_connection_required` refusal.
 
-The instance uses the existing `DIRECT_INGRESS_SCOPE_KEY`, set by
-`DirectIngressGuard` after validating the TLS ingress. Native route admission
-can require this scope marker before parsing a credential or payload. The
-release switch `REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL` defaults to
-`False`; enabling it is a separate coordinated release decision. A refused
-native request has HTTP 503, `code: secure_connection_required`, and a retry
-hint. Signed Web operations retain their existing authentication and route
-policy. Existing challenge-based redemption rotates credentials transactionally,
-preserving the device identity, link epoch, and authorization.
+The earlier "iroh-only native device requests" plan (2026-12-18) introduced a
+device-specific secure transport, an ingress gate
+(`REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL`), and runtime recording of
+`secure_issued_at` on each credential digest. That plan was withdrawn on
+2026-12-23 (#5199): Avibe treats iroh direct/relay and the Cloudflare tunnel as
+equally secure, and the switch is for connection experience, not a security
+layering. The code owner and the owner both agreed.
 
-The registry records `secure_issued_at` on the credential digest when iPhone
-redemption succeeds through that scope, including rotation and adoption of a
-legacy Health link. The mark commits with credential installation. A rotation
-over any other route installs a digest with a null mark, even when a previous
-credential for the same link had one. Older binaries can read and write the
-additive schema, and any replacement credentials they install also have a null
-mark. The migration leaves all existing credentials unmarked.
+What was retained:
 
-The iOS implementation will use a device-specific secure transport policy,
-including foreground Health requests, while retaining queued Health data when
-no secure path is available. On upgrade, existing background uploads must be
-isolated and items without a trusted acknowledgement retained. A credential
-that may have been sent before the upgrade must be rotated through the secure
-transport, using the existing redemption contract. Before enforcement starts,
-devices with unmarked credentials need to rotate over iroh or pair again over
-that path. The minimum iOS version and enforcement timing are coordinated
-separately with the iOS maintainer.
+- The `secure_issued_at` column and its additive migration
+  (`storage/alembic/versions/20261219_0124_device_secure_issuance.py`) stay, so
+  already-upgraded registries keep the same schema. Nothing reads or writes the
+  column at runtime, and no new migration is added.
+
+What was removed:
+
+- The native device route admission gate and its release switch.
+- The runtime read/write of `secure_issued_at` during credential installation.
+- The iOS iroh-only device route, its "waiting for a secure connection" state,
+  and the secure-transport rotation of pre-upgrade credentials.
 
 ## Verification
 
-- Exercise native route admission with the release switch both off and on,
-  and verify that a refused request does not reach the device operation.
-- Exercise credential rotation through the guarded ingress, keeping the link
-  identity and removing the old credential from service.
-- Exercise native app routing and Health queue retention with secure path
-  availability and interruption, including an upgrade with old background work.
-- Coordinate the iOS and instance release before enabling admission enforcement.
+- Device requests and Health data fall back to the Cloudflare tunnel when no
+  direct or relay path is available, like the page.
+- The migration head and its manifest stay unchanged, and no runtime path reads
+  or writes `secure_issued_at`.

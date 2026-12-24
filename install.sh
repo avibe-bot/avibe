@@ -533,6 +533,46 @@ install_node_optional() {
     return 0
 }
 
+AVIBE_HEARTBEAT_PID=""
+
+format_install_elapsed() {
+    local mins=$(( $1 / 60 )) secs=$(( $1 % 60 ))
+    if [ "$mins" -eq 0 ]; then printf '%d s' "$secs"
+    elif [ "$secs" -eq 0 ]; then printf '%d min' "$mins"
+    else printf '%d min %d s' "$mins" "$secs"; fi
+}
+
+start_install_heartbeat() {
+    local parent_pid="${BASHPID:-$$}" interval=30 slow_after=300
+    (
+        local elapsed=0 noticed=0
+        while kill -0 "$parent_pid" 2>/dev/null; do
+            sleep 1 </dev/null >/dev/null 2>&1 || true
+            kill -0 "$parent_pid" 2>/dev/null || exit 0
+            elapsed=$((elapsed + 1))
+            if [ $((elapsed % interval)) -eq 0 ]; then
+                info "Still installing... ($(format_install_elapsed "$elapsed"))"
+            fi
+            if [ "$noticed" -eq 0 ] && [ "$elapsed" -ge "$slow_after" ]; then
+                noticed=1
+                warn "This is taking longer than usual. If your network is slow or blocked, you can keep waiting, or press Ctrl+C and run the installer again."
+                warn "If PyPI or its dependency downloads are unreachable (including in mainland China), set HTTPS_PROXY to your HTTPS proxy before retrying."
+                warn "Example (replace the address with your proxy): export HTTPS_PROXY=http://127.0.0.1:7890"
+                warn "Or explicitly choose an index you trust: export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple"
+                warn "Then rerun this installer. The index receives your trust; exact version pins do not authenticate dependency bytes."
+            fi
+        done
+    ) </dev/null &
+    AVIBE_HEARTBEAT_PID="$!"
+}
+
+stop_install_heartbeat() {
+    [ -n "${AVIBE_HEARTBEAT_PID:-}" ] || return 0
+    kill -9 "$AVIBE_HEARTBEAT_PID" 2>/dev/null || true
+    wait "$AVIBE_HEARTBEAT_PID" 2>/dev/null || true
+    AVIBE_HEARTBEAT_PID=""
+}
+
 uv_tool_install() {
     # uv writes a tool environment in place.  Give every attempt its own
     # durable generation and activate its launcher only after uv exits
@@ -597,6 +637,8 @@ uv_tool_install() {
     # Suppress package-manager progress only, not activation/retention diagnostics.
     if env ${UV_INSTALL_PYTHON_MIRROR:+"UV_PYTHON_INSTALL_MIRROR=$UV_INSTALL_PYTHON_MIRROR"} \
         UV_TOOL_DIR="$generation_tools" UV_TOOL_BIN_DIR="$generation_bin" uv tool install "$@" --python '>=3.10' --quiet; then
+        stop_install_heartbeat
+        info "Finishing the installation..."
         VIBE_CANDIDATE_BIN_PATH="$generation_bin/vibe"
         if [ ! -x "$VIBE_CANDIDATE_BIN_PATH" ]; then
             warn "uv completed but the candidate vibe launcher was not created"
@@ -1033,7 +1075,11 @@ install_vibe() {
         info "This uv downloads Python from GitHub; using Astral's CDN for any Python download instead"
     fi
 
+    info "Downloading and installing Avibe. This can take a few minutes."
+    if declare -F start_install_heartbeat >/dev/null; then start_install_heartbeat; fi
+
     if install_vibe_from_sources "$install_package_spec"; then
+        if declare -F stop_install_heartbeat >/dev/null; then stop_install_heartbeat; fi
         return 0
     fi
     # The mirror replaces uv's GitHub source instead of adding one, so when no
@@ -1042,10 +1088,12 @@ install_vibe() {
         UV_INSTALL_PYTHON_MIRROR=""
         info "Retrying without Astral's CDN for the Python download..."
         if install_vibe_from_sources "$install_package_spec"; then
+            if declare -F stop_install_heartbeat >/dev/null; then stop_install_heartbeat; fi
             return 0
         fi
     fi
 
+    if declare -F stop_install_heartbeat >/dev/null; then stop_install_heartbeat; fi
     warn "If PyPI or its dependency downloads are unreachable (including in mainland China), set HTTPS_PROXY to your HTTPS proxy before retrying."
     warn "Example (replace the address with your proxy): export HTTPS_PROXY=http://127.0.0.1:7890"
     warn "Or explicitly choose an index you trust: export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple"

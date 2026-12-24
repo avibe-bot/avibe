@@ -1174,6 +1174,22 @@
     "startRefused": "未启动：无法确认此处运行的 Avibe 属于这个桌面应用，它仍在运行。",
     "configRestartRefused": "已保存，但未重启服务：无法确认此处运行的 Avibe 属于这个桌面应用。",
     "consoleServerTitle": "控制台服务",
+    "browserExtensionTitle": "允许浏览器插件连接这台实例",
+    "browserExtensionHint": "只有实例所有者能更改此设置。获准访问的成员和观察者可以连接各自已登录的 Avibe 浏览器插件；观察者不能把标签页交给 Agent 操作。",
+    "browserExtensionApplied": "保存的设置已生效。",
+    "browserExtensionRestart": "已保存。请到「运行控制」点「重启」使设置生效。",
+    "browserExtensionStatusUnknown": "无法确认保存的设置是否已生效。请在 Avibe 运行后刷新此页。",
+    "browserExtensionRepairConfig": "请先修复 Avibe 配置，再开启浏览器插件连接。这次没有更改设置。",
+    "browserExtensionReadConfigFailed": "Avibe 暂时无法确认浏览器访问是否生效，你仍可将它关闭。再次开启前请先修复配置。",
+    "browserExtensionDecisionChanged": "浏览器访问设置已变化。请刷新此页后重试。",
+    "browserExtensionSettingUnavailable": "暂时无法读取或保存浏览器访问设置，请重试。",
+    "browserExtensionPairingChanged": "配对已变更，浏览器访问已暂停。请先关闭，再为新的配对开启。",
+    "browserExtensionPublicationPairingRequired": "Avibe 暂时无法更新这台实例的浏览器连接地址。请在「远程访问」中重新配对此实例，以恢复更新。",
+    "browserExtensionPublicationPairingVerifying": "Avibe 正在确认新配对。确认后将更新浏览器连接地址。",
+    "browserExtensionPaused": "远程访问不可用时，浏览器访问已暂停。",
+    "browserExtensionUnpaired": "配对后才能使用浏览器访问。你现在仍可关闭已保存的设置。",
+    "browserExtensionPairingUnavailable": "开启浏览器访问需要有效配对。请检查远程访问后重试。",
+    "browserExtensionClosed": "已关闭浏览器访问。关闭前已获准的操作可能稍后才送达。重新开启后，如需让 Agent 使用标签页，请重新交出。",
     "browserLanTitle": "允许浏览器插件通过同一 Wi-Fi 直连",
     "browserLanDisclosure": "Avibe 账号服务会短暂保存这台实例的局域网 IP 和端口，方便已登录的插件找到它。macOS 可能会询问是否允许传入连接。",
     "consoleServerHint": "保存这些值只会重启 Web UI 服务，不会重启主服务。",
@@ -2393,6 +2409,62 @@
         "cooldown": "等待重试（自动恢复）",
         "needs_action": "需要处理",
         "error": "需要处理"
+      },
+      "balance": {
+        "title": "余额",
+        "relay": "中转站",
+        "describe": "这个中转站还剩多少、哪些供应商在用",
+        "thisKey": "这把密钥",
+        "relaySources": "用这个中转站的供应商",
+        "models_one": "{{model}}",
+        "models_other": "{{model}} 等 {{count}} 个",
+        "today": "今天 {{amount}}",
+        "month": "近 30 天 {{amount}}",
+        "unsupported": "Avibe 查不到这个供应商的余额。",
+        "dailyFall": "最近平均每天掉 {{amount}}。",
+        "monthAtList": "近 30 天用了约 {{amount}}（按标价估，不是账单）",
+        "monthAtLeast": "近 30 天至少用了 {{amount}}（按标价估，不是账单）",
+        "monthNoPrice": "近 30 天的用量暂无价格。",
+        "partlyUnpriced": "部分用量暂无价格。",
+        "state": {
+          "amount": "余额 {{amount}}。",
+          "amountDays_one": "余额 {{amount}}，约够 {{count}} 天。",
+          "amountDays_other": "余额 {{amount}}，约够 {{count}} 天。",
+          "amountUnderADay": "余额 {{amount}}，不够一天。",
+          "stale": "没查到余额，下面是 {{ago}}的数字。",
+          "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。",
+          "limitsOnlyOne": "中转站只报了这把密钥的限额，没有报余额。",
+          "nothing": "中转站没有报余额。"
+        },
+        "part": {
+          "total": "总余额",
+          "toppedUp": "充值的",
+          "granted": "赠送的"
+        },
+        "limit": {
+          "5h": "5 小时限额",
+          "1d": "每天限额",
+          "7d": "每周限额",
+          "30d": "每月限额",
+          "total": "总限额",
+          "left": "{{pct}}% 剩余",
+          "spent": "已用完",
+          "of": "已用 {{used}}，共 {{limit}}",
+          "unlimited": "不限，已用 {{used}}",
+          "back": "{{duration}}后恢复"
+        },
+        "expiry": {
+          "label": "到期",
+          "never": "不过期",
+          "past": "已到期",
+          "soon_one": "还有 {{count}} 天到期",
+          "soon_other": "还有 {{count}} 天到期"
+        },
+        "asked": {
+          "at": "{{ago}}读的",
+          "missed": "没查到，还是 {{ago}}的数字",
+          "again": "重新查询"
+        }
       },
       "quota": {
         "title": "订阅额度",
@@ -3786,6 +3858,16 @@
         "loadFailed": "读取存档点设置失败，请重试。",
         "saveFailed": "没能保存存档点设置，请重试。"
       },
+      "topicList": {
+        "title": "话题",
+        "summary": "实验中：会话和项目合成一个列表。",
+        "use": "启用话题",
+        "description": "关掉后回到原来的界面，内容都保留。",
+        "badgeOn": "已开启",
+        "badgeOff": "关闭",
+        "loadFailed": "没能读取话题设置。",
+        "saveFailed": "没能保存话题设置，请重试。"
+      },
       "contextRewrite": {
         "title": "上下文改写",
         "description": "实验中：查看并改写 Vibey 会话的对话上下文（删除、修改、添加消息）；系统提示词只读。",
@@ -4423,6 +4505,15 @@
         "unsupported": "供应商没有提供这个账号的额度数据",
         "unavailable": "暂时读不到额度",
         "malformed": "供应商返回的额度数据读不懂"
+      }
+    },
+    "balance": {
+      "error": {
+        "refused": "供应商拒绝了这把密钥",
+        "rate_limited": "查询次数有限，稍后会再查",
+        "unsupported": "供应商没有说这把密钥还剩多少",
+        "unavailable": "暂时查不到还剩多少",
+        "malformed": "供应商返回的数据读不懂"
       }
     }
   },
@@ -6165,7 +6256,9 @@
       "endOrphan": "杀进程",
       "confirmEnd": "确认",
       "endedToast": "已结束",
-      "endFailedToast": "无法结束（{{error}}）",
+      "endedQuotaWaitToast": "已断开。额度恢复后会自动继续。",
+      "stopUnconfirmedToast": "没能确认它已停下，可以再点一次。",
+      "endFailedToast": "没有停下，再试一次。",
       "pidShared": "（共享）"
     },
     "graph": {
@@ -6273,6 +6366,7 @@
         "cancelRun": "取消 Run",
         "movedForeground": "已移到前台",
         "movedBackground": "已移到后台",
+        "visibilityChangeFailed": "没有改成，再试一次。",
         "endGone": "该会话已不在运行。"
       }
     },
@@ -6726,6 +6820,8 @@
       "notifyOnFailure": "失败时通知",
       "effort": "推理 {{value}}",
       "waitingSince": "开始等待",
+      "finished": "已结束",
+      "endedByWaiter": "此 Watch 已自行结束。",
       "onFailure": "失败处理",
       "timeout": "超时",
       "timeoutSeconds": "{{seconds}} 秒",
@@ -7068,7 +7164,7 @@
         "busy": "这个会话正在运行或正在处理其他操作。等当前这一轮或操作结束后再试。",
         "stale_head": "会话刚刚有了新变化。请刷新列表后再试。",
         "unavailable": "存档点暂时不可用。请稍后重试；如果一直失败，请重启 Avibe。",
-        "archived": "已归档的会话为只读，不能保存、修改或回到存档点。可以从归档里恢复它，或新建一个会话。",
+        "archived": "已归档的会话为只读，不能保存、修改或回到存档点。请新建一个会话。",
         "not_found": "找不到这个存档点，可能已被删除。请刷新列表。",
         "not_vibey": "存档点目前仅支持 Vibey 会话。请换用 Vibey 会话。",
         "not_owner": "只有实例所有者可以使用存档点。请用所有者身份登录，或联系所有者。",
@@ -7102,7 +7198,7 @@
       "attempting": "正在重试…"
     },
     "notifyLabel": "通知",
-    "retryRequested": "已请求重试",
+    "retryRequested": "已重试",
     "workspaceNotice": {
       "openSession": "打开会话"
     },
@@ -9229,6 +9325,7 @@
   },
   "voice": {
     "to": "说给{{name}}",
+    "starting": "正在开麦…",
     "cutOff": "已中断",
     "lockedChip": "锁定中",
     "tidying": "整理中…",
@@ -9519,6 +9616,7 @@
       "downloading": "正在下载更新…",
       "downloadingProgress": "正在下载更新 {{progress}}%",
       "installing": "正在安装更新…",
+      "installingSlow": "比平时久一些，可能是网络慢或不通。Avibe 会继续尝试，当前版本照常可用。",
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
@@ -10248,6 +10346,7 @@
       "lostRemote": "所有设备的远程访问马上结束，已登录的设备都会退出。",
       "lostAccess": "别人对这个 Avibe 的访问权限、已配对的手机连接和推送都会删掉，不能复原。",
       "lostHealth": "这台电脑上已同步的健康数据会清掉，之后要在 iPhone 上重新连接健康。",
+      "lostLetters": "邮箱会全部关掉，好友要重新加。信都留在这台电脑上。",
       "nameKept": "{{host}} 在你的账号下保留到 {{date}}，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_one": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_other": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
@@ -10255,6 +10354,7 @@
       "kept": "这台电脑上的工作区和对话都留着。",
       "wayBack": "以后要再用，按「开启远程访问」。",
       "lostHealthNamed": "{{computer}} 上已同步的健康数据会清掉，之后要在 iPhone 上重新连接健康。",
+      "lostLettersNamed": "邮箱会全部关掉，好友要重新加。信都留在 {{computer}} 上。",
       "nameKeptNamed": "{{host}} 在你的账号下保留到 {{date}}，这期间可以在 {{computer}} 或别的电脑上领回。",
       "nameKeptDaysNamed_one": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在 {{computer}} 或别的电脑上领回。",
       "nameKeptDaysNamed_other": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在 {{computer}} 或别的电脑上领回。",
@@ -10320,7 +10420,7 @@
     "handoverWaiting": "正在等你在聊天里回复。",
     "handoverConfirming": "正在确认交出。",
     "browserConsentLost": "Chrome 中的交出记录已丢失。请重新交出标签页以继续。",
-    "browserExtensionUpdated": "扩展已更新，Chrome 清除了交出记录。请重新交出标签页以继续。",
+    "browserExtensionUpdated": "插件已更新，Chrome 清除了交出记录。请重新交出标签页以继续。",
     "takeBack": "收回",
     "disconnectHelp": "断开会同时收回浏览器。",
     "disconnectTakeBack": "断开并收回",
@@ -10347,6 +10447,142 @@
       "group-emptied": "没有标签页留在 Agent 那里。",
       "instance-ended": "实例结束了这次交接。",
       "connection-lost": "连接断开，交接已结束。"
+    }
+  },
+  "topics": {
+    "title": "话题",
+    "all": "全部 {{count}} 个",
+    "unreadCount": "{{count}} 条未读",
+    "menu": {
+      "move": "移到…",
+      "moveTitle": "移到…",
+      "noProject": "不放进项目",
+      "sharedTitle": "移到「{{name}}」？",
+      "sharedDescription": "这个项目的其他成员能看到这个话题，包括以前的内容。",
+      "sharedConfirm": "移过去",
+      "sharedCancel": "取消"
+    },
+    "plus": {
+      "label": "新建",
+      "newTopic": "新话题",
+      "newProject": "新项目"
+    },
+    "new": {
+      "title": "新话题",
+      "whoLabel": "选择回答的 Agent",
+      "projectLabel": "选择项目"
+    }
+  },
+  "letters": {
+    "mailbox": {
+      "sectionTitle": "邮箱",
+      "empty": {
+        "body": "它还没有邮箱。别的 Avibe 上的伙伴找不到它，它也不能给外面写信。",
+        "openAction": "开通邮箱"
+      },
+      "closed": {
+        "body": "邮箱已经关掉。收过的、寄过的信都还在，它照常能读。",
+        "reopenAction": "重新开通",
+        "reopenFailed": "没有重新开通，再试一次。"
+      },
+      "open": {
+        "title": "给{{partner}}开通邮箱",
+        "avibeLabel": "这台 Avibe 的名字",
+        "avibeHint": "地址的后一半，和这台 Avibe 的网址里是同一个名字。以后改它，网址和所有地址一起变。",
+        "renameAvibe": "改名字",
+        "noAvibeName": "还没有名字",
+        "unpaired": "这台 Avibe 还没有和 avibe.bot 配对，所以没有名字，别人找不到它。",
+        "pairAgain": "这台 Avibe 要重新配对一次才能用邮箱。",
+        "notOffered": "这台暂时不提供邮箱。",
+        "goPair": "去配对",
+        "nameLabel": "它的名字",
+        "namePlaceholder": "例如 zhushou",
+        "nameRule": "小写字母、数字、连字符，2 到 32 个。",
+        "wholeAddress": "整个地址",
+        "meansFriends": "别的 Avibe 上的伙伴，成了好友才能给它写信。",
+        "meansSend": "它可以给外面的好友写信，对方看到的是这个地址。",
+        "meansIsolated": "别的伙伴不受影响，各开各的。",
+        "submit": "开通",
+        "submitting": "正在开通…",
+        "footer": "只能和别的 Avibe 上的伙伴通信，不能和普通邮箱（Gmail 等）通信。",
+        "allowKeychain": "macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。",
+        "failed": "没有开通，再试一次。"
+      },
+      "nameError": {
+        "chars": "只能用小写字母、数字和连字符。",
+        "length": "2 到 32 个。",
+        "hyphen": "连字符不能在开头或结尾。",
+        "taken": "这个名字{{bot}}在用。",
+        "reserved": "这个名字留着，不能用。",
+        "kept": "这个名字还留给{{bot}}，到 {{date}}。"
+      },
+      "card": {
+        "writesFrom": "写信用这个",
+        "registering": "正在登记",
+        "deletedNote": "已删掉 · 30 天内只有它能拿回来",
+        "restore": "拿回来",
+        "restoreFailed": "没有拿回来，再试一次。",
+        "addName": "加一个名字",
+        "friendsOnlyNote": "只有好友能给它写信。",
+        "shareAddress": "分享地址",
+        "addressCopied": "已复制地址",
+        "selectToCopy": "已选中地址，按复制即可。",
+        "closeMailbox": "关掉邮箱",
+        "copyAddressAria": "复制 {{address}}",
+        "copiedAddressAria": "已复制 {{address}}",
+        "loadFailed": "没读到邮箱状态。",
+        "retry": "重试"
+      },
+      "addName": {
+        "title": "给{{partner}}加一个名字",
+        "nameLabel": "名字",
+        "namePlaceholder": "例如 zhaopin",
+        "noteLabel": "备注（可以不写）",
+        "notePlaceholder": "例如 招聘页上用",
+        "noteHint": "你和它都看得到，外面看不到。",
+        "submit": "加上",
+        "submitting": "正在加上…",
+        "failed": "没有加上，再试一次。",
+        "footer": "它主动写信还是用原来那个名字。写到这个名字的信，它从这个名字回。"
+      },
+      "nameDetail": {
+        "noteLabel": "备注",
+        "noNote": "没有备注",
+        "saveNote": "保存",
+        "cancelEdit": "取消",
+        "writesFromLabel": "写信用这个",
+        "writesFromOnlyName": "它只有这一个名字，写信就用它。",
+        "writesFromMustKeepOne": "总有一个开着：要先打开别的，才能关掉这个。",
+        "usedLabel": "谁在用",
+        "usedNone": "还没有人写过这个地址",
+        "usedCount_one": "{{count}} 位好友写过这个地址",
+        "usedCount_other": "{{count}} 位好友写过这个地址",
+        "cannotRename": "名字不能改。要换：加一个新的，再删掉旧的。",
+        "copy": "复制",
+        "copied": "已复制",
+        "deleteAction": "删掉这个名字",
+        "deleteConfirmTitle": "删掉 {{address}}？",
+        "deleteConfirmBody": "以后写到这个地址的信会被退回，和写错了地址一样。手里有这个地址的人不会收到通知。",
+        "deleteConfirmMustSwitch": "这是现在写信用的名字。请先在别的名字上打开「写信用这个」，再删掉它。",
+        "deleteConfirmLastName": "这是它唯一的名字。要关掉整个邮箱，请点「关掉邮箱」。",
+        "deleteConfirm": "删掉",
+        "deleteKeep": "不删",
+        "changeFailed": "没有改上，再试一次。",
+        "deleteFailed": "没有删掉，再试一次。"
+      },
+      "close": {
+        "title": "关掉{{partner}}的邮箱？",
+        "inbound": "写给它的信会被退回。对方看到的，和写错了地址一样。",
+        "outbound": "它不能再给外面写信。",
+        "outboundWithSent_one": "它不能再给外面写信。它寄出、对方还没取走的 {{count}} 封照常送到。",
+        "outboundWithSent_other": "它不能再给外面写信。它寄出、对方还没取走的 {{count}} 封照常送到。",
+        "keep": "收过的、寄过的信都留在这台电脑上，它照常能读。",
+        "reopen": "再开通时，原来的名字都回来。",
+        "lastWarning": "它是这台 Avibe 最后一个邮箱。关掉以后，这台 Avibe 在外面就查不到了。",
+        "confirm": "关掉",
+        "cancel": "不关",
+        "failed": "没有关上，再试一次。"
+      }
     }
   }
 }

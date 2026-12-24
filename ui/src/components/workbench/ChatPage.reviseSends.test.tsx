@@ -1233,7 +1233,15 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     expect(lineCount()).toBe(1);
 
     let refuse!: (r: Response) => void;
-    mocks.apiFetch.mockImplementation(() => new Promise<Response>((resolve) => { refuse = resolve; }));
+    const defaultApiFetch = mocks.apiFetch.getMockImplementation()!;
+    mocks.apiFetch.mockImplementation((url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST' && String(url).includes('/messages')) {
+        return new Promise<Response>((resolve) => {
+          refuse = resolve;
+        });
+      }
+      return defaultApiFetch(url, init);
+    });
     let sent!: Promise<unknown>;
     act(() => {
       sent = Promise.resolve(mocks.composer!.onSend('My reply', [], [], undefined));
@@ -1356,5 +1364,88 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     expect(
       view.container.querySelector('[data-message-id="s1"] [data-message-bubble]')!.className,
     ).toContain('bg-mint');
+  });
+
+  it('wires live message.updated revision raises through ChatPage to trigger rewrite wash only when revise_latest is on and clears after commit', async () => {
+    const origAnimate = Element.prototype.animate;
+    const origGetAnimations = Element.prototype.getAnimations;
+    Element.prototype.animate = (() => ({
+      id: '',
+      playState: 'running',
+      currentTime: 0,
+      cancel() {},
+      finish() {},
+      finished: new Promise(() => {}),
+    })) as unknown as typeof Element.prototype.animate;
+    Element.prototype.getAnimations = () => [];
+    try {
+      const rev1 = makeMsg('m_live_rev', {
+        text: '初始段落。\n\n旧的第二段。',
+        revision: 1,
+        seen_revision: 1,
+      });
+      const rev2 = makeMsg('m_live_rev', {
+        text: '初始段落。\n\n新的第二段。',
+        revision: 2,
+        revised_at: '2026-12-23T05:00:00Z',
+        seen_revision: 1,
+      });
+      mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([rev1]));
+
+      const makeRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        width,
+        height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      });
+      // 1. Switch ON: live SSE message.updated raising revision triggers rewrite wash on changed block only.
+      mocks.reviseLatest = true;
+      const viewOn = mountChat();
+      await screen.findByText('旧的第二段。');
+      const scrollerOn = viewOn.container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      const rowOn = viewOn.container.querySelector<HTMLElement>('[data-message-id="m_live_rev"]')!;
+      scrollerOn.getBoundingClientRect = () => makeRect(0, 0, 390, 700);
+      rowOn.getBoundingClientRect = () => makeRect(0, 100, 350, 120);
+      act(() => {
+        mocks.events?.onMessageUpdated?.(rev2);
+      });
+      await screen.findByText('新的第二段。');
+      expect(
+        viewOn.container.querySelectorAll('[data-message-id="m_live_rev"] [data-rewrite-wash]'),
+      ).toHaveLength(1);
+      expect(viewOn.container.querySelectorAll('[data-rewrite-ghost="m_live_rev"]')).toHaveLength(1);
+      // After commit, liveRevisionsRef is cleared: a follow-up equal-revision update starts no new swap.
+      act(() => {
+        mocks.events?.onMessageUpdated?.({ ...rev2, seen_revision: 2 });
+      });
+      expect(viewOn.container.querySelectorAll('[data-rewrite-ghost="m_live_rev"]')).toHaveLength(1);
+      viewOn.unmount();
+
+      // 2. Switch OFF: same live SSE message.updated on an on-screen row triggers NO wash and NO ghost.
+      mocks.reviseLatest = false;
+      const viewOff = mountChat();
+      await screen.findByText('旧的第二段。');
+      const scrollerOff = viewOff.container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      const rowOff = viewOff.container.querySelector<HTMLElement>('[data-message-id="m_live_rev"]')!;
+      scrollerOff.getBoundingClientRect = () => makeRect(0, 0, 390, 700);
+      rowOff.getBoundingClientRect = () => makeRect(0, 100, 350, 120);
+      act(() => {
+        mocks.events?.onMessageUpdated?.(rev2);
+      });
+      await screen.findByText('新的第二段。');
+      expect(
+        viewOff.container.querySelectorAll('[data-message-id="m_live_rev"] [data-rewrite-wash]'),
+      ).toHaveLength(0);
+      expect(viewOff.container.querySelectorAll('[data-rewrite-ghost]')).toHaveLength(0);
+      viewOff.unmount();
+    } finally {
+      Element.prototype.animate = origAnimate;
+      Element.prototype.getAnimations = origGetAnimations;
+    }
   });
 });

@@ -2139,12 +2139,17 @@ def test_watch_add_help_states_the_waiter_contract(capsys) -> None:
         cli.build_parser().parse_args(["watch", "add", "--help"])
     text = capsys.readouterr().out
 
-    assert "0      one new event" in text
-    assert f"{watches.DEFAULT_RETRY_EXIT_CODE}     still waiting (any --retry-exit-code)" in text
-    assert f"{watches.NO_EVENT_EXIT_CODE}     plus the stderr line '{watches.NO_EVENT_MARKER}'" in text
-    assert f"A bare {watches.NO_EVENT_EXIT_CODE} is a failure" in text
-    assert "failure (124 = timed out)" in text
-    assert "A once Watch stops at its first event or quiet cycle; --forever re-arms after each." in text
-    assert "rapid repeats pause the Watch" in text
+    assert "0      new event" in text
+    assert f"{watches.DEFAULT_RETRY_EXIT_CODE}     waiting (--retry-exit-code)" in text
+    assert f"{watches.NO_EVENT_EXIT_CODE}     + stderr '{watches.NO_EVENT_MARKER}'" in text
+    assert f"{watches.DONE_EXIT_CODE}     + stderr '{watches.DONE_MARKER}'" in text
+    assert f"Bare {watches.NO_EVENT_EXIT_CODE}/{watches.DONE_EXIT_CODE} fail" in text
+    assert "pipes can drop exit/marker" in text
+    assert "failure (124 = timeout)" in text
+    assert (
+        f"Once ends on 0 or marked {watches.NO_EVENT_EXIT_CODE}; "
+        f"--forever re-arms until marked {watches.DONE_EXIT_CODE}."
+    ) in text
+    assert "Rapid 0s pause." in text
     first_example = next(line for line in text.splitlines() if line.strip().startswith("vibe watch add"))
     assert "--session-id" not in first_example

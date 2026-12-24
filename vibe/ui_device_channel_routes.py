@@ -14,7 +14,6 @@ from starlette.responses import JSONResponse, Response
 
 from core import device_channel_release
 from core.mobile_health_contract import HeldPollStillLocked, MobileError, object_fields
-from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe.health_refusal_log import log_device_503, log_refusal
 from storage import device_channel_registry as registry
 from storage.compatibility import CompatibilityEpochError
@@ -176,13 +175,6 @@ def register_device_channel_routes(app):
                 from storage.device_cutover import open_paired_source
                 if request.scope.get('raw_path') != path.encode('ascii') or request.scope.get('query_string'):
                     raise MobileError('device_unauthorized', 401)
-                direct_ingress = request.scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None
-                if (native and device_channel_release.REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL
-                        and not direct_ingress):
-                    # The ingress supplies this ASGI scope value after terminating TLS.
-                    # Refuse before reading the credential or the request body.
-                    return reply({'ok': False, 'code': 'secure_connection_required'}, 503,
-                                 {**NO_STORE, 'Retry-After': '2'})
                 signed = path in {SIGNED_LINK_PATH, SIGNED_APPROVAL_PATH}
                 if signed:
                     # Signed session, origin and CSRF checks ran in the shared dispatcher.
@@ -205,7 +197,7 @@ def register_device_channel_routes(app):
                     prior = credential(request) if 'authorization' in request.headers else None
                     data = await body(request, limit=4096)
                     result = await asyncio.to_thread(
-                        devices.redeem_link, data, prior, open_source=open_paired_source, direct_ingress=direct_ingress,
+                        devices.redeem_link, data, prior, open_source=open_paired_source,
                     )
                 elif path in {MANIFEST_PATH, CONSENT_PATH, DAYS_PATH}:
                     token = credential(request)

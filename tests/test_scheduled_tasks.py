@@ -1955,6 +1955,137 @@ def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
     assert restarted.request_store.get_run(held.id)["status"] == "succeeded"
 
 
+@pytest.fixture
+def switched_launcher(tmp_path, monkeypatch):
+    """Two managed installs and the absolute link published by POSIX activation."""
+    from functools import cache
+    from core import scheduled_restart
+    from vibe import upgrade
+
+    if os.name == "nt":
+        pytest.skip("Windows does not publish this launcher")
+    _command_task_env(tmp_path, monkeypatch)
+    old, new = (upgrade.atomic_uv_install_root() / name for name in ("old", "new"))
+    for generation in (old, new):
+        export = generation / "bin" / "vibe"
+        export.parent.mkdir(parents=True)
+        export.touch(mode=0o755)
+        os.utime(export, (1, 1))  # Only the switch is recent, not the package.
+    link = tmp_path / "vibe"
+    link.symlink_to(new / "bin" / "vibe")
+    monkeypatch.setenv("VIBE_CURRENT_EXECUTABLE", str(link))
+    # Prime a process-local cache from an actual managed interpreter layout.
+    generation = cache(upgrade.current_generation)
+    with monkeypatch.context() as proc:
+        proc.setattr(sys, "prefix", str(old / "uv" / "tools" / "avibe-os"))
+        assert generation() == old
+    monkeypatch.setattr(scheduled_restart, "_running_generation", generation, raising=False)
+    return link, new
+
+
+@pytest.mark.parametrize("release", ["new_service", "published", "expired"])
+def test_hfr_513_switch_holds_clock_runs_once(tmp_path, monkeypatch, switched_launcher, release):
+    """HFR-513: a restart-only fence lets both kinds start against the old service before publication."""
+    from core import scheduled_restart
+    from storage.harness_delivery import late_task_hints
+    from vibe import runtime
+
+    link, new = switched_launcher
+    sent = []
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), sent)
+    command = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    agent = service.store.add_task(
+        session_key="slack::channel::C123", prompt="send digest", schedule_type="cron", cron="* * * * *", timezone_name="UTC",
+    )
+    evidence = tmp_path / "evidence"
+    for task in (command, agent):
+        asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    assert not sent and not evidence.exists()
+    ids = [r.id for r in service.request_store.list_pending()]
+    assert len(ids) == 2
+    for task in (command, agent):
+        asyncio.run(service._run_task(task.id))
+    asyncio.run(_drain_requests_settled(service))
+    held = service.request_store.list_pending()
+    assert [r.id for r in held] == ids
+    assert all("held_for_restart" not in r.metadata for r in held)
+    if release == "published":
+        path = runtime.get_restart_status_path()
+        runtime.write_json(path, {"state": "scheduled", "job_id": "restart"})
+        os.utime(link, (1, 1), follow_symlinks=False)
+        asyncio.run(_drain_requests_settled(service))
+        assert [r.id for r in service.request_store.list_pending()] == ids
+        runtime.write_json(path, {"state": "succeeded"})
+    if release == "expired":
+        os.utime(link, (1, 1), follow_symlinks=False)
+    else:
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: new)
+        service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), sent)
+        service.recover_processing_requests()
+    asyncio.run(_drain_requests_settled(service))
+    asyncio.run(_drain_requests_settled(service))
+    assert len(sent) == 1 and evidence.read_text().splitlines() == ["fired"]
+    store = service.request_store
+    assert {r["id"]: r["status"] for r in store.list_runs()} == dict.fromkeys(ids, "succeeded")
+    assert all(store.sqlite_backend.owed_failure_notice(key) is None for key in ids)
+    with store.sqlite_backend.engine.connect() as conn:
+        assert len(late_task_hints(conn, ids)) == (2 if release == "published" else 0)
+
+
+@pytest.mark.parametrize("case", ["old", "same", "missing", "unreadable", "dangling", "unmanaged", "desktop"])
+def test_hfr_513_no_hold_without_a_fresh_managed_switch(tmp_path, monkeypatch, switched_launcher, case):
+    """HFR-513: a timestamp, broken launcher or unrelated installation alone must not stop clock work."""
+    from core import scheduled_restart
+
+    link, new = switched_launcher
+    if case == "old":
+        stamp = time.time() - 301
+        os.utime(link, (stamp, stamp), follow_symlinks=False)
+    elif case == "same":
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: new)
+    elif case == "missing":
+        link.unlink()
+    elif case == "unreadable":
+        readlink = Path.readlink
+
+        def denied(path):
+            if path == link:
+                raise PermissionError
+            return readlink(path)
+
+        monkeypatch.setattr(Path, "readlink", denied)
+    elif case == "dangling":
+        link.readlink().unlink()
+    elif case == "unmanaged":
+        monkeypatch.setattr(scheduled_restart, "_running_generation", lambda: None)
+    elif case == "desktop":
+        monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), [])
+    task = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    assert (tmp_path / "evidence").read_text().splitlines() == ["fired"]
+
+
+def test_hfr_513_switch_after_claim_only_requeues_the_clock_run(tmp_path, switched_launcher):
+    """HFR-513: a check at scan alone misses activation before the final start, and manual work must pass."""
+    link, new = switched_launcher
+    link.unlink()
+    service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), [])
+    task = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    store = service.request_store
+    queued = store.enqueue_task_run(task.id, source_kind="scheduler", task=task)
+    claimed = store.claim(queued.id)
+    link.symlink_to(new / "bin" / "vibe")
+    asyncio.run(service._execute_claimed_request(claimed))
+    held, = store.list_pending()
+    assert held.id == queued.id and "held_for_restart" not in held.metadata
+    manual = store.enqueue_task_run(task.id, task=task)
+    asyncio.run(_drain_requests_settled(service))
+    assert store.get_run(manual.id)["status"] == "succeeded"
+    assert store.get_run(queued.id)["status"] == "queued"
+    assert (tmp_path / "evidence").read_text().splitlines() == ["fired"]
+
+
 def test_hfr_513_restart_after_claim_requeues_command_without_interrupting_running_work(tmp_path, monkeypatch):
     """HFR-513: a plan can land after the scan and claim but before execution is committed."""
     from vibe import runtime
@@ -1985,10 +2116,10 @@ def test_hfr_161_scheduler_only_enqueues_one_successor_behind_active_work(
 ) -> None:
     """HFR-161: scheduled work admits one queued successor through one request owner."""
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    session_id = _make_avibe_session(monkeypatch, tmp_path, agent_backend="codex")
     store = ScheduledTaskStore()
     task = store.add_task(
-        session_key="slack::channel::C123",
+        session_key="", session_id=session_id, session_policy="existing",
         prompt="send digest",
         schedule_type="cron",
         cron="0 * * * *",
@@ -2019,6 +2150,29 @@ def test_hfr_161_scheduler_only_enqueues_one_successor_behind_active_work(
         assert request_store.list_pending() == []
 
         assert request_store.mark_execution_started(claimed.id)
+        # A worker PID is not Turn acceptance and does not release the cron slot.
+        await service._run_task(task.id)
+        assert request_store.list_pending() == []
+        with request_store.sqlite_backend.engine.begin() as conn:
+            delivery = message_deliveries.enqueue_queued(
+                conn, scope_id=None, session_id=session_id, text=task.prompt,
+                author="harness", source="harness", message_type="harness",
+                native_message_id=f"agent_run:{claimed.id}",
+            )
+            assert background.attach_agent_run_delivery_in_connection(
+                conn, claimed.id, session_id=session_id, delivery_id=delivery["id"],
+            )
+            tid = message_deliveries.new_turn_id()
+            message_deliveries.claim_start_batch(
+                conn, turn_id=tid, session_id=session_id, backend="codex", deliveries=[delivery], dispatch_text=task.prompt,
+            )
+            assert message_deliveries.bind_native_start(
+                conn, tid, expected_version=message_deliveries.get_turn(conn, tid)["version"],
+                runtime_key="worker", runtime_turn_id="runtime", native_turn_id="native",
+            )
+            assert message_deliveries.materialize_start_acceptance(
+                conn, turn_id=tid, evidence={"kind": "native_acceptance"},
+            )
 
         await asyncio.gather(
             service._run_task(task.id),
@@ -11997,6 +12151,111 @@ def test_hfr_477_job_error_event_recovers_only_registered_generation(
     assert owner is not None and owner["status"] == "failed"
     generation = task_schedule_generation(owner["metadata"])
     assert generation is not None and generation["job_id"] == job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edge", ["before", "refreshed", "refused", "error_event", "missed", "committed", "running_error"])
+async def test_hfr_477_shutdown_at_one_shot_admission(tmp_path, monkeypatch, edge):
+    """HFR-477/478: the enqueue commit, not a shutdown error, spends the date."""
+    from functools import partial
+
+    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, JobExecutionEvent
+    from apscheduler.executors import base as executor
+
+    _binding_env(tmp_path, monkeypatch)
+    due = datetime(2026, 11, 11, 10, 27, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (due + timedelta(seconds=10)).astimezone(tz)
+
+    monkeypatch.setattr(executor, "datetime", Clock)
+    task = ScheduledTaskStore().add_task(
+        session_key="", prompt="digest", schedule_type="at", run_at=due.isoformat(),
+        timezone_name="UTC", session_policy="create_per_run",
+    )
+
+    def start():
+        service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}))
+        # Drive the registered job and the request worker ourselves, in order.
+        monkeypatch.setattr(service.scheduler, "start", partial(service.scheduler.start, paused=True))
+        monkeypatch.setattr(service, "_spawn_watch_store", lambda: None)
+        monkeypatch.setattr(service, "_request_mobile_probe", lambda **kw: None)
+        service.start()
+        return service
+
+    first = start()
+    job = first.scheduler.get_job(first._job_ids[task.id])
+    first.scheduler.remove_job(job.id)
+    run = first._run_runtime_sync
+    steps = []
+
+    async def interrupt(operation, *args, **kwargs):
+        steps.append(operation)
+        if operation == first.request_store.enqueue_task_run and edge in ("refused", "error_event", "running_error"):
+            if edge == "refused":
+                await first.stop()
+            raise RuntimeError("queue unavailable")
+        if operation == first._recover_failed_one_shot_fire and edge == "error_event":
+            raise RuntimeError("store closed")  # APS now owns the callback error.
+        result = await run(operation, *args, **kwargs)
+        if (edge == "refreshed" and operation == first.store.refresh_task) or (
+            edge == "committed" and operation == first.request_store.enqueue_task_run
+        ):
+            await first.stop()
+        return result
+
+    monkeypatch.setattr(first, "_run_runtime_sync", interrupt)
+    if edge == "missed":
+        event = JobExecutionEvent(EVENT_JOB_MISSED, job.id, "default", due)
+    else:
+        if edge == "before":
+            await first.stop()
+        event, = await executor.run_coroutine_job(job, "default", [due], "test.shutdown")
+        assert event.code == (EVENT_JOB_ERROR if edge == "error_event" else EVENT_JOB_EXECUTED)
+    if edge in ("error_event", "missed"):
+        await first.stop()
+        monkeypatch.setattr(first, "_run_runtime_sync", run)
+        first._on_scheduler_event(event)
+        await asyncio.gather(*first._scheduler_event_tasks)
+    backend = first.request_store.sqlite_backend
+    if edge == "running_error":
+        await first.stop()
+        failed, = backend.list_runs()
+        assert failed["status"] == "failed" and "queue unavailable" in failed["error"]
+        assert backend.owed_failure_notice(failed["id"])["state"] == "pending"
+        return
+    if edge == "before":
+        assert not steps
+    committed = edge == "committed"
+    assert first.store.refresh_task(task.id).enabled == (not committed)
+    rows = backend.list_runs()
+    assert [r["status"] for r in rows] == (["queued"] if committed else [])
+    assert not backend.list_owed_failure_notices()
+
+    second = start()
+    calls = []
+
+    async def dispatch(definition, **kwargs):
+        calls.append(definition.id)
+        return TaskExecutionResult(error=None, session_key="", session_id=None)
+
+    monkeypatch.setattr(second, "_execute_task", dispatch)
+    if committed:
+        assert task.id not in second._job_ids
+    else:
+        restored = second.scheduler.get_job(second._job_ids[task.id])
+        event, = await executor.run_coroutine_job(restored, "default", [due], "test.restart")
+        assert event.code == EVENT_JOB_EXECUTED
+    request, = second.request_store.list_pending()
+    await second._execute_claimed_request(second.request_store.claim(request.id))
+    await second.stop()
+    assert calls == [task.id]
+    owner, = backend.list_runs()
+    assert owner["status"] == "succeeded" and not backend.owed_failure_notice(owner["id"])
+    if committed:
+        assert owner["id"] == rows[0]["id"]
 
 
 @pytest.mark.parametrize("late_seconds", [1.230657, 3, 300, 301])

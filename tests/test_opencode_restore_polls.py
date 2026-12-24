@@ -636,22 +636,17 @@ def test_restored_poll_exposes_the_persisted_guarded_steering_owner() -> None:
     ]
 
 
-def test_restore_publishes_workbench_status_after_native_identity_registration() -> None:
-    poll = _make_poll(
-        platform="avibe",
-        base_session_id="ses_wb",
-        opencode_session_id="oc-1",
-    )
+@pytest.mark.parametrize("anchor", ["ses_wb", "avibe_old:session_ses_wb"])
+def test_restore_publishes_workbench_status_after_native_identity_registration(anchor) -> None:
+    poll = _make_poll(platform="avibe", base_session_id=anchor, opencode_session_id="oc-1")
+    if anchor != "ses_wb":
+        poll.processing_indicator = {"opencode_native_steering": {"target_session_id": "ses_wb"}}
     agent, _, _, _ = _build_agent({"oc-1": poll})
-    observed: list[tuple[bool, bool]] = []
+    observed = []
 
     def restore_running(session_id: str) -> None:
-        observed.append(
-            (
-                session_id in agent._active_requests,
-                agent._session_manager.get_request_session(session_id) is not None,
-            )
-        )
+        observed.append((session_id, anchor in agent._active_requests,
+                         agent._session_manager.get_request_session(anchor) is not None))
 
     agent.controller.session_turns.restore_running = restore_running
 
@@ -661,7 +656,7 @@ def test_restore_publishes_workbench_status_after_native_identity_registration()
         return restored
 
     assert asyncio.run(_run()) == 1
-    assert observed == [(True, True)]
+    assert observed == [("ses_wb", True, True)]
 
 
 def test_restore_preserves_durable_poll_when_verification_is_temporarily_unavailable() -> None:
@@ -809,6 +804,48 @@ def test_restore_reconciles_definitive_missing_start_attempt() -> None:
     assert reconciled == [("logical-missing", ATTEMPT_ID, "opencode")]
     assert removed == ["oc-1"]
     assert agent._test_inactive_runs == ["oc-1"]
+
+
+@pytest.mark.asyncio
+async def test_restore_cannot_delete_a_poll_registered_after_the_first_owner_check() -> None:
+    old = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
+    old.processing_indicator = {"opencode_native_steering": {"logical_turn_id": "old"}}
+    successor = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
+    polls = {"oc-1": old}
+    agent, _, removed, _ = _build_agent(polls)
+    agent._pending_poll_deletes = {}
+    admitted, publish, published = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    starts = []
+
+    async def process(_request):
+        admitted.set()
+        await publish.wait()
+        polls["oc-1"] = successor
+        published.set()
+
+    async def read_status(_turn_id):
+        starts.append(asyncio.create_task(agent.handle_message(SimpleNamespace(base_session_id="ses_wb"))))
+        await admitted.wait()
+        return "terminal", "accepted"
+
+    remove = agent._remove_active_poll_off_loop
+
+    async def delete_after_publish(sid):
+        # A newly admitted request can write outside the Session lock, even
+        # between the retry's comparison with the old poll and its deletion.
+        publish.set()
+        await published.wait()
+        await remove(sid)
+
+    agent._process_message = process
+    agent.controller.session_turns.read_turn_status_async = read_status
+    agent._remove_active_poll_off_loop = delete_after_publish
+    try:
+        assert await asyncio.wait_for(agent.restore_active_polls(), 2) == 0
+    finally:
+        publish.set()
+        await asyncio.gather(*starts)
+    assert polls.get("oc-1") is successor and not removed
 
 
 def test_restore_keeps_accepted_steer_with_post_assistant_user_evidence() -> None:

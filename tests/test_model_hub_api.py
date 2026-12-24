@@ -1272,6 +1272,164 @@ def test_runtime_recovery_does_not_wait_for_the_engine_download(tmp_path, ending
         assert adapter.calls == ["download_done", "adapter_stop"]
 
 
+class _StartingAdapter(FakeAdapter):
+    """The first install owns the engine; concurrent preparation would fail."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        from vibe.model_hub_runtime.admission import EngineAdmission
+
+        self.admission = EngineAdmission()
+        self.withdrawn = self.admission.withdrawn
+        self.busy = True
+
+    async def ensure_installed(self, **kwargs):
+        if not self.entered.is_set():
+            self.entered.set()
+            await self.release.wait()
+        elif self.busy and not self.release.is_set():
+            raise RuntimeError("engine busy")
+        return await super().ensure_installed(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["ready", "timeout", "cancel", "shutdown", "runtime_stop", "withdrawal", "failed"])
+async def test_model_demand_during_startup(tmp_path, monkeypatch, caplog, ending):
+    """MH-RUNTIME-011: only model demand waits, not readiness, Start, Stop or the startup owner."""
+    service, store, adapter = _service(tmp_path, _StartingAdapter())
+    model = "claude-opus-4-6"
+    _set_claude_route_fixture(store, ("src_first0001",), model)
+    if ending == "ready":
+        vibey = store.config.agents["vibey"]
+        vibey.models = [ModelHubBackendModelConfig(id=model)]
+        vibey.sources.order = ["src_first0001"]
+        vibey.routes[model] = store.config.agents["claude"].routes[model]
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(adapter.entered.wait(), 1)
+    resume = service._runtime_resume_task
+    caplog.set_level("INFO", logger="core.handlers.model_hub.service")
+    waiting = asyncio.Queue()
+    real_wait = asyncio.wait
+
+    async def observe(tasks, *, timeout=None, **kwargs):
+        if resume in tasks:
+            waiting.put_nowait(timeout)
+            if ending == "timeout":
+                timeout = 0
+        return await real_wait(tasks, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", observe)
+
+    async def demand(backend="claude"):
+        task = asyncio.create_task(service.resolve(backend=backend, model_id=model, request={}))
+        timeout = await asyncio.wait_for(waiting.get(), 1)
+        assert not service._mutation_lock.locked() and not service._runtime_lifecycle_lock.locked()
+        return task, timeout
+
+    first, budget = await demand()
+    assert budget == pytest.approx(10, abs=0.1)
+    if ending == "ready":
+        loop = asyncio.get_running_loop()
+        now = loop.time
+        monkeypatch.setattr(loop, "time", lambda: now() + 4)
+        second, remaining = await demand("vibey")
+        assert 0 < remaining <= 6
+        adapter.release.set()
+        for result in await asyncio.wait_for(asyncio.gather(first, second), 1):
+            assert result.outcome.http_status == 200
+        assert adapter.start_calls == 1
+        assert caplog.text.count("outcome=ready") == 2
+        return
+    if ending == "failed":
+        async def fail():
+            raise RuntimeError("do-not-log-this-failure")
+
+        adapter.start = fail
+        adapter.release.set()
+        assert (await asyncio.wait_for(first, 1)).outcome.http_status == 200
+        assert caplog.text.count("outcome=failed") == 1
+        assert "cause=RuntimeError" in caplog.text and "do-not-log-this-failure" not in caplog.text
+        return
+    if ending == "cancel":
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        adapter.busy = False
+        await asyncio.wait_for(service.runtime_start(), 1)
+    else:
+        if ending == "shutdown":
+            shutdown = asyncio.create_task(service.stop())
+        elif ending == "runtime_stop":
+            for name in ("claude", "codex", "opencode"):
+                store.config.agents[name].mode = "direct"
+            await asyncio.wait_for(service.runtime_stop(), 1)
+        elif ending == "withdrawal":
+            adapter.admission.close("engine_withdrawn")
+        with pytest.raises(ModelHubError) as caught:
+            await asyncio.wait_for(first, 1)
+        assert caught.value.status == 503
+        assert caught.value.code == ("engine_withdrawn" if ending == "withdrawal" else "engine_down")
+    assert not resume.done()
+    assert caplog.text.count("outcome=timed_out" if ending == "timeout" else "outcome=stopped") == 1
+    adapter.release.set()
+    await asyncio.wait_for(resume, 1)
+    if ending == "shutdown":
+        await asyncio.wait_for(shutdown, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["off", "withdrawn"])
+async def test_no_wait_for_disabled_or_withdrawn_engine(tmp_path, caplog, state):
+    service, store, adapter = _service(tmp_path, _StartingAdapter())
+    model = "claude-opus-4-6"
+    _set_claude_route_fixture(store, ("src_first0001",), model)
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(adapter.entered.wait(), 1)
+    if state == "off":
+        store.config.enabled = False
+    else:
+        adapter.admission.close("engine_withdrawn")
+    caplog.set_level("INFO", logger="core.handlers.model_hub.service")
+    with pytest.raises(ModelHubError, match="engine_down"):
+        await asyncio.wait_for(service.resolve(backend="claude", model_id=model, request={}), 1)
+    assert "startup wait" not in caplog.text
+    adapter.release.set()
+    await service._runtime_resume_task
+
+
+@pytest.mark.asyncio
+async def test_startup_failure_cause_and_no_wait_after_failure(tmp_path, caplog):
+    from vibe.model_hub_runtime.supervisor import EngineUnavailableError
+
+    service, store, adapter = _service(tmp_path, _StartingAdapter())
+    model = "claude-opus-4-6"
+    _set_claude_route_fixture(store, ("src_first0001",), model)
+    caplog.set_level("INFO", logger="core.handlers.model_hub.service")
+    await service.recover_runtime_intent()
+    await asyncio.wait_for(adapter.entered.wait(), 1)
+    adapter.busy = False
+    await service.runtime_ensure_dependency()
+
+    async def fail(*args, **kwargs):
+        raise EngineUnavailableError("secret text", reason="model_hub_engine_install_already_running")
+
+    adapter.start = fail
+
+    async def broken(**kwargs):
+        raise OSError(13, "secret text")
+
+    adapter.ensure_installed = broken
+    adapter.release.set()
+    await asyncio.wait_for(service._runtime_resume_task, 1)
+    assert "cause=model_hub_engine_install_already_running" in caplog.text
+    assert "cause=PermissionError:13" in caplog.text and "secret text" not in caplog.text
+    with pytest.raises(ModelHubError, match="engine_down"):
+        await asyncio.wait_for(service.resolve(backend="claude", model_id=model, request={}), 1)
+    assert "startup wait" not in caplog.text
+
+
 def test_runtime_start_syncs_sources_before_starting_once(tmp_path):
     class OrderedAdapter(FakeAdapter):
         def __init__(self):
@@ -6250,6 +6408,7 @@ def test_ui_model_hub_rpc_preserves_structured_guard_data():
             entry.get("exercises", [entry.get("exercise")])[0]["path"],
         )
         for entry in API_RESPONSE_ROUTES
+        if entry["path"] != "/api/models/bots"  # Roster stays readable; see test_model_hub_bot_supply.
     ],
 )
 def test_disabled_model_hub_rest_surface_returns_feature_disabled_without_runtime_work(
