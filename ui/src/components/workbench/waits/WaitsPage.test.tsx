@@ -379,6 +379,7 @@ describe('WaitsPage', () => {
   });
 
   it('loads more with 「加载更多」, deduplicates moved rows with newer words, refreshes all loaded pages, keeps rows on failed next page, and drops stale scope answers', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const rowA = makeWaitRow({ id: 'a', name: '第一页 A' });
     const rowB = makeWaitRow({ id: 'b', name: '旧文案 B' });
     const rowBNew = makeWaitRow({ id: 'b', name: '新文案 B' });
@@ -443,12 +444,10 @@ describe('WaitsPage', () => {
     api.listHarnessWaits
       .mockReturnValueOnce(new Promise<HarnessWaitsResult>((r) => { resolveStaleRefresh1 = r; }))
       .mockReturnValueOnce(new Promise<HarnessWaitsResult>((r) => { resolveStaleRefresh2 = r; }));
-    vi.useFakeTimers();
     act(() => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
       vi.advanceTimersByTime(5100);
     });
-    vi.useRealTimers();
 
     const rowD = makeWaitRow({ id: 'd', name: '第三页 D' });
     api.listHarnessWaits.mockResolvedValueOnce(
@@ -475,13 +474,11 @@ describe('WaitsPage', () => {
       .mockResolvedValueOnce(
         makeWaitsResult([], { page: 3, total: 2, has_more: false, counts: { waiting: 2, problem: 0, paused: 0, finished: 0 } }),
       );
-    vi.useFakeTimers();
     await act(async () => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
       vi.advanceTimersByTime(5100);
       await Promise.resolve();
     });
-    vi.useRealTimers();
     await waitFor(() => {
       expect(screen.queryByText('新文案 B')).toBeNull();
       expect(screen.queryByRole('button', { name: '加载更多' })).toBeNull();
@@ -514,6 +511,28 @@ describe('WaitsPage', () => {
     });
     expect(screen.getByText('已结束条目')).toBeTruthy();
     expect(screen.queryByText('过期暂停项')).toBeNull();
+  });
+
+  it('clamps backward clock jumps so a refresh still fires within 5s after the last read timestamp is in the future', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const baseTime = new Date('2026-12-25T06:00:00Z').getTime();
+    // Initial load stamps lastEventRefreshAtRef 10 minutes ahead.
+    vi.setSystemTime(baseTime + 600_000);
+    const api = createFakeApi();
+    apiRef.current = api;
+
+    renderWaitsPage();
+    expect(await screen.findByText('每日同步检查')).toBeTruthy();
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
+
+    // System clock jumps backwards by 10 minutes: lastEventRefreshAtRef is now in the future.
+    vi.setSystemTime(baseTime);
+    await act(async () => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(5000);
+      await Promise.resolve();
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
   });
 
   it('throttles definitions.updated and runs.updated to 1/5s, reconnects via onConnected, skips while hidden, and reads once on return', async () => {

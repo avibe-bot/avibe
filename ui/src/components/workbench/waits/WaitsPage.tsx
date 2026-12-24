@@ -732,8 +732,13 @@ function WaitsPageContent() {
     (includeOpened: boolean) => {
       if (document.visibilityState === 'hidden') return;
       if (coalesceTimerRef.current !== null) return;
-      const elapsed = Date.now() - lastEventRefreshAtRef.current;
-      const delay = Math.max(EVENT_COALESCE_MS, EVENT_MIN_INTERVAL_MS - elapsed);
+      // Clamp backward clock jumps (e.g. NTP step) so the wait is never negative
+      // and never exceeds EVENT_MIN_INTERVAL_MS.
+      const elapsed = Math.max(0, Date.now() - lastEventRefreshAtRef.current);
+      const delay = Math.min(
+        EVENT_MIN_INTERVAL_MS,
+        Math.max(EVENT_COALESCE_MS, EVENT_MIN_INTERVAL_MS - elapsed),
+      );
       coalesceTimerRef.current = window.setTimeout(() => {
         coalesceTimerRef.current = null;
         if (document.visibilityState === 'hidden') return;
