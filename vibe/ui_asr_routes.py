@@ -311,11 +311,9 @@ _VOICE_CAPTURE_ATTEMPT_INTS = {
     "clockAdvanceMs",
     "renderCalls",
     "emptyInputs",
-    # The App's own timings of a hold it recognised, in ms from touch-down: recognition, the
-    # speak-now vibration (`cueMs`), the live microphone, its first audio, the page taking the
-    # take, the release.
+    # The App's own timings of a hold it recognised, in ms from touch-down: the cue, the live
+    # microphone, its first audio, the page taking the take, the release.
     "holdRecMs",
-    "cueMs",
     "holdLiveMs",
     "holdBufMs",
     "holdAdoptMs",

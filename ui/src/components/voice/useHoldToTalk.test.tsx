@@ -2651,17 +2651,44 @@ describe('a hold the iOS App recognises', () => {
       up(el, lockY, lockX);
       expect(hold.phase).toBe('locked');
       expect(hold.micStarting).toBe(true);
+      expect(hold.seconds).toBe(0);
+
+      // Clock waits for `live` even while locked with the finger up; `live` leaves starting.
+      await elapse(1_200);
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(true);
+      expect(hold.seconds).toBe(0);
 
       await say({ phase: 'live', take: 'n1', surface: surfaceId() });
       expect(hold.phase).toBe('locked');
       expect(hold.micStarting).toBe(false);
 
+      await elapse(1_100);
+      expect(hold.seconds).toBe(1);
       await speak('锁定说话');
-      await elapse(600);
       act(() => { hold.sendLocked(); });
       await act(async () => pipeline.takes[0].resolve('锁定说话'));
       await flush();
       expect(send).toHaveBeenCalledWith('锁定说话', { input: 'voice' });
+
+      // Slide to lock BEFORE the 300 ms grace: enters starting at 300 ms while locked, then leaves on live.
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n-early-lock', surface: surfaceId() });
+      await elapse(100);
+      move(el, lockY, lockX);
+      up(el, lockY, lockX);
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(false);
+      await elapse(200);
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(true);
+      await say({ phase: 'live', take: 'n-early-lock', surface: surfaceId() });
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(false);
+      // Cleanly cancel the locked take before checking slide-to-cancel below.
+      act(() => { hold.cancelLocked(); });
+      act(() => { hold.dismiss(); });
 
       // Slide to cancel while starting: arms cancel, returns to starting if slid back, cancels on release.
       down(el);
@@ -2683,7 +2710,7 @@ describe('a hold the iOS App recognises', () => {
       up(el, cancelY, cancelX);
       expect(hold.phase).toBe('idle');
       expect(hold.outcome).toBe('cancelled');
-      expect(pipeline.takes[1].abort).toHaveBeenCalled();
+      expect(pipeline.takes[2].abort).toHaveBeenCalled();
     });
   });
 });

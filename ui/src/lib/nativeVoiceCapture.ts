@@ -280,7 +280,6 @@ const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<Voice
     holdWhy: holdWhy(timings.why),
     holdRoute: holdRoute(timings.route),
     holdRecMs: count(timings.recognisedAt),
-    cueMs: 'cueMs' in timings ? count(timings.cueMs) : count(timings.hapticAt),
     holdLiveMs: count(timings.liveAt),
     holdBufMs: count(timings.firstBufferAt),
     holdAdoptMs: count(timings.adoptedAt),
