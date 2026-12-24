@@ -2936,13 +2936,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 if (suppress_scheduler_successor and values["source_kind"] == "scheduler"
                         and values["run_type"] == definition["definition_type"] == "scheduled"
                         and definition["schedule_type"] == "cron" and snapshot is None):
-                    from storage.state_switches import quota_auto_continue_enabled
-
-                    if quota_auto_continue_enabled(conn):
-                        metadata.pop("quota_skipped_ticks", None)
-                        # This extends, rather than replaces, the scheduler guard below.
-                        if _skip_unstarted_cron(conn, definition, values, cron_due_at):
-                            return None
+                    metadata.pop("quota_skipped_ticks", None)
+                    # This extends, rather than replaces, the scheduler guard below.
+                    if _skip_unstarted_cron(conn, definition, values, cron_due_at):
+                        return None
                 run_prompt = definition["prompt"] or message
                 session_policy = definition["session_policy"]
                 values.update(
@@ -7621,21 +7618,18 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             and isinstance(wait := metadata.get("quota_wait"), dict) and isinstance(wait.get("leader"), str)
         ]
         if waits:
-            from storage.state_switches import quota_auto_continue_enabled
-
-            if quota_auto_continue_enabled(conn):
-                c = message_deliveries.c
-                try:
-                    held = set(conn.execute(select(c.session_id, c.id).where(
-                        c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
-                        c.dedupe_key == "quota:" + c.session_id,
-                    )))
-                except Exception:
-                    logger.warning("Quota wait view unavailable for Runs")
-                    held = set()
-                for run, leader in waits:
-                    if (run["session_id"], leader) in held:
-                        run["wait_state"] = "waiting_for_quota"
+            c = message_deliveries.c
+            try:
+                held = set(conn.execute(select(c.session_id, c.id).where(
+                    c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
+                    c.dedupe_key == "quota:" + c.session_id,
+                )))
+            except Exception:
+                logger.warning("Quota wait view unavailable for Runs")
+                held = set()
+            for run, leader in waits:
+                if (run["session_id"], leader) in held:
+                    run["wait_state"] = "waiting_for_quota"
         session_sites = [site for site in _RUN_PROJECTIONS if site.source == "session"]
         definition_sites = [site for site in _RUN_PROJECTIONS if site.source == "definition"]
         try:

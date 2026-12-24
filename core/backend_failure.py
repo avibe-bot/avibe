@@ -518,6 +518,10 @@ async def emit_backend_failure(
         # Even a delivery-suppressed notify in a foreground Session becomes
         # an Inbox preview on refresh. Keep the diagnostic on the Run there;
         # background Sessions retain their ordinary local transcript as well.
+        # A quota wait is not a terminal Run failure. The terminal writer can
+        # supply its Bot ending only if the reservation actually succeeds.
+        if getattr(context, "platform", None) == "avibe":
+            terminal = replace(terminal, metadata={**terminal.metadata, "held_bot_ending": True})
         await settle_terminal_failure(failure_id)
         return False
 

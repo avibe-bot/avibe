@@ -106,10 +106,15 @@ def _retry_mirror(operation: Callable[[], _MirrorCommit | None], *, failure: Any
         return committed
 
     try:
-        return retry_sqlite_write(write)
+        committed = retry_sqlite_write(write)
     except Exception as error:
         logger.exception("Message mirror transaction failed: %s", getattr(operation, "func", operation))
         return _MirrorCommit(failure, error=error)
+    # A late quota mirror may owe a push acknowledgement write. Finish it on
+    # the worker, strictly outside the retry, before passing the receipt back.
+    if isinstance(committed.value, dict) and committed.value.get("quota_staged"):
+        return _MirrorCommit(_finish_mirror(committed))
+    return committed
 
 
 def _finish_mirror(committed: _MirrorCommit, error_sink: list | None = None) -> Any:
@@ -368,6 +373,15 @@ def _apply_live_facts(steps: list[dict], live_facts: dict[str, Any] | None) -> l
     return overlaid
 
 
+def _saved_progress(engine, context: MessageContext, session_id: str | None) -> bool:
+    spec = context.platform_specific or {}
+    if session_id and spec.get("task_trigger_kind") == "quota_continuation":
+        from storage import quota_episode
+
+        return quota_episode.saved_progress(engine, spec, session_id)
+    return False
+
+
 async def publish_tool_projection(
     context: MessageContext, response_id: str, *, call_id: str | None = None,
     facts: dict[str, Any] | None = None, live_facts: dict[str, Any] | None = None,
@@ -418,6 +432,8 @@ async def publish_tool_projection(
             if needs_touch:
                 with track_read_op("mirror_tx"), engine.begin() as wconn:
                     ranked = workbench_sessions_service.touch_session_agent_activity(wconn, session_id)
+        if steps:
+            _saved_progress(engine, frozen, session_id)
         enabled = frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
 
         def after_commit() -> None:
@@ -674,6 +690,7 @@ def _persist_agent_message_attempt(
     final_reply: bool = False,
     has_files: bool = False,
     has_secrets: bool = False,
+    stage_quota: bool = False,
 ) -> Optional[_MirrorCommit]:
     """Persist one agent output into the workbench ``messages`` store.
 
@@ -788,6 +805,7 @@ def _persist_agent_message_attempt(
                                 conn, session_id
                             )
                     tool_event_row = projected_step
+                    _saved_progress(engine, context, session_id)
 
                     def publish_omitted() -> None:
                         if activity_ranked:
@@ -931,6 +949,15 @@ def _persist_agent_message_attempt(
                 # survives reload because it lives on the row, not in the delivery.
                 if citation_rows:
                     content = {**(content or {}), "citations": citation_rows}
+                room = None
+                if stage_quota and context.platform != "avibe":
+                    from storage import quota_episode
+
+                    room = [context.platform, context.channel_id, context.thread_id or ""]
+                    if (context.platform_specific or {}).get("is_dm"):
+                        room.append(context.user_id)
+                    if suppress_delivery or not session_id or not quota_episode.matches_room(conn, session_id, room):
+                        return None
                 identity = _author_identity(context, session_row)
                 metadata = {**identity, **(metadata or {})}
                 if existing_row_id:
@@ -1039,7 +1066,22 @@ def _persist_agent_message_attempt(
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
+                if room:
+                    if not appended_row or quota_episode.stage(conn, appended_row, room=room) is None:
+                        # Roll back the speculative mirror before direct delivery.
+                        raise RuntimeError("Room quota staging unavailable")
+                    return _MirrorCommit({**appended_row, "quota_staged": True})
                 if appended_row is not None and context.platform == "avibe" and session_id and not suppress_delivery:
+                    if stage_quota:
+                        from storage import quota_episode
+
+                        effect = quota_episode.try_stage(conn, appended_row)
+                        if effect is not None:
+                            def after_quota_commit():
+                                if effect:
+                                    quota_episode.publish(engine, session_id, effect)
+
+                            return _MirrorCommit({**appended_row, "quota_staged": True}, after_quota_commit)
                     inbox_row = messages_service.get_inbox_session(conn, session_id)
             # Both branches rejoin here: a chat row and a tool-call trace event are
             # equally proof the agent is working, and the session list ranked on
@@ -1079,6 +1121,16 @@ def _persist_agent_message_attempt(
                 activity_ranked = workbench_sessions_service.touch_session_agent_activity(
                     conn, row_session_id
                 )
+        if tool_event_row is not None or (appended_row and message_type in ("output", "result", "interim", "assistant")):
+            if _saved_progress(engine, context, row_session_id) and inbox_row is not None:
+                # The first saved step retired the waiting preview after the
+                # mirror commit. Never republish the earlier snapshot.
+                try:
+                    with engine.connect() as conn:
+                        inbox_row = messages_service.get_inbox_session(conn, row_session_id)
+                except Exception:
+                    inbox_row = None
+                    logger.warning("Could not refresh quota preview for Session=%s", row_session_id)
         # Only return publication work after commit; no subscriber runs in a retry.
         def publish() -> None:
             # Rank changes carry no message content and also announce hidden

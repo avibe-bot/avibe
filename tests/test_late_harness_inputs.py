@@ -11,9 +11,8 @@ from sqlalchemy import event
 from core.handlers.message_handler import MessageHandler
 from core.session_turns import _segment_dispatch_text
 from storage import harness_delivery, quota_continuations as quota
-from storage.models import agent_runs, state_meta
+from storage.models import agent_runs
 from tests.test_quota_continuation import SID, _claim, _cut, _observe
-from tests.test_quota_waits import _enable
 from tests.test_session_delivery_fsm import (  # noqa: F401
     _activate, _context, _fsm_schema_template, _insert_queued_delivery_with_run, _row, managers,
 )
@@ -59,12 +58,6 @@ def test_dispatch_timing_follows_each_body_not_run_sort_order_or_attempt_time(ma
         ("z", "2026-11-29T12:05:15Z"), ("b", "2026-11-29T12:05:14Z"),
         ("a", "2026-11-29T20:00:10+08:00"), ("c", "2026-11-29T20:00:10+08:00"),
     )]
-    with _reads(engine) as off:
-        original = _render(first, rows)
-    assert "[Written " not in original
-    assert not any("agent_runs.created_at" in sql.partition("FROM")[0] for sql, _ in off)
-    with engine.begin() as conn:
-        _enable(conn)
     with _reads(other) as reads:
         rendered = _render(restarted, rows)
     assert "[Now:" not in rendered and rendered.count("same event") == 4
@@ -80,15 +73,10 @@ def test_dispatch_timing_follows_each_body_not_run_sort_order_or_attempt_time(ma
     with engine.connect() as conn:
         plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args))
         assert "SEARCH agent_runs" in plan and "(id=?)" in plan, plan
-    with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    assert _render(first, rows) == original
 
 
 def test_quota_trial_does_not_relabel_transferred_work_as_a_late_input(managers, clock):
     manager, restarted, engine, other, _ = managers
-    with engine.begin() as conn:
-        _enable(conn)
     turn, _ = asyncio.run(_activate(manager))
     _cut(manager, turn)
     assert _claim(restarted, _observe(restarted))
@@ -106,19 +94,16 @@ def test_late_watch_event_is_not_a_retry_or_failure_notice(managers, clock):
     manager, _, engine, _, _ = managers
     rows = [_input(engine, kind, "watch", "watch", "2026-11-29T11:45:15Z", {"watch_hook_outcome": kind})
             for kind in ("waiter_failure", "failure_retry", "event", "circuit_repair", "retrying")]
-    with engine.begin() as conn:
-        _enable(conn)
     assert _render(manager, rows).count("[Written ") == 1
     with engine.connect() as conn:
         assert len(harness_delivery.late_task_hints(conn, ["event", "event"], trigger="watch")) == 1
 
 
-def test_optional_time_lookup_failure_does_not_drop_the_dispatch(managers, caplog):
+def test_optional_time_lookup_failure_does_not_drop_the_dispatch(managers, clock, caplog):
     manager, _, engine, _, _ = managers
     row = _input(engine, "event", "watch", "watch", "2026-11-29T11:50:12Z")
     original = _render(manager, [row])
-    with engine.begin() as conn:
-        _enable(conn)
+    assert "[Written " in original
 
     def fail(conn, cursor, statement, *args):
         if "agent_runs.created_at" in statement.partition("FROM")[0]:
@@ -126,7 +111,7 @@ def test_optional_time_lookup_failure_does_not_drop_the_dispatch(managers, caplo
 
     event.listen(engine, "before_cursor_execute", fail)
     try:
-        assert _render(manager, [row]) == original
+        assert _render(manager, [row]) == "\n".join(line for line in original.splitlines() if not line.startswith("[Written "))
     finally:
         event.remove(engine, "before_cursor_execute", fail)
     assert caplog.text.count("Late timing lookup failed for Run=event") == 1
@@ -137,7 +122,6 @@ def test_rebound_watch_after_failure_uses_original_run_time_once(managers, clock
     _, restarted, engine, _, _ = managers
     _input(engine, "event", "watch", "watch", "2026-11-29T11:50:12Z")
     with engine.begin() as conn:
-        _enable(conn)
         first = _start_next(conn)
         _end(conn, first, kind="server")
         owner = _run_delivery(conn, "event")
@@ -157,23 +141,14 @@ def test_one_shot_uses_due_time_and_does_not_lose_short_restart_warning(managers
     assert "[Scheduled for 2026-11-29T20:00:00+08:00; delivered 10 minutes late: check that it still applies before acting.]" in old
     warning = _render(manager, [held])
     assert "check that it still applies before acting" in warning
-    with engine.begin() as conn:
-        _enable(conn)
-    assert _render(manager, [scheduled]) == old
-    assert _render(manager, [held]) == warning
 
 
-def test_cron_keeps_the_existing_enqueue_minute_with_either_switch_setting(store, clock):
-    with store.engine.begin() as conn:
-        _enable(conn)
+def test_cron_keeps_the_existing_enqueue_minute(store, clock):
     store.upsert_scheduled_task(dict(id="digest", schedule_type="cron", cron="* * * * *", created_at="2026-11-29T10:00:00Z"))
     assert _fire(store, "digest", "first", cron_due_at="2026-11-29T19:52:00+08:00")
     with store.engine.connect() as conn:
         hint, = harness_delivery.late_task_hints(conn, ["first"])
     assert hint == "Scheduled for 2026-11-29T11:55:00+00:00; delivered 15 minutes late: check that it still applies before acting."
-    with store.engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-        assert harness_delivery.late_task_hints(conn, ["first"]) == [hint]
 
 
 @pytest.mark.parametrize("trigger,source,at", [
@@ -183,6 +158,4 @@ def test_cron_keeps_the_existing_enqueue_minute_with_either_switch_setting(store
 def test_no_invented_lateness(managers, clock, trigger, source, at):
     manager, _, engine, _, _ = managers
     row = _input(engine, "run", trigger, source, at)
-    with engine.begin() as conn:
-        _enable(conn)
     assert "delivered" not in _render(manager, [row])

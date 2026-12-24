@@ -799,22 +799,26 @@ def _parse_metadata(value: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[str, Any] | None) -> None:
+def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[str, Any] | None) -> bool:
     """Schedule Web Push for a newly persisted inbox-visible Workbench message.
 
     Called after the message row and inbox row exist in the same durable write
     path. Sending happens on a background thread with its own SQLite connection
     so a slow push service never blocks message persistence or SSE fan-out.
+
+    True means handed over. False is final ineligibility, not a retry hint:
+    the quota drain closes its debt on either return. Transient failures must
+    raise so that the caller can keep the hand-over pending.
     """
 
     if not message or not inbox_row:
-        return
+        return False
     if message.get("platform") != "avibe":
-        return
+        return False
     if message.get("author") != "agent":
-        return
+        return False
     if not _is_notifiable_message(message.get("type"), message.get("metadata")):
-        return
+        return False
 
     # ``session_id`` used to be a hard requirement, which made this the LAST rung of
     # the failure-notification ladder to be empty rather than the one that always
@@ -844,6 +848,7 @@ def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[s
     }
     thread = threading.Thread(target=_send_to_enabled_subscriptions, args=(payload,), daemon=True)
     thread.start()
+    return True  # Handed over, not a device receipt.
 
 
 def _notification_url(session_id: Any, message_id: Any) -> str:
@@ -875,7 +880,11 @@ def _message_still_unread(conn: Any, message_id: str | None) -> bool:
     metadata = _parse_metadata(row[2])
     # A row that counts as unread is gated on it, like the Inbox counts it: a catalog unread
     # type, or a new workspace notice (messages_service.unread_message_predicates).
+    from storage.quota_episode import UNREAD
+
     gated = row[0] in _UNREAD_GATED_TYPES or (
+        row[0] == "notify" and metadata.get(UNREAD) is True
+    ) or (
         row[0] == "notify"
         and row[3] == WORKSPACE_NOTICE_SESSION_ID
         and metadata.get(WORKSPACE_NOTICE_UNREAD_METADATA_KEY) is True
