@@ -237,6 +237,9 @@ class _Round:
         origin, instance, _ = credentials
         if cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
             raise _Pause(State.UNPAIRED)
+        self._credentials = credentials
+        self._session_secret = cloud.session_secret
+        self._public_url = cloud.public_url
         try:
             epoch = pairing_epoch(self.config)
             binding = device_binding(self.config)
@@ -269,17 +272,16 @@ class _Round:
             raise _Pause(State.RETRY)
         if service.stop.is_set() or (service.requires_lease and not runtime.current_process_owns_service_instance()):
             raise _Pause(State.OFF)
-        with config_file_lock(expected=self.config), self.engine.connect() as conn:
+        with config_file_lock(), self.engine.connect() as conn:
             if not letters_released(conn):
                 raise _Pause(State.OFF)
             if reset_in_progress() or pairing_retired(conn, binding=self.scope.device_binding, epoch=self.scope.pairing_epoch):
                 raise _Pause(State.UNPAIRED)
             live, current = resolve_remote_access(V2Config.read_network(recover=False))
-            cloud, original = resolve_remote_access(self.config)
-            _check_custody(current.error, original.error)
-            if (live.runtime_credentials() != cloud.runtime_credentials()
-                    or live.session_secret != cloud.session_secret
-                    or live.public_url != cloud.public_url):
+            _check_custody(current.error)
+            if (live.runtime_credentials() != self._credentials
+                    or live.session_secret != self._session_secret
+                    or live.public_url != self._public_url):
                 raise _Pause(State.UNPAIRED)
             if self.generation != open_generation(conn):
                 raise _Pause(State.RETRY)

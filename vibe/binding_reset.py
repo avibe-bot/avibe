@@ -16,6 +16,7 @@ import stat
 import sys
 import time
 
+from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import VibeCloudRemoteAccessConfig
 from vibe.system_secrets import (REMOTE_FIELDS, SystemSecretStore, remote_config_lock as config_file_lock,
@@ -146,13 +147,19 @@ def _damaged_candidate():
     return cfg, {'root': root_stamp(), 'has_synced_health_data': synced, **_new_record(cfg)}
 
 
+def _admitted_reset(*, fresh: bool = False):
+    if not fresh and getattr(gate._owner, 'key', None) == (os.path.realpath(paths.get_state_dir()), 'reset'):
+        return gate.admitted('reset')
+    return config_file_lock(before_lock=lambda: gate.admitted('reset'), fresh=fresh, release_config=True)
+
+
 def damaged_snapshot():
     with config_file_lock(before_lock=lambda: gate.admitted('reset'), fresh=True):
         return _damaged_candidate()[1]
 
 
 def reset_damaged(expected):
-    with config_file_lock(before_lock=lambda: gate.admitted('reset'), fresh=True, release_config=True):
+    with _admitted_reset(fresh=True):
         with remote._connector_lifecycle(timeout=0), config_file_lock():
             config, actual = _damaged_candidate()
             if actual != expected:
@@ -182,7 +189,7 @@ def _unbind_candidate(config):
 
 def unbind_snapshot():
     """Server-private preview evidence. Never serialize this as the confirmation token."""
-    with gate.admitted('reset'):
+    with _admitted_reset():
         gate.check_rename_admission()
         with config_file_lock():
             return _unbind_candidate(local._config())
@@ -191,7 +198,7 @@ def unbind_snapshot():
 def seal_unbind(expected):
     """Trusted adapters call only after authenticating and consuming explicit consent."""
     from uuid import uuid4
-    with gate.admitted('reset'):
+    with _admitted_reset():
         gate.check_rename_admission()
         with remote._connector_lifecycle(timeout=0), config_file_lock():
             current = _unbind_candidate(local._config())
@@ -207,7 +214,7 @@ def seal_unbind(expected):
 
 
 def stop_sealed_unbind():
-    with gate.admitted('reset'):
+    with _admitted_reset():
         with config_file_lock():
             cfg = local._config()
             record = _read()
@@ -236,7 +243,7 @@ def _remember_direct_stop(record, token):
 
 def accept_unbind(expected):
     """Seal and quiesce locally under one admission; the scheduled worker owns all hosted I/O."""
-    with gate.admitted('reset'):
+    with _admitted_reset():
         seal_unbind(expected)
         return stop_sealed_unbind()
 
@@ -461,7 +468,7 @@ def reset_interactively(*, confirm, repair=False):
     if repair:
         from vibe.binding_recovery import _repair
         return _repair(confirm=confirm, keep_pairing=False)
-    with gate.admitted('reset'), config_file_lock():
+    with _admitted_reset(), config_file_lock():
         _, before = _cli_snapshot()
     try:
         decision = confirm()
@@ -470,7 +477,7 @@ def reset_interactively(*, confirm, repair=False):
     if decision is not True:
         return {'state': 'declined'}
     _require_local_terminal()
-    with gate.admitted('reset'):
+    with _admitted_reset():
         with config_file_lock():
             cfg, after = _cli_snapshot()
             if before != after:
@@ -509,7 +516,7 @@ def unbind_interactively(*, confirm):
     _require_local_terminal()
     if not callable(confirm):
         raise ClaimError('invalid_request')
-    with gate.admitted('reset'):
+    with _admitted_reset():
         gate.check_rename_admission()
         with config_file_lock():
             expected = _unbind_candidate(local._config())
@@ -520,7 +527,7 @@ def unbind_interactively(*, confirm):
     if decision is not True:
         return {'state': 'declined'}
     _require_local_terminal()
-    with gate.admitted('reset'):
+    with _admitted_reset():
         accept_unbind(expected)
         operation = _read()['operation']
         from vibe.binding_recovery import _resume_reset
@@ -532,7 +539,7 @@ def reset_after_refusal_interactively(operation, *, confirm):
     """The separate local-only consent after this run's exact 401. Sends nothing."""
     from vibe import binding_unbind
     _require_local_terminal()
-    with gate.admitted('reset'), config_file_lock():
+    with _admitted_reset(), config_file_lock():
         if binding_unbind.last_result(local._config(), operation=operation) != {
                 'state': 'not_unbound', 'reason_code': 'invalid_credential'}:
             raise ClaimError('local_binding_changed')
@@ -546,7 +553,7 @@ def reset_local_only_interactively(*, confirm):
     if not gate.reset_in_progress():
         return reset_interactively(confirm=confirm)
     from vibe.binding_recovery import _repair, _resume_reset
-    with gate.admitted('reset'):
+    with _admitted_reset():
         try:
             record = _read()
             with config_file_lock():
@@ -623,7 +630,7 @@ def resume(*, open_source=None):
     """Only replay a previously sealed intent. Absence is not authorization."""
     from storage.device_legacy_provider import serving_resolver
     open_source = serving_resolver(open_source)
-    with gate.admitted('reset'):
+    with _admitted_reset():
         record = _read()
         if record['phase'] == 'cloud':
             waiting = _resume_cloud(record)

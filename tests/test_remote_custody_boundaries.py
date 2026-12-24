@@ -482,3 +482,137 @@ def test_remote_migration_failure_does_not_stop_slack(paired, monkeypatch):
     assert system.maintain_config_credentials()
     assert attempts[0] == {item.key for item in system.REMOTE_FIELDS}
     assert V2Config.load().slack.bot_token_ref == SLACK
+
+
+def test_nested_remote_config_lock_rejects_unpinned_expected(paired):
+    session_key = next(i.key for i in system.REMOTE_FIELDS if i.field == 'session_secret')
+    saved = seal(paired)
+    live = V2Config.load()
+    with system.remote_config_lock():
+        with system.remote_config_lock(expected=live):
+            pass
+    # Mutate on-disk sealed generation so `saved` is no longer pinned by a plain outer lock.
+    system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+        {session_key: 'rotated-session-secret'}
+    )
+    system.invalidate_remote_access_cache()
+    with system.remote_config_lock():
+        with pytest.raises(RuntimeError, match='unpinned expected'):
+            with system.remote_config_lock(expected=saved):
+                pass
+
+
+@pytest.mark.parametrize('to_plaintext', [False, True])
+def test_mail_round_commit_classifies_sealed_session_rotation_as_unpaired(
+    paired, tmp_path, monkeypatch, to_plaintext
+):
+    from core import mail_exchange
+    from storage.db import create_sqlite_engine
+
+    saved = seal(paired)
+    engine = create_sqlite_engine(tmp_path / 'mail.sqlite')
+    exchange = SimpleNamespace(
+        engine=engine,
+        stop=SimpleNamespace(is_set=lambda: False),
+        requires_lease=False,
+        limits=SimpleNamespace(),
+    )
+    monkeypatch.setattr(mail_exchange, 'letters_released', lambda _conn: True)
+    monkeypatch.setattr(mail_exchange, 'open_generation', lambda _conn: 'gen-1')
+    monkeypatch.setattr(mail_exchange, 'pairing_retired', lambda _conn, **_kw: False)
+    monkeypatch.setattr(mail_exchange, 'reset_in_progress', lambda: False)
+    monkeypatch.setattr(mail_exchange, 'PeerMailStore', lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(mail_exchange, 'MailStore', lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(mail_exchange._Marker, 'read', staticmethod(lambda *_a, **_kw: (None, False)))
+    monkeypatch.setattr(mail_exchange, 'Relay', lambda *_a, **_kw: SimpleNamespace(deadline=None))
+
+    round_ = mail_exchange._Round(exchange)
+    assert round_._session_secret == 'fixture-session_secret'
+
+    # Rotate session_secret either to a new sealed generation or to plaintext (unlinking old envelope).
+    session_key = next(i.key for i in system.REMOTE_FIELDS if i.field == 'session_secret')
+    if to_plaintext:
+        base = V2Config.load()
+        updated = V2Config.load()
+        updated.remote_access.vibe_cloud.session_secret = 'plain-rotated-secret'
+        updated.remote_access.vibe_cloud.session_secret_ref = None
+        updated.remote_access.vibe_cloud.session_secret_generation = None
+        with system.SystemSecretStore().publishing(base, updated, {session_key: None}):
+            updated.save()
+    else:
+        system.SystemSecretStore(allow_remote_access_sealing=True).put_and_commit(
+            {session_key: 'sealed-rotated-secret'}
+        )
+    system.invalidate_remote_access_cache()
+
+    with pytest.raises(mail_exchange._Pause) as exc_info:
+        round_.commit(lambda: pytest.fail('must not commit after rotation'))
+    assert exc_info.value.state is mail_exchange.State.UNPAIRED
+
+
+def test_binding_reset_and_browser_operation_writer_pin_before_outer_locks(paired, monkeypatch):
+    from core import device_channel_release
+    from storage import device_channel_registry
+    from vibe import binding_admission as gate, binding_reset
+
+    seal(paired)
+    system.invalidate_remote_access_cache()
+
+    order = []
+    real_open = system._open_remote
+    real_admitted = gate.admitted
+
+    def spy_open(cloud, key, **kw):
+        order.append('open')
+        return real_open(cloud, key, **kw)
+
+    @contextmanager
+    def spy_admitted(kind):
+        order.append(f'admitted:{kind}')
+        with real_admitted(kind):
+            yield
+
+    monkeypatch.setattr(system, '_open_remote', spy_open)
+    monkeypatch.setattr(gate, 'admitted', spy_admitted)
+    monkeypatch.setattr(binding_reset, '_unbind_candidate', lambda _cfg: {'ok': True})
+    monkeypatch.setattr(gate, 'check_rename_admission', lambda: None)
+
+    assert binding_reset.unbind_snapshot() == {'ok': True}
+    assert order.index('open') < order.index('admitted:reset')
+
+    # browser_operation_writer(account=True) must pin cold custody before settings_writer().
+    system.invalidate_remote_access_cache()
+    writer_order = []
+
+    def spy_open_writer(cloud, key, **kw):
+        writer_order.append('open')
+        return real_open(cloud, key, **kw)
+
+    @contextmanager
+    def spy_settings_writer():
+        writer_order.append('settings_writer')
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(system, '_open_remote', spy_open_writer)
+    monkeypatch.setattr(device_channel_registry, 'settings_writer', spy_settings_writer)
+    monkeypatch.setattr(device_channel_release, 'check_browser_writer', lambda _db, _dec, **_kw: writer_order.append('check'))
+
+    with device_channel_release.browser_operation_writer(decision='d', scope='s', account=True):
+        pass
+    assert writer_order == ['open', 'settings_writer', 'check']
+
+
+def test_mail_registration_known_stays_passive_on_sealed_config(paired, monkeypatch):
+    import json
+    from core import mail_exchange_work
+
+    saved = seal(paired)
+    system.invalidate_remote_access_cache()
+    monkeypatch.setattr(system, '_open_remote', lambda *_a, **_kw: pytest.fail('passive read must not contact custody'))
+
+    cloud = saved.remote_access.vibe_cloud
+    tag = mail_exchange_work.binding_tag(cloud.backend_url.rstrip('/'), cloud.instance_id)
+    marker = json.dumps({'withdraw': True, 'deleting': False, 'registered_label': 'alice', 'binding': tag})
+    conn = SimpleNamespace(scalar=lambda _stmt: marker)
+    with config_file_lock():
+        assert mail_exchange_work.registration_known(conn, saved, 'alice') is True

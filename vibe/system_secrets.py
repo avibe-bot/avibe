@@ -575,14 +575,17 @@ def remote_config_lock(config_path=None, *, nonblocking=False, before_lock=None,
     from contextlib import ExitStack, nullcontext
 
     lock = try_config_file_lock if nonblocking else config_file_lock
+    path = config_path or getattr(_local, 'config_path', None) or paths.get_config_path()
     if config_file_locked():
         if before_lock is not None or fresh or release_config:
             raise RuntimeError('cannot acquire outer locks or refresh custody inside config lock')
+        expected_cloud = getattr(getattr(expected, 'remote_access', None), 'vibe_cloud', None)
+        if expected_cloud is not None and (key := _remote_key(expected_cloud, path)):
+            if key not in getattr(_local, 'pinned', {}):
+                raise RuntimeError('cannot pin unpinned expected remote credentials inside config lock')
         with lock(config_path):
             yield
         return
-
-    path = config_path or getattr(_local, 'config_path', None) or paths.get_config_path()
 
     def read():
         try:
