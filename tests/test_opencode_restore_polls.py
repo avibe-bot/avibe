@@ -636,22 +636,17 @@ def test_restored_poll_exposes_the_persisted_guarded_steering_owner() -> None:
     ]
 
 
-def test_restore_publishes_workbench_status_after_native_identity_registration() -> None:
-    poll = _make_poll(
-        platform="avibe",
-        base_session_id="ses_wb",
-        opencode_session_id="oc-1",
-    )
+@pytest.mark.parametrize("anchor", ["ses_wb", "avibe_old:session_ses_wb"])
+def test_restore_publishes_workbench_status_after_native_identity_registration(anchor) -> None:
+    poll = _make_poll(platform="avibe", base_session_id=anchor, opencode_session_id="oc-1")
+    if anchor != "ses_wb":
+        poll.processing_indicator = {"opencode_native_steering": {"target_session_id": "ses_wb"}}
     agent, _, _, _ = _build_agent({"oc-1": poll})
-    observed: list[tuple[bool, bool]] = []
+    observed = []
 
     def restore_running(session_id: str) -> None:
-        observed.append(
-            (
-                session_id in agent._active_requests,
-                agent._session_manager.get_request_session(session_id) is not None,
-            )
-        )
+        observed.append((session_id, anchor in agent._active_requests,
+                         agent._session_manager.get_request_session(anchor) is not None))
 
     agent.controller.session_turns.restore_running = restore_running
 
@@ -661,7 +656,7 @@ def test_restore_publishes_workbench_status_after_native_identity_registration()
         return restored
 
     assert asyncio.run(_run()) == 1
-    assert observed == [(True, True)]
+    assert observed == [("ses_wb", True, True)]
 
 
 def test_restore_preserves_durable_poll_when_verification_is_temporarily_unavailable() -> None:

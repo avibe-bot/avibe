@@ -335,11 +335,75 @@ function Get-UvPythonInstallMirror {
     return $ASTRAL_PYTHON_INSTALL_MIRROR
 }
 
+function Format-InstallElapsed {
+    param([int]$TotalSeconds)
+    $mins = [int][Math]::Floor($TotalSeconds / 60)
+    $secs = $TotalSeconds % 60
+    if ($mins -eq 0) { return "$secs s" }
+    if ($secs -eq 0) { return "$mins min" }
+    return "$mins min $secs s"
+}
+
+function Format-NativeArgument {
+    param([string]$Value)
+    if ($null -eq $Value -or $Value -eq "") { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    return '"' + ([regex]::Replace($Value, '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
 function Invoke-NativeCommand {
     param(
         [string]$FilePath,
-        [string[]]$Arguments
+        [string[]]$Arguments,
+        [switch]$Heartbeat
     )
+
+    if ($Heartbeat) {
+        $interval = 30
+        $slowAfter = 300
+        $resolved = (Get-Command $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.WorkingDirectory = $PWD.ProviderPath
+        $argString = (($Arguments | ForEach-Object { Format-NativeArgument $_ }) -join " ")
+        if ($resolved -match '\.(cmd|bat)$') {
+            $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
+            $psi.Arguments = "/d /c " + (Format-NativeArgument $resolved) + $(if ($argString) { " $argString" } else { "" })
+        } else {
+            $psi.FileName = $resolved
+            $psi.Arguments = $argString
+        }
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $drainOut = $proc.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+            $drainErr = $proc.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+            $sw = if ($script:InstallHeartbeatSw) { $script:InstallHeartbeatSw } else { [System.Diagnostics.Stopwatch]::StartNew() }
+            $nextTick = if ($null -ne $script:InstallHeartbeatNextTick) { $script:InstallHeartbeatNextTick } else { $interval }
+            while (-not $proc.WaitForExit(1000)) {
+                $elapsed = [int][Math]::Floor($sw.Elapsed.TotalSeconds)
+                if ($elapsed -ge $nextTick) {
+                    Write-Info "Still installing... ($(Format-InstallElapsed $elapsed))"
+                    while ($nextTick -le $elapsed) { $nextTick += $interval }
+                    if ($script:InstallHeartbeatSw) { $script:InstallHeartbeatNextTick = $nextTick }
+                }
+                if (-not $script:SlowNoticeShown -and $elapsed -ge $slowAfter) {
+                    $script:SlowNoticeShown = $true
+                    Write-Warning "This is taking longer than usual. If your network is slow or blocked, you can keep waiting, or press Ctrl+C and run the installer again."
+                    Write-InstallNetworkAdvice
+                }
+            }
+            $proc.WaitForExit()
+            $null = $drainOut.Wait(2000)
+            $null = $drainErr.Wait(2000)
+            $global:LASTEXITCODE = $proc.ExitCode
+            return @{ Success = ($proc.ExitCode -eq 0); ExitCode = $proc.ExitCode; Stdout = ""; Stderr = ""; Output = "" }
+        } finally {
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+            $proc.Dispose()
+        }
+    }
 
     $stdoutPath = [System.IO.Path]::GetTempFileName()
     $stderrPath = [System.IO.Path]::GetTempFileName()
@@ -546,7 +610,7 @@ function Invoke-UvToolInstallAttempt {
             $pythonArguments = @("--python", "cpython-3.12-windows-x86_64-none")
         }
         try {
-            $result = Invoke-NativeCommand -FilePath "uv" -Arguments (@("tool", "install") + $pythonArguments + $Arguments)
+            $result = Invoke-NativeCommand -FilePath "uv" -Arguments (@("tool", "install") + $pythonArguments + $Arguments) -Heartbeat
         } finally {
             # Only an unset variable is ever given the mirror, so unset restores it.
             if ($PythonInstallMirror) { Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue }
@@ -556,6 +620,7 @@ function Invoke-UvToolInstallAttempt {
             return $result
         }
 
+        Write-Info "Finishing the installation..."
         $candidate = Join-Path $generationBin "vibe.exe"
         if (-not (Test-Path $candidate)) {
             Remove-Item -LiteralPath $generationRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -916,7 +981,7 @@ if __name__ == "__main__":
         return Invoke-NativeCommand -FilePath "uv" -Arguments @(
             "run", "--no-project", "--isolated", "--python", $python,
             "python", "-I", $helperPath, $PackageSpec, $Destination
-        )
+        ) -Heartbeat
     } finally {
         Pop-Location
         if ($PythonInstallMirror) { Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue }
@@ -931,17 +996,26 @@ function Install-Vibe {
         Write-Info "This uv downloads Python from GitHub; using Astral's CDN for any Python download instead"
     }
 
-    $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror
-    if (-not $failure) {
-        return
-    }
-    # Preserve the older uv Python-CDN retry without changing the package source.
-    if ($pythonInstallMirror) {
-        Write-Info "Retrying without Astral's CDN for the Python download..."
-        $failure = Install-VibeFromSources
+    Write-Info "Downloading and installing Avibe. This can take a few minutes."
+    $script:InstallHeartbeatSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:InstallHeartbeatNextTick = $null
+    $script:SlowNoticeShown = $false
+    try {
+        $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror
         if (-not $failure) {
             return
         }
+        # Preserve the older uv Python-CDN retry without changing the package source.
+        if ($pythonInstallMirror) {
+            Write-Info "Retrying without Astral's CDN for the Python download..."
+            $failure = Install-VibeFromSources
+            if (-not $failure) {
+                return
+            }
+        }
+    } finally {
+        $script:InstallHeartbeatSw = $null
+        $script:InstallHeartbeatNextTick = $null
     }
 
     Write-InstallNetworkAdvice

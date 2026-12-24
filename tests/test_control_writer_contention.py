@@ -20,6 +20,35 @@ SID = "ses_fsm"
 OTHER = "ses_neighbor"
 
 
+async def test_acceptance_between_start_owner_reads_does_not_log_or_restart(managers, monkeypatch, caplog):
+    # A completed acceptance before either read cannot expose a mixed snapshot.
+    manager, reader, engine, _, starts = managers
+    tid = (await manager.deliver(DeliveryRequest(SID, "p3", "once"), context=_context())).turn_id
+    assert starts == [(tid, "once")]
+    initial = store.initial_deliveries_for_turn
+    observed = []
+
+    def accept_before_messages(conn, turn_id):
+        if not observed:
+            assert turn_id == tid
+            monkeypatch.setattr(store, "initial_deliveries_for_turn", initial)
+            receipt = manager._commit_native_start_db(
+                session_id=SID, logical_turn_id=tid, runtime_key="runtime", runtime_turn_id="turn",
+                native_turn_id="native", execution=None, handoff_id="",
+            )
+            assert receipt and receipt[0][0]["state"] == "accepted"
+        rows = initial(conn, turn_id)
+        observed.extend(row["state"] for row in rows)
+        return rows
+
+    monkeypatch.setattr(store, "initial_deliveries_for_turn", accept_before_messages)
+    assert not await reader._start_persisted_turn(tid, context=_context())
+    assert "durable Turn has no exact start-attempt owner" not in caplog.text
+    assert observed == ["claimed"]
+    assert _turn(engine, tid)["state"] == "active"
+    assert starts == [(tid, "once")]
+
+
 @contextmanager
 def _writer(engine):
     """A real WAL writer, independently released even if the controller stalls."""
@@ -317,7 +346,7 @@ async def test_same_interrupt_survives_a_control_owner_update(managers, change):
         manager._active_identity = lambda *_: (tid, "new-native")
     else:
         joined = await manager.deliver(DeliveryRequest(SID, "p0", None, person_stop=True), context=_context())
-        assert joined.reason == "joined_existing_interrupt"
+        assert joined.reason == "joined_unconfirmed_interrupt"
         assert _row(engine, replacement.delivery_id)["state"] == "queued"
     await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "accepted")
     assert handled is (change != "bind")
@@ -414,7 +443,7 @@ async def test_deferred_steer_whose_turn_ended_arrives_once(managers):
 
 
 @pytest.mark.parametrize("kind", ["interrupt", "steer", "reservation"])
-async def test_recovery_with_rows_has_no_new_suspension(managers, kind):
+async def test_recovery_with_rows_has_no_new_suspension(managers, kind, monkeypatch):
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
     after_receipt = asyncio.Event()
@@ -440,11 +469,26 @@ async def test_recovery_with_rows_has_no_new_suspension(managers, kind):
         await manager.recover_durable_delivery_state(SID)
         assert not after_receipt.is_set()
 
+    # Master already awaits browser handover reconciliation for each live Turn.
+    # Observe the same loop step that returns from that real worker.
+    from storage.browser_handover_receipts import reconcile
+
+    reconciled = asyncio.Event()
+    to_thread = asyncio.to_thread
+
+    async def observe_worker(func, *args, **kwargs):
+        result = await to_thread(func, *args, **kwargs)
+        if func is reconcile:
+            reconciled.set()
+        return result
+
+    monkeypatch.setattr(asyncio, "to_thread", observe_worker)
     task = asyncio.create_task(recover())
-    await asyncio.sleep(0)
+    async with asyncio.timeout(2):
+        await reconciled.wait()
     if kind == "steer":
         # Base already awaits the off-loop steer receipt, but reaches the
-        # adapter in the first step and returns in the receipt's last step.
+        # adapter after reconciliation and returns in the receipt's last step.
         manager._steer.assert_awaited_once()
     else:
         assert task.done()

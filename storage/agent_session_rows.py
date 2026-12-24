@@ -247,6 +247,7 @@ def reserve_write_lock(conn: Connection) -> None:
     # caller for the busy timeout: the loop-writer census still counts it.
     loop_writers.mark_write_attempt(conn)
     conn.exec_driver_sql("BEGIN IMMEDIATE")
+    loop_writers.mark_writer_reserved(conn)
 
 
 def try_reserve_write_lock(conn: Connection) -> bool:
@@ -686,12 +687,15 @@ def create_agent_session_row(
         if agent_title is not None else (title or "").strip() or None
     )
     metadata_value.pop(SESSION_NAME, None)  # Never inherit this server-owned fact from create/fork input.
-    project_base = normalize_session_project_base(
-        resolved_workdir,
-        metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY),
-    ) or normalize_session_project_base(resolved_workdir, scope_workdir)
-    if project_base is not None:
-        metadata_value[SESSION_PROJECT_BASE_METADATA_KEY] = project_base
+    # A Workbench move can explicitly snapshot *no* parent rules. A fork
+    # inherits that absence, unlike a new chat with no snapshot at all.
+    if metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is not None:
+        project_base = normalize_session_project_base(
+            resolved_workdir,
+            metadata_value.get(SESSION_PROJECT_BASE_METADATA_KEY),
+        ) or normalize_session_project_base(resolved_workdir, scope_workdir)
+        if project_base is not None:
+            metadata_value[SESSION_PROJECT_BASE_METADATA_KEY] = project_base
 
     conn.execute(
         agent_sessions.insert().values(

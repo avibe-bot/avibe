@@ -3,7 +3,7 @@
 import asyncio
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -438,7 +438,8 @@ async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch,
     assert not await gate.recover_outage_head(observed)
     assert len(starts) == 1
     line.now = line.retry_at + timedelta(seconds=1)
-    assert await gate.recover_outage_head(observed)
+    with patch.object(deliveries, "turn_now_iso", return_value=(datetime.now(timezone.utc) + timedelta(minutes=6)).isoformat()):
+        assert await gate.recover_outage_head(observed)
     assert not await gate.recover_outage_head(observed)
     assert len(starts) == 2
     context, body = starts[-1]

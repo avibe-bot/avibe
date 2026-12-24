@@ -259,9 +259,9 @@ def _reconciliation_query(definition_id, device_id):
 
 def reconcile_successors(conn, now, *, definition_id=None, device_id=None):
     """Retire invalidated registrations after a committed Harness decision."""
-    from core.device_channel_release import SHIPS_BROWSER_ACCOUNT_CHANNEL
+    from storage.browser_handover_receipts import has_grant_storage
 
-    if not SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not has_grant_storage(conn):
         return
     for grant in conn.execute(_reconciliation_query(definition_id, device_id)).mappings().all():
         refs = _refs(conn, grant["id"])
@@ -293,10 +293,10 @@ def matches_accepted_successor(conn, grant, run_ids):
     return False
 
 
-def end_links(conn, registry_links, predicate, now):
+def end_links(conn, registry_links, predicate, now, *, reason="device_removed"):
     """Record definitive removal while the registry generation is still present."""
     retired = select(registry_links.c.epoch).where(predicate)
-    _end_matching(conn, grants.c.link_epoch.in_(retired), "device_removed", now)
+    _end_matching(conn, grants.c.link_epoch.in_(retired), reason, now)
 
 
 def settle_turn(conn, turn, *, terminal_at, now, restart_cut, cancelled):

@@ -664,11 +664,12 @@ fn prune_trees(
     Ok(())
 }
 
-fn remove_install_path(path: &Path) -> Result<(), PrivateRuntimeError> {
+/// Removes a file, directory, or symlink without following symlinks, ignoring NotFound.
+pub fn remove_path_no_follow(path: &Path) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(PrivateRuntimeError::Install(error)),
+        Err(error) => return Err(error),
     };
     let result = if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
         fs::remove_dir_all(path)
@@ -678,8 +679,12 @@ fn remove_install_path(path: &Path) -> Result<(), PrivateRuntimeError> {
     match result {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(PrivateRuntimeError::Install(error)),
+        Err(error) => Err(error),
     }
+}
+
+fn remove_install_path(path: &Path) -> Result<(), PrivateRuntimeError> {
+    remove_path_no_follow(path).map_err(PrivateRuntimeError::Install)
 }
 
 fn verify_archive(path: &Path, manifest: &RuntimeBundleManifest) -> Result<(), PrivateRuntimeError> {

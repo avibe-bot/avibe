@@ -49,7 +49,13 @@ from core.caller_context import (
     caller_resource_user_context,
     caller_resource_user_context_from_env,
 )
-from core.watch_protocol import DEFAULT_RETRY_EXIT_CODE, NO_EVENT_EXIT_CODE, NO_EVENT_MARKER
+from core.watch_protocol import (
+    DEFAULT_RETRY_EXIT_CODE,
+    DONE_EXIT_CODE,
+    DONE_MARKER,
+    NO_EVENT_EXIT_CODE,
+    NO_EVENT_MARKER,
+)
 from vibe import __version__
 from vibe.i18n import t as i18n_t
 from vibe.logging_config import RedactingFormatter, configure_library_logging
@@ -2455,12 +2461,13 @@ def _watch_add_examples_text() -> str:
     return _heredoc_ends_at_column_zero(dedent(
         f"""\
         Waiter exit codes:
-          0      one new event: start the follow-up Run
-          {DEFAULT_RETRY_EXIT_CODE}     still waiting (any --retry-exit-code): rerun after --retry-delay
-          {NO_EVENT_EXIT_CODE}     plus the stderr line '{NO_EVENT_MARKER}': quiet cycle, no Agent turn
-          other  failure (124 = timed out): a follow-up Run, then the Watch stops
-        A once Watch stops at its first event or quiet cycle; --forever re-arms after each.
-        Exit 0 only for a new event: rapid repeats pause the Watch. A bare {NO_EVENT_EXIT_CODE} is a failure.
+          0      new event: start follow-up Run
+          {DEFAULT_RETRY_EXIT_CODE}     waiting (--retry-exit-code): rerun after --retry-delay
+          {NO_EVENT_EXIT_CODE}     + stderr '{NO_EVENT_MARKER}': quiet cycle, no turn
+          {DONE_EXIT_CODE}     + stderr '{DONE_MARKER}': end --forever (stdout = last report)
+          other  failure (124 = timeout): once notifies, stops; --forever retries
+        Once ends on 0 or marked {NO_EVENT_EXIT_CODE}; --forever re-arms until marked {DONE_EXIT_CODE}.
+        Bare {NO_EVENT_EXIT_CODE}/{DONE_EXIT_CODE} fail; pipes can drop exit/marker. Rapid 0s pause.
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
@@ -4721,10 +4728,25 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
+        from core.bots import bot_handle_for_session_id
+        from core.inbox_events import publish_bots_changed
+        from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+
         engine = _open_session_engine(read_only=False)
         try:
+            handle = bot_handle_for_session_id(target)
+            changed = False
             with engine.begin() as conn:
+                if handle:
+                    reserve_write_lock(conn)
+                    if visible_bot_session_agent_id(conn, target):
+                        previous = conn.exec_driver_sql(
+                            "SELECT line FROM session_who_lines WHERE session_id=?", (target,)
+                        ).scalar()
+                        changed = previous != (line.strip() if line is not None else None)
                 set_line(conn, target, line, now)
+            if changed:
+                publish_bots_changed(handle)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
@@ -13272,6 +13294,14 @@ def cmd_start(
         }
         startup_deadline = None
         if desktop_receipt:
+            # Load the readiness-wait and receipt modules only on the desktop
+            # receipt path, before starting the budget clock, so cold imports
+            # neither overrun --desktop-ready-timeout nor starve a short
+            # override, while leaving ordinary `vibe start` untouched.
+            import asyncio  # noqa: F401
+            import httpx  # noqa: F401
+            import vibe.desktop_startup  # noqa: F401
+
             service_kwargs["initial_ready_timeout"] = 0
             startup_deadline = time.monotonic() + (
                 runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
@@ -16119,18 +16149,6 @@ def _print_restart_job(restart: dict) -> None:
         print("The running Avibe, which is in this Mac's desktop session, performs the restart.")
 
 
-def _schedule_delayed_restart(delay_seconds: float) -> int:
-    from vibe.restart_supervisor import schedule_restart
-
-    current_vibe_path = cache_running_vibe_path()
-    result = schedule_restart(delay_seconds=delay_seconds, vibe_path=current_vibe_path, trigger="cli")
-    print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}.")
-    _print_restart_job(result)
-    print("This command exits immediately; the restart supervisor will run in the background.")
-    print("Run `vibe status` to inspect the restart result and database migration progress.")
-    return 0
-
-
 def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool = False) -> bool:
     """Report running an install older than the last activated one.
 
@@ -16169,19 +16187,23 @@ def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool =
 def _cmd_restart_with_delay(delay_seconds: float) -> int:
     # Checked again by the restart job, which acts on whatever runs by then.
     from vibe import runtime
-    from vibe.restart_supervisor import schedule_restart
+    from vibe.restart_supervisor import desktop_restart_plan, schedule_restart
 
     if runtime.offline_maintenance_holds_service_lock():
         print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     if _desktop_provenance_refused("restart"):
         return 3
-    if delay_seconds > 0:
-        return _schedule_delayed_restart(delay_seconds)
+    launcher, refusal = desktop_restart_plan(cache_running_vibe_path())
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 3
 
-    result = schedule_restart(delay_seconds=0.0, vibe_path=cache_running_vibe_path(), trigger="cli")
-    print("Restart scheduled.")
+    result = schedule_restart(delay_seconds=delay_seconds, vibe_path=launcher, trigger="cli")
+    print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}." if delay_seconds else "Restart scheduled.")
     _print_restart_job(result)
+    if delay_seconds:
+        print("This command exits immediately; the restart supervisor will run in the background.")
     print("Run `vibe status` to inspect the restart result and database migration progress.")
     return 0
 
@@ -16197,7 +16219,7 @@ def _add_message_args(group, description: str) -> None:
     )
 
 
-def build_parser():
+def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
@@ -16206,7 +16228,7 @@ def build_parser():
     from vibe.topic_cli import add_topic_parser
 
     add_topic_parser(subparsers)
-    add_device_parser(subparsers)
+    add_device_parser(subparsers, account_browser=account_browser)
     add_mail_parser(subparsers)
     add_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -17140,7 +17162,7 @@ def build_parser():
         description=(
             "Inspect Model Hub, or generate and edit images through it. 'list' shows the models you can use; "
             "'sources', 'routes', 'tools', 'quota', 'usage' and 'status' show where they come from, how "
-            "requests are routed, hosted tool settings, subscription quota, token usage and engine status, "
+            "requests are routed, hosted tool settings, subscription quota and balances, token usage and engine status, "
             "and change nothing (use the Web UI to change settings). 'image' creates or edits images with an "
             "image model from 'vibe models list --type image' and saves them to disk."
         ),
@@ -17229,10 +17251,11 @@ def build_parser():
     tools = models_read_parser("tools", "Show hosted tool (web_search, x_search, web_fetch, image_generate) settings and status")
     tools.add_argument("--tool", choices=MODEL_HUB_TOOL_NAMES, help="Only this tool")
 
-    quota = models_read_parser("quota", "Show subscription quota windows")
-    quota.add_argument("--source", metavar="ID", help="Only print this source (does not limit --refresh)")
+    quota = models_read_parser("quota", "Show subscription quota windows and the balances of API-key sources")
+    quota.add_argument("--source", metavar="ID", help="Only print this source and the account it spends (does not limit --refresh)")
     quota.add_argument(
-        "--refresh", action="store_true", help="Fetch fresh quota from all subscriptions instead of the cached reading",
+        "--refresh", action="store_true",
+        help="Fetch fresh quota from all subscriptions instead of the cached reading (balances keep their own schedule)",
     )
 
     usage = models_read_parser("usage", "Show token usage and API-equivalent USD cost")
@@ -19413,7 +19436,13 @@ def main():
             sys.exit(0)
         voice_device = where == "voice"
     if not (argv and (argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover") or voice_device)):
-        parser = build_parser()
+        account_browser = False
+        if argv[:2] == ["device", "tab"]:
+            from core.device_channel_release import configured_browser_account_channel
+
+            account_browser = configured_browser_account_channel()
+        # Ordinary invocations keep the static parser and its call contract.
+        parser = build_parser(account_browser=True) if account_browser else build_parser()
         args = parser.parse_args()
         if args.command == "version":
             sys.exit(cmd_version(args))

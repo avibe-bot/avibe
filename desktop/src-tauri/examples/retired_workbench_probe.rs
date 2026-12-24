@@ -338,11 +338,32 @@ fn stream_open(seen: &Shared, name: &str) -> bool {
     seen.streams_open.get(name).map_or(0, Vec::len) > seen.streams_closed.get(name).copied().unwrap_or(0)
 }
 
-/// Retires a view through the shell's own helper; returns when it returned.
+/// Retires a disposable view through the shell's own helper; returns when it returned.
 fn retire(app: &AppHandle, view: &Webview) -> f64 {
-    avibe_desktop_lib::instance_store::retire(view).unwrap();
+    let label = view.label().to_owned();
+    let started = Instant::now();
+    let result = avibe_desktop_lib::instance_store::retire(view);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    println!("{label}: instance_store::retire finished in {elapsed_ms:.1} ms ({result:?})");
+    result.unwrap_or_else(|error| panic!("{label}: instance_store::retire failed after {elapsed_ms:.1} ms: {error}"));
     let returned = now();
-    assert!(app.get_webview(view.label()).is_none());
+    assert!(app.get_webview(&label).is_none());
+    returned
+}
+
+/// Destroys a persistent view through the shell's own helper (matching
+/// `instance_client.rs` and `app_windows.rs`); returns when it returned.
+fn destroy(app: &AppHandle, view: &Webview) -> f64 {
+    let label = view.label().to_owned();
+    let started = Instant::now();
+    let result = avibe_desktop_lib::instance_store::destroy_completed(view);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    println!("{label}: instance_store::destroy_completed finished in {elapsed_ms:.1} ms ({result:?})");
+    result.unwrap_or_else(|error| {
+        panic!("{label}: instance_store::destroy_completed failed after {elapsed_ms:.1} ms: {error}")
+    });
+    let returned = now();
+    assert!(app.get_webview(&label).is_none());
     returned
 }
 
@@ -645,10 +666,9 @@ fn main() {
                 // A disposable store is retired the way sign-out, an
                 // instance switch and a rebind retire it.
                 let disposable_returned = retire(&handle, &disposable);
-                // A persistent store goes through the same destruction
-                // (`destroy_completed`, which `retire` ends with and which the
-                // local Runtime and the account view use directly).
-                let persistent_returned = retire(&handle, &persistent);
+                // A persistent store goes through `destroy_completed` directly,
+                // as the local Runtime and the account view do in shipped code.
+                let persistent_returned = destroy(&handle, &persistent);
                 assert_stopped(&handle, "disposable", &seen, disposable_returned);
                 println!("item 2: instance_store::retire freed the WKWebView and stopped the page, its iframe and its event stream");
                 assert_stopped(&handle, "persistent", &seen, persistent_returned);

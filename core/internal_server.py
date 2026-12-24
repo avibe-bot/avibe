@@ -235,10 +235,21 @@ def create_app(
         controller.session_turns = manager
     manager.bind_context(_build_session_context)
     from core import device_channel_release
-    if device_channel_release.browser_channel_enabled():
+    from storage.browser_channel_lifecycle import ControllerLifetime
+
+    browser_generation = getattr(controller, "browser_controller", None)
+    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        browser_generation = True
+    elif not isinstance(browser_generation, ControllerLifetime):
+        browser_generation = None
+    browser_loaded = (
+        device_channel_release.decision_id(browser_generation) if browser_generation else
+        (False if device_channel_release.browser_account_loaded_generation() is False else None)
+    )
+    if browser_generation or device_channel_release.SHIPS_BROWSER_CONNECTION:
         from core.browser_channel_ipc import register_browser_channel_ipc
 
-        register_browser_channel_ipc(app, manager, _bounded_json_object)
+        register_browser_channel_ipc(app, manager, _bounded_json_object, generation=browser_generation or False)
 
     from core.computer_script_sessions import (
         ComputerScriptSessionError,
@@ -986,6 +997,17 @@ def create_app(
         from vibe.macos_session_diagnostics import current_macos_session_state
 
         payload = {"ok": True, "service": "vibe-remote-internal", "version": 1}
+        if device_channel_release.SHIPS_V1:
+            payload["browser_account_loaded_generation"] = browser_loaded
+            if (number := device_channel_release.controller_number(browser_generation)) is not None:
+                payload["browser_account_controller_generation"] = number
+                payload["browser_account_controller_id"] = device_channel_release.controller_incarnation(browser_generation)
+            browser_active = await asyncio.to_thread(
+                device_channel_release.browser_account_channel_state,
+                generation=browser_generation if browser_generation else browser_loaded,
+            )
+            if browser_active is not None:
+                payload["browser_account_channel_active"] = browser_active
         from config.credential_fields import PlatformCredentialHealth
         health = getattr(getattr(controller, "config", None), "system_credentials", None)
         if isinstance(health, PlatformCredentialHealth):
@@ -2373,6 +2395,7 @@ def create_app(
         """
         from core.inbox_events import (
             BOTS_CHANGED_EVENT,
+            MAILBOXES_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2388,6 +2411,7 @@ def create_app(
         data = payload.get("data")
         if event_type not in {
             BOTS_CHANGED_EVENT,
+            MAILBOXES_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2398,6 +2422,13 @@ def create_app(
         if not isinstance(data, dict):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_event_data"})
         bus.publish(event_type, data)
+        return {"ok": True}
+
+    @app.post("/internal/mail/wake")
+    async def _wake_mail_exchange() -> Any:
+        lane = getattr(controller, "mail_exchange", None)
+        if lane is not None:
+            lane.wake()
         return {"ok": True}
 
     @app.post("/internal/vault/request-created")

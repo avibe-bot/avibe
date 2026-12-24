@@ -15,6 +15,14 @@ from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # no
 from vibe.i18n import get_translator
 
 _T = get_translator("en")
+_STOP_FAILED_COPY = {
+    "en": "Couldn't confirm that it stopped; it may still be working. Send /new to start a new conversation.",
+    "zh": "没能确认它已停下，可能还在做。发 /new 可以重新开始一段对话。",
+}
+_STOP_FAILED_SHORT_COPY = {
+    "en": "Couldn't confirm that it stopped; it may still be working.",
+    "zh": "没能确认它已停下，可能还在做。",
+}
 
 
 def _slash_context(*, session_id: str | None = "ses_1") -> MessageContext:
@@ -185,7 +193,7 @@ async def test_slash_stop_falls_back_on_recoverable_cancel_failure(
 
     ok = await handler.handle_im_stop(ctx)
 
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     fallback.assert_awaited_once_with(ctx, "")
     assert "suppress_stop_no_active_notice" not in ctx.platform_specific
     if fallback_outcome == "succeeds":
@@ -195,7 +203,7 @@ async def test_slash_stop_falls_back_on_recoverable_cancel_failure(
         assert ok is False
         assert send.await_count == 1
         sent = send.await_args.args[1]
-        assert "Error sending stop command:" in sent
+        assert sent == _STOP_FAILED_SHORT_COPY["en"]
         assert "No active session" not in sent
         assert "private fault" not in sent
         assert "private fallback fault" not in sent
@@ -226,11 +234,11 @@ async def test_slash_stop_never_falls_back_on_unretired_wait_or_accepted_interru
     ok = await handler.handle_im_stop(ctx)
 
     assert ok is False
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     fallback.assert_not_awaited()
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert "No active session" not in sent
     assert "{error}" not in sent
 
@@ -246,7 +254,7 @@ async def test_slash_stop_accepted_interrupt_with_ok_uses_normal_ok_path():
     ok = await handler.handle_im_stop(ctx)
 
     assert ok is True
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     fallback.assert_not_awaited()
     assert send.await_count == 0
 
@@ -290,7 +298,7 @@ async def test_slash_stop_real_handle_stop_sends_at_most_one_answer(adapter_mode
         assert ok is False
         assert send.await_count == 1
         sent = send.await_args.args[1]
-        assert "Error sending stop command:" in sent
+        assert sent == _STOP_FAILED_SHORT_COPY["en"]
         assert "No active session" not in sent
         assert "private fault" not in sent
 
@@ -306,7 +314,7 @@ async def test_slash_stop_not_in_flight_keeps_ordinary_no_active_answer():
     ok = await handler.handle_im_stop(ctx)
 
     assert ok is False
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     agent_stop.assert_awaited_once()
     assert send.await_count == 1
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
@@ -347,7 +355,8 @@ async def test_slash_stop_unrecognised_room_real_handle_stop_reports_adapter_err
     assert ok is False
     gate.cancel.assert_not_awaited()
     assert send.await_count == 1
-    assert "Error sending stop command:" in send.await_args.args[1]
+    assert send.await_args.args[1] == _STOP_FAILED_SHORT_COPY["en"]
+    assert "adapter error" not in send.await_args.args[1]
 
 
 @pytest.mark.parametrize("where", ["gate", "fallback"])
@@ -393,11 +402,12 @@ async def test_inline_stop_maps_stop_failed_to_error_not_no_active(result):
 
     ok = await handler._handle_inline_stop(ctx)
 
-    assert ok is False
-    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    # An answered inline stop failure consumes the message so "stop" does not fall through as Agent input.
+    assert ok is True
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert _T("command.stop.noActiveSession") not in sent
     assert "{error}" not in sent
 
@@ -409,7 +419,7 @@ async def test_inline_stop_not_in_flight_keeps_no_active_session():
     ok = await handler._handle_inline_stop(ctx)
 
     assert ok is False
-    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 1
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
 
@@ -429,21 +439,21 @@ async def test_inline_stop_ok_sends_nothing(result):
     ok = await handler._handle_inline_stop(ctx)
 
     assert ok is True
-    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 0
 
 
-async def test_inline_stop_exception_reports_stop_failed_and_returns_false():
+async def test_inline_stop_exception_reports_stop_failed_and_consumes_message():
     handler, cancel, send = _inline_handler(cancel_side_effect=RuntimeError("private boom"))
     ctx = _inline_context()
 
     ok = await handler._handle_inline_stop(ctx)
 
-    assert ok is False
-    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    assert ok is True
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert _T("command.stop.noActiveSession") not in sent
     assert "private boom" not in sent
     assert "{error}" not in sent
@@ -491,7 +501,7 @@ async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
 
     ok = await handler.handle_im_stop(ctx)
 
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     if cancel_case == "ok_turn":
         assert ok is True
         fallback.assert_not_awaited()
@@ -510,7 +520,7 @@ async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
         fallback.assert_not_awaited()
         assert send.await_count == 1
         sent = send.await_args.args[1]
-        assert "Error sending stop command:" in sent
+        assert sent == _STOP_FAILED_SHORT_COPY["en"]
         assert "No active session" not in sent
         assert "private lookup fault" not in sent
 
@@ -541,13 +551,13 @@ async def test_slash_stop_unretired_wait_risk_never_hides_behind_fallback_succes
 
     ok = await handler.handle_im_stop(ctx)
 
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     fallback.assert_awaited_once_with(ctx, "")
     assert "suppress_stop_no_active_notice" not in ctx.platform_specific
     assert ok is False
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert "No active session" not in sent
     assert "private lookup fault" not in sent
     assert "private cancel fault" not in sent
@@ -612,10 +622,10 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
             "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'retirement fault'); END"
         )
     ok = await handler._handle_inline_stop(ctx)
-    assert ok is False
+    assert ok is True
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert _T("command.stop.noActiveSession") not in sent
     assert "retirement fault" not in sent
     with engine.begin() as conn:
@@ -657,7 +667,7 @@ async def test_slash_stop_wait_only_sends_localized_confirmation_once(lang, expe
     ok = await handler.handle_im_stop(ctx)
 
     assert ok is True
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     fallback.assert_not_awaited()
     handler._get_channel_context.assert_called_once_with(ctx)
     send.assert_awaited_once_with(channel_ctx, expected)
@@ -685,7 +695,7 @@ async def test_slash_stop_active_turn_ok_sends_no_wait_line(result):
     ok = await handler.handle_im_stop(ctx)
 
     assert ok is True
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     fallback.assert_not_awaited()
     assert send.await_count == 0
 
@@ -704,7 +714,7 @@ async def test_slash_stop_wait_only_respects_suppress_notice_flag():
     ok = await handler.handle_im_stop(ctx)
 
     assert ok is True
-    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     fallback.assert_not_awaited()
     assert send.await_count == 0
 
@@ -807,7 +817,7 @@ async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_li
     assert await handler.handle_im_stop(ctx) is False
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert "Stopped. It will not continue when the quota returns." not in sent
     with engine.connect() as conn:
         assert quota.pending(conn, SID) is not None
@@ -895,7 +905,7 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
     assert "suppress_stop_no_active_notice" not in ctx.platform_specific
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert _T("command.stop.noActiveSession") not in sent
     assert "Stopped. It will not continue when the quota returns." not in sent
     assert "private room lookup fault" not in sent
@@ -974,7 +984,7 @@ async def test_slash_stop_real_sqlite_empty_lookup_unchanged(
     else:
         assert send.await_count == 1
         assert _T("command.stop.noActiveSession") in send.await_args.args[1]
-        assert "Error sending stop command:" not in send.await_args.args[1]
+        assert _STOP_FAILED_COPY["en"] not in send.await_args.args[1]
 
 
 @pytest.mark.parametrize("fallback_mode", ["succeeds", "returns_false", "raises_adapter"])
@@ -1003,7 +1013,7 @@ async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_err
     assert "suppress_stop_no_active_notice" not in ctx.platform_specific
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command:" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
     assert _T("command.stop.noActiveSession") not in sent
     assert "private anchor fault" not in sent
     assert "private adapter fault" not in sent
@@ -1061,7 +1071,7 @@ async def test_inline_stop_wait_only_sends_localized_confirmation_once(lang, exp
     ok = await handler._handle_inline_stop(ctx)
 
     assert ok is True
-    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     send.assert_awaited_once_with(ctx, expected)
 
 
@@ -1082,7 +1092,7 @@ async def test_inline_stop_active_turn_or_accepted_interrupt_sends_no_wait_line(
     ok = await handler._handle_inline_stop(ctx)
 
     assert ok is True
-    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 0
 
 
@@ -1096,7 +1106,7 @@ async def test_inline_stop_wait_only_send_failure_still_returns_true_without_sto
     ok = await handler._handle_inline_stop(ctx)
 
     assert ok is True
-    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
     assert send.await_count == 1
 
 
@@ -1794,7 +1804,8 @@ async def test_slash_stop_failure_line_never_leaks_not_active_when_wait_may_exis
     assert ok is False
     assert send.await_count == 1
     sent = send.await_args.args[1]
-    assert "Error sending stop command: stop_failed" in sent
+    assert sent == _STOP_FAILED_SHORT_COPY["en"]
+    assert "stop_failed" not in sent
     assert "not_active" not in sent
 
 
@@ -1987,3 +1998,455 @@ async def test_slash_stop_preserves_computed_anchor_with_pinned_workdir(
     assert request.working_path == str(pinned_dir)
     assert request.composite_session_id == f"telegram_-1001:{pinned_dir}"
     assert _db_session_snapshot(engine) == before_snapshot
+
+
+def _room_context(platform: str, *, session_id: str | None = "ses_1", command: str | None = "/stop") -> MessageContext:
+    payload: dict[str, object] = {}
+    if command is not None:
+        payload["command"] = command
+    if session_id is not None:
+        payload["agent_session_id"] = session_id
+    return MessageContext(
+        user_id="U1",
+        channel_id="C1",
+        thread_id="T1",
+        platform=platform,
+        message_id="m_stop_1",
+        platform_specific=payload,
+    )
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("platform", ["slack", "telegram"])
+@pytest.mark.parametrize("backend", ["claude", "codex", None])
+@pytest.mark.parametrize(
+    "place",
+    [
+        "slash_direct_failure",
+        "slash_fallback_failure",
+        "handle_stop_exception",
+        "slash_joined_interrupt",
+        "inline_cancel_failure",
+        "inline_exception",
+        "inline_joined_interrupt",
+    ],
+)
+async def test_failed_and_joined_room_stop_sends_one_localized_sentence_and_logs_cause(
+    lang, platform, backend, place, caplog
+):
+    translator = get_translator(lang)
+    ctx = _room_context(platform)
+    caplog.set_level("WARNING")
+    backend_field = {"backend": backend} if backend is not None else {}
+
+    if place == "slash_direct_failure":
+        handler, _, send = _slash_handler(
+            cancel_result={
+                "ok": False,
+                "code": "stop_failed",
+                "reason": "quota_wait_not_canceled",
+                **backend_field,
+            },
+        )
+        # Room's current setting is the opposite backend, proving the stopped work's backend wins.
+        handler.controller.resolve_agent_for_context = lambda _c: "claude" if backend == "codex" else "codex"
+        handler._t = lambda key, **kw: translator(key, **kw)
+        assert await handler.handle_im_stop(ctx) is False
+        expected_log = "quota_wait_not_canceled"
+        expected_copy = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+    elif place == "slash_fallback_failure":
+        async def claude_not_active(_agent, req):
+            req.stop_failure_reason = "not_active"
+            return False
+
+        handler, _, send = _slash_handler(
+            cancel_result={"ok": False, "code": "stop_unknown", "reason": "stop_unknown", **backend_field},
+            agent_stop=AsyncMock(side_effect=claude_not_active),
+        )
+        handler.controller.resolve_agent_for_context = lambda _c: "claude" if backend == "codex" else "codex"
+        handler._t = lambda key, **kw: translator(key, **kw)
+        assert await handler.handle_im_stop(ctx) is False
+        expected_log = "not_active"
+        expected_copy = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+    elif place == "handle_stop_exception":
+        if backend is not None:
+            ctx.platform_specific["agent_session_target"] = {"agent_backend": backend}
+        handler, _, send = _slash_handler(
+            agent_stop=AsyncMock(side_effect=RuntimeError("SELECT secret_sql FROM turns")),
+        )
+        handler.controller.resolve_agent_for_context = lambda _c: "claude"
+        handler._t = lambda key, **kw: translator(key, **kw)
+        assert await handler.handle_stop(ctx) is False
+        expected_log = "SELECT secret_sql FROM turns"
+        expected_copy = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+    elif place == "slash_joined_interrupt":
+        handler, _, send = _slash_handler(
+            cancel_result={
+                "ok": True,
+                "status": "cancel_requested",
+                "joined_existing_interrupt": True,
+                **backend_field,
+            },
+        )
+        handler.controller.resolve_agent_for_context = lambda _c: "claude" if backend == "codex" else "codex"
+        handler._t = lambda key, **kw: translator(key, **kw)
+        assert await handler.handle_im_stop(ctx) is True
+        expected_log = "joined an unconfirmed interrupt"
+        expected_copy = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+    elif place == "inline_cancel_failure":
+        handler, _, send = _inline_handler(
+            cancel_result={
+                "ok": False,
+                "code": "stop_failed",
+                "reason": "refused_by_backend",
+                **backend_field,
+            },
+        )
+        handler.controller.resolve_agent_for_context = lambda _c: "claude" if backend == "codex" else "codex"
+        handler._t = lambda key, **kw: translator(key, **kw)
+        assert await handler._handle_inline_stop(ctx) is True
+        expected_log = "refused_by_backend"
+        expected_copy = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+    elif place == "inline_exception":
+        handler, _, send = _inline_handler(
+            cancel_side_effect=RuntimeError("SQLITE_BUSY_INTERNAL"),
+        )
+        handler.controller.resolve_agent_for_context = lambda _c: "claude"
+        handler._t = lambda key, **kw: translator(key, **kw)
+        assert await handler._handle_inline_stop(ctx) is True
+        expected_log = "SQLITE_BUSY_INTERNAL"
+        expected_copy = _STOP_FAILED_SHORT_COPY[lang]
+    else:
+        handler, _, send = _inline_handler(
+            cancel_result={
+                "ok": True,
+                "status": "cancel_requested",
+                "joined_existing_interrupt": True,
+                **backend_field,
+            },
+        )
+        handler.controller.resolve_agent_for_context = lambda _c: "claude" if backend == "codex" else "codex"
+        handler._t = lambda key, **kw: translator(key, **kw)
+        assert await handler._handle_inline_stop(ctx) is True
+        expected_log = "joined an unconfirmed interrupt"
+        expected_copy = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+
+    assert send.await_count == 1
+    sent = send.await_args.args[1]
+    assert sent == expected_copy
+    assert "❌" not in sent
+    if expected_copy == _STOP_FAILED_SHORT_COPY[lang]:
+        assert "/new" not in sent
+    for leak in (
+        "stop_failed",
+        "stop_unknown",
+        "not_active",
+        "quota_wait_not_canceled",
+        "refused_by_backend",
+        "SELECT secret_sql",
+        "SQLITE_BUSY_INTERNAL",
+    ):
+        assert leak not in sent
+    assert expected_log in caplog.text
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("platform", ["slack", "telegram"])
+@pytest.mark.parametrize("text", ["stop", "/stop"])
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+@pytest.mark.parametrize(
+    "mode",
+    ["stop_failed", "stop_unknown", "joined_existing_interrupt", "cancel_raises"],
+)
+async def test_incoming_inline_stop_message_after_failure_sends_one_answer_and_no_agent_input(
+    lang, platform, text, backend, mode, monkeypatch
+):
+    translator = get_translator(lang)
+    if mode == "cancel_raises":
+        cancel = AsyncMock(side_effect=RuntimeError("transport fault"))
+        expected = _STOP_FAILED_SHORT_COPY[lang]
+    elif mode == "joined_existing_interrupt":
+        cancel = AsyncMock(
+            return_value={
+                "ok": True,
+                "status": "cancel_requested",
+                "joined_existing_interrupt": True,
+                "backend": backend,
+            }
+        )
+        expected = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+    else:
+        cancel = AsyncMock(return_value={"ok": False, "code": mode, "reason": mode, "backend": backend})
+        expected = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+
+    deliver = AsyncMock()
+    manager = SimpleNamespace(cancel=cancel, deliver=deliver)
+    agent_handle_message = AsyncMock()
+    send = AsyncMock()
+
+    controller = SimpleNamespace(
+        config=SimpleNamespace(platform=platform, language=lang),
+        session_turns=manager,
+        # Room's current setting intentionally opposite to the stopped Turn's backend.
+        resolve_agent_for_context=lambda _ctx: "claude" if backend == "codex" else "codex",
+        agent_service=SimpleNamespace(
+            handle_stop=AsyncMock(return_value=False),
+            handle_message=agent_handle_message,
+        ),
+        agent_auth_service=SimpleNamespace(),
+        im_client=SimpleNamespace(send_message=send, formatter=None),
+        settings_manager=SimpleNamespace(),
+    )
+    handler = MessageHandler.__new__(MessageHandler)
+    handler.controller = controller
+    handler.config = controller.config
+    handler.im_client = controller.im_client
+    handler.settings_manager = controller.settings_manager
+    handler.sessions = SimpleNamespace(
+        get_agent_session_row_id=Mock(return_value=None),
+        is_message_already_processed=Mock(return_value=False),
+    )
+    handler.session_handler = SimpleNamespace(
+        get_base_session_id=lambda _ctx: f"{platform}_T1",
+        get_session_info=lambda _ctx, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
+    )
+    handler._get_session_key = Mock(return_value=f"{platform}::C1")
+    handler._t = lambda key, **kw: translator(key, **kw)
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+    handler._claim_native_human_event = Mock(return_value=True)
+    handler._is_duplicate_human_delivery = Mock(return_value=False)
+    handler._prepare_turn_context = AsyncMock(side_effect=AssertionError("must not prepare a new turn"))
+
+    import core.handlers.message_handler as mh_mod
+
+    monkeypatch.setattr(mh_mod, "bound_bot_handle", lambda _ctx, _sm: None)
+
+    ctx = _room_context(platform, command=None)
+    result = await handler._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN)
+
+    assert result is None
+    cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
+    assert send.await_count == 1
+    assert send.await_args.args[1] == expected
+    deliver.assert_not_awaited()
+    agent_handle_message.assert_not_awaited()
+    handler._prepare_turn_context.assert_not_awaited()
+
+
+async def _activate_with_backend(gate, engine, backend: str) -> str:
+    from storage.models import session_turns
+    from tests.test_session_delivery_fsm import _activate
+
+    tid, _ = await _activate(gate)
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == tid).values(backend=backend))
+    return tid
+
+
+def _build_real_room_stop_press(gate, lang: str, platform: str, entry: str, monkeypatch):
+    send = AsyncMock()
+    translator = get_translator(lang)
+    gate.controller.session_turns = gate
+    gate.controller.config = SimpleNamespace(platform=platform, language=lang)
+    # Current room setting intentionally disagrees with any codex/claude test Turn.
+    gate.controller.resolve_agent_for_context = lambda _c: "claude"
+    if entry == "slash":
+        handler = CommandHandlers.__new__(CommandHandlers)
+        handler.controller = gate.controller
+        handler.config = gate.controller.config
+        handler._skip_bot_room = AsyncMock(return_value=False)
+        handler._get_session_key = Mock(return_value=f"{platform}::C1")
+        handler._get_channel_context = lambda c: c
+        handler._t = lambda key, **kw: translator(key, **kw)
+        handler._get_im_client = lambda _c: SimpleNamespace(send_message=send)
+
+        async def press(mid: str) -> None:
+            ctx = _room_context(platform, session_id="ses_fsm")
+            ctx.message_id = mid
+            await handler.handle_im_stop(ctx)
+    else:
+        import core.handlers.message_handler as mh_mod
+
+        monkeypatch.setattr(mh_mod, "bound_bot_handle", lambda _ctx, _sm: None)
+        handler = MessageHandler.__new__(MessageHandler)
+        handler.controller = gate.controller
+        handler.config = gate.controller.config
+        handler.im_client = SimpleNamespace(send_message=send, formatter=None)
+        handler.settings_manager = SimpleNamespace()
+        handler.sessions = SimpleNamespace(
+            get_agent_session_row_id=Mock(return_value=None),
+            is_message_already_processed=Mock(return_value=False),
+        )
+        handler.session_handler = SimpleNamespace(
+            get_base_session_id=lambda _c: f"{platform}_T1",
+            get_session_info=lambda _c, **_kw: (f"{platform}_T1", "/tmp", f"{platform}_T1:/tmp"),
+        )
+        handler._get_session_key = Mock(return_value=f"{platform}::C1")
+        handler._t = lambda key, **kw: translator(key, **kw)
+        handler._get_im_client = lambda _c: SimpleNamespace(send_message=send)
+        handler._claim_native_human_event = Mock(return_value=True)
+        handler._is_duplicate_human_delivery = Mock(return_value=False)
+        handler._prepare_turn_context = AsyncMock(side_effect=AssertionError("must not dispatch stop as input"))
+        gate.controller.agent_auth_service = SimpleNamespace()
+
+        async def press(mid: str) -> None:
+            ctx = _room_context(platform, session_id="ses_fsm", command=None)
+            ctx.message_id = mid
+            assert await handler._handle_turn(ctx, "stop", source=MessageHandler.TURN_SOURCE_HUMAN) is None
+    return press, send
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("platform", ["slack", "telegram"])
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_joined_room_stops_stay_silent_when_first_interrupt_accepts_late(
+    managers, lang, platform, entry, monkeypatch
+):
+    gate, _, engine, _, _ = managers
+    await _activate_with_backend(gate, engine, "claude")
+    entered, release, both_joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_deliver = gate.deliver
+    joins = 0
+
+    async def late_accept(_ctx):
+        entered.set()
+        await release.wait()
+        return True
+
+    async def observe(*args, **kwargs):
+        nonlocal joins
+        result = await original_deliver(*args, **kwargs)
+        if result.reason == "joined_unconfirmed_interrupt":
+            joins += 1
+            if joins == 2:
+                both_joined.set()
+        return result
+
+    signal = gate.controller.command_handler.handle_stop = AsyncMock(side_effect=late_accept)
+    gate.deliver = observe
+    press, send = _build_real_room_stop_press(gate, lang, platform, entry, monkeypatch)
+
+    first = asyncio.create_task(press("m_first"))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        followers = asyncio.gather(press("m_second"), press("m_third"))
+        await asyncio.wait_for(both_joined.wait(), 3)
+        assert not followers.done()
+        release.set()
+        await asyncio.wait_for(followers, 2)
+    finally:
+        release.set()
+        await first
+
+    assert send.await_count == 0
+    signal.assert_awaited_once()
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("platform", ["slack", "telegram"])
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+@pytest.mark.parametrize("outcome", ["timeout", "fault"])
+async def test_joined_room_stops_answer_once_per_press_on_hang_or_wait_fault_with_backend_copy(
+    managers, lang, platform, entry, backend, outcome, monkeypatch
+):
+    from sqlalchemy import event
+
+    gate, _, engine, _, _ = managers
+    await _activate_with_backend(gate, engine, backend)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hanging_interrupt(_ctx):
+        entered.set()
+        await release.wait()
+        return True
+
+    def fail_wait_read(conn, cursor, sql, *args):
+        if sql.startswith("SELECT session_turns.control_state, session_turns.control_receipt_outcome"):
+            raise RuntimeError("wait lookup fault")
+
+    if outcome == "timeout":
+        monkeypatch.setattr("core.session_turns._ROOM_STOP_JOIN_WAIT_SECONDS", 0.08)
+    else:
+        event.listen(engine, "before_cursor_execute", fail_wait_read)
+
+    signal = gate.controller.command_handler.handle_stop = AsyncMock(side_effect=hanging_interrupt)
+    press, send = _build_real_room_stop_press(gate, lang, platform, entry, monkeypatch)
+    # Flip room's current setting away from the stopped Turn's backend to prove the Turn's backend decides.
+    gate.controller.resolve_agent_for_context = lambda _c: "claude" if backend == "codex" else "codex"
+    expected = _STOP_FAILED_COPY[lang] if backend == "claude" else _STOP_FAILED_SHORT_COPY[lang]
+
+    first = asyncio.create_task(press("m_first"))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await press("m_second")
+        assert send.await_count == 1
+        assert send.await_args.args[1] == expected
+
+        await press("m_third")
+        assert send.await_count == 2
+        assert send.await_args.args[1] == expected
+    finally:
+        release.set()
+        if outcome == "fault":
+            event.remove(engine, "before_cursor_execute", fail_wait_read)
+        await first
+
+    # Once the first Stop accepted, a later press stays silent; only one interrupt was signaled.
+    assert send.await_count == 2
+    await press("m_after_accepted")
+    assert send.await_count == 2
+    signal.assert_awaited_once()
+
+
+@pytest.mark.parametrize("platform", ["slack", "telegram"])
+@pytest.mark.parametrize("entry", ["slash", "inline_stop", "inline_slash_stop"])
+async def test_bot_bound_room_ignores_stop_without_failure_sentence(platform, entry, monkeypatch):
+    import core.handlers.base as base_mod
+    import core.handlers.message_handler as mh_mod
+
+    monkeypatch.setattr(base_mod, "bound_bot_handle", lambda _ctx, _sm: "main")
+    monkeypatch.setattr(mh_mod, "bound_bot_handle", lambda _ctx, _sm: "main")
+
+    send = AsyncMock()
+    cancel = AsyncMock(return_value={"ok": False, "code": "stop_failed"})
+    deliver = AsyncMock()
+    deliver_bot = AsyncMock()
+    agent_stop = AsyncMock(return_value=False)
+    controller = SimpleNamespace(
+        config=SimpleNamespace(platform=platform, language="zh"),
+        im_client=SimpleNamespace(send_message=send, formatter=None),
+        settings_manager=SimpleNamespace(),
+        session_turns=SimpleNamespace(cancel=cancel, deliver=deliver),
+        agent_service=SimpleNamespace(handle_stop=agent_stop),
+        agent_auth_service=SimpleNamespace(),
+    )
+
+    if entry == "slash":
+        cmd = CommandHandlers.__new__(CommandHandlers)
+        cmd.controller = controller
+        cmd.config = controller.config
+        cmd.im_client = controller.im_client
+        cmd.settings_manager = controller.settings_manager
+        ctx = _room_context(platform, session_id="ses_bot")
+        assert await cmd.handle_im_stop(ctx) is None
+    else:
+        mh = MessageHandler.__new__(MessageHandler)
+        mh.controller = controller
+        mh.config = controller.config
+        mh.im_client = controller.im_client
+        mh.settings_manager = controller.settings_manager
+        mh.sessions = SimpleNamespace(is_message_already_processed=Mock(return_value=False))
+        mh._deliver_bot_input = deliver_bot
+        mh._is_duplicate_human_delivery = Mock(return_value=False)
+        mh._prepare_turn_context = AsyncMock(side_effect=AssertionError("must not dispatch"))
+        ctx = _room_context(platform, session_id="ses_bot", command=None)
+        text = "stop" if entry == "inline_stop" else "/stop"
+        assert await mh._handle_turn(ctx, text, source=MessageHandler.TURN_SOURCE_HUMAN) is None
+
+    send.assert_not_awaited()
+    cancel.assert_not_awaited()
+    agent_stop.assert_not_awaited()
+    deliver.assert_not_awaited()
+    deliver_bot.assert_not_awaited()
+

@@ -144,6 +144,21 @@ public static class LiveUpdateWindow {
             (flags & (requireUnchecked ? 11u : 3u)) == 0 &&
             PostMessage(window, 0x111, new IntPtr(id), IntPtr.Zero);
     }
+    public static bool IsWorkbenchMenuReady(IntPtr window, int pid) {
+        if (!HasVisibleWindow(window, pid)) return false;
+        IntPtr menu = GetMenu(window);
+        for (int i = 0; i < GetMenuItemCount(menu); i++) {
+            if (MenuLabel(menu, i) != "File") continue;
+            IntPtr file = GetSubMenu(menu, i);
+            if (file == IntPtr.Zero) continue;
+            for (int j = 0; j < GetMenuItemCount(file); j++) {
+                if (MenuLabel(file, j) != "Settings…") continue;
+                uint flags = GetMenuState(file, (uint)j, 0x400);
+                return flags != UInt32.MaxValue && (flags & 3u) == 0;
+            }
+        }
+        return false;
+    }
     public static bool OpenAccount(IntPtr window, int pid) {
         return SelectFileCommand(window, pid, new[] { "avibe.bot" }, false);
     }

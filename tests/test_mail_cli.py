@@ -315,6 +315,25 @@ class _FakeExchange:
         return self.handler(session_id, address, subject, body, reply_to)
 
 
+def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
+    to_addr, stamp = "bob@other.avibe.email", "2026-12-23T00:00:00+00:00"
+    unsent = "Not sent yet. Avibe keeps trying by itself for 24 hours."
+    unconfirmed = "Not confirmed yet. Avibe keeps trying by itself for 24 hours."
+    for attempted_at, want in ((None, unsent), (stamp, unconfirmed)):
+        sent = {"ok": True, "outcome": "waiting", "to_addr": to_addr, "attempted_at": attempted_at}
+        assert mail_cli.render_response(SimpleNamespace(mail_command="send", json=True), sent) is False
+        assert (sent["outcome"], sent["message"]) == ("waiting", want)
+        letter = {"route": "outgoing", "to_addr": to_addr,
+                  "outgoing": {"state": "waiting", "reason": None, "attempted_at": attempted_at}}
+        listed = {"ok": True, "letters": [letter]}
+        assert mail_cli.render_response(SimpleNamespace(mail_command="list", json=True), listed) is False
+        assert (listed["letters"][0]["outcome"], listed["letters"][0]["status"]) == ("waiting", want)
+    # Only a waiting letter has the second sentence. Every end already accounts for the attempt.
+    for outcome in mail_cli.OUTCOME_SENTENCES.keys() - {"waiting"}:
+        assert (mail_cli.outcome_sentence(outcome, to_addr, attempted_at=stamp)
+                == mail_cli.outcome_sentence(outcome, to_addr))
+
+
 def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, run, in_process_cli_control):
     expected = {
         Outcome.ACCEPTED: (

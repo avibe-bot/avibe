@@ -420,7 +420,7 @@ class Agent:
         retry: RetryPolicy = RetryPolicy(),
         rehydrate: Optional[Callable[[Mapping[str, Any]], Sequence[Message]]] = None,
         context: Optional[ContextConfig] = None,
-        retry_silent_reply: Optional[Callable[[AssistantMessage], Awaitable[bool]]] = None,
+        discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> None:
         self.session_id = session_id
         self.models = models
@@ -433,7 +433,7 @@ class Agent:
             raise ValueError("max_tokens must be positive")
         self.max_tokens, self.reasoning_effort = max_tokens, reasoning_effort
         self.retry = retry
-        self._retry_silent_reply = retry_silent_reply
+        self._discard_blank_final = discard_blank_final
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
             # Hooks with context management are a post-v1 design item (plan section 10).
@@ -1437,7 +1437,7 @@ class Agent:
         replied: bool,
         keep_open: bool = False,
         discard_silent_final: bool = False,
-        retry_silent_reply: Optional[Callable[[AssistantMessage], Awaitable[bool]]] = None,
+        discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> tuple[Optional[ContextEntry], bool]:
         """Commit the response and return whether it is final.
 
@@ -1462,7 +1462,7 @@ class Agent:
                 if (final or failed) and not keep_open:
                     self._open = False
                 discard = final and (
-                    discard_silent_final or (retry_silent_reply is not None and await retry_silent_reply(message))
+                    discard_silent_final or (discard_blank_final is not None and await discard_blank_final())
                 )
                 if not discard:
                     row = await self._response(message, final=final, replied=replied, superseded=superseded)
@@ -1567,15 +1567,16 @@ class Agent:
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
                     replied = has_reply(message)
-                    normal_unanswered_stop = message.stop_reason == "stop"
                     # A tool_use stop with only thinking or whitespace has no call to execute.
-                    blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
+                    blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message) and not replied
                     response, final = await self._commit_model_message(
                         message,
                         emit,
                         replied=replied,
                         discard_silent_final=discard_silent_final and blank_stop,
-                        retry_silent_reply=self._retry_silent_reply if normal_unanswered_stop and (replied or blank_stop) else None,
+                        discard_blank_final=(
+                            self._discard_blank_final if blank_stop and not discard_silent_final else None
+                        ),
                     )
                     discarded_final = final and response is None
                     empty_reply = final and (not replied or discarded_final)
@@ -1589,7 +1590,7 @@ class Agent:
                             "source",
                             cause=decided,
                             # Only the original attempt grants a continuation. A second
-                            # silent-only final goes to the existing Retry-capable notice.
+                            # blank final on a direct-reply Turn goes to the Retry-capable notice.
                             continuable=discard_silent_final,
                         )
                     elif empty_reply or truncated_reply:

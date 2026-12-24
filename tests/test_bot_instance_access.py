@@ -101,8 +101,11 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert [row["handle"] for row in data["bots"]] == ["main", "visible"]
     if role != "owner":
         assert set(data) == {"ok", "bots"}
-        assert all(set(row) == {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status"}
-                   for row in data["bots"])
+        keys = {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status",
+                "line", "line_set_at", "last_turn_failed", "last_turn_error"}
+        if role == "member":
+            keys.add("rooms")
+        assert all(set(row) == keys for row in data["bots"])
         assert all(row["agent_status"] == "idle" for row in data["bots"])
     else:
         assert data["bots"][1]["role"] == "Private duties" and data["limit"]["count"] == 1
@@ -189,6 +192,128 @@ def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
     with create_sqlite_engine().connect() as conn:
         assert conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main")) is None
     assert not (tmp_path / "bots" / "main").exists()
+
+
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
+def test_card_returns_only_current_visible_bot_facts(installed_state, role, monkeypatch):
+    """Roster access alone must not disclose a directory, another Bot, or Harness data."""
+    from datetime import datetime, timezone
+    from core.services.who import set_line
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from vibe import internal_client
+
+    async def unavailable():
+        assert role != "viewer"
+        raise internal_client.InternalServerUnavailable("offline")
+
+    monkeypatch.setattr(internal_client, "list_running_agents", unavailable)
+    client = signed_client(installed_state, role)
+    with create_sqlite_engine().begin() as conn:
+        set_line(conn, "ses_visible", "preparing", datetime.now(timezone.utc))
+        _, turn, _ = seed_failed_notice(conn, session_id="ses_visible")
+    for hidden in ("ops", "removed", "missing"):
+        assert call(client, "GET", f"/api/bots/{hidden}/card").status_code == 404
+    card = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
+    rows = call(client, "GET", "/api/bots").get_json()["bots"]
+    for row in (card, next(r for r in rows if r["handle"] == "visible")):
+        assert ("rooms" in row) == (role != "viewer")
+        assert row["line"] == "preparing" and row["line_set_at"]
+        assert row["last_turn_failed"] is True
+        assert row["last_turn_error"] == {"text": "Backend interrupted", "at": turn["terminal_at"]}
+    assert ("directory" in card) == (role == "owner")
+    assert ("waits" in card) == (role != "viewer")
+    assert card.get("running_count") is None
+    with create_sqlite_engine().begin() as conn:
+        from storage.models import session_turns
+        _, later, _ = seed_failed_notice(conn, session_id="ses_visible")
+        turn_key = session_turns.c.id == later["id"]
+        conn.execute(update(session_turns).where(turn_key).values(
+            state="active", terminal_at=None, terminal_outcome=None))
+    during = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
+    assert during["last_turn_error"] == card["last_turn_error"]
+    # A stopped Turn is idle, not a second failure.
+    with create_sqlite_engine().begin() as conn:
+        conn.execute(update(session_turns).where(turn_key).values(
+            state="terminal", terminal_at=later["terminal_at"],
+            terminal_outcome="canceled" if role == "viewer" else "completed"))
+    after = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
+    assert after["last_turn_failed"] is False and after["last_turn_error"] is None
+
+
+def test_roster_and_card_require_the_same_chat_read_as_messages(installed_state, monkeypatch):
+    """A name in the roster must not authorize the Session's line or last Turn."""
+    from datetime import datetime, timezone
+    from core.services.who import set_line
+    from storage import project_access_service as access
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+
+    with create_sqlite_engine().begin() as conn:
+        for sid in ("ses_main", "ses_visible"):
+            set_line(conn, sid, sid + " activity", datetime.now(timezone.utc))
+        seed_failed_notice(conn, session_id="ses_visible")
+    original = access.bot_conversation_roles
+
+    def deny_one(conn, context, ids):
+        roles = original(conn, context, ids)
+        roles.pop("ses_visible", None)
+        return roles
+
+    monkeypatch.setattr(access, "bot_conversation_roles", deny_one)
+    reader = signed_client(installed_state, "viewer")
+    assert call(reader, "GET", "/api/sessions/ses_visible/messages").status_code == 404
+    assert call(reader, "GET", "/api/sessions/ses_main/messages").status_code == 200
+    rows = call(reader, "GET", "/api/bots").get_json()["bots"]
+    by_handle = {row["handle"]: row for row in rows}
+    assert by_handle["visible"]["display_name"] == "Visible"
+    private = {"line", "line_set_at", "last_turn_failed", "last_turn_error"}
+    for handle in ("main", "visible"):
+        card = call(reader, "GET", f"/api/bots/{handle}/card").get_json()["card"]
+        for row in (by_handle[handle], card):
+            if handle == "main":
+                assert row["line"] == "ses_main activity"
+            else:
+                assert private.isdisjoint(row)
+
+
+def test_last_failed_turn_without_a_notice_seeks_only_its_messages(installed_state):
+    """Ordering by the whole history can scan every message when the last Turn has no output."""
+    from sqlalchemy import event
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import messages, session_turns
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+
+    sid = "ses_visible"
+    with create_sqlite_engine().begin() as conn:
+        _, first, _ = seed_failed_notice(conn, session_id=sid)
+        _, second, _ = seed_failed_notice(conn, session_id=sid)
+        low, high = sorted((first["id"], second["id"]))
+        conn.execute(update(session_turns).where(session_turns.c.session_id == sid).values(created_at=first["created_at"]))
+        conn.execute(update(session_turns).where(session_turns.c.id == high).values(
+            terminal_outcome="completed", terminal_at="2026-01-01T00:00:00Z"))
+        conn.execute(update(session_turns).where(session_turns.c.id == low).values(terminal_at="2026-01-01T00:00:01Z"))
+        conn.execute(messages.delete().where(messages.c.session_id == sid, messages.c.type == "notify"))
+        for i in range(60):
+            messages_service.append(conn, session_id=sid, scope_id=None, author="agent", platform="avibe",
+                                    message_type="result", text="old", metadata={"turn_id": f"old-{i}"})
+        conn.exec_driver_sql("ANALYZE messages")
+    engine = get_cached_sqlite_engine(read_only=True)
+    queries = []
+
+    def capture(_conn, _cursor, sql, params, *_):
+        if "FROM messages" in sql and low in params:
+            queries.append((sql, params))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        bots = call(signed_client(installed_state, "viewer"), "GET", "/api/bots").get_json()["bots"]
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    row = next(b for b in bots if b["session_id"] == sid)
+    assert row["last_turn_error"] == {"code": "turn_failed", "at": "2026-01-01T00:00:01Z"}
+    [(sql, params)] = queries
+    with engine.connect() as conn:
+        plan = [p[-1] for p in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+    assert any("SEARCH messages" in step and "ix_messages_turn_id" in step for step in plan), plan
 
 
 def test_mentions_live_frames_and_push_use_one_roster(installed_state):
@@ -378,6 +503,10 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
                 entry["web_bot_input"] = 1  # truthy, but not the server's boolean
         assert store.web_bot_conversation_identity({**owner, "delivery_history_json": json.dumps(history)}) is None
         assert store.web_bot_conversation_identity({**owner, "delivery_history_json": "{}"}) is None
+    async def no_live():
+        return {"body": {"agents": []}}
+
+    monkeypatch.setattr(internal_client, "list_running_agents", no_live)
     # A roster is a separate read from the chat. Neither may borrow a different
     # member's quota wait just because both can talk to the same Bot.
     for reader, visible in ((client, True), (signed_client(installed_state, "owner"), True),
@@ -385,11 +514,17 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
         session = call(reader, "GET", f"/api/sessions/{sid}").get_json()
         bots = call(reader, "GET", "/api/bots").get_json()["bots"]
         bot = next(item for item in bots if item["session_id"] == sid)
+        card = call(reader, "GET", "/api/bots/visible/card").get_json()["card"]
+        for item in (bot, card):
+            assert item["last_turn_failed"] is False and item["last_turn_error"] is None
         for payload in (session, bot):
             assert (payload.get("agent_status") == "waiting_for_quota") is visible
             assert ("waiting_for_quota" in payload) is visible
             if visible:
                 assert set(payload["waiting_for_quota"]) == {"source", "since"}
+    assert quota.cancel_queued(create_sqlite_engine(), sid)
+    roster = call(signed_client(installed_state, "viewer"), "GET", "/api/bots").get_json()["bots"]
+    assert next(item for item in roster if item["session_id"] == sid)["last_turn_failed"] is True
     with create_sqlite_engine().connect() as conn:
         monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
         assert SessionTurnManager._remote_delivery_execution_denial(conn, owner) == "remote_chat_access_forbidden"

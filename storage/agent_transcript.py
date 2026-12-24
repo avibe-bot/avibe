@@ -697,8 +697,15 @@ class SQLiteTranscriptStore:
                     return {"ok": True, "changed": False, "message": existing}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
-            from storage import message_revisions, person_stop
+            from storage import message_revisions, person_stop, quota_continuations, quota_episode
 
+            # A reset must not admit a prompt about the discarded conversation.
+            wait = quota_continuations.pending(conn, session_id)
+            if wait and (wait["state"] != "queued" or not delivery_store.retire_not_written(
+                conn, session_id, wait["id"], reason="conversation_reset",
+            )):
+                return {"ok": False, "code": "session_reset_busy"}
+            quota_episode.clear(conn, session_id)
             # A pending Stop pointer must not leak across a reset.
             person_stop.clear(conn, session_id)
             message_revisions.clear_head(conn, session_id)

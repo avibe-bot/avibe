@@ -353,6 +353,8 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     # A line is what a Session says about itself: the hint never offers another Session's id.
     assert "missing_caller_session" in refused and "Agent shell of the Session whose line it is" in refused
     assert "explicit Session ID" not in refused
+    events = []
+    monkeypatch.setattr("core.inbox_events.publish_bots_changed", events.append)
     monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     assert "Write the line" in invoke("set", "")[1]
     newline_code, newline_err = invoke("set", "one\ntwo")
@@ -400,6 +402,13 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert json.loads(invoke("set", "Building", "--json")[1])["session"]["doing"] == "Building"
     assert json.loads(invoke("--session-id", "other", "--json")[1])["session"]["own_line"] is None
     assert "(goal)" in invoke("set", "--clear")[1]
+    assert not events
+    # A repeated line or clear cannot trigger a second roster refresh.
+    monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
+    for line in ("Reading", " Reading ", "--clear", "--clear"):
+        assert invoke("set", line)[0] == 0
+    assert events == ["product", "product"]
+    monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     # Removing the Bot role retains its active Session for reconnection, but
     # it must not reappear as an ordinary Session (including direct lookups).
     with BotService() as service:

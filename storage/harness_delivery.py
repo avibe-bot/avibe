@@ -10,6 +10,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_deliveries as deliveries
+from storage.optional_step import StepFailed, optional_step
 from storage.agent_session_rows import reserve_write_lock
 from storage.background_turn_runs import (
     _defer_queue_updated_from_connection,
@@ -33,11 +34,11 @@ def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: s
     ):
         raise RuntimeError("Retirement lost its Delivery")
     try:
-        from storage.quota_continuations import record_closed
+        with optional_step(conn):
+            from storage.quota_continuations import record_closed
 
-        with conn.begin_nested():
             record_closed(conn, row, run_ids, reason)
-    except Exception:
+    except StepFailed:
         logging.getLogger(__name__).warning("Quota closure recording failed for Delivery=%s", row["id"])
     if run_ids:
         settle_agent_runs_for_turn_in_connection(

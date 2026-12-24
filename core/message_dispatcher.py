@@ -93,12 +93,6 @@ from vibe.message_types import TRANSCRIPT_COPY_KEY
 
 logger = logging.getLogger(__name__)
 
-async def should_retry_silent_reply(context: MessageContext, engine: Engine, turn_id: str, text: str) -> bool:
-    """Apply the delivery rule before a backend with empty-response recovery commits its final."""
-    if strip_silent_blocks(text).strip():
-        return False
-    return await turn_owes_direct_reply(context, engine, turn_id)
-
 
 async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_id: str) -> bool:
     """Has this Turn accepted a direct human message without already replying?"""
@@ -3261,6 +3255,7 @@ class ConsolidatedMessageDispatcher:
                             quota_evidence["quota_cut"] = {
                                 **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
                                 "notice_language": _controller_language(self.controller),
+                                **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
                             }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
@@ -3801,6 +3796,26 @@ class ConsolidatedMessageDispatcher:
             # sidecar to the body it finalizes.
             notify_text = materialize_citations(text, citations)
             im_notify_text = await self._resolve_im_mentions(target_context, notify_text)
+            stage = False
+            if ((not persists_without_delivery or decision.web_push)
+                    and (output_metadata or {}).get("event") == "backend_failure"):
+                spec = context.platform_specific or {}
+                registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
+                try:
+                    if registry and spec.get("turn_token"):
+                        cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
+                        stage = cut is not None and cut.cause == "quota_exhausted"
+                except Exception:
+                    logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
+            if stage and not persists_without_delivery:
+                # Pending is not a transport receipt. Leave delivery evidence
+                # empty; only the terminal hand-over may call the room told.
+                pending = await persist_agent_message(
+                    target_context, "notify", im_notify_text, metadata=output_metadata,
+                    presentation=decision, stage_quota=True,
+                )
+                if pending and pending.get("quota_staged"):
+                    return None
             try:
                 message_id = await im_client.send_message(
                     target_context, im_notify_text, parse_mode=parse_mode
@@ -3828,6 +3843,7 @@ class ConsolidatedMessageDispatcher:
                     error_sink=persist_errors,
                     citations=citations,
                     presentation=decision,
+                    **({"stage_quota": True} if stage and persists_without_delivery else {}),
                 )
                 if delivery is not None:
                     delivery.persisted_row = persisted_notify
@@ -3836,6 +3852,8 @@ class ConsolidatedMessageDispatcher:
                             "Web notification returned without a persisted receipt"
                         )
                         delivery.error_stage = STAGE_PERSIST
+                if persisted_notify and persisted_notify.get("quota_staged"):
+                    return message_id
             # Keep the original stream identity independent of the receipt.
             try:
                 await _stream_chunk(
@@ -4828,6 +4846,8 @@ class ConsolidatedMessageDispatcher:
                             raise RuntimeError("image upload returned no message id")
                     except DatabaseReadDenied:
                         continue  # Never retry a protected attachment as another type.
+                    except NotImplementedError:
+                        raise
                     except Exception as image_err:
                         logger.warning(
                             "Image upload failed for %s, fallback to file upload: %r",

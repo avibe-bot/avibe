@@ -143,7 +143,9 @@ def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     with h.engine.connect() as conn:
         assert store.accepted_agent_run_ids_for_turn(conn, trial) == ids
         shown = conn.scalar(select(messages.c.content_text).where(messages.c.id == accepted[0]["message_id"]))
-        assert shown == "Continued by itself"
+        # An accepted input is real context, not yet proof of visible progress.
+        assert shown is None
+        assert store.execution_delivery_payload(conn, accepted[0])["text"] == "Continued by itself"
     cut(h, trial)
     successor = claim(h)
     accept(h, successor)
@@ -255,6 +257,12 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     else:
         assert asyncio.run(h.gate.cancel("sesB", person_stop=path.endswith("person")))["ok"]
     assert not quota.cancel_queued(h.engine, "sesB")
+    if path == "store":
+        # Run cancellation retires the action, not the outage's first-alert receipt.
+        from storage import quota_episode
+
+        with h.engine.connect() as conn:
+            assert quota_episode._read(conn, "sesB")["first"] == notice["id"]
     assert [row["content"].get("quota_continuation") for row in updates if row["id"] == notice["id"]] == [None]
     for request, notice in zip((first, second), notices, strict=True):
         assert not h.requests.claim(notice.id)

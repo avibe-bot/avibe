@@ -382,6 +382,7 @@ class _RuntimeSession:
     workdir: str
     spec: AntigravityLaunchSpec
     client: AcpClient
+    pinned_agent_session_id: str | None = None
     native_session_id: str | None = None
     config_options: tuple[dict[str, Any], ...] = ()
     current_model: str | None = None
@@ -428,6 +429,14 @@ def _specs_compatible(existing: _RuntimeSession, desired: AntigravityLaunchSpec)
         new_without_native = {k: v for k, v in new_env.items() if k != AVIBE_NATIVE_SESSION_ID_ENV}
         return old_env == new_without_native
     return False
+
+
+def _pinned_agent_session_id(request: AgentRequest) -> str | None:
+    from core.agent_session_context import resolve_context_agent_session_target
+
+    target = resolve_context_agent_session_target(request.context)
+    pinned = target.get("id") if isinstance(target, Mapping) else None
+    return str(pinned).strip() or None if pinned else None
 
 
 class AntigravityAgent(AcpRuntimeBase):
@@ -492,12 +501,17 @@ class AntigravityAgent(AcpRuntimeBase):
         )
 
         enabled_agents = await asyncio.to_thread(get_enabled_agents_for_prompt, self.controller)
+        platform = (
+            request.context.platform
+            or (request.context.platform_specific or {}).get("platform")
+            or getattr(self.controller, "primary_platform", None)
+        )
         skill_catalog_sink: list[dict[str, Any]] = []
         prompt_text = await asyncio.to_thread(
             build_system_prompt_injection,
             agent_instructions=request.vibe_agent_system_prompt or "",
             backend=self.name,
-            include_quick_replies=bool(getattr(self.config, "reply_enhancements", True)),
+            include_quick_replies=bool(getattr(self.config, "reply_enhancements", True)) and platform != "wechat",
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=enabled_agents,
@@ -656,6 +670,7 @@ class AntigravityAgent(AcpRuntimeBase):
                     and _specs_compatible(existing, spec)
                 ):
                     existing.agent_session_id = agent_session_id or existing.agent_session_id
+                    existing.pinned_agent_session_id = _pinned_agent_session_id(request)
                     existing.session_key = request.session_key
                     existing.last_activity = time.monotonic()
                     return existing
@@ -673,6 +688,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 base_session_id=request.base_session_id,
                 session_key=request.session_key,
                 agent_session_id=agent_session_id,
+                pinned_agent_session_id=_pinned_agent_session_id(request),
                 workdir=request.working_path,
                 spec=spec,
                 client=client,
@@ -819,6 +835,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 # Only the transport changed. Keep the original binding, fork handoff
                 # and effort baseline; a fresh client must explicitly set the model.
                 session.agent_session_id = refresh.agent_session_id
+                session.pinned_agent_session_id = refresh.pinned_agent_session_id
                 session.persist_selection_to_db = refresh.persist_selection_to_db
                 session.pending_fork_handoff = refresh.pending_fork_handoff
                 session.default_efforts.update(refresh.default_efforts)

@@ -9,8 +9,8 @@
       "hint": "列出 Agent 能调用的工具，例如读文件、执行命令、编辑和写文件。"
     },
     "coding-rules": {
-      "title": "工具使用规则",
-      "hint": "规定如何用好这些工具：怎样改文件、何时并行调用，以及只有最终回复（启用 reply 工具时还包括用它发出的内容）一定会展示给你。"
+      "title": "运行与工具指南",
+      "hint": "简明的工具使用、并发调用、会话标识说明，以及只有最终回复（启用 reply 工具时还包括用它发出的内容）一定会展示给你。"
     },
     "instruction-contract": {
       "title": "指令文件的使用方式",
@@ -777,7 +777,8 @@
     "settingsFailed": "无法打开设置。请重试。",
     "cwdChangeFailed": "无法打开目录更改对话框。请重试。",
     "resumeFailed": "无法打开恢复对话框。请重试。",
-    "stopFailed": "发送停止命令时出错：{error}",
+    "stopFailed": "没能确认它已停下，可能还在做。发 /new 可以重新开始一段对话。",
+    "stopFailedShort": "没能确认它已停下，可能还在做。",
     "cwdSetFailed": "设置工作目录时出错：{error}",
     "cwdCreateFailed": "无法创建目录：{error}",
     "cwdNotDirectory": "路径存在但不是目录：`{path}`",
@@ -818,7 +819,9 @@
     "sessionConnectionLost": "与 Claude 的连接已断开，请重试。",
     "claudeProcessSignal": "{signal}（信号 {number}）",
     "claudeProcessExitCode": "退出码 {code}",
-    "claudeProcessTerminated": "Claude Code 进程已终止（{reason}）；会话已重置，请重试。",
+    "claudeProcessTerminatedRetryable": "Claude Code 意外退出了（{reason}）。对话还在，可以重试。",
+    "claudeProcessTerminatedResumable": "Claude Code 意外退出了（{reason}）。对话还在。",
+    "claudeProcessTerminatedUnproved": "Claude Code 意外退出了（{reason}）。它可能不记得前面说过的话，请再发一次消息。",
     "agentPidsLimit": "共享 Agent cgroup 记录到进程/线程上限事件（{current}/{limit}）；并发 Agent 进程可能受到影响。",
     "agentPidsCurrentUnavailable": "未知",
     "agentPidsLimitUnavailable": "未知或不限",
@@ -826,6 +829,7 @@
     "claudeCredentialTypeInvalid": "Claude Code 凭据类型只能选择 API Key 或 Auth Token。",
     "claudeSessionNotFound": "Claude Code 在当前工作目录下找不到历史会话 `{sessionId}`：\n`{path}`\n\nClaude Code 的会话和工作目录相关。通常是恢复会话后切换了工作目录，或本地 Claude Code 会话数据发生变化。请在原工作目录恢复原会话，再手动重试待发送的输入；也可以在当前目录开始一个新会话。",
     "claudeInputRuntimeChanged": "这条消息尚未发送，因为 Claude 连接在本地写入前发生了变化。会话和后台任务均已保留，请在准备好后重试待发送的消息。",
+    "claudeInterruptFailed": "没能打断 Claude，它还在做前一件事。",
     "sessionGeneric": "发生错误：{error}",
     "codexPromptRefreshUnavailable": "Codex 无法确认能否安全刷新此现有会话的 Avibe 指令。请检查或升级 Codex 后重试本回合。",
     "codexForkBoundaryUnavailable": "Codex 无法确定此次分叉的安全历史边界。请等待源会话当前回合结束后重试；如果问题持续，请检查或升级 Codex。",
@@ -1409,7 +1413,8 @@
     "apiUpgrade": "此 Runtime 由 Avibe 桌面应用管理。",
     "backendUpgrade": "此 Codex 后端属于旧版 Avibe 桌面 Runtime，无法原地更新。请重新打开当前桌面应用，将其安装为私有后端。",
     "stopRefused": "这个 Avibe 由桌面应用管理。请从菜单栏的 Avibe 图标停止。没有改动任何内容。",
-    "stopRefusedWindows": "这个 Avibe 由桌面应用管理。请从系统托盘的 Avibe 图标停止。没有改动任何内容。"
+    "stopRefusedWindows": "这个 Avibe 由桌面应用管理。请从系统托盘的 Avibe 图标停止。没有改动任何内容。",
+    "restartRefused": "未执行重启。这个 Avibe 由 Avibe Desktop 管理，而当前命令属于旧版安装。请改用 {path} restart。"
   },
   "cliHealth": {
     "versionMismatch": "预期安装 OpenCode {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
@@ -2373,5 +2378,22 @@
     "compactRestartFailed": "离线压缩重启失败。",
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
+  },
+  "topicList": {
+    "error": {
+      "projectAccessDenied": "你没有权限在这个项目中创建话题。",
+      "projectArchived": "这个项目已归档，无法在其中新建话题。",
+      "sessionArchived": "该话题已归档，无法再修改。",
+      "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该话题。请稍后重试。",
+      "sessionFork": {
+        "agentUnavailable": {
+          "message": "源话题的 Agent 已无法用于创建新的复刻话题。"
+        }
+      }
+    },
+    "errors": {
+      "sessionBackendBusy": "这个对话在当前后端上还有后台任务在运行，等它结束后再切换。",
+      "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个对话暂时没法切换过去。"
+    }
   }
 }

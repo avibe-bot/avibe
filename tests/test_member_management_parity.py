@@ -111,12 +111,16 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mcp/{name}/approve"),
     ("POST", "/api/mcp/{name}/configure"),
     ("DELETE", "/api/mcp/{name}"),
+    ("GET", "/api/settings/experimental/topic-list"),
+    ("PUT", "/api/settings/experimental/topic-list"),
     ("GET", "/api/settings/experimental/revise-latest"),
     ("PUT", "/api/settings/experimental/revise-latest"),
     ("GET", "/api/settings/experimental/session-whiteboard"),
     ("PUT", "/api/settings/experimental/session-whiteboard"),
     ("GET", "/api/settings/experimental/context-rewrite"),
     ("PUT", "/api/settings/experimental/context-rewrite"),
+    ("GET", "/api/settings/browser-extension"),
+    ("PUT", "/api/settings/browser-extension"),
     ("GET", "/api/settings/computer-use/full-desktop"),
     ("PUT", "/api/settings/computer-use/full-desktop"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
@@ -198,6 +202,12 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/mail/mailboxes"),
+    ("GET", "/api/mail/mailboxes/suggest"),
+    ("POST", "/api/mail/mailboxes/open"),
+    ("POST", "/api/mail/mailboxes/add"),
+    ("POST", "/api/mail/mailboxes/change"),
+    ("POST", "/api/mail/mailboxes/close"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -325,6 +335,96 @@ def test_remote_desktop_setting_requires_owner_and_csrf(management_http, monkeyp
     assert writes == ([{"runtime": {"computer_use_desktop_enabled": True}}] if expected == 200 else [])
 
 
+@pytest.mark.parametrize(
+    ("role", "access_source", "csrf", "expected"),
+    [
+        ("owner", "owner", True, 200),
+        ("owner", "owner", False, 403),
+        ("owner", "organization_group", True, 403),
+        ("member", "organization_group", True, 403),
+        ("member", "email", True, 403),
+        ("viewer", "organization_group", True, 403),
+        ("viewer", "email", True, 403),
+    ],
+)
+def test_remote_browser_extension_setting_preserves_owner_boundary(management_http, monkeypatch, role, access_source, csrf, expected):
+    from vibe import browser_channel_setting
+
+    monkeypatch.setattr(browser_channel_setting, "release_ready", lambda: True)
+    from core import device_channel_release
+
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", False)
+    health = AsyncMock(return_value={"browser_account_loaded_generation": False})
+    monkeypatch.setattr(internal_client, "health_identity", health)
+    request = management_http(role, access_source=access_source)
+    route = "/api/settings/browser-extension"
+    before = paths.get_config_path().read_bytes()
+    response = request("GET", route)
+    assert response.status_code == (200 if access_source == "owner" else 403)
+    if response.status_code == 200:
+        assert response.get_json() == {"enabled": False, "activation": "off", "can_enable": True}
+    else:
+        health.assert_not_awaited()
+        assert "activation" not in response.get_json()
+    response = request("PUT", route, payload={"enabled": True}, csrf=csrf)
+    assert response.status_code == expected, response.get_json()
+    if expected == 200:
+        saved = browser_channel_setting.read_choice()
+        assert request("GET", route).get_json() == {
+            "enabled": True, "activation": "restart_required", "can_enable": True, "decision_id": saved.transition.id,
+        }
+        assert saved.enabled
+        close = {"enabled": False, "decision_id": saved.transition.id}
+        assert request("PUT", route, payload=close, csrf=False).status_code == 403
+        assert request("PUT", route, payload=close, csrf=True).get_json()["closure"] == "closed"
+    else:
+        assert paths.get_config_path().read_bytes() == before
+
+
+@pytest.mark.parametrize("blocked", ["config", "pairing_changed"])
+def test_current_remote_owner_can_close_the_saved_browser_decision(management_http, monkeypatch, blocked):
+    from storage import browser_channel_lifecycle as lifecycle
+    from vibe import browser_channel_setting as setting
+    from vibe.authorization import instance_owner_context
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    request = management_http("owner")
+    path = paths.get_config_path()
+    current_config = path.read_bytes()
+    if blocked == "pairing_changed":
+        former = V2Config.load()
+        former.remote_access.vibe_cloud.session_secret = "synthetic-former-binding"
+        former.save()
+    chosen = setting.save_choice(True, instance_owner_context()).transition
+    if blocked == "pairing_changed":
+        path.write_bytes(current_config)
+    else:
+        damaged = json.loads(current_config)
+        damaged["runtime"]["skill_observability_enabled"] = "invalid"
+        path.write_text(json.dumps(damaged))
+    route = "/api/settings/browser-extension"
+    view = request("GET", route).get_json()
+    assert view["enabled"] and view["blocked"] == blocked and view["decision_id"] == chosen.id
+    before = path.read_bytes()
+    for name, csrf, expected in (("forged", True, 409), (chosen.id, False, 403)):
+        assert request("PUT", route, payload={"enabled": False, "decision_id": name}, csrf=csrf).status_code == expected
+        assert lifecycle.read() == chosen
+    closed = request("PUT", route, payload={"enabled": False, "decision_id": chosen.id})
+    assert closed.status_code == 200 and closed.get_json()["closure"] == "closed"
+    assert lifecycle.read().phase == "off" and lifecycle.read().scope == chosen.scope
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("role", ["member", "owner"])
+def test_generic_config_cannot_change_browser_channel_choice(management_http, role):
+    from vibe.browser_channel_setting import read_choice
+
+    request = management_http(role)
+    assert not read_choice().enabled
+    request("POST", "/api/config", payload={"runtime": {"browser_account_channel_enabled": True}})
+    assert not read_choice().enabled
+
+
 def test_retired_bot_reply_setting_has_no_route():
     assert not any(getattr(route, "path", None) == "/api/settings/experimental/bot-replies" for route in ui_server.app.routes)
 
@@ -410,9 +510,20 @@ def test_complete_registered_api_management_inventory():
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
     # + 2 Owner-only Session whiteboard setting methods.
     # + 2 Owner-only desktop control setting methods.
+    # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
     # + 2 Owner-only revise-latest setting methods.
-    assert len(endpoints) == 493
+    # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
+    # Combined waits list, counts, and manual fire share the Harness namespace.
+    # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
+    # + 6 direct Owner mailbox methods.
+    assert len(endpoints) == 512
+    assert ("GET", "/api/bots/{handle}/card") in endpoints
+    for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
+                         ("POST", "/api/harness/tasks/{task_id}/run"),
+                         ("GET", "/api/models/balance"), ("POST", "/api/models/balance/refresh")):
+        assert (method, path) in endpoints
+        assert http_authorization_policy(method, path).minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
@@ -561,6 +672,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.update({
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
+        "GET /api/bots/example/card": "viewer",
         "GET /api/antigravity/models": "editor",
         # Viewer reaches these handlers, not the operation: link checks the caller's
         # current installation SID, subject and binding; approval also checks the
@@ -579,6 +691,9 @@ def test_complete_registered_api_management_inventory():
         "GET /api/web-push/live-activities/example": "viewer",
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
+        "GET /api/topic-list": "viewer",
+        "GET /api/topic-list/page": "viewer",
+        "GET /api/topic-list/row/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/media/example/thumb": "viewer",
         "GET /api/media/example/preview": "viewer",

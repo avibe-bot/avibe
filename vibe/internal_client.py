@@ -30,6 +30,8 @@ from typing import Any, AsyncIterator, Optional
 import httpx
 
 from core import control_ipc
+from core.mobile_health_contract import MobileError
+
 logger = logging.getLogger(__name__)
 
 _SOCKET_ERRORS = (httpx.TransportError, OSError)
@@ -51,6 +53,13 @@ class InternalServerUnavailable(Exception):
 
 class InternalServerTimeout(Exception):
     """Raised when the internal server accepts a probe but does not answer in time."""
+
+
+class BrowserChannelRouteUnavailable(MobileError):
+    """The authenticated private request never reached a browser IPC handler."""
+
+    def __init__(self):
+        super().__init__("device_channel_not_ready", 404)
 
 
 def default_socket_path() -> Path:
@@ -1182,6 +1191,18 @@ async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = 
     return await _context_request("/internal/restore-points", data, socket_path)
 
 
+def wake_mail_exchange() -> None:
+    """Best-effort prompt to poll. No mail or credentials from the caller."""
+    try:
+        endpoint = _resolve_endpoint(None)
+        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                          headers=endpoint.headers, timeout=.5) as client:
+            response = client.post("/internal/mail/wake")
+            _validate_response(response, endpoint)
+    except Exception:
+        pass  # Normal polling is independent of the hint.
+
+
 async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     return await _context_request('/internal/revise-latest/settings', data, socket_path)
 
@@ -1730,26 +1751,42 @@ def health_sync(
         return False
 
 
-async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[str, Any]:
+def _browser_generation_headers(headers, generation):
+    from core import device_channel_release
+
+    decision = device_channel_release.decision_id(generation)
+    if not isinstance(decision, str):
+        return headers
+    values = {**headers, "X-Avibe-Browser-Generation": decision}
+    if (number := device_channel_release.controller_number(generation)) is not None:
+        values["X-Avibe-Browser-Controller-Generation"] = str(number)
+        values["X-Avibe-Browser-Controller-Id"] = device_channel_release.controller_incarnation(generation)
+    return values
+
+
+async def browser_channel_request(
+    operation: str, data: dict[str, Any], *, generation=None,
+) -> dict[str, Any]:
     """Use the same authenticated, instance-fenced IPC as other controller calls."""
     endpoint = await _resolve_endpoint_async(None)
     # A snapshot can wait for the original handover before its transport timer starts.
     seconds = 25.0 if operation == "agent" and data.get("verb") == "snapshot" else 20.0
     async with httpx.AsyncClient(
-        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers, generation),
         timeout=httpx.Timeout(seconds, connect=5.0),
     ) as client:
         response = await client.post(f"/internal/browser-channel/{operation}", json=data)
         return _browser_channel_response(response, endpoint)
 
 
-async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
+async def browser_channel_events(
+    ticket: str, *, generation=None,
+) -> AsyncIterator[dict[str, Any]]:
     from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
-    from core.mobile_health_contract import MobileError
 
     endpoint = await _resolve_endpoint_async(None)
     async with httpx.AsyncClient(
-        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers, generation),
         timeout=httpx.Timeout(None, connect=5.0),
     ) as client:
         async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket}) as response:
@@ -1783,13 +1820,19 @@ async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
 
 
 def _browser_channel_response(response, endpoint):
-    from core.mobile_health_contract import MobileError
-
     _validate_response(response, endpoint)
     if response.status_code != 200:
         try:
-            code = response.json().get("code", "device_channel_not_ready")
+            payload = response.json()
         except ValueError:
-            code = "device_channel_not_ready"
+            payload = None
+        # A Controller that booted without this channel has no route. Its
+        # router's exact response differs from a handler refusal ({"code": ...}).
+        if response.status_code == 404 and payload == {"detail": "Not Found"}:
+            raise BrowserChannelRouteUnavailable()
+        code = payload.get("code", "device_channel_not_ready") if isinstance(payload, dict) else "device_channel_not_ready"
         raise MobileError(code, response.status_code)
+    if not response.content:
+        # The owner closed between the authenticated headers and body.
+        raise MobileError("authorization_unavailable", 503)
     return response.json()

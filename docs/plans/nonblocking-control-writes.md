@@ -60,8 +60,10 @@ and registration, non-durable ends, legacy restore and failed poll registration
 can also block. This does not bound storage I/O, pool waits, remote authorization
 or device writes, IM ingress or backend response time.
 
-A recovered replacement refused while its receipt waits for SQLite is queued,
-but its queued reaction in the chat app can arrive late or not at all.
+If the Agent refuses a replacement while the database is busy, the chat app’s
+“queued” mark may arrive late or not at all. This applies to live messages sent
+to a Bot from a chat app, repeated submissions and replacements recovered after
+a restart. The message itself queues and runs. The early answer needs no restart.
 
 If Claude hangs inside `interrupt()` holding its steering lock, a new Stop
 still joins the ordinary interrupt in progress; recovery no longer queues a

@@ -1457,6 +1457,22 @@ class FeishuBot(BaseIMClient):
                 )
             )
 
+        elif msg_type == "audio":
+            file_key = str(msg_content.get("file_key") or "").strip()
+            url = (
+                f"{self.config.api_base_url}/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=file"
+                if message_id and file_key
+                else None
+            )
+            attachments.append(
+                FileAttachment(
+                    name=f"{file_key}.opus" if file_key else "feishu-audio.opus",
+                    mimetype="audio/opus",
+                    url=url,
+                    size=None,
+                )
+            )
+
         return attachments if attachments else None
 
     # ------------------------------------------------------------------
@@ -1624,7 +1640,7 @@ class FeishuBot(BaseIMClient):
 
             # Extract file attachments
             file_attachments = None
-            if msg_type in ("file", "image", "media"):
+            if msg_type in ("file", "image", "media", "audio"):
                 file_attachments = self._extract_file_attachments(message_id, msg_content, msg_type)
             elif msg_type == "post":
                 file_attachments = self._extract_post_images(message_id, msg_content)

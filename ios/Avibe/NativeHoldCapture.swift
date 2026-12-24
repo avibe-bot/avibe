@@ -42,6 +42,10 @@ final class NativeHoldCapture {
         var engineMs: Int
         /// Setting the session's category, in ms.
         var categoryMs = 0
+        /// Whether haptics during recording were in force once the engine started.
+        var haptics: NativeHoldHapticAllowance = .allowed
+        /// Closed input port classification once the engine started (`built_in`, `bluetooth`, `wired`, `other`).
+        var inputPort: NativeHoldInputPort = .builtIn
     }
 
     /// One of the page's hold surfaces, in the WebView's own points.
@@ -89,11 +93,12 @@ final class NativeHoldCapture {
         var prepareMs: Int
     }
 
-    /// What starting a hold's input took: `engine.start()`, and the
-    /// preparing it had to do first when nothing was prepared.
+    /// What starting a hold's input took: `engine.start()`, the preparing it
+    /// had to do first when nothing was prepared, and the active input port.
     struct BeginTimings: Equatable {
         var armed: ArmTimings?
         var startMs: Int
+        var inputPort: NativeHoldInputPort? = nil
     }
 
     /// One press's timings, in ms from its touch-down unless a duration.
@@ -142,9 +147,23 @@ final class NativeHoldCapture {
         /// a failed step, or the system's reason.
         var end: String?
         /// How often the engine was started again after its configuration
-        /// changed under the take, and the last such change.
+        /// changed under the take, when it changed (ms from touch-down), and
+        /// the last such change.
         var restarts = 0
+        var cfgAt: Int?
         var change: NativeHoldInputChange?
+        /// Closed input port classification for this take (`built_in`, `bluetooth`, `wired`, `other`).
+        var inputPort: NativeHoldInputPort?
+        /// What triggered `live` / vibration: non-zero audio or 300 ms of Bluetooth zeros.
+        var cueSource: NativeHoldCueSource?
+        /// The reason code of an audio-session interruption during the take,
+        /// and whether the single pre-audio interruption restart happened and helped.
+        var interruptReason: NativeHoldInterruptionReason?
+        var interruptRestart: NativeHoldInterruptionRestart?
+        /// Whether haptics during recording were in force when the vibration fired.
+        var haptics: NativeHoldHapticAllowance?
+        /// Peak level in dBFS of the 150 ms of captured audio after the vibration.
+        var cuePeakDbfs: Int?
 
         /// The cue to the first captured audio (negative: audio first).
         var cueToLive: Int? {
@@ -180,10 +199,12 @@ final class NativeHoldCapture {
             let numbers: [(String, Int?)] = [
                 ("startAfterMs", startAfterMs), ("deliveryMs", deliveryMs),
                 ("categoryMs", categoryMs), ("activateMs", activateMs), ("prepareMs", prepareMs),
-                ("armedAt", armedAt), ("beginAt", beginAt), ("recognisedAt", recognisedAt), ("hapticAt", hapticAt),
+                ("armedAt", armedAt), ("beginAt", beginAt), ("recognisedAt", recognisedAt),
+                ("hapticAt", hapticAt), ("cueMs", hapticAt),
                 ("startMs", startMs), ("liveAt", liveAt), ("cueToLive", cueToLive),
                 ("liveEarly", liveEarly), ("liveQuiet", liveQuiet), ("holdMs", holdMs),
                 ("firstBufferAt", firstBufferAt), ("firstBufferBytes", firstBufferBytes),
+                ("cfgAt", cfgAt), ("cuePeakDbfs", cuePeakDbfs),
                 ("adoptedAt", adoptedAt), ("releasedAt", releasedAt),
             ]
             for (name, value) in numbers { if let value { fields[name] = value } }
@@ -192,6 +213,11 @@ final class NativeHoldCapture {
             if let end { fields["end"] = end }
             if restarts > 0 { fields["restarts"] = restarts }
             if let change { fields.merge(change.fields) { _, new in new } }
+            if let inputPort { fields["inputPort"] = inputPort.rawValue }
+            if let cueSource { fields["cueSource"] = cueSource.rawValue }
+            if let interruptReason { fields["interruptReason"] = interruptReason.rawValue }
+            if let interruptRestart { fields["interruptRestart"] = interruptRestart.rawValue }
+            if let haptics { fields["haptics"] = haptics.rawValue }
             return fields
         }
 
@@ -205,11 +231,17 @@ final class NativeHoldCapture {
                 + part("start", startMs) + part("live", liveAt) + part("gap", cueToLive)
                 + part("e", liveEarly) + part("q", liveQuiet)
                 + part("buf", firstBufferAt) + part("bytes", firstBufferBytes)
+                + part("cueDb", cuePeakDbfs)
                 + part("adopt", adoptedAt) + part("up", releasedAt)
-                // The end before the change: a line past its length is cut
-                // from its tail (`NativeHoldTimings`).
+                // Keep interruption reason/restart and `end=` before tail details:
+                // a line past 220 characters is cut from its tail (`NativeHoldTimings`).
+                + (interruptReason.map { " ir=" + $0.rawValue } ?? "")
+                + (interruptRestart.map { " irs=" + $0.rawValue } ?? "")
                 + (end.map { " end=" + $0 } ?? "")
                 + (restarts > 0 ? " rs=\(restarts)" : "") + (change.map { " cfg=" + $0.text } ?? "")
+                + part("cfgt", cfgAt)
+                + (cueSource == .bluetoothZeros ? " cue=bt_zeros" : "")
+                + (haptics.flatMap { $0 == .allowed ? nil : " hapAllow=" + $0.rawValue } ?? "")
         }
     }
 
@@ -253,8 +285,34 @@ final class NativeHoldCapture {
         var armAnswered = false
         /// The earliest the input may start has passed.
         var startDue = false
+        /// The `allowBluetooth` value passed to `arm`, if this hold was prepared
+        /// at touch-down; reused by `begin` without re-reading the route on main.
+        var armedAllowBluetooth: Bool?
         /// Ends the wait for that moment, and the look at the finger then.
         var cancelStart: (() -> Void)?
+        /// Whether `live` has been sent for this hold (with vibration when the finger is down).
+        var liveSent = false
+        /// Whether any non-zero PCM has arrived during this take.
+        var hasRealAudio = false
+        /// Whether audio qualifying for `live` has arrived since the current engine
+        /// started (cleared by a configuration-change restart before `liveSent`).
+        var hasLiveAudio = false
+        /// True when `hasLiveAudio` was satisfied by 300 ms of exact zeros on a Bluetooth input.
+        var liveByBluetoothZeros = false
+        /// Consecutive all-zero 16 kHz samples flowed on the current engine without a config change.
+        var zeroFlowSamples = 0
+        /// Closed input port classification for this hold (from `begin`/`restart` or `onChange`).
+        var inputPort: NativeHoldInputPort?
+        /// Whether the single pre-audio interruption restart has been attempted.
+        var interruptionRestartAttempted = false
+        /// True while the single pre-audio interruption restart is in flight.
+        var restartingAfterInterruption = false
+        /// Monotonic uptime ms when the vibration fired (nil if `live` fired without vibration).
+        var cueFiredUptimeMs: Int?
+        /// Remaining 16 kHz samples in the 150 ms post-vibration peak window.
+        var postCueSamplesRemaining = 0
+        /// Loudest sample magnitude observed in the post-vibration peak window.
+        var postCuePeakAbs: Int32 = 0
         var timings = HoldTimings()
         var cancelTimer: (() -> Void)?
 
@@ -285,6 +343,9 @@ final class NativeHoldCapture {
         /// False while a hold's take waits for its page: its audio is kept
         /// here, in memory, and nothing is delivered.
         var adopted = true
+        /// Bumped when the input restarts after an interruption so stale
+        /// callbacks from the interrupted engine are ignored.
+        var generation = 0
 
         init(id: String, webView: WKWebView?, toPage: Bool, deliver: @escaping (Event) -> Void) {
             self.id = id
@@ -388,6 +449,41 @@ final class NativeHoldCapture {
     /// The input itself keeps to it (`NativeHoldSink`), on the thread its
     /// audio arrives on, so it holds while the main thread is stalled.
     nonisolated static let unadoptedBytes = 2 * 16_000 * 2
+    /// 150 ms of 16 kHz mono Int16 PCM measured after the vibration fires.
+    static let postCueWindowSamples = 16_000 * 150 / 1_000
+    /// 300 ms of 16 kHz mono Int16 PCM: exact zeros count on a Bluetooth input
+    /// once they have flowed this long without a configuration change.
+    static let bluetoothZeroFlowSamples = 16_000 * 300 / 1_000
+
+    static func hasNonZeroPCM(_ data: Data) -> Bool {
+        let usable = data.count - (data.count % 2)
+        guard usable > 0 else { return false }
+        return data.prefix(usable).contains { $0 != 0 }
+    }
+
+    static func maxAbsPCM(_ data: Data, skipSamples: Int = 0, maxSamples: Int) -> (samples: Int, peakAbs: Int32) {
+        let totalSamples = data.count / 2
+        guard skipSamples >= 0, skipSamples < totalSamples, maxSamples > 0 else { return (0, 0) }
+        let count = min(totalSamples - skipSamples, maxSamples)
+        var peak: Int32 = 0
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for i in skipSamples..<(skipSamples + count) {
+                let lo = UInt16(bytes[i * 2])
+                let hi = UInt16(bytes[i * 2 + 1])
+                let sample = Int16(bitPattern: lo | (hi << 8))
+                let magnitude = abs(Int32(sample))
+                if magnitude > peak { peak = magnitude }
+            }
+        }
+        return (count, peak)
+    }
+
+    static func peakDbfs(peakAbs: Int32) -> Int {
+        guard peakAbs > 0 else { return -200 }
+        let normalized = Double(peakAbs) / 32_768.0
+        return max(-200, min(0, Int((20.0 * log10(normalized)).rounded())))
+    }
 
     /// `afterQueued` runs its work once what the input already sent to the
     /// main queue has arrived (by default, the main queue's next turn);
@@ -581,13 +677,19 @@ final class NativeHoldCapture {
         running = take
         do {
             let other = audio.otherAudioPlaying
+            let allowBluetooth = audio.routeIsBluetooth
             let timings = try audio.start(
-                onPCM: receiver(for: take), onEnd: ender(for: take), onChange: changer(for: take)
+                allowBluetooth: allowBluetooth,
+                onPCM: receiver(for: take, generation: take.generation),
+                onEnd: ender(for: take, generation: take.generation),
+                onInterruption: interrupter(for: take, generation: take.generation),
+                onChange: changer(for: take, generation: take.generation)
             )
             // The page of an older Avibe drops these: kept on the phone too.
             noteTimings(
                 "hold page \(audio.route) cat=\(timings.categoryMs) act=\(timings.activateMs)"
                     + " eng=\(timings.engineMs) other=\(other ? 1 : 0)"
+                    + (timings.haptics == .allowed ? "" : " hapAllow=\(timings.haptics.rawValue)")
             )
             return .success(timings)
         } catch let error as StartError {
@@ -599,17 +701,70 @@ final class NativeHoldCapture {
         }
     }
 
-    private func receiver(for take: Take) -> @MainActor (Data) -> Void {
-        { [weak self, weak take] data in
-            guard let self, let take else { return }
+    private func receiver(for take: Take, generation: Int) -> @MainActor (Data, Int?) -> Void {
+        { [weak self, weak take] data, capturedAtMs in
+            guard let self, let take, take.generation == generation else { return }
             if self.running === take {
                 guard take.pageIsPresent else {
                     self.end(reason: "gone")
                     return
                 }
-                if let hold = take.hold, hold.timings.firstBufferAt == nil {
-                    hold.timings.firstBufferAt = self.since(hold)
-                    hold.timings.firstBufferBytes = data.count
+                if let hold = take.hold {
+                    if hold.timings.firstBufferAt == nil, !data.isEmpty {
+                        hold.timings.firstBufferAt = self.since(hold)
+                        hold.timings.firstBufferBytes = data.count
+                    }
+                    if hold.liveSent {
+                        if let cueAtMs = hold.cueFiredUptimeMs, hold.postCueSamplesRemaining > 0 {
+                            let sampleCount = data.count / 2
+                            if sampleCount > 0 {
+                                let skipSamples: Int
+                                if let capturedAtMs {
+                                    // The 16 kHz buffer ends at `capturedAtMs` and spans `durationMs`.
+                                    let durationMs = (sampleCount * 1_000) / 16_000
+                                    let startMs = capturedAtMs - durationMs
+                                    if capturedAtMs <= cueAtMs {
+                                        skipSamples = sampleCount
+                                    } else if startMs < cueAtMs {
+                                        skipSamples = min(sampleCount, (cueAtMs - startMs) * 16)
+                                    } else {
+                                        skipSamples = 0
+                                    }
+                                } else {
+                                    skipSamples = 0
+                                }
+                                let (samples, peak) = Self.maxAbsPCM(
+                                    data,
+                                    skipSamples: skipSamples,
+                                    maxSamples: hold.postCueSamplesRemaining
+                                )
+                                if samples > 0 {
+                                    hold.postCueSamplesRemaining -= samples
+                                    if peak > hold.postCuePeakAbs { hold.postCuePeakAbs = peak }
+                                    hold.timings.cuePeakDbfs = Self.peakDbfs(peakAbs: hold.postCuePeakAbs)
+                                }
+                            }
+                        }
+                    } else if Self.hasNonZeroPCM(data) {
+                        hold.hasRealAudio = true
+                        hold.hasLiveAudio = true
+                        hold.liveByBluetoothZeros = false
+                        hold.zeroFlowSamples = 0
+                        if hold.timings.interruptRestart == .noAudio {
+                            hold.timings.interruptRestart = .helped
+                        }
+                        self.fireLiveIfReady(hold)
+                    } else if data.count >= 2, hold.inputPort == .bluetooth {
+                        hold.zeroFlowSamples += data.count / 2
+                        if hold.zeroFlowSamples >= Self.bluetoothZeroFlowSamples {
+                            hold.hasLiveAudio = true
+                            hold.liveByBluetoothZeros = true
+                            if hold.timings.interruptRestart == .noAudio {
+                                hold.timings.interruptRestart = .helped
+                            }
+                            self.fireLiveIfReady(hold)
+                        }
+                    }
                 }
                 take.receive(data)
                 // The input keeps this bound itself, where its audio arrives
@@ -623,22 +778,104 @@ final class NativeHoldCapture {
         }
     }
 
-    private func ender(for take: Take) -> @MainActor (String) -> Void {
+    private func ender(for take: Take, generation: Int) -> @MainActor (String) -> Void {
         { [weak self, weak take] reason in
-            guard let self, let take, self.running === take else { return }
+            guard let self, let take, self.running === take, take.generation == generation else { return }
             self.end(reason: reason)
+        }
+    }
+
+    /// Handles an audio-session interruption during `take`. Before any real
+    /// audio has arrived (or `live` fired) on a hold whose finger is still down
+    /// or whose take is already adopted (including a locked take), the input is
+    /// started again once; otherwise, or on failure, the take ends as today.
+    private func interrupter(for take: Take, generation: Int) -> @MainActor (NativeHoldInterruptionReason) -> Void {
+        { [weak self, weak take] reason in
+            guard let self, let take, self.running === take, take.generation == generation else { return }
+            guard let hold = take.hold else {
+                self.noteTimings("hold page end=interrupted ir=\(reason.rawValue)")
+                self.end(reason: "interrupted")
+                return
+            }
+            hold.timings.interruptReason = reason
+            guard !hold.interruptionRestartAttempted,
+                  !hold.hasRealAudio,
+                  !hold.liveSent,
+                  self.isFingerDown(hold) || take.adopted,
+                  !self.isInBackground(),
+                  !VoiceCaptureAudioState.active,
+                  take.pageIsPresent
+            else {
+                self.end(reason: "interrupted")
+                return
+            }
+            hold.interruptionRestartAttempted = true
+            hold.timings.interruptRestart = .noAudio
+            hold.restartingAfterInterruption = true
+            hold.inputPort = nil
+            hold.zeroFlowSamples = 0
+            hold.hasLiveAudio = false
+            hold.liveByBluetoothZeros = false
+            take.generation += 1
+            let nextGeneration = take.generation
+            let allowBluetooth = self.audio.routeIsBluetooth
+            self.audio.restartAfterInterruption(
+                allowBluetooth: allowBluetooth,
+                onPCM: self.receiver(for: take, generation: nextGeneration),
+                onEnd: self.ender(for: take, generation: nextGeneration),
+                onInterruption: self.interrupter(for: take, generation: nextGeneration),
+                onChange: self.changer(for: take, generation: nextGeneration)
+            ) { [weak self, weak take, weak hold] result in
+                guard let self, let take, let hold,
+                      self.running === take, take.generation == nextGeneration
+                else { return }
+                hold.restartingAfterInterruption = false
+                switch result {
+                case .success(let begun):
+                    if let armed = begun.armed {
+                        hold.timings.categoryMs = armed.categoryMs
+                        hold.timings.activateMs = armed.activateMs
+                        hold.timings.prepareMs = armed.prepareMs
+                    }
+                    hold.timings.startMs = begun.startMs
+                    hold.timings.liveAt = self.since(hold)
+                    if let port = begun.inputPort {
+                        hold.inputPort = port
+                        hold.timings.inputPort = port
+                    }
+                    self.fireLiveIfReady(hold)
+                case .failure:
+                    hold.timings.interruptRestart = .failed
+                    self.end(reason: "interrupted")
+                }
+            }
         }
     }
 
     /// The engine's configuration changed under `take`: a hold's timings
     /// keep it (the page's trace and the phone's line); a take the page
     /// started has only the phone's line.
-    private func changer(for take: Take) -> @MainActor (NativeHoldInputChange) -> Void {
+    private func changer(for take: Take, generation: Int) -> @MainActor (NativeHoldInputChange) -> Void {
         { [weak self, weak take] change in
-            guard let self, let take, self.running === take else { return }
+            guard let self, let take, self.running === take, take.generation == generation else { return }
             if let hold = take.hold {
+                hold.timings.cfgAt = self.since(hold)
                 hold.timings.change = change
-                if change.restarted { hold.timings.restarts += 1 }
+                if let rawPort = change.to?.port {
+                    let port = NativeHoldInputPort.from(portType: rawPort)
+                    hold.inputPort = port
+                    hold.timings.inputPort = port
+                }
+                hold.zeroFlowSamples = 0
+                if change.restarted {
+                    hold.timings.restarts += 1
+                    // A buffer from before a restart does not count as live audio
+                    // if nothing has arrived after the restart.
+                    if !hold.liveSent {
+                        hold.hasLiveAudio = false
+                        hold.liveByBluetoothZeros = false
+                    }
+                }
             } else {
                 self.noteTimings("hold page cfg=\(change.text)")
             }
@@ -756,7 +993,8 @@ final class NativeHoldCapture {
                 hold.timings.bare = true
             } else {
                 hold.prepared = true
-                audio.arm { [weak self, weak hold] result in
+                hold.armedAllowBluetooth = false
+                audio.arm(allowBluetooth: false) { [weak self, weak hold] result in
                     guard let self, let hold else { return }
                     hold.armAnswered = true
                     switch result {
@@ -854,13 +1092,43 @@ final class NativeHoldCapture {
         max(0, uptimeMs() - hold.downAt)
     }
 
-    /// The press is a hold. The cue comes now, whatever the microphone is
-    /// doing: the haptic here, the preview in the page.
+    private func isFingerDown(_ hold: Hold) -> Bool {
+        if hold.timings.releasedAt != nil { return false }
+        if let touch = hold.touch?(), touch.liftedAt != nil { return false }
+        return true
+    }
+
+    /// Sends `live` once per take when the hold is recognised, qualifying audio
+    /// has arrived, and no interruption restart is in flight. The vibration
+    /// fires in the same turn only while the finger is still down (on a locked
+    /// take with the finger lifted, the page gives the vibration and `cueMs`
+    /// stays empty).
+    private func fireLiveIfReady(_ hold: Hold) {
+        guard !hold.liveSent,
+              hold.recognised,
+              hold.hasLiveAudio,
+              !hold.restartingAfterInterruption,
+              let take = running, take.hold === hold
+        else { return }
+        hold.liveSent = true
+        hold.timings.cueSource = hold.liveByBluetoothZeros ? .bluetoothZeros : .audio
+        if isFingerDown(hold) {
+            hold.timings.haptics = audio.ensureHapticsAllowed()
+            haptic.fire()
+            let nowMs = uptimeMs()
+            hold.cueFiredUptimeMs = nowMs
+            hold.timings.hapticAt = max(0, nowMs - hold.downAt)
+            hold.postCueSamplesRemaining = Self.postCueWindowSamples
+        }
+        sendHoldEvent(hold.webView, ["phase": "live", "take": hold.take, "surface": hold.surface])
+    }
+
+    /// The press is a hold. `recognised` goes to the page now so its card
+    /// appears; the vibration and `live` wait until the first real audio has
+    /// arrived (or fire right after `recognised` if audio already arrived).
     private func recognise(_ hold: Hold) {
         hold.recognised = true
         hold.timings.recognisedAt = since(hold)
-        haptic.fire()
-        hold.timings.hapticAt = since(hold)
         // The finger was just seen down: the input starts now if it has not.
         hold.cancelStart?()
         hold.cancelStart = nil
@@ -870,6 +1138,7 @@ final class NativeHoldCapture {
             guard let self, let hold, let take = self.running, take.hold === hold, !take.adopted else { return }
             self.discard(take, why: "unadopted")
         }
+        fireLiveIfReady(hold)
     }
 
     /// Starts the input before the hold is recognised, once it may: it is
@@ -919,12 +1188,21 @@ final class NativeHoldCapture {
         take.hold = hold
         take.adopted = false
         running = take
+        let generation = take.generation
+        // A prepared press reuses the Bluetooth choice it was armed with so
+        // main does not read the route while the audio queue may be activating.
+        let allowBluetooth = hold.armedAllowBluetooth ?? audio.routeIsBluetooth
         audio.begin(
-            onPCM: receiver(for: take), onEnd: ender(for: take), onChange: changer(for: take)
+            allowBluetooth: allowBluetooth,
+            onPCM: receiver(for: take, generation: generation),
+            onEnd: ender(for: take, generation: generation),
+            onInterruption: interrupter(for: take, generation: generation),
+            onChange: changer(for: take, generation: generation)
         ) { [weak self, weak take, weak hold] result in
             guard let self, let take, let hold else { return }
             switch result {
             case .success(let begun):
+                guard take.generation == generation else { return }
                 if let armed = begun.armed {
                     hold.timings.categoryMs = armed.categoryMs
                     hold.timings.activateMs = armed.activateMs
@@ -932,8 +1210,12 @@ final class NativeHoldCapture {
                 }
                 hold.timings.startMs = begun.startMs
                 hold.timings.liveAt = self.since(hold)
+                if let port = begun.inputPort {
+                    hold.inputPort = port
+                    hold.timings.inputPort = port
+                }
             case .failure(let error):
-                guard self.running === take else { return }
+                guard self.running === take, take.generation == generation else { return }
                 let step: String
                 switch error {
                 case .permission: step = "permission"
@@ -1201,7 +1483,8 @@ final class NativeHoldCapture {
 /// microphone began).
 let nativeHoldBatchBytes = 3_200
 
-/// The cue's haptic: made ready at touch-down, fired at recognition.
+/// The cue's haptic: made ready at touch-down, fired once qualifying audio has
+/// arrived at or after recognition while the finger is still down.
 struct NativeHoldHaptic {
     var prepare: @MainActor () -> Void
     var fire: @MainActor () -> Void
@@ -1423,6 +1706,83 @@ enum NativeHoldTaps {
     }
 }
 
+/// Closed reason codes from `AVAudioSessionInterruptionReasonKey` for the trace.
+enum NativeHoldInterruptionReason: String, Equatable, Sendable {
+    case `default` = "default"
+    case appSuspended = "app_suspended"
+    case micMuted = "mic_muted"
+    case routeDisconnected = "route_disconnected"
+    case none = "none"
+    case other = "other"
+
+    static func from(rawValue: UInt?) -> NativeHoldInterruptionReason {
+        guard let rawValue else { return .none }
+        switch rawValue {
+        case AVAudioSession.InterruptionReason.default.rawValue:
+            return .default
+        case 1:
+            // Deprecated `AVAudioSessionInterruptionReasonAppWasSuspended` (iOS 14.5-16.0).
+            return .appSuspended
+        case AVAudioSession.InterruptionReason.builtInMicMuted.rawValue:
+            return .micMuted
+        case AVAudioSession.InterruptionReason.routeDisconnected.rawValue:
+            return .routeDisconnected
+        default:
+            return .other
+        }
+    }
+
+    static func from(userInfo: [AnyHashable: Any]?) -> NativeHoldInterruptionReason {
+        from(rawValue: userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt)
+    }
+}
+
+/// Whether the single pre-audio interruption restart ran and whether audio arrived after it.
+enum NativeHoldInterruptionRestart: String, Equatable, Sendable {
+    case helped = "helped"
+    case noAudio = "no_audio"
+    case failed = "failed"
+}
+
+/// Whether `AVAudioSession.allowHapticsAndSystemSoundsDuringRecording` is in force.
+enum NativeHoldHapticAllowance: String, Equatable, Sendable {
+    case allowed = "allowed"
+    case failed = "failed"
+    case refused = "refused"
+}
+
+/// Closed input port classification shared by `voice.captureStart` and the trace.
+enum NativeHoldInputPort: String, Equatable, Sendable {
+    case builtIn = "built_in"
+    case bluetooth = "bluetooth"
+    case wired = "wired"
+    case other = "other"
+
+    static func from(portType: String?) -> NativeHoldInputPort {
+        guard let portType else { return .other }
+        switch portType {
+        case AVAudioSession.Port.builtInMic.rawValue:
+            return .builtIn
+        case AVAudioSession.Port.bluetoothHFP.rawValue,
+             AVAudioSession.Port.bluetoothA2DP.rawValue,
+             AVAudioSession.Port.bluetoothLE.rawValue:
+            return .bluetooth
+        case AVAudioSession.Port.headsetMic.rawValue,
+             AVAudioSession.Port.usbAudio.rawValue,
+             AVAudioSession.Port.lineIn.rawValue:
+            return .wired
+        default:
+            return portType.hasPrefix("Bluetooth") ? .bluetooth : .other
+        }
+    }
+}
+
+/// What satisfied `live` / vibration: non-zero audio or 300 ms of Bluetooth zeros.
+enum NativeHoldCueSource: String, Equatable, Sendable {
+    case audio = "audio"
+    case bluetoothZeros = "bluetooth_zeros"
+}
+
 /// The session and input a hold's take records with.
 @MainActor
 protocol NativeHoldCaptureAudio: AnyObject {
@@ -1432,16 +1792,34 @@ protocol NativeHoldCaptureAudio: AnyObject {
     /// The current output's port type (`Speaker`, `BluetoothA2DPOutput`…).
     var route: String { get }
     var routeIsBluetooth: Bool { get }
+    /// Ensures haptics during recording are allowed and reports whether they are in force.
+    func ensureHapticsAllowed() -> NativeHoldHapticAllowance
     /// Sets up and activates the session and makes and prepares the input,
     /// without starting it: no audio is captured. `completion` on the main actor.
-    func arm(completion: @escaping @MainActor (Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError>) -> Void)
+    func arm(
+        allowBluetooth: Bool,
+        completion: @escaping @MainActor (Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError>) -> Void
+    )
     /// Starts the prepared input (preparing it first when nothing is).
+    /// `onPCM` delivers 16 kHz mono Int16 audio and its capture-end uptime in ms;
     /// `onChange` hears each change of the engine's configuration under the
     /// take, with whether the input started again; one it did not is
-    /// followed by `onEnd("route")`.
+    /// followed by `onEnd("route")`. `onInterruption` hears an audio-session
+    /// interruption with its closed reason code.
     func begin(
-        onPCM: @escaping @MainActor (Data) -> Void,
+        allowBluetooth: Bool,
+        onPCM: @escaping @MainActor (Data, Int?) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
+        completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
+    )
+    /// Tears down the interrupted input and starts a fresh one once.
+    func restartAfterInterruption(
+        allowBluetooth: Bool,
+        onPCM: @escaping @MainActor (Data, Int?) -> Void,
+        onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     )
@@ -1458,11 +1836,14 @@ protocol NativeHoldCaptureAudio: AnyObject {
     func settle()
     func prepare()
     /// Activates the session and starts the input. `onPCM` gets 16 kHz mono
-    /// little-endian Int16 audio and `onEnd` the system's reason for ending
-    /// the input, both on the main actor; `onChange` as for `begin`.
+    /// little-endian Int16 audio with capture-end uptime in ms, `onEnd` the
+    /// system's reason for ending the input, `onInterruption` an audio-session
+    /// interruption reason, and `onChange` as for `begin`.
     func start(
-        onPCM: @escaping @MainActor (Data) -> Void,
+        allowBluetooth: Bool,
+        onPCM: @escaping @MainActor (Data, Int?) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void
     ) throws -> NativeHoldCapture.Timings
     /// Stops the input. `stopped` runs on the main actor once it has
@@ -1569,6 +1950,7 @@ final class NativeHoldEngineInput: NativeHoldRestartableInput, @unchecked Sendab
         try AudioTapInstall.install(on: input, format: format, block: tap(converter))
         engine.prepare()
         try engine.start()
+        _ = SystemNativeHoldCaptureAudio.enableHapticsDuringRecording()
     }
 }
 
@@ -1585,13 +1967,18 @@ final class NativeHoldEngineInput: NativeHoldRestartableInput, @unchecked Sendab
 /// `overflow` is called once, to stop the input.
 final class NativeHoldSink: @unchecked Sendable {
     private let lock = NSLock()
-    private var onPCM: ((Data) -> Void)?
+    private var onPCM: ((Data, Int?) -> Void)?
     private var overflow: (() -> Void)?
     /// How much may still pass before the page takes the take; nil once it has.
     private var left: Int?
 
     /// Passes audio on from here, at most `limit` bytes of it until `unlimit()`.
     func open(limit: Int, onPCM: @escaping (Data) -> Void, overflow: @escaping () -> Void) {
+        open(limit: limit, onPCM: { data, _ in onPCM(data) }, overflow: overflow)
+    }
+
+    /// Passes audio and capture timestamps on from here, at most `limit` bytes until `unlimit()`.
+    func open(limit: Int, onPCM: @escaping (Data, Int?) -> Void, overflow: @escaping () -> Void) {
         lock.lock()
         self.onPCM = onPCM
         self.overflow = overflow
@@ -1614,7 +2001,7 @@ final class NativeHoldSink: @unchecked Sendable {
         lock.unlock()
     }
 
-    func send(_ data: Data) {
+    func send(_ data: Data, capturedAtMs: Int? = nil) {
         lock.lock()
         var pass = onPCM
         var over: (() -> Void)?
@@ -1630,30 +2017,114 @@ final class NativeHoldSink: @unchecked Sendable {
             }
         }
         lock.unlock()
-        pass?(data)
+        pass?(data, capturedAtMs)
         over?()
     }
+}
+
+/// Minimal session/engine operations seam for `NativeHoldHeldInput` so restart
+/// deactivation and post-restart bounds can be exercised without real hardware.
+struct NativeHoldHeldOps: @unchecked Sendable {
+    struct PreparedEngine: @unchecked Sendable {
+        let sink: NativeHoldSink
+        let start: () throws -> Void
+        let stop: () -> Void
+        let inputState: () -> NativeHoldInputState?
+        let restartable: NativeHoldRestartableInput
+        let configurationChangeObject: AnyObject?
+    }
+
+    var configure: (_ allowBluetooth: Bool) throws -> Void
+    var activate: () throws -> Void
+    var deactivate: () -> Void
+    var restoreInactiveCategory: () -> Void
+    var makeEngine: () throws -> PreparedEngine
+    var enableHaptics: () -> NativeHoldHapticAllowance
+    var isActionButtonActive: () -> Bool
+
+    static let system = NativeHoldHeldOps(
+        configure: { allowBluetooth in
+            try SystemNativeHoldCaptureAudio.configure(allowBluetooth: allowBluetooth)
+        },
+        activate: {
+            try AVAudioSession.sharedInstance().setActive(true)
+        },
+        deactivate: {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        },
+        restoreInactiveCategory: {
+            SystemNativeHoldCaptureAudio.restoreInactiveCategory()
+        },
+        makeEngine: {
+            let engine = AVAudioEngine()
+            let input = engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            guard let converter = NativeHoldPCMConverter(input: format) else {
+                throw NativeHoldCapture.StartError.failed("format:\(Int(format.sampleRate))")
+            }
+            let sink = NativeHoldSink()
+            do {
+                try AudioTapInstall.install(on: input, format: format) { buffer, _ in
+                    guard let data = converter.convert(buffer) else { return }
+                    sink.send(data, capturedAtMs: SystemNativeHoldCaptureAudio.uptimeMs())
+                }
+            } catch {
+                throw NativeHoldCapture.StartError.failed("tap")
+            }
+            // Allocates what the start needs; the hardware starts with `start()`.
+            engine.prepare()
+            let restartable = NativeHoldEngineInput(engine: engine) { converter in
+                { buffer, _ in
+                    guard let data = converter.convert(buffer) else { return }
+                    sink.send(data, capturedAtMs: SystemNativeHoldCaptureAudio.uptimeMs())
+                }
+            }
+            return PreparedEngine(
+                sink: sink,
+                start: { try engine.start() },
+                stop: {
+                    engine.inputNode.removeTap(onBus: 0)
+                    engine.stop()
+                },
+                inputState: { NativeHoldEngineInput.state(of: engine) },
+                restartable: restartable,
+                configurationChangeObject: engine
+            )
+        },
+        enableHaptics: {
+            SystemNativeHoldCaptureAudio.enableHapticsDuringRecording()
+        },
+        isActionButtonActive: {
+            VoiceCaptureAudioState.active
+        }
+    )
 }
 
 /// The input of a hold the App recognises itself: made, started and taken
 /// down on one serial queue, so activating the session never holds up the
 /// touch that asked for it.
-private final class NativeHoldHeldInput: @unchecked Sendable {
+final class NativeHoldHeldInput: @unchecked Sendable {
     /// The queue all of this runs on, for what the input must do by itself.
     private let queue: DispatchQueue
+    private let ops: NativeHoldHeldOps
 
-    init(queue: DispatchQueue) {
+    init(queue: DispatchQueue, ops: NativeHoldHeldOps = .system) {
         self.queue = queue
+        self.ops = ops
     }
 
-    private var engine: AVAudioEngine?
+    private var prepared: NativeHoldHeldOps.PreparedEngine?
+    private var engineGeneration = 0
     private var observers: [NSObjectProtocol] = []
     /// What starts the present engine again after a change of its
     /// configuration; stopped with it at the bound of an untaken take.
     private var recovery: NativeHoldEngineRecovery?
     private var armed: NativeHoldCapture.ArmTimings?
+    private var armedAllowBluetooth: Bool?
+    /// True once the page has adopted the current take; preserved across an
+    /// interruption restart so the new sink is not re-capped at 2 s.
+    private var isUnlimited = false
     private let lock = NSLock()
-    private var sink: NativeHoldSink?
     /// Counts the takedowns asked for: work asked before one is not done
     /// once that takedown has been asked (a press that ended before its
     /// preparing even began, so quick taps do not queue up work).
@@ -1678,50 +2149,70 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
         return ticket == takedowns
     }
 
-    func arm(_ ticket: Int) -> Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError> {
+    func arm(
+        _ ticket: Int,
+        allowBluetooth: Bool
+    ) -> Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError> {
         guard isCurrent(ticket) else { return .failure(.failed("cancelled")) }
-        return arm()
+        return arm(allowBluetooth: allowBluetooth, deactivateOnFailure: false, previousAllowBluetooth: true)
     }
 
-    private func arm() -> Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError> {
-        if engine != nil, let armed { return .success(armed) }
-        let session = AVAudioSession.sharedInstance()
+    private func releaseSessionOnFailure(deactivate: Bool, restoreCategory: Bool) {
+        guard !ops.isActionButtonActive() else { return }
+        if deactivate { ops.deactivate() }
+        if restoreCategory { ops.restoreInactiveCategory() }
+    }
+
+    private func arm(
+        allowBluetooth: Bool,
+        deactivateOnFailure: Bool,
+        previousAllowBluetooth: Bool
+    ) -> Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError> {
+        if prepared != nil, let armed { return .success(armed) }
         let categoryStart = DispatchTime.now()
         do {
-            try SystemNativeHoldCaptureAudio.configure()
+            try ops.configure(allowBluetooth)
         } catch {
+            releaseSessionOnFailure(
+                deactivate: deactivateOnFailure,
+                restoreCategory: deactivateOnFailure && !previousAllowBluetooth
+            )
             return .failure(.failed("category:\((error as NSError).code)"))
         }
+        armedAllowBluetooth = allowBluetooth
         let categoryMs = SystemNativeHoldCaptureAudio.ms(since: categoryStart)
         let activateStart = DispatchTime.now()
         do {
-            try session.setActive(true)
+            try ops.activate()
         } catch {
+            releaseSessionOnFailure(
+                deactivate: deactivateOnFailure,
+                restoreCategory: !allowBluetooth || (deactivateOnFailure && !previousAllowBluetooth)
+            )
+            armedAllowBluetooth = nil
             return .failure(.failed("activate:\((error as NSError).code)"))
         }
         let activateMs = SystemNativeHoldCaptureAudio.ms(since: activateStart)
         let prepareStart = DispatchTime.now()
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard let converter = NativeHoldPCMConverter(input: format) else {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
-            return .failure(.failed("format:\(Int(format.sampleRate))"))
-        }
-        let sink = NativeHoldSink()
+        let preparedEngine: NativeHoldHeldOps.PreparedEngine
         do {
-            try AudioTapInstall.install(on: input, format: format) { buffer, _ in
-                guard let data = converter.convert(buffer) else { return }
-                sink.send(data)
-            }
+            preparedEngine = try ops.makeEngine()
+        } catch let error as NativeHoldCapture.StartError {
+            releaseSessionOnFailure(
+                deactivate: true,
+                restoreCategory: !allowBluetooth || (deactivateOnFailure && !previousAllowBluetooth)
+            )
+            armedAllowBluetooth = nil
+            return .failure(error)
         } catch {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
-            return .failure(.failed("tap"))
+            releaseSessionOnFailure(
+                deactivate: true,
+                restoreCategory: !allowBluetooth || (deactivateOnFailure && !previousAllowBluetooth)
+            )
+            armedAllowBluetooth = nil
+            return .failure(.failed("engine:\((error as NSError).code)"))
         }
-        // Allocates what the start needs; the hardware starts with `start()`.
-        engine.prepare()
-        self.engine = engine
-        self.sink = sink
+        self.prepared = preparedEngine
         let timings = NativeHoldCapture.ArmTimings(
             categoryMs: categoryMs, activateMs: activateMs,
             prepareMs: SystemNativeHoldCaptureAudio.ms(since: prepareStart)
@@ -1732,93 +2223,156 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
 
     func begin(
         _ ticket: Int,
-        onPCM: @escaping (Data) -> Void,
+        allowBluetooth: Bool,
+        onPCM: @escaping (Data, Int?) -> Void,
         onEnd: @escaping (String) -> Void,
+        onInterruption: @escaping (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping (NativeHoldInputChange) -> Void
     ) -> Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError> {
         guard isCurrent(ticket) else { return .failure(.failed("cancelled")) }
         var armedNow: NativeHoldCapture.ArmTimings?
-        if engine == nil {
-            switch arm() {
+        if prepared == nil {
+            switch arm(allowBluetooth: allowBluetooth, deactivateOnFailure: false, previousAllowBluetooth: true) {
             case .success(let timings): armedNow = timings
             case .failure(let error): return .failure(error)
             }
         }
-        guard let engine, let sink else { return .failure(.failed("engine:0")) }
+        return startArmed(
+            armedNow: armedNow,
+            onPCM: onPCM,
+            onEnd: onEnd,
+            onInterruption: onInterruption,
+            onChange: onChange
+        )
+    }
+
+    func restartAfterInterruption(
+        _ ticket: Int,
+        allowBluetooth: Bool,
+        onPCM: @escaping (Data, Int?) -> Void,
+        onEnd: @escaping (String) -> Void,
+        onInterruption: @escaping (NativeHoldInterruptionReason) -> Void,
+        onChange: @escaping (NativeHoldInputChange) -> Void
+    ) -> Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError> {
+        guard isCurrent(ticket) else { return .failure(.failed("cancelled")) }
+        let keepUnlimited = isUnlimited
+        let previousAllowBluetooth = armedAllowBluetooth ?? true
+        takeDown(deactivate: false)
+        isUnlimited = keepUnlimited
+        let armedNow: NativeHoldCapture.ArmTimings
+        switch arm(
+            allowBluetooth: allowBluetooth,
+            deactivateOnFailure: true,
+            previousAllowBluetooth: previousAllowBluetooth
+        ) {
+        case .success(let timings): armedNow = timings
+        case .failure(let error): return .failure(error)
+        }
+        return startArmed(
+            armedNow: armedNow,
+            onPCM: onPCM,
+            onEnd: onEnd,
+            onInterruption: onInterruption,
+            onChange: onChange
+        )
+    }
+
+    private func startArmed(
+        armedNow: NativeHoldCapture.ArmTimings?,
+        onPCM: @escaping (Data, Int?) -> Void,
+        onEnd: @escaping (String) -> Void,
+        onInterruption: @escaping (NativeHoldInterruptionReason) -> Void,
+        onChange: @escaping (NativeHoldInputChange) -> Void
+    ) -> Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError> {
+        guard let prepared else { return .failure(.failed("engine:0")) }
+        engineGeneration += 1
+        let gen = engineGeneration
         // Until the page takes the take, no more than the bound passes, and
         // the input stops itself there, on this queue: neither waits for the
         // main thread, which may be stalled.
-        sink.open(limit: NativeHoldCapture.unadoptedBytes, onPCM: onPCM) { [weak self, weak engine, queue] in
+        prepared.sink.open(limit: NativeHoldCapture.unadoptedBytes, onPCM: onPCM) { [weak self, queue] in
             queue.async {
                 // An input already taken down ended its take another way.
-                guard let self, let engine, self.stopAtTheBound(engine) else { return }
+                guard let self, self.stopAtTheBound(generation: gen) else { return }
                 onEnd("unadopted")
             }
         }
+        if isUnlimited { prepared.sink.unlimit() }
         let start = DispatchTime.now()
         do {
-            try engine.start()
+            try prepared.start()
         } catch {
-            takeDown(deactivate: true)
+            takeDown(deactivate: !ops.isActionButtonActive())
             return .failure(.failed("engine:\((error as NSError).code)"))
         }
         let startMs = SystemNativeHoldCaptureAudio.ms(since: start)
-        let recovery = NativeHoldEngineRecovery(input: NativeHoldEngineInput.state(of: engine))
+        _ = ops.enableHaptics()
+        let initialState = prepared.inputState()
+        let recovery = NativeHoldEngineRecovery(input: initialState)
         self.recovery = recovery
-        let restartable = NativeHoldEngineInput(engine: engine) { converter in
-            { buffer, _ in
-                guard let data = converter.convert(buffer) else { return }
-                sink.send(data)
-            }
-        }
+        let restartable = prepared.restartable
         let center = NotificationCenter.default
         observers = [
             center.addObserver(
                 forName: AVAudioSession.interruptionNotification,
                 object: AVAudioSession.sharedInstance(),
                 queue: nil
-            ) { note in
+            ) { [weak self, queue] note in
                 let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
                     .flatMap(AVAudioSession.InterruptionType.init(rawValue:))
                 guard type == .began else { return }
-                onEnd("interrupted")
-            },
-            center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) {
-                [weak self, queue, engineID = ObjectIdentifier(engine)] _ in
-                // On this input's queue, as everything else it does.
+                let reason = NativeHoldInterruptionReason.from(userInfo: note.userInfo)
                 queue.async {
-                    // An input already taken down, or stopped at the bound,
-                    // ended its take another way.
-                    guard let self, self.engine.map(ObjectIdentifier.init) == engineID,
+                    guard let self, self.engineGeneration == gen, self.prepared != nil,
                           !recovery.stopped
                     else { return }
-                    let change = recovery.changed(restartable)
-                    onChange(change)
-                    if !change.restarted { onEnd("route") }
+                    onInterruption(reason)
                 }
             },
         ]
-        return .success(.init(armed: armedNow, startMs: startMs))
+        if let cfgObject = prepared.configurationChangeObject {
+            observers.append(
+                center.addObserver(forName: .AVAudioEngineConfigurationChange, object: cfgObject, queue: nil) {
+                    [weak self, queue] _ in
+                    // On this input's queue, as everything else it does.
+                    queue.async {
+                        // An input already taken down, or stopped at the bound,
+                        // ended its take another way.
+                        guard let self, self.engineGeneration == gen, self.prepared != nil,
+                              !recovery.stopped
+                        else { return }
+                        let change = recovery.changed(restartable)
+                        onChange(change)
+                        if !change.restarted { onEnd("route") }
+                    }
+                }
+            )
+        }
+        return .success(.init(
+            armed: armedNow,
+            startMs: startMs,
+            inputPort: NativeHoldInputPort.from(portType: initialState?.port)
+        ))
     }
 
     /// The page took the take: its audio is no longer bounded.
     func unlimit() {
-        sink?.unlimit()
+        isUnlimited = true
+        prepared?.sink.unlimit()
     }
 
     /// The input reached the bound of a take no page has taken: it stops
     /// here. The take's end, and the session's, follow from the main thread
-    /// when it can (`takeDown`). False when `stopping` is no longer the
-    /// input.
-    private func stopAtTheBound(_ stopping: AVAudioEngine) -> Bool {
-        guard engine === stopping else { return false }
+    /// when it can (`takeDown`). False when `generation` is no longer the
+    /// active input.
+    private func stopAtTheBound(generation: Int) -> Bool {
+        guard engineGeneration == generation, let prepared else { return false }
         // Nothing starts it again: a change of its configuration now finds
         // no one listening, and one already queued finds it stopped here.
         recovery?.stop()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
-        stopping.inputNode.removeTap(onBus: 0)
-        stopping.stop()
+        prepared.stop()
         return true
     }
 
@@ -1830,19 +2384,25 @@ private final class NativeHoldHeldInput: @unchecked Sendable {
         recovery?.stop()
         recovery = nil
         armed = nil
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+        let wasBluetooth = armedAllowBluetooth ?? true
+        armedAllowBluetooth = nil
+        isUnlimited = false
+        let current = prepared
+        if let current {
+            current.stop()
+            // After the engine has stopped: what it sent until then is the
+            // take's, and nothing reaches this sink again.
+            current.sink.close()
         }
-        // After the engine has stopped: what it sent until then is the
-        // take's, and nothing reaches this sink again.
-        sink?.close()
-        sink = nil
         stopped?()
-        guard engine != nil else { return }
-        engine = nil
+        guard current != nil else { return }
+        prepared = nil
+        engineGeneration += 1
         guard deactivate else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        ops.deactivate()
+        if !wasBluetooth {
+            ops.restoreInactiveCategory()
+        }
     }
 }
 
@@ -1854,6 +2414,8 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
     private let held: NativeHoldHeldInput
     /// Whether `held` may hold an input (asked for on `queue`, not yet taken down).
     private var heldInUse = false
+    /// Whether the page-started take (`start`) allowed Bluetooth HFP.
+    private var startAllowBluetooth = true
 
     init() {
         let queue = DispatchQueue(label: "bot.avibe.ios.hold-capture", qos: .userInteractive)
@@ -1878,18 +2440,27 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
         return AVAudioSession.sharedInstance().currentRoute.outputs.contains { bluetooth.contains($0.portType) }
     }
 
-    func arm(completion: @escaping @MainActor (Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError>) -> Void) {
+    func ensureHapticsAllowed() -> NativeHoldHapticAllowance {
+        Self.enableHapticsDuringRecording()
+    }
+
+    func arm(
+        allowBluetooth: Bool,
+        completion: @escaping @MainActor (Result<NativeHoldCapture.ArmTimings, NativeHoldCapture.StartError>) -> Void
+    ) {
         heldInUse = true
         let ticket = held.ticket()
         queue.async { [held] in
-            let result = held.arm(ticket)
+            let result = held.arm(ticket, allowBluetooth: allowBluetooth)
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(result) } }
         }
     }
 
     func begin(
-        onPCM: @escaping @MainActor (Data) -> Void,
+        allowBluetooth: Bool,
+        onPCM: @escaping @MainActor (Data, Int?) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     ) {
@@ -1898,8 +2469,41 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
         queue.async { [held] in
             let result = held.begin(
                 ticket,
-                onPCM: { data in DispatchQueue.main.async { MainActor.assumeIsolated { onPCM(data) } } },
+                allowBluetooth: allowBluetooth,
+                onPCM: { data, capturedAtMs in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { onPCM(data, capturedAtMs) } }
+                },
                 onEnd: { reason in DispatchQueue.main.async { MainActor.assumeIsolated { onEnd(reason) } } },
+                onInterruption: { reason in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { onInterruption(reason) } }
+                },
+                onChange: { change in DispatchQueue.main.async { MainActor.assumeIsolated { onChange(change) } } }
+            )
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(result) } }
+        }
+    }
+
+    func restartAfterInterruption(
+        allowBluetooth: Bool,
+        onPCM: @escaping @MainActor (Data, Int?) -> Void,
+        onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
+        onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
+        completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
+    ) {
+        heldInUse = true
+        let ticket = held.ticket()
+        queue.async { [held] in
+            let result = held.restartAfterInterruption(
+                ticket,
+                allowBluetooth: allowBluetooth,
+                onPCM: { data, capturedAtMs in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { onPCM(data, capturedAtMs) } }
+                },
+                onEnd: { reason in DispatchQueue.main.async { MainActor.assumeIsolated { onEnd(reason) } } },
+                onInterruption: { reason in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { onInterruption(reason) } }
+                },
                 onChange: { change in DispatchQueue.main.async { MainActor.assumeIsolated { onChange(change) } } }
             )
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(result) } }
@@ -1937,28 +2541,65 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
         return true
     }
 
-    nonisolated static func configure() throws {
+    nonisolated static func categoryOptions(allowBluetooth: Bool) -> AVAudioSession.CategoryOptions {
+        allowBluetooth ? [.defaultToSpeaker, .allowBluetooth] : [.defaultToSpeaker]
+    }
+
+    @discardableResult
+    nonisolated static func enableHapticsDuringRecording(
+        on session: AVAudioSession = .sharedInstance(),
+        force: Bool = false
+    ) -> NativeHoldHapticAllowance {
+        if !force, session.allowHapticsAndSystemSoundsDuringRecording {
+            return .allowed
+        }
+        do {
+            try session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        } catch {
+            return .failed
+        }
+        return session.allowHapticsAndSystemSoundsDuringRecording ? .allowed : .refused
+    }
+
+    @discardableResult
+    nonisolated static func configure(allowBluetooth: Bool = true) throws -> NativeHoldHapticAllowance {
         // As WebKit's own capture: speech in, the page's sounds still from
         // the speaker; nothing else's audio is interrupted until a take.
+        // Omitting `.allowBluetooth` when output is not Bluetooth prevents
+        // taking a connected HFP headset input before falling back to built-in.
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
             mode: .default,
-            options: [.defaultToSpeaker, .allowBluetooth]
+            options: categoryOptions(allowBluetooth: allowBluetooth)
         )
         // The cue is a haptic felt while the microphone runs: the system
         // mutes haptics during recording unless the session allows them
         // (set after the category, which resets it).
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        return enableHapticsDuringRecording(on: session, force: true)
+    }
+
+    /// Restores the inactive session category with `.allowBluetooth` after a
+    /// non-Bluetooth take deactivates, so the next take and WebKit's own
+    /// capture still see a Bluetooth headset if one is worn later.
+    nonisolated static func restoreInactiveCategory(on session: AVAudioSession = .sharedInstance()) {
+        try? session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: categoryOptions(allowBluetooth: true)
+        )
+        _ = enableHapticsDuringRecording(on: session, force: true)
     }
 
     func prepare() {
-        try? Self.configure()
+        try? Self.configure(allowBluetooth: true)
     }
 
     func start(
-        onPCM: @escaping @MainActor (Data) -> Void,
+        allowBluetooth: Bool,
+        onPCM: @escaping @MainActor (Data, Int?) -> Void,
         onEnd: @escaping @MainActor (String) -> Void,
+        onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void
     ) throws -> NativeHoldCapture.Timings {
         let session = AVAudioSession.sharedInstance()
@@ -1966,15 +2607,20 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
         do {
             // Every time: an Action Button take or WebKit may have left the
             // session mixable, ducking, or without the speaker and headsets.
-            try Self.configure()
+            try Self.configure(allowBluetooth: allowBluetooth)
         } catch {
             throw NativeHoldCapture.StartError.failed("category:\((error as NSError).code)")
         }
+        startAllowBluetooth = allowBluetooth
         let categoryMs = Self.ms(since: categoryStart)
         let activateStart = DispatchTime.now()
         do {
             try session.setActive(true)
         } catch {
+            if !allowBluetooth, !VoiceCaptureAudioState.active {
+                Self.restoreInactiveCategory(on: session)
+            }
+            startAllowBluetooth = true
             throw NativeHoldCapture.StartError.failed("activate:\((error as NSError).code)")
         }
         let activateMs = Self.ms(since: activateStart)
@@ -1985,12 +2631,20 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
         let format = input.outputFormat(forBus: 0)
         guard let converter = NativeHoldPCMConverter(input: format) else {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            if !allowBluetooth, !VoiceCaptureAudioState.active {
+                Self.restoreInactiveCategory(on: session)
+            }
+            startAllowBluetooth = true
             throw NativeHoldCapture.StartError.failed("format:\(Int(format.sampleRate))")
         }
         do {
             try AudioTapInstall.install(on: input, format: format, block: Self.tap(converter: converter, onPCM: onPCM))
         } catch {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            if !allowBluetooth, !VoiceCaptureAudioState.active {
+                Self.restoreInactiveCategory(on: session)
+            }
+            startAllowBluetooth = true
             throw NativeHoldCapture.StartError.failed("tap")
         }
         engine.prepare()
@@ -1999,30 +2653,41 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
         } catch {
             input.removeTap(onBus: 0)
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            if !allowBluetooth, !VoiceCaptureAudioState.active {
+                Self.restoreInactiveCategory(on: session)
+            }
+            startAllowBluetooth = true
             throw NativeHoldCapture.StartError.failed("engine:\((error as NSError).code)")
         }
+        let haptics = Self.enableHapticsDuringRecording(on: session)
+        let initialState = NativeHoldEngineInput.state(of: engine)
         self.engine = engine
-        let recovery = NativeHoldEngineRecovery(input: NativeHoldEngineInput.state(of: engine))
+        let recovery = NativeHoldEngineRecovery(input: initialState)
         let restartable = NativeHoldEngineInput(engine: engine) { converter in
             Self.tap(converter: converter, onPCM: onPCM)
         }
         let center = NotificationCenter.default
+        let engineID = ObjectIdentifier(engine)
         observers = [
             center.addObserver(
                 forName: AVAudioSession.interruptionNotification,
                 object: session,
                 queue: .main
-            ) { note in
+            ) { [weak self] note in
                 let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
                     .flatMap(AVAudioSession.InterruptionType.init(rawValue:))
                 guard type == .began else { return }
-                MainActor.assumeIsolated { onEnd("interrupted") }
+                let reason = NativeHoldInterruptionReason.from(userInfo: note.userInfo)
+                MainActor.assumeIsolated {
+                    guard let self, self.engine.map(ObjectIdentifier.init) == engineID else { return }
+                    onInterruption(reason)
+                }
             },
             center.addObserver(
                 forName: .AVAudioEngineConfigurationChange,
                 object: engine,
                 queue: .main
-            ) { [weak self, engineID = ObjectIdentifier(engine)] _ in
+            ) { [weak self] _ in
                 // The input changed under the take: it stopped. While an
                 // input remains it starts again; with none, what was
                 // recorded goes on to be sent.
@@ -2034,7 +2699,13 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
                 }
             },
         ]
-        return .init(activateMs: activateMs, engineMs: Self.ms(since: engineStart), categoryMs: categoryMs)
+        return .init(
+            activateMs: activateMs,
+            engineMs: Self.ms(since: engineStart),
+            categoryMs: categoryMs,
+            haptics: haptics,
+            inputPort: NativeHoldInputPort.from(portType: initialState?.port)
+        )
     }
 
     func stop(stopped: @escaping @MainActor () -> Void) {
@@ -2050,22 +2721,33 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
             engine.stop()
         }
         engine = nil
+        let wasBluetooth = startAllowBluetooth
+        startAllowBluetooth = true
         // An Action Button take that has the session now keeps it.
         guard !VoiceCaptureAudioState.active else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        if !wasBluetooth {
+            Self.restoreInactiveCategory(on: session)
+        }
     }
 
     /// Made outside the main actor: the block runs on the audio thread.
     private nonisolated static func tap(
         converter: NativeHoldPCMConverter,
-        onPCM: @escaping @MainActor (Data) -> Void
+        onPCM: @escaping @MainActor (Data, Int?) -> Void
     ) -> AVAudioNodeTapBlock {
         { buffer, _ in
             guard let data = converter.convert(buffer) else { return }
+            let capturedAtMs = uptimeMs()
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { onPCM(data) }
+                MainActor.assumeIsolated { onPCM(data, capturedAtMs) }
             }
         }
+    }
+
+    nonisolated static func uptimeMs() -> Int {
+        Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
     }
 
     nonisolated static func ms(since start: DispatchTime) -> Int {

@@ -14,6 +14,7 @@ import type { WorkbenchMessage } from '@/context/ApiContext';
 
 import { isConversationResetNotice } from './chatMessageTypes';
 import { chatRowKind, isAgentAuthored } from './chatRowKind';
+import { isRetryInput } from './chatTrigger';
 import {
   bindCitations,
   findCitation,
@@ -488,7 +489,7 @@ function visibleTranscriptBlocks(
   showHarnessMessages: boolean,
 ): string[] {
   const row = chatRowKind(message);
-  if (row.kind === 'harness' && !showHarnessMessages) return [];
+  if (row.kind === 'harness' && (!showHarnessMessages || isRetryInput(message))) return [];
   if (row.kind === 'notify' && isConversationResetNotice(message)) return [];
   if (row.kind === 'notify' && message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return [];
