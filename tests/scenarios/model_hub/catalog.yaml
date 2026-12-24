@@ -12,6 +12,7 @@ capability:
     - tests/test_model_hub_capability_evidence.py
     - tests/test_provider_overlay.py
     - tests/test_hosted_activity.py
+    - ui/src/components/settings/models/Balance.test.tsx
     - ui/src/components/workbench/HostedToolRow.test.tsx
     - ui/src/lib/backendModels.test.ts
     - ui/src/components/workbench/AgentRoutePicker.test.tsx
