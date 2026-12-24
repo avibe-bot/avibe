@@ -116,7 +116,7 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     for payload, row in zip(payloads, rows):
         payload.update(partner=payload.get("partner"), sentence=_sentence(row, context), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
-                       capabilities={"can_chat": editable and row["visibility"] != "topic",
+                       capabilities={"can_chat": editable,
                                      "can_move": editable, "can_edit": editable})
     return {p["id"]: p for p in payloads}
 
@@ -165,7 +165,7 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         c.scope_id.is_(None) if place == "root" else c.scope_id == access.project_scope_id(place)
     )
     keys = defaultdict(list)
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe")
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.partner_topic_owner(context))
     unread_projects = {}
     totals = defaultdict(int)
     for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at)).where(
@@ -220,11 +220,11 @@ def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answ
     return row if context.can_manage_instance or access.can_read_project(conn, context, row.native_id) else None
 
 
-def unread_places(conn: Connection, counts: dict) -> dict:
+def unread_places(conn: Connection, counts: dict, *, context=None) -> dict:
     """Input is the recipient's Inbox map, on this same read snapshot."""
     if not counts:
         return {}
-    query = _live_placement().where(agent_sessions.c.id.in_(counts.keys()), sessions._not_bot_session(conn))
+    query = _live_placement(context).where(agent_sessions.c.id.in_(counts.keys()), sessions._not_bot_session(conn))
     return {r.id: r.native_id for r in conn.execute(query) if access.project_id_from_scope_id(r.scope_id) == r.native_id}
 
 
@@ -244,7 +244,7 @@ def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     require_enabled(conn)
     if not placement(conn, context, sid):
         raise ListError(404, "not_found")
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid)
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.partner_topic_owner(context))
     return {"row": _rows(conn, [sid], counts, context)[sid]}
 
 

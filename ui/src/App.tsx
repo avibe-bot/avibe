@@ -17,6 +17,7 @@ import { Workbench } from './components/Workbench';
 import { SearchPage } from './components/workbench/SearchPage';
 import {
   AgentsPage,
+  BalancePage,
   ChannelList,
   ChatPage,
   HarnessPage,
@@ -1291,6 +1292,7 @@ const WorkbenchRouteSurface = () => {
     <Route path="/inbox" element={<InboxPage onOpenSearch={openSearch} />} />
     <Route path="/search" element={<SearchPage />} />
     <Route path="/agents" element={<AgentsPage />} />
+    <Route path="/balance/:id" element={<InstanceManageGate><ModelHubCapabilityGate><BalancePage /></ModelHubCapabilityGate></InstanceManageGate>} />
     <Route path="/skills" element={<SkillsPage />} />
     <Route path="/harness" element={<HarnessPage />} />
     <Route path="/vaults" element={<VaultsPage />} />

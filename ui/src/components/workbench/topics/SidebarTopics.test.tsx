@@ -639,7 +639,7 @@ describe('SidebarTopics (desktop sidebar)', () => {
 
     // 4. Wired TopicPlusMenu in heading + per-Project + navigates to /topics/new.
     expect(section.querySelector('[data-topics-plus]')).toBeTruthy();
-    fireEvent.click(within(oakGroup).getByRole('button', { name: 'workbench.addSession' }));
+    fireEvent.click(within(oakGroup).getByRole('button', { name: 'topics.new.inProject' }));
     expect(screen.getByTestId('new-topic-page')).toBeTruthy();
   });
 
