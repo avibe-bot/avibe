@@ -743,7 +743,9 @@ class ScheduledTaskService:
         # The store and mirror generation ``reconcile_jobs`` last applied.
         self._job_reconcile_applied: tuple[Any, int] = (None, 0)
         self._one_shot_job_identities: Dict[str, tuple[str, str, str, str]] = {}
-        self._running = False
+        # None permits standalone scheduler use before start(). Only False
+        # means shutdown or lease loss has closed this generation to firings.
+        self._running: bool | None = None
         self._watch_store_restart_count = 0
         # Claimed requests currently executing, keyed by request id, so a
         # single slow/hung turn can't stall delivery of every other request.
@@ -2669,6 +2671,9 @@ class ScheduledTaskService:
         before an edit cannot terminalize the replacement definition.
         """
 
+        # A callback refused during shutdown is not a failed or missed Task.
+        if self._running is False:
+            return
         job_id = str(event.job_id)
         identity = self._one_shot_job_identities.get(job_id)
         if identity is None:
@@ -2796,7 +2801,7 @@ class ScheduledTaskService:
         expected_updated_at: Optional[str] = None,
         expected_job_id: Optional[str] = None,
     ) -> None:
-        if not self._owns_service_instance():
+        if self._running is False or not self._owns_service_instance():
             return
         due = self._cron_due.pop(task_id, None) if expected_job_id == task_id else None
         if expected_job_id is not None and self._job_ids.get(task_id) != expected_job_id:
@@ -2805,6 +2810,8 @@ class ScheduledTaskService:
             return
         with track_read_op("scheduler_tick"):
             task = await self._run_runtime_sync(self.store.refresh_task, task_id)
+        if self._running is False:
+            return
         if not task or not task.enabled:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
@@ -2849,6 +2856,8 @@ class ScheduledTaskService:
                 **({"cron_due_at": due.isoformat()} if due else {}),
             )
         except Exception as exc:
+            if self._running is False:
+                return
             if expected_run_at is None or expected_job_id is None:
                 raise
             error = self._t(
@@ -2867,6 +2876,8 @@ class ScheduledTaskService:
                 _publish_task_definitions_updated()
                 return
             raise
+        if self._running is False:
+            return  # A committed Run is already durable for the next service.
         if queued is not None:
             if expected_run_at is not None:
                 # The SQLite enqueue atomically retired the definition with this
