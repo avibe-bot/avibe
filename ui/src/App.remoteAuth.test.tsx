@@ -546,6 +546,7 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
       </MemoryRouter>,
     );
     expect(await screen.findByText('projects')).toBeTruthy();
+    await waitFor(() => expect(mounts).toBe(1));
     const draft = screen.getByLabelText('draft') as HTMLInputElement;
     draft.value = 'half a sentence';
 

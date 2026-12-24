@@ -78,7 +78,7 @@ import { ComposerBridgeProvider } from './context/ComposerBridgeProvider';
 import { UnsavedChangesProvider } from './context/UnsavedChangesProvider';
 import { AgentationToggle } from './components/AgentationToggle';
 import { PwaLoopbackLinkGuard } from './components/PwaLoopbackLinkGuard';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
     checkRemoteAuthForPath,
@@ -465,7 +465,8 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     }, [isSetupRoute]);
 
     // Declared before the check below, so that check reads what this render shows.
-    useEffect(() => {
+    // Layout effect: an experiment event firing right after commit must see `'ready'`.
+    useLayoutEffect(() => {
         guardStatusRef.current = guardStatus;
     }, [guardStatus]);
 
