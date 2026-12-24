@@ -86,6 +86,7 @@ from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_w
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
     SQLiteBackgroundTaskStore,
+    _sqlite_read_snapshot,
     apply_live_agent_run_cancellation_in_connection,
     normalize_run_status,
     run_update_event_transaction,
@@ -7015,8 +7016,7 @@ class SessionTurnManager:
         writer, before the native dispatch.
         """
 
-        with self._sqlite_engine().connect() as conn:
-            conn.exec_driver_sql("BEGIN")  # Read the Turn and its Deliveries before or after acceptance, never across it.
+        with self._sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or turn["state"] != "starting":
                 return None

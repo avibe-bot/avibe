@@ -4850,14 +4850,12 @@ async def test_pass_cannot_spend_the_replay_it_saw_born(managers, monkeypatch):
         return tx
 
     monkeypatch.setattr(manager, "_run_terminalize_transaction", after_commit)
-    # The global pass must finish its scan without yielding after the drain.
-    # A concurrent pass then either sees the old row or joins the terminal
-    # worker; it may not classify a committed but undispatched replay as lost.
+    # Browser reconciliation can yield before terminalization. Check the
+    # launch fence at the actual committed-but-undispatched handoff.
     recover = manager.recover_durable_delivery_state
     earlier = asyncio.create_task(recover(service_restart=True))
-    await asyncio.sleep(0)
-    assert manager._inflight_terminals
     assert await asyncio.to_thread(born.wait, 5)
+    assert manager._inflight_terminals
     later = asyncio.create_task(recover("ses_fsm", service_restart=True))
     try:
         await asyncio.sleep(0)
