@@ -205,9 +205,9 @@ export const RelayBalance: React.FC<{
                   <span className={cn('truncate text-xs', refused ? 'model-hub-accent-ink--gold' : 'text-muted')}>
                     {refused
                       ? t(source.error_key as never)
-                      : models.length > 1
-                        ? t('settings.models.balance.models', { model: models[0].id, count: models.length })
-                        : models[0]?.id}
+                      : models.length > 0 && (models.length === 1
+                        ? models[0].id
+                        : t('settings.models.balance.models', { model: models[0].id, count: models.length }))}
                   </span>
                 </span>
                 <span className="flex shrink-0 flex-col items-end gap-0.5 text-xs tabular-nums text-muted">
