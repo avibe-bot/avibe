@@ -61,7 +61,8 @@ async def test_command_serializes_rewrites_and_replays_only_the_matching_receipt
     assert answers[winner] == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=False)
     assert answers[1-winner]['code'] == 'stale' and answers[1-winner]['current_ref'] == f'{mid}@2'
     row = _row(engine, mid)
-    assert row['content_text'] == row['content']['text'] == ('first', 'second')[winner]
+    assert row['content_text'] == ('first', 'second')[winner]
+    assert 'text' not in row['content']
     assert row['content'].get('quick_replies') == (['new'], None)[winner]
     for key in ('id', 'created_at', 'context_seq', 'delivered_at', 'read_at', 'metadata_json'):
         assert row[key] == before[key]
@@ -78,7 +79,7 @@ async def test_withdrawal_consumes_unread_once_and_no_command_reopens_it(live):
     result = _call(engine, f'{mid}@1')
     assert result == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=True)
     after = _row(engine, mid)
-    assert after['content_text'] == after['content']['text'] == ''
+    assert after['content_text'] == '' and 'text' not in after['content']
     assert after['read_at'] and after['content']['withdrawn'] and after['content']['revised_at']
     assert not after['content'].get('quick_replies')
     assert _call(engine, f'{mid}@1') == {**result, 'changed': False, 'replayed': True}
@@ -537,9 +538,10 @@ async def test_reply_setting_at_command_time_controls_button_parsing(live):
         payload = new_request('room.rewrite', args).to_payload()
         payload['caller_env'] = {'AVIBE_SESSION_ID': SID}
         assert (await handle_control_request(controller, payload))['payload']['changed']
-        content = _row(engine, mid)['content']
-        assert content['text'] == ('question' if enabled else text)
-        assert content.get('quick_replies') == (['yes'] if enabled else None)
+        row = _row(engine, mid)
+        assert row['content_text'] == ('question' if enabled else text)
+        assert 'text' not in row['content']
+        assert row['content'].get('quick_replies') == (['yes'] if enabled else None)
 
 
 @pytest.mark.parametrize('text', ['\t\x00\x01\x7f\u200b\u200e\u2066 ', '<silent>hidden</silent>\n---\n[yes]'])
