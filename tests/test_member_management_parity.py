@@ -508,7 +508,10 @@ def test_complete_registered_api_management_inventory():
     # + 7 direct Owner topic methods.
     # + 2 Owner-only revise-latest setting methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
-    assert len(endpoints) == 500
+    # + 1 Member read of model supply for visible Bots.
+    assert len(endpoints) == 501
+    assert ("GET", "/api/models/bots") in endpoints
+    assert http_authorization_policy("GET", "/api/models/bots").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
