@@ -186,8 +186,9 @@ def test_sub2api_plan_reports_each_period_and_marks_the_unlimited_one():
     # The relay clears a finished week at the next request only; until then its figure is last week's.
     assert parse_sub2api(json.dumps(PLAN), now=NOW + timedelta(days=5))["limits"][1]["used"] == 0
     assert parse_sub2api(json.dumps({**PLAN, "subscription": None}), now=NOW)["limits"] == []
-    far = {**PLAN["subscription"], "weekly_window_start": "9999-12-30T00:00:00Z"}
-    assert parse_sub2api(json.dumps({**PLAN, "subscription": far}), now=NOW)["limits"][1]["resets_at"] is None
+    for far in ("9999-12-30T00:00:00Z", "9999-12-24T23:00:00-05:00"):
+        plan = {**PLAN["subscription"], "weekly_window_start": far}
+        assert parse_sub2api(json.dumps({**PLAN, "subscription": plan}), now=NOW)["limits"][1]["resets_at"] is None
 
 
 def test_deepseek_reports_each_currency():
@@ -244,6 +245,30 @@ async def test_keys_on_one_wallet_are_one_balance_even_while_it_falls():
         (99.96, ["a", "b", "c"]), (7.5, ["other"]),
     ]
     assert host.recognized == [RELAY]
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_stops_answering_between_two_reads_of_a_key_is_left_alone():
+    host = _Host()
+    host.wallets = {"a": 50.0, "b": 50.0, "c": 50.0}
+    book, refs = host.book(), [_ref(key) for key in "abc"]
+    await book.summary(refs)
+    host.asked.clear()
+    host.now += BALANCE_REFRESH_INTERVAL
+
+    def spend():
+        for key in host.wallets:
+            host.wallets[key] -= 1
+        if len(host.asked) == 3:
+            host.answers = {"a": BalanceError("rate_limited", host_wide=True, retry_after_seconds=1200)}
+
+    host.after_read = spend
+    [account] = (await book.summary(refs, force=True))["accounts"]
+    # The fourth request was refused: the three figures stand, and nothing more is asked for 20 minutes.
+    assert [(item["amount"], item["source_ids"]) for item in account["balances"]] == [(48.0, ["a", "b", "c"])]
+    host.now += timedelta(minutes=19)
+    await book.summary(refs, force=True)
+    assert host.asked == ["a", "b", "c", "a"]
 
 
 @pytest.mark.asyncio
@@ -424,7 +449,8 @@ async def test_a_clock_set_back_ends_no_reading_for_good():
         "grant": ["cred_a", None], "fetched_at": "2026-12-24T11:59:00Z",
         "figures": {"basis": "balance", "balances": balances, "limits": limits, "expires_at": None, "expiry_known": False,
                     "currency": "USD", "today_spend": None, "month_spend": None},
-    }}}}}) for balances, limits in ((None, []), ([{"amount": float("nan")}], []), ([], "bad"), ([], [{"used": "\ud800"}]))),
+    }}}}}) for balances, limits in ((None, []), ([{"amount": float("nan")}], []), ([], "bad"), ([], [{"used": "\ud800"}]),
+                                   ([], [{"limit": None, "used": 1, "remaining": "bad", "used_pct": None, "resets_at": None}]))),
     "", "{}", '{"version":2,"accounts":{},"sites":{}}', '{"version":1,"accounts":{"x":{"readings":{"a":1}}},"sites":{}}',
     "[" * 200_000,
 ])
