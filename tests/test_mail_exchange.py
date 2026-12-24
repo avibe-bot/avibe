@@ -807,6 +807,38 @@ def test_terminal_send_reasons(homes, code, outcome):
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
 
 
+@pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])
+def test_command_reads_ended_submission_after_losing_admission(homes, monkeypatch, reset, expected):
+    from core import mail_names
+    from core.handlers.mail import _deliver_remote
+
+    homes.start()
+    service = homes.use("One")
+    with service.engine.begin() as conn:
+        conn.execute(models.mail_names.delete().where(models.mail_names.c.bot != "alice"))
+    dispatch = homes.relay.dispatch
+    homes.relay.override["send"] = 409, {"error": "state_changed"}
+
+    def close(caller, action, body):
+        answer = dispatch(caller, action, body)
+        if action == "send":
+            with service.engine.begin() as conn:
+                if reset:
+                    mail_names.close_mailbox(conn, None, mail._now())
+                    table = models.mail_outbox
+                    mail.outbox_end(conn, table.c.state == "waiting", "pairing_reset")
+                    conn.execute(table.update().values(backend_origin=None, local_instance_id=None, target_id=None))
+                    conn.execute(models.mail_open_limits.delete())
+                else:
+                    mail_names.edit(conn, "close", {"bot": "alice"})
+        return answer
+
+    monkeypatch.setattr(homes.relay, "dispatch", close)
+    result = _deliver_remote(service, "ses_alice", Address("bob", "two"), "", "subject", "body", None, "send")
+    assert result["ok"] is False and result["code"] == result["outcome"] == expected
+    assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
 @pytest.mark.parametrize("change, status, error", [("stop", 429, "rate_limited"), ("off", 429, "rate_limited"),
                                                    ("stop", 404, "not_found")])
 def test_refusal_rolls_back_reservation_even_after_admission_closes(homes, monkeypatch, change, status, error):
@@ -1424,6 +1456,24 @@ def test_exchange_scan_withdraws_on_last_close_without_waiting_for_the_poll(home
     assert work.scan(limit=1, occupied=set(), cursor=None)[0]
     assert work._tick() is None and not homes.relay.live("One")
     assert homes.relay.calls["delete"] == 1
+
+
+def test_reopen_during_withdrawal_schedules_an_immediate_scan(homes, monkeypatch):
+    work = ExchangeWork(homes.use("One").engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0] and work._tick()
+    homes.switch_off("One")
+    withdraw = mail_exchange._Round.withdraw
+
+    def reopen(round_):
+        withdraw(round_)
+        with round_.engine.begin() as conn:
+            conn.execute(models.mail_names.update().filter_by(bot="alice").values(closed_at=None, generation=uid()))
+        assert not work.scan(limit=1, occupied={"exchange"}, cursor=None)[0]
+
+    monkeypatch.setattr(mail_exchange._Round, "withdraw", reopen)
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0]
+    assert work._tick() == 1 and not homes.relay.live("One")
+    assert work.scan(limit=1, occupied=set(), cursor=None)[0] and work._tick() and homes.relay.live("One")
 
 
 def test_off_dormant_marker_needs_no_worker(homes):

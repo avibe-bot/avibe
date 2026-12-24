@@ -616,7 +616,7 @@ class _Round:
             raise
         if result.outcome == Outcome.WAITING and self.relay.available("send"):
             self.work("send", self.attempt, result.letter_id, peer, item=result.letter_id)
-            return self.commit(_outcome, self.store, session_id, result.letter_id)
+            return self.submission
         return result
 
     def attempt(self, letter_id: str, expected: Peer) -> None:
@@ -838,8 +838,7 @@ class MailExchange:
         if state not in (State.RETRY, State.CUSTODY, State.KEYCHAIN):
             self.active = None
 
-    def _cycle(self, submit=None, *, wake=False, links_back=False, deadline=None) -> Result | None:
-        round_ = _Round(self, deadline)
+    def _cycle(self, round_: _Round, submit=None, *, wake=False, links_back=False) -> Result | None:
         scope = (round_.scope, round_.generation, round_.label)
         if self._scope != scope:
             self._scope = scope
@@ -927,7 +926,7 @@ class MailExchange:
                     self.state = State.OFF
                     return 0
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
-                self._cycle(wake=wake, links_back=links_back)
+                self._cycle(_Round(self), wake=wake, links_back=links_back)
         except MigrationLockTimeout:
             self.lane_busy = True
             return 2
@@ -956,17 +955,30 @@ class MailExchange:
                 self.submitting.set()
             try:
                 deadline = started + _SUBMIT_WAIT
+                submit = (session_id, address, subject, body, reply_to)
                 while not self.stop.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        return _Round(self, end).from_pin(session_id, address, subject, body, reply_to)
+                        round_ = _Round(self, end)
+                        result = round_.from_pin(*submit)
+                        break
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
-                            result = self._cycle((session_id, address, subject, body, reply_to), deadline=end)
-                            return result or Result(Outcome.UNAVAILABLE, to_addr=destination)
+                            round_ = _Round(self, end)
+                            result = self._cycle(round_, submit)
+                            break
                     except MigrationLockTimeout:
                         continue
-                return Result(Outcome.UNAVAILABLE, to_addr=destination)
+                else:
+                    return Result(Outcome.UNAVAILABLE, to_addr=destination)
+                if result and result.letter_id:
+                    # A close, stop or reset can fence further sends, not the
+                    # caller's authenticated read of the committed receipt.
+                    try:
+                        return _outcome(round_.store, session_id, result.letter_id)
+                    except Exception as exc:
+                        _unexpected("submission receipt", exc)
+                return result or Result(Outcome.UNAVAILABLE, to_addr=destination)
             finally:
                 with self._submit_lock:
                     self._submitters -= 1

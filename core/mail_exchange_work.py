@@ -169,7 +169,9 @@ class ExchangeWork:
         if self.service.state == State.OFF:
             self.service = self._sample = self._links = None
             self._due = 0
-            return None
+            # A reopen can arrive while withdrawal still owns the lane.
+            with self.engine.connect() as conn:
+                return 1 if letters_released(conn) and open_generation(conn) is not None else None
         self._due = suspend_elapsed() + min(30, delay)
         return min(_SAMPLE, delay)
 
