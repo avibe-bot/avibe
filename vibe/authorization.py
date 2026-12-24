@@ -11,6 +11,7 @@ from typing import Any, Iterator, Mapping
 from core import device_channel_release
 from core.inbox_events import (
     BOTS_CHANGED_EVENT,
+    MAILBOXES_UPDATED_EVENT,
     DEFINITIONS_UPDATED_EVENT,
     DEVICE_REQUESTS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
@@ -464,7 +465,7 @@ def required_workbench_event_role(event_type: str) -> str:
     not exposed to remote Members or Viewers before their policy is defined.
     """
 
-    if event_type in {"room.message", "topic.updated", "mail.mailboxes.updated"}:
+    if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
         return "owner"
     if event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
@@ -480,7 +481,7 @@ def can_receive_workbench_event(
     """Return whether an SSE subscriber may receive a workbench event."""
 
     try:
-        if event_type in {"room.message", "topic.updated", "mail.mailboxes.updated"}:
+        if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
             require_room_owner(context)
         else:
             require_instance_role(context, required_workbench_event_role(event_type))

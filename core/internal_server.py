@@ -2395,6 +2395,7 @@ def create_app(
         """
         from core.inbox_events import (
             BOTS_CHANGED_EVENT,
+            MAILBOXES_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2410,6 +2411,7 @@ def create_app(
         data = payload.get("data")
         if event_type not in {
             BOTS_CHANGED_EVENT,
+            MAILBOXES_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from config.v2_config import V2Config, config_file_lock
 from core import mail_names
+from core.inbox_events import MAILBOXES_UPDATED_EVENT
 from core.mail import instance_label
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from vibe.authorization import (
@@ -32,7 +33,7 @@ def availability(context: AuthorizationContext, config: V2Config | None) -> str 
         raise InstanceAuthorizationError("owner")
     if not cloud or not cloud.is_runtime_paired():
         return "not_paired"
-    if cloud.instance_kind == "organization":
+    if cloud.instance_kind == "organization" or (context.is_remote and context.instance_kind == "organization"):
         return "not_offered"
     if instance_label(config) == "local":
         return "pair_again"
@@ -47,7 +48,12 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
 
     def attempt():
         with config_file_lock():
-            config = V2Config.load(recover=False, persist_migrations=False)
+            try:
+                config = V2Config.load(recover=False, persist_migrations=False)
+            except FileNotFoundError:
+                raise mail_names.Refused("not_paired") from None
+            except (ValueError, OSError):
+                raise mail_names.Refused("later", 503) from None
             if error := availability(context, config):
                 raise mail_names.Refused(error)
             with get_engine().begin() as conn:
@@ -59,6 +65,9 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                     return {"name": mail_names.suggest(conn, data["bot"])}
                 return mail_names.edit(conn, action, data)
 
+    def unavailable(reason):
+        return {"available": False, "reason": reason, "avibe": None, "bots": []}, 200
+
     try:
         if not LETTERS_RELEASED:
             raise mail_names.Refused("not_offered")
@@ -67,11 +76,11 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
         result = retry_sqlite_write(attempt)
     except mail_names.Refused as exc:
         if action == "list":
-            return {"available": False, "avibe": None, "bots": []}, 200
+            return unavailable(exc.body["error"])
         return exc.body, exc.status
     except Exception as exc:
         if not _is_sqlite_busy(exc):
             raise
-        return {"error": "later"}, 503
-    broker.publish(mail_names.UPDATED, {})
+        return unavailable("later") if action == "list" else ({"error": "later"}, 503)
+    broker.publish(MAILBOXES_UPDATED_EVENT, {})
     return result, 200

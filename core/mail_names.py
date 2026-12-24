@@ -15,7 +15,6 @@ from storage.models import mail_names as names
 
 _RESERVED = frozenset({"postmaster", "abuse", "mailer-daemon", "noreply"})
 _KEEP = timedelta(days=30)
-UPDATED = "mail.mailboxes.updated"
 
 
 class Refused(ValueError):
@@ -49,7 +48,7 @@ def mailbox(conn: Connection, bot: str) -> dict:
     rows = conn.execute(select(names).filter_by(bot=bot).order_by(names.c.since, names.c.name)).all()
     return {"bot": bot, "open": any(not row.closed_at for row in rows), "names": [
         dict(name=row.name, note=row.note, writes_from=row.writes_from, since=row.since,
-             closed_at=row.closed_at, back_until=_until(row.closed_at) if row.closed_at else None)
+             returns=not row.removed, closed_at=row.closed_at, back_until=_until(row.closed_at) if row.closed_at else None)
         for row in rows
     ]}
 
@@ -75,9 +74,12 @@ def suggest(conn: Connection, bot: str) -> str:
     return candidate
 
 
-def close_mailbox(conn: Connection, bot: str, now: datetime) -> bool:
+def close_mailbox(conn: Connection, bot: str | None, now: datetime) -> bool:
     # Individually removed names must not come back on a whole-mailbox reopen.
-    return bool(conn.execute(names.update().filter_by(bot=bot, closed_at=None).values(closed_at=now.isoformat())).rowcount)
+    active = names.update().filter_by(closed_at=None)
+    if bot is not None:  # Pairing reset closes all mailboxes in one transaction.
+        active = active.filter_by(bot=bot)
+    return bool(conn.execute(active.values(closed_at=now.isoformat())).rowcount)
 
 
 def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from: bool, now: datetime) -> None:
@@ -131,6 +133,8 @@ def edit(conn: Connection, action: str, data: dict) -> dict:
                 raise Refused("changed")
             conn.execute(names.update().filter_by(bot=bot, removed=False).values(
                 closed_at=None, writes_from=names.c.name == prior, generation=uuid4().hex))
+        elif name is None:
+            raise Refused("changed")
         else:
             _claim(conn, bot, name, note, True, now)
     elif not writer:

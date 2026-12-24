@@ -50,11 +50,13 @@ def upgrade() -> None:
         op.add_column("mail_decisions", sa.Column("head_time", sa.Integer()))
     op.create_index("ix_mail_decisions_letter", "mail_decisions",
                     ["backend_origin", "local_instance_id", "kind", "sender_id", "letter_id"], if_not_exists=True)
+    op.create_index("ix_mail_decisions_sender", "mail_decisions",
+                    ["backend_origin", "local_instance_id", "sender_id", "charged_at"], if_not_exists=True)
     op.create_index("ix_mail_decisions_clock", "mail_decisions",
                     ["backend_origin", "local_instance_id", "head_time"], if_not_exists=True)
 
 
 def downgrade() -> None:
     # Older versions ignore these tables and nullable columns. Preserve ownership
-    # and replay history, and never restore an instance-wide opt-in.
+    # and replay history.
     pass

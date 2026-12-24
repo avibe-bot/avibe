@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from config.v2_config import V2Config
 from core import mail_names
-from core.bots import BotService
+from core.bots import BotError, BotService, bot_directory
 from storage import migrations, models
 from storage.db import create_sqlite_engine
 from storage.migration_policy import classify_migration_source, startup_migration_problem
@@ -59,7 +59,7 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
                 run_read_only_query(f"SELECT * FROM {table.name}", db_path=path, page_request=None)
 
 
-def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(management_http):
+def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(management_http, monkeypatch):
     with BotService() as bots:
         bots.ensure_main_bot()
         other = bots.create_bot(display_name="Other").handle
@@ -83,11 +83,34 @@ def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(manag
         second, = edit("open")["names"]
         assert second["name"] == "second" and second["writes_from"]
         edit("add", other, name="more")
+        from vibe import internal_client
+
+        events = []
+        monkeypatch.setattr(internal_client, "publish_event_sync", lambda topic, data, **kw: events.append((topic, data)))
         bot = bots.remove_bot(other)
+        assert {topic for topic, _ in events} == {"bots.changed", "mail.mailboxes.updated"}
+        assert [set(data) for topic, data in events if topic == "mail.mailboxes.updated"] == [{"_event_id"}]
         bots.set_bot(bot.agent.name, display_name="Other")
         with engine.connect() as conn:
             result = mail_names.mailbox(conn, other)
             assert not result["open"] and all(n["closed_at"] for n in result["names"])
+
+
+def test_handle_stays_reserved_when_only_a_closed_mailbox_remains(management_http, tmp_path):
+    with BotService() as bots:
+        gone = bots.create_bot(display_name="Gone")
+        with bots.engine.begin() as conn:
+            mail_names.edit(conn, "open", {"bot": gone.handle, "name": "desk", "note": "old"})
+        bots.remove_bot(gone.handle)
+        assert bots.store.remove(gone.agent.name)
+        with bots.engine.begin() as conn:
+            conn.execute(models.agent_sessions.delete().filter_by(id=gone.session_id))
+        directory = bot_directory(gone.handle)
+        assert directory.is_relative_to(tmp_path)
+        directory.rename(tmp_path / "retired")
+        with pytest.raises(BotError) as exc:
+            bots.create_bot(display_name="Next", handle=gone.handle)
+        assert exc.value.code == "bot_handle_taken"
 
 
 def test_names_have_one_exact_spelling_and_no_implicit_handles():
@@ -111,7 +134,7 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
         return client.request(method, path, json=payload, headers=headers)
 
     assert not call("GET", "/api/session").get_json().get("letters")
-    assert call("GET", ROOT).get_json() == {"available": False, "avibe": None, "bots": []}
+    assert call("GET", ROOT).get_json() == {"available": False, "reason": "not_offered", "avibe": None, "bots": []}
     assert call("POST", ROOT + "/open", payload={"bot": "main", "name": "desk"}).status_code == 409
     monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
     assert call("GET", "/api/session").get_json()["letters"]
@@ -126,8 +149,9 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
         assert response.headers["Cache-Control"] == "private, no-store"
         return response.get_json()
 
+    assert post("open", 409)["error"] == "changed"
     post("open", name="desk", note="first")
-    assert events == [(mail_names.UPDATED, {})]
+    assert events == [("mail.mailboxes.updated", {})]
     assert post("close", 409, name="desk")["error"] == "last_name"
     post("add", name="second")
     post("change", 409, name="second", new_name="desk", writes_from=True)
@@ -135,7 +159,9 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     assert post("close", 409, name="desk")["error"] == "writes_from"
     post("change", name="second", writes_from=True, new_name="second-2")
     post("close", name="desk")
-    assert not post("close")["open"]
+    closed = post("close")
+    assert not closed["open"]
+    assert {n["name"]: n["returns"] for n in closed["names"]} == {"desk": False, "second": False, "second-2": True}
     restored = post("open")
     assert [n["name"] for n in restored["names"] if not n["closed_at"]] == ["second-2"]
     again = post("add", name="desk")
@@ -145,6 +171,16 @@ def test_owner_mailbox_round_trip_and_rollback(management_http, monkeypatch):
     post("add", 422, name="another", writes_from=1)
     post("close", 403, session_id="ses_main")
     assert call("GET", ROOT + "?session=ses_main").status_code == 403
+
+
+def test_released_session_flag_needs_ownership_not_pairing(management_http, monkeypatch):
+    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_secret = ""
+    config.save()
+    client = ui_server.app.test_client()
+    assert client.get("/api/session").get_json()["letters"]
+    assert client.get(ROOT).get_json() == {"available": False, "reason": "not_paired", "avibe": None, "bots": []}
 
 
 def test_authorization_precedes_release_and_validation(management_http, monkeypatch):
@@ -161,9 +197,41 @@ def test_authorization_precedes_release_and_validation(management_http, monkeypa
                                   instance_id="not-current", subject="subject")
     with pytest.raises(InstanceAuthorizationError):
         mailboxes.availability(direct, V2Config.load())
-    assert can_receive_workbench_event(direct, mail_names.UPDATED)
+    assert can_receive_workbench_event(direct, "mail.mailboxes.updated")
     with invocation_authority(owner), pytest.raises(InstanceAuthorizationError):
         mailboxes.authorize(owner, True, {})
     for local, headers in ((False, {}), (True, {"X-Vibe-Session-Id": "ses_main"})):
         with pytest.raises(InstanceAuthorizationError):
             mailboxes.authorize(owner, local, headers)
+
+
+def test_owner_is_checked_before_parsing_the_body(management_http):
+    client = ui_server.app.test_client()
+    headers = {**csrf_headers(client), "Content-Type": "application/json"}
+    for extra, status in (({"X-Vibe-Session-Id": "ses_main"}, 403), ({}, 400)):
+        response = client.request("POST", ROOT + "/open", headers={**headers, **extra}, content=b"{")
+        assert response.status_code == status
+        assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_remote_organization_policy_wins_over_a_legacy_config(management_http, monkeypatch):
+    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    config = V2Config.load()
+    cloud = config.remote_access.vibe_cloud
+    cloud.instance_kind = ""
+    for kind, error in (("personal", None), ("organization", "not_offered")):
+        remote = AuthorizationContext(is_remote=True, instance_kind=kind, instance_role="owner", instance_id=cloud.instance_id)
+        assert mailboxes.availability(remote, config) == error
+
+
+@pytest.mark.parametrize("failure, code, status", [(FileNotFoundError, "not_paired", 409), (ValueError, "later", 503)])
+def test_settings_require_a_readable_config(management_http, monkeypatch, failure, code, status):
+    def fail(**kwargs):
+        raise failure
+
+    monkeypatch.setattr(mailboxes, "LETTERS_RELEASED", True)
+    monkeypatch.setattr(V2Config, "load", fail)
+    owner = instance_owner_context()
+    assert mailboxes.request_mailbox(None, owner, "list", {}) == (
+        {"available": False, "reason": code, "avibe": None, "bots": []}, 200)
+    assert mailboxes.request_mailbox(None, owner, "open", {}) == ({"error": code}, status)

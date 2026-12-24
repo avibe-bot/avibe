@@ -512,6 +512,7 @@ mail_decisions = Table(
     Column("receipt", String),
     Column("head_time", Integer),
     Index("ix_mail_decisions_letter", "backend_origin", "local_instance_id", "kind", "sender_id", "letter_id"),
+    Index("ix_mail_decisions_sender", "backend_origin", "local_instance_id", "sender_id", "charged_at"),
     Index("ix_mail_decisions_clock", "backend_origin", "local_instance_id", "head_time"),
     Index("ix_mail_decisions_rejected", "backend_origin", "local_instance_id", "kind", "rejected_at"),
     Index("ix_mail_decisions_arrivals", "backend_origin", "local_instance_id", "sender_id", "sender_key_id", "charged_at"),

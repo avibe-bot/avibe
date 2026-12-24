@@ -6697,17 +6697,19 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if action != "suggest":
                     action = "list"
             else:
-                data = request.json
+                data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
             result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
+        except StarletteHTTPException as exc:
+            result, status = {"error": "invalid_request"}, exc.status_code
         response = jsonify(result)
         response.headers["Cache-Control"] = "private, no-store"
         return response, status
 
-    return await _dispatch_native_ui_request(starlette_request, handler)
+    return await app.dispatch_native_request(starlette_request, handler, parse_json=False)
 
 
 async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
@@ -11383,7 +11385,7 @@ def instance_address_change():
     return _instance_address_response(body, status)
 
 
-def _session_experiments(context, config) -> dict[str, bool]:
+def _session_experiments(context) -> dict[str, bool]:
     from storage import message_revisions, topic_list_setting
     from vibe import mailboxes
     from vibe.authorization import InstanceAuthorizationError
@@ -11391,18 +11393,19 @@ def _session_experiments(context, config) -> dict[str, bool]:
     flags = {'revise_latest': False}
     if not context.can_read_instance:
         return flags
+    if mailboxes.LETTERS_RELEASED:
+        try:
+            _mail_owner(context)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            flags['letters'] = True
     try:
         with _projects_engine().connect() as conn:
             if context.has_role('member'):
                 flags['revise_latest'] = message_revisions.enabled(conn)
             if topic_list_setting.enabled(conn):
                 flags['topic_list'] = True
-        if mailboxes.LETTERS_RELEASED:
-            _mail_owner(context)
-            if not mailboxes.availability(context, config):
-                flags['letters'] = True
-    except InstanceAuthorizationError:
-        pass
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -11431,7 +11434,7 @@ def api_session():
                 "remote": False,
                 "instance_kind": instance_kind,
                 "instance_role": "owner",
-                **_session_experiments(context, config),
+                **_session_experiments(context),
                 "capabilities": context.capability_projection(),
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
@@ -11495,7 +11498,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
-                        **_session_experiments(context, config),
+                        **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
                         "instance_id": config.remote_access.vibe_cloud.instance_id,
