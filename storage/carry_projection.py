@@ -151,9 +151,10 @@ _CARRY_SQL = """
     -- these four exact child keys replaces the original, not just the fact.
     -- A letter called off while it waited is no longer open work either.
     AND (json_extract(e.value,'$.context_input[0]') IS NOT d.message_id OR EXISTS (
+        -- Unary + keeps the Session and state indexes out: seek the four keys, never all its inputs.
         SELECT 1 FROM message_deliveries AS r
         WHERE r.id IN (c.id, c.id||'~carry', c.id||'~carry~carry', c.id||'~carry~carry~carry')
-          AND r.session_id=d.session_id AND (r.state='retired' OR r.state IN ('claimed','accepted') AND NOT EXISTS (
+          AND +r.session_id=d.session_id AND (+r.state='retired' OR +r.state IN ('claimed','accepted') AND NOT EXISTS (
               SELECT 1 FROM json_each(r.delivery_history_json,'$.events') AS a
               WHERE json_extract(a.value,'$.turn_id')=r.turn_id AND json_extract(a.value,'$.continue_context')=1
           ))
