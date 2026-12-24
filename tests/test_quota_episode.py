@@ -1,0 +1,284 @@
+"""Quota episode: one visible alert, not one per accepted trial."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from core import message_mirror, web_push_notifications as push
+from core.backend_failure import emit_backend_failure
+from core.bots import BotService
+from core.handlers.model_hub.provenance import QuotaCutFacts
+from core.agent_core.messages import TextBlock, UserMessage
+from core.session_turns import DeliveryRequest, SessionTurnManager
+from storage.agent_transcript import SQLiteTranscriptStore
+from storage import message_deliveries as store, messages_service, quota_continuations as quota
+from storage.agent_session_rows import is_bot_session
+from storage.db import get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from storage.models import agent_sessions, messages
+from tests.test_harness_failure_visibility import _live_turn_dispatcher, _workbench_session
+from tests.test_quota_continuation import _claim
+from tests.test_session_delivery_fsm import _Controller, _context
+
+
+def _manager(engine):
+    controller, _, _ = _live_turn_dispatcher()
+    controller.config.platform = "avibe"
+    controller.config.language = "en"
+    controller._session_id_from_context = _Controller._session_id_from_context
+    controller.resolve_agent_for_context = lambda context: "vibey"
+    controller._get_session_key = _Controller._get_session_key
+    controller.agent_service.agents = {}
+    controller.agent_service._turn_gates = {}
+    controller.set_agent_status = lambda *args, **kwargs: None
+    manager = SessionTurnManager(controller, build_context=_context)
+    controller.session_turns = manager
+    manager._engine = engine
+    manager._run = AsyncMock()
+    manager._active_identity = lambda backend, session, token: (token, "native-" + token)
+    return manager
+
+
+async def _accept(gate, sid, person=None):
+    context = _context(sid)
+    spec = context.platform_specific
+    spec["agent_session_target"].update(agent_backend="vibey", id=sid)
+    spec["agent_backend"] = "vibey"
+    if person:
+        request = DeliveryRequest(session_id=sid, priority="p3", content=person)
+        turn = (await gate.deliver(request, context=context)).turn_id
+    else:
+        observations, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+        obs = next(row for row in observations if row.session_id == sid)
+        turn = _claim(gate, obs)
+        assert turn
+        with gate._engine.connect() as conn:
+            attempt = store.get_turn(conn, turn)["start_attempt_id"]
+            row = store.get_delivery(conn, obs.delivery_id)
+            spec.update(store.scheduled_delivery_provenance(store.delivery_payload(row))["platform_specific"])
+        assert gate._fence_outage_trial_native_start(turn, attempt)
+    spec.update(turn_token=turn, agent_runtime_turn_token="rt-" + turn)
+    await gate.schedule_native_start(context, backend="vibey", runtime_key="base", runtime_turn_id="rt-" + turn)
+    with gate._engine.connect() as conn:
+        assert store.get_turn(conn, turn)["state"] == "active"
+    return context, turn
+
+
+async def _fail(gate, context, step, *, wrote=False):
+    facts = QuotaCutFacts("quota_exhausted", "vibey", "fixture-model", "source", f"Fixture{step}", None, wrote, wrote)
+    gate.controller.model_hub_turn_gateway = SimpleNamespace(correlation=SimpleNamespace(
+        quota_cut_facts=lambda token, backend: facts if token == context.platform_specific["turn_token"] else None,
+    ))
+    await emit_backend_failure(gate.controller, context, "vibey", "quota failure")
+    for _ in range(150):
+        with gate._engine.connect() as conn:
+            turn = store.get_turn(conn, context.platform_specific["turn_token"])
+            if turn["state"] == "terminal":
+                return
+        await asyncio.sleep(0.01)
+    pytest.fail("failure did not settle")
+
+
+@pytest.fixture
+def episode(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "instance"))
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    assert engine.url.database and engine.url.database != ":memory:"
+    with BotService() as service:
+        service.ensure_main_bot()
+    _workbench_session("ses_project", project="proj_quota")
+    with engine.begin() as conn:
+        assert is_bot_session(conn, "ses_main") and not is_bot_session(conn, "ses_project")
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(("ses_main", "ses_project")))
+                     .values(agent_backend="vibey", model="fixture-model"))
+    asks = []
+    monkeypatch.setattr(push, "_send_to_enabled_subscriptions", asks.append)
+    return engine, asks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sid", ["ses_main", "ses_project"])
+async def test_five_trials_share_one_alert_and_show_only_real_progress(episode, sid):
+    engine, asks = episode
+    gate = _manager(engine)
+    counts, anchors, unread = [], [], []
+    for step in range(6):
+        if step == 2:
+            with engine.begin() as conn:
+                messages_service.mark_session_read(conn, sid)
+            engine.dispose()
+            gate = _manager(engine)
+        context, turn = await _accept(gate, sid, "go" if not step else None)
+        if step == 3:
+            message_mirror.persist_agent_message(context, "output", "progress", metadata={"turn_id": turn})
+            with engine.begin() as conn:
+                assert store.record_turn_reply(conn, turn, "progress")
+        await _fail(gate, context, step, wrote=step == 3)
+        with engine.connect() as conn:
+            owner = quota.pending(conn, sid)
+            assert owner and owner["state"] == "queued"
+            rows = messages_service.list_session_messages(conn, session_id=sid, limit=100,
+                                                           types=messages_service.TRANSCRIPT_TYPES)["messages"]
+            waiting, = [row for row in rows if row["content"].get("quota_continuation")]
+            current = waiting["content"]["quota_continuation"]
+            assert (current["id"], current["cut_turn_id"], current["source"]) == (owner["id"], turn, f"Fixture{step}")
+            anchors.append(waiting["id"])
+            unread.append(messages_service.session_unread_summary(conn, sid)["unread_count"])
+            assert messages_service.unread_counts_by_session(conn).get(sid, 0) == unread[-1]
+            saved = conn.execute(select(messages.c.type, messages.c.content_text).where(messages.c.session_id == sid)).all()
+            counts.append((sum(r.type == "notify" for r in saved), sum(r.content_text == "Continued by itself" for r in saved)))
+    assert counts == [(1, 0)] * 3 + [(2, 1)] * 3
+    assert anchors == [anchors[0]] * 3 + [anchors[3]] * 3 and anchors[0] != anchors[3]
+    assert [row["type"] for row in rows] == ["user", "notify", "harness", "output", "notify"]
+    assert [row["message_id"] for row in asks] == [anchors[0]]
+    assert unread == ([1, 1] if sid == "ses_main" else [0, 0]) + [0] * 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_wait", [False, True])
+async def test_person_gets_a_visible_answer_but_only_normal_completion_rearms(episode, stop_wait):
+    engine, asks = episode
+    gate = _manager(engine)
+    sid = "ses_main"
+    for step in range(2):
+        context, _ = await _accept(gate, sid, f"question {step}")
+        await _fail(gate, context, step)
+        with engine.begin() as conn:
+            rows = messages_service.list_session_messages(conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES)["messages"]
+            assert [row["type"] for row in rows] == ["user", "notify"] * (step + 1)
+            assert [r["id"] for r in rows if r["content"].get("quota_continuation")] == [rows[-1]["id"]]
+            assert messages_service.session_unread_summary(conn, sid)["unread_count"] == 1 - step
+            messages_service.mark_session_read(conn, sid)
+        if stop_wait and not step:
+            assert (await gate.cancel(sid, person_stop=True))["ok"]
+            with engine.connect() as conn:
+                assert not quota.pending(conn, sid)
+                ending = messages_service.get_message(conn, rows[-1]["id"])
+                assert ending["type"] == "notify" and "quota_continuation" not in ending["content"]
+            assert len(asks) == 1
+    assert len(asks) == 1
+    # Success on a replacement model belongs to this Session, not the old route.
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(model="replacement"))
+    _, turn = await _accept(gate, sid, "try again")
+    assert gate._terminalize_durable_turn(turn, "completed", settled_by="result", evidence_kind="terminal_result")["changed"]
+    gate = _manager(engine)
+    context, _ = await _accept(gate, sid, "new work")
+    await _fail(gate, context, 3)
+    assert len(asks) == 2
+    with engine.connect() as conn:
+        assert messages_service.session_unread_summary(conn, sid)["unread_count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["stage", "_read", "_save", "_progress"])
+async def test_uncertain_recut_keeps_ordinary_notice_and_push(episode, monkeypatch, fault):
+    from storage import quota_episode
+
+    engine, asks = episode
+    gate = _manager(engine)
+    sid = "ses_project"
+    context, _ = await _accept(gate, sid, "go")
+    await _fail(gate, context, 0)
+    context, _ = await _accept(gate, sid)
+    hit = []
+
+    def broken(*args, **kwargs):
+        hit.append(True)
+        raise RuntimeError("broken receipt")
+
+    monkeypatch.setattr(quota_episode, fault, broken)
+    await _fail(gate, context, 1)
+    assert hit and len(asks) == 2
+    with engine.connect() as conn:
+        assert quota.pending(conn, sid)
+        assert [messages_service.get_message(conn, row["message_id"])["type"] for row in asks] == ["notify", "notify"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retirement", ["archive", "reset"])
+async def test_retiring_the_conversation_clears_the_action_and_receipt(episode, retirement):
+    engine, asks = episode
+    sid = "ses_main" if retirement == "reset" else "ses_project"
+    gate = _manager(engine)
+    context, _ = await _accept(gate, sid, "go")
+    await _fail(gate, context, 0)
+    if retirement == "reset":
+        result = await SQLiteTranscriptStore(engine).reset_conversation(sid, notice="reset")
+        assert result["ok"]
+    else:
+        with engine.begin() as conn:
+            store.retire_for_archive(conn, sid)
+    with engine.connect() as conn:
+        assert not quota.pending(conn, sid)
+        assert "quota_continuation" not in messages_service.get_message(conn, asks[0]["message_id"])["content"]
+    context, _ = await _accept(gate, sid, "another question")
+    await _fail(gate, context, 1)
+    assert len(asks) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sid", ["ses_main", "ses_project"])
+async def test_suppressed_task_failure_supplies_only_a_waiting_bot_ending(episode, sid):
+    engine, asks = episode
+    gate = _manager(engine)
+    context, _ = await _accept(gate, sid, "task")
+    context.platform_specific.update(task_trigger_kind="scheduled", task_execution_id="held-run")
+    await _fail(gate, context, 0)
+    with engine.connect() as conn:
+        assert quota.pending(conn, sid)
+        assert messages_service.session_unread_summary(conn, sid)["unread_count"] == int(sid == "ses_main")
+        notices = list(conn.scalars(select(messages.c.id).where(messages.c.session_id == sid, messages.c.type == "notify")))
+        assert notices == [p["message_id"] for p in asks]
+        assert len(notices) == int(sid == "ses_main")
+
+
+@pytest.mark.asyncio
+async def test_settlement_before_mirror_joins_the_same_receipt(episode):
+    from tests.test_quota_continuation import _evidence
+
+    engine, asks = episode
+    sid = "ses_main"
+    gate = _manager(engine)
+    for step in range(2):
+        context, tid = await _accept(gate, sid, None if step else "question")
+        result = gate._terminalize_durable_turn(tid, "failed", settled_by="result", evidence_kind="terminal_result",
+                                                 evidence=_evidence(backend="vibey"))
+        assert result["quota_owner"]
+        assert await message_mirror.persist_agent_message_async(
+            context, "notify", "ordinary failure", metadata={"event": "backend_failure", "turn_id": tid,
+                                                             "failure_id": f"turn:{tid}"}, stage_quota=True,
+        )
+        with engine.connect() as conn:
+            rows = messages_service.list_session_messages(conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES)["messages"]
+            assert [r["type"] for r in rows] == ["user", "notify"]
+            assert rows[-1]["content"]["quota_continuation"]["cut_turn_id"] == tid
+            assert messages_service.session_unread_summary(conn, sid)["unread_count"] == 1
+    assert [p["message_id"] for p in asks] == [rows[-1]["id"]]
+
+
+@pytest.mark.asyncio
+async def test_vibey_reloads_only_newest_continuation_without_rewriting_inputs(episode):
+    engine, _ = episode
+    sid = "ses_main"
+    gate = _manager(engine)
+    for step in range(6):
+        context, tid = await _accept(gate, sid, "real request" if not step else None)
+        with engine.connect() as conn:
+            turn = store.get_turn(conn, tid)
+            body = turn["dispatch_text"]
+        transcript = SQLiteTranscriptStore(engine)
+        await transcript.consume_input(sid, turn["initial_delivery_id"], UserMessage((TextBlock(body),)))
+        loaded = await transcript.load_for_run(sid)
+        active = [entry.message.content[0].text for entry in loaded.entries if entry.kind == "input"]
+        assert active == (["real request", body] if step else ["real request"])
+        if step:
+            assert f"Fixture{step - 1}" in body
+        await _fail(gate, context, step, wrote=step == 3)
+    with engine.connect() as conn:
+        assert len(conn.execute(select(messages.c.id).where(messages.c.session_id == sid,
+                                                          messages.c.context_seq.is_not(None))).all()) == 6

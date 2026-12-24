@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from sqlalchemy import event
@@ -60,7 +60,10 @@ def _observe(gate):
 
 def _claim(gate, observation):
     generation, _ = gate._outage_candidates(observation.outage_route)
-    return gate._claim_outage_head(observation, generation)
+    # These ownership tests start at an eligible instant. The route-clock
+    # suite exercises the real gate, including its locked recheck.
+    with patch.object(store, "quota_trial_deferred", return_value=False):
+        return gate._claim_outage_head(observation, generation)
 
 
 def test_claim_never_admits_a_transcript_resume_or_a_downgraded_empty_marker(managers):
@@ -859,6 +862,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
     def capture(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("SELECT") and any(term in statement for term in (
             "WHERE message_deliveries.dedupe_key =", "WHERE agent_events.turn_id =", "session_turns.created_at >=",
+            "min(message_deliveries.submitted_at)",
         )):
             plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + statement, parameters))
 
@@ -880,7 +884,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
         retired = store.get_delivery(conn, seen.delivery_id)
         assert retired["state"] == "retired" and "quota_ending_superseded" not in retired["delivery_history_json"]
     assert all("SEARCH" in plan for plan in plans), plans
-    for key in ("dedupe_key=?", "turn_id=?", "session_id=? AND created_at>"):
+    for key in ("dedupe_key=?", "turn_id=?", "session_id=? AND created_at>", "session_id=? AND state=?"):
         assert any(key in plan for plan in plans), plans
 
 
@@ -909,6 +913,9 @@ async def test_fenced_oldest_wait_does_not_block_another_session_on_the_route(ma
             seed_failed_notice(conn, session_id=sid, evidence=_evidence())
     observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
     indexed = {row.delivery_id: row for row in observed}
+    # Drive both reads after the route distance has elapsed: only the
+    # accepted Stop should keep the older head from starting.
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
     generation, (older, younger) = gate._outage_candidates(ROUTE)
     # The older Turn cut during its interrupt. Acceptance is waiting for
     # retirement; the younger Session must still be able to try this route.
@@ -924,7 +931,8 @@ async def test_fenced_oldest_wait_does_not_block_another_session_on_the_route(ma
         assert store.active_turn(conn, younger["session_id"])["initial_delivery_id"] == younger["id"]
 
 
-def test_thirty_sessions_share_one_trial_until_verified(managers):
+def test_thirty_sessions_share_one_trial_until_verified(managers, monkeypatch):
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
     gate, other, engine, _, _ = managers
     for number in range(30):
         sid = f"held-{number:02d}"

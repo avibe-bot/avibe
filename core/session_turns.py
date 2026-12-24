@@ -7874,6 +7874,7 @@ class SessionTurnManager:
                         remaining = deadline - loop.time()
                         if remaining <= 0:
                             logger.error("durable terminal writer remains busy for Turn=%s", pending.turn_id)
+                            await self._release_pending_quota(pending)
                             return {"defer_queue_resume": True}
                         await asyncio.sleep(min(self.TERMINAL_WRITE_RETRY_DELAY, remaining))
                         continue
@@ -7887,7 +7888,14 @@ class SessionTurnManager:
             return pending.result or {"changed": False, "defer_queue_resume": False}
         except Exception:
             logger.exception("durable terminal completion deferred for Turn=%s", pending.turn_id)
+            await self._release_pending_quota(pending)
             return {"defer_queue_resume": True}
+
+    async def _release_pending_quota(self, pending: _PendingDurableTerminal) -> None:
+        from storage import quota_episode
+
+        if pending.is_delivered_outcome and pending.result is None:
+            await self._run_off_loop(lambda: quota_episode.recover(self._sqlite_engine(), pending.turn_id))
 
     def _flush_late_carry_notices(self, conn: Connection, session_id: str) -> bool:
         """What a receipt accepted after its Turn ended owes, in the same transaction.
@@ -9316,6 +9324,7 @@ class SessionTurnManager:
                         "unknown_start_exhausted": unknown_start_exhausted,
                         "browser_wait_prompt": browser_wait_prompt,
                         **({"retired_quota_owner": retired_quota_owner} if retired_quota_owner else {}),
+                        **({"quota_effect": settled["quota_effect"]} if settled.get("quota_effect") else {}),
                         **({"quota_owner": settled["quota_owner"]} if settled.get("quota_owner") else {}),
                     }
                     terminal_run_ids = (
@@ -9341,6 +9350,15 @@ class SessionTurnManager:
                         .values(agent_status=projected_status)
                     )
                     status_changed = bool(projected.rowcount)
+        # The push receipt requires a new writer. Stay on the terminal worker,
+        # after commit and outside any retry of the authoritative write.
+        if effect := result.get("quota_effect"):
+            from storage import quota_episode
+
+            try:
+                quota_episode.publish(self._sqlite_engine(), session_id, effect)
+            except Exception:
+                logger.warning("Could not publish quota receipt for Turn=%s", turn_id)
         return _TerminalizeTxResult(
             result=result,
             materialized_id=materialized_id, successors=successors,
@@ -10702,6 +10720,8 @@ class SessionTurnManager:
 
         if delivery_id.startswith("~quota_"):
             quota_notices.publish(self._sqlite_engine(), delivery_id)
+            # Acceptance creates a model input. Only actual progress publishes its label.
+            return
         try:
             with self._sqlite_engine().connect() as conn:
                 row = messages_service.get_message(conn, delivery_id)
@@ -11205,6 +11225,12 @@ class SessionTurnManager:
     ) -> tuple[list[RuntimeDeliveryObservation], bool]:
         """Return a bounded keyset page of exact Session recovery owners."""
 
+        if not cursor:
+            from storage import quota_episode
+
+            self._quota_due_cursor = quota_episode.drain(
+                self._sqlite_engine(), getattr(self, "_quota_due_cursor", ""), self.TERMINAL_WRITE_RETRY_SECONDS + 1,
+            )
         page_limit = max(1, int(limit))
         with self._sqlite_engine().connect() as conn:
             # Probe owners and FIFO heads only for sessions with queued work.
@@ -11708,13 +11734,17 @@ class SessionTurnManager:
         if supervisor is not None:
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
-    def _outage_candidates(self, route: tuple[str, str]) -> tuple[str | None, list[dict[str, Any]]]:
+    def _outage_candidates(
+        self, route: tuple[str, str], *, defer_quota: bool = False,
+    ) -> tuple[str | None, list[dict[str, Any]]]:
         with self._sqlite_engine().connect() as conn:
             generation = delivery_store.outage_hold_generation(conn, route)
             candidates = []
             for row in delivery_store.outage_holds(conn, route):
                 sid = str(row["session_id"])
-                if self._stop_fences_wait(row) or not delivery_store.is_session_outage_head(conn, row):
+                if self._stop_fences_wait(row) or (defer_quota and delivery_store.is_quota_row(row)):
+                    continue
+                if not delivery_store.is_session_outage_head(conn, row):
                     continue  # Never make an unobservable row the global gate.
                 if delivery_store.requires_explicit_start_retry(row) or delivery_store.active_turn(conn, sid):
                     continue
@@ -11837,6 +11867,8 @@ class SessionTurnManager:
                 or delivery_store.outage_route(conn, head) != route):
                 return None
             verified = delivery_store.has_verified_outage_recovery(conn, head, route)
+            if not verified and delivery_store.is_quota_row(head) and delivery_store.quota_trial_deferred(conn, route):
+                return None
             if delivery_store.outage_trial_slots(conn, route, verified=verified):
                 return None
             if delivery_store.requires_explicit_start_retry(head) or not delivery_store.is_session_outage_head(conn, head):
@@ -11915,10 +11947,19 @@ class SessionTurnManager:
             if replacement and replacement != route:
                 quota.try_wake(self.controller)
             return False
+        # After checking for a model switch, a sleeping quota head needs only
+        # one keyed route read, not a walk of every other waiting Session.
+        def deferred() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.quota_trial_deferred(conn, route)
+
+        spaced = await self._run_off_loop(deferred)
+        if spaced and str(observation.delivery_id).startswith("~quota_"):
+            return False
         hub = self.controller.model_hub_service
         if not await hub.route_eligible_for_held_trial(*route):
             return False
-        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route))
+        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced))
         binding_cache = {observation.session_id: True}
         for candidate in candidates:
             sid = str(candidate["session_id"])
@@ -15081,11 +15122,20 @@ class SessionTurnManager:
                                 "reason": "quota_wait_not_canceled"}
                 return False
 
+        # Canceling a wait releases queued work. This press can also target
+        # a Turn already live, never the one that the retirement starts.
+        live_before = None
         if not agent_run_id and reset_turn_id is None:
+            if not _pinned:
+                def live_turn():
+                    with self._sqlite_engine().connect() as conn:
+                        return delivery_store.active_turn(conn, session_id)
+
+                live_before = await self._run_off_loop(live_turn)
             canceled_wait = await retire_wait()
         try:
             result = await self._cancel_durable_owner(
-                session_id, turn, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
+                session_id, turn, live_before=live_before, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
                 normalized_agent_run_id=normalized_agent_run_id, suppress_callback=suppress_callback,
                 reset_turn_id=reset_turn_id, person_stop=person_stop, stopped_by=stopped_by, pinned=_pinned,
             )
@@ -15109,7 +15159,7 @@ class SessionTurnManager:
         return wait_failure or result
 
     async def _cancel_durable_owner(
-        self, session_id: str, turn: Turn | None, *, canceled_wait: bool, wait_failed: bool,
+        self, session_id: str, turn: Turn | None, *, live_before: dict[str, Any] | None, canceled_wait: bool, wait_failed: bool,
         normalized_agent_run_id: str | None, suppress_callback: bool,
         reset_turn_id: str | None, person_stop: bool, stopped_by: str | None, pinned: _EarlyStop | None = None,
     ) -> dict:
@@ -15137,7 +15187,7 @@ class SessionTurnManager:
             )
             if terminal.get("changed"):
                 return {"ok": True, "session_id": session_id, "status": "run_detached", "reason": "prewrite_canceled"}
-        if canceled_wait and owner is None:
+        if canceled_wait and not pinned and (not owner or not live_before or owner["id"] != live_before["id"]):
             quota.try_wake(self.controller)
             return {"ok": True, "session_id": session_id, "status": "canceled"}
         if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):

@@ -135,7 +135,7 @@ def test_late_notice_join_and_consumption_move_one_action(managers, updates, mon
     gate.on_native_start(context, backend="codex", runtime_key="runtime", runtime_turn_id="active")
     with engine.connect() as conn:
         assert store.get_delivery(conn, owner)["state"] == "accepted"
-    assert updates[-1] == _read(other, new) and updates[-1]["text"] == new["text"]
+    assert updates[-1] == _read(other, new) and updates[-1]["text"] == pending["text"]
     assert "quota_continuation" not in updates[-1]["content"]
     assert not quota.cancel_queued(engine, SID, owner)
 
