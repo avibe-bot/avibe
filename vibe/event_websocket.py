@@ -37,10 +37,11 @@ async def stream_event_response(
     if (await websocket.receive())["type"] != "websocket.connect":
         return
     close_code = 1000
+    transport_closed = False
     request_ping = None
 
     async def send_response() -> None:
-        nonlocal close_code, request_ping
+        nonlocal close_code, request_ping, transport_closed
         response = await response_factory()
         if (
             response.status_code != 200
@@ -63,7 +64,22 @@ async def stream_event_response(
             async for chunk in response.body_iterator:
                 # Exactly one writer. No lock wait between the generator's final
                 # authority check and transport handoff, including ping replies.
-                await websocket.send_text(chunk if isinstance(chunk, str) else chunk.decode("utf-8"))
+                if WebSocketState.DISCONNECTED in (websocket.client_state, websocket.application_state):
+                    return
+                text = chunk if isinstance(chunk, str) else chunk.decode("utf-8")
+                try:
+                    await websocket.send_text(text)
+                except RuntimeError as exc:
+                    # Uvicorn can close before Starlette receives the disconnect.
+                    # Only its send-after-close errors rule out a final close frame.
+                    if str(exc) not in (
+                        "Unexpected ASGI message 'websocket.send', after sending 'websocket.close'.",
+                        "Unexpected ASGI message 'websocket.send', after sending 'websocket.close' "
+                        "or response already completed.",
+                    ):
+                        raise
+                    transport_closed = True
+                    return
             if isinstance(response, EventStreamResponse):
                 close_code = response.websocket_close_code
         finally:
@@ -113,7 +129,8 @@ async def stream_event_response(
     # Both workers have stopped before this owner closes the socket. A stream
     # ending concurrently with a client message must not send two close frames.
     if (
-        websocket.client_state != WebSocketState.DISCONNECTED
+        not transport_closed
+        and websocket.client_state != WebSocketState.DISCONNECTED
         and websocket.application_state != WebSocketState.DISCONNECTED
     ):
         try:

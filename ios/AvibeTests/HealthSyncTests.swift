@@ -190,30 +190,34 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(HealthDeviceClient.retryDelay("not-a-date", now: now))
     }
 
-    @MainActor
-    func testLegacyHealthPairAndBearerRequestsWaitForTheSecureRoute() async throws {
-        let client = HealthDeviceClient(transport: DeviceChannelClient())
-        for (method, path, credential) in [("POST", "pair", nil), ("PUT", "health/days", "fixture"),
-                                           ("PUT", "manifest", "fixture")] as [(String, String, String?)] {
-            do {
-                _ = try await client.request(origin: "https://instance.example.invalid", credential: credential,
-                    method: method, path: "/api/mobile/device/v1/" + path, body: ["fixture": true])
-                XCTFail("Health requests must wait for a secure connection")
-            } catch let error as HealthSyncError {
-                XCTAssertEqual(error.code, "secure_connection_required")
-            }
-        }
-    }
-
-    // Exercise the actual Health request encoder and the shared secure session
-    // with a synthetic HTTP peer. Routing itself is covered at the controller.
-    @MainActor
+    // Real URLSession/loopback round trip: a protocol fake cannot detect cookie
+    // persistence or automatic redirect forwarding of a bearer credential.
     func testDeviceClientUsesJSONBearerWithoutCookiesAndDoesNotFollowRedirects() async throws {
-        HealthHTTPPeer.reset()
-        let baseURL = URL(string: "https://health-fixture.invalid")!
-        let client = HealthDeviceClient(transport: DeviceChannelClient(protocolClasses: [HealthHTTPPeer.self]))
-        let route = DeviceSecureProxyRoute(port: 4711) { true }
-        client.secureRoute = { _ in .secureListener(route) }
+        let forwarded = HealthHTTPRequestRecorder()
+        let destination = try LocalHTTPServer { request in
+            forwarded.append(request)
+            return .json("{}")
+        }
+        let destinationURL = try await destination.start()
+        addTeardownBlock { destination.stop() }
+        let recorded = HealthHTTPRequestRecorder()
+        let redirectURL = destinationURL.appendingPathComponent("api/mobile/device/v1/manifest").absoluteString
+        let server = try LocalHTTPServer { request in
+            recorded.append(request)
+            if request.path.hasSuffix("/redirect") {
+                return LocalHTTPResponse(status: 307, headers: [("Location", redirectURL)], body: Data())
+            }
+            if request.path.hasSuffix("/pair") {
+                return .json(
+                    #"{"device_id":"device-1","credential":"memory-only","instance":{"id":"instance-1"}}"#,
+                    headers: [("Set-Cookie", "browser_session=fixture; Path=/; HttpOnly")]
+                )
+            }
+            return .json("{}")
+        }
+        let baseURL = try await server.start()
+        addTeardownBlock { server.stop() }
+        let client = HealthDeviceClient()
         let pair = try await client.request(
             origin: baseURL.absoluteString, credential: nil, method: "POST",
             path: "/api/mobile/device/v1/pair",
@@ -238,7 +242,7 @@ final class HealthSyncTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? HealthSyncError, .http(307, "internal", nil))
         }
-        let requests = HealthHTTPPeer.snapshot()
+        let requests = recorded.snapshot()
         XCTAssertEqual(requests.map(\.method), ["POST", "PUT", "PUT"])
         XCTAssertEqual(requests.map(\.path), [
             "/api/mobile/device/v1/pair", "/api/mobile/device/v1/manifest", "/api/mobile/device/v1/redirect",
@@ -255,7 +259,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(manifest["contract"] as? Int, 1)
         XCTAssertEqual(manifest["metrics"] as? [String], ["steps", "activity", "workouts", "sleep"])
         XCTAssertEqual(manifest["push_wake"] as? Bool, false)
-        XCTAssertTrue(requests.allSatisfy { $0.host == "health-fixture.invalid" })
+        XCTAssertTrue(forwarded.snapshot().isEmpty)
     }
 
     // Contract: every instance document, including Show Pages, only gets state.
@@ -1128,28 +1132,6 @@ final class HealthSyncTests: XCTestCase {
     // Observable contract: on the device link, a history slice refused with
     // `grant_retired` is not sliced again under that grant (nothing keeps going
     // after access is withdrawn); the walk resumes once the link names a new grant.
-    @MainActor
-    func testHistoryEntryWaitsForTheNextForegroundSecureConnection() async throws {
-        let answer = LinkAnswer(offer: ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0])
-        let fixture = try await linkedHistoryFixture(answer: answer, oldest: "2026-10-12")
-        try await eventually { !fixture.uploader.uploads.isEmpty }
-        let original = try XCTUnwrap(fixture.uploader.uploads.first)
-        let queued = try XCTUnwrap(HealthDeviceStore(directory: fixture.directory).state.history?.uploads)
-        XCTAssertEqual(queued, [original.id])
-        await fixture.uploader.fail(original, HealthSyncError.code("secure_connection_required"))
-        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.history?.uploads, queued)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: original.file.path))
-        let resume = Task { await fixture.coordinator.resume(foreground: true) }
-        try await eventually { fixture.uploader.uploads.filter { $0.id == original.id }.count == 2 }
-        await fixture.uploader.acknowledgeHistory(original, from: "2026-10-12", complete: true)
-        fixture.uploader.autoAcknowledge = true
-        for pending in fixture.uploader.uploads where pending.id != original.id && FileManager.default.fileExists(atPath: pending.file.path) {
-            await fixture.uploader.acknowledge(pending)
-        }
-        await resume.value
-        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.history?.uploads.isEmpty) == true }
-    }
-
     @MainActor
     func testARetiredGrantStopsTheHistoryWalkUntilANewGrant() async throws {
         let offer: [String: Any] = ["version": 1, "from": "2026-11-11", "complete": false, "accepted_seq": 0]
@@ -2176,7 +2158,7 @@ final class HealthSyncTests: XCTestCase {
     }
 
     @MainActor
-    func testRetiredBackgroundCompletionCannotAcknowledgeAQueuedUpload() async throws {
+    func testRealUploadDelegateFinishesSystemEventsAfterLocalAckWithoutWaitingForNetwork() async throws {
         let fixture = try coordinatorFixture(savedIdentity: true)
         let upload = try pendingUpload(in: fixture.directory)
         let uploader = HealthBackgroundUploader()
@@ -2185,6 +2167,7 @@ final class HealthSyncTests: XCTestCase {
         coordinator.accountIDProvider = { "account-1" }
         coordinator.websiteDataStoreIDProvider = fixture.coordinator.websiteDataStoreIDProvider
         fixture.client.holdManifest = true
+        fixture.client.holdResults = true
         let restoring = Task { await coordinator.resume(foreground: false) }
         try await eventually { fixture.client.manifestContinuation != nil }
         let server = try LocalHTTPServer { _ in .json(#"{"accepted_seq":1}"#) }
@@ -2203,78 +2186,27 @@ final class HealthSyncTests: XCTestCase {
         }
         var systemFinished = false
         uploader.systemCompletion = {
-            XCTAssertEqual(try? HealthDeviceStore(directory: fixture.directory).state.uploads, [upload.id])
+            XCTAssertTrue((try? HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty) == true)
             systemFinished = true
         }
         uploader.urlSession(session, dataTask: task, didReceive: data)
         uploader.urlSession(session, task: task, didCompleteWithError: nil)
         uploader.urlSessionDidFinishEvents(forBackgroundURLSession: session)
-        // Even a successful legacy response cannot dequeue the upload.
+        // The system barrier completes while the manifest and result delivery are both held.
         try await eventually { systemFinished }
         XCTAssertNotNil(fixture.client.manifestContinuation)
+        XCTAssertNil(fixture.client.resultContinuation)
         XCTAssertTrue(fixture.client.results.isEmpty)
         XCTAssertTrue(fixture.uploader.uploads.isEmpty)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: upload.file.path))
+        // Releasing the manifest lets the same convergence pass deliver the result once.
         fixture.client.releaseManifest()
+        try await eventually { fixture.client.resultContinuation != nil }
+        fixture.client.releaseResult()
         await restoring.value
-        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads, [upload.id])
-        XCTAssertTrue(fixture.client.results.isEmpty)
+        try await eventually { fixture.client.results.count == 1 }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(fixture.client.results.count, 1)
         await coordinator.logout()
-    }
-
-    @MainActor
-    func testReopeningLegacySessionCancelsOutstandingTasks() async throws {
-        let release = DispatchSemaphore(value: 0)
-        let started = FixtureEvent(description: "legacy transfer in flight")
-        let server = try LocalHTTPServer { _ in
-            LocalHTTPResponse(status: 200, headers: [], body: Data(repeating: 0, count: 128 * 1024),
-                              headersSentEvent: started, bodyRelease: release)
-        }
-        let url = try await server.start()
-        defer { release.signal(); server.stop() }
-        let legacy = URLSession(configuration: .ephemeral)
-        defer { legacy.invalidateAndCancel() }
-        var request = URLRequest(url: url)
-        request.httpMethod = "PUT"
-        let task = legacy.uploadTask(with: request, from: Data("fixture".utf8))
-        task.taskDescription = "old-upload"
-        task.resume()
-        await fulfillment(of: [started.expectation], timeout: 5)
-        let found = await HealthBackgroundUploader.retireLegacyTasks(in: legacy)
-        XCTAssertTrue(found)
-        try await eventually { task.state == .canceling || task.state == .completed }
-    }
-
-    @MainActor
-    func testHealthOutboxWaitsForTheSecureConnectionAndResendsTheSameEntry() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true)
-        let upload = try pendingUpload(in: fixture.directory)
-        let identity = try XCTUnwrap(fixture.credentials.identity)
-        let uploader = HealthBackgroundUploader()
-        var available = false
-        var sent: [[String: Any]] = []
-        var completions: [(String, Result<[String: Any], Error>)] = []
-        uploader.link = { _, _ in
-            guard available else { return .waitingForSecureConnection }
-            return .link(HealthLinkTransport(foreground: true, authorizes: { _ in true }, send: { body in
-                sent.append(body)
-                return DeviceChannelResponse(status: 200, body: ["accepted_seq": 1], retryAfter: nil)
-            }))
-        }
-        uploader.onComplete = { id, result in completions.append((id, result)) }
-        try await uploader.upload(id: upload.id, file: upload.file, identity: identity)
-        try await eventually { completions.count == 1 }
-        guard case .failure(let error) = completions[0].1 else { return XCTFail("must wait") }
-        XCTAssertEqual(error as? HealthSyncError, .code("secure_connection_required"))
-        XCTAssertTrue(sent.isEmpty)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: upload.file.path))
-        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads, [upload.id])
-        available = true
-        try await uploader.upload(id: upload.id, file: upload.file, identity: identity)
-        try await eventually { completions.count == 2 }
-        XCTAssertEqual(try completions[1].1.get()["accepted_seq"] as? Int, 1)
-        XCTAssertEqual(completions.map { $0.0 }, [upload.id, upload.id])
-        XCTAssertEqual(sent.count, 1)
     }
 
     @MainActor
@@ -5147,7 +5079,7 @@ final class HealthSyncTests: XCTestCase {
     /// link provider says.
     @MainActor
     func testTheClientRefusesALinkOnlyMarkerOnTheLegacyPaths() async throws {
-        let client = HealthDeviceClient(transport: DeviceChannelClient())
+        let client = HealthDeviceClient()
         client.link = { _, _ in .legacy }
         do {
             _ = try await client.request(
@@ -5621,7 +5553,7 @@ final class HealthSyncTests: XCTestCase {
     /// legacy paths with the adopted bearer.
     @MainActor
     func testOnALinkNotUsableYetNothingIsSent() async throws {
-        let client = HealthDeviceClient(transport: DeviceChannelClient())
+        let client = HealthDeviceClient()
         client.link = { _, _ in .unavailable }
         for path in ["/api/mobile/device/v1/health/days", "/api/mobile/device/v1/manifest"] {
             do {
@@ -5681,7 +5613,7 @@ final class HealthSyncTests: XCTestCase {
         )
         var authorized = true
         let transport = HealthLinkTransport(
-            foreground: true, authorizes: { _ in authorized },
+            bearer: "link-bearer", foreground: true, authorizes: { _ in authorized },
             send: { body in
                 sent.append(body)
                 return answer
@@ -5717,7 +5649,7 @@ final class HealthSyncTests: XCTestCase {
             )
             XCTFail("no answer is an error")
         } catch let error as HealthSyncError {
-            XCTAssertEqual(error, .code("secure_connection_required"))
+            XCTAssertEqual(error, .code("network_unavailable"))
         }
         for (method, path) in [("PUT", "/api/mobile/device/v1/manifest"), ("POST", "/api/mobile/device/v1/requests/claim"),
                                ("DELETE", "/api/mobile/device/v1/")] {
@@ -5740,132 +5672,6 @@ final class HealthSyncTests: XCTestCase {
             XCTAssertEqual(error, .code("link_unavailable"))
         }
         XCTAssertEqual(sent.count, 4)
-    }
-
-    // MARK: Secure-connection retry notice policy
-
-    @MainActor
-    func testForegroundSecureConnectionRetriesNeverRaiseNoticeAndStillRetry() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true)
-        fixture.client.claims = []
-        fixture.reader.holdQueries = true
-        defer {
-            fixture.reader.holdQueries = false
-            fixture.reader.releaseQuery()
-        }
-        fixture.client.manifestErrors = [
-            HealthSyncError.http(503, "secure_connection_required", 1),
-            HealthSyncError.code("secure_connection_required"),
-        ]
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        let host = UIHostingController(rootView: Color(uiColor: .systemGroupedBackground)
-            .modifier(HealthConsentHost(health: fixture.coordinator)))
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-
-        let resuming = Task { await fixture.coordinator.resume(foreground: true) }
-        try await eventually { fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count == 1 }
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertNil(host.presentedViewController)
-
-        // Foreground retry timer fires automatically (~5 s, past the 1 s retry floor) without raising any alert.
-        try await eventually(timeout: .seconds(10)) {
-            fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count == 2
-        }
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertNil(host.presentedViewController)
-
-        // Upload retries failing with secure_connection_required also stay silent and keep the entry queued.
-        fixture.reader.holdQueries = false
-        fixture.reader.releaseQuery()
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        let upload = try XCTUnwrap(fixture.uploader.uploads.first)
-        await fixture.uploader.fail(upload, HealthSyncError.code("secure_connection_required"))
-        await resuming.value
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertNil(host.presentedViewController)
-        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads, [upload.id])
-
-        fixture.reader.holdQueries = true
-        let second = Task { await fixture.coordinator.resume(foreground: true) }
-        try await eventually { fixture.uploader.uploads.filter { $0.id == upload.id }.count >= 2 }
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertNil(host.presentedViewController)
-        await fixture.uploader.fail(
-            try XCTUnwrap(fixture.uploader.uploads.last { $0.id == upload.id }),
-            HealthSyncError.code("secure_connection_required")
-        )
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertNil(host.presentedViewController)
-
-        // A later success completes queued work and leaves notice nil.
-        fixture.uploader.autoAcknowledge = true
-        fixture.reader.holdQueries = false
-        fixture.reader.releaseQuery()
-        await fixture.coordinator.resume(foreground: true)
-        await second.value
-        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty) == true }
-        XCTAssertGreaterThanOrEqual(fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count, 3)
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertNil(host.presentedViewController)
-    }
-
-    @MainActor
-    func testBackgroundWakeSecureConnectionFailureNeverRaisesNotice() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: true)
-        fixture.client.manifestErrors = [HealthSyncError.code("secure_connection_required")]
-        await fixture.coordinator.resume(foreground: false)
-        XCTAssertNil(fixture.coordinator.notice)
-
-        await fixture.reader.observer?()
-        try await eventually { fixture.uploader.uploads.count == 1 }
-        let upload = try XCTUnwrap(fixture.uploader.uploads.first)
-        await fixture.uploader.fail(upload, HealthSyncError.code("secure_connection_required"))
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads, [upload.id])
-    }
-
-    @MainActor
-    func testUserInitiatedConnectSecureConnectionFailureRaisesNoticeOnce() async throws {
-        let fixture = try coordinatorFixture(savedIdentity: false)
-        fixture.client.pairErrors = [HealthSyncError.code("secure_connection_required")]
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        let host = UIHostingController(rootView: Color(uiColor: .systemGroupedBackground)
-            .modifier(HealthConsentHost(health: fixture.coordinator)))
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-
-        let operation = fixture.connect()
-        try await eventually {
-            guard let sheet = host.presentedViewController else { return false }
-            return sheet.view.window != nil && !sheet.isBeingPresented
-        }
-        fixture.coordinator.answerConsent(true, afterDismissal: true)
-        let result = await operation.value
-        XCTAssertEqual(result, "failed")
-        XCTAssertNil(fixture.credentials.identity)
-        XCTAssertEqual(fixture.coordinator.notice, "health.waiting_secure_connection")
-
-        try await eventually { host.presentedViewController is UIAlertController }
-        let alert = try XCTUnwrap(host.presentedViewController as? UIAlertController)
-        try await eventually {
-            alert.view.window != nil && !alert.isBeingPresented && alert.transitionCoordinator == nil
-        }
-        XCTAssertEqual(alert.message, String(localized: "health.waiting_secure_connection"))
-        XCTAssertEqual(alert.actions.count, 1)
-
-        fixture.coordinator.dismissNotice()
-        try await eventually { host.presentedViewController == nil }
-        XCTAssertNil(fixture.coordinator.notice)
-        try await Task.sleep(for: .milliseconds(250))
-        XCTAssertNil(fixture.coordinator.notice)
-        XCTAssertNil(host.presentedViewController)
     }
 
     private func pendingResult() -> HealthPendingResult {
@@ -5917,57 +5723,11 @@ final class HealthSyncTests: XCTestCase {
 
 private enum HealthSyncTestFailure: Error { case timeout }
 
-private final class HealthHTTPPeer: URLProtocol {
-    struct Received {
-        let method: String
-        let host: String
-        let path: String
-        let headers: [String: String]
-        let body: Data
-    }
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var received: [Received] = []
-    static func reset() { lock.withLock { received.removeAll() } }
-    static func snapshot() -> [Received] { lock.withLock { received } }
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
-        guard let url = request.url else { return }
-        var body = request.httpBody ?? Data()
-        if let stream = request.httpBodyStream {
-            stream.open()
-            defer { stream.close() }
-            var buffer = [UInt8](repeating: 0, count: 1024)
-            while stream.hasBytesAvailable {
-                let count = stream.read(&buffer, maxLength: buffer.count)
-                if count <= 0 { break }
-                body.append(contentsOf: buffer.prefix(count))
-            }
-        }
-        Self.lock.withLock {
-            Self.received.append(Received(method: request.httpMethod ?? "", host: url.host ?? "",
-                path: url.path, headers: Dictionary(uniqueKeysWithValues: (request.allHTTPHeaderFields ?? [:]).map { ($0.key.lowercased(), $0.value) }), body: body))
-        }
-        if url.path.hasSuffix("/redirect") {
-            let redirected = URL(string: "https://other-fixture.invalid/api/mobile/device/v1/manifest")!
-            let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: "HTTP/1.1",
-                headerFields: ["Location": redirected.absoluteString])!
-            var next = request
-            next.url = redirected
-            client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocolDidFinishLoading(self)
-            return
-        }
-        let pair = url.path.hasSuffix("/pair")
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-            headerFields: pair ? ["Set-Cookie": "browser_session=fixture; Path=/; HttpOnly"] : nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data((pair
-            ? #"{"device_id":"device-1","credential":"memory-only","instance":{"id":"instance-1"}}"# : "{}").utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-    override func stopLoading() {}
+private final class HealthHTTPRequestRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [LocalHTTPRequest] = []
+    func append(_ request: LocalHTTPRequest) { lock.withLock { requests.append(request) } }
+    func snapshot() -> [LocalHTTPRequest] { lock.withLock { requests } }
 }
 
 final class HealthMemoryCredentials: HealthCredentialStoring {
@@ -6287,7 +6047,6 @@ final class HealthFakeClient: HealthDeviceRequesting {
         return ["supported_metrics": HealthQueryWindow.metrics,
                 "confirmed_metrics": serverConfirmedMetrics!]
     }
-    var pairErrors: [Error] = []
     var manifestErrors: [Error] = []
     var claimErrors: [Error] = []
     var resultContinuation: CheckedContinuation<[String: Any], Error>?
@@ -6328,7 +6087,6 @@ final class HealthFakeClient: HealthDeviceRequesting {
             return response
         }
         if path.hasSuffix("/pair") {
-            if !pairErrors.isEmpty { throw pairErrors.removeFirst() }
             if holdPair {
                 return try await withCheckedThrowingContinuation { pairContinuation = $0 }
             }

@@ -11,8 +11,10 @@
 // annotation) sits between members in this list and so ends the run.
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { chatRowKind } from './chatRowKind';
+import { isRetryInput } from './chatTrigger';
 
-type Message = Pick<WorkbenchMessage, 'id' | 'type' | 'author' | 'source' | 'content' | 'metadata'>;
+type Message = Pick<WorkbenchMessage, 'id' | 'type' | 'author' | 'source' | 'content' | 'metadata'>
+  & Partial<Pick<WorkbenchMessage, 'author_name'>>;
 
 export type TranscriptItem<M extends Message = WorkbenchMessage> =
   | { kind: 'message'; message: M; index: number }
@@ -29,6 +31,9 @@ export type TranscriptItem<M extends Message = WorkbenchMessage> =
  * ``hideHarness`` drops every Harness row instead, the first included: a Bot's
  * conversation with "Hide details" on (docs/plans/bots.md D5) shows the Bot's
  * replies to that input, never the input itself.
+ *
+ * A Retry press's input never joins a run: it stays its own item, which the
+ * transcript draws as its Activity chips only, so a Turn anchored to it keeps them.
  */
 export function groupHarnessRuns<M extends Message>(
   messages: readonly M[],
@@ -45,7 +50,7 @@ export function groupHarnessRuns<M extends Message>(
     const harness = chatRowKind(message).kind === 'harness';
     if (harness && hideHarness) return;
     const opening = index === 0 && !hasOlder;
-    if (!opening && harness) {
+    if (!opening && harness && !isRetryInput(message)) {
       run.push({ message, index });
       return;
     }

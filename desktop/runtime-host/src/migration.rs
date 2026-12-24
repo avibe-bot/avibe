@@ -124,6 +124,16 @@ pub struct InProgressTakeoverJournal {
     /// rollback can restore the original launcher verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trampoline_backup_dir: Option<PathBuf>,
+    /// Set only on State A re-take-over (trampoline already installed); names
+    /// the trampoline slot so recovery never overwrites or restores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_trampoline_path: Option<PathBuf>,
+}
+
+impl InProgressTakeoverJournal {
+    pub fn trampoline_slot(&self) -> &Path {
+        self.preserved_trampoline_path.as_deref().unwrap_or(&self.launcher)
+    }
 }
 
 /// One home's persisted migration / offer record inside `desktop-migration.json`.
@@ -131,6 +141,11 @@ pub struct InProgressTakeoverJournal {
 pub struct HomeMigrationRecord {
     #[serde(default)]
     pub offer_dismissed: bool,
+    /// Set by "Not now" or a rollback on an already-migrated home so the
+    /// take-back prompt shows once per occurrence, and cleared once Desktop runs
+    /// its own managed service on this home again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reoffer_dismissed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +154,8 @@ pub struct HomeMigrationRecord {
     pub launcher_backup_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autostart_was_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_autostart_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_progress: Option<InProgressTakeoverJournal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +223,18 @@ impl MigrationStore {
         }
     }
 
+    /// Whether an adopted unmanaged script service on `avibe_home` should show
+    /// the take-over offer: once on a first-time home, and once per occurrence
+    /// on an already-migrated home (`migrated_at.is_some()`).
+    pub fn should_prompt_for_external_service(&self, avibe_home: &Path) -> bool {
+        match self.load_for_home(avibe_home) {
+            Some(record) if record.in_progress.is_some() => false,
+            Some(record) if record.migrated_at.is_some() => !record.reoffer_dismissed,
+            Some(record) => !record.offer_dismissed,
+            None => true,
+        }
+    }
+
     pub fn has_pending_journal(&self, avibe_home: &Path) -> bool {
         self.load_for_home(avibe_home)
             .is_some_and(|record| record.in_progress.is_some())
@@ -214,6 +243,22 @@ impl MigrationStore {
     pub fn dismiss_offer(&self, avibe_home: &Path) -> bool {
         self.try_update_home(avibe_home, |record| {
             record.offer_dismissed = true;
+            if record.migrated_at.is_some() {
+                record.reoffer_dismissed = true;
+            }
+            true
+        })
+    }
+
+    pub fn clear_reoffer_dismissed_if_set(&self, avibe_home: &Path) -> bool {
+        if !self
+            .load_for_home(avibe_home)
+            .is_some_and(|r| r.migrated_at.is_some() && r.reoffer_dismissed)
+        {
+            return false;
+        }
+        self.try_update_home(avibe_home, |r| {
+            r.reoffer_dismissed = false;
             true
         })
     }
@@ -231,6 +276,25 @@ impl MigrationStore {
         origin: Option<String>,
         attempted_runtime_id: Option<String>,
     ) -> bool {
+        self.begin_in_progress_with_trampoline(
+            avibe_home,
+            launcher,
+            autostart_was_on,
+            origin,
+            attempted_runtime_id,
+            None,
+        )
+    }
+
+    pub fn begin_in_progress_with_trampoline(
+        &self,
+        avibe_home: &Path,
+        launcher: PathBuf,
+        autostart_was_on: bool,
+        origin: Option<String>,
+        attempted_runtime_id: Option<String>,
+        preserved_trampoline_path: Option<PathBuf>,
+    ) -> bool {
         let started_at = utc_now_rfc3339();
         self.try_update_home(avibe_home, |record| {
             if record.in_progress.is_some() {
@@ -244,6 +308,7 @@ impl MigrationStore {
                 attempted_runtime_id,
                 stop_dispatched_at: None,
                 trampoline_backup_dir: None,
+                preserved_trampoline_path,
             });
             true
         })
@@ -292,6 +357,9 @@ impl MigrationStore {
         self.try_update_home(avibe_home, |record| {
             record.in_progress = None;
             record.offer_dismissed = true;
+            if record.migrated_at.is_some() {
+                record.reoffer_dismissed = true;
+            }
             true
         })
     }
@@ -304,14 +372,56 @@ impl MigrationStore {
         launcher_backup_path: Option<PathBuf>,
         autostart_was_on: bool,
     ) -> bool {
+        self.complete_home(
+            avibe_home,
+            Some((original_launcher, launcher_backup_path)),
+            autostart_was_on,
+        )
+    }
+
+    /// Marks State A re-take-over complete while preserving `original_launcher`
+    /// and `launcher_backup_path` verbatim.
+    pub fn record_completed_preserving_trampoline(&self, avibe_home: &Path, autostart_was_on: bool) -> bool {
+        self.complete_home(avibe_home, None, autostart_was_on)
+    }
+
+    fn complete_home(
+        &self,
+        avibe_home: &Path,
+        launcher_and_backup: Option<(PathBuf, Option<PathBuf>)>,
+        autostart_was_on: bool,
+    ) -> bool {
         let now = utc_now_rfc3339();
         self.try_update_home(avibe_home, |record| {
             record.offer_dismissed = true;
+            record.reoffer_dismissed = false;
             record.migrated_at = Some(now);
-            record.original_launcher = Some(original_launcher);
-            record.launcher_backup_path = launcher_backup_path;
+            if let Some((original_launcher, launcher_backup_path)) = launcher_and_backup {
+                record.original_launcher = Some(original_launcher);
+                record.launcher_backup_path = launcher_backup_path;
+                record.desktop_autostart_pending = autostart_was_on;
+            } else {
+                record.desktop_autostart_pending |= autostart_was_on;
+            }
             record.autostart_was_on = Some(autostart_was_on);
             record.in_progress = None;
+            true
+        })
+    }
+
+    /// Whether `avibe_home` completed take-over with script autostart on and
+    /// still owes Desktop's one-shot Start at Login handoff.
+    pub fn has_pending_desktop_autostart(&self, avibe_home: &Path) -> bool {
+        self.load_for_home(avibe_home).is_some_and(|record| {
+            record.migrated_at.is_some() && record.in_progress.is_none() && record.desktop_autostart_pending
+        })
+    }
+
+    /// Clears the one-shot Desktop Start at Login handoff flag after the attempt
+    /// settles so a later manual toggle-off is never overruled.
+    pub fn clear_desktop_autostart_pending(&self, avibe_home: &Path) -> bool {
+        self.try_update_home(avibe_home, |record| {
+            record.desktop_autostart_pending = false;
             true
         })
     }
@@ -795,6 +905,30 @@ impl Default for TakeoverTimeouts {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTakeoverLauncher {
+    ReplaceStable(PathBuf),
+    KeepInstalledTrampoline {
+        script_launcher: PathBuf,
+        trampoline_path: PathBuf,
+    },
+}
+
+impl ResolvedTakeoverLauncher {
+    pub fn script_launcher(&self) -> &Path {
+        match self {
+            Self::ReplaceStable(p) | Self::KeepInstalledTrampoline { script_launcher: p, .. } => p,
+        }
+    }
+
+    pub fn preserved_trampoline_path(&self) -> Option<&Path> {
+        match self {
+            Self::ReplaceStable(_) => None,
+            Self::KeepInstalledTrampoline { trampoline_path, .. } => Some(trampoline_path),
+        }
+    }
+}
+
 /// Side-effect boundary for [`run_takeover`] and [`recover_pending_journal`],
 /// injectable for step-by-step fault injection in tests and implemented against
 /// [`RuntimeHost`] in production.
@@ -815,9 +949,28 @@ pub trait TakeoverOps: Send + Sync {
     async fn check_database_revision(&self, checked_home: &Path) -> DatabaseRevisionCheck;
     async fn resolve_verified_script_launcher(&self, checked_home: &Path)
         -> Result<PathBuf, LauncherVerificationError>;
+    /// Resolves either a verified stable script launcher to replace (first
+    /// take-over or State B) or, on an already-migrated home whose trampoline
+    /// is still installed (State A), a verified generation script launcher while
+    /// keeping the trampoline and its backup untouched.
+    async fn resolve_verified_takeover_launcher(
+        &self,
+        checked_home: &Path,
+        _existing_record: Option<&HomeMigrationRecord>,
+        _running_script_version: Option<&str>,
+    ) -> Result<ResolvedTakeoverLauncher, LauncherVerificationError> {
+        self.resolve_verified_script_launcher(checked_home)
+            .await
+            .map(ResolvedTakeoverLauncher::ReplaceStable)
+    }
     /// Re-verifies a recorded `journal.launcher` against `checked_home` before
     /// executing it during startup crash-journal recovery (rejecting drift).
     async fn verify_recorded_launcher(&self, checked_home: &Path, recorded: &Path) -> bool;
+    /// Re-verifies a recorded State A generation `journal.launcher` during
+    /// startup crash-journal recovery.
+    async fn verify_recorded_re_takeover_launcher(&self, checked_home: &Path, recorded: &Path) -> bool {
+        self.verify_recorded_launcher(checked_home, recorded).await
+    }
 
     async fn autostart_state(&self, launcher: &Path, checked_home: &Path) -> AutostartState;
     async fn autostart_off(&self, launcher: &Path, checked_home: &Path) -> ExternalVerbOutcome;
@@ -1021,9 +1174,15 @@ pub async fn run_takeover<O: TakeoverOps>(
         }
     }
 
-    // 3. Pre-check: discover and strictly verify the single stable script launcher.
-    let launcher = match ops.resolve_verified_script_launcher(&checked_home).await {
-        Ok(path) => path,
+    // 3. Pre-check: discover and strictly verify the script launcher (or, on an
+    //    already-migrated home with Desktop's trampoline intact, the verified
+    //    generation script launcher while preserving the trampoline & backup).
+    let existing_record = store.load_for_home(&checked_home);
+    let resolved_launcher = match ops
+        .resolve_verified_takeover_launcher(&checked_home, existing_record.as_ref(), Some(&script_version))
+        .await
+    {
+        Ok(resolved) => resolved,
         Err(err) => {
             log.record(
                 "migration.precheck",
@@ -1040,6 +1199,8 @@ pub async fn run_takeover<O: TakeoverOps>(
             );
         }
     };
+    let launcher = resolved_launcher.script_launcher().to_path_buf();
+    let preserved_trampoline_path = resolved_launcher.preserved_trampoline_path().map(Path::to_path_buf);
 
     // 4. Pre-check: freshly prove THAT checked home's service lock is Held,
     //    `origin` answers `Presence::Unmanaged`, AND the listener on `origin`
@@ -1054,6 +1215,14 @@ pub async fn run_takeover<O: TakeoverOps>(
 
     // 5. Inspect autostart state before mutating; fail closed if unknown.
     let autostart_was_on = match ops.autostart_state(&launcher, &checked_home).await {
+        AutostartState::Enabled if preserved_trampoline_path.is_some() => {
+            log.record(
+                "migration.precheck",
+                &[("outcome", "refused_state_a_autostart_on".into())],
+            );
+            let reason = LauncherVerificationError::LauncherUnverified.as_code().to_owned();
+            return (TakeoverOutcome::RefusedUnverifiedLauncher { reason }, None);
+        }
         AutostartState::Enabled => true,
         AutostartState::Disabled => false,
         AutostartState::Unknown => {
@@ -1076,14 +1245,16 @@ pub async fn run_takeover<O: TakeoverOps>(
 
     log.record("migration.precheck", &[("outcome", "ok".into())]);
 
+    let preserved_trampoline = preserved_trampoline_path.is_some();
     // 6. Persist crash/logout recovery journal BEFORE the first destructive step.
     let attempted_runtime_id = ops.expected_bundled_runtime_id().await;
-    if !store.begin_in_progress(
+    if !store.begin_in_progress_with_trampoline(
         &checked_home,
         launcher.clone(),
         autostart_was_on,
         Some(origin.as_str().to_owned()),
         attempted_runtime_id,
+        preserved_trampoline_path.clone(),
     ) {
         log.record(
             "migration.step",
@@ -1169,7 +1340,9 @@ pub async fn run_takeover<O: TakeoverOps>(
         && ops.verify_origin_owned_by_home(&checked_home).await
         && ops.fetch_script_runtime_version().await.is_some_and(|live_ver| {
             compare_script_vs_bundled_version(&live_ver, &bundled_version) == VersionCompatibility::Compatible
-        });
+        })
+        // A different process may have taken the port during the version read.
+        && (!cfg!(target_os = "macos") || ops.verify_origin_owned_by_home(&checked_home).await);
     if !still_same_target {
         log.record(
             "migration.step",
@@ -1264,6 +1437,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             &checked_home,
             &launcher,
             None,
+            preserved_trampoline,
             autostart_was_on,
             None,
             false,
@@ -1299,6 +1473,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             &checked_home,
             &launcher,
             None,
+            preserved_trampoline,
             autostart_was_on,
             None,
             false,
@@ -1344,6 +1519,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 &checked_home,
                 &launcher,
                 None,
+                preserved_trampoline,
                 autostart_was_on,
                 fence_token,
                 spawned,
@@ -1377,6 +1553,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             &checked_home,
             &launcher,
             None,
+            preserved_trampoline,
             autostart_was_on,
             fence_token,
             true,
@@ -1390,69 +1567,77 @@ pub async fn run_takeover<O: TakeoverOps>(
         .await;
     }
 
-    if let Some(planned_backup) = ops.planned_trampoline_backup_dir(&launcher) {
-        if !store.mark_trampoline_backup(&checked_home, planned_backup) {
-            log.record(
-                "migration.step",
-                &[
-                    ("step", TakeoverStep::InstallTrampoline.as_str().into()),
-                    ("outcome", "journal_failed".into()),
-                ],
-            );
-            return rollback(
-                ops,
-                store,
-                &checked_home,
-                &launcher,
-                None,
-                autostart_was_on,
-                fence_token,
-                true,
-                Some(ready_status),
-                TakeoverStep::InstallTrampoline,
-                Some(TakeoverFailureReason::StoreWriteFailed),
-                timeouts,
-                log,
-                &on_progress,
-            )
-            .await;
+    let mut backup_dir: Option<PathBuf> = None;
+    if !preserved_trampoline {
+        if let Some(planned_backup) = ops.planned_trampoline_backup_dir(&launcher) {
+            if !store.mark_trampoline_backup(&checked_home, planned_backup) {
+                log.record(
+                    "migration.step",
+                    &[
+                        ("step", TakeoverStep::InstallTrampoline.as_str().into()),
+                        ("outcome", "journal_failed".into()),
+                    ],
+                );
+                return rollback(
+                    ops,
+                    store,
+                    &checked_home,
+                    &launcher,
+                    None,
+                    false,
+                    autostart_was_on,
+                    fence_token,
+                    true,
+                    Some(ready_status),
+                    TakeoverStep::InstallTrampoline,
+                    Some(TakeoverFailureReason::StoreWriteFailed),
+                    timeouts,
+                    log,
+                    &on_progress,
+                )
+                .await;
+            }
         }
+
+        let installed_backup = match ops.install_trampoline(&checked_home, &launcher).await {
+            Ok(dir) => dir,
+            Err(reason) => {
+                log.record(
+                    "migration.step",
+                    &[
+                        ("step", TakeoverStep::InstallTrampoline.as_str().into()),
+                        ("outcome", "failed".into()),
+                    ],
+                );
+                let planned = ops.planned_trampoline_backup_dir(&launcher);
+                return rollback(
+                    ops,
+                    store,
+                    &checked_home,
+                    &launcher,
+                    planned.as_deref(),
+                    false,
+                    autostart_was_on,
+                    fence_token,
+                    true,
+                    Some(ready_status),
+                    TakeoverStep::InstallTrampoline,
+                    Some(reason),
+                    timeouts,
+                    log,
+                    &on_progress,
+                )
+                .await;
+            }
+        };
+        backup_dir = Some(installed_backup);
     }
 
-    let backup_dir = match ops.install_trampoline(&checked_home, &launcher).await {
-        Ok(backup_dir) => backup_dir,
-        Err(reason) => {
-            log.record(
-                "migration.step",
-                &[
-                    ("step", TakeoverStep::InstallTrampoline.as_str().into()),
-                    ("outcome", "failed".into()),
-                ],
-            );
-            let planned = ops.planned_trampoline_backup_dir(&launcher);
-            return rollback(
-                ops,
-                store,
-                &checked_home,
-                &launcher,
-                planned.as_deref(),
-                autostart_was_on,
-                fence_token,
-                true,
-                Some(ready_status),
-                TakeoverStep::InstallTrampoline,
-                Some(reason),
-                timeouts,
-                log,
-                &on_progress,
-            )
-            .await;
-        }
-    };
-
-    // Smoke-test the newly installed trampoline with a harmless `--version`
-    // invocation BEFORE recording take-over completion (B4).
-    if !ops.verify_installed_trampoline(&launcher, &checked_home).await {
+    // Smoke-test the trampoline against the published pointer before recording completion.
+    let trampoline_target = preserved_trampoline_path.as_deref().unwrap_or(&launcher);
+    let trampoline_ok = (!preserved_trampoline || ops.is_trampoline_installed(trampoline_target).await)
+        && ops.verify_installed_trampoline(trampoline_target, &checked_home).await;
+    if !trampoline_ok {
         log.record(
             "migration.step",
             &[
@@ -1465,7 +1650,8 @@ pub async fn run_takeover<O: TakeoverOps>(
             store,
             &checked_home,
             &launcher,
-            Some(backup_dir.as_path()),
+            backup_dir.as_deref(),
+            preserved_trampoline,
             autostart_was_on,
             fence_token,
             true,
@@ -1489,12 +1675,12 @@ pub async fn run_takeover<O: TakeoverOps>(
     // 11. Persist per-home completion record (cloning `launcher` and
     //     `backup_dir` so rollback restores the original script launcher BEFORE
     //     restarting the script service if persistence fails!).
-    if !store.record_completed(
-        &checked_home,
-        launcher.clone(),
-        Some(backup_dir.clone()),
-        autostart_was_on,
-    ) {
+    let recorded = if preserved_trampoline_path.is_some() {
+        store.record_completed_preserving_trampoline(&checked_home, autostart_was_on)
+    } else {
+        store.record_completed(&checked_home, launcher.clone(), backup_dir.clone(), autostart_was_on)
+    };
+    if !recorded {
         log.record(
             "migration.step",
             &[
@@ -1507,7 +1693,8 @@ pub async fn run_takeover<O: TakeoverOps>(
             store,
             &checked_home,
             &launcher,
-            Some(backup_dir.as_path()),
+            backup_dir.as_deref(),
+            preserved_trampoline,
             autostart_was_on,
             fence_token,
             true,
@@ -1588,6 +1775,29 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
                 log.record(
                     "migration.journal_recovery",
                     &[("outcome", "incomplete_pointer_write".into())],
+                );
+                return JournalRecoveryOutcome::RollbackIncomplete;
+            }
+            if let Some(ref tramp_path) = journal.preserved_trampoline_path {
+                let ok = ops.is_trampoline_installed(tramp_path).await
+                    && ops.verify_installed_trampoline(tramp_path, checked_home).await;
+                if !ok {
+                    log.record(
+                        "migration.journal_recovery",
+                        &[("outcome", "incomplete_trampoline_smoke".into())],
+                    );
+                    return JournalRecoveryOutcome::RollbackIncomplete;
+                }
+                if store.record_completed_preserving_trampoline(checked_home, journal.autostart_was_on) {
+                    log.record(
+                        "migration.journal_recovery",
+                        &[("outcome", "completed_already_running".into())],
+                    );
+                    return JournalRecoveryOutcome::CompletedAlreadyRunning;
+                }
+                log.record(
+                    "migration.journal_recovery",
+                    &[("outcome", "record_completed_failed".into())],
                 );
                 return JournalRecoveryOutcome::RollbackIncomplete;
             }
@@ -1736,7 +1946,13 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
             }
         }
         let autostart_restored = if journal.autostart_was_on {
-            if !ops.verify_recorded_launcher(checked_home, &journal.launcher).await {
+            let verify_ok = if journal.preserved_trampoline_path.is_some() {
+                ops.verify_recorded_re_takeover_launcher(checked_home, &journal.launcher)
+                    .await
+            } else {
+                ops.verify_recorded_launcher(checked_home, &journal.launcher).await
+            };
+            if !verify_ok {
                 log.record(
                     "migration.journal_recovery",
                     &[("outcome", "incomplete_launcher_drift".into())],
@@ -1779,7 +1995,13 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
                 return JournalRecoveryOutcome::RollbackIncomplete;
             }
         }
-        if !ops.verify_recorded_launcher(checked_home, &journal.launcher).await {
+        let verify_ok = if journal.preserved_trampoline_path.is_some() {
+            ops.verify_recorded_re_takeover_launcher(checked_home, &journal.launcher)
+                .await
+        } else {
+            ops.verify_recorded_launcher(checked_home, &journal.launcher).await
+        };
+        if !verify_ok {
             log.record(
                 "migration.journal_recovery",
                 &[("outcome", "incomplete_launcher_drift".into())],
@@ -1846,6 +2068,7 @@ async fn rollback<O: TakeoverOps>(
     checked_home: &Path,
     launcher: &Path,
     trampoline_backup_dir: Option<&Path>,
+    preserved_trampoline: bool,
     autostart_was_on: bool,
     fence_token: Option<ExternalFenceToken>,
     stop_bundled: bool,
@@ -1867,7 +2090,12 @@ async fn rollback<O: TakeoverOps>(
         Some(backup_dir) => ops.restore_trampoline_backup(launcher, backup_dir).await,
         None => true,
     };
-    let launcher_verified = trampoline_restored && ops.verify_recorded_launcher(checked_home, launcher).await;
+    let launcher_verified = trampoline_restored
+        && if preserved_trampoline {
+            ops.verify_recorded_re_takeover_launcher(checked_home, launcher).await
+        } else {
+            ops.verify_recorded_launcher(checked_home, launcher).await
+        };
     if !launcher_verified {
         // N1: If our healthy bundled Runtime is preserved (`bundled_ready` is
         // `Some`), leave the `#5882` external fence OFF so Desktop continues
@@ -2110,6 +2338,46 @@ impl HostTakeoverOps {
             .or_else(|| origin_hint_for_home(checked_home))?;
         Self::new(host, origin, Some(checked_home.to_path_buf())).ok()
     }
+
+    async fn verify_recorded_at(&self, checked_home: &Path, recorded: &Path, require_stable: bool) -> bool {
+        let (home, root, rec) = (
+            checked_home.to_path_buf(),
+            self.host.private_install_root().unwrap_or_default(),
+            recorded.to_path_buf(),
+        );
+        tokio::task::spawn_blocking(move || {
+            if require_stable {
+                verify_single_recorded_launcher(&home, &root, &rec, cfg!(windows))
+            } else {
+                let gen_root = home.join("runtime").join("install-generations");
+                let valid = discover_valid_generations(&gen_root);
+                verify_generation_script_launcher(&rec, &home, &gen_root, &valid, &root, cfg!(windows)).is_some()
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    fn discovery_context(avibe_home: PathBuf, private_install_root: PathBuf) -> ScriptLauncherDiscoveryContext {
+        let login_path = match login_shell_path() {
+            LoginPath::Resolved(path) => Some(path),
+            LoginPath::Inherited(_) => std::env::var_os("PATH"),
+        };
+        let home_dir = user_home_dir();
+        ScriptLauncherDiscoveryContext {
+            avibe_home,
+            private_install_root,
+            autostart_plist: macos_autostart_plist_path(home_dir.as_deref()),
+            candidate_launchers: vibe_executable_candidates(
+                std::env::var_os(VIBE_PATH_ENV).as_deref(),
+                login_path.as_deref(),
+                std::env::var_os(UV_TOOL_BIN_DIR_ENV).as_deref(),
+                home_dir.as_deref(),
+                std::env::var_os("APPDATA").as_deref().map(Path::new),
+            ),
+            is_windows: cfg!(windows),
+        }
+    }
 }
 
 #[async_trait]
@@ -2153,44 +2421,41 @@ impl TakeoverOps for HostTakeoverOps {
     }
 
     async fn verify_recorded_launcher(&self, checked_home: &Path, recorded: &Path) -> bool {
-        let avibe_home = checked_home.to_path_buf();
-        let private_install_root = self.host.private_install_root().unwrap_or_default();
-        let recorded_owned = recorded.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            verify_single_recorded_launcher(&avibe_home, &private_install_root, &recorded_owned, cfg!(windows))
-        })
-        .await
-        .unwrap_or(false)
+        self.verify_recorded_at(checked_home, recorded, true).await
+    }
+
+    async fn verify_recorded_re_takeover_launcher(&self, checked_home: &Path, recorded: &Path) -> bool {
+        self.verify_recorded_at(checked_home, recorded, false).await
     }
 
     async fn resolve_verified_script_launcher(
         &self,
         checked_home: &Path,
     ) -> Result<PathBuf, LauncherVerificationError> {
-        let avibe_home = checked_home.to_path_buf();
-        let private_install_root = self.host.private_install_root().unwrap_or_default();
+        let (home, root) = (
+            checked_home.to_path_buf(),
+            self.host.private_install_root().unwrap_or_default(),
+        );
+        tokio::task::spawn_blocking(move || discover_verified_script_launcher(&Self::discovery_context(home, root)))
+            .await
+            .unwrap_or(Err(LauncherVerificationError::LauncherUnverified))
+    }
+
+    async fn resolve_verified_takeover_launcher(
+        &self,
+        checked_home: &Path,
+        existing_record: Option<&HomeMigrationRecord>,
+        running_script_version: Option<&str>,
+    ) -> Result<ResolvedTakeoverLauncher, LauncherVerificationError> {
+        let (home, root) = (
+            checked_home.to_path_buf(),
+            self.host.private_install_root().unwrap_or_default(),
+        );
+        let existing_owned = existing_record.cloned();
+        let running_ver = running_script_version.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            let login_path = match login_shell_path() {
-                LoginPath::Resolved(path) => Some(path),
-                LoginPath::Inherited(_) => std::env::var_os("PATH"),
-            };
-            let home_dir = user_home_dir();
-            let candidates = vibe_executable_candidates(
-                std::env::var_os(VIBE_PATH_ENV).as_deref(),
-                login_path.as_deref(),
-                std::env::var_os(UV_TOOL_BIN_DIR_ENV).as_deref(),
-                home_dir.as_deref(),
-                std::env::var_os("APPDATA").as_deref().map(Path::new),
-            );
-            let autostart_plist = macos_autostart_plist_path(home_dir.as_deref());
-            let ctx = ScriptLauncherDiscoveryContext {
-                avibe_home,
-                private_install_root,
-                autostart_plist,
-                candidate_launchers: candidates,
-                is_windows: cfg!(windows),
-            };
-            discover_verified_script_launcher(&ctx)
+            let ctx = Self::discovery_context(home, root);
+            discover_verified_takeover_launcher(&ctx, existing_owned.as_ref(), running_ver.as_deref())
         })
         .await
         .unwrap_or(Err(LauncherVerificationError::LauncherUnverified))
@@ -2247,14 +2512,29 @@ impl TakeoverOps for HostTakeoverOps {
     }
 
     async fn start_script(&self, launcher: &Path, checked_home: &Path) -> ExternalVerbOutcome {
-        run_external_cli_verb(
+        let outcome = run_external_cli_verb(
             launcher.to_path_buf(),
             checked_home.to_path_buf(),
             &["start", "--no-open-browser"],
             true,
             self.external_verb_timeout,
         )
-        .await
+        .await;
+        if outcome == ExternalVerbOutcome::ExitedNonZero {
+            // An older generation deliberately started with `--allow-downgrade`
+            // refuses plain `vibe start` with exit 1; retry once with
+            // `--allow-downgrade` so rollback and journal recovery restore the
+            // exact verified generation that was running before take-over.
+            return run_external_cli_verb(
+                launcher.to_path_buf(),
+                checked_home.to_path_buf(),
+                &["start", "--no-open-browser", "--allow-downgrade"],
+                true,
+                self.external_verb_timeout,
+            )
+            .await;
+        }
+        outcome
     }
 
     async fn service_lock_state(&self, checked_home: &Path) -> LockState {
@@ -2774,7 +3054,8 @@ pub async fn inspect_offer_status_cached<O: TakeoverOps>(
     };
 
     let has_pending = store.has_pending_journal(&avibe_home);
-    let should_prompt = store.should_prompt_for_home(&avibe_home);
+    let existing_record = store.load_for_home(&avibe_home);
+    let should_prompt = store.should_prompt_for_external_service(&avibe_home);
     let raw_runtime_version = ops.fetch_script_runtime_version().await;
     let valid_app_version = app_version.filter(|v| normalize_to_pep440(v).is_some());
     let valid_runtime_version = raw_runtime_version.filter(|v| normalize_to_pep440(v).is_some());
@@ -2806,7 +3087,21 @@ pub async fn inspect_offer_status_cached<O: TakeoverOps>(
             } else {
                 let db_check = ops.check_database_revision(&avibe_home).await;
                 let launcher_ok = if db_check == DatabaseRevisionCheck::Compatible {
-                    ops.resolve_verified_script_launcher(&avibe_home).await.is_ok()
+                    match ops
+                        .resolve_verified_takeover_launcher(
+                            &avibe_home,
+                            existing_record.as_ref(),
+                            valid_runtime_version.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(resolved) if resolved.preserved_trampoline_path().is_some() => {
+                            ops.autostart_state(resolved.script_launcher(), &avibe_home).await
+                                == AutostartState::Disabled
+                        }
+                        Ok(_) => true,
+                        Err(_) => false,
+                    }
                 } else {
                     false
                 };
@@ -2914,6 +3209,7 @@ pub fn discover_verified_script_launcher(
             &valid_generations,
             &ctx.private_install_root,
             ctx.is_windows,
+            true,
         ) {
             CandidateOutcome::Verified(_) => {}
             CandidateOutcome::SourceCheckout => return Err(LauncherVerificationError::SourceCheckout),
@@ -2955,6 +3251,7 @@ pub fn discover_verified_script_launcher(
             &valid_generations,
             &ctx.private_install_root,
             ctx.is_windows,
+            true,
         ) {
             CandidateOutcome::Verified(found) => verified.push(found),
             CandidateOutcome::SourceCheckout => saw_source_checkout = true,
@@ -2988,6 +3285,155 @@ pub fn discover_verified_script_launcher(
         return Ok(chosen.stable_path.clone());
     }
     Err(LauncherVerificationError::LauncherMissing)
+}
+
+fn read_generation_package_version(env_dir: &Path) -> Option<String> {
+    let mut versions = Vec::new();
+    for sp in find_site_packages_dirs(env_dir) {
+        let Ok(entries) = fs::read_dir(&sp) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !(lower.ends_with(".dist-info") && (lower.starts_with("avibe_os-") || lower.starts_with("vibe_remote-")))
+            {
+                continue;
+            }
+            let text = read_bounded_utf8(&entry.path().join("METADATA"), MAX_METADATA_BYTES)?;
+            let ver = text.lines().take_while(|l| !l.trim().is_empty()).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("version")
+                    .then(|| normalize_to_pep440(v))?
+            })?;
+            versions.push(ver);
+        }
+    }
+    (versions.len() == 1).then(|| versions.pop()).flatten()
+}
+
+fn verify_generation_script_launcher<'a>(
+    candidate: &Path,
+    avibe_home: &Path,
+    generations_root: &Path,
+    valid_generations: &'a [ValidGeneration],
+    private_install_root: &Path,
+    is_windows: bool,
+) -> Option<(PathBuf, &'a ValidGeneration)> {
+    let CandidateOutcome::Verified(verified) = verify_candidate_launcher(
+        candidate,
+        avibe_home,
+        generations_root,
+        valid_generations,
+        private_install_root,
+        is_windows,
+        false,
+    ) else {
+        return None;
+    };
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if !is_windows && (!is_owned_user_launcher_dir(&canonical, avibe_home) || !script_invokes_vibe_cli(&canonical)) {
+        return None;
+    }
+    let gen = valid_generations.iter().find(|g| g.dir == verified.install_identity)?;
+    Some((canonical, gen))
+}
+
+fn discover_verified_takeover_launcher(
+    ctx: &ScriptLauncherDiscoveryContext,
+    existing_record: Option<&HomeMigrationRecord>,
+    running_script_version: Option<&str>,
+) -> Result<ResolvedTakeoverLauncher, LauncherVerificationError> {
+    let err = match discover_verified_script_launcher(ctx) {
+        Ok(stable) => return Ok(ResolvedTakeoverLauncher::ReplaceStable(stable)),
+        Err(err) => err,
+    };
+    let Some(record) = existing_record.filter(|r| r.migrated_at.is_some()) else {
+        return Err(err);
+    };
+    if matches!(
+        err,
+        LauncherVerificationError::SourceCheckout | LauncherVerificationError::MultipleInstalls
+    ) {
+        return Err(err);
+    }
+
+    let mut found_slot: Option<PathBuf> = None;
+    let mut record_tramp = |p: &Path| {
+        if !crate::trampoline::is_desktop_trampoline(p) {
+            return false;
+        }
+        let slot = if ctx.is_windows && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) {
+            p.with_extension("exe")
+        } else {
+            p.to_path_buf()
+        };
+        found_slot.get_or_insert(slot);
+        true
+    };
+    let non_trampolines: Vec<PathBuf> = ctx
+        .candidate_launchers
+        .iter()
+        .filter(|c| !record_tramp(c))
+        .cloned()
+        .collect();
+    let filtered_plist = ctx.autostart_plist.clone().filter(|p| {
+        !fs::symlink_metadata(p)
+            .ok()
+            .and_then(|_| parse_autostart_plist_launcher(p))
+            .as_deref()
+            .is_some_and(&mut record_tramp)
+    });
+    let filtered_ctx = ScriptLauncherDiscoveryContext {
+        avibe_home: ctx.avibe_home.clone(),
+        private_install_root: ctx.private_install_root.clone(),
+        autostart_plist: filtered_plist,
+        candidate_launchers: non_trampolines,
+        is_windows: ctx.is_windows,
+    };
+    match discover_verified_script_launcher(&filtered_ctx) {
+        Err(LauncherVerificationError::LauncherMissing) => {}
+        Err(other) => return Err(other),
+        Ok(_) => return Err(LauncherVerificationError::LauncherUnverified),
+    }
+
+    let trampoline_path = record
+        .original_launcher
+        .as_deref()
+        .filter(|orig| {
+            crate::trampoline::installed_trampoline_path_for(orig, ctx.is_windows).is_some_and(|inst| {
+                (!ctx.is_windows || fs::symlink_metadata(orig).is_err())
+                    && crate::trampoline::is_desktop_trampoline_file(&inst)
+            })
+        })
+        .map(Path::to_path_buf)
+        .or(found_slot)
+        .ok_or(err)?;
+
+    let generations_root = ctx.avibe_home.join("runtime").join("install-generations");
+    let valid_generations = discover_valid_generations(&generations_root);
+    let backup_candidate = record
+        .launcher_backup_path
+        .as_deref()
+        .and_then(|dir| crate::trampoline::read_backup_generation_launcher(dir, &generations_root, ctx.is_windows))
+        .ok_or(LauncherVerificationError::LauncherUnverified)?;
+    let (script_launcher, matched_gen) = verify_generation_script_launcher(
+        &backup_candidate,
+        &ctx.avibe_home,
+        &generations_root,
+        &valid_generations,
+        &ctx.private_install_root,
+        ctx.is_windows,
+    )
+    .ok_or(LauncherVerificationError::LauncherUnverified)?;
+    let running_ver = running_script_version.and_then(normalize_to_pep440);
+    if running_ver.is_none() || read_generation_package_version(&matched_gen.env_dir) != running_ver {
+        return Err(LauncherVerificationError::LauncherUnverified);
+    }
+    Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+        script_launcher,
+        trampoline_path,
+    })
 }
 
 fn launcher_dedup_key(path: &Path, is_windows: bool) -> String {
@@ -3177,6 +3623,7 @@ fn verify_candidate_launcher(
     valid_generations: &[ValidGeneration],
     private_install_root: &Path,
     is_windows: bool,
+    require_stable_path: bool,
 ) -> CandidateOutcome {
     let Some(file_name) = candidate.file_name().and_then(|n| n.to_str()) else {
         return CandidateOutcome::NotAvibe;
@@ -3215,7 +3662,7 @@ fn verify_candidate_launcher(
     if crate::trampoline::is_desktop_trampoline(candidate) {
         return CandidateOutcome::Unverified;
     }
-    if !is_stable_launcher_path(candidate, generations_root) {
+    if require_stable_path && !is_stable_launcher_path(candidate, generations_root) {
         return CandidateOutcome::Unverified;
     }
     if !is_windows && !is_owned_user_launcher_dir(candidate, avibe_home) {
@@ -3265,6 +3712,9 @@ fn verify_candidate_launcher(
             stable_path: candidate.to_path_buf(),
             install_identity: generation.dir.clone(),
         });
+    }
+    if !require_stable_path {
+        return CandidateOutcome::Unverified;
     }
 
     if let Some(ref interp) = interpreter {
@@ -3457,6 +3907,7 @@ pub fn verify_single_recorded_launcher(
             &valid_generations,
             private_install_root,
             is_windows,
+            true,
         ),
         CandidateOutcome::Verified(_)
     )
@@ -3517,7 +3968,8 @@ fn entry_points_declares_vibe_cli(text: &str) -> bool {
             continue;
         }
         if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            if lhs.trim() == "vibe" && rhs.trim().starts_with("vibe.cli:") {
+            let target = rhs.trim();
+            if lhs.trim() == "vibe" && (target.starts_with("vibe.cli:") || target.starts_with("vibe._fast_cli:")) {
                 return true;
             }
         }
@@ -3526,8 +3978,12 @@ fn entry_points_declares_vibe_cli(text: &str) -> bool {
 }
 
 fn script_invokes_vibe_cli(script: &Path) -> bool {
-    read_bounded_utf8(script, MAX_SHEBANG_BYTES)
-        .is_some_and(|text| text.contains("from vibe.cli import") || text.contains("vibe.cli"))
+    read_bounded_utf8(script, MAX_SHEBANG_BYTES).is_some_and(|text| {
+        text.contains("from vibe.cli import")
+            || text.contains("vibe.cli")
+            || text.contains("from vibe._fast_cli import")
+            || text.contains("vibe._fast_cli")
+    })
 }
 
 /// Locates the virtualenv root using the LOGICAL interpreter path (without
@@ -3594,8 +4050,12 @@ fn parse_sh_trampoline(line: &str) -> Option<String> {
 }
 
 fn script_looks_like_avibe(path: &Path) -> bool {
-    read_bounded_utf8(path, MAX_SHEBANG_BYTES)
-        .is_some_and(|text| text.contains("vibe.cli") || text.contains("avibe-os") || text.contains("avibe_os"))
+    read_bounded_utf8(path, MAX_SHEBANG_BYTES).is_some_and(|text| {
+        text.contains("vibe.cli")
+            || text.contains("vibe._fast_cli")
+            || text.contains("avibe-os")
+            || text.contains("avibe_os")
+    })
 }
 
 /// Strictly matches a launcher to one verified generation's exact exported bin
@@ -3785,6 +4245,7 @@ mod tests {
         expected_runtime_id: Option<Option<String>>,
         db_check: Option<DatabaseRevisionCheck>,
         launcher_result: Option<Result<PathBuf, LauncherVerificationError>>,
+        takeover_launcher_result: Option<Result<ResolvedTakeoverLauncher, LauncherVerificationError>>,
         recorded_launcher_valid: Option<bool>,
         initial_presence: Option<Presence>,
         initial_lock: Option<LockState>,
@@ -3806,6 +4267,7 @@ mod tests {
         corrupt_store_on_trampoline_install: Option<PathBuf>,
         origin_owned_by_home: Option<bool>,
         flip_origin_owner_after_autostart_off: bool,
+        flip_origin_owner_during_version_recheck: bool,
         late_stop_drops_after_polls: Option<usize>,
         fail_publish_pointer: bool,
         fail_install_trampoline: bool,
@@ -3904,6 +4366,9 @@ mod tests {
             }
         }
         async fn fetch_script_runtime_version(&self) -> Option<String> {
+            if self.cfg.flip_origin_owner_during_version_recheck && self.events().iter().any(|e| e == "autostart_off") {
+                self.origin_owned.store(false, Ordering::SeqCst);
+            }
             match &self.cfg.script_version {
                 Some(v) => v.clone(),
                 None => Some("3.2.15rc5".into()),
@@ -3921,7 +4386,30 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| Ok(PathBuf::from("/Users/test/.local/bin/vibe")))
         }
-        async fn verify_recorded_launcher(&self, _checked_home: &Path, _recorded: &Path) -> bool {
+        async fn resolve_verified_takeover_launcher(
+            &self,
+            checked_home: &Path,
+            _existing_record: Option<&HomeMigrationRecord>,
+            _running_script_version: Option<&str>,
+        ) -> Result<ResolvedTakeoverLauncher, LauncherVerificationError> {
+            if let Some(res) = self.cfg.takeover_launcher_result.clone() {
+                return res;
+            }
+            self.resolve_verified_script_launcher(checked_home)
+                .await
+                .map(ResolvedTakeoverLauncher::ReplaceStable)
+        }
+        async fn verify_recorded_launcher(&self, _checked_home: &Path, recorded: &Path) -> bool {
+            // Mirror real `verify_single_recorded_launcher`: reject generation paths.
+            if recorded
+                .components()
+                .any(|c| c == std::path::Component::Normal(std::ffi::OsStr::new("install-generations")))
+            {
+                return false;
+            }
+            self.cfg.recorded_launcher_valid.unwrap_or(true)
+        }
+        async fn verify_recorded_re_takeover_launcher(&self, _checked_home: &Path, _recorded: &Path) -> bool {
             self.cfg.recorded_launcher_valid.unwrap_or(true)
         }
         async fn autostart_state(&self, _launcher: &Path, _checked_home: &Path) -> AutostartState {
@@ -4189,6 +4677,35 @@ mod tests {
         assert!(rec_b.migrated_at.is_some());
         assert!(rec_b.in_progress.is_none());
         assert_eq!(rec_b.autostart_was_on, Some(true));
+        assert!(rec_b.desktop_autostart_pending);
+        assert!(store.has_pending_desktop_autostart(&home_b));
+        assert!(store.clear_desktop_autostart_pending(&home_b));
+        assert!(!store.has_pending_desktop_autostart(&home_b));
+        assert!(
+            !fs::read_to_string(store.path())
+                .unwrap()
+                .contains("desktop_autostart_pending"),
+            "cleared flag must be omitted on disk to preserve the released v1 JSON shape"
+        );
+
+        // Released v1 record lacking `desktop_autostart_pending` loads as false without rewriting.
+        assert!(store.record_completed(&home_a, PathBuf::from("/usr/local/bin/vibe"), None, false));
+        assert!(!store.has_pending_desktop_autostart(&home_a));
+        let key_a = home_key(&home_a).unwrap();
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "homes": {
+                key_a: {
+                    "offer_dismissed": true,
+                    "migrated_at": "2026-12-20T00:00:00Z",
+                    "autostart_was_on": true
+                }
+            }
+        })
+        .to_string();
+        fs::write(store.path(), &legacy_json).unwrap();
+        assert!(!store.has_pending_desktop_autostart(&home_a));
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), legacy_json);
 
         // Newer schema file must never be overwritten.
         let newer_json = r#"{"schema_version": 99, "homes": {"/x": {"future": true}}}"#;
@@ -4256,6 +4773,7 @@ mod tests {
         assert!(!ops.fence_restored.load(Ordering::SeqCst));
         assert!(!store.should_prompt_for_home(&home));
         assert!(store.load_pending_journals().is_empty());
+        assert!(store.has_pending_desktop_autostart(&home));
 
         let serialized = serde_json::to_string(&outcome).unwrap();
         assert!(!serialized.contains("/Users/test"));
@@ -4689,6 +5207,7 @@ mod tests {
         );
         assert_eq!(ops_mine.events(), vec!["publish_pointer", "verify_trampoline"]);
         assert!(store.load_for_home(&home).unwrap().migrated_at.is_some());
+        assert!(store.has_pending_desktop_autostart(&home));
 
         // Case (a-mismatch): Journal from a PREVIOUS release (different attempted_runtime_id) -> RollbackIncomplete, NO stop!
         let home2 = root.path().join(".avibe-prev");
@@ -5104,6 +5623,23 @@ mod tests {
         );
         assert!(ops_late_swap.events().contains(&"autostart_on".to_owned()));
         assert!(!store.has_pending_journal(&home));
+
+        // On macOS a change during the final version fetch must also prevent stop.
+        #[cfg(target_os = "macos")]
+        {
+            let ops = FakeTakeoverOps::new(
+                home.clone(),
+                FaultConfig {
+                    initial_autostart: Some(AutostartState::Enabled),
+                    flip_origin_owner_during_version_recheck: true,
+                    ..Default::default()
+                },
+            );
+            let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+            assert_eq!(outcome, TakeoverOutcome::RefusedTargetChanged);
+            assert_eq!(ops.events(), ["autostart_off", "autostart_on"]);
+            assert!(!store.has_pending_journal(&home));
+        }
     }
 
     /// Negative test for S3: when Desktop crashed AFTER dispatching `vibe stop`
@@ -5731,6 +6267,7 @@ mod tests {
             attempted_runtime_id: Some("desktop-bundle-id".into()),
             stop_dispatched_at: None,
             trampoline_backup_dir: None,
+            preserved_trampoline_path: None,
         };
         assert_eq!(
             recover_pending_journal(
@@ -6846,5 +7383,538 @@ mod tests {
             "runtime_id": runtime_id,
         });
         fs::write(&result_path, serde_json::to_string_pretty(&summary).unwrap()).expect("write summary");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reoffer_dismissed_clears_when_desktop_manages_again_and_prompts_once_per_occurrence() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        let fresh_home = root.path().join(".avibe-fresh");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&fresh_home).unwrap();
+        let store_path = root.path().join(MIGRATION_STATE_FILE_NAME);
+        let store = MigrationStore::new(store_path.clone());
+
+        // Desktop-only home: clear_reoffer_dismissed_if_set is strictly read-only.
+        assert!(!store.clear_reoffer_dismissed_if_set(&fresh_home));
+        assert!(!store_path.exists());
+
+        // Legacy rc8-rc14 migrated record (migrated_at set, offer_dismissed=true,
+        // no reoffer_dismissed field): prompts ONCE when an unmanaged script service appears.
+        let key = home_key(&home).unwrap();
+        let legacy_migrated = serde_json::json!({
+            "schema_version": 1,
+            "homes": {
+                key: {
+                    "offer_dismissed": true,
+                    "migrated_at": "2026-12-22T10:00:00Z",
+                    "original_launcher": "/Users/test/.local/bin/vibe",
+                    "launcher_backup_path": "/Users/test/backup"
+                }
+            }
+        });
+        fs::write(&store_path, legacy_migrated.to_string()).unwrap();
+
+        let ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                takeover_launcher_result: Some(Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                    script_launcher: home.join("runtime/install-generations/gen1/bin/vibe"),
+                    trampoline_path: PathBuf::from("/Users/test/.local/bin/vibe"),
+                })),
+                ..Default::default()
+            },
+        );
+        let first_offer = inspect_offer_status(&ops, &store, true, false, None).await;
+        assert!(first_offer.eligible);
+        assert!(first_offer.should_prompt);
+        assert_eq!(first_offer.refusal_code, None);
+
+        // User clicks "Not now" -> stops prompting across reloads, Settings remains eligible.
+        assert!(store.dismiss_offer(&home));
+        let after_decline = inspect_offer_status(&ops, &store, true, false, None).await;
+        assert!(after_decline.eligible);
+        assert!(!after_decline.should_prompt);
+        assert_eq!(after_decline.refusal_code, None);
+        let migrated_before = store.load_for_home(&home).unwrap().migrated_at.clone();
+
+        // User later stops the script service and reopens Desktop so Desktop manages the
+        // home again (migrated_at unchanged) -> reoffer_dismissed clears.
+        assert!(store.clear_reoffer_dismissed_if_set(&home));
+        assert!(!store.clear_reoffer_dismissed_if_set(&home));
+        assert_eq!(store.load_for_home(&home).unwrap().migrated_at, migrated_before);
+
+        // Weeks later the script service is started again -> prompts once again!
+        let second_occurrence = inspect_offer_status(&ops, &store, true, false, None).await;
+        assert!(second_occurrence.eligible);
+        assert!(second_occurrence.should_prompt);
+        assert_eq!(second_occurrence.refusal_code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_a_and_state_b_launcher_discovery_verifies_generation_and_fails_closed_on_conflicts() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let avibe_home = root.path().join(".avibe");
+        let bin_dir = root.path().join("bin");
+        let private_root = root.path().join("private-runtime");
+        let pointer_path = root.path().join("current-runtime.json");
+        let backup_root = root.path().join("launcher-backups");
+        fs::create_dir_all(&avibe_home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&private_root).unwrap();
+        fs::write(&pointer_path, "{}\n").unwrap();
+
+        // Build one valid install generation under `<avibe_home>/runtime/install-generations/gen1`.
+        let gen_dir = avibe_home.join("runtime/install-generations/gen1");
+        let gen_bin = gen_dir.join("bin");
+        let env_dir = gen_dir.join("tools/avibe-os");
+        let env_bin = env_dir.join("bin");
+        fs::create_dir_all(&gen_bin).unwrap();
+        fs::create_dir_all(&env_bin).unwrap();
+        let py = env_bin.join("python3");
+        fs::write(&py, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&py, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(env_dir.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let gen_vibe = gen_bin.join("vibe");
+        let canonical_gen_bin = fs::canonicalize(&gen_bin).unwrap();
+        let receipt = format!(
+            "[tool]\nrequirements = [{{ name = \"avibe-os\" }}]\nentrypoints = [{{ name = \"vibe\", install-path = \"{}\" }}]\n",
+            canonical_gen_bin.join("vibe").display()
+        );
+        fs::write(env_dir.join("uv-receipt.toml"), receipt).unwrap();
+        fs::write(
+            &gen_vibe,
+            format!("#!{}\nfrom vibe._fast_cli import main\nmain()\n", py.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&gen_vibe, fs::Permissions::from_mode(0o755)).unwrap();
+        let dist_info = env_dir.join("lib/python3.12/site-packages/avibe_os-3.2.15rc13.dist-info");
+        fs::create_dir_all(&dist_info).unwrap();
+        fs::write(
+            dist_info.join("METADATA"),
+            "Metadata-Version: 2.1\nName: avibe-os\nVersion: 3.2.15rc13\n\nBody with Version: 9.9.9\n",
+        )
+        .unwrap();
+
+        // Stable symlink -> install trampoline + real backup (simulating completed Take-over #1).
+        let stable_vibe = bin_dir.join("vibe");
+        symlink(&gen_vibe, &stable_vibe).unwrap();
+        let backup_dir =
+            crate::trampoline::backup_and_install_trampoline(&stable_vibe, &pointer_path, &backup_root).unwrap();
+        assert!(crate::trampoline::is_desktop_trampoline(&stable_vibe));
+        let backup_meta_before = fs::read(backup_dir.join("backup.json")).unwrap();
+
+        let record = HomeMigrationRecord {
+            offer_dismissed: true,
+            reoffer_dismissed: false,
+            migrated_at: Some("2026-12-23T00:00:00Z".into()),
+            original_launcher: Some(stable_vibe.clone()),
+            launcher_backup_path: Some(backup_dir.clone()),
+            autostart_was_on: Some(false),
+            desktop_autostart_pending: false,
+            in_progress: None,
+            updated_at: None,
+        };
+        let ctx = ScriptLauncherDiscoveryContext {
+            avibe_home: avibe_home.clone(),
+            private_install_root: private_root.clone(),
+            autostart_plist: None,
+            candidate_launchers: vec![stable_vibe.clone()],
+            is_windows: false,
+        };
+
+        // First-time home (migrated_at=None) still refuses a Desktop trampoline.
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, None, Some("3.2.15rc13")),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+
+        // State A: backup target verified + running version matches METADATA -> KeepInstalledTrampoline!
+        let canonical_gen_vibe = fs::canonicalize(&gen_vibe).unwrap();
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), Some("3.2.15rc13")),
+            Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                script_launcher: canonical_gen_vibe.clone(),
+                trampoline_path: stable_vibe.clone(),
+            })
+        );
+        let valid_gens = discover_valid_generations(&avibe_home.join("runtime/install-generations"));
+        assert!(verify_generation_script_launcher(
+            &canonical_gen_vibe,
+            &avibe_home,
+            &avibe_home.join("runtime/install-generations"),
+            &valid_gens,
+            &private_root,
+            false
+        )
+        .is_some());
+
+        // Differing running version or missing version refuses (greyed out).
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), Some("3.2.15rc14")),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), None),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+
+        // Missing backup target refuses.
+        let missing_backup_record = HomeMigrationRecord {
+            launcher_backup_path: Some(root.path().join("no-such-backup")),
+            ..record.clone()
+        };
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&missing_backup_record), Some("3.2.15rc13")),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+
+        // Relative symlink target in `backup.json` resolves against `original_path.parent()`.
+        let rel_backup = root.path().join("rel-backup");
+        fs::create_dir_all(&rel_backup).unwrap();
+        let rel_target = Path::new("../.avibe/runtime/install-generations/gen1/bin/vibe");
+        fs::write(
+            rel_backup.join("backup.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "original_path": stable_vibe,
+                "installed_trampoline_path": stable_vibe,
+                "is_windows": false,
+                "kind": "symlink",
+                "target": rel_target,
+                "trampoline_sha256": null,
+                "backed_up_at": "2026-12-23T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rel_resolved = crate::trampoline::read_backup_generation_launcher(
+            &rel_backup,
+            &avibe_home.join("runtime/install-generations"),
+            false,
+        )
+        .expect("relative symlink backup target resolves");
+        assert_eq!(fs::canonicalize(&rel_resolved).unwrap(), canonical_gen_vibe);
+        let rel_record = HomeMigrationRecord {
+            launcher_backup_path: Some(rel_backup),
+            ..record.clone()
+        };
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&rel_record), Some("3.2.15rc13")),
+            Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                script_launcher: canonical_gen_vibe.clone(),
+                trampoline_path: stable_vibe.clone(),
+            })
+        );
+
+        // Windows BOM-prefixed absolute generation marker in `backup.json`.
+        let win_backup = root.path().join("win-backup");
+        fs::create_dir_all(&win_backup).unwrap();
+        fs::write(
+            win_backup.join("backup.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "original_path": r"C:\Users\Alice\.local\bin\vibe.exe",
+                "installed_trampoline_path": r"C:\Users\Alice\.local\bin\vibe.cmd",
+                "is_windows": true,
+                "kind": "file",
+                "mode": null,
+                "trampoline_sha256": null,
+                "generation_marker_name": ".vibe.exe.avibe-generation",
+                "generation_marker_content": "\u{feff}C:\\Users\\Alice\\.avibe\\runtime\\install-generations\\gen1\r\n",
+                "backed_up_at": "2026-12-23T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::trampoline::read_backup_generation_launcher(
+                &win_backup,
+                Path::new(r"C:\Users\Alice\.avibe\runtime\install-generations"),
+                true,
+            ),
+            Some(
+                PathBuf::from(r"C:\Users\Alice\.avibe\runtime\install-generations\gen1")
+                    .join("bin")
+                    .join("vibe.exe")
+            )
+        );
+
+        // Fail closed if an unrelated unverified Avibe launcher sits beside the trampoline.
+        let rogue_dir = root.path().join("rogue-bin");
+        fs::create_dir_all(&rogue_dir).unwrap();
+        let rogue = rogue_dir.join("vibe");
+        fs::write(
+            &rogue,
+            "#!/usr/bin/env python3\nfrom vibe._fast_cli import main\nmain()\n",
+        )
+        .unwrap();
+        fs::set_permissions(&rogue, fs::Permissions::from_mode(0o755)).unwrap();
+        let conflict_ctx = ScriptLauncherDiscoveryContext {
+            candidate_launchers: vec![stable_vibe.clone(), rogue],
+            ..ScriptLauncherDiscoveryContext {
+                avibe_home: avibe_home.clone(),
+                private_install_root: private_root.clone(),
+                autostart_plist: None,
+                candidate_launchers: vec![],
+                is_windows: false,
+            }
+        };
+        assert_eq!(
+            discover_verified_takeover_launcher(&conflict_ctx, Some(&record), Some("3.2.15rc13")),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+
+        // State B (`install.sh` re-run or in-app update replaced trampoline with a real script symlink):
+        // returns ReplaceStable even when running version changed, and backup_and_install_trampoline
+        // still never accepts a trampoline.
+        assert_eq!(
+            crate::trampoline::backup_and_install_trampoline(&stable_vibe, &pointer_path, &backup_root),
+            Err(crate::trampoline::TrampolineError::AlreadyTrampoline)
+        );
+        assert_eq!(fs::read(backup_dir.join("backup.json")).unwrap(), backup_meta_before);
+        fs::remove_file(&stable_vibe).unwrap();
+        symlink(&gen_vibe, &stable_vibe).unwrap();
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), Some("3.2.15rc14")),
+            Ok(ResolvedTakeoverLauncher::ReplaceStable(stable_vibe.clone()))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn state_a_retakeover_preserves_trampoline_and_backup_and_restores_script_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        fs::create_dir_all(&home).unwrap();
+        let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
+
+        let orig_stable = PathBuf::from("/Users/test/.local/bin/vibe");
+        let orig_backup = root.path().join("preserved-backup");
+        let gen_vibe = home.join("runtime/install-generations/gen1/bin/vibe");
+        // Seed Take-over #1 with desktop_autostart_pending=true (simulating an
+        // earlier DMG take-over whose Start at Login hand-off is still waiting).
+        assert!(store.record_completed(&home, orig_stable.clone(), Some(orig_backup.clone()), true));
+        assert!(store.has_pending_desktop_autostart(&home));
+
+        // 0. State A with CLI login autostart ON refuses before mutating anything
+        //    (vibe autostart on cannot run from an install generation on rollback).
+        let autostart_on_ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_autostart: Some(AutostartState::Enabled),
+                takeover_launcher_result: Some(Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                    script_launcher: gen_vibe.clone(),
+                    trampoline_path: orig_stable.clone(),
+                })),
+                ..Default::default()
+            },
+        );
+        let offer_autostart = inspect_offer_status(&autostart_on_ops, &store, true, false, None).await;
+        assert_eq!(offer_autostart.refusal_code.as_deref(), Some("unverified_launcher"));
+        assert!(!offer_autostart.should_prompt);
+        let (refused_outcome, _) = run_takeover(
+            &autostart_on_ops,
+            &store,
+            &BootstrapLog::disabled(),
+            fast_timeouts(),
+            |_| {},
+        )
+        .await;
+        assert!(matches!(
+            refused_outcome,
+            TakeoverOutcome::RefusedUnverifiedLauncher { .. }
+        ));
+        assert!(autostart_on_ops.events().is_empty());
+
+        // 1. Failed take-back in State A (start_bundled fails):
+        //    rolls back cleanly, restarts script service, NEVER touches trampoline or backup,
+        //    and sets reoffer_dismissed=true while preserving migrated_at & backup path.
+        let fail_ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                takeover_launcher_result: Some(Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                    script_launcher: gen_vibe.clone(),
+                    trampoline_path: orig_stable.clone(),
+                })),
+                bundled_result: Some(BundledStartResult::Failed {
+                    step: TakeoverStep::StartBundled,
+                    reason: Some(TakeoverFailureReason::BundledLaunchFailed),
+                    spawned: false,
+                }),
+                ..Default::default()
+            },
+        );
+        let (fail_outcome, fail_ready) =
+            run_takeover(&fail_ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert!(matches!(
+            fail_outcome,
+            TakeoverOutcome::FailedRestored {
+                failed_step: TakeoverStep::StartBundled,
+                ..
+            }
+        ));
+        assert!(fail_ready.is_none());
+        assert_eq!(fail_ops.probe_presence().await, Presence::Unmanaged);
+        assert_eq!(fail_ops.service_lock_state(&home).await, LockState::Held);
+        assert!(fail_ops.events().contains(&"start_script".to_owned()));
+        assert!(!fail_ops.events().contains(&"install_trampoline".to_owned()));
+        assert!(!fail_ops.events().contains(&"restore_trampoline".to_owned()));
+        let rec_after_fail = store.load_for_home(&home).unwrap();
+        assert!(rec_after_fail.migrated_at.is_some());
+        assert!(rec_after_fail.reoffer_dismissed);
+        assert_eq!(rec_after_fail.original_launcher, Some(orig_stable.clone()));
+        assert_eq!(rec_after_fail.launcher_backup_path, Some(orig_backup.clone()));
+
+        // 2. Happy-path take-back in State A (e.g. triggered from Settings):
+        //    stops script, starts bundled, publishes pointer, verifies trampoline,
+        //    NEVER calls install_trampoline, preserves original_launcher & backup path,
+        //    and clears reoffer_dismissed.
+        let ok_ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                takeover_launcher_result: Some(Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                    script_launcher: gen_vibe.clone(),
+                    trampoline_path: orig_stable.clone(),
+                })),
+                ..Default::default()
+            },
+        );
+        let (ok_outcome, ok_ready) =
+            run_takeover(&ok_ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert!(matches!(ok_outcome, TakeoverOutcome::Succeeded { .. }));
+        assert!(ok_ready.is_some());
+        assert_eq!(
+            ok_ops.events(),
+            vec![
+                "stop_script",
+                "clear_fence",
+                "start_bundled",
+                "publish_pointer",
+                "verify_trampoline",
+            ]
+        );
+        let rec_after_ok = store.load_for_home(&home).unwrap();
+        assert!(rec_after_ok.migrated_at.is_some());
+        assert!(!rec_after_ok.reoffer_dismissed);
+        assert!(
+            rec_after_ok.desktop_autostart_pending,
+            "State A take-back must preserve a waiting desktop_autostart_pending flag"
+        );
+        assert_eq!(rec_after_ok.original_launcher, Some(orig_stable.clone()));
+        assert_eq!(rec_after_ok.launcher_backup_path, Some(orig_backup.clone()));
+
+        // 3. Crash-journal recovery in State A (Case a: Mine already running):
+        //    verifies existing trampoline, never installs/touches backup, preserves backup path.
+        assert!(store.begin_in_progress_with_trampoline(
+            &home,
+            gen_vibe.clone(),
+            false,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+            Some(orig_stable.clone()),
+        ));
+        let journal = store.load_for_home(&home).unwrap().in_progress.unwrap();
+        let rec_mine_ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                ..Default::default()
+            },
+        );
+        *rec_mine_ops.bundled_presence.lock().unwrap() = Presence::Mine { ready: true };
+        assert_eq!(
+            recover_pending_journal(
+                &rec_mine_ops,
+                &store,
+                &home,
+                &journal,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::CompletedAlreadyRunning
+        );
+        assert_eq!(rec_mine_ops.events(), vec!["publish_pointer", "verify_trampoline"]);
+        assert_eq!(
+            store.load_for_home(&home).unwrap().launcher_backup_path,
+            Some(orig_backup.clone())
+        );
+
+        // 4. Crash-journal recovery in State A (Case c: home empty):
+        //    restarts script service via generation launcher, never touches trampoline/backup.
+        assert!(store.begin_in_progress_with_trampoline(
+            &home,
+            gen_vibe,
+            false,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+            Some(orig_stable),
+        ));
+        let journal_c = store.load_for_home(&home).unwrap().in_progress.unwrap();
+        let rec_empty_ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Free),
+                initial_presence: Some(Presence::Absent),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            recover_pending_journal(
+                &rec_empty_ops,
+                &store,
+                &home,
+                &journal_c,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RolledBack
+        );
+        assert_eq!(rec_empty_ops.events(), vec!["start_script"]);
+        let rec_after_c = store.load_for_home(&home).unwrap();
+        assert!(rec_after_c.reoffer_dismissed);
+        assert_eq!(rec_after_c.launcher_backup_path, Some(orig_backup));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_script_retries_with_allow_downgrade_when_plain_start_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        fs::create_dir_all(&home).unwrap();
+        let calls_log = root.path().join("calls.log");
+        let stub = root.path().join("vibe");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n  *\" --allow-downgrade \"*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = Arc::new(
+            crate::bundled_runtime_host(
+                root.path().join("bundle"),
+                root.path().join("runtime"),
+                root.path().join("backends"),
+                BootstrapLog::disabled(),
+            )
+            .unwrap(),
+        );
+        let ops = HostTakeoverOps::new(host, test_origin(), Some(home.clone())).unwrap();
+        assert_eq!(ops.start_script(&stub, &home).await, ExternalVerbOutcome::Ok);
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec!["start --no-open-browser", "start --no-open-browser --allow-downgrade"]
+        );
     }
 }

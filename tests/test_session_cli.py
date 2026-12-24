@@ -1058,7 +1058,7 @@ def test_update_visibility_and_make_standalone_keeps_workdir(monkeypatch, tmp_pa
         anchor = conn.execute(
             agent_sessions.select().where(agent_sessions.c.id == "sesaaa")
         ).mappings().one()["session_anchor"]
-    assert anchor == "sesaaa"
+    assert anchor == "anc_sesaaa"  # Moving a Workbench chat keeps the live client key.
 
 
 def test_update_archived_is_not_found(monkeypatch, tmp_path, capsys):
@@ -1153,10 +1153,10 @@ def test_web_title_prompt_defaults_to_current_session():
     assert '--title "' not in title_prompt
     assert "vibe session get" not in title_prompt
     assert "sesweb" not in title_prompt
-    assert "keeps a title the user or an Agent already set" in out
-    assert "silently set one concise, human-scannable Session title" in out
+    assert "leaves existing user/Agent titles intact" in out
+    assert "silently set one concise, human-scannable title" in out
     assert "without waiting for the user" in out
-    assert "do not rename it again" in out
+    assert "do not rename it unprompted once set" in out
     assert len(title_prompt.strip()) < 450
     assert "not set yet" not in out
     assert "auto-generated" not in out

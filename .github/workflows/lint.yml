@@ -1659,11 +1659,19 @@ jobs:
           }
 
           # One replacement exercises retirement through the real Windows
-          # hardlink/copy launcher. Repeating the identical wheel three times
-          # asserts the same selected-generation transition at installation cost.
+          # hardlink/copy launcher. Verify the second install retires the first
+          # generation, leaves one generation, and points the launcher marker at the new one.
+          $root = Join-Path $env:USERPROFILE ".avibe\runtime\install-generations"
+          $marker = Join-Path $env:USERPROFILE ".local\bin\.vibe.exe.avibe-generation"
+          $firstGenerations = @(Get-ChildItem -LiteralPath $root -Directory)
+          if ($firstGenerations.Count -ne 1) {
+            throw "Expected one initial generation, found $($firstGenerations.Count)"
+          }
+          $firstGeneration = $firstGenerations[0].Name
+
           & .\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "Replacement installer failed" }
-          $generations = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations" -Directory)
+          $generations = @(Get-ChildItem -LiteralPath $root -Directory)
           if ($generations.Count -ne 1) {
             $names = ($generations | ForEach-Object { $_.Name }) -join ", "
             $logPath = Join-Path $env:USERPROFILE ".avibe\logs\vibe_remote.log"
@@ -1672,6 +1680,26 @@ jobs:
               Get-Content -LiteralPath $logPath -Tail 120
             }
             throw "Expected one selected generation, found $($generations.Count): $names"
+          }
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw "Launcher generation marker missing at $marker"
+          }
+          $selected = (Get-Content -LiteralPath $marker -Raw).Trim()
+          if (-not (Test-Path -LiteralPath $selected -PathType Container)) {
+            throw "Launcher marker does not point to an installed generation: $selected"
+          }
+          $selectedParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $selected)).TrimEnd('\')
+          $expectedRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+          if (-not $selectedParent.Equals($expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Launcher marker points outside ${root}: $selected"
+          }
+          $selectedName = Split-Path -Leaf $selected
+          $genNames = @($generations | ForEach-Object { $_.Name })
+          if ($genNames -notcontains $selectedName) {
+            throw "Launcher marker '$selectedName' is not among installed generations: $($genNames -join ', ')"
+          }
+          if ($selectedName -eq $firstGeneration) {
+            throw "Launcher marker still points at the first generation: $selected"
           }
 
       - name: Verify vibe in fresh PowerShell session
@@ -1696,7 +1724,9 @@ jobs:
       - name: Verify the installed Python is x64
         shell: pwsh
         run: |
-          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          $selected = (Get-Content -LiteralPath "$env:USERPROFILE\.local\bin\.vibe.exe.avibe-generation" -Raw).Trim()
+          $python = Join-Path $selected "uv\tools\avibe-os\Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Selected generation python missing: $python" }
           $platform = & $python -c "import sysconfig; print(sysconfig.get_platform())"
           if ($platform -ne "win-amd64") {
             throw "The installed Python reports $platform, expected win-amd64"
@@ -1706,10 +1736,19 @@ jobs:
         shell: pwsh
         run: |
           $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
-          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          $selected = (Get-Content -LiteralPath "$env:USERPROFILE\.local\bin\.vibe.exe.avibe-generation" -Raw).Trim()
+          $python = Join-Path $selected "uv\tools\avibe-os\Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Selected generation python missing: $python" }
           $wheel = (Get-ChildItem dist\avibe_os-*.whl | Select-Object -First 1).FullName
           & $python -m scripts.windows_launcher_upgrade_regression --wheel $wheel
           if ($LASTEXITCODE -ne 0) { throw "Native vibe.exe self-upgrade acceptance failed" }
+
+      - name: Verify install.ps1 release preparation, heartbeat, password hiding, and Ctrl+C
+        shell: pwsh
+        run: |
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+          uv run --no-project --python 3.12 --with pytest python -m pytest --noconftest -v -s tests/test_windows_install_release.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer tests failed" }
 
       # Windows on Arm deliberately remains on its x64 3.12 runtime policy.
       # Verify the no-minor-pin 3.15 path on native x64, including the old client.
@@ -1735,7 +1774,9 @@ jobs:
       - name: Verify the Model Hub engine targets the native architecture
         shell: pwsh
         run: |
-          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          $selected = (Get-Content -LiteralPath "$env:USERPROFILE\.local\bin\.vibe.exe.avibe-generation" -Raw).Trim()
+          $python = Join-Path $selected "uv\tools\avibe-os\Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Selected generation python missing: $python" }
           $expected = if ("${{ matrix.runner }}" -eq "windows-11-arm") { "windows-arm64" } else { "windows-amd64" }
           $platform = & $python -c "from vibe.model_hub_runtime.installer import EngineRuntimeManager; print(EngineRuntimeManager(offline=True).host_platform())"
           if ($platform -ne $expected) {
@@ -1780,9 +1821,27 @@ jobs:
           }
 
           function Add-LauncherPeers {
+            param([int]$ExpectedCount = 1)
             $generations = @(Get-ChildItem -LiteralPath $root -Directory)
-            if ($generations.Count -ne 1) { throw "Expected the selected installed generation" }
-            $generation = $generations[0].FullName
+            if ($generations.Count -ne $ExpectedCount) {
+              throw "Expected $ExpectedCount installed generation(s), found $($generations.Count)"
+            }
+            if (-not (Test-Path -LiteralPath $markers[1] -PathType Leaf)) {
+              throw "The installer did not record its launcher marker"
+            }
+            $generation = (Get-Content -LiteralPath $markers[1] -Raw).Trim()
+            if (-not (Test-Path -LiteralPath $generation -PathType Container)) {
+              throw "Launcher marker does not point to an installed generation: $generation"
+            }
+            $selectedParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $generation)).TrimEnd('\')
+            $expectedRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+            if (-not $selectedParent.Equals($expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "Launcher marker points outside ${root}: $generation"
+            }
+            $genNames = @($generations | ForEach-Object { $_.Name })
+            if ($genNames -notcontains (Split-Path -Leaf $generation)) {
+              throw "Launcher marker generation is not under ${root}: $generation"
+            }
             # A second managed launcher: the cross-volume copy and its marker.
             New-Item -ItemType Directory -Force -Path $peerBin, $foreignBin | Out-Null
             Copy-Item -LiteralPath (Join-Path $generation "bin\vibe.exe") -Destination $peer -Force
@@ -1793,8 +1852,7 @@ jobs:
           }
 
           # Reuse the real installation already verified in the prior steps.
-          Add-LauncherPeers
-          if (-not (Test-Path -LiteralPath $markers[1])) { throw "The installer did not record its launcher marker" }
+          Add-LauncherPeers -ExpectedCount 1
 
           $status = Invoke-Uninstall -Log uninstall.log
           if ($status -ne 0) { throw "Uninstall exited with $status" }
@@ -1811,7 +1869,7 @@ jobs:
           # both the refused purge and the subsequent explicitly confirmed purge.
           & .\install.ps1 *> reinstall.log
           if ($LASTEXITCODE -ne 0) { Get-Content reinstall.log; throw "Reinstall failed" }
-          Add-LauncherPeers
+          Add-LauncherPeers -ExpectedCount 1
           $status = Invoke-Uninstall -Log purge-refused.log -Options @("-Purge")
           if ($status -ne 1) { throw "A purge that could not prompt exited with $status" }
           foreach ($path in @($stable, $peer, $root, $userData)) {

@@ -88,14 +88,18 @@ try {
     }
     $target = $targetInput.target
     $runtime = $targetInput.runtime
+    $previousTarget = $targetInput.previous_target
+    $previousRuntime = $targetInput.previous_runtime
+    $previousMode = $targetInput.previous_mode
     $report.mode = $targetInput.mode
+    $report.previous = $previousTarget
     $report.target = $target
     Save-Report
-    $releaseBase = 'https://github.com/avibe-bot/avibe/releases/download'
     $previous = Join-Path $root 'previous.exe'
     $reference = Join-Path $root 'target-reference.exe'
     $report.phase = 'assets'
-    $report.releases.previous = Get-ReleaseAsset $env:LIVE_PREVIOUS_URL "$releaseBase/v3.2.11/Avibe_3.2.11_x86_64-pc-windows-msvc.exe" $env:LIVE_PREVIOUS_SHA256 $previous
+    $report.releases.previous = Get-ReleaseAsset $env:LIVE_PREVIOUS_URL $targetInput.previous_url $env:LIVE_PREVIOUS_SHA256 $previous
+    if (([Diagnostics.FileVersionInfo]::GetVersionInfo($previous)).ProductVersion -cne $previousTarget) { throw 'previous_installer_version_mismatch' }
     $report.releases.target = Get-ReleaseAsset $env:LIVE_TARGET_URL $targetInput.url $env:LIVE_TARGET_SHA256 $reference
     if (([Diagnostics.FileVersionInfo]::GetVersionInfo($reference)).ProductVersion -ne $target) { throw 'target_installer_version_mismatch' }
     # Read back just the signed target's shell for a post-update byte oracle.
@@ -122,7 +126,8 @@ try {
     $groups = @(Get-LocalGroup | Where-Object { @(Get-LocalGroupMember -Group $_ | Where-Object { $_.SID -eq $user.SID }).Count -gt 0 })
     if ($groups.Count -ne 1 -or $groups[0].SID.Value -ne 'S-1-5-32-545') { throw 'fixture_account_not_users_only' }
     foreach ($name in 'user.ps1', 'cdp.mjs', 'Native.cs') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $root }
-    @{ sid = $user.SID.Value; previous = $previous; target = $target; runtime = $runtime; target_shell_sha256 = $targetShellSha;
+    @{ sid = $user.SID.Value; previous = $previous; previous_target = $previousTarget; previous_runtime = $previousRuntime; previous_mode = $previousMode;
+       target = $target; runtime = $runtime; target_shell_sha256 = $targetShellSha;
        node = $node; mode = $targetInput.mode; check_action = $targetInput.check_action } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'input.json') -Encoding utf8
     Set-WorkerAccess $root 'ReadAndExecute'
@@ -144,7 +149,23 @@ try {
     $null = $worker.SafeHandle
     $stdout = $worker.StandardOutput.ReadToEndAsync(); $stderr = $worker.StandardError.ReadToEndAsync()
     $report.phase = 'journey'
-    if (!$worker.WaitForExit(17 * 60 * 1000)) { throw 'worker_deadline_exhausted' }
+    if (!$worker.WaitForExit(17 * 60 * 1000)) {
+        $hung = @()
+        foreach ($row in @(Get-CimInstance Win32_Process -OperationTimeoutSec 10 -ErrorAction SilentlyContinue)) {
+            $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+            if (!$owner -or $owner.ReturnValue -ne 0 -or $owner.Sid -ne $user.SID.Value) { continue }
+            $exePath = [string]$row.ExecutablePath
+            $prodVer = $null
+            if ($exePath -and (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+                try { $prodVer = ([Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)).ProductVersion } catch {}
+            }
+            $runtimeSlot = $null
+            if ($exePath -match '\\bot\.avibe\.desktop\\runtime\\([^\\]+)\\') { $runtimeSlot = $Matches[1] }
+            $hung += @{ pid = [int]$row.ProcessId; name = [string]$row.Name; product_version = $prodVer; runtime_version = $runtimeSlot }
+        }
+        $report.hung_processes = $hung
+        throw 'worker_deadline_exhausted'
+    }
     $report.worker_exit = $worker.ExitCode
     $result = Get-Content -LiteralPath (Join-Path $work 'journey.json') -Raw | ConvertFrom-Json
     $report.verdict = $result.verdict

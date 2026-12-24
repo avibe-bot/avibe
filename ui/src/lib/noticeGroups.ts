@@ -9,10 +9,12 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { isConversationResetNotice } from './chatMessageTypes';
 import { chatRowKind } from './chatRowKind';
+import { isRetryInput } from './chatTrigger';
 import type { TranscriptItem } from './harnessGroups';
 import { readHealthRequest } from './healthRequests';
 
-type Message = Pick<WorkbenchMessage, 'id' | 'type' | 'author' | 'source' | 'content' | 'metadata'>;
+type Message = Pick<WorkbenchMessage, 'id' | 'type' | 'author' | 'source' | 'content' | 'metadata'>
+  & Partial<Pick<WorkbenchMessage, 'author_name'>>;
 
 export type GroupedTranscriptItem<M extends Message = WorkbenchMessage> =
   | TranscriptItem<M>
@@ -73,6 +75,16 @@ export function groupNoticeRuns<M extends Message>(
   };
 
   for (const item of items) {
+    if (
+      item.kind === 'message'
+      && isRetryInput(item.message)
+      && !hasBeforeActivity?.(item.message.id)
+      && !hasAfterActivity?.(item.message.id)
+    ) {
+      // A Retry press's input with no Activity chip draws nothing: it neither
+      // breaks a run nor needs a place of its own.
+      continue;
+    }
     if (item.kind !== 'message' || !isFoldableNoticeRow(item.message)) {
       flush();
       out.push(item);

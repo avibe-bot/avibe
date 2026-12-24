@@ -9,8 +9,8 @@
       "hint": "Lists the tools the Agent may call, such as read, run commands, edit and write files."
     },
     "coding-rules": {
-      "title": "Tool-use rules",
-      "hint": "Rules for using those tools well: how to edit files and when to run calls together, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
+      "title": "Runtime guidelines",
+      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
     },
     "instruction-contract": {
       "title": "How instruction files apply",
@@ -1409,7 +1409,8 @@
     "apiUpgrade": "This Runtime is managed by the Avibe desktop app.",
     "backendUpgrade": "This Codex backend belongs to an older Avibe desktop Runtime and cannot be updated in place. Reopen the current desktop app to install it privately.",
     "stopRefused": "This Avibe is managed by the Avibe desktop app. Stop it from the Avibe menu bar icon. Nothing was changed.",
-    "stopRefusedWindows": "This Avibe is managed by the Avibe desktop app. Stop it from the Avibe icon in the system tray. Nothing was changed."
+    "stopRefusedWindows": "This Avibe is managed by the Avibe desktop app. Stop it from the Avibe icon in the system tray. Nothing was changed.",
+    "restartRefused": "Nothing was restarted. Avibe Desktop manages this Avibe, and this command belongs to an older installation. Use {path} restart."
   },
   "cliHealth": {
     "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",

@@ -9,8 +9,8 @@
       "hint": "列出 Agent 能调用的工具，例如读文件、执行命令、编辑和写文件。"
     },
     "coding-rules": {
-      "title": "工具使用规则",
-      "hint": "规定如何用好这些工具：怎样改文件、何时并行调用，以及只有最终回复（启用 reply 工具时还包括用它发出的内容）一定会展示给你。"
+      "title": "运行与工具指南",
+      "hint": "简明的工具使用、并发调用、会话标识说明，以及只有最终回复（启用 reply 工具时还包括用它发出的内容）一定会展示给你。"
     },
     "instruction-contract": {
       "title": "指令文件的使用方式",
@@ -1409,7 +1409,8 @@
     "apiUpgrade": "此 Runtime 由 Avibe 桌面应用管理。",
     "backendUpgrade": "此 Codex 后端属于旧版 Avibe 桌面 Runtime，无法原地更新。请重新打开当前桌面应用，将其安装为私有后端。",
     "stopRefused": "这个 Avibe 由桌面应用管理。请从菜单栏的 Avibe 图标停止。没有改动任何内容。",
-    "stopRefusedWindows": "这个 Avibe 由桌面应用管理。请从系统托盘的 Avibe 图标停止。没有改动任何内容。"
+    "stopRefusedWindows": "这个 Avibe 由桌面应用管理。请从系统托盘的 Avibe 图标停止。没有改动任何内容。",
+    "restartRefused": "未执行重启。这个 Avibe 由 Avibe Desktop 管理，而当前命令属于旧版安装。请改用 {path} restart。"
   },
   "cliHealth": {
     "versionMismatch": "预期安装 OpenCode {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",

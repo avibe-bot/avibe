@@ -341,7 +341,7 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     name, command = _address(sender)
     return (
         "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        f"not for progress. Open with which of the three it is. Report to {name} with `{command}`."
+        f"not for progress. Report to {name} with `{command}`."
     )
 
 
