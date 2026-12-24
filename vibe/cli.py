@@ -17162,7 +17162,7 @@ def build_parser(*, account_browser: bool = False):
         description=(
             "Inspect Model Hub, or generate and edit images through it. 'list' shows the models you can use; "
             "'sources', 'routes', 'tools', 'quota', 'usage' and 'status' show where they come from, how "
-            "requests are routed, hosted tool settings, subscription quota, token usage and engine status, "
+            "requests are routed, hosted tool settings, subscription quota and balances, token usage and engine status, "
             "and change nothing (use the Web UI to change settings). 'image' creates or edits images with an "
             "image model from 'vibe models list --type image' and saves them to disk."
         ),
@@ -17251,10 +17251,11 @@ def build_parser(*, account_browser: bool = False):
     tools = models_read_parser("tools", "Show hosted tool (web_search, x_search, web_fetch, image_generate) settings and status")
     tools.add_argument("--tool", choices=MODEL_HUB_TOOL_NAMES, help="Only this tool")
 
-    quota = models_read_parser("quota", "Show subscription quota windows")
-    quota.add_argument("--source", metavar="ID", help="Only print this source (does not limit --refresh)")
+    quota = models_read_parser("quota", "Show subscription quota windows and the balances of API-key sources")
+    quota.add_argument("--source", metavar="ID", help="Only print this source and the account it spends (does not limit --refresh)")
     quota.add_argument(
-        "--refresh", action="store_true", help="Fetch fresh quota from all subscriptions instead of the cached reading",
+        "--refresh", action="store_true",
+        help="Fetch fresh quota from all subscriptions instead of the cached reading (balances keep their own schedule)",
     )
 
     usage = models_read_parser("usage", "Show token usage and API-equivalent USD cost")
