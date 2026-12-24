@@ -1095,9 +1095,6 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if event is PAUSE_TURN:
                             binding("pause_turn")
-                            if silence_replay:
-                                yield ProviderError("thread_recovery_failed", "thread recovery failed: pause_turn", False)
-                                return
                             continued = True
                             break
                         if event is REFUSED:

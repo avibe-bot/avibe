@@ -106,10 +106,12 @@ async def test_explicit_thread_rejection_round_trips_through_hub(tmp_path, refus
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('replacement', ['answer', 'continue', 'silent', 'refused', 'write_failed', 'after_byte'])
+@pytest.mark.parametrize('replacement', ['answer', 'continue', 'silent', 'refused', 'write_failed', 'after_byte', 'pause'])
 async def test_silent_thread_gets_at_most_one_plain_send_in_the_turn(tmp_path, monkeypatch, replacement):
     from types import SimpleNamespace
     from core.agent_core.ai import _common
+    from core.agent_core.tools.hosted import hosted_tool_spec
+    from modules.agents.vibey.tools import HostedTool
     from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
     from tests.agent_core.agent.test_compaction import make_agent, run
     from tests.agent_core.fakes import InMemoryTranscriptStore
@@ -121,6 +123,13 @@ async def test_silent_thread_gets_at_most_one_plain_send_in_the_turn(tmp_path, m
     handles.append(InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT)))
     if replacement in ('answer', 'continue', 'write_failed'):
         handles.append(LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS), (SUCCESS.encode(),)))
+    elif replacement == 'pause':
+        # MH-HOSTED-VIBEY-006: completing a hosted answer is not a retry.
+        from tests.agent_core.ai import test_hosted_pause_turn as pause
+        paused = pause._response(pause._use(), stop_reason='pause_turn', input_tokens=10, output_tokens=2, searches=1)
+        answer = pause._response([{'type': 'content_block_start', 'content_block': pause.RESULT}], pause._text('done'),
+                                 stop_reason='end_turn', input_tokens=20, output_tokens=3)
+        handles.extend(LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS), (part.encode(),)) for part in (paused, answer))
     elif replacement == 'silent':
         handles.append(InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT)))
     elif replacement == 'refused':
@@ -158,21 +167,29 @@ async def test_silent_thread_gets_at_most_one_plain_send_in_the_turn(tmp_path, m
             if completion:
                 await completion
         hop = await router.resolve_hop('menu-alias', process_scope='vibey:silent', turn_id='input')
-        agent = make_agent(adapter, store=store, selection=selection_from_hop(hop))
+        selection = selection_from_hop(hop)
+        tools = (HostedTool(hosted_tool_spec('web_search'), lambda: selection.endpoint),) if replacement == 'pause' else ()
+        agent = make_agent(adapter, store=store, selection=selection, tools=tools)
         events = await run(agent)
         sends = svc.adapter.requests[prior:]
         assert sends[0]['thread']['type'] == ('continue' if prior else 'create')
-        assert len(sends) == (1 if replacement == 'after_byte' else 2)
+        assert len(sends) == {'after_byte': 1, 'pause': 3}.get(replacement, 2)
         assert {event.turn_id for event in events} == {'input'}
-        if len(sends) == 2:
+        if len(sends) >= 2:
             assert 'thread' not in sends[1] and len(sends[1]['messages']) == (3 if prior else 1)
             assert sends[1].plain_thread_recovery
-        if len(sends) == 2 and replacement != 'write_failed':
+        if len(sends) >= 2 and replacement != 'write_failed':
             audit = store.attempts[0][2]
             assert audit['error'] == 'thread_first_byte_cut'
             assert 'usage' not in audit and audit['cache']['thread_attempts'][0]['body_bytes'] > 0
         responses = [r for r in store.rows['session'] if r.kind == 'response'][prior:]
-        if replacement in ('answer', 'continue', 'write_failed'):
+        if replacement == 'pause':
+            assert 'thread' not in sends[2] and not sends[2].plain_thread_recovery
+            assert [m['role'] for m in sends[2]['messages']] == ['user', 'assistant']
+            assert sends[2]['messages'][-1]['content'][0]['id'] == 'srvtoolu_1'
+            assert len(responses) == 1 and events[-1].cause is None
+            assert [b.text for b in responses[0].message.content if isinstance(b, TextBlock)] == ['done']
+        elif replacement in ('answer', 'continue', 'write_failed'):
             assert len(responses) == 1 and events[-1].cause is None
             assert responses[0].message.usage.input_tokens == 1
             [full] = responses[0].payload['cache']['thread_attempts']

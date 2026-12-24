@@ -408,7 +408,9 @@ HTTP status its error handling keys on.
   request may still be billed; no token counts are inferred from silence.
   The discarded send is audited as for other thread failures. A second
   cut ends as `stalled`; the full replacement cannot fail over or request
-  another retry. A service restart keeps its own bounded resume policy.
+  another retry. A hosted `pause_turn` is part of an answer, not a retry:
+  the normal pinned continuation rules apply. A service restart keeps its
+  own bounded resume policy.
 
 ### Residuals
 
