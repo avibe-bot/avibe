@@ -1,10 +1,17 @@
 {
   "bots": {
     "changedBy": {
-      "name": "{actor} changed the name from \"{old}\" to \"{new}\"",
-      "avatar": "{actor} changed the picture",
-      "both": "{actor} changed the name from \"{old}\" to \"{new}\" and the picture",
-      "session": "A session"
+      "session": "Another conversation",
+      "other": {
+        "name": "{actor} renamed \"{old}\" to \"{new}\"",
+        "avatar": "{actor} changed the avatar of \"{old}\"",
+        "both": "{actor} renamed \"{old}\" to \"{new}\" and changed the avatar"
+      },
+      "self": {
+        "name": "{actor} renamed itself to \"{new}\"",
+        "avatar": "{actor} changed its own avatar",
+        "both": "{actor} renamed itself to \"{new}\" and changed its avatar"
+      }
     }
   },
   "systemBlocks": {

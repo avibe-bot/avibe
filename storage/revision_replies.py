@@ -271,7 +271,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
 
 
 def _owns_unanswered_head(conn, split):
-    from storage.messages_service import TRANSCRIPT_TYPES
+    from storage.messages_service import BOT_PROFILE_ID_PREFIX, TRANSCRIPT_TYPES
 
     # Accepted input from any route protects the display. A queued owner
     # reply shares the fence; disabled taps still need the choice/ACK guards.
@@ -288,9 +288,10 @@ def _owns_unanswered_head(conn, split):
               SELECT 1 FROM messages later WHERE later.session_id=h.session_id
                 AND coalesce(later.delivered_at,later.created_at) >= coalesce(m.delivered_at,m.created_at)
                 AND (coalesce(later.delivered_at,later.created_at),later.id) > (coalesce(m.delivered_at,m.created_at),m.id)
-                AND later.type IN ({','.join('?' for _ in TRANSCRIPT_TYPES)})
+                AND later.type IN ({','.join('?' for _ in TRANSCRIPT_TYPES)}) AND later.id NOT LIKE ?
           )
-    ''', (split['session_id'], split['message_id'], split['delivery_id'], *TRANSCRIPT_TYPES)).first() is not None
+    ''', (split['session_id'], split['message_id'], split['delivery_id'], *TRANSCRIPT_TYPES,
+          BOT_PROFILE_ID_PREFIX + '%')).first() is not None
 
 
 def _resume(conn, split):

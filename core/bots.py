@@ -365,7 +365,8 @@ def _record_profile_change(conn: Connection, before: Bot, after: Bot, caller: st
     picture = before.avatar != after.avatar
     if old == new and not picture:
         return
-    if caller == before.session_id:
+    relation = "self" if caller == before.session_id else "other"
+    if relation == "self":
         actor = old
     else:
         # Never copy a private Session title or ID into a shared chat.
@@ -378,7 +379,7 @@ def _record_profile_change(conn: Connection, before: Bot, after: Bot, caller: st
                 actor = name(partner)
     change = "both" if picture and old != new else "avatar" if picture else "name"
     # Substitute once: braces inside a display name are data, not placeholders.
-    text = t(f"bots.changedBy.{change}", language).format(actor=actor, old=old, new=new)
+    text = t(f"bots.changedBy.{relation}.{change}", language).format(actor=actor, old=old, new=new)
     messages_service.append(
         conn, scope_id=None, session_id=before.session_id, platform="avibe", author="system",
         message_type="notify", text=text, read_on_insert=True,

@@ -287,7 +287,7 @@ def test_partner_change_is_one_history_row_not_a_reply_or_inbox_activity(install
     assert len(target) == 3
     row = target[-1]
     assert (row["author"], row["type"], row["text"]) == (
-        "system", "notify", 'Ada changed the name from "Visible" to "New" and the picture',
+        "system", "notify", 'Ada renamed "Visible" to "New" and changed the avatar',
     )
     assert not _is_notifiable_message(row["type"], row["metadata"])
     assert len(call(viewer, "GET", "/api/sessions/ses_main/messages").get_json()["messages"]) == 1
@@ -316,8 +316,8 @@ def test_partner_change_keeps_self_name_and_never_copies_private_titles(installe
     change_partner("ses_main", "--clear-avatar")
     rows = call(viewer, "GET", "/api/sessions/ses_visible/messages").get_json()["messages"][1:]
     assert [r["text"] for r in rows] == [
-        f"Visible把名字从「Visible」改成了「{name}」", f"{name}把名字从「{name}」改成了「B」",
-        "一个会话换了头像", "歪比换了头像", "歪比换了头像",
+        f"Visible给自己改名为「{name}」", f"{name}给自己改名为「B」",
+        "另一个对话给「B」换了头像", "歪比给「B」换了头像", "歪比给「B」换了头像",
     ]
     assert "sesabcdefghij" not in json.dumps(rows)
 
@@ -338,7 +338,7 @@ def test_partner_change_notice_fault_does_not_lose_or_falsely_acknowledge_edit(c
     change_partner("ses_main", "--name", "After")
     with create_sqlite_engine().connect() as conn:
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='notify'").scalar_one() == (
-            'Vibey changed the name from "Renamed" to "After"' if ok else 'Vibey changed the name from "Visible" to "After"'
+            'Vibey renamed "Renamed" to "After"' if ok else 'Vibey renamed "Visible" to "After"'
         )
 
 
