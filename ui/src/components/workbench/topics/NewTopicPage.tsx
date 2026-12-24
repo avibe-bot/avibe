@@ -10,7 +10,7 @@ import type { VibeAgentBrief } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
-import { isSelectableAgent, liveBotAgentNames, type Bot } from '@/lib/bots';
+import { isSelectableAgent, lastSpokenBot, liveBotAgentNames, type Bot } from '@/lib/bots';
 import { desktopDragRegion } from '@/lib/desktopShell';
 import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
@@ -22,7 +22,7 @@ import { useNewSession } from '@/lib/useNewSession';
 import { AgentRoutePicker } from '../AgentRoutePicker';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
 import { NewTopicChips } from './NewTopicChips';
-import { lastSpokenBot, NewTopicWho, type NewTopicWith } from './NewTopicWho';
+import { NewTopicWho, type NewTopicWith } from './NewTopicWho';
 import {
   beginNewTopicSend,
   clearNewTopicDraft,

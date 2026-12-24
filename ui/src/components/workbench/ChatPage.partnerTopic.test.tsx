@@ -331,14 +331,18 @@ describe('a topic with a partner', () => {
 });
 
 it("does not say in the partner's main chat what was written in a topic", async () => {
-  const input = (id: string, platform: string, text: string) => message(id, 'ses_cso', {
-    author: 'user', type: 'harness', source: 'harness', text, metadata: { im_origin: { platform } },
+  const input = (id: string, fields: Partial<WorkbenchMessage>) => message(id, 'ses_cso', {
+    author: 'user', type: 'harness', source: 'harness', ...fields,
   });
   mount({ id: 'ses_cso', agent_name: 'cso', agent_backend: 'vibey' }, [
-    input('h1', 'avibe', 'written in a topic'),
+    input('h1', { text: 'written in a topic', owner_topic: true }),
+    message('e1', 'ses_cso', { text: 'end of that turn', owner_topic: true }),
+    input('h2', { text: 'joined with a timer' }),
     message('m1', 'ses_cso', { text: 'In the main chat.' }),
   ]);
   await screen.findByText('In the main chat.');
   expect(document.body.textContent).not.toContain('written in a topic');
+  expect(document.body.textContent).not.toContain('end of that turn');
   expect(document.querySelector('[data-message-id="h1"]')).toBeNull();
+  expect(document.querySelector('[data-message-id="h2"]')).toBeTruthy();
 });

@@ -269,3 +269,11 @@ function parseBotAvatar(value: unknown): BotAvatar | null {
   if (raw.kind === 'image' && typeof raw.url === 'string') return { kind: 'image', url: raw.url };
   return null;
 }
+
+/** The partner the user wrote to last: the one a new topic is with unless he says otherwise. */
+export function lastSpokenBot(bots: readonly Bot[]): Bot | null {
+  return bots.reduce<Bot | null>(
+    (last, bot) => (!last || (bot.last_user_message_at ?? '') > (last.last_user_message_at ?? '') ? bot : last),
+    null,
+  );
+}

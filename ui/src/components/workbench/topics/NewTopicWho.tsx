@@ -12,14 +12,6 @@ export type NewTopicWith = { kind: 'partner'; handle: string } | { kind: 'fresh'
 const isSame = (a: NewTopicWith, b: NewTopicWith) =>
   a.kind === 'partner' ? b.kind === 'partner' && a.handle === b.handle : b.kind === 'fresh';
 
-/** The partner the user wrote to last: the one a new topic is with unless he says otherwise. */
-export function lastSpokenBot(bots: readonly Bot[]): Bot | null {
-  return bots.reduce<Bot | null>(
-    (last, bot) => (!last || (bot.last_user_message_at ?? '') > (last.last_user_message_at ?? '') ? bot : last),
-    null,
-  );
-}
-
 /**
  * On top of the new-topic page: with whom. The partners' faces in one row, one of them
  * already chosen; the last place is a fresh Agent. One choice of a group, so the arrow

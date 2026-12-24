@@ -25,7 +25,7 @@ import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
 import { setConfigField } from '../../lib/configMutations';
-import { isAgentActivityBoundaryMessage, isTerminalAgentMessage, isTopicInput, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
+import { isAgentActivityBoundaryMessage, isTerminalAgentMessage, isTopicEcho, isTranscriptMessage, shouldRefreshAgentActivityForMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { useIosKeyboardInset } from '../../lib/useIosKeyboardInset';
 import { dismissSoftKeyboard } from '../../lib/softKeyboard';
@@ -1410,7 +1410,7 @@ export const ChatPage: React.FC = () => {
     settle: settlePendingSend,
   } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || partnerTopic || steerSetting });
   const transcriptRows = useMemo(
-    () => (botConversation && loadedRows.some(isTopicInput) ? loadedRows.filter((row) => !isTopicInput(row)) : loadedRows),
+    () => (botConversation && loadedRows.some(isTopicEcho) ? loadedRows.filter((row) => !isTopicEcho(row)) : loadedRows),
     [botConversation, loadedRows],
   );
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
