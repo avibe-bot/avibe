@@ -201,6 +201,8 @@ const MODELS_DEFERRED_METHODS: Record<keyof Omit<ModelsApi, keyof InitialModelsA
   codexModels: true,
   antigravityModels: true,
   readModelHubAgentCatalogForModelPicker: true,
+  getModelBots: true,
+  getModelBalance: true,
 };
 
 const BOTS_AGENTS_DEFERRED_METHODS: Record<keyof Omit<BotsAgentsApi, keyof InitialBotsAgentsApi>, true> = {

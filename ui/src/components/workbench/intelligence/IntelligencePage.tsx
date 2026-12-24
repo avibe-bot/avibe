@@ -1,0 +1,597 @@
+// Container for 智能 (Intelligence): owns all reads, capability gates,
+// visibility-scoped polling, order holding, and navigation.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
+
+import { modelsApi } from '@/components/settings/models/modelsApi';
+import {
+  beginRegionRead,
+  failRegionRead,
+  foldRegionRead,
+  loadingRegion,
+  readyRegion,
+  unreadRegion,
+  type RegionRead,
+} from '@/components/settings/models/regionRead';
+import type { QuotaSummary, Source } from '@/components/settings/models/types';
+import { useApi } from '@/context/ApiContext';
+import { useBotOrderHold, useBots } from '@/context/BotsContext';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import type { BalanceSummary, ModelBotStatus, VibeAgentBrief } from '@/lib/apiClient/types';
+import { botSessionPath, liveBotAgentNames } from '@/lib/bots';
+import { onPageReactivated } from '@/lib/pageActivity';
+import { useIsDesktop } from '@/lib/useIsDesktop';
+import { useVisibleNow } from '@/lib/useVisibleNow';
+
+import {
+  deriveBalanceRows,
+  deriveGatewaySummary,
+  deriveIntelligenceSubtitle,
+  derivePartnerRows,
+  deriveQuotaRows,
+  type IntelligencePartnerRow,
+} from './intelligenceState';
+import { IntelligencePageView } from './IntelligencePageView';
+
+const VISIBLE_POLL_MS = 60_000;
+const PENDING_REREAD_MS = 2_000;
+const MAX_PENDING_REREADS = 6;
+
+export interface IntelligencePageProps {
+  /** Override desktop/phone layout detection (defaults to `useIsDesktop()`). */
+  wide?: boolean;
+  /** Optional phone strip rendered above the header (e.g. CapabilityTabs). */
+  topSlot?: ReactNode;
+  /** Selected partner handle on desktop; marks its row selected. */
+  selectedHandle?: string | null;
+  /** Desktop right-column detail panel (e.g. AgentDetailPanel); replaces quota/balance/gateway while open. */
+  detail?: ReactNode;
+  /** Override partner selection handler (P5 wires desktop `?agent=` here). */
+  onSelectPartner?: (partner: IntelligencePartnerRow) => void;
+}
+
+function keepRowOrder<T extends { id: string }>(
+  rows: readonly T[],
+  heldIds: readonly string[] | null,
+): T[] {
+  if (!heldIds || heldIds.length === 0) return [...rows];
+  const place = new Map(heldIds.map((id, index) => [id, index]));
+  return [...rows].sort((a, b) => (place.get(a.id) ?? heldIds.length) - (place.get(b.id) ?? heldIds.length));
+}
+
+export function IntelligencePage({
+  wide: wideOverride,
+  topSlot,
+  selectedHandle = null,
+  detail,
+  onSelectPartner,
+}: IntelligencePageProps) {
+  const api = useApi();
+  const navigate = useNavigate();
+  const isDesktop = useIsDesktop();
+  const wide = wideOverride ?? isDesktop;
+  const now = useVisibleNow(30_000);
+
+  const { capabilities } = useInstanceAuthorization();
+  const {
+    bots,
+    loaded: botsLoaded,
+    listed: botsListed,
+    canManage: canManageBots,
+    displayName: botDisplayName,
+    openProfile: openBotProfile,
+  } = useBots();
+
+  const canReadModels = capabilities.can_manage_instance;
+  const canReadRunning = capabilities.can_use_agents;
+  const canReadTemplates = capabilities.can_manage_agents || capabilities.can_use_agents;
+
+  const [pointerHeld, setPointerHeld] = useState(false);
+  const [heldQuotaOrder, setHeldQuotaOrder] = useState<string[] | null>(null);
+  const [heldBalanceOrder, setHeldBalanceOrder] = useState<string[] | null>(null);
+  useBotOrderHold(pointerHeld);
+
+  // ── Region reads ────────────────────────────────────────────────────
+
+  const [sourcesRead, setSourcesRead] = useState<RegionRead<Source[]>>(() =>
+    canReadModels ? loadingRegion() : unreadRegion(false),
+  );
+  const [quotaRead, setQuotaRead] = useState<RegionRead<QuotaSummary>>(() =>
+    canReadModels ? loadingRegion() : unreadRegion(false),
+  );
+  const [modelBotsRead, setModelBotsRead] = useState<RegionRead<ModelBotStatus[]>>(() =>
+    canReadModels ? loadingRegion() : unreadRegion(false),
+  );
+  const [balanceRead, setBalanceRead] = useState<RegionRead<BalanceSummary | null>>(() =>
+    canReadModels ? loadingRegion() : unreadRegion(false),
+  );
+  const [runningCount, setRunningCount] = useState<number | null>(null);
+  const [runningLoaded, setRunningLoaded] = useState(!canReadRunning);
+  const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
+  const [templatesLoaded, setTemplatesLoaded] = useState(!canReadTemplates);
+  const [templatesUnread, setTemplatesUnread] = useState(false);
+  const templatesLoadedRef = useRef(!canReadTemplates);
+
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const sourcesSeqRef = useRef(0);
+  const quotaSeqRef = useRef(0);
+  const modelBotsSeqRef = useRef(0);
+  const balanceSeqRef = useRef(0);
+  const runningSeqRef = useRef(0);
+  const templatesSeqRef = useRef(0);
+
+  const readSources = useCallback(async () => {
+    if (!canReadModels) return;
+    const seq = ++sourcesSeqRef.current;
+    setSourcesRead(beginRegionRead);
+    try {
+      const list = await modelsApi.listSources();
+      if (!aliveRef.current || seq !== sourcesSeqRef.current) return;
+      setSourcesRead(readyRegion(list));
+    } catch {
+      if (!aliveRef.current || seq !== sourcesSeqRef.current) return;
+      setSourcesRead((prev) => failRegionRead(prev));
+    }
+  }, [canReadModels]);
+
+  const readQuota = useCallback(async () => {
+    if (!canReadModels) return;
+    const seq = ++quotaSeqRef.current;
+    setQuotaRead(beginRegionRead);
+    try {
+      const summary = await modelsApi.getQuota();
+      if (!aliveRef.current || seq !== quotaSeqRef.current) return;
+      setQuotaRead(readyRegion(summary));
+    } catch {
+      if (!aliveRef.current || seq !== quotaSeqRef.current) return;
+      setQuotaRead((prev) => failRegionRead(prev));
+    }
+  }, [canReadModels]);
+
+  const readModelBots = useCallback(async () => {
+    if (!canReadModels) return;
+    const seq = ++modelBotsSeqRef.current;
+    setModelBotsRead(beginRegionRead);
+    try {
+      const result = await api.getModelBots();
+      if (!aliveRef.current || seq !== modelBotsSeqRef.current) return;
+      if (!result.available) {
+        // 404: endpoint not on server yet -> status is unknown, never "all well".
+        setModelBotsRead(unreadRegion(false));
+        return;
+      }
+      setModelBotsRead(readyRegion(result.bots));
+    } catch {
+      if (!aliveRef.current || seq !== modelBotsSeqRef.current) return;
+      setModelBotsRead((prev) => failRegionRead(prev));
+    }
+  }, [api, canReadModels]);
+
+  const readBalance = useCallback(async () => {
+    if (!canReadModels) return;
+    const seq = ++balanceSeqRef.current;
+    setBalanceRead(beginRegionRead);
+    try {
+      const result = await api.getModelBalance();
+      if (!aliveRef.current || seq !== balanceSeqRef.current) return;
+      if (!result.available) {
+        // 404: balance endpoint absent -> omit balance section cleanly.
+        setBalanceRead(readyRegion(null));
+        return;
+      }
+      setBalanceRead(readyRegion(result.balance));
+    } catch {
+      if (!aliveRef.current || seq !== balanceSeqRef.current) return;
+      setBalanceRead((prev) => failRegionRead(prev));
+    }
+  }, [api, canReadModels]);
+
+  const readRunning = useCallback(async () => {
+    if (!canReadRunning) return;
+    const seq = ++runningSeqRef.current;
+    try {
+      const result = await api.getRunningAgents();
+      if (!aliveRef.current || seq !== runningSeqRef.current) return;
+      if (result.ok && result.counts) {
+        // Spec running #1: only active ("运行中") sessions; idle and orphan do not count.
+        setRunningCount(result.counts.active ?? 0);
+      } else {
+        setRunningCount(null);
+      }
+      setRunningLoaded(true);
+    } catch {
+      if (!aliveRef.current || seq !== runningSeqRef.current) return;
+      setRunningCount(null);
+      setRunningLoaded(true);
+    }
+  }, [api, canReadRunning]);
+
+  const readTemplates = useCallback(async () => {
+    if (!canReadTemplates) return;
+    const seq = ++templatesSeqRef.current;
+    try {
+      const result = await api.listVibeAgents({ includeDisabled: true, cache: false });
+      if (!aliveRef.current || seq !== templatesSeqRef.current) return;
+      if (result.ok && Array.isArray(result.agents)) {
+        setAgents(result.agents);
+        setTemplatesUnread(false);
+      } else if (!templatesLoadedRef.current) {
+        setTemplatesUnread(true);
+      }
+      templatesLoadedRef.current = true;
+      setTemplatesLoaded(true);
+    } catch {
+      if (!aliveRef.current || seq !== templatesSeqRef.current) return;
+      // Keep last known agents on transient failure; only mark unread if never read.
+      if (!templatesLoadedRef.current) {
+        setTemplatesUnread(true);
+      }
+      templatesLoadedRef.current = true;
+      setTemplatesLoaded(true);
+    }
+  }, [api, canReadTemplates]);
+
+  // ── Initial reads on open ───────────────────────────────────────────
+
+  useEffect(() => {
+    if (!canReadModels) return undefined;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      void readSources();
+      void readQuota();
+      void readModelBots();
+      void readBalance();
+    });
+    return () => {
+      active = false;
+    };
+  }, [canReadModels, readSources, readQuota, readModelBots, readBalance]);
+
+  useEffect(() => {
+    if (!canReadRunning) return undefined;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      void readRunning();
+    });
+    return () => {
+      active = false;
+    };
+  }, [canReadRunning, readRunning]);
+
+  useEffect(() => {
+    if (!canReadTemplates) return undefined;
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      void readTemplates();
+    });
+    return () => {
+      active = false;
+    };
+  }, [canReadTemplates, readTemplates]);
+
+  // ── Visible-only polling (60s) & reactivation for models/bots + balance ─
+
+  useEffect(() => {
+    if (!canReadModels) return undefined;
+
+    let timer: number | undefined;
+    const arm = () => {
+      window.clearTimeout(timer);
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      timer = window.setTimeout(() => {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+        void readModelBots();
+        void readBalance();
+        arm();
+      }, VISIBLE_POLL_MS);
+    };
+
+    arm();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        arm();
+      } else {
+        window.clearTimeout(timer);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const stopReactivation = onPageReactivated(() => {
+      void readSources();
+      void readQuota();
+      void readModelBots();
+      void readBalance();
+      arm();
+    });
+
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      stopReactivation();
+    };
+  }, [canReadModels, readSources, readQuota, readModelBots, readBalance]);
+
+  // ── Short pending rereads for quota & balance while visible ─────────
+
+  const quotaPendingKey = foldRegionRead<QuotaSummary, string>(quotaRead, {
+    loading: () => '',
+    ready: (data) => (data.pending ?? []).join('\u0000'),
+    unread: () => '',
+    degraded: () => '',
+  });
+  const quotaPendingAttemptsRef = useRef(0);
+  useEffect(() => {
+    if (!canReadModels || !quotaPendingKey) {
+      quotaPendingAttemptsRef.current = 0;
+      return undefined;
+    }
+    if (quotaPendingAttemptsRef.current >= MAX_PENDING_REREADS) return undefined;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return undefined;
+    const timer = window.setTimeout(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      quotaPendingAttemptsRef.current += 1;
+      void readQuota();
+    }, PENDING_REREAD_MS);
+    return () => window.clearTimeout(timer);
+  }, [canReadModels, quotaPendingKey, quotaRead, readQuota]);
+
+  const balancePendingKey = foldRegionRead<BalanceSummary | null, string>(balanceRead, {
+    loading: () => '',
+    ready: (data) => (data?.pending ?? []).join('\u0000'),
+    unread: () => '',
+    degraded: () => '',
+  });
+  const balancePendingAttemptsRef = useRef(0);
+  useEffect(() => {
+    if (!canReadModels || !balancePendingKey) {
+      balancePendingAttemptsRef.current = 0;
+      return undefined;
+    }
+    if (balancePendingAttemptsRef.current >= MAX_PENDING_REREADS) return undefined;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return undefined;
+    const timer = window.setTimeout(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      balancePendingAttemptsRef.current += 1;
+      void readBalance();
+    }, PENDING_REREAD_MS);
+    return () => window.clearTimeout(timer);
+  }, [canReadModels, balancePendingKey, balanceRead, readBalance]);
+
+  // ── Live workbench events for running count & templates ─────────────
+
+  useEffect(() => {
+    if (!canReadRunning && !canReadTemplates) return undefined;
+    return api.connectWorkbenchEvents({
+      onConnected: () => {
+        if (canReadRunning) void readRunning();
+        if (canReadTemplates) void readTemplates();
+      },
+      onRunsUpdated: () => {
+        if (canReadRunning) void readRunning();
+      },
+      onTurnStart: () => {
+        if (canReadRunning) void readRunning();
+      },
+      onTurnEnd: () => {
+        if (canReadRunning) void readRunning();
+      },
+      onSessionStatus: () => {
+        if (canReadRunning) void readRunning();
+      },
+      onBotsChanged: () => {
+        if (canReadTemplates) void readTemplates();
+        if (canReadModels) void readModelBots();
+      },
+      onAuthorizationChanged: () => {
+        if (canReadTemplates) void readTemplates();
+      },
+    });
+  }, [api, canReadModels, canReadRunning, canReadTemplates, readModelBots, readRunning, readTemplates]);
+
+  // ── Derived view models ─────────────────────────────────────────────
+
+  const sources = foldRegionRead<Source[], Source[] | null>(sourcesRead, {
+    loading: () => null,
+    ready: (data) => data,
+    unread: () => null,
+    degraded: (staleData) => staleData,
+  });
+  const sourcesReady = sourcesRead.kind === 'ready' || sourcesRead.kind === 'degraded';
+
+  const quotaSummary = foldRegionRead<QuotaSummary, QuotaSummary | null>(quotaRead, {
+    loading: () => null,
+    ready: (data) => data,
+    unread: () => null,
+    degraded: (staleData) => staleData,
+  });
+
+  const botStatuses = foldRegionRead<ModelBotStatus[], ModelBotStatus[] | null>(modelBotsRead, {
+    loading: () => null,
+    ready: (data) => data,
+    unread: () => null,
+    degraded: (staleData) => staleData,
+  });
+  const botStatusesReady =
+    modelBotsRead.kind === 'ready' ||
+    (modelBotsRead.kind === 'degraded' && modelBotsRead.cause === 'refreshing');
+
+  const balanceSummary = foldRegionRead<BalanceSummary | null, BalanceSummary | null>(balanceRead, {
+    loading: () => null,
+    ready: (data) => data,
+    unread: () => null,
+    degraded: (staleData) => staleData,
+  });
+
+  const partners = useMemo(
+    () =>
+      derivePartnerRows({
+        bots,
+        botStatuses: canReadModels ? botStatuses : null,
+        agents: canReadTemplates ? agents : [],
+        sources: canReadModels ? sources : null,
+        displayName: botDisplayName,
+        now,
+      }),
+    [bots, canReadModels, botStatuses, canReadTemplates, agents, sources, botDisplayName, now],
+  );
+
+  const rawQuotaRows = useMemo(
+    () => (canReadModels ? deriveQuotaRows(quotaSummary, now) : []),
+    [canReadModels, quotaSummary, now],
+  );
+  const rawBalanceRows = useMemo(
+    () => (canReadModels ? deriveBalanceRows(balanceSummary, now) : []),
+    [canReadModels, balanceSummary, now],
+  );
+
+  const handlePointerHoldChange = useCallback(
+    (held: boolean) => {
+      setPointerHeld(held);
+      if (held) {
+        setHeldQuotaOrder((prev) => prev ?? rawQuotaRows.map((row) => row.id));
+        setHeldBalanceOrder((prev) => prev ?? rawBalanceRows.map((row) => row.id));
+      } else {
+        setHeldQuotaOrder(null);
+        setHeldBalanceOrder(null);
+      }
+    },
+    [rawQuotaRows, rawBalanceRows],
+  );
+
+  const quotaRows = useMemo(
+    () => (pointerHeld ? keepRowOrder(rawQuotaRows, heldQuotaOrder) : rawQuotaRows),
+    [pointerHeld, rawQuotaRows, heldQuotaOrder],
+  );
+
+  const balanceRows = useMemo(
+    () => (pointerHeld ? keepRowOrder(rawBalanceRows, heldBalanceOrder) : rawBalanceRows),
+    [pointerHeld, rawBalanceRows, heldBalanceOrder],
+  );
+
+  const gateway = useMemo(
+    () => deriveGatewaySummary(canReadModels ? sources : null),
+    [canReadModels, sources],
+  );
+
+  const subtitle = useMemo(
+    () =>
+      deriveIntelligenceSubtitle({
+        canReadModels,
+        partners,
+        botStatuses: canReadModels ? botStatuses : null,
+        botStatusesReady: canReadModels && botStatusesReady,
+        sourcesReady: canReadModels && sourcesReady,
+        sourcesCount: sources?.length ?? 0,
+        quotaRows: rawQuotaRows,
+        balanceSummary: canReadModels ? balanceSummary : null,
+      }),
+    [
+      canReadModels,
+      partners,
+      botStatuses,
+      botStatusesReady,
+      sourcesReady,
+      sources,
+      rawQuotaRows,
+      balanceSummary,
+    ],
+  );
+
+  const botAgentNames = useMemo(
+    () => liveBotAgentNames({ bots, listed: botsListed, canManage: canManageBots }),
+    [bots, botsListed, canManageBots],
+  );
+  const templateCount = useMemo(() => {
+    if (!canReadTemplates || templatesUnread) return null;
+    return agents.filter((agent) => (botAgentNames ? !botAgentNames.has(agent.name) : !agent.bot))
+      .length;
+  }, [agents, botAgentNames, canReadTemplates, templatesUnread]);
+
+  // First load shows skeleton until core reads settle (never a wrong "0" or "没有").
+  const initialLoading =
+    !botsLoaded ||
+    (canReadModels && (sourcesRead.kind === 'loading' || modelBotsRead.kind === 'loading')) ||
+    (canReadRunning && !runningLoaded) ||
+    (canReadTemplates && !templatesLoaded);
+
+  // ── Navigation handlers ─────────────────────────────────────────────
+
+  const handleAddPartner = useCallback(() => {
+    openBotProfile({ kind: 'create' });
+  }, [openBotProfile]);
+
+  const handleSelectPartner = useCallback(
+    (partner: IntelligencePartnerRow) => {
+      if (onSelectPartner) {
+        onSelectPartner(partner);
+        return;
+      }
+      if (canManageBots) {
+        navigate(`/agents?agent=${encodeURIComponent(partner.agentName)}`);
+        return;
+      }
+      navigate(botSessionPath({ session_id: partner.sessionId }));
+    },
+    [canManageBots, navigate, onSelectPartner],
+  );
+
+  const handleOpenRoute = useCallback(
+    (to: string) => {
+      navigate(to);
+    },
+    [navigate],
+  );
+
+  const handleOpenGateway = useCallback(() => {
+    navigate('/apps/models');
+  }, [navigate]);
+
+  const handleOpenRunning = useCallback(() => {
+    navigate('/agents?tab=running');
+  }, [navigate]);
+
+  const handleOpenTemplates = useCallback(() => {
+    navigate('/agents?tab=definitions');
+  }, [navigate]);
+
+  return (
+    <IntelligencePageView
+      wide={wide}
+      loading={initialLoading}
+      topSlot={topSlot}
+      subtitle={subtitle}
+      partners={partners}
+      quota={quotaRows}
+      balance={balanceRows}
+      gateway={gateway}
+      running={canReadRunning ? runningCount : null}
+      templates={templateCount}
+      now={now}
+      canManageBots={canManageBots}
+      canReadModels={canReadModels}
+      canReadRunning={canReadRunning}
+      canReadTemplates={canReadTemplates}
+      selectedHandle={selectedHandle}
+      detail={detail}
+      onAddPartner={handleAddPartner}
+      onSelectPartner={handleSelectPartner}
+      onOpenQuota={handleOpenRoute}
+      onOpenBalance={handleOpenRoute}
+      onOpenGateway={handleOpenGateway}
+      onOpenRunning={handleOpenRunning}
+      onOpenTemplates={handleOpenTemplates}
+      onPointerHoldChange={handlePointerHoldChange}
+    />
+  );
+}

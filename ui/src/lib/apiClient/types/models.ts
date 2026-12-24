@@ -510,3 +510,93 @@ export type OpencodeMutationResult = {
     catalog?: OpencodeProviderListResult | null;
   };
 };
+
+// GET /api/models/bots (branch feat/bot-supply contract).
+export type ModelBotState = 'ok' | 'waiting' | 'interrupted' | 'none';
+
+export type ModelBotSourceRef = {
+  id: string;
+  display_name: string;
+};
+
+export type ModelBotStatus = {
+  handle: string;
+  model: string | null;
+  reasoning_effort: string | null;
+  state: ModelBotState;
+  retry_at: string | null;
+  reason: string | null;
+  action_source: ModelBotSourceRef | null;
+  current_source: ModelBotSourceRef | null;
+  usual: boolean | null;
+};
+
+export type ModelBotsReadResult =
+  | { available: true; bots: ModelBotStatus[] }
+  | { available: false };
+
+// GET /api/models/balance contract.
+export type BalanceAccountKind = 'relay' | 'direct';
+export type BalanceReadState = 'ok' | 'stale' | 'error';
+export type BalanceBasis = 'balance' | 'key_limit' | 'plan';
+export type BalanceLimitPeriod = '5h' | '1d' | '7d' | '30d' | 'total' | (string & {});
+
+export type BalanceEntry = {
+  currency: string;
+  amount: number;
+  topped_up: number | null;
+  granted: number | null;
+  daily_fall: number | null;
+  days_left: number | null;
+  state: BalanceReadState;
+  fetched_at: string | null;
+  source_ids: string[];
+};
+
+export type BalanceLimit = {
+  period: BalanceLimitPeriod;
+  limit: number | null;
+  used: number;
+  remaining: number | null;
+  used_pct: number | null;
+  resets_at: string | null;
+};
+
+export type BalanceSource = {
+  source_id: string;
+  display_name: string;
+  vendor: string;
+  state: BalanceReadState;
+  error_key: string | null;
+  fetched_at: string | null;
+  basis: BalanceBasis | null;
+  limits: BalanceLimit[];
+  expires_at: string | null;
+  expiry_known: boolean;
+  today_spend: number | null;
+  month_spend: number | null;
+  currency: string | null;
+};
+
+export type BalanceAccount = {
+  id: string;
+  kind: BalanceAccountKind;
+  host: string | null;
+  display_name: string | null;
+  state: BalanceReadState;
+  error_key: string | null;
+  fetched_at: string | null;
+  balances: BalanceEntry[];
+  sources: BalanceSource[];
+};
+
+export type BalanceSummary = {
+  refresh_interval_seconds: number;
+  accounts: BalanceAccount[];
+  unsupported: string[];
+  pending: string[];
+};
+
+export type ModelBalanceReadResult =
+  | { available: true; balance: BalanceSummary }
+  | { available: false };
