@@ -1985,7 +1985,7 @@ def switched_launcher(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("release", ["new_service", "published", "expired"])
 def test_hfr_513_switch_holds_clock_runs_once(tmp_path, monkeypatch, switched_launcher, release):
-    """A restart-only fence lets both kinds start against the old service before publication."""
+    """HFR-513: a restart-only fence lets both kinds start against the old service before publication."""
     from core import scheduled_restart
     from storage.harness_delivery import late_task_hints
     from vibe import runtime
@@ -2034,7 +2034,7 @@ def test_hfr_513_switch_holds_clock_runs_once(tmp_path, monkeypatch, switched_la
 
 @pytest.mark.parametrize("case", ["old", "same", "missing", "unreadable", "dangling", "unmanaged", "desktop"])
 def test_hfr_513_no_hold_without_a_fresh_managed_switch(tmp_path, monkeypatch, switched_launcher, case):
-    """A timestamp, broken launcher or unrelated installation alone must not stop clock work."""
+    """HFR-513: a timestamp, broken launcher or unrelated installation alone must not stop clock work."""
     from core import scheduled_restart
 
     link, new = switched_launcher
@@ -2067,7 +2067,7 @@ def test_hfr_513_no_hold_without_a_fresh_managed_switch(tmp_path, monkeypatch, s
 
 
 def test_hfr_513_switch_after_claim_only_requeues_the_clock_run(tmp_path, switched_launcher):
-    """A check at scan alone misses activation before the final start, and manual work must pass."""
+    """HFR-513: a check at scan alone misses activation before the final start, and manual work must pass."""
     link, new = switched_launcher
     link.unlink()
     service = _scheduled_service_with_ledger(tmp_path, ScheduledTaskStore(), [])
