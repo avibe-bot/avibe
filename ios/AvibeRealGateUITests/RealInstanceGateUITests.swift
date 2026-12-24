@@ -1415,7 +1415,8 @@ class RealGateUITestCase: XCTestCase {
         } else if lower.contains("notification") {
             preferredButtons = ["Allow", "Don’t Allow", "Don't Allow"]
         } else {
-            preferredButtons = ["Not Now", "Allow", "OK", "Continue", "Cancel"]
+            // "Allow Full Access": iOS's prompt for the first reminder.
+            preferredButtons = ["Not Now", "Allow Full Access", "Allow", "OK", "Continue", "Cancel"]
         }
         for candidate in preferredButtons {
             let button = alert.buttons[candidate].firstMatch
