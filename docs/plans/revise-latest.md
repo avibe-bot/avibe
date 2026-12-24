@@ -4,12 +4,12 @@ A Bot’s permanent Session is its conversation with the owner. An ordinary
 Session may instead return a result to a dispatcher. Do not extend eligibility
 until the recipient of that result is defined. No IM rooms or inherited history.
 
-The owner-only `GET`/`PUT /api/settings/experimental/revise-latest` accepts
-`{"enabled":true}` or `{"enabled":false}`; the default is off. This is a
-prospective recording switch, not an edit API. Controller PUT invalidates the
-disabled cache inside the writer transaction. Every activation gets a fresh
-generation. Consumers must validate it under the writer lock, not use a cached
-positive or assume that an existing head is still live.
+The owner-only topic switch (`GET`/`PUT /api/settings/experimental/topic-list`)
+also controls prospective revision recording. Existing enabled topic settings
+without a generation use `initial`. Off to on rotates it in the same write as
+placement changes. The UI writes the setting; the controller reads it under
+the writer lock without caching either value. The old separate setting stays
+untouched and unused.
 
 ## Invariants
 
