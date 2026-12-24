@@ -6663,6 +6663,55 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
+def _mail_owner(context) -> None:
+    from vibe.mailboxes import authorize
+
+    authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+
+
+@app.get("/api/mail/mailboxes", include_in_schema=False)
+@app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
+@app.post("/api/mail/mailboxes/open", include_in_schema=False)
+@app.post("/api/mail/mailboxes/add", include_in_schema=False)
+@app.post("/api/mail/mailboxes/change", include_in_schema=False)
+@app.post("/api/mail/mailboxes/close", include_in_schema=False)
+async def mailboxes_endpoint(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mailboxes import request_mailbox
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_owner, context)
+            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            query = starlette_request.query_params
+            if action == "suggest":
+                if len(query.multi_items()) != 1 or "bot" not in query:
+                    raise InstanceAuthorizationError("owner")
+            elif query:
+                raise InstanceAuthorizationError("owner")
+            if request.method == "GET":
+                if await starlette_request.body():
+                    raise InstanceAuthorizationError("owner")
+                data = dict(query)
+                if action != "suggest":
+                    action = "list"
+            else:
+                data = await request.load_json()
+                if isinstance(data, dict) and any("session" in k.lower() for k in data):
+                    raise InstanceAuthorizationError("owner")
+            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+        except InstanceAuthorizationError as exc:
+            result, status = {"error": exc.code}, 403
+        except StarletteHTTPException as exc:
+            result, status = {"error": "invalid_request"}, exc.status_code
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+
+    return await app.dispatch_native_request(starlette_request, handler, parse_json=False)
+
+
 async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
     async def handler():
         from core.handlers.topics import Refused, retired_send, topic_request
@@ -11338,10 +11387,19 @@ def instance_address_change():
 
 def _session_experiments(context) -> dict[str, bool]:
     from storage import message_revisions, topic_list_setting
+    from vibe import mailboxes
+    from vibe.authorization import InstanceAuthorizationError
 
     flags = {'revise_latest': False}
     if not context.can_read_instance:
         return flags
+    if mailboxes.LETTERS_RELEASED:
+        try:
+            _mail_owner(context)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            flags['letters'] = True
     try:
         with _projects_engine().connect() as conn:
             if context.has_role('member'):
