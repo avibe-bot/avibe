@@ -1,6 +1,6 @@
 name: macOS Desktop live gate
 
-# Standing release gate for signed macOS arm64 Desktop (relaunch + self-update).
+# Standing release gate for signed macOS arm64 Desktop (relaunch + self-update + optional rollback).
 # Dispatch-only from master, contents: read, zero secrets. Read-only GITHUB_TOKEN
 # is popped from os.environ at script start and sent only to api.github.com tag
 # commit reads during signed SHA256SUMS verification.
@@ -15,6 +15,11 @@ on:
         description: Exact public release tag of candidate (vX.Y.Z or gh-vX.Y.ZrcN)
         required: true
         type: string
+      run_rollback:
+        description: Also run signed rollback live proof (requires previous_tag with update rollback)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -70,5 +75,31 @@ jobs:
         with:
           name: macos-desktop-live-gate-self-update-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/macos-gate-self-update/verdict.json
+          if-no-files-found: error
+          retention-days: 7
+
+  rollback:
+    if: >-
+      inputs.run_rollback == true &&
+      github.repository == 'avibe-bot/avibe' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    name: Signed macOS arm64 rollback (c)
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run signed macOS Desktop rollback gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MACOS_GATE_PREVIOUS_TAG: ${{ inputs.previous_tag }}
+          MACOS_GATE_TARGET_TAG: ${{ inputs.target_tag }}
+        run: python3 scripts/run_macos_desktop_live_gate.py --case rollback --evidence-dir "${RUNNER_TEMP}/macos-gate-rollback"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: macos-desktop-live-gate-rollback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-gate-rollback/verdict.json
           if-no-files-found: error
           retention-days: 7

@@ -571,7 +571,13 @@ fn startup_remote_request_outcome(request: &RemoteRequestStatus, current: &str) 
     }
 }
 
-fn promote_startup_failed_remote(state: &mut State, current: &str, now: SystemTime) -> bool {
+fn promote_startup_failed_remote(
+    state: &mut State,
+    current: &str,
+    phase: RemoteRequestPhase,
+    error_code: Option<&str>,
+    now: SystemTime,
+) -> bool {
     let Some(req) = state.remote_request.as_ref().filter(|r| {
         r.phase == RemoteRequestPhase::Failed
             && r.error_code.as_deref() == Some("startup_failed")
@@ -582,12 +588,28 @@ fn promote_startup_failed_remote(state: &mut State, current: &str, now: SystemTi
     state.remote_request = Some(RemoteRequestStatus::new(
         &req.request_id,
         &req.target,
-        RemoteRequestPhase::Completed,
+        phase,
         None,
-        None,
+        error_code.map(str::to_owned),
         now,
     ));
     true
+}
+
+fn promote_startup_failed_remote_app(app: &AppHandle, phase: RemoteRequestPhase, error_code: Option<&str>) {
+    let current = app.package_info().version.to_string();
+    if app.try_state::<Updater>().is_some_and(|u| {
+        promote_startup_failed_remote(
+            &mut u.state.lock().expect("updater state"),
+            &current,
+            phase,
+            error_code,
+            SystemTime::now(),
+        )
+    }) {
+        publish_status(app);
+        emit_state(app);
+    }
 }
 
 fn settle_restarting_remote(app: &AppHandle, outcome: Settlement) {
@@ -615,16 +637,11 @@ fn is_installing_update(state: &State) -> bool {
 }
 
 pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
-    let current = app.package_info().version.to_string();
     settle_restarting_remote(app, Settlement::Completed);
-    if app.try_state::<Updater>().is_some_and(|u| {
-        promote_startup_failed_remote(&mut u.state.lock().expect("updater state"), &current, SystemTime::now())
-    }) {
-        publish_status(app);
-        emit_state(app);
-    }
+    promote_startup_failed_remote_app(app, RemoteRequestPhase::Completed, None);
     #[cfg(target_os = "macos")]
     if let Ok(data_dir) = app.path().app_local_data_dir() {
+        let current = app.package_info().version.to_string();
         use avibe_runtime_host::update_rollback::{cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
         let (app_clone, store, app_parent) = (
             app.clone(),
@@ -714,6 +731,7 @@ pub(crate) async fn handle_launch_failure(
         fn swap_and_launch_old(&self, backup: &Path, version: &str) -> Result<(), String> {
             super::update_install::rollback_macos_and_restart(&self.app, backup, version, || {
                 settle_restarting_remote(&self.app, Settlement::Failed("rolled_back"));
+                promote_startup_failed_remote_app(&self.app, RemoteRequestPhase::Failed, Some("rolled_back"));
             })
         }
         fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
@@ -3074,12 +3092,34 @@ mod tests {
         ));
         assert!(!busy.load(Ordering::SeqCst));
         assert_eq!(state.remote_request.as_ref().unwrap().phase, RemoteRequestPhase::Failed);
-        assert!(promote_startup_failed_remote(&mut state, "3.2.4", SystemTime::now()));
+        // Earlier startup_failed receipt can be updated to rolled_back when a later manual retry rolls back.
+        let mut rolled_state = State {
+            remote_request: state.remote_request.clone(),
+            ..state_with_remote_request("req-1", "3.2.4", RemoteRequestPhase::Failed)
+        };
+        assert!(promote_startup_failed_remote(
+            &mut rolled_state,
+            "3.2.4",
+            RemoteRequestPhase::Failed,
+            Some("rolled_back"),
+            SystemTime::now(),
+        ));
+        let rolled = rolled_state.remote_request.as_ref().unwrap();
+        assert_eq!(rolled.phase, RemoteRequestPhase::Failed);
+        assert_eq!(rolled.error_code.as_deref(), Some("rolled_back"));
+
+        assert!(promote_startup_failed_remote(
+            &mut state,
+            "3.2.4",
+            RemoteRequestPhase::Completed,
+            None,
+            SystemTime::now(),
+        ));
         let completed = state.remote_request.as_ref().unwrap();
         assert_eq!(completed.phase, RemoteRequestPhase::Completed);
         assert_eq!(completed.error_code, None);
 
-        // Other error codes or non-matching targets are NEVER promoted to Completed.
+        // Other error codes or non-matching targets are NEVER promoted.
         for (target, code) in [
             ("3.2.4", "rolled_back"),
             ("3.2.4", "install_failed"),
@@ -3088,8 +3128,18 @@ mod tests {
             let mut s = state_with_remote_request("req-2", target, RemoteRequestPhase::Failed);
             s.remote_request.as_mut().unwrap().error_code = Some(code.into());
             assert!(
-                !promote_startup_failed_remote(&mut s, "3.2.4", SystemTime::now()),
+                !promote_startup_failed_remote(&mut s, "3.2.4", RemoteRequestPhase::Completed, None, SystemTime::now()),
                 "must not promote {target}/{code}"
+            );
+            assert!(
+                !promote_startup_failed_remote(
+                    &mut s,
+                    "3.2.4",
+                    RemoteRequestPhase::Failed,
+                    Some("rolled_back"),
+                    SystemTime::now(),
+                ),
+                "must not promote {target}/{code} to rolled_back"
             );
             assert_eq!(s.remote_request.as_ref().unwrap().phase, RemoteRequestPhase::Failed);
         }

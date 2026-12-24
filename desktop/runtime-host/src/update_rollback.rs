@@ -139,6 +139,7 @@ pub enum RollbackDecision {
     RefusedBackupInvalid,
     RefusedDatabaseIncompatible,
     RefusedDatabaseUnverifiable,
+    FailedStateWrite,
     FailedSkipPersist,
     FailedSwap,
     RolledBack,
@@ -180,7 +181,7 @@ pub fn run_rollback_if_eligible(
         return if store.write(&next).is_ok() {
             D::RetryBeforeRollback
         } else {
-            D::FailedSwap
+            D::FailedStateWrite
         };
     }
     let Some(backup) = app_parent.map(|p| p.join(MACOS_ROLLBACK_BACKUP_NAME)) else {
@@ -216,6 +217,9 @@ pub fn run_rollback_if_eligible(
         }
         if let Some(refused) = verify_old_bundle_and_db() {
             return refused;
+        }
+        if ops.is_exiting() {
+            return D::Exiting;
         }
         if ops.persist_skipped_version(&rec.to_version).is_err() {
             return D::FailedSkipPersist;
@@ -335,6 +339,7 @@ mod tests {
 
     struct FakeRollbackOps {
         exiting: bool,
+        exiting_after_recheck: bool,
         uncollected_launch: bool,
         stop_outcome: RollbackStopOutcome,
         bundle_check: Option<DatabaseRevisionCheck>,
@@ -349,6 +354,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 exiting: false,
+                exiting_after_recheck: false,
                 uncollected_launch: false,
                 stop_outcome: RollbackStopOutcome::Clear,
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
@@ -364,6 +370,8 @@ mod tests {
     impl RollbackOps for FakeRollbackOps {
         fn is_exiting(&self) -> bool {
             self.exiting
+                || (self.exiting_after_recheck
+                    && self.events.borrow().iter().filter(|e| e.starts_with("check:")).count() >= 2)
         }
 
         fn has_uncollected_launch(&self) -> bool {
@@ -764,6 +772,59 @@ mod tests {
         );
         assert!(ops.events.borrow().is_empty());
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
+
+        // Log-out / quit beginning during the second DB check (up to 60 s) aborts before skip/swap.
+        seed_pending(&store, 1);
+        let exiting_late = FakeRollbackOps {
+            exiting_after_recheck: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::LauncherExited),
+                Some(&app_parent),
+                &exiting_late,
+            ),
+            RollbackDecision::Exiting
+        );
+        assert_eq!(
+            *exiting_late.events.borrow(),
+            vec!["check:3.2.15", "stop:rt-old", "check:3.2.15"]
+        );
+        assert_eq!(
+            store.read().unwrap().unwrap().state,
+            UpdateRollbackState::PendingVerification
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_starts_write_failure_returns_failed_state_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = root.path().join("readonly");
+        fs::create_dir_all(&store_dir).unwrap();
+        let store = UpdateRollbackStore::new(store_dir.join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 0);
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let ops = FakeRollbackOps::default();
+        let decision = run_rollback_if_eligible(
+            &store,
+            "3.2.16",
+            BootstrapTrigger::Launch,
+            &failed_status(BootstrapNoticeCode::LauncherExited),
+            Some(root.path()),
+            &ops,
+        );
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(decision, RollbackDecision::FailedStateWrite);
+        assert!(ops.events.borrow().is_empty());
     }
 
     #[test]
