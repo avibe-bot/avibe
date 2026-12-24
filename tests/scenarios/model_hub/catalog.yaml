@@ -2396,6 +2396,24 @@ scenarios:
     kind: observation
     layer: unit
     test: ui/src/components/settings/models/SettingsModelsPage.render.test.tsx::MH-BALANCE-009
+  - id: MH-BALANCE-010
+    name: new-api and one-api report a key's own quota, its wallet only when told, and are read within their sign-in limit
+    status: covered
+    kind: observation
+    layer: unit
+    test:
+      - tests/test_model_hub_balance.py::test_new_api_reports_the_keys_quota_and_its_wallet_only_when_told
+      - tests/test_model_hub_balance.py::test_one_api_reports_a_cap_in_the_currency_it_shows
+      - tests/test_model_hub_balance.py::test_new_api_is_read_no_oftener_than_its_sign_in_limit_allows
+  - id: MH-BALANCE-011
+    name: A plan that tells only shares is shown without amounts, and a key without a plan is told nothing rather than called bad
+    status: covered
+    kind: observation
+    layer: unit
+    test:
+      - tests/test_model_hub_balance.py::test_a_plan_tells_shares_of_its_windows_and_no_amounts
+      - tests/test_model_hub_balance.py::test_a_key_without_a_plan_is_told_nothing_not_called_bad
+      - tests/test_model_hub_balance.py::test_a_plan_without_amounts_is_kept_reported_and_known_as_spent
   - id: MH-PRICE-001
     name: A models.dev price fills a missing cache price from input and a one-hour cache write from twice input
     status: covered
