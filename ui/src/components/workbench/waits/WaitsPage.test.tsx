@@ -482,9 +482,11 @@ describe('WaitsPage', () => {
       await Promise.resolve();
     });
     vi.useRealTimers();
-    expect(await screen.findByText('第二页 C')).toBeTruthy();
-    expect(screen.queryByText('新文案 B')).toBeNull();
-    expect(screen.queryByRole('button', { name: '加载更多' })).toBeNull();
+    await waitFor(() => {
+      expect(screen.queryByText('新文案 B')).toBeNull();
+      expect(screen.queryByRole('button', { name: '加载更多' })).toBeNull();
+    });
+    expect(screen.getByText('第二页 C')).toBeTruthy();
 
     // 4. Switching tabs discards a late answer for the previous tab and keeps old rows labeled with their own group until the new tab answers.
     let resolvePaused!: (v: HarnessWaitsResult) => void;

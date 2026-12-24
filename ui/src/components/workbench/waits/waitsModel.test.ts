@@ -31,7 +31,10 @@ void i18nEn.use(initReactI18next).init({
   interpolation: { escapeValue: false },
 });
 
-const NOW = Date.parse('2026-12-24T14:20:00+08:00');
+const localIso = (year: number, month: number, day: number, hour: number, minute: number) =>
+  new Date(year, month - 1, day, hour, minute, 0, 0).toISOString();
+
+const NOW = new Date(2026, 11, 24, 14, 20, 0, 0).getTime();
 const tZh = i18nZh.t.bind(i18nZh);
 const tEn = i18nEn.t.bind(i18nEn);
 
@@ -191,7 +194,7 @@ function makeWatch(overrides: Partial<HarnessWatch> = {}): HarnessWatch {
 describe('waitsModel list row formatting', () => {
   it('formats a waiting task with next run time, natural zh date, command mark, and partner owner', () => {
     const vm = formatWaitRow(
-      makeRow({ is_command: true, next_run_at: '2026-12-27T18:30:00+08:00' }),
+      makeRow({ is_command: true, next_run_at: localIso(2026, 12, 27, 18, 30) }),
       {
         group: 'waiting',
         botsByHandle: BOTS_BY_HANDLE,
@@ -224,7 +227,7 @@ describe('waitsModel list row formatting', () => {
       makeRow({
         kind: 'watch',
         next_run_at: null,
-        waiting_since: '2026-12-24T13:20:00+08:00',
+        waiting_since: localIso(2026, 12, 24, 13, 20),
         runtime: { running: true },
       }),
       { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
@@ -235,7 +238,7 @@ describe('waitsModel list row formatting', () => {
       makeRow({
         kind: 'watch',
         next_run_at: null,
-        waiting_since: '2026-12-24T14:00:00+08:00',
+        waiting_since: localIso(2026, 12, 24, 14, 0),
         runtime: { running: true },
       }),
       { group: 'waiting', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
@@ -315,7 +318,7 @@ describe('waitsModel list row formatting', () => {
       makeRow({
         lifecycle_state: 'finished',
         lifecycle_detail: 'error',
-        finished_at: '2026-12-24T12:00:00+08:00',
+        finished_at: localIso(2026, 12, 24, 12, 0),
       }),
       { group: 'finished', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
     );
@@ -325,7 +328,7 @@ describe('waitsModel list row formatting', () => {
       makeRow({
         lifecycle_state: 'finished',
         lifecycle_detail: 'missed',
-        finished_at: '2026-12-24T12:00:00+08:00',
+        finished_at: localIso(2026, 12, 24, 12, 0),
       }),
       { group: 'finished', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
     );
@@ -335,7 +338,7 @@ describe('waitsModel list row formatting', () => {
       makeRow({
         lifecycle_state: 'finished',
         lifecycle_detail: null,
-        finished_at: '2026-12-24T12:00:00+08:00',
+        finished_at: localIso(2026, 12, 24, 12, 0),
       }),
       { group: 'finished', botsByHandle: BOTS_BY_HANDLE, mainDefaultName: 'Vibey', t: tZh, now: NOW },
     );
@@ -414,12 +417,25 @@ describe('waitsModel opened item formatting', () => {
     expect(runningWatch.pauseAction).toBeNull();
 
     const runningTask = formatOpenedWait(
-      makeTask({ wait_group: 'waiting', lifecycle_state: 'running' }),
+      makeTask({ wait_group: 'waiting', lifecycle_state: 'running', enabled: true }),
       'task',
       [],
       { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
     );
     expect(runningTask.whenLines.join(' ')).toContain('运行中');
+    expect(runningTask.pauseAction).toBe('pause');
+    expect(runningTask.canRunNow).toBe(true);
+
+    // Paused while current run is still executing: stays 「运行中」, offers 「继续」, hides 「现在跑一次」.
+    const pausedWhileRunningTask = formatOpenedWait(
+      makeTask({ wait_group: 'waiting', lifecycle_state: 'running', enabled: false }),
+      'task',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(pausedWhileRunningTask.whenLines.join(' ')).toContain('运行中');
+    expect(pausedWhileRunningTask.pauseAction).toBe('resume');
+    expect(pausedWhileRunningTask.canRunNow).toBe(false);
   });
 
   it('hides run-now on paused tasks and watches, but allows run-now on waiting and finished one-time tasks', () => {

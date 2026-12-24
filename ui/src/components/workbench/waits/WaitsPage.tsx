@@ -106,6 +106,8 @@ type ListSnapshot = {
   waits: HarnessWaitRow[];
   loadedPages: number;
   hasMore: boolean;
+  /** Value of `appendSeqRef` when this snapshot's fetch started (distinguishes legitimate shrinkage from stale refresh vs append). */
+  appendSeq: number;
 };
 
 type OpenedDetailState = {
@@ -197,6 +199,7 @@ function WaitsPageContent() {
   const prevSelectionKeyRef = useRef<string | null>(selectionKey);
 
   const listSeqRef = useRef(0);
+  const appendSeqRef = useRef(0);
   const inFlightRefreshCountRef = useRef(0);
   const listPendingBackgroundRef = useRef(false);
   const lastEventRefreshAtRef = useRef(0);
@@ -314,15 +317,15 @@ function WaitsPageContent() {
     if (!pending) return;
     deferredRowsRef.current = null;
     if (pending.scopeKey !== scopeKeyRef.current) return;
-    const current = listDataRef.current;
-    // Never replace a list that has since appended more pages with an older, shorter snapshot.
-    if (current && current.scopeKey === pending.scopeKey && pending.loadedPages < current.loadedPages) {
+    // Discard only if a page append actually happened after this refresh started;
+    // legitimate page shrinkage (deleted/finished/paused rows) is applied normally.
+    if (pending.appendSeq !== appendSeqRef.current) {
       return;
     }
     loadedPagesRef.current = pending.loadedPages;
     setListData(pending);
     setListError(null);
-  }, [isRowsHeld, listDataRef, scopeKeyRef]);
+  }, [isRowsHeld, scopeKeyRef]);
 
   const scheduleClickSafeFlush = useCallback(() => {
     if (clickReleaseTimerRef.current !== null) {
@@ -436,6 +439,7 @@ function WaitsPageContent() {
       }
 
       const pagesToRead = resetPages ? 1 : Math.max(1, loadedPagesRef.current);
+      const reqAppendSeq = appendSeqRef.current;
       const seq = listSeqRef.current + 1;
       listSeqRef.current = seq;
       inFlightRefreshCountRef.current += 1;
@@ -489,6 +493,7 @@ function WaitsPageContent() {
               waits: combinedRows,
               loadedPages: effectivePages,
               hasMore: nextHasMore,
+              appendSeq: reqAppendSeq,
             };
 
             setFirstAttemptSettled(true);
@@ -567,6 +572,8 @@ function WaitsPageContent() {
             if (scopeKeyRef.current !== reqScope) return;
             // Invalidate any earlier in-flight or deferred refresh covering fewer pages
             // so it cannot overwrite the newly appended page and shrink loadedPagesRef.
+            appendSeqRef.current += 1;
+            const nextAppendSeq = appendSeqRef.current;
             listSeqRef.current += 1;
             deferredRowsRef.current = null;
             setCounts(normalizeCounts(result.counts));
@@ -583,6 +590,7 @@ function WaitsPageContent() {
                 waits: merged,
                 loadedPages: nextPage,
                 hasMore: nextHasMore,
+                appendSeq: nextAppendSeq,
               };
             });
           },
@@ -933,6 +941,7 @@ function WaitsPageContent() {
     if (openedKind === 'watch' && openedItem.lifecycle_state === 'running') return;
     const isPaused =
       currentGroup === 'paused' ||
+      (openedKind === 'task' && openedItem.enabled === false) ||
       (currentGroup === 'problem' && openedItem.enabled === false);
     const nextEnabled = isPaused;
     const target: WaitKey = { kind: openedKind, id: openedItem.id };
