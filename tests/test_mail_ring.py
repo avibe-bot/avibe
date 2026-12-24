@@ -16,7 +16,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from config.v2_config import V2Config
-from core import internal_server, mail_relay
+from core import inbox_events, internal_server, mail_relay
 from tests.test_internal_server import _build_controller_double
 from tests.test_mail_exchange import Homes
 from vibe import connection_settings, internal_client, mail_ring, ui_server
@@ -139,6 +139,9 @@ async def test_entry_to_controller_without_body_or_application_pool(paired, monk
         assert request.headers["authorization"] == "Bearer test-token"
         controller = _build_controller_double()
         controller.mail_exchange = Mock(spec=["wake"])
+        # create_app marks its process for controller-only event delivery.
+        # Restore the incoming role when this in-process controller goes away.
+        monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", False)
         app = internal_server.create_app(controller, instance_id="test", bearer_token="test-token")
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
             assert (await client.post(request.url.path)).status_code == 401
