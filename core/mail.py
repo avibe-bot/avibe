@@ -521,9 +521,8 @@ class MailStore:
                 c = mail_outbox.c
                 # Keep the receipt for 14 relay days plus seven for a failure note.
                 now = _now()
-                recent = (c.accepted_at > (now - timedelta(days=21)).isoformat()) & (
-                    (c.state == "accepted") | (c.reason == "not_confirmed"))
-                # A lost response can leave an equally live failure-note window.
+                recent = (c.state == "accepted") & (c.accepted_at > (now - timedelta(days=21)).isoformat())
+                # A lost response or a local expiry may still have news due.
                 deadlines = mail_open_limits.c
                 uncertain = select(deadlines.entry_id).where(
                     deadlines.backend_origin == c.backend_origin, deadlines.local_instance_id == c.local_instance_id,

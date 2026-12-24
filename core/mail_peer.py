@@ -621,7 +621,7 @@ class PeerMailStore:
                 if until > now:
                     conn.execute(insert(limits).values(**scope, kind="note", entry_id=row.letter_id,
                                  expires_at=until.isoformat()).on_conflict_do_nothing())
-            mail.outbox_end(conn, c.letter_id.in_([r.letter_id for r in rows]), "not_confirmed")
+            mail.outbox_end(conn, c.letter_id.in_([r.letter_id for r in rows]), "expired")
 
     def confirm(self, letter_id: str, receipt: str) -> None:
         """Only the exact return value of a departed letter can settle it positively."""

@@ -528,6 +528,22 @@ def test_a3_malformed_inner_fields_are_not_ambiguous_leases(homes):
     assert homes.pipes.calls["open"] == server.calls["refuse"] == 1 and not server.calls["ack"]
 
 
+def test_both_news_batches_can_be_returned_and_collected_together(homes):
+    homes.start()
+    server = homes.relay
+    relay = Relay(("https://backend.test", "One", server.devices["One"]), lambda: None)
+    for _ in range(64):
+        key = uid()
+        server.notes[key] = "One", dict(id=key, letter_id=uid(), reason="key_replaced")
+        key = uid()
+        item = dict(id=key, letter_id=uid(), receipt=custody.encode_field(bytes(32)))
+        server.receipts[key] = "One", item, server.now + timedelta(days=21)
+    news = relay.notes([])
+    assert len(news) == 128 and {n.id for n in news} == server.notes.keys() | server.receipts.keys()
+    assert not relay.notes([n.id for n in news])
+    assert not server.receipts and not server.notes
+
+
 def test_reject_crossed_and_unbounded_answers(homes):
     homes.start()
     server = homes.relay
@@ -1479,7 +1495,8 @@ def test_late_receipt_clears_uncertainty_and_failure_notice_after_outage(homes, 
     server.advance(31)
     server.losses["get"] = "before"
     assert homes.tick("One") == State.RETRY
-    assert homes.outcome("One", sent.letter_id) == Outcome.NOT_CONFIRMED
+    expected = Outcome.NOT_CONFIRMED if lost_send else Outcome.EXPIRED
+    assert homes.outcome("One", sent.letter_id) == expected
     store = homes.store("One").store
     with store.engine.connect() as conn:
         assert mail_failures.count(conn, "alice") == 1
@@ -1509,7 +1526,7 @@ def test_receipt_must_fit_one_letter_and_cannot_be_replayed_for_another(homes):
         assert not mail_failures.count(conn, "alice")
     relay.advance(14 * 86400)
     homes.tick("One", restart=True)
-    assert homes.outcome("One", first.letter_id) == Outcome.NOT_CONFIRMED
+    assert homes.outcome("One", first.letter_id) == Outcome.EXPIRED
     assert homes.outcome("One", second.letter_id) == Outcome.TAKEN
 
 
