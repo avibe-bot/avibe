@@ -32,9 +32,12 @@ def clear(conn: Connection, sid: str) -> None:
 # One live Turn per Session. Seek from the cut, not through the Session's
 # completed history. A completion being labelled cannot retire its own label.
 _COMPLETED_SINCE = """
-    SELECT 1 FROM session_turns INDEXED BY ix_session_turns_session_created
-    WHERE session_id=:sid AND created_at>=:cut AND terminal_at>:cut
-    AND terminal_outcome='completed' AND id<>:current LIMIT 1
+    SELECT EXISTS (
+        SELECT 1 FROM session_turns AS later NOT INDEXED
+        WHERE later.session_id=:sid AND later.rowid > cut.rowid
+        AND later.terminal_outcome='completed' AND later.id<>:current
+    ) FROM messages AS m JOIN session_turns AS cut ON cut.id=json_extract(m.metadata_json, '$.turn_id')
+    WHERE m.id=:anchor AND m.session_id=:sid AND cut.session_id=:sid LIMIT 1
 """
 
 
@@ -44,8 +47,8 @@ def _read(conn: Connection, sid: str, *, current: str = "") -> Row:
         return {}
     receipt = json.loads(raw)
     if not receipt.get("cut") or conn.scalar(text(_COMPLETED_SINCE), {
-        "sid": sid, "cut": receipt["cut"], "current": current,
-    }):
+        "sid": sid, "anchor": receipt["anchor"], "current": current,
+    }) != 0:
         return {}
     # A damaged or dangling pointer is never permission to suppress a failure.
     for mid in {receipt["first"], receipt["anchor"]}:
@@ -567,7 +570,7 @@ def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str
         if native_id and changed.rowcount and not due.get("moved"):
             turn = store.get_turn(conn, tid)
             stamp = turn["terminal_at"] or turn["created_at"]
-            if not conn.scalar(text(_COMPLETED_SINCE), {"sid": sid, "cut": stamp, "current": tid}):
+            if conn.scalar(text(_COMPLETED_SINCE), {"sid": sid, "anchor": mid, "current": tid}) == 0:
                 _save(conn, sid, {"first": mid, "anchor": mid, "cut": stamp, "push": "told",
                                   "room": effect["room"], "owner": due.get("owner")})
 

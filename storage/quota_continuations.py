@@ -9,13 +9,13 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import format_harness_time
 from core.input_admission import HarnessFact, InputEnvelope, InputProvenance, InputSender, decide_admission, reserve_input
 from storage import message_deliveries as store
-from storage.models import agent_events, message_deliveries, session_turns
+from storage.models import agent_events, message_deliveries
 
 KIND = "quota_continuation"
 Row = dict[str, Any]
@@ -293,15 +293,13 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
         return None
     # A definitive no-write (including a lost trial before its native fence)
     # never took the Session forward. Any other intervening ending did.
-    c = session_turns.c
-    later = select(c.id).where(
-        c.session_id == owner["session_id"], c.created_at >= turn["created_at"], c.id != turn["id"],
-        c.terminal_outcome.is_distinct_from("not_written"),
-    )
-    if for_notice:
-        # An in-flight Turn (including the claimed trial) isn't a later ending.
-        later = later.where(c.state == "terminal")
-    return None if conn.scalar(later.limit(1)) else (turn, cut)
+    # Seek from the cut in insertion order. The Session index walks old Turns,
+    # and a clock step can put an earlier Turn on the wrong side of the cut.
+    later = conn.scalar(text("""SELECT 1 FROM session_turns AS cut CROSS JOIN session_turns AS later NOT INDEXED
+        WHERE cut.id=:tid AND later.rowid > cut.rowid AND later.session_id=:sid
+        AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.state='terminal') LIMIT 1
+    """), {"tid": turn["id"], "sid": owner["session_id"], "claim": not for_notice})
+    return None if later else (turn, cut)
 
 
 def current_cut(conn: Connection, owner: Row) -> Row | None:

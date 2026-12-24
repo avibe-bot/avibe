@@ -11,7 +11,7 @@ from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest
 from storage import message_deliveries as store, messages_service, quota_episode
 from storage.agent_transcript import SQLiteTranscriptStore
-from storage.models import messages
+from storage.models import messages, session_turns
 from tests.test_agent_transcript import _assistant
 from tests.test_quota_episode import _accept, _fail, _manager, episode  # noqa: F401
 from tests.test_session_delivery_fsm import _context
@@ -36,8 +36,10 @@ def test_spent_receipt_and_compaction_are_bounded_seeks(episode):
     engine, _ = episode
     with engine.connect() as conn:
         completed = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + quota_episode._COMPLETED_SINCE,
-                                         {"sid": "ses_main", "cut": store.turn_now_iso(), "current": ""})
-        assert any("ix_session_turns_session_created (session_id=? AND created_at>?)" in row[-1] for row in completed)
+                                         {"sid": "ses_main", "anchor": "notice", "current": ""})
+        plans = [row[-1] for row in completed]
+        for seek in ("SEARCH later USING INTEGER PRIMARY KEY (rowid>?)", "SEARCH m USING", "SEARCH cut USING"):
+            assert any(seek in plan for plan in plans), plans
         edges = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + _QUOTA_EDGES, {"member": "ses_main", "bound": None})
         assert any("ix_agent_events_turn_sequence_id (turn_id=?)" in row[-1] for row in edges)
 
@@ -79,6 +81,11 @@ async def test_alert_debt_and_rearm_survive_reopen(episode, monkeypatch, sid, fa
             patch.setattr(quota_episode, "clear", broken)
             assert gate._terminalize_durable_turn(tid, "completed", settled_by="result", evidence_kind="terminal_result")["changed"]
             broken.assert_called_once()
+        # The later completion must still rearm the alert if the clock stepped back.
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == tid).values(
+                created_at="2001-01-01T00:00:00.000000Z", terminal_at="2001-01-01T00:00:01.000000Z"))
+            assert not quota_episode._read(conn, sid)
         asks.clear()
     old = set(_notices(engine, sid))
     context, _ = await _accept(gate, sid, "new work")

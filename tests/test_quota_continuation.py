@@ -854,6 +854,49 @@ def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
         assert "written nothing." in row["dispatch_text"]
 
 
+@pytest.mark.parametrize('case', ['plain', 'earlier_clock_ahead', 'later', 'later_clock_behind'])
+def test_cut_order_is_shared_by_notice_and_admission(managers, case):
+    gate, _, engine, _, _ = managers
+    if case == 'earlier_clock_ahead':
+        earlier, _ = asyncio.run(_activate(gate))
+        gate._terminalize_durable_turn(earlier, 'completed', settled_by='result', evidence_kind='terminal_result')
+        with engine.begin() as conn:
+            conn.execute(session_turns.update().where(session_turns.c.id == earlier).values(
+                created_at='2099-01-01T00:00:00.000000Z'))
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)
+        if case.startswith('later'):
+            _, later, _ = seed_failed_notice(conn, session_id=SID)
+            stamp = '2001' if case == 'later_clock_behind' else '2099'
+            conn.execute(session_turns.update().where(session_turns.c.id == later['id']).values(
+                created_at=f'{stamp}-01-01T00:00:00.000000Z'))
+        expected = not case.startswith('later')
+        assert bool(quota.current_ending(conn, wait, for_notice=True)) is expected
+        assert bool(quota.current_cut(conn, wait)) is expected
+
+
+async def test_clock_step_during_previous_turn_does_not_retire_due_wait(managers):
+    gate, _, engine, _, starts = managers
+    prior, _ = await _activate(gate)
+    gate._terminalize_durable_turn(prior, 'completed', settled_by='result', evidence_kind='terminal_result')
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == prior).values(
+            created_at='2099-01-01T00:00:00.000000Z'))
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    starts.clear()
+    seen = _observe(gate)
+    trial = _claim(gate, seen)
+    with engine.connect() as conn:
+        owner = store.get_delivery(conn, seen.delivery_id)
+        assert 'quota_ending_superseded' not in owner['delivery_history_json']
+        assert trial and owner['turn_id'] == trial and owner['state'] == 'claimed'
+    gate._outage_binding_matches = AsyncMock(return_value=True)
+    gate.controller.model_hub_service = Mock(route_eligible_for_held_trial=AsyncMock(return_value=True))
+    await gate._start_persisted_turn(trial, read_owner_off_loop=True)
+    assert [tid for tid, _ in starts] == [trial]
+
+
 def test_scoped_read_plans_and_remote_authority_loss(managers):
     gate, _, engine, _, _ = managers
     plans = []
@@ -861,7 +904,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
     @event.listens_for(engine, "before_cursor_execute")
     def capture(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("SELECT") and any(term in statement for term in (
-            "WHERE message_deliveries.dedupe_key =", "WHERE agent_events.turn_id =", "session_turns.created_at >=",
+            "WHERE message_deliveries.dedupe_key =", "WHERE agent_events.turn_id =", "later.rowid > cut.rowid",
             "min(message_deliveries.submitted_at)",
         )):
             plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + statement, parameters))
@@ -884,7 +927,7 @@ def test_scoped_read_plans_and_remote_authority_loss(managers):
         retired = store.get_delivery(conn, seen.delivery_id)
         assert retired["state"] == "retired" and "quota_ending_superseded" not in retired["delivery_history_json"]
     assert all("SEARCH" in plan for plan in plans), plans
-    for key in ("dedupe_key=?", "turn_id=?", "session_id=? AND created_at>", "session_id=? AND state=?"):
+    for key in ("dedupe_key=?", "turn_id=?", "SEARCH later USING INTEGER PRIMARY KEY (rowid>?)", "session_id=? AND state=?"):
         assert any(key in plan for plan in plans), plans
 
 
