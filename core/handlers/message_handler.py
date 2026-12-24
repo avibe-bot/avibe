@@ -1146,10 +1146,30 @@ class MessageHandler(BaseHandler):
         client = clients.get(platform) if isinstance(clients, dict) else self._get_im_client(context)
         return sender, await self._channel_names.lookup(client, context)
 
+    async def _send_removed_bot_notice(self, context: MessageContext, name: str) -> None:
+        from dataclasses import replace
+
+        platform = resolve_context_platform(context)
+        lookup_platform = "lark" if platform == "feishu" else platform
+        clients = getattr(self.controller, "im_clients", None)
+        client = clients.get(lookup_platform) if isinstance(clients, dict) else self._get_im_client(context)
+        if client is None:
+            logger.warning("Skipping removed-Bot notice: no IM client for %s", lookup_platform or "unknown")
+            return
+        target = replace(context, thread_id=None) if lookup_platform == "telegram" and context.thread_id == "1" else context
+        try:
+            formatter = getattr(client, "formatter", self.formatter)
+            escape = getattr(formatter, "escape_special_chars", None)
+            escaped_name = escape(name) if callable(escape) else name
+            text = self._t("message.removedBotNotice", name=escaped_name)
+            await client.send_message(target, text, parse_mode="markdown")
+        except Exception:
+            logger.warning("Failed to send removed-Bot notice to %s", lookup_platform or "unknown", exc_info=True)
+
     async def _deliver_bot_input(self, context: MessageContext, handle: str, message: str) -> None:
         from core.bots import bot_directory
         from core.runtime_work import land_step
-        from .im_delivery import deliver_bot_input, reserve_bot_input
+        from .im_delivery import RemovedBotNotice, deliver_bot_input, reserve_bot_input
 
         manager = self.controller.session_turns
         sender, channel = await self._input_names(context)
@@ -1166,7 +1186,7 @@ class MessageHandler(BaseHandler):
                 reserve_bot_input, context, handle, message, sender, files, channel_name=channel,
             ))
             row = step.result()
-            if row and lease:
+            if isinstance(row, dict) and lease:
                 lease.adopt()
             if cancelled:
                 raise asyncio.CancelledError
@@ -1175,6 +1195,9 @@ class MessageHandler(BaseHandler):
         finally:
             if lease:
                 lease.release()
+        if isinstance(row, RemovedBotNotice):
+            await self._send_removed_bot_notice(context, row.name)
+            return
         # The transaction, not the subsequent Turn, owns this input now.
         context.resolve_inbound(received=True)
         result = await deliver_bot_input(manager, row, has_attachments=bool(files))

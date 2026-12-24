@@ -42,6 +42,7 @@ from config.json_time import (
 )
 from config.platform_registry import PLATFORM_REGISTRY
 from storage.agent_session_rows import (
+    require_runnable_session,
     INBOX_SESSION_VISIBILITIES,
     reserve_write_lock,
     session_openable_in_chat,
@@ -4666,6 +4667,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if session_key is not None:
             values["legacy_session_key"] = session_key
         if session_id is not None:
+            require_runnable_session(session_id)
             values["session_id"] = session_id
         if result_text is not None:
             values["result_text"] = result_text
@@ -5904,6 +5906,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             if session_key is not None:
                 identity["legacy_session_key"] = session_key
             if session_id is not None:
+                require_runnable_session(session_id)
                 identity["session_id"] = session_id
             if identity:
                 conn.execute(
