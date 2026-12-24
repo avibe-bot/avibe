@@ -2,6 +2,7 @@ import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '.
 import { rememberAddressReceipt, setAddressStreamProbe } from '../addressRetired';
 import { apiFetch, recoverRemoteAuthFromSessionProbe } from '../apiFetch';
 import { isAuthorizationSensitiveReadPath } from '../authorizationCache';
+import { announceExperimentsChanged } from '../experimentsChanged';
 import {
   refreshBrowserRestartHintFromVersion,
   shouldReprobeDeviceChannelOnStreamReconnect,
@@ -85,6 +86,11 @@ export function createWorkbenchEventsController(
   let eventStreamReconnectReason: NativeStreamReconnectReason | null = null;
   let eventReconnectLoop: WorkbenchEventReconnectLoop | null = null;
   let remoteReader: string | null = null;
+  type RememberedExperiments = { topic_list: boolean; revise_latest: boolean };
+  let rememberedExperiments: RememberedExperiments | null = null;
+  let announcedExperiments: RememberedExperiments | null = null;
+  let experimentsReadSeq = 0;
+  let lastAuthoritativeExperimentsSeq = 0;
   const wakeBurstState: { announcedAt: number; timer: number | null } = {
     announcedAt: -Infinity,
     timer: null,
@@ -137,14 +143,62 @@ export function createWorkbenchEventsController(
     recordAccessDigest(reader, digest);
   };
 
+  const sessionExperiments = (session: SessionInfo): RememberedExperiments | null => {
+    if (!session.remote || (session.authenticated && session.authorization_state === 'current')) {
+      return {
+        topic_list: session.topic_list === true,
+        revise_latest: session.revise_latest === true,
+      };
+    }
+    return null;
+  };
+
+  const sameExperiments = (
+    a: RememberedExperiments | null,
+    b: RememberedExperiments | null,
+  ): boolean => (
+    a !== null && b !== null && a.topic_list === b.topic_list && a.revise_latest === b.revise_latest
+  );
+
   const readAuthSession = async ({ quiet = false }: { quiet?: boolean } = {}): Promise<SessionInfo> => {
-    const payload: unknown = quiet
-      ? await apiFetch('/api/session').then((res) => {
-        if (!res.ok) throw new Error(`Request failed: /api/session (${res.status})`);
-        return res.json();
-      })
-      : await transport.getJson('/api/session');
+    const seq = ++experimentsReadSeq;
+    let payload: unknown;
+    try {
+      payload = quiet
+        ? await apiFetch('/api/session').then((res) => {
+          if (!res.ok) throw new Error(`Request failed: /api/session (${res.status})`);
+          return res.json();
+        })
+        : await transport.getJson('/api/session');
+    } catch (error) {
+      if (!quiet && seq >= lastAuthoritativeExperimentsSeq) announcedExperiments = null;
+      throw error;
+    }
     const session = normalizeSessionInfo(payload);
+    const experiments = sessionExperiments(session);
+    if (!quiet) {
+      if (seq >= lastAuthoritativeExperimentsSeq) {
+        lastAuthoritativeExperimentsSeq = seq;
+        if (experiments) {
+          rememberedExperiments = experiments;
+          announcedExperiments = null;
+        } else if (session.remote && (!session.authenticated || session.authorization_state === 'revoked')) {
+          rememberedExperiments = null;
+          announcedExperiments = null;
+        } else {
+          announcedExperiments = null;
+        }
+      }
+    } else if (
+      seq === experimentsReadSeq
+      && experiments
+      && rememberedExperiments
+      && !sameExperiments(experiments, rememberedExperiments)
+      && !sameExperiments(experiments, announcedExperiments)
+    ) {
+      announcedExperiments = experiments;
+      announceExperimentsChanged();
+    }
     if (session.remote && session.authenticated && session.authorization_state === 'revoked') {
       void forgetLocalSnapshots();
     }
@@ -160,7 +214,7 @@ export function createWorkbenchEventsController(
     if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
-    if (remoteReader) void readAuthSession({ quiet: true }).catch(() => undefined);
+    if (remoteReader || rememberedExperiments) void readAuthSession({ quiet: true }).catch(() => undefined);
     void refreshVoiceConsent();
     if (shouldReprobeDeviceChannelOnStreamReconnect()) {
       void import('../deviceLink')

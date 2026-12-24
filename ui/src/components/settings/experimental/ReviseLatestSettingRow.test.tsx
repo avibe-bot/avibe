@@ -358,4 +358,43 @@ describe('Settings › Experimental › Rewrite the last message unclear saves a
     expect(screen.getByTestId('revise-flag').textContent).toBe('on');
     expect(mounts).toBe(1);
   });
+
+  it('aborts an in-flight event-triggered GET when the user toggles so a stale read cannot overwrite the PUT result', async () => {
+    const server = createServer(false);
+    let resolveEventGet!: (response: Response) => void;
+    let eventGetSignal: AbortSignal | undefined;
+    let getCount = 0;
+    server.setOnGet((init) => {
+      getCount += 1;
+      if (getCount === 1) return answer({ enabled: false });
+      eventGetSignal = init?.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        resolveEventGet = resolve;
+      });
+    });
+    server.install();
+
+    await renderExperimental('en', 'owner');
+    const toggle = screen.getByRole('switch', { name: 'Rewrite the last message' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    // External experiments.changed starts a background GET that hangs.
+    act(() => {
+      announceExperimentsChanged();
+    });
+    await waitFor(() => expect(getCount).toBe(2));
+    expect(eventGetSignal?.aborted).toBe(false);
+
+    // User presses the toggle to ON before that event-triggered GET returns.
+    fireEvent.click(toggle);
+    expect(eventGetSignal?.aborted).toBe(true);
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+
+    // Even if the stale GET resolves afterward with the old `false`, the switch stays ON.
+    await act(async () => {
+      resolveEventGet(answer({ enabled: false }));
+    });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+  });
 });

@@ -192,6 +192,8 @@ function useExperimentalToggleSetting(
   const pendingMutations = useRef(0);
   const mutated = useRef(false);
   const notifyingSelfRef = useRef(false);
+  const eventReadControllerRef = useRef<AbortController | null>(null);
+  const eventReadEpochRef = useRef(0);
 
   const announce = useCallback(() => {
     notifyingSelfRef.current = true;
@@ -225,15 +227,22 @@ function useExperimentalToggleSetting(
 
   useEffect(() => {
     if (!owner || !syncWithExperiments) return;
-    let controller: AbortController | null = null;
     const onChanged = () => {
       if (!liveRef.current || notifyingSelfRef.current || pendingMutations.current > 0) return;
-      controller?.abort();
-      controller = new AbortController();
-      const current = controller;
-      void api.get(current.signal).then(
+      eventReadControllerRef.current?.abort();
+      const controller = new AbortController();
+      eventReadControllerRef.current = controller;
+      const epoch = ++eventReadEpochRef.current;
+      void api.get(controller.signal).then(
         (next) => {
-          if (!liveRef.current || current.signal.aborted || pendingMutations.current > 0) return;
+          if (
+            !liveRef.current
+            || controller.signal.aborted
+            || eventReadEpochRef.current !== epoch
+            || pendingMutations.current > 0
+          ) {
+            return;
+          }
           const changed = enabledRef.current !== next.enabled;
           enabledRef.current = next.enabled;
           setEnabledState(next.enabled);
@@ -244,13 +253,17 @@ function useExperimentalToggleSetting(
     };
     window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
     return () => {
-      controller?.abort();
+      eventReadControllerRef.current?.abort();
+      eventReadControllerRef.current = null;
       window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
     };
   }, [api, owner, syncWithExperiments]);
 
   const setEnabled = useCallback((nextEnabled: boolean): Promise<boolean> => {
     mutated.current = true;
+    eventReadEpochRef.current += 1;
+    eventReadControllerRef.current?.abort();
+    eventReadControllerRef.current = null;
     pendingMutations.current += 1;
     setSaving(true);
     const task = mutationChain.current.then(async () => {
