@@ -1688,9 +1688,10 @@ def test_idle_slices_advance_inside_a_session_and_preserve_context(slim_db, monk
         _insert_session(conn, "a", status="archived")
         for i in range(35):
             _insert_message(conn, f"m{i:02}", "a", context_seq=i + 1, content_json=body, content_text="original")
-        for sid in ("returned", "source"):
+        for sid in ("pointed", "returned", "source"):
             _insert_session(conn, sid, status="archived")
             _insert_message(conn, sid, sid, context_seq=1, content_json=body)
+        conn.exec_driver_sql("INSERT INTO restore_points VALUES ('p','pointed','v','manual','',?)", (_iso(_NOW),))
         conn.exec_driver_sql("INSERT INTO context_roots(session_id,source_id,version_id,event_id) "
                              "VALUES ('returned','source','v','e')")
 
@@ -1712,6 +1713,7 @@ def test_idle_slices_advance_inside_a_session_and_preserve_context(slim_db, monk
         now += timedelta(seconds=61)
     result = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=now)
     assert not result["truncated"] and result["modified_rows"] == 3
+    assert result["batches"] == 1  # No empty writer for points, roots or frozen sources.
     assert sqlite_slimming.run_scheduled_online_slim(
         engine, policy=policy, now=now + timedelta(hours=23)
     )["status"] == "throttled"
@@ -2364,6 +2366,121 @@ def test_scheduled_rechecks_session_between_scan_and_writer(slim_db, monkeypatch
         active.clear()
         retry = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW + timedelta(hours=25))
         assert retry["modified_rows"] == 1  # No permanent hole behind a watermark.
+
+
+@pytest.mark.parametrize("owner", ["open", "delivery", "recovery", "claude", "point", "root", "epoch"])
+def test_backfill_distinguishes_existing_turn_owners_from_durable_context(slim_db, owner):
+    """No append during the slice: exercise the under-lock owner queries themselves."""
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    old = _NOW - timedelta(days=40)
+    cache = _response_content_json(thinking_sig=None, cache=_cache_record(started_at=1700000000.0, context_seq=1))
+    catalog = json.dumps({"entries": [{"name": "demo", "description": "example" * 100}]})
+    with engine.begin() as conn:
+        _insert_session(conn, "s", last_active_at=old)
+        _insert_message(conn, "m", "s", context_seq=1, content_json=cache, created_at=old)
+        conn.execute(agent_events.insert().values(
+            id="ev", session_id="s", platform="avibe", event_type="skill.catalog_result", visibility="trace",
+            content_json=catalog, metadata_json="{}", created_at=_iso(old), updated_at=_iso(old),
+        ))
+        if owner in ("open", "claude", "recovery"):
+            _insert_message(conn, "input", "s", context_seq=2 if owner == "open" else None,
+                            msg_type="user", content_json="{}", created_at=old)
+            conn.execute(messages.update().where(messages.c.id == "input").values(author="user", source="user"))
+            _insert_active_turn(conn, "s", "input", old)
+            if owner != "open":
+                backend = "claude" if owner == "claude" else "vibey"
+                conn.execute(agent_sessions.update().where(agent_sessions.c.id == "s").values(agent_backend=backend))
+                conn.execute(session_turns.update().where(session_turns.c.id == "turn_live").values(
+                    state="terminal", terminal_outcome="completed", terminal_at=_iso(old), backend=backend,
+                ))
+        elif owner == "delivery":
+            conn.execute(message_deliveries.insert().values(
+                id="pending", session_id="s", state="queued", priority="p1", snapshot_sha256="0" * 64,
+                dispatch_sha256="0" * 64, submitted_at=_iso(old), updated_at=_iso(old),
+            ))
+        elif owner == "point":
+            conn.exec_driver_sql("INSERT INTO restore_points VALUES ('p','s','v','manual','',?)", (_iso(old),))
+        elif owner == "root":
+            conn.exec_driver_sql("INSERT INTO context_roots VALUES ('returned','v','event','s')")
+        else:
+            conn.exec_driver_sql("INSERT INTO context_message_epochs VALUES ('m','event')")
+        maximum = conn.exec_driver_sql("SELECT max(rowid) FROM messages").scalar_one()
+
+    first = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+    assert first["status"] == "ok" and not first["truncated"]
+    transient = owner in ("open", "delivery", "recovery")
+    with engine.connect() as conn:
+        cursor = sqlite_slimming._load_cursor(conn)
+        assert cursor["pass_b1_rowid"] == (0 if transient else maximum)
+        assert cursor["pass_b2_created"] == ("" if transient else _iso(_NOW - timedelta(days=7)))
+        message = conn.execute(select(messages.c.content_json).where(messages.c.id == "m")).scalar_one()
+        trace = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == "ev")).scalar_one()
+        assert (message == cache) == (owner != "claude")
+        # An epoch alone belongs to its Message, not an unrelated trace row.
+        assert (trace == catalog) == (owner not in ("claude", "epoch"))
+    if not transient:
+        again = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW + timedelta(hours=25))
+        assert again["batches"] == 0  # No daily rewind to durable context.
+
+
+def test_fork_admission_during_ancestor_rewrite_aborts_before_commit(slim_db):
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    raw = _response_content_json()
+    with engine.begin() as conn:
+        _insert_session(conn, "a", status="archived")
+        _insert_message(conn, "m", "a", context_seq=1, content_json=raw)
+        _insert_session(conn, "child", visibility="background", last_active_at=_NOW - timedelta(days=45),
+                        metadata={"fork_source_session_id": "a", "fork_source_context_seq": 1})
+    active = set()
+
+    def admit(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE messages SET"):
+            active.add("child")
+
+    event.listen(engine, "after_cursor_execute", admit)
+    try:
+        result = sqlite_slimming.run_scheduled_online_slim(
+            engine, policy=policy, now=_NOW, active_session_ids=lambda: active,
+        )
+    finally:
+        event.remove(engine, "after_cursor_execute", admit)
+    assert active == {"child"} and result["status"] == "busy"
+    with engine.connect() as conn:
+        assert conn.execute(select(messages.c.content_json)).scalar_one() == raw
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_DAILY_BUDGET_KEY) is None
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_CURSOR_KEY) is None
+
+
+def test_idle_page_downshifts_at_reservation_without_skipping_busy_tail(slim_db, monkeypatch):
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    raw = _response_content_json(thinking_sig="strip", redacted_sig="keep")
+    with engine.begin() as conn:
+        _insert_session(conn, "a", status="archived")
+        for i in range(16):
+            _insert_message(conn, f"m{i:02}", "a", context_seq=i + 1, content_json=raw)
+    active = set()
+    flush = sqlite_slimming._flush_thinking_batch
+
+    def start_other_session(engine, batch, state, **kwargs):
+        assert len(batch) == 16
+        active.add("other")
+        return flush(engine, batch, state, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite_slimming, "_flush_thinking_batch", start_other_session)
+        result = sqlite_slimming.run_scheduled_online_slim(
+            engine, policy=policy, now=_NOW, active_session_ids=lambda: active,
+        )
+    assert result["status"] == "ok" and result["truncated"] and result["modified_rows"] == 4
+    with engine.connect() as conn:
+        assert not sqlite_slimming._load_cursor(conn)["pass_a"]["msg_last_id"]
+        assert len(conn.execute(select(messages.c.id).where(messages.c.content_json == raw)).all()) == 12
+    resumed = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW + timedelta(seconds=61))
+    assert resumed["modified_rows"] == 12 and not resumed["truncated"]
+    assert resumed["last_run"]["modified_rows"] == 16
 
 
 @pytest.mark.parametrize("busy", ["desktop", "durable", "local"])

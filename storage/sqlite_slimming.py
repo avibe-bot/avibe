@@ -61,6 +61,7 @@ from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import valid_record
 from storage import compatibility, session_cache, vault_snapshots
 from storage.agent_session_rows import reserve_write_lock
+from storage.context_versions import _PENDING_INPUT as _PENDING_VIBEY_INPUT
 from storage.db import _is_sqlite_busy
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.message_search_index import _capped_busy_timeout
@@ -74,7 +75,6 @@ from storage.models import (
 )
 from storage.redundant_background_indexes import LEGACY_BACKGROUND_INDEXES
 from storage.skill_catalogs import CatalogReferenceError
-from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
 logger = logging.getLogger(__name__)
 
@@ -1910,6 +1910,7 @@ class _RunState:
     daily_used: int = 0
     day: str = ""
     changed_sessions: set[str] = field(default_factory=set)
+    epoch_sessions: set[str] = field(default_factory=set)
     scanned_payloads: dict[str, str] = field(default_factory=dict)
     exhausted: bool = False
     partial_batch: bool = False
@@ -2032,17 +2033,33 @@ class _RunState:
                     "SELECT m.session_id FROM context_message_epochs e CROSS JOIN messages m ON m.id=e.message_id "
                     "WHERE e.rowid>?", (lo,),
                 )
-                self.changed_sessions.update(rows.scalars())
+                self.epoch_sessions.update(rows.scalars())
             else:
                 rows = conn.exec_driver_sql(f"SELECT session_id FROM {table} WHERE rowid>?", (lo,))
                 self.changed_sessions.update(sid for sid in rows.scalars() if sid)
 
+    def has_restore_context(self, conn: Connection, sid: str) -> bool:
+        # context_versions is content-addressed; points and roots are its
+        # only Session owners. A frozen fork also protects its source.
+        return bool(
+            ("restore_points" in self.tables and conn.exec_driver_sql(
+                "SELECT 1 FROM restore_points WHERE session_id=? LIMIT 1", (sid,),
+            ).first())
+            or ("context_roots" in self.tables and conn.exec_driver_sql(
+                "SELECT 1 FROM context_roots WHERE session_id=? OR source_id=? LIMIT 1", (sid, sid),
+            ).first())
+        )
+
     def protected_sessions(
         self, conn: Connection, rows: Collection[Any], *, message_ids: Collection[str] = (),
-    ) -> set[str]:
-        """Shared A/B1/B2 guard, called only after reserve_write_lock."""
+    ) -> tuple[set[str], bool]:
+        """Return (vetoed Sessions, any transient veto) under the write reservation.
+
+        A durable context owner wins even if also busy: retrying that range
+        every sweep would pin the backfill behind the first restore point.
+        """
         if not self.scheduled:
-            return set()
+            return set(), False
         self.observe_appends(conn)
         sids = {row.session_id for row in rows if row.session_id}
         # A foreground write can also replace a candidate in place. Veto
@@ -2051,42 +2068,37 @@ class _RunState:
             row.session_id for row in rows if row.content_json != self.scanned_payloads.get(row.id)
         )
         self.scanned_payloads.clear()
-        protected = sids.intersection(self.changed_sessions)
-        protected.update(sids.intersection(self.active_session_ids()))
-        protected.update(_open_turn_session_ids(conn, self.tables, session_ids=sids, indexes=self.indexes))
+        durable = sids.intersection(self.epoch_sessions)
+        durable.update(sid for sid in sids if self.has_restore_context(conn, sid))
         if message_ids and "context_message_epochs" in self.tables:
             epochs = conn.exec_driver_sql(
                 "SELECT m.session_id FROM context_message_epochs e JOIN messages m ON m.id=e.message_id "
                 "WHERE e.message_id IN (" + ",".join("?" * len(message_ids)) + ")", tuple(message_ids),
             )
-            protected.update(epochs.scalars())
-        for sid in sids - protected:
+            durable.update(epochs.scalars())
+        candidates = sids - durable
+        transient = candidates.intersection(self.changed_sessions)
+        transient.update(candidates.intersection(self.active_session_ids()))
+        transient.update(_open_turn_session_ids(conn, self.tables, session_ids=candidates, indexes=self.indexes))
+        for sid in candidates - transient:
             if conn.exec_driver_sql("SELECT agent_status FROM agent_sessions WHERE id=?", (sid,)).scalar() in (
                 None, "running",
             ):
-                protected.add(sid)
-                continue
-            # context_versions is content-addressed; points and roots are its
-            # only Session owners. A frozen fork also protects its source.
-            if "restore_points" in self.tables and conn.exec_driver_sql(
-                "SELECT 1 FROM restore_points WHERE session_id=? LIMIT 1", (sid,),
-            ).first():
-                protected.add(sid)
-            elif "context_roots" in self.tables and conn.exec_driver_sql(
-                "SELECT 1 FROM context_roots WHERE session_id=? OR source_id=? LIMIT 1", (sid, sid),
-            ).first():
-                protected.add(sid)
-            elif "ix_messages_vibey_recovery_input" in self.indexes and conn.exec_driver_sql(
-                "SELECT 1 FROM messages INDEXED BY ix_messages_vibey_recovery_input WHERE session_id=? AND "
-                + VIBEY_RECOVERY_INPUT_PREDICATE + " LIMIT 1", (sid,),
-            ).first():
-                protected.add(sid)  # An accepted input can outlive its Turn.
+                transient.add(sid)
             elif "message_deliveries" in self.tables and conn.exec_driver_sql(
                 "SELECT 1 FROM message_deliveries WHERE session_id=? AND state IN ("
                 + ",".join("?" * len(_PENDING_DELIVERIES)) + ") LIMIT 1", (sid, *_PENDING_DELIVERIES),
             ).first():
-                protected.add(sid)
-        return protected
+                transient.add(sid)
+            elif (
+                "ix_messages_vibey_recovery_input" in self.indexes
+                and {"message_deliveries", "session_turns"} <= self.tables
+                and conn.scalar(_PENDING_VIBEY_INPUT, {"sid": sid})
+            ):
+                # Only an accepted Vibey input can outlive its Turn here.
+                # Native backends normally leave context_seq NULL forever.
+                transient.add(sid)
+        return durable | transient, bool(transient)
 
     def allow_rewrite(self, raw: str, modified: int, sid: str = "") -> bool:
         if not self.scheduled:
@@ -2323,10 +2335,10 @@ def _flush_thinking_batch(
                     messages.c.id.in_(ids)
                 )
             ).all()
-            open_sessions = (
-                state.protected_sessions(conn, rows, message_ids=ids) if state.scheduled
-                else _open_turn_session_ids(conn, tables, session_ids=batch_sids, indexes=indexes)
-            )
+            if state.scheduled:
+                open_sessions, _ = state.protected_sessions(conn, rows, message_ids=ids)
+            else:
+                open_sessions = _open_turn_session_ids(conn, tables, session_ids=batch_sids, indexes=indexes)
             running_sessions = set(open_sessions)
             still_whole_eligible: set[str] = set()
             sess_rows = conn.execute(
@@ -2468,6 +2480,10 @@ def _flush_thinking_batch(
                 )
                 modified += 1
                 saved_bytes += delta
+            if state.scheduled and modified:
+                # An admission on an inherited prefix can start after the fork
+                # check above. Recheck those owners at the same commit edge.
+                state.batch_sessions.update(watched_child_ids)
             state.checkpoint(conn, modified, saved_bytes)
             if not state.renew(conn):
                 ownership = False
@@ -2631,8 +2647,8 @@ def _flush_cache_baseline_batch(
                     messages.c.content_json,
                 ).where(messages.c.id.in_(ids))
             ).all()
-            protected = state.protected_sessions(conn, rows, message_ids=ids)
-            if protected:
+            protected, retry = state.protected_sessions(conn, rows, message_ids=ids)
+            if retry:
                 state.cursor.setdefault("retry_b1", state.cursor["pass_b1_rowid"])
             for row_id, session_id, created_at, content_json in rows:
                 state.check_idle()
@@ -2796,8 +2812,8 @@ def _flush_skill_catalog_batch(
                     agent_events.c.content_json,
                 ).where(agent_events.c.id.in_(ids))
             ).all()
-            protected = state.protected_sessions(conn, rows)
-            if protected:
+            protected, retry = state.protected_sessions(conn, rows)
+            if retry:
                 state.cursor.setdefault("retry_b2", [state.cursor["pass_b2_created"], state.cursor["pass_b2_id"]])
             for row_id, sid, event_type, visibility, created_at, content_json in rows:
                 state.check_idle()
@@ -3815,6 +3831,11 @@ def _run_pass_a_resumable(
                         has_compaction_index=has_compaction_index,
                         has_events_table=has_events_table,
                     )
+                    if rule is not None and state.has_restore_context(read_conn, sid):
+                        # Avoid even reading the protected payloads. Re-evaluate
+                        # if the last point disappears without touching updated_at.
+                        rule = None
+                        skipped_open = True
                     if skipped_open:
                         current_skipped_open.add(sid)
                     can_skip_clean = (

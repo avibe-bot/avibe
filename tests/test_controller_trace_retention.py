@@ -559,6 +559,21 @@ def test_slim_snapshot_uses_session_owners_not_attempt_turn_or_channel_keys() ->
     }
 
 
+@pytest.mark.parametrize("registry", ["_resetting_conversations", "_point_writers", "_conversation_reset_receipts"])
+def test_slim_protects_capture_and_reset_before_the_first_durable_write(registry):
+    controller = _idle_controller()
+    fence = getattr(controller.session_turns, registry)
+    if isinstance(fence, set):
+        fence.add("capture")
+    else:
+        fence["capture"] = object()
+    snapshot = controller._sqlite_slim_active_sessions()
+    assert not controller._sqlite_slim_idle()
+    fence.clear()
+    assert snapshot == {"capture"}
+    assert controller._sqlite_slim_idle() and not controller._sqlite_slim_active_sessions()
+
+
 def test_power_probe_caches_for_one_minute_and_fails_open(monkeypatch, tmp_path) -> None:
     import subprocess
     from core import controller
@@ -585,15 +600,26 @@ def test_power_probe_caches_for_one_minute_and_fails_open(monkeypatch, tmp_path)
     monkeypatch.setattr(sys, "platform", "linux")
     real_glob = Path.glob
     monkeypatch.setattr(Path, "glob", lambda self, pattern: real_glob(tmp_path, pattern))
+    (tmp_path / "mouse").mkdir()
+    (tmp_path / "mouse/scope").write_text("Device\n")
+    (tmp_path / "mouse/status").write_text("Discharging\n")
+    (tmp_path / "mouse/online").write_text("0\n")
+    clock = 120
+    assert not controller.is_on_battery()
+    # One unreadable entry must not hide the system battery or adapter.
+    (tmp_path / "broken/online").mkdir(parents=True)
     (tmp_path / "BAT0").mkdir()
     (tmp_path / "BAT0/status").write_text("Discharging\n")
-    clock = 120
+    clock = 180
     assert controller.is_on_battery()
     (tmp_path / "BAT0/status").write_text("Charging\n")
     (tmp_path / "AC").mkdir()
     (tmp_path / "AC/online").write_text("1\n")
-    clock = 180
+    clock = 240
     assert not controller.is_on_battery()
+    (tmp_path / "AC/online").write_text("0\n")
+    clock = 300
+    assert controller.is_on_battery()
 
 
 async def test_slim_idle_recheck_covers_inbound_stop_and_shutdown() -> None:

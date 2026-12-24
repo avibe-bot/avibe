@@ -92,11 +92,26 @@ def is_on_battery() -> bool:
             )
             battery = b"'Battery Power'" in result.stdout
         elif sys.platform.startswith("linux"):
-            supplies = Path("/sys/class/power_supply")
-            online = [path.read_text().strip() for path in supplies.glob("*/online")]
-            battery = (bool(online) and all(value == "0" for value in online)) or any(
-                path.read_text().strip() == "Discharging" for path in supplies.glob("*/status")
-            )
+            online = []
+            for supply in Path("/sys/class/power_supply").glob("*"):
+                try:
+                    if (supply / "scope").read_text().strip() == "Device":
+                        continue  # A discharging mouse says nothing about host power.
+                except FileNotFoundError:
+                    pass  # scope is optional for system power supplies.
+                except (OSError, UnicodeError):
+                    continue
+                try:
+                    if (supply / "status").read_text().strip() == "Discharging":
+                        battery = True
+                        break
+                except (OSError, UnicodeError):
+                    pass
+                try:
+                    online.append((supply / "online").read_text().strip())
+                except (OSError, UnicodeError):
+                    pass
+            battery = battery or (bool(online) and all(value == "0" for value in online))
     except (OSError, subprocess.SubprocessError, UnicodeError):
         pass  # Desktops and restricted environments may have no power API.
     _battery_sample = now, battery
@@ -3210,11 +3225,14 @@ class Controller:
         """Snapshot loop-owned maps, without waiting on the loop or a runtime lock.
 
         Dispatch is keyed by attempt, terminals/native starts by Turn, and a
-        sink key can be channel-scoped. Only admissions and live Turns use
-        Session keys. An as-yet unresolved terminal still has a durable owner.
+        sink key can be channel-scoped. Restore/rewrite capture and conversation
+        reset fence the Session even before any durable context row exists.
         """
         turns = self.session_turns
-        active = set(turns._inflight_admissions.copy())
+        active = turns._resetting_conversations.copy()
+        active.update(turns._point_writers.copy())
+        active.update(turns._conversation_reset_receipts.copy())
+        active.update(turns._inflight_admissions.copy())
         active.update(turns._dispatching_starts.copy().values())
         active.update(turns._dispatching_steers.copy().values())
         active.update(turns.in_flight.copy())
@@ -3229,6 +3247,7 @@ class Controller:
         turns = self.session_turns
         return not (
             self._sqlite_slim_stop()
+            or turns._resetting_conversations or turns._point_writers or turns._conversation_reset_receipts
             or turns.in_flight or turns.active_turn_sinks or turns._inflight_admissions
             or turns._dispatching_starts or turns._dispatching_steers or turns._pending_native_starts
             or turns._inflight_terminals or turns._pending_terminals
