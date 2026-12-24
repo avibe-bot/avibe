@@ -9360,6 +9360,8 @@ class SessionTurnManager:
                         and resume_successors
                         and replayed_unknown_start
                         and session_status == "active"
+                        # The ordinary claim below proves the context again, or sends letter by letter.
+                        and not delivery_store.continues_context(initial_batch[0])
                     ):
                         retry_rows = [
                             delivery_store.get_delivery(conn, str(initial["id"]))

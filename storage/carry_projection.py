@@ -149,13 +149,14 @@ _CARRY_SQL = """
     AND json_extract(e.value,'$.source_turn_id')=d.turn_id
     -- At most three continuation facts before parking. A replay at any of
     -- these four exact child keys replaces the original, not just the fact.
+    -- A letter called off while it waited is no longer open work either.
     AND (json_extract(e.value,'$.context_input[0]') IS NOT d.message_id OR EXISTS (
         SELECT 1 FROM message_deliveries AS r
         WHERE r.id IN (c.id, c.id||'~carry', c.id||'~carry~carry', c.id||'~carry~carry~carry')
-          AND r.session_id=d.session_id AND r.state IN ('claimed','accepted') AND NOT EXISTS (
+          AND r.session_id=d.session_id AND (r.state='retired' OR r.state IN ('claimed','accepted') AND NOT EXISTS (
               SELECT 1 FROM json_each(r.delivery_history_json,'$.events') AS a
               WHERE json_extract(a.value,'$.turn_id')=r.turn_id AND json_extract(a.value,'$.continue_context')=1
-          )
+          ))
     ))
 """
 # A quota continuation has no carry child: the next admission renders new

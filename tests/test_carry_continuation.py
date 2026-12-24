@@ -10,7 +10,7 @@ from storage.models import messages
 from tests.test_agent_transcript import COMPACTION, _assistant, _user
 from tests.test_delegation_safety_net import _accept, harness  # noqa: F401
 from tests.test_quota_callers import accept, callers, cut, dispatch, finish, claim as quota_claim  # noqa: F401
-from tests.test_session_delivery_fsm import _context
+from tests.test_session_delivery_fsm import _Controller, _context
 
 
 FACT = 'An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.'
@@ -28,7 +28,11 @@ def claim(h, conn):
 
 
 def failed_pair(h):
-    first, second = dispatch(h), dispatch(h, 'sesC')
+    first = dispatch(h)
+    second = h.requests.enqueue_agent_run(
+        message='Check the other report', session_id='sesB', session_policy='existing', agent_backend='vibey',
+        source_kind='agent', source_actor='sesC', callback_session_id='sesC', metadata={'callback_mode': 'failure'},
+    )
     turn = _accept(h, first, finish=False)
     _accept(h, second, into_turn=turn, finish=False)
     transcript = SQLiteTranscriptStore(h.engine)
@@ -86,11 +90,12 @@ def test_context_carries_park_after_three_and_never_replay_the_fact(callers):
         parked = store.list_queued(conn, 'sesB')
         assert len(parked) == 2
         assert {p['id'] for p in parked} == {'msg_' + r.id + '~carry' * 4 for r in requests}
-        assert all(p['dispatch_text'] == 'Please work on this' for p in parked)
+        assert {p['dispatch_text'] for p in parked} == {r.prompt for r in requests}
         store.release_parked_inputs(conn, 'sesB', turn_id='external')
         replay = claim(h, conn)
+        body = store.get_turn(conn, replay)['dispatch_text']
     [letter] = accept(h, replay)
-    asyncio.run(transcript.consume_input('sesB', letter['message_id'], _user('Please work on this')))
+    asyncio.run(transcript.consume_input('sesB', letter['message_id'], _user(body)))
     view = asyncio.run(transcript.load_for_run('sesB'))
     assert len([r for r in view.entries if r.kind == 'input']) == 2
 
@@ -143,22 +148,78 @@ def test_cancel_does_not_bring_back_the_canceled_caller_or_block_the_other(calle
         turn = claim(h, conn)
         assert store.get_turn(conn, turn)['dispatch_text'] == FACT
     accept(h, turn)
+    view = asyncio.run(SQLiteTranscriptStore(h.engine).load_for_run('sesB'))
+    assert [r.message.content[-1].text for r in view.entries if r.kind == 'input'] == [pair[1 - cancel].prompt]
     with h.engine.connect() as conn:
         assert store.accepted_agent_run_ids_for_turn(conn, turn) == [pair[1 - cancel].id]
     finish(h, turn)
     assert h.requests.get_run(pair[cancel].id)['status'] == 'canceled'
 
 
+@pytest.mark.parametrize('compact', [False, True])
+def test_an_unknown_shared_start_rechecks_each_original_after_restart(callers, compact):
+    from core.session_turns import SessionTurnManager
+
+    h = callers
+    pair = failed_pair(h)
+    transcript = SQLiteTranscriptStore(h.engine)
+    with h.engine.begin() as conn:
+        lost = claim(h, conn)
+        assert store.get_turn(conn, lost)['dispatch_text'] == FACT
+    if compact:
+        asyncio.run(transcript.append_payload('sesB', 'compaction', {
+            **COMPACTION, 'first_kept_seq': 2, 'summarized_to_seq': 1, 'checkpoint': 'earlier',
+        }))
+
+    starts = []
+
+    async def capture(_session, _context_value, text, **kwargs):
+        starts.append((kwargs['logical_turn_id'], text))
+
+    h.gate = SessionTurnManager(_Controller(), build_context=_context)
+    h.gate._engine = h.engine
+    h.gate.controller.scheduled_task_service = h.service
+    h.gate._active_identity = lambda *_: None
+    h.gate._run = capture
+    asyncio.run(h.gate.recover_durable_delivery_state('sesB', service_restart=True))
+    with h.engine.connect() as conn:
+        assert store.get_turn(conn, lost)['start_receipt_outcome'] == 'unknown'
+    prompts = {r.id: r.prompt for r in pair}
+    for index in range(2 if compact else 1):
+        if index:
+            asyncio.run(h.gate.drain_delivery_queue('sesB'))
+        [(turn, body)] = starts
+        starts.clear()
+        assert turn != lost
+        if not compact:
+            view = asyncio.run(transcript.load_for_run('sesB'))
+            assert [r.message.content[-1].text for r in view.entries if r.kind == 'input'] == [r.prompt for r in pair]
+            assert body == FACT
+        else:
+            assert body in prompts.values()
+        accepted = accept(h, turn)
+        with h.engine.connect() as conn:
+            ids = store.accepted_agent_run_ids_for_turn(conn, turn)
+        if compact:
+            [rid] = ids
+            assert body == prompts.pop(rid)
+        else:
+            assert set(ids) == set(prompts)
+        asyncio.run(transcript.consume_input('sesB', accepted[0]['message_id'], _user(body)))
+        finish(h, turn)
+    assert all(h.requests.get_run(r.id)['status'] == 'succeeded' for r in pair)
+
+
 def test_compaction_between_failure_and_claim_uses_original_envelopes(callers):
     h = callers
-    failed_pair(h)
+    pair = failed_pair(h)
     transcript = SQLiteTranscriptStore(h.engine)
     asyncio.run(transcript.append_payload('sesB', 'compaction', {
         **COMPACTION, 'first_kept_seq': 2, 'summarized_to_seq': 1, 'checkpoint': 'earlier',
     }))
     with h.engine.begin() as conn:
         turn = claim(h, conn)
-        assert store.get_turn(conn, turn)['dispatch_text'] == 'Please work on this'
+        assert store.get_turn(conn, turn)['dispatch_text'] in {r.prompt for r in pair}
     assert len(accept(h, turn)) == 1
 
 
