@@ -62,6 +62,7 @@ from core.agent_core.harness.cache_metrics import valid_record
 from storage import compatibility, session_cache, vault_snapshots
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy
+from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.message_search_index import _capped_busy_timeout
 from storage.models import (
     agent_events,
@@ -73,6 +74,7 @@ from storage.models import (
 )
 from storage.redundant_background_indexes import LEGACY_BACKGROUND_INDEXES
 from storage.skill_catalogs import CatalogReferenceError
+from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +98,13 @@ SCHEDULED_BATCH_ROWS = 16
 SCHEDULED_MAX_BATCHES = 128
 SCHEDULED_MAX_SCAN_CHUNKS = 192
 SCHEDULED_MAX_SECONDS = 3.0
+SCHEDULED_BUSY_BATCH_ROWS = 4
+SCHEDULED_BUSY_MAX_BATCHES = 32
+SCHEDULED_BUSY_MAX_SECONDS = 1.0
+_SCHEDULED_BUSY_WRITE_TARGET_SECONDS = 0.015
 _SCHEDULED_WRITE_TARGET_SECONDS = 0.050
+DAILY_REWRITE_LIMIT_BYTES = 1024 * 1024 * 1024
+SLIM_DAILY_BUDGET_KEY = "sqlite_slimming.daily_budget"
 _SCHEDULED_YIELD_SECONDS = 0.001
 SESSION_DISCOVERY_PAGE = 50
 
@@ -1855,6 +1863,20 @@ def _iter_vault_audit_candidates(conn: Connection, *, deadline: Optional[float] 
 # --- Write execution helpers --------------------------------------------------
 
 
+_PENDING_DELIVERIES = tuple(k for k, v in DELIVERY_STATE_MATRIX.items() if v.ordering != "terminal")
+
+
+def _rewrite_budget(conn: Connection, now: datetime, limit: int) -> tuple[str, int]:
+    day = now.astimezone(timezone.utc).date().isoformat()
+    budget = _read_meta(conn, SLIM_DAILY_BUDGET_KEY) or {}
+    if budget.get("day") != day:
+        return day, 0
+    used = budget.get("bytes")
+    if type(used) is not int or used < 0 or budget.get("exhausted"):
+        return day, limit
+    return day, used
+
+
 class _SlimDeferred(Exception):
     """Yield the scheduled slice, rolling back any in-progress transaction."""
 
@@ -1878,8 +1900,26 @@ class _RunState:
     budget_reached: bool = False
     scheduled: bool = False
     is_idle: Optional[Callable[[], bool]] = None
-    tables: Optional[set[str]] = None
-    indexes: Optional[set[str]] = None
+    should_stop: Optional[Callable[[], bool]] = None
+    active_session_ids: Callable[[], Collection[str]] = tuple
+    on_battery: bool = False
+    busy: bool = False
+    started: float = 0.0
+    now: Optional[datetime] = None
+    daily_limit: int = DAILY_REWRITE_LIMIT_BYTES
+    daily_used: int = 0
+    day: str = ""
+    changed_sessions: set[str] = field(default_factory=set)
+    scanned_payloads: dict[str, str] = field(default_factory=dict)
+    exhausted: bool = False
+    partial_batch: bool = False
+    modified_rows: int = 0
+    cursor: dict[str, Any] = field(default_factory=dict)
+    next_position: dict[str, Any] = field(default_factory=dict)
+    batch_sessions: set[str] = field(default_factory=set)
+    sentinels: dict[str, tuple[int, str]] = field(default_factory=dict)
+    tables: set[str] = field(default_factory=set)
+    indexes: set[str] = field(default_factory=set)
 
     @property
     def rowid_window(self) -> int:
@@ -1892,8 +1932,10 @@ class _RunState:
         return SCHEDULED_RETRY_SECONDS if self.scheduled else LEASE_TTL_SECONDS
 
     def interrupted(self) -> bool:
-        if (self.cancel_event is not None and self.cancel_event.is_set()) or (
-            self.is_idle is not None and not self.is_idle()
+        if (
+            (self.cancel_event is not None and self.cancel_event.is_set())
+            or (self.should_stop is not None and self.should_stop())
+            or (self.on_battery and self.is_idle is not None and not self.is_idle())
         ):
             self.cancelled = True
         return self.cancelled
@@ -1925,6 +1967,186 @@ class _RunState:
                 finally:
                     raw.set_progress_handler(None, 0)
 
+    def pace(self, conn: Connection) -> None:
+        """Downshift once, including when a Turn starts during the slice."""
+        if self.busy:
+            return
+        if not (
+            (self.is_idle is not None and not self.is_idle()) or self.active_session_ids()
+            or _open_turn_session_ids(conn, self.tables, indexes=self.indexes)
+            or ("ix_agent_sessions_agent_status" in self.indexes and conn.exec_driver_sql(
+                "SELECT 1 FROM agent_sessions WHERE agent_status='running' LIMIT 1"
+            ).first())
+        ):
+            return
+        if self.on_battery:
+            raise _SlimDeferred("busy")
+        self.busy = True
+        self.batch_rows = min(self.batch_rows, SCHEDULED_BUSY_BATCH_ROWS)
+        self.max_batches = min(self.max_batches or SCHEDULED_BUSY_MAX_BATCHES, SCHEDULED_BUSY_MAX_BATCHES)
+        deadline = self.started + SCHEDULED_BUSY_MAX_SECONDS
+        self.deadline_monotonic = min(self.deadline_monotonic or deadline, deadline)
+
+    def observe_appends(self, conn: Connection, *, initial: bool = False) -> None:
+        """Witness new writes even after admission settles or a carry is backdated.
+
+        Sample heads before discovery, then drain only their short tails under
+        the writer. Losing a sentinel makes rowid reuse possible: retry rather
+        than trusting the gap. Never walk a Session's message/Delivery history.
+        """
+        for table in (
+            "messages", "message_deliveries", "session_turns", "agent_events", "agent_sessions", "context_message_epochs",
+        ):
+            if table not in self.tables:
+                continue
+            key = "message_id" if table == "context_message_epochs" else "id"
+            head = conn.exec_driver_sql(f"SELECT rowid,{key} FROM {table} ORDER BY rowid DESC LIMIT 1").first()
+            top = (int(head[0]), str(head[1])) if head else (0, "")
+            previous = self.sentinels.get(table)
+            self.sentinels[table] = top
+            if initial or previous == top:
+                continue
+            assert previous is not None
+            lo, sentinel = previous
+            if lo and conn.exec_driver_sql(f"SELECT {key} FROM {table} WHERE rowid=?", (lo,)).scalar() != sentinel:
+                raise _SlimDeferred("busy")
+            if top[0] - lo > 512:
+                raise _SlimDeferred("busy")
+            if table == "agent_sessions":
+                # All new descendants veto this slice, even a child that has
+                # already compacted. Existing Pass A fork caps still apply.
+                from storage.agent_transcript import TranscriptError, _ancestry
+
+                children = conn.execute(text(_FORK_SESSIONS_ROWID_SQL), {"lo": lo, "hi": top[0]})
+                for child in children.mappings():
+                    source = _extract_raw_fork_source_id(child["metadata_json"])
+                    if source:
+                        self.changed_sessions.add(source)
+                    try:
+                        chain = _ancestry(conn, child["id"])
+                        self.changed_sessions.update(sid for sid, _ in chain[1:])
+                    except (TranscriptError, ValueError, TypeError):
+                        pass  # The raw parent is already protected.
+            elif table == "context_message_epochs":
+                rows = conn.exec_driver_sql(
+                    "SELECT m.session_id FROM context_message_epochs e CROSS JOIN messages m ON m.id=e.message_id "
+                    "WHERE e.rowid>?", (lo,),
+                )
+                self.changed_sessions.update(rows.scalars())
+            else:
+                rows = conn.exec_driver_sql(f"SELECT session_id FROM {table} WHERE rowid>?", (lo,))
+                self.changed_sessions.update(sid for sid in rows.scalars() if sid)
+
+    def protected_sessions(
+        self, conn: Connection, rows: Collection[Any], *, message_ids: Collection[str] = (),
+    ) -> set[str]:
+        """Shared A/B1/B2 guard, called only after reserve_write_lock."""
+        if not self.scheduled:
+            return set()
+        self.observe_appends(conn)
+        sids = {row.session_id for row in rows if row.session_id}
+        # A foreground write can also replace a candidate in place. Veto
+        # the entire Session before the first mutation, not just that row.
+        self.changed_sessions.update(
+            row.session_id for row in rows if row.content_json != self.scanned_payloads.get(row.id)
+        )
+        self.scanned_payloads.clear()
+        protected = sids.intersection(self.changed_sessions)
+        protected.update(sids.intersection(self.active_session_ids()))
+        protected.update(_open_turn_session_ids(conn, self.tables, session_ids=sids, indexes=self.indexes))
+        if message_ids and "context_message_epochs" in self.tables:
+            epochs = conn.exec_driver_sql(
+                "SELECT m.session_id FROM context_message_epochs e JOIN messages m ON m.id=e.message_id "
+                "WHERE e.message_id IN (" + ",".join("?" * len(message_ids)) + ")", tuple(message_ids),
+            )
+            protected.update(epochs.scalars())
+        for sid in sids - protected:
+            if conn.exec_driver_sql("SELECT agent_status FROM agent_sessions WHERE id=?", (sid,)).scalar() in (
+                None, "running",
+            ):
+                protected.add(sid)
+                continue
+            # context_versions is content-addressed; points and roots are its
+            # only Session owners. A frozen fork also protects its source.
+            if "restore_points" in self.tables and conn.exec_driver_sql(
+                "SELECT 1 FROM restore_points WHERE session_id=? LIMIT 1", (sid,),
+            ).first():
+                protected.add(sid)
+            elif "context_roots" in self.tables and conn.exec_driver_sql(
+                "SELECT 1 FROM context_roots WHERE session_id=? OR source_id=? LIMIT 1", (sid, sid),
+            ).first():
+                protected.add(sid)
+            elif "ix_messages_vibey_recovery_input" in self.indexes and conn.exec_driver_sql(
+                "SELECT 1 FROM messages INDEXED BY ix_messages_vibey_recovery_input WHERE session_id=? AND "
+                + VIBEY_RECOVERY_INPUT_PREDICATE + " LIMIT 1", (sid,),
+            ).first():
+                protected.add(sid)  # An accepted input can outlive its Turn.
+            elif "message_deliveries" in self.tables and conn.exec_driver_sql(
+                "SELECT 1 FROM message_deliveries WHERE session_id=? AND state IN ("
+                + ",".join("?" * len(_PENDING_DELIVERIES)) + ") LIMIT 1", (sid, *_PENDING_DELIVERIES),
+            ).first():
+                protected.add(sid)
+        return protected
+
+    def allow_rewrite(self, raw: str, modified: int, sid: str = "") -> bool:
+        if not self.scheduled:
+            return True
+        self.check_idle()
+        # The prepared page can be larger than the new busy-mode cap. Don't
+        # advance past its tail; replaying the page is idempotent.
+        if modified >= self.batch_rows:
+            self.partial_batch = True
+            return False
+        size = _utf8_len(raw)
+        if self.daily_used + size > self.daily_limit:
+            self.exhausted = self.partial_batch = True
+            return False
+        self.daily_used += size
+        if sid:
+            self.batch_sessions.add(sid)
+        return True
+
+    def checkpoint(self, conn: Connection, modified: int, saved: int) -> None:
+        """Commit cursor, unreported sweep totals and byte charge WITH the data.
+
+        A foreground writer may prevent even the final marker/lease DELETE.
+        Don't publish a completion marker until the slice finishes normally.
+        """
+        if not self.scheduled:
+            return
+        now = self.now or _utc_now()
+        if now.astimezone(timezone.utc).date().isoformat() != self.day:
+            raise _SlimDeferred("busy")  # Retry the whole batch on the new UTC ledger.
+        budget = {"day": self.day, "bytes": self.daily_used}
+        if self.exhausted:
+            budget["exhausted"] = True  # The next whole payload did not fit.
+        _write_meta(conn, SLIM_DAILY_BUDGET_KEY, budget, now=now)
+        if not self.partial_batch:
+            if self.cursor["phase"] == "pass_a":
+                self.cursor["pass_a"].update(self.next_position)
+            else:
+                self.cursor.update(self.next_position)
+        self.cursor["pending_rows"] += modified
+        self.cursor["pending_saved"] += saved
+        # Fork/discovery caches and skipped-Session lists grow with history.
+        # Don't serialize them under every batch reservation. The final marker
+        # publishes the full cursor. If interrupted, rebuild the witness outside
+        # the writer and leave clean-watermark skipping disabled for that sweep.
+        pa = self.cursor["pass_a"]
+        position = {k: pa[k] for k in (
+            "last_session_id", "msg_session_id", "msg_strip_all", "msg_last_created", "msg_last_id", "msg_last_seq",
+        )}
+        _write_meta(conn, SLIM_CURSOR_KEY, {**self.cursor, "pass_a": position}, now=now)
+
+    def committed(self, modified: int, saved: int) -> None:
+        self.batches += 1
+        self.modified_rows += modified
+        self.freed_bytes += saved
+        self.emit_progress()
+        if self.scheduled and (self.partial_batch or self.daily_used >= self.daily_limit):
+            self.exhausted |= self.daily_used >= self.daily_limit
+            raise _SlimDeferred("daily_limit" if self.exhausted else "busy")
+
     @contextmanager
     def transaction(self, engine: Engine, *, batch: bool = False, cleanup: bool = False):
         if self.scheduled and batch and self.batches:
@@ -1934,21 +2156,32 @@ class _RunState:
                 reserve_write_lock(conn)
             if self.scheduled and not cleanup:
                 started = time.monotonic()
-                # Restored runtimes can own a durable Turn without a local task.
-                # Check under the reservation so no new admission can race us.
-                if count_running_agents(conn, tables=self.tables, indexes=self.indexes):
-                    raise _SlimDeferred("busy")
-                if batch and (_read_meta(conn, SLIM_LEASE_KEY) or {}).get("token") != self.token:
-                    raise _SlimDeferred("lease_lost")
+                if batch:
+                    if (_read_meta(conn, SLIM_LEASE_KEY) or {}).get("token") != self.token:
+                        raise _SlimDeferred("lease_lost")
+                    self.pace(conn)
+                    if self.max_batches is not None and self.batches >= self.max_batches:
+                        raise _SlimDeferred("busy")
+                    self.batch_sessions.clear()
+                    self.day, self.daily_used = _rewrite_budget(conn, self.now or _utc_now(), self.daily_limit)
+                    if self.daily_used >= self.daily_limit:
+                        raise _SlimDeferred("daily_limit")
+                elif self.on_battery and self.tables:
+                    self.pace(conn)
                 self.check_idle()
             yield conn
             if self.scheduled and not cleanup:
                 self.check_idle()
-                if batch and time.monotonic() - started >= _SCHEDULED_WRITE_TARGET_SECONDS:
-                    self.batch_rows = max(1, self.batch_rows // 2)
+                if batch:
+                    # In-memory admission can race even a reserved SQLite writer.
+                    if self.batch_sessions.intersection(self.active_session_ids()):
+                        raise _SlimDeferred("busy")
+                    target = _SCHEDULED_BUSY_WRITE_TARGET_SECONDS if self.busy else _SCHEDULED_WRITE_TARGET_SECONDS
+                    if time.monotonic() - started >= target:
+                        self.batch_rows = max(1, self.batch_rows // 2)
 
     def renew(self, conn: Connection) -> bool:
-        return renew_lease(conn, self.token, ttl_seconds=self.lease_seconds)
+        return renew_lease(conn, self.token, now=self.now if self.scheduled else None, ttl_seconds=self.lease_seconds)
 
     def emit_progress(
         self,
@@ -2085,10 +2318,16 @@ def _flush_thinking_batch(
                 ownership = False
         else:
             # 1. Re-check open turns strictly for batch sessions via partial indexes.
-            open_sessions = _open_turn_session_ids(
-                conn, tables, session_ids=batch_sids, indexes=indexes
+            rows = conn.execute(
+                select(messages.c.id, messages.c.session_id, messages.c.context_seq, messages.c.content_json).where(
+                    messages.c.id.in_(ids)
+                )
+            ).all()
+            open_sessions = (
+                state.protected_sessions(conn, rows, message_ids=ids) if state.scheduled
+                else _open_turn_session_ids(conn, tables, session_ids=batch_sids, indexes=indexes)
             )
-            running_sessions: set[str] = set()
+            running_sessions = set(open_sessions)
             still_whole_eligible: set[str] = set()
             sess_rows = conn.execute(
                 select(
@@ -2149,6 +2388,7 @@ def _flush_thinking_batch(
             if candidate_fork_rows:
                 fork_child_ids = {str(r["id"]) for r in candidate_fork_rows}
                 fork_open = _open_turn_session_ids(conn, tables, session_ids=fork_child_ids, indexes=indexes)
+                fork_open.update(state.active_session_ids())
                 for frow in candidate_fork_rows:
                     fid = str(frow["id"])
                     f_open = fid in fork_open or str(frow["agent_status"] or "") == "running"
@@ -2188,16 +2428,11 @@ def _flush_thinking_batch(
                     else None
                 )
 
-            rows = conn.execute(
-                select(messages.c.id, messages.c.session_id, messages.c.context_seq, messages.c.content_json).where(
-                    messages.c.id.in_(ids)
-                )
-            ).all()
             # A returned Session (including a frozen fork) may be archived or
             # stale. Its suffix is still the live continuation of a durable
             # root. Recheck under the writer, even for a pre-return slim plan.
             rooted = set()
-            if "context_roots" in tables:
+            if not state.scheduled and "context_roots" in tables:
                 rooted = {sid for sid in batch_sids if conn.exec_driver_sql(
                     "SELECT 1 FROM context_roots WHERE session_id=? OR source_id=? LIMIT 1", (sid, sid),
                 ).first()}
@@ -2226,18 +2461,19 @@ def _flush_thinking_batch(
                 if stripped is None:
                     continue
                 new_json, delta = stripped
+                if not state.allow_rewrite(content_json, modified, expected_sid):
+                    break
                 conn.execute(
                     messages.update().where(messages.c.id == row_id).values(content_json=new_json)
                 )
                 modified += 1
                 saved_bytes += delta
+            state.checkpoint(conn, modified, saved_bytes)
             if not state.renew(conn):
                 ownership = False
             state.last_lease_renew = time.monotonic()
     if not witness_invalidated:
-        state.batches += 1
-        state.freed_bytes += saved_bytes
-        state.emit_progress()
+        state.committed(modified, saved_bytes)
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes, witness_invalidated
@@ -2395,14 +2631,19 @@ def _flush_cache_baseline_batch(
                     messages.c.content_json,
                 ).where(messages.c.id.in_(ids))
             ).all()
+            protected = state.protected_sessions(conn, rows, message_ids=ids)
+            if protected:
+                state.cursor.setdefault("retry_b1", state.cursor["pass_b1_rowid"])
             for row_id, session_id, created_at, content_json in rows:
                 state.check_idle()
-                if not _is_older_than_cutoff(created_at, backfill_cutoff):
+                if session_id in protected or not _is_older_than_cutoff(created_at, backfill_cutoff):
                     continue
                 stripped = _strip_cache_baselines_from_json(str(content_json))
                 if stripped is None:
                     continue
                 cache_record, new_json, delta = stripped
+                if not state.allow_rewrite(content_json, modified, session_id):
+                    break
                 if session_id:
                     session_cache._upsert(conn, str(session_id), cache_record)
                 conn.execute(
@@ -2410,12 +2651,11 @@ def _flush_cache_baseline_batch(
                 )
                 modified += 1
                 saved_bytes += delta
+        state.checkpoint(conn, modified, saved_bytes)
         if not state.renew(conn):
             ownership = False
         state.last_lease_renew = time.monotonic()
-    state.batches += 1
-    state.freed_bytes += saved_bytes
-    state.emit_progress()
+    state.committed(modified, saved_bytes)
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
@@ -2479,6 +2719,9 @@ def _run_pass_b1_cache_baselines(
                         break
                     continue
             pending.append(str(row_id))
+            if resumable:
+                state.scanned_payloads[str(row_id)] = content_json
+                state.next_position = {"pass_b1_rowid": int(row_rowid)}
             if len(pending) >= state.batch_rows:
                 m, s = _flush_cache_baseline_batch(
                     engine, pending, state, backfill_cutoff=backfill_cutoff
@@ -2546,15 +2789,19 @@ def _flush_skill_catalog_batch(
             rows = conn.execute(
                 select(
                     agent_events.c.id,
+                    agent_events.c.session_id,
                     agent_events.c.event_type,
                     agent_events.c.visibility,
                     agent_events.c.created_at,
                     agent_events.c.content_json,
                 ).where(agent_events.c.id.in_(ids))
             ).all()
-            for row_id, event_type, visibility, created_at, content_json in rows:
+            protected = state.protected_sessions(conn, rows)
+            if protected:
+                state.cursor.setdefault("retry_b2", [state.cursor["pass_b2_created"], state.cursor["pass_b2_id"]])
+            for row_id, sid, event_type, visibility, created_at, content_json in rows:
                 state.check_idle()
-                if event_type != "skill.catalog_result" or visibility != "trace":
+                if sid in protected or event_type != "skill.catalog_result" or visibility != "trace":
                     continue
                 if not _is_older_than_cutoff(created_at, backfill_cutoff):
                     continue
@@ -2562,6 +2809,8 @@ def _flush_skill_catalog_batch(
                 if prepared is None:
                     continue
                 digest, entries_json, new_json, delta = prepared
+                if not state.allow_rewrite(content_json, modified, sid):
+                    break
                 conn.execute(
                     sqlite_insert(skill_catalogs)
                     .values(digest=digest, entries_json=entries_json)
@@ -2579,12 +2828,11 @@ def _flush_skill_catalog_batch(
                 )
                 modified += 1
                 saved_bytes += delta
+        state.checkpoint(conn, modified, saved_bytes)
         if not state.renew(conn):
             ownership = False
         state.last_lease_renew = time.monotonic()
-    state.batches += 1
-    state.freed_bytes += saved_bytes
-    state.emit_progress()
+    state.committed(modified, saved_bytes)
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
@@ -2676,6 +2924,9 @@ def _run_pass_b2_skill_catalogs(
                         break
                     continue
             pending.append(row_id_str)
+            if resumable:
+                state.scanned_payloads[row_id_str] = content_json
+                state.next_position = {"pass_b2_created": created_str, "pass_b2_id": row_id_str}
             if len(pending) >= state.batch_rows:
                 m, s = _flush_skill_catalog_batch(
                     engine, pending, state, backfill_cutoff=backfill_cutoff
@@ -2763,7 +3014,11 @@ def _flush_vault_audit_batch(
                 extracted = _extract_inline_vault_snapshot(str(delivery_raw))
                 if extracted is None:
                     continue
+                # A proxied audit is an already-completed egress. requester
+                # can attribute it to a Session, but owns no Turn/context.
                 delivery_dict, snapshot_dict, _ = extracted
+                if not state.allow_rewrite(delivery_raw, modified):
+                    break
                 ref_id = vault_snapshots.intern(conn, snapshot_dict)
                 updated_delivery = dict(delivery_dict)
                 updated_delivery[_AUDIT_ACCESS_SNAPSHOT_KEY] = {"ref": ref_id}
@@ -2775,12 +3030,11 @@ def _flush_vault_audit_batch(
                 )
                 modified += 1
                 saved_bytes += max(_utf8_len(str(delivery_raw)) - _utf8_len(new_delivery), 0)
+        state.checkpoint(conn, modified, saved_bytes)
         if not state.renew(conn):
             ownership = False
         state.last_lease_renew = time.monotonic()
-    state.batches += 1
-    state.freed_bytes += saved_bytes
-    state.emit_progress()
+    state.committed(modified, saved_bytes)
     if not ownership:
         state.lease_lost = True
     return modified, saved_bytes
@@ -2844,6 +3098,8 @@ def _run_pass_b3_vault_audit(
                         break
                     continue
             pending.append(str(row_id))
+            if resumable:
+                state.next_position = {"pass_b3_rowid": int(row_rowid)}
             if len(pending) >= state.batch_rows:
                 m, s = _flush_vault_audit_batch(
                     engine, pending, state, backfill_cutoff=backfill_cutoff
@@ -3066,6 +3322,8 @@ def _default_cursor() -> dict[str, Any]:
     return {
         "version": 1,
         "phase": "pass_a",
+        "pending_rows": 0,
+        "pending_saved": 0,
         "pass_a": {
             "last_session_id": "",
             "msg_session_id": "",
@@ -3147,7 +3405,10 @@ def _load_cursor(conn: Connection) -> dict[str, Any]:
             vals = pa.get(key)
             if isinstance(vals, list) and all(isinstance(x, str) for x in vals):
                 target[key] = list(dict.fromkeys(vals))
-    for key in ("pass_b1_rowid", "pass_b3_rowid"):
+    retry_b2 = raw.get("retry_b2")
+    if isinstance(retry_b2, list) and len(retry_b2) == 2 and all(isinstance(k, str) for k in retry_b2):
+        base["retry_b2"] = retry_b2
+    for key in ("pass_b1_rowid", "pass_b3_rowid", "pending_rows", "pending_saved", "retry_b1"):
         val = raw.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             base[key] = val
@@ -3260,6 +3521,7 @@ def _advance_resumable_fork_watch(
 
     with state.connection(engine) as read_conn:
         open_turns = _open_turn_session_ids(read_conn, tables, indexes=indexes)
+        open_turns.update(state.active_session_ids())
         watched_children_by_ancestor: dict[str, set[str]] = {}
         live_fork_children: list[tuple[str, str]] = []
         existing_fork_ids: list[str] = []
@@ -3624,6 +3886,11 @@ def _run_pass_a_resumable(
                         if state.lease_lost or state.interrupted() or witness_invalidated:
                             chunk_finished = False
                         else:
+                            state.scanned_payloads = dict(chunk)
+                            state.next_position = {
+                                "msg_session_id": sid, "msg_strip_all": rule.strip_all,
+                                "msg_last_created": next_created, "msg_last_id": next_id, "msg_last_seq": next_seq,
+                            }
                             m, s, witness_invalidated = _flush_thinking_batch(
                                 engine,
                                 pending,
@@ -3636,6 +3903,10 @@ def _run_pass_a_resumable(
                             )
                             modified_rows += m
                             saved_bytes += s
+                            if sid in current_skipped_open:
+                                session_done = True
+                                made_progress = True
+                                break
                             if witness_invalidated or state.lease_lost or state.cancelled:
                                 chunk_finished = False
                     if not chunk_finished:
@@ -3703,6 +3974,10 @@ def run_slim(
     resumable: bool = False,
     backfill_older_than_days: Optional[int] = None,
     is_idle: Optional[Callable[[], bool]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    active_session_ids: Callable[[], Collection[str]] = tuple,
+    on_battery: bool = False,
+    daily_limit: int = DAILY_REWRITE_LIMIT_BYTES,
     on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Run bounded, idempotent SQLite slimming passes serialized via ``state_meta``."""
@@ -3742,13 +4017,18 @@ def run_slim(
         on_progress=on_progress,
         scheduled=resumable,
         is_idle=is_idle,
+        should_stop=should_stop,
+        active_session_ids=active_session_ids,
+        on_battery=on_battery,
+        now=moment if now is not None else None,
+        daily_limit=daily_limit,
     )
     if min_run_interval_seconds is not None:
         with state.connection(engine) as conn:
+            if resumable and _rewrite_budget(conn, moment, daily_limit)[1] >= daily_limit:
+                return {"status": "throttled", "daily_budget_exhausted": True}
             if not should_run(conn, now=moment, min_interval_seconds=min_run_interval_seconds):
                 return {"status": "throttled", "last_run": get_last_run(conn)}
-            if resumable and count_running_agents(conn):
-                return {"status": "busy"}
 
     with state.transaction(engine) as conn:
         token = try_acquire_lease(conn, now=moment, ttl_seconds=state.lease_seconds)
@@ -3757,7 +4037,7 @@ def run_slim(
             last_run = get_last_run(conn)
         return {"status": "busy", "last_run": last_run}
 
-    started = time.monotonic()
+    started = state.started = time.monotonic()
     state.token = token
     state.deadline_monotonic = started + float(max_seconds) if max_seconds is not None else None
     try:
@@ -3770,7 +4050,11 @@ def run_slim(
             indexes = state.indexes = _existing_indexes(read_conn)
             backfill = _compact_backfill_status(read_conn, tables, indexes)
             cursor = _load_cursor(read_conn) if resumable else None
-            if not resumable:
+            if cursor is not None:
+                state.cursor = cursor
+                state.pace(read_conn)
+                state.observe_appends(read_conn, initial=True)
+            else:
                 thinking_rules, fork_watch = _compute_thinking_session_rules(
                     read_conn,
                     cutoff=cutoff,
@@ -3826,6 +4110,9 @@ def run_slim(
                     }
                     cursor["pass_b1_rowid"] = int(res_b1["last_rowid"])
                     if res_b1["completed"]:
+                        # Revisit protected rows next sweep, without pinning this
+                        # sweep behind a hot Session or starving later phases.
+                        cursor["pass_b1_rowid"] = cursor.pop("retry_b1", cursor["pass_b1_rowid"])
                         cursor["phase"] = "pass_b2"
                 else:
                     cursor["phase"] = "pass_b2"
@@ -3848,6 +4135,8 @@ def run_slim(
                     cursor["pass_b2_created"] = str(res_b2["last_created"])
                     cursor["pass_b2_id"] = str(res_b2["last_id"])
                     if res_b2["completed"]:
+                        if "retry_b2" in cursor:
+                            cursor["pass_b2_created"], cursor["pass_b2_id"] = cursor.pop("retry_b2")
                         cursor["phase"] = "pass_b3"
                 else:
                     cursor["phase"] = "pass_b3"
@@ -3980,6 +4269,8 @@ def run_slim(
                 if resumable and cursor is not None:
                     # Status reports the whole drain even when a final empty
                     # scan closes it. Per-call results still describe one slice.
+                    marker_rows, marker_bytes = cursor["pending_rows"], cursor["pending_saved"]
+                    cursor["pending_rows"] = cursor["pending_saved"] = 0
                     previous = _read_meta(conn, SLIM_MARKER_KEY) or {}
                     if previous.get("truncated") is True:
                         rows, saved = previous.get("modified_rows"), previous.get("saved_bytes")
@@ -4124,9 +4415,35 @@ def run_slim(
             "compaction": compaction,
             "incremental_reclaimed_pages": incremental_reclaimed_pages,
         }
+    except (_SlimDeferred, OperationalError, sqlite3.OperationalError) as exc:
+        if not resumable:
+            raise
+        if isinstance(exc, _SlimDeferred):
+            if str(exc) not in ("daily_limit", "busy"):
+                raise
+        elif not _is_sqlite_busy(exc):
+            raise
+        exhausted = isinstance(exc, _SlimDeferred) and str(exc) == "daily_limit"
+        if state.interrupted():
+            return {"status": "cancelled"}
+        if not state.batches:
+            if exhausted:
+                return {"status": "throttled", "daily_budget_exhausted": True}
+            return {"status": "busy"}
+        # The writer can still be held by the foreground. The last batch
+        # already committed its checkpoint; no further writer is required.
+        return {
+            "status": "ok", "truncated": True, "batches": state.batches, "scan_chunks": state.scan_chunks,
+            "modified_rows": state.modified_rows, "saved_bytes": state.freed_bytes,
+            "daily_budget_exhausted": exhausted,
+        }
     finally:
-        with state.transaction(engine, cleanup=True) as conn:
-            release_lease(conn, token)
+        try:
+            with state.transaction(engine, cleanup=True) as conn:
+                release_lease(conn, token)
+        except (OperationalError, sqlite3.OperationalError) as exc:
+            if not resumable or not _is_sqlite_busy(exc):
+                raise  # Contended scheduled leases expire at the next retry.
 
 
 def run_scheduled_online_slim(
@@ -4136,12 +4453,16 @@ def run_scheduled_online_slim(
     now: Optional[datetime] = None,
     cancel_event: Optional[threading.Event] = None,
     is_idle: Optional[Callable[[], bool]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    active_session_ids: Callable[[], Collection[str]] = tuple,
+    on_battery: bool = False,
+    daily_limit: Optional[int] = None,
     max_batches: int = SCHEDULED_MAX_BATCHES,
     max_scan_chunks: int = SCHEDULED_MAX_SCAN_CHUNKS,
     max_seconds: Optional[float] = SCHEDULED_MAX_SECONDS,
     backfill_older_than_days: int = SCHEDULED_BACKFILL_MIN_AGE_DAYS,
 ) -> dict[str, Any]:
-    """Run one idle-only slice. Resume backlog after a minute, completed sweeps daily.
+    """Pace one slice by activity. Resume backlog after a minute, completed sweeps daily.
 
     Fails closed when ``policy`` is missing, recovered, disabled, or carries an
     invalid retention window. Bounds both write batches and read-scan chunks /
@@ -4152,6 +4473,10 @@ def run_scheduled_online_slim(
     offline ``VACUUM`` (``compact=False``).
     """
     validate_max_batches(max_batches)
+    if daily_limit is None:
+        daily_limit = DAILY_REWRITE_LIMIT_BYTES
+    if type(daily_limit) is not int or daily_limit < 0:
+        raise ValueError("daily_limit must be a non-negative integer")
     validate_max_batches(max_scan_chunks, field="max_scan_chunks")
     _validate_backfill_older_than_days(backfill_older_than_days)
     if max_seconds is not None and (
@@ -4186,6 +4511,10 @@ def run_scheduled_online_slim(
             now=now,
             cancel_event=cancel_event,
             is_idle=is_idle,
+            should_stop=should_stop,
+            active_session_ids=active_session_ids,
+            on_battery=on_battery,
+            daily_limit=daily_limit,
             min_run_interval_seconds=MIN_RUN_INTERVAL_SECONDS,
             max_scan_chunks=max_scan_chunks,
             max_seconds=max_seconds,

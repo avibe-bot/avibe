@@ -483,7 +483,8 @@ def _idle_controller() -> Controller:
     return controller
 
 
-async def test_slim_loop_skips_startup_and_busy_ticks_then_catches_up_and_backs_off(monkeypatch) -> None:
+@pytest.mark.parametrize("on_battery", [False, True])
+async def test_slim_loop_paces_busy_ticks_but_requires_idle_on_battery(monkeypatch, on_battery) -> None:
     controller = _idle_controller()
     now = 0
     probes = []
@@ -499,11 +500,17 @@ async def test_slim_loop_skips_startup_and_busy_ticks_then_catches_up_and_backs_
         worker_threads.append(threading.get_ident())
         return {"status": "not_due"}
 
-    def slim(engine, *, policy, cancel_event, is_idle):
+    def power():
+        assert threading.get_ident() != loop_thread
+        return on_battery
+
+    def slim(engine, *, policy, cancel_event, is_idle, should_stop, active_session_ids, on_battery):
+        assert not should_stop() and on_battery == power()
+        assert active_session_ids() == ({"session"} if now in (120, 180) else set())
         attempts.append((now, threading.get_ident(), policy, cancel_event, is_idle()))
-        if now == 240:
+        if now <= 240:
             return {"status": "busy"}
-        return {"status": "ok", "modified_rows": 0, "truncated": now == 300}
+        return {"status": "ok", "modified_rows": 0, "truncated": now in (300, 360), "daily_budget_exhausted": now == 360}
 
     # Probe hourly once caught up; the persisted UTC marker (not the awake
     # clock, which can stop during suspend) enforces the full 24-hour gap.
@@ -518,6 +525,7 @@ async def test_slim_loop_skips_startup_and_busy_ticks_then_catches_up_and_backs_
         controller.session_turns.in_flight = {"session": object()} if now == 180 else {}
 
     controller.update_checker.desktop_idle_seconds = idle_seconds
+    monkeypatch.setattr("core.controller.is_on_battery", power)
     monkeypatch.setattr("core.controller.time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(asyncio, "sleep", advance)
     monkeypatch.setattr(controller, "_run_background_storage_pass", storage_pass)
@@ -527,11 +535,65 @@ async def test_slim_loop_skips_startup_and_busy_ticks_then_catches_up_and_backs_
     with pytest.raises(asyncio.CancelledError):
         await controller._storage_maintenance_worker(None)
     assert probes == [60, 240, 300, 360, 3960]
-    assert [a[0] for a in attempts] == [240, 300, 360, 3960]
-    for _, thread, policy, cancel_event, idle in attempts:
-        assert idle and thread != loop_thread and set(worker_threads) == {thread}
+    busy_ticks = [] if on_battery else [60, 120, 180]
+    assert [a[0] for a in attempts] == busy_ticks + [240, 300, 360, 3960]
+    for tick, thread, policy, cancel_event, idle in attempts:
+        assert idle == (tick >= 240) and thread != loop_thread and set(worker_threads) == {thread}
         assert policy == real_module.RetentionPolicy(enabled=True, days=45, recovered=False)
         assert cancel_event.is_set()  # shutdown reaches this same joined worker
+
+
+def test_slim_snapshot_uses_session_owners_not_attempt_turn_or_channel_keys() -> None:
+    controller = _idle_controller()
+    turns = controller.session_turns
+    turns.in_flight["live"] = object()
+    turns._inflight_admissions["admission"] = object()
+    turns.active_turn_sinks["channel"] = {"agent_session_id": "sink"}
+    turns._dispatching_starts["attempt1"] = "start"
+    turns._dispatching_steers["attempt2"] = "steer"
+    turns._pending_native_starts["turn1"] = SimpleNamespace(session_id="native")
+    turns._inflight_terminals["turn2"] = SimpleNamespace(session_id="terminal")
+    turns._pending_terminals["turn3"] = SimpleNamespace(session_id="pending")
+    assert controller._sqlite_slim_active_sessions() == {
+        "live", "admission", "sink", "start", "steer", "native", "terminal", "pending",
+    }
+
+
+def test_power_probe_caches_for_one_minute_and_fails_open(monkeypatch, tmp_path) -> None:
+    import subprocess
+    from core import controller
+
+    clock = 0
+    calls = []
+
+    def pmset(command, **kwargs):
+        assert command == ["/usr/bin/pmset", "-g", "batt"] and kwargs["timeout"] == 0.5
+        calls.append(clock)
+        if clock:
+            raise subprocess.TimeoutExpired(command, 0.5)
+        return SimpleNamespace(stdout=b"Now drawing from 'Battery Power'")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(controller, "_battery_sample", None)
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(subprocess, "run", pmset)
+    assert controller.is_on_battery()
+    clock = 59
+    assert controller.is_on_battery()
+    clock = 60
+    assert not controller.is_on_battery() and calls == [0, 60]
+    monkeypatch.setattr(sys, "platform", "linux")
+    real_glob = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: real_glob(tmp_path, pattern))
+    (tmp_path / "BAT0").mkdir()
+    (tmp_path / "BAT0/status").write_text("Discharging\n")
+    clock = 120
+    assert controller.is_on_battery()
+    (tmp_path / "BAT0/status").write_text("Charging\n")
+    (tmp_path / "AC").mkdir()
+    (tmp_path / "AC/online").write_text("1\n")
+    clock = 180
+    assert not controller.is_on_battery()
 
 
 async def test_slim_idle_recheck_covers_inbound_stop_and_shutdown() -> None:
@@ -564,6 +626,7 @@ def test_slim_worker_respects_disabled_policy_and_redacts_errors(monkeypatch, ca
         )
 
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: object())
+    monkeypatch.setattr("core.controller.is_on_battery", lambda: False)
     monkeypatch.setattr("storage.sqlite_slimming.run_scheduled_online_slim", _boom)
     monkeypatch.setattr(controller, "_agent_events_retention_config", lambda: None)
     controller._run_idle_sqlite_slim(threading.Event())

@@ -70,6 +70,38 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+_battery_sample: tuple[float, bool] | None = None
+
+
+def is_on_battery() -> bool:
+    """Sample on the maintenance worker, never on the loop or under SQLite."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    global _battery_sample
+    now = time.monotonic()
+    if _battery_sample is not None and now - _battery_sample[0] < 60:
+        return _battery_sample[1]
+    battery = False
+    try:
+        if sys.platform == "darwin":
+            result = subprocess.run(
+                ["/usr/bin/pmset", "-g", "batt"], capture_output=True, timeout=0.5, check=True,
+            )
+            battery = b"'Battery Power'" in result.stdout
+        elif sys.platform.startswith("linux"):
+            supplies = Path("/sys/class/power_supply")
+            online = [path.read_text().strip() for path in supplies.glob("*/online")]
+            battery = (bool(online) and all(value == "0" for value in online)) or any(
+                path.read_text().strip() == "Discharging" for path in supplies.glob("*/status")
+            )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass  # Desktops and restricted environments may have no power API.
+    _battery_sample = now, battery
+    return battery
+
 _RUNTIME_WORK_SHUTDOWN_GRACE_SECONDS = 10.0
 _MODEL_HUB_SNAPSHOT_RECONCILE_INTERVAL_SECONDS = 5 * 60
 
@@ -3171,40 +3203,62 @@ class Controller:
 
     _SLIM_IDLE_SECONDS = 30
 
-    def _sqlite_slim_idle(self) -> bool:
-        """Cheap, synchronous recheck usable from SQLite's worker/progress handler.
+    def _sqlite_slim_stop(self) -> bool:
+        return self.shutdown_requested or bool(getattr(self, "_inbound_in_flight", 0))
 
-        The full backend ownership probe runs on the loop before dispatch. Only
-        sample scalar activity and registry presence here; never wait for the
-        loop, take a runtime lock or issue SQL while holding the SQLite writer.
+    def _sqlite_slim_active_sessions(self) -> set[str]:
+        """Snapshot loop-owned maps, without waiting on the loop or a runtime lock.
+
+        Dispatch is keyed by attempt, terminals/native starts by Turn, and a
+        sink key can be channel-scoped. Only admissions and live Turns use
+        Session keys. An as-yet unresolved terminal still has a durable owner.
         """
         turns = self.session_turns
+        active = set(turns._inflight_admissions.copy())
+        active.update(turns._dispatching_starts.copy().values())
+        active.update(turns._dispatching_steers.copy().values())
+        active.update(turns.in_flight.copy())
+        for key, sink in turns.active_turn_sinks.copy().items():
+            active.add(sink.get("agent_session_id") or key)
+        for registry in (turns._pending_native_starts, turns._inflight_terminals, turns._pending_terminals):
+            active.update(entry.session_id for entry in registry.copy().values() if entry.session_id)
+        return active
+
+    def _sqlite_slim_idle(self) -> bool:
+        """Cheap pacing signal; a hard requirement only on battery."""
+        turns = self.session_turns
         return not (
-            self.shutdown_requested or getattr(self, "_inbound_in_flight", 0)
+            self._sqlite_slim_stop()
             or turns.in_flight or turns.active_turn_sinks or turns._inflight_admissions
             or turns._dispatching_starts or turns._dispatching_steers or turns._pending_native_starts
             or turns._inflight_terminals or turns._pending_terminals
             or time.monotonic() - self.update_checker._desktop_activity._last_activity < self._SLIM_IDLE_SECONDS
         )
 
-    def _run_idle_sqlite_slim(self, cancel_event: threading.Event) -> int:
-        """Run one slice off-loop and return the delay before another idle check."""
+    def _run_idle_sqlite_slim(self, cancel_event: threading.Event, *, desktop_idle: bool = True) -> int:
+        """Run one slice off-loop and return the delay before the next probe."""
         from storage import sqlite_slimming
         from storage.agent_events_retention import RetentionPolicy
         from storage.db import get_cached_sqlite_engine
 
         retry = sqlite_slimming.SCHEDULED_RETRY_SECONDS
-        if cancel_event.is_set() or not self._sqlite_slim_idle():
+        if cancel_event.is_set() or self._sqlite_slim_stop():
             return retry
         try:
             config = self._agent_events_retention_config()
             if config is None:
                 return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            battery = is_on_battery()
+            if battery and (not desktop_idle or not self._sqlite_slim_idle()):
+                return retry
             result = sqlite_slimming.run_scheduled_online_slim(
                 get_cached_sqlite_engine(),
                 policy=RetentionPolicy(enabled=True, days=config["days"], recovered=False),
                 cancel_event=cancel_event,
-                is_idle=self._sqlite_slim_idle,
+                should_stop=self._sqlite_slim_stop,
+                is_idle=lambda: desktop_idle and self._sqlite_slim_idle(),
+                active_session_ids=self._sqlite_slim_active_sessions,
+                on_battery=battery,
             )
             if result["status"] == "ok":
                 if result["modified_rows"]:
@@ -3212,7 +3266,7 @@ class Controller:
                         "SQLite online slimming ok: modified=%s saved_bytes=%s truncated=%s",
                         result["modified_rows"], result["saved_bytes"], result["truncated"],
                     )
-                if not result["truncated"]:
+                if not result["truncated"] or result.get("daily_budget_exhausted"):
                     # The persisted UTC marker owns the daily interval. The
                     # controller's monotonic clock may pause during sleep.
                     return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
@@ -3429,12 +3483,14 @@ class Controller:
                     if next_slim is None or time.monotonic() >= next_slim:
                         first_pass = next_slim is None
                         next_slim = time.monotonic() + 60
-                        if (
-                            not first_pass and not cancel_event.is_set()
-                            and self._sqlite_slim_idle()
-                            and await self.update_checker.desktop_idle_seconds() >= self._SLIM_IDLE_SECONDS
-                        ):
-                            delay = await on_worker(self._run_idle_sqlite_slim)
+                        if not first_pass and not cancel_event.is_set() and not self._sqlite_slim_stop():
+                            desktop_idle = (
+                                self._sqlite_slim_idle()
+                                and await self.update_checker.desktop_idle_seconds() >= self._SLIM_IDLE_SECONDS
+                            )
+                            delay = await on_worker(
+                                lambda cancel: self._run_idle_sqlite_slim(cancel, desktop_idle=desktop_idle)
+                            )
                             next_slim = time.monotonic() + delay
                 except asyncio.CancelledError:
                     cancel_event.set()
