@@ -310,7 +310,7 @@ export const TopicGroup = memo(function TopicGroup({
               variant="ghost"
               size="icon"
               onClick={() => void startSession()}
-              aria-label={t('projects.newSessionIn', { name: project.display_name })}
+              aria-label={t('topics.new.inProject', { name: project.display_name })}
               className="size-8 shrink-0 text-muted hover:text-foreground"
             >
               <Plus className="size-4" />

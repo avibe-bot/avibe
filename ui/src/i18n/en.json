@@ -3863,19 +3863,13 @@
       },
       "topicList": {
         "title": "Topics",
-        "summary": "Experimental: sessions and projects in one list.",
+        "summary": "Experimental: sessions and projects in one list. Until you reply, a Bot can rewrite its last message instead of sending another.",
         "use": "Use Topics",
         "description": "Turning it off brings back the previous interface. Everything is kept.",
         "badgeOn": "On",
         "badgeOff": "Off",
         "loadFailed": "Couldn't load the Topics setting.",
         "saveFailed": "Couldn't save the Topics setting. Try again."
-      },
-      "reviseLatest": {
-        "title": "Rewrite the last message",
-        "description": "Experimental: until you reply, a Bot can rewrite its last message instead of sending another.",
-        "loadFailed": "Couldn't load the setting for Rewrite the last message. Try again.",
-        "saveFailed": "Couldn't save the setting for Rewrite the last message. Try again."
       },
       "contextRewrite": {
         "title": "Context rewrite",
@@ -6561,6 +6555,8 @@
       "working": "{{name}} is on it — you can keep talking…",
       "delivering": "Delivering · {{count}}",
       "notDelivered": "Not delivered yet · {{count}}",
+      "undelivered": "Not delivered yet",
+      "busy": "{{name}} is busy…",
       "notDeliveredHint": "{{name}} is in the middle of something and will see what you sent as soon as it's done.",
       "sendDeferred": "{{name}} is still in the middle of something and will see what you sent as soon as it's done.",
       "cancelSend": "Don't send",
@@ -10473,13 +10469,14 @@
     },
     "plus": {
       "label": "New",
-      "newTopic": "New topic",
       "newProject": "New project"
     },
     "new": {
       "title": "New topic",
-      "whoLabel": "Choose agent",
-      "projectLabel": "Choose project"
+      "withWhom": "Who with?",
+      "inProject": "New in {{name}}",
+      "temporary": "Temporary Agent",
+      "partnerGone": "This Bot is no longer here. Go back and choose again."
     }
   },
   "letters": {
