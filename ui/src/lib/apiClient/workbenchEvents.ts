@@ -148,10 +148,9 @@ export function createWorkbenchEventsController(
     const session = normalizeSessionInfo(payload);
     if (quiet) {
       const shown = getShownExperiments();
-      const current = !session.remote || (session.authenticated && session.authorization_state === 'current');
       if (
         shown
-        && current
+        && (!session.remote || (session.authenticated && session.authorization_state === 'current'))
         && (
           (session.revise_latest === true) !== shown.revise_latest
           || (session.topic_list === true) !== shown.topic_list
