@@ -1,5 +1,6 @@
 """Idle Workbench Disconnect reports when a Session's quota wait remains."""
 
+import asyncio
 import logging
 import threading
 from contextlib import closing
@@ -11,7 +12,9 @@ import pytest
 from sqlalchemy import event
 
 from core.scheduled_tasks import ScheduledTaskService
+from core.services import running_agents
 from core.services.running_agents import end_running_agent
+from core.session_turns import _EndQueueHold
 from storage import message_deliveries as store
 from storage import quota_continuations as quota
 from storage.models import agent_sessions, session_turns
@@ -20,7 +23,7 @@ from tests.test_model_hub_l3 import _service as _model_hub_service
 from tests.test_person_stop_contention import _recorded
 from tests.test_quota_continuation import SID, _claim, _evidence, _observe
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
-from tests.test_workbench_stop_wait import ANCHOR, BACKENDS, SUB
+from tests.test_workbench_stop_wait import ANCHOR, BACKENDS, SUB, _active, _row
 
 
 def _hub_backend(backend: str) -> str:
@@ -836,3 +839,303 @@ async def test_idle_disconnect_after_accepted_stop_waiting_for_db_omits_field(
     assert result["ok"] is True
     assert result["action"] == "ended"
     assert "quota_wait_remains" not in result
+
+
+def _install_end_hold(gate, session_id: str) -> _EndQueueHold:
+    loop = asyncio.get_running_loop()
+    hold = _EndQueueHold()
+    hold.expiry = loop.call_later(gate.END_QUEUE_LIMIT_SECONDS, gate._release_end_hold, session_id, hold)
+    gate._end_queue_holders[session_id] = hold
+    gate._resetting_conversations.add(session_id)
+    return hold
+
+
+def _wrap_idle_teardown(gate, backend: str, wrapper):
+    agent = gate.controller.agent_service.agents[backend]
+    if backend == "claude":
+        orig = agent.end_runtime_session.side_effect
+
+        async def _call(ck):
+            return await wrapper(lambda: orig(ck))
+
+        mock = AsyncMock(side_effect=_call)
+        agent.end_runtime_session = mock
+        return mock
+    if backend in ("codex", "antigravity"):
+        orig = agent.end_session.side_effect
+
+        async def _call(b):
+            return await wrapper(lambda: orig(b))
+
+        mock = AsyncMock(side_effect=_call)
+        agent.end_session = mock
+        return mock
+    assert backend == "opencode"
+    orig = agent.retire_current_generation.side_effect
+
+    async def _call():
+        return await wrapper(orig)
+
+    mock = AsyncMock(side_effect=_call)
+    agent.retire_current_generation = mock
+    return mock
+
+
+def _accept_wait(gate, engine, observed):
+    trial = _claim(gate, observed)
+    assert trial
+    with engine.begin() as conn:
+        assert store.bind_native_start(
+            conn,
+            trial,
+            expected_version=store.get_turn(conn, trial)["version"],
+            runtime_key="runtime",
+            runtime_turn_id="active",
+            native_turn_id=f"native-{trial}",
+        )
+        store.materialize_start_acceptance(conn, turn_id=trial, evidence={"kind": "fixture"})
+    return trial
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("with_hold", [False, True], ids=["without-hold", "with-hold"])
+async def test_idle_disconnect_beside_real_wait_with_and_without_hold(
+    managers, tmp_path, monkeypatch, backend, with_hold
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
+    before = _full_wait_row(engine, wait["id"])
+    target = _setup_idle_backend(gate, backend)
+    if with_hold:
+        _install_end_hold(gate, SID)
+
+    observed_hold_state = []
+    real_check = gate.can_continue_after_stop
+
+    async def spy_check(sid):
+        observed_hold_state.append((sid in gate._end_queue_holders, sid in gate._resetting_conversations))
+        return await real_check(sid)
+
+    monkeypatch.setattr(gate, "can_continue_after_stop", spy_check)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert result["quota_wait_remains"] is True
+    assert observed_hold_state == [(False, False)]
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_double_click_idle_disconnect_under_hold_does_not_mutate_shared_result(
+    managers, tmp_path, monkeypatch, backend
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
+    before = _full_wait_row(engine, wait["id"])
+    target = _setup_idle_backend(gate, backend)
+    _install_end_hold(gate, SID)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gated_teardown(call_orig):
+        entered.set()
+        await release.wait()
+        return await call_orig()
+
+    teardown_mock = _wrap_idle_teardown(gate, backend, gated_teardown)
+    shared_results = []
+    real_hold = gate.hold_queue_during_end
+
+    async def capture_hold(*args, **kwargs):
+        res = await real_hold(*args, **kwargs)
+        shared_results.append(res)
+        return res
+
+    monkeypatch.setattr(gate, "hold_queue_during_end", capture_hold)
+
+    first_task = asyncio.create_task(end_running_agent(gate.controller, state="idle", session_id=SID, **target))
+    await asyncio.wait_for(entered.wait(), 2)
+    second_task = asyncio.create_task(end_running_agent(gate.controller, state="idle", session_id=SID, **target))
+    await asyncio.sleep(0)
+    release.set()
+
+    first, second = await asyncio.gather(first_task, second_task)
+
+    teardown_mock.assert_awaited_once()
+    assert len(shared_results) == 2 and shared_results[0] is shared_results[1]
+    assert "quota_wait_remains" not in shared_results[0]
+    assert first["ok"] is True and first["action"] == "ended" and first["quota_wait_remains"] is True
+    assert second["ok"] is True and second["action"] == "ended" and second["quota_wait_remains"] is True
+    assert first is not second and first is not shared_results[0] and second is not shared_results[0]
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+async def test_double_click_idle_disconnect_split_wait_does_not_leak_field_across_callers(
+    managers, tmp_path, monkeypatch
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend="codex", mode="hub")
+    wait = _seed_wait(gate, "codex")
+    observed = _observe(gate)
+    target = _setup_idle_backend(gate, "codex")
+    _install_end_hold(gate, SID)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gated_teardown(call_orig):
+        entered.set()
+        await release.wait()
+        return await call_orig()
+
+    _wrap_idle_teardown(gate, "codex", gated_teardown)
+
+    check_count = 0
+    allow_second_check = asyncio.Event()
+    real_remains = running_agents._quota_wait_remains
+
+    async def staggered_remains(controller, sid):
+        nonlocal check_count
+        check_count += 1
+        if check_count == 1:
+            ans = await real_remains(controller, sid)
+            _accept_wait(gate, engine, observed)
+            allow_second_check.set()
+            return ans
+        await asyncio.wait_for(allow_second_check.wait(), 2)
+        return await real_remains(controller, sid)
+
+    monkeypatch.setattr(running_agents, "_quota_wait_remains", staggered_remains)
+
+    first_task = asyncio.create_task(end_running_agent(gate.controller, state="idle", session_id=SID, **target))
+    await asyncio.wait_for(entered.wait(), 2)
+    second_task = asyncio.create_task(end_running_agent(gate.controller, state="idle", session_id=SID, **target))
+    await asyncio.sleep(0)
+    release.set()
+
+    first, second = await asyncio.gather(first_task, second_task)
+
+    assert first["ok"] is True and first["action"] == "ended" and first.get("quota_wait_remains") is True
+    assert second["ok"] is True and second["action"] == "ended" and "quota_wait_remains" not in second
+    assert _full_wait_row(engine, wait["id"])["state"] == "accepted"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_wait_taken_up_between_hold_release_and_read_omits_field(
+    managers, tmp_path, monkeypatch, backend
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
+    observed = _observe(gate)
+    target = _setup_idle_backend(gate, backend)
+    _install_end_hold(gate, SID)
+
+    async def take_up_on_release(_sid):
+        _accept_wait(gate, engine, observed)
+
+    monkeypatch.setattr(gate, "_resume_post_terminal", take_up_on_release)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert "quota_wait_remains" not in result
+    assert _full_wait_row(engine, wait["id"])["state"] == "accepted"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_failed_idle_disconnect_omits_quota_wait_field(managers, tmp_path, monkeypatch, backend):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
+    before = _full_wait_row(engine, wait["id"])
+    target = _setup_idle_backend(gate, backend)
+
+    async def fail_teardown(_call_orig):
+        raise RuntimeError("teardown failed")
+
+    _wrap_idle_teardown(gate, backend, fail_teardown)
+    spy = AsyncMock(wraps=running_agents._quota_wait_remains)
+    monkeypatch.setattr(running_agents, "_quota_wait_remains", spy)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is False
+    assert "quota_wait_remains" not in result
+    spy.assert_not_awaited()
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["opencode_refused_abort", "unanswered_earlier_stop", "active_stopped", "stale_active_ended"],
+)
+async def test_active_and_failed_stop_answers_omit_quota_wait_field(managers, tmp_path, monkeypatch, case):
+    gate, _, engine, _, _ = managers
+    backend = "opencode" if case == "opencode_refused_abort" else "codex"
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    spy = AsyncMock(wraps=running_agents._quota_wait_remains)
+    monkeypatch.setattr(running_agents, "_quota_wait_remains", spy)
+
+    if case == "opencode_refused_abort":
+        _seed_wait(gate, "opencode")
+        await _active(gate, "opencode")
+        row = _row(gate, "opencode", SID, monkeypatch)
+
+        async def refused(ctx):
+            ctx.platform_specific["stop_failure_reason"] = "refused"
+            return False
+
+        gate.controller.command_handler.handle_stop.side_effect = refused
+        adapter = gate.controller.agent_service.agents["opencode"]
+        adapter._session_manager = SimpleNamespace(get_request_session=lambda _: ("shared", "cwd"))
+        adapter._bound_generation = lambda _: SimpleNamespace(abort_session=AsyncMock(return_value=False))
+        monkeypatch.setattr(running_agents, "_turn_over", AsyncMock(return_value=True))
+        task = adapter._active_requests[SID] = asyncio.create_task(asyncio.Event().wait())
+        try:
+            result = await end_running_agent(
+                gate.controller,
+                backend="opencode",
+                state="active",
+                session_id=SID,
+                base_session_id=row["base_session_id"],
+            )
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert result["ok"] is False and result["error"] == "stop_failed"
+    elif case == "unanswered_earlier_stop":
+        _seed_wait(gate, "codex")
+        await _active(gate, "codex")
+        with engine.connect() as conn:
+            tid = store.active_turn(conn, SID)["id"]
+        gate._signaling_stops[tid] = object()
+        monkeypatch.setattr(running_agents, "_turn_over", AsyncMock(return_value=False))
+        result = await end_running_agent(
+            gate.controller, backend="codex", state="active", session_id=SID, base_session_id=SID
+        )
+        gate._signaling_stops.pop(tid, None)
+        assert result["ok"] is False and result["error"] == "stop_failed"
+    elif case == "active_stopped":
+        _seed_wait(gate, "codex")
+        await _active(gate, "codex")
+        result = await end_running_agent(
+            gate.controller, backend="codex", state="active", session_id=SID, base_session_id=SID
+        )
+        assert result["ok"] is True and result["action"] == "stopped"
+    else:
+        assert case == "stale_active_ended"
+        gate.controller.session_turns = gate
+        gate.controller.command_handler = None
+        gate.controller.agent_service.agents["codex"] = SimpleNamespace(end_session=AsyncMock(return_value={}))
+        result = await end_running_agent(
+            gate.controller, backend="codex", state="active", session_id=SID, base_session_id=SID
+        )
+        assert result["ok"] is True and result["action"] == "ended"
+
+    assert "quota_wait_remains" not in result
+    spy.assert_not_awaited()
