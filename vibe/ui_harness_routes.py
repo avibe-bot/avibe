@@ -217,10 +217,75 @@ def harness_tasks_list():
     return jsonify(_harness_page_payload(page_result, items_key="tasks", counts=counts))
 
 
+def harness_waits():
+    from storage.waits import GROUPS, read_waits
+
+    group = request.args.get("group", "waiting")
+    if group not in GROUPS:
+        return jsonify({"ok": False, "code": "invalid_group"}), 400
+    try:
+        page = _harness_page_request()
+    except ValueError:
+        return jsonify({"ok": False, "code": "invalid_pagination"}), 400
+    with _ui_server()._harness_store(read_only=True) as store:
+        return jsonify(read_waits(store, group=group, page=page, owner=request.args.get("owner", "").strip(),
+                                  query=request.args.get("q", "").strip()))
+
+
+def harness_wait_counts():
+    from storage.waits import read_waits
+
+    with _ui_server()._harness_store(read_only=True) as store:
+        return jsonify(read_waits(store))
+
+
+def harness_task_run(task_id: str):
+    from sqlalchemy import select
+
+    from core.inbox_events import publish_definitions_updated
+    from core.scheduled_tasks_models import ScheduledTask
+    from core.task_execution_store import TaskExecutionStore
+    from storage.models import agent_sessions
+
+    requests = TaskExecutionStore()
+    store = requests.sqlite_backend
+    try:
+        row = store.get_definition_record("scheduled", task_id)
+        if not row:
+            if store.get_definition_record("watch", task_id):
+                return jsonify({"ok": False, "code": "not_a_task"}), 400
+            return jsonify({"ok": False, "code": "task_not_found"}), 404
+        task = ScheduledTask.from_dict(row)
+        busy = False
+        if task.session_id and not task.has_command:
+            with store.engine.connect() as conn:
+                busy = conn.scalar(select(agent_sessions.c.agent_status).where(
+                    agent_sessions.c.id == task.session_id)) == "running"
+        # The CLI's manual fire, not the scheduler's schedule-consuming path.
+        try:
+            run = requests.enqueue_task_run(task.id, task=task)
+        except ValueError as exc:
+            # The guard lives in the enqueue transaction. A paused Task is
+            # refused; a retired one-shot can still be run by hand.
+            if str(exc) == f"definition '{task_id}' is disabled":
+                return jsonify({"ok": False, "code": "task_paused"}), 409
+            if not store.get_definition_record("scheduled", task_id):
+                return jsonify({"ok": False, "code": "task_not_found"}), 404
+            return jsonify({"ok": False, "code": "task_run_refused"}), 409
+    finally:
+        store.close()
+    publish_definitions_updated(definition_type="scheduled")
+    return jsonify({"ok": True, "queued": busy, "run": {"id": run.id, "status": "queued",
+                    "run_type": run.request_type, "definition_id": task.id}})
+
+
 def harness_task_detail(task_id: str):
+    from storage.waits import add_wait_detail
+
     ui_server = _ui_server()
     with ui_server._harness_store(read_only=True) as store:
         task = store.get_scheduled_task(task_id)
+        add_wait_detail(store, task)
     if not task:
         return ui_server._coded_error_response("not_found", "Task not found", 404)
     return jsonify({"ok": True, "task": task})
@@ -299,9 +364,12 @@ def harness_watches_list():
 
 
 def harness_watch_detail(watch_id: str):
+    from storage.waits import add_wait_detail
+
     ui_server = _ui_server()
     with ui_server._harness_store(read_only=True) as store:
         watch = store.get_watch(watch_id)
+        add_wait_detail(store, watch)
     if not watch:
         return ui_server._coded_error_response("not_found", "Watch not found", 404)
     return jsonify({"ok": True, "watch": watch})
@@ -518,6 +586,9 @@ def harness_run_detail(run_id: str):
 
 
 def register_harness_routes(app) -> None:
+    app.route("/api/harness/waits", methods=["GET"])(harness_waits)
+    app.route("/api/harness/waits/counts", methods=["GET"])(harness_wait_counts)
+    app.route("/api/harness/tasks/<task_id>/run", methods=["POST"])(harness_task_run)
     app.route("/api/harness/counts", methods=["GET"])(harness_counts)
     app.route("/api/harness/tasks", methods=["GET"])(harness_tasks_list)
     app.route("/api/harness/tasks/<task_id>", methods=["GET"])(harness_task_detail)
