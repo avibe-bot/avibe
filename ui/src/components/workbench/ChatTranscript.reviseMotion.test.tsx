@@ -1098,4 +1098,33 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     expect(inputAfter.value).toBe('sk-citation-shift-draft');
     view.unmount();
   });
+
+  it('(image-find) excludes dataFindRanges from block signatures so Find on image alt text + rewrite keeps unchanged paragraph DOM nodes', () => {
+    const tail = '![回归图表](/api/media/tok_chart) 末尾不变段。';
+    const text1 = `第一段旧文案。\n\n${tail}`;
+    const text2 = `第一段改写后的新文案。\n\n${tail}`;
+
+    const wrap = (content: string, findQuery?: string) => (
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <Markdown content={content} findQuery={findQuery} stableBlocks />
+        </MemoryRouter>
+      </I18nextProvider>
+    );
+
+    const view = render(wrap(text1));
+    const root = view.container.querySelector('.vr-markdown') as HTMLElement;
+    expect(root.children).toHaveLength(2);
+    const endBefore = root.children[1];
+
+    // Open Find matching the image's alt text (injects dataFindRanges on the img node),
+    // then rewrite the first paragraph while Find stays open.
+    view.rerender(wrap(text1, '回归图表'));
+    expect(root.children[1]).toBe(endBefore);
+
+    view.rerender(wrap(text2, '回归图表'));
+    expect(root.children).toHaveLength(2);
+    expect(root.children[1]).toBe(endBefore);
+    view.unmount();
+  });
 });

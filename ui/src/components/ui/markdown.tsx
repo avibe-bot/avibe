@@ -876,7 +876,9 @@ function signatureOfReactNode(node: React.ReactNode): string {
         k === 'dataCitationStart' ||
         k === 'dataCitationEnd' ||
         k === 'data-citation-start' ||
-        k === 'data-citation-end'
+        k === 'data-citation-end' ||
+        k === 'dataFindRanges' ||
+        k === 'data-find-ranges'
       ) {
         continue;
       }
