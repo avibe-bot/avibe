@@ -242,10 +242,8 @@ def _model_hub_failure(
         projection = project(turn_id.strip(), backend=backend)
         if not isinstance(projection, TurnOutcomeProjectionInput):
             continue
-        now_fn = getattr(gateway, "_now", None)
-        now = now_fn() if callable(now_fn) else None
         return (
-            render_turn_outcome_copy(projection, _controller_language(controller), now=now),
+            render_turn_outcome_copy(projection, _controller_language(controller)),
             projection.local_error_detail,
             projection,
         )

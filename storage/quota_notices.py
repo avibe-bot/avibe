@@ -67,17 +67,16 @@ def plain_text(conn: Connection, sid: str, mid: str, metadata: Row, content: Row
         turn = deliveries.get_turn(conn, metadata["turn_id"]) if metadata.get("turn_id") else None
         if turn and turn["session_id"] == sid and turn["terminal_outcome"] == "failed":
             cut = deliveries._json_object(turn["terminal_evidence_json"]).get("ending") or {}
-            if (cut.get("cause") == "quota_cut" and cut.get("turn_id") == turn["id"]
+            if (cut.get("cause") == "quota_cut" and cut.get("turn_id") == turn["id"] and cut.get("quota_delivery_id")
                     and cut.get("at") == turn["terminal_at"] and mid in _notice_ids(conn, turn)):
                 if content is not None:
-                    if cut.get("quota_delivery_id"):
-                        try:
-                            from core.backend_failure_retry import has_newer_work, work_finished_since
+                    try:
+                        from core.backend_failure_retry import has_newer_work, work_finished_since
 
-                            if not has_newer_work(conn, turn) and work_finished_since(conn, turn):
-                                content["retry_done"] = True
-                        except Exception:
-                            logger.warning("Could not check completion for Message=%s", mid)
+                        if not has_newer_work(conn, turn) and work_finished_since(conn, turn):
+                            content["retry_done"] = True
+                    except Exception:
+                        logger.warning("Could not check completion for Message=%s", mid)
                     notice: Row = {"source": cut["source_label"], "waiting": False}
                     if not content.get("retry_done") and future_reset(cut):
                         notice["reset_at"] = cut["reset_at"]
@@ -143,26 +142,42 @@ def _projection(conn: Connection, sid: str, *, timed: bool = True) -> tuple[str,
     ids = [cut["notice_id"]] if cut.get("notice_id") else _notice_ids(conn, turn)
     if not ids:
         return None
-    now = datetime.now(timezone.utc)
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
              "source": cut["source_label"], "since": cut["at"]}
     notice: Row = {"source": cut["source_label"], "waiting": True}
-    reset = future_reset(cut, now)
+    reset = future_reset(cut)
     if reset:
         field["reset_at"] = cut["reset_at"]
         notice["reset_at"] = cut["reset_at"]
-    text = waiting_text(cut, reset, now=now) if timed else waiting_text(cut, None)
+    text = waiting_text(cut, reset) if timed else waiting_text(cut, None)
     return ids[0], text, {} if running else field, notice
 
 
-def waiting_text(cut: Row, reset: datetime | None, *, now: datetime | None = None) -> str:
+def waiting_text(cut: Row, reset: datetime | None) -> str:
     from core.handlers.model_hub.provenance import quota_reset_duration
 
     language = cut.get("notice_language", "en")
-    duration = quota_reset_duration(reset, language, now=now or datetime.now(timezone.utc)) if reset else None
+    duration = (
+        quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language)
+        if reset and reset.tzinfo is not None else None
+    )
     if duration:
         return t("modelHub.recovery.quota_continue_reset", language, source=cut["source_label"], duration=duration)
     return t("modelHub.recovery.quota_continue", language, source=cut["source_label"])
+
+
+def plain_room_text(cut: Row, reset: datetime | None) -> str:
+    """Room-only fallback for a deferred quota notice whose wait already ended."""
+    from core.handlers.model_hub.provenance import quota_reset_duration
+
+    language = cut.get("notice_language", "en")
+    duration = (
+        quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language)
+        if reset and reset.tzinfo is not None else None
+    )
+    if duration:
+        return t("modelHub.recovery.quota_reset", language, source=cut["source_label"], duration=duration)
+    return t("modelHub.recovery.quota", language, source=cut["source_label"])
 
 
 def refresh_new(engine: Engine, row: Row) -> Row:

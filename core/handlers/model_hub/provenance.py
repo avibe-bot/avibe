@@ -849,16 +849,8 @@ def project_turn_outcome_copy(
     )
 
 
-def quota_reset_duration(
-    reset_at: datetime | None,
-    language: str,
-    *,
-    now: datetime | None = None,
-) -> str | None:
-    """Relative duration until ``reset_at``, always rounded up; None when missing or past."""
-    if reset_at is None or reset_at.tzinfo is None:
-        return None
-    seconds = (reset_at - (now or datetime.now(timezone.utc))).total_seconds()
+def quota_reset_duration(seconds: float, language: str) -> str | None:
+    """Relative duration for ``seconds``, always rounded up; None when not positive."""
     if seconds <= 0:
         return None
     if seconds < 300:
@@ -883,7 +875,7 @@ def render_turn_outcome_copy(
     projection: TurnOutcomeProjectionInput,
     language: str,
     *,
-    now: datetime | None = None,
+    include_reset_time: bool = True,
 ) -> str | None:
     copy = project_turn_outcome_copy(projection)
     if copy is None:
@@ -891,7 +883,9 @@ def render_turn_outcome_copy(
     if projection.quota_notice is not None:
         # The notice replaces the entire ending, including any upstream diagnostic.
         quota = projection.quota_notice
-        duration = quota_reset_duration(quota.reset_at, language, now=now)
+        if not include_reset_time or quota.reset_at is None or quota.reset_at.tzinfo is None:
+            return i18n_t("modelHub.recovery.quota", language, source=quota.source)
+        duration = quota_reset_duration((quota.reset_at - datetime.now(timezone.utc)).total_seconds(), language)
         if duration is None:
             return i18n_t("modelHub.recovery.quota", language, source=quota.source)
         return i18n_t("modelHub.recovery.quota_reset", language, source=quota.source, duration=duration)
