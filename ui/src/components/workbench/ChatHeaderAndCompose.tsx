@@ -54,8 +54,10 @@ export interface ComposeProps {
   // this is the REASON and not a boolean. "Archived, read-only" is the wrong sentence
   // on a runtime-owned row that was never archived.
   readOnlyReason: SessionReadOnlyReason | null;
-  /** A Bot's conversation: the Bot's name, for the "working" placeholder. */
+  /** A Bot's conversation, or a topic with it: the Bot's name, for the "working" placeholder. */
   botName?: string | null;
+  /** False where no files can be sent (a topic with a partner). */
+  attachable?: boolean;
   /** A message sent while the Session works reaches it at once (the steer setting), as in a Bot's
    *  conversation, so the composer promises no queue. */
   sendsNow?: boolean;
@@ -63,7 +65,7 @@ export interface ComposeProps {
   voiceTarget: VoiceTarget;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, attachable = true, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -88,6 +90,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         readVoiceContext={readVoiceContext}
         readHeldRevision={readHeldRevision}
         layout="stacked"
+        attachable={attachable}
         actions={actions}
         // Read-only archived session: reuse the composer's own disabled +
         // placeholder props rather than swapping in a notice bar. ``busy`` is NOT
@@ -299,11 +302,13 @@ export interface ChatHeaderBarProps {
   onResetConversation?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
   titleFieldRef?: React.Ref<TitleFieldHandle>;
+  /** A topic with a partner: whose face stands before the title. */
+  topicPartner?: { name: string; avatar: BotAvatarSpec | null } | null;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onResetConversation, titleFieldRef }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onResetConversation, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -445,6 +450,11 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         >
           <ArrowLeft className="size-3.5" />
         </Button>
+        {topicPartner && (
+          <span role="img" aria-label={topicPartner.name} title={topicPartner.name} className="-mr-1 inline-grid shrink-0">
+            <BotAvatar avatar={topicPartner.avatar} name={topicPartner.name} size={24} inList />
+          </span>
+        )}
         {conversationBot ? (
           <BotConversationTitle bot={conversationBot} />
         ) : (

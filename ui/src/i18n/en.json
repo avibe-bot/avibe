@@ -10465,7 +10465,10 @@
     "new": {
       "title": "New topic",
       "whoLabel": "Choose agent",
-      "removeProject": "Keep it out of {{name}}"
+      "removeProject": "Keep it out of {{name}}",
+      "withWhom": "With",
+      "fresh": "Start fresh",
+      "noFilesYet": "Files cannot go into a topic with a Bot yet. Take them out, or choose Start fresh."
     }
   },
   "letters": {

@@ -35,6 +35,19 @@ export const isAgentRenderedNotice = (message: {
 // becomes transcript-visible exactly once: when the flush mints it ``annotation``.
 export const isTranscriptMessage = (message: { type: string }): boolean => specFor(message.type).transcript;
 
+// What the owner wrote in a topic with a partner reaches the partner in its main chat, as
+// what is written in a bound room does. It is said in the topic, so the main chat does not
+// show it a second time (Product, 2026-12-25).
+export const isTopicInput = (message: {
+  type: string;
+  metadata?: Record<string, unknown> | null;
+}): boolean => {
+  const origin = message.metadata?.im_origin;
+  return message.type === 'harness'
+    && typeof origin === 'object' && origin !== null
+    && (origin as { platform?: unknown }).platform === 'avibe';
+};
+
 type TerminalMessageCandidate = {
   type: string;
   metadata?: Record<string, unknown> | null;

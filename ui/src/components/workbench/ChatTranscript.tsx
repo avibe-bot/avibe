@@ -228,7 +228,7 @@ interface TranscriptProps {
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
   onQuoteSelection: (text: string) => void;
-  onAskInNewSession: (text: string) => void;
+  onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
   // POST a message (409), and Quote would insert into a composer that can never

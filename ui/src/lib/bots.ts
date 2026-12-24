@@ -27,6 +27,8 @@ export type Bot = {
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
+  /** When the user last wrote to it (ISO); owner rows only. */
+  last_user_message_at?: string;
 };
 
 /** The places for custom Bots, as `GET /api/bots` sends them beside the list
@@ -253,6 +255,7 @@ export function parseBot(value: unknown): Bot | null {
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
     ...(status ? { agent_status: status } : {}),
+    ...(typeof raw.last_user_message_at === 'string' ? { last_user_message_at: raw.last_user_message_at } : {}),
   };
 }
 

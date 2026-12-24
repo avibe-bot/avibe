@@ -10,7 +10,7 @@ import type { VibeAgentBrief } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
-import { isSelectableAgent, liveBotAgentNames } from '@/lib/bots';
+import { isSelectableAgent, liveBotAgentNames, type Bot } from '@/lib/bots';
 import { desktopDragRegion } from '@/lib/desktopShell';
 import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
@@ -22,6 +22,7 @@ import { useNewSession } from '@/lib/useNewSession';
 import { AgentRoutePicker } from '../AgentRoutePicker';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
 import { NewTopicChips } from './NewTopicChips';
+import { lastSpokenBot, NewTopicWho, type NewTopicWith } from './NewTopicWho';
 import {
   beginNewTopicSend,
   clearNewTopicDraft,
@@ -39,6 +40,7 @@ import {
 } from './newTopicDraft';
 
 const NEW_TOPIC_POST_TIMEOUT_MS = 60_000;
+const NO_BOTS: readonly Bot[] = [];
 
 interface PendingNavigation {
   sessionId: string;
@@ -73,7 +75,7 @@ const NewTopicPageInner: React.FC = () => {
   const isDesktop = useIsDesktop();
   const surfaceActive = useRouteSurfaceActive();
   const { capabilities } = useInstanceAuthorization();
-  const { bots, listed: botsListed } = useBots();
+  const { bots, listed: botsListed, loaded: botsLoaded, canManage: canTalkInTopics, displayName, botForHandle } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
@@ -109,10 +111,25 @@ const NewTopicPageInner: React.FC = () => {
     writeNewTopicFailedError(errorMessage);
   }, []);
 
+  // With whom: his pick, else the partner he wrote to last as the list first said it, so
+  // that another partner's movement never changes it under his words. Only the owner
+  // opens topics with partners; for others, and without any, it is a fresh Agent.
+  const [picked, setPicked] = useState<NewTopicWith | null>(null);
+  const partners = canTalkInTopics ? bots : NO_BOTS;
+  if (picked === null && canTalkInTopics && botsListed) {
+    const last = lastSpokenBot(bots);
+    setPicked(last ? { kind: 'partner', handle: last.handle } : { kind: 'fresh' });
+  }
+  const partner = picked?.kind === 'partner' && canTalkInTopics ? botForHandle(picked.handle) ?? null : null;
+  // A partner removed meanwhile is nobody to write to: his words wait for a new pick.
+  const partnerGone = picked?.kind === 'partner' && botsListed && partner === null;
+  const whoKnown = !canTalkInTopics || picked !== null || botsLoaded;
+
   const ns = useNewSession({
     active: capabilities.can_chat,
     initialProjectId,
     allowNoProject: true,
+    partner: partner?.handle ?? null,
     continueAfterUnmount: true,
     createTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
     postTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
@@ -277,11 +294,15 @@ const NewTopicPageInner: React.FC = () => {
       const trimmed = text.trim();
       const hasPayload = trimmed.length > 0 || attachments.length > 0;
       if (!hasPayload) return false;
+      if (partner && attachments.length > 0) {
+        writeNewTopicFailedError(t('topics.new.noFilesYet'));
+        return false;
+      }
 
       // Keep the draft in storage in case send fails, even after leaving.
       writeNewTopicDraft(text);
 
-      if (!ns.loaded || projectGone || ns.sending) return false;
+      if (!ns.loaded || !whoKnown || partnerGone || projectGone || ns.sending) return false;
 
       const authorization = authorizeRouteAction();
       if (authorization === null) return false;
@@ -321,7 +342,11 @@ const NewTopicPageInner: React.FC = () => {
       authorizeRouteAction,
       ns,
       pendingNavigation,
+      partner,
+      partnerGone,
       projectGone,
+      t,
+      whoKnown,
     ],
   );
 
@@ -367,6 +392,16 @@ const NewTopicPageInner: React.FC = () => {
           </h1>
         </div>
       </div>
+
+      {partners.length > 0 && picked ? (
+        <NewTopicWho
+          bots={partners}
+          displayName={displayName}
+          value={picked}
+          onChange={setPicked}
+          disabled={busySending}
+        />
+      ) : null}
 
       {/* Empty transcript area (matches P10); overflow-hidden keeps landscape/keyboard tight viewports clean. */}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 overflow-hidden px-6 text-center">
@@ -425,7 +460,7 @@ const NewTopicPageInner: React.FC = () => {
           ) : null}
 
           <NewTopicChips
-            agents={selectableAgents}
+            agents={partner ? null : selectableAgents}
             selectedAgent={selectedAgent}
             fallbackAgentLabel={fallbackAgentLabel}
             fallbackBackend={ns.agentRoute.agent_backend}
@@ -440,7 +475,9 @@ const NewTopicPageInner: React.FC = () => {
             ref={composerRef}
             stageMedia
             layout="stacked"
-            actions={
+            // A partner answers as itself, and takes no files here yet.
+            attachable={!partner}
+            actions={partner ? null : (
               <AgentRoutePicker
                 presentation="compact"
                 agentLocked
@@ -455,20 +492,22 @@ const NewTopicPageInner: React.FC = () => {
                 shortcutEnabled={surfaceActive && !busySending && ns.loaded}
                 onReturnFocus={() => composerRef.current?.focusInput()}
               />
-            }
+            )}
             onSend={handleSend}
             onDraftChange={handleDraftChange}
             initialDraft={initialDraft}
-            placeholder={t('newSession.placeholder')}
-            holdPlaceholder={t('voice.composer.homePlaceholder')}
-            voiceTarget={{
+            placeholder={partner ? t('bots.conversation.placeholder', { name: displayName(partner) }) : t('newSession.placeholder')}
+            holdPlaceholder={partner
+              ? t('voice.composer.botPlaceholder', { name: displayName(partner) })
+              : t('voice.composer.homePlaceholder')}
+            voiceTarget={partner ? { name: displayName(partner), avatar: partner.avatar } : {
               name: activeProject?.display_name ?? '',
               title: activeProject
                 ? t('voice.composer.toNewSession', { project: activeProject.display_name })
                 : t('voice.composer.toHere'),
             }}
-            disabled={busySending || !ns.loaded}
-            sendDisabled={Boolean(activeUncertain) || projectGone}
+            disabled={busySending || !ns.loaded || !whoKnown}
+            sendDisabled={Boolean(activeUncertain) || partnerGone || projectGone}
             autoFocus
           />
         </div>

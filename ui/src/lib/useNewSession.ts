@@ -26,6 +26,8 @@ interface UseNewSessionOptions {
   initialProjectId?: string | null;
   /** Without a pick the chat stands in no Project, instead of the most recent one (NewTopicPage). Default false. */
   allowNoProject?: boolean;
+  /** The partner the chat is with: it answers as itself, so no Agent, model or speed is sent. */
+  partner?: string | null;
   /** Let an already-begun Send finish even after the page unmounts (NewTopicPage). Default false. */
   continueAfterUnmount?: boolean;
   /** Optional timeout (ms) applied ONLY to creating the session (ends as failed). */
@@ -164,6 +166,7 @@ export function useNewSession({
   active = true,
   initialProjectId = null,
   allowNoProject = false,
+  partner = null,
   continueAfterUnmount = false,
   createTimeoutMs,
   postTimeoutMs,
@@ -448,14 +451,15 @@ export function useNewSession({
       if (routeForCreate.model) overrides.model = routeForCreate.model;
       if (routeForCreate.reasoning_effort) overrides.reasoning_effort = routeForCreate.reasoning_effort;
       if (speed === 'fast') overrides.speed = 'fast';
-      const selection = JSON.stringify([projectId, overrides]);
+      const fields: Partial<WorkbenchSessionCreate> = partner ? { partner } : overrides;
+      const selection = JSON.stringify([projectId, fields]);
       try {
         let pending = pendingSessionRef.current;
         if (!pending || pending.selection !== selection) {
           let createTimer: ReturnType<typeof setTimeout> | null = null;
           let session: Awaited<ReturnType<typeof createSessionForProject>>;
           try {
-            const createPromise = createSessionForProject(projectId, overrides);
+            const createPromise = createSessionForProject(projectId, fields);
             session = createTimeoutMs && createTimeoutMs > 0
               ? await Promise.race([
                   createPromise,
@@ -564,7 +568,7 @@ export function useNewSession({
         }
       }
     },
-    [loaded, target, inNoProject, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, createTimeoutMs, postTimeoutMs, onUncertainRef, onFailedRef],
+    [loaded, target, inNoProject, partner, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, createTimeoutMs, postTimeoutMs, onUncertainRef, onFailedRef],
   );
 
   const clearUncertain = useCallback(() => {

@@ -25,8 +25,8 @@ const AgentChipFace: React.FC<{ backend: string | null | undefined; size: number
 );
 
 export interface NewTopicChipsProps {
-  /** Selectable Agents (Agents only in this step). */
-  agents: readonly VibeAgentBrief[];
+  /** Selectable Agents for a fresh one; null when the topic is with a partner. */
+  agents: readonly VibeAgentBrief[] | null;
   /** Currently active Agent (resolved from user pick or project/global default). */
   selectedAgent: VibeAgentBrief | null;
   /** Fallback display name when agents are still loading. */
@@ -48,7 +48,7 @@ const ITEM_CLASS =
 
 /**
  * What stands right above the new-topic composer (ui/design: topics/one-list/phone-new-topic):
- * 1. Who answers (Agents only in this step), already chosen
+ * 1. For a fresh Agent: which one, already chosen
  * 2. Only from a Project's own ＋: that Project, a mark that can be taken off. No Project
  *    is ever asked for.
  */
@@ -82,9 +82,11 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
     refs.current[(from + delta + count) % count]?.focus();
   };
 
+  if (!agents && !project) return null;
+
   return (
     <div data-new-topic-who="" className="flex flex-wrap items-center gap-2">
-      <Popover open={agentOpen} onOpenChange={setAgentOpen}>
+      {agents ? <Popover open={agentOpen} onOpenChange={setAgentOpen}>
         <PopoverTrigger asChild>
           <button
             type="button"
@@ -146,7 +148,7 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
             })}
           </div>
         </PopoverContent>
-      </Popover>
+      </Popover> : null}
 
       {project ? (
         <span
