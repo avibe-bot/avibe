@@ -94,8 +94,7 @@ def test_cli_stamp_inspection_opens_existing_registry_read_only(tmp_path, monkey
     assert cli._current_sqlite_revision() is None and not path.exists()
 
 
-@pytest.mark.parametrize('empty', [True, False])
-def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path, original_cut_graph, empty):
+def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path, original_cut_graph):
     db = tmp_path / 'vibe.sqlite'
     graph = ScriptDirectory.from_config(migrations.alembic_config(db))
     parent = graph.get_revision(device_boundary(graph).down_revision)
@@ -103,16 +102,8 @@ def test_invalid_parent_upgrade_rolls_back_before_parent_stamp(tmp_path, origina
     migrations.run_migrations(db, revision=previous)
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute('DROP INDEX ix_messages_turn_id')
-        if not empty:
-            conn.execute("INSERT INTO state_meta VALUES ('personal-setting', 'true', 'today')")
-    if empty:
+    with pytest.raises(RuntimeError, match='missing required index ix_messages_turn_id'):
         migrations.run_migrations(db)
-        with closing(sqlite3.connect(db)) as conn:
-            assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name='ix_messages_turn_id'").fetchone()
-        db, = tmp_path.glob('vibe.sqlite.unfinished-*')
-    else:
-        with pytest.raises(RuntimeError, match='missing required index ix_messages_turn_id'):
-            migrations.run_migrations(db)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute('SELECT version_num FROM alembic_version').fetchall() == [(previous,)]
 

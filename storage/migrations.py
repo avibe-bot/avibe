@@ -707,121 +707,126 @@ def run_migrations(
     from core import device_channel_release
 
     original = db_path or paths.get_sqlite_state_path()
-    candidate = revision == 'head' and not move_empty and _startup_head() is not None
-    cfg = alembic_config(original) if device_channel_release.SHIPS_V1 and not candidate else None
-    if cfg is not None and move_empty:
-        # Only the service owner opts into the breaking empty move. A lazy
-        # opener can coexist with a previous-generation service.
-        cfg.attributes['move_empty'] = True
-    binding = _migration_binding(original, cfg)
+    bootstrap = revision == 'head' and not move_empty
+    candidate = bootstrap and _startup_head() is not None
+    cfg = None
+    if bootstrap and device_channel_release.SHIPS_V1:
+        # Select the path once. Do not make a second identity check until we hold
+        # the lock: another builder might publish between those two observations.
+        binding = RegistryBinding(original)
+    else:
+        cfg = alembic_config(original) if device_channel_release.SHIPS_V1 else None
+        if cfg is not None and move_empty:
+            # Only the service owner opts into the breaking empty move.
+            cfg.attributes['move_empty'] = True
+        binding = _migration_binding(original, cfg)
     target_db = binding.path if binding is not None else resolve_sqlite_path(original)
     guard_source_checkout_default_state_migration(target_db)
     # The optional empty move must yield to ordinary database work. Ordinary
     # repair retains the unbounded lock it owns for migration and validation.
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=0 if move_empty else None):
         with _MIGRATION_LOCK:
-            bootstrap = revision == 'head' and not move_empty
-            if bootstrap and not any(os.path.lexists(f'{target_db}{s}') for s in _DB_FILES):
+            if bootstrap:
                 if binding is not None:
-                    binding.check()
-                return _build_first_database(target_db)
+                    if binding.identity is None:
+                        binding = RegistryBinding(original)
+                        if binding.path != target_db:
+                            raise IncompatibleDatabaseRevisionError('Registry path changed since selection')
+                    else:
+                        binding.check()
+                absent = binding is None or binding.identity is None
+                if absent and not any(os.path.lexists(f'{target_db}{s}') for s in _DB_FILES):
+                    return _build_first_database(target_db, binding)
+                if binding is not None and not candidate:
+                    cfg = alembic_config(original, binding=binding)
             if candidate:
                 decision = _current_head_preflight(binding)
                 if decision is not None:
                     require_upgrade_space(target_db, decision)
                     return decision
                 cfg = alembic_config(original, binding=binding)
-            try:
-                return _run_migrations_locked(
-                    target_db, revision=revision, prune_backups_after_upgrade=prune_backups_after_upgrade,
-                    **({'cfg': cfg} if cfg is not None else {}),
-                )
-            except Exception as exc:
-                if not bootstrap or not re.search(
-                    r'duplicate column name: |(?:table|index) \S+ already exists|compatible schema is missing required index ',
-                    str(exc),
-                ) or not _empty_interrupted_registry(target_db):
-                    raise
-                return _build_first_database(target_db, interrupted=True)
+            return _run_migrations_locked(
+                target_db,
+                revision=revision,
+                prune_backups_after_upgrade=prune_backups_after_upgrade,
+                **({'cfg': cfg} if cfg is not None else {}),
+            )
 
 
 _DB_FILES = ('', '-wal', '-shm', '-journal')
 
 
-def _empty_interrupted_registry(path: Path) -> bool:
-    """Only the stamp and bootstrap metadata may exist. Never infer emptiness from the stamp alone."""
-    from storage.device_empty_move import both_siblings_absent
-    from vibe.runtime import registry_upgrade_allowed
-
-    if not registry_upgrade_allowed(path) or not both_siblings_absent(path):
-        return False
+def _discard_build_file(path: Path) -> None:
     try:
-        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db:
-            db.execute('BEGIN IMMEDIATE')
-            stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
-            graph = _script_directory(alembic_config(path))
-            if len(stamps) != 1 or stamps[0][0] not in {r.revision for r in graph.walk_revisions()}:
-                return False
-            for table in _table_names(db) - {'alembic_version', 'state_meta'}:
-                quoted = table.replace('"', '""')
-                if db.execute(f'SELECT 1 FROM "{quoted}" LIMIT 1').fetchone():
-                    return False
-            markers = {('device.storage.new-registry.v1', 'true'), ('vault_audit_snapshot_high_water', '0')}
-            epoch = read_compatibility_epoch(db)
-            if epoch is not None:
-                markers.add(('compatibility_epoch', str(epoch)))
-            return all(row in markers for row in db.execute('SELECT key,value_json FROM state_meta'))
-    except (sqlite3.Error, CompatibilityEpochError):
-        return False
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning('Could not remove SQLite build file %s: %s', path.name, exc)
 
 
 def _publish_database(source: Path, target: Path) -> None:
-    from storage.mobile_store_file import rename_exclusive
+    from storage.mobile_store_file import UnsupportedPublication, rename_exclusive
 
-    _fsync_file(source)
-    deadline = time.monotonic() + 3
-    while True:
+    try:
+        rename_exclusive(source, target)
+    except UnsupportedPublication:
         try:
-            rename_exclusive(source, target)
-            break
-        except PermissionError as exc:
-            if getattr(exc, 'winerror', None) not in (5, 32) or time.monotonic() >= deadline:
+            os.link(source, target)  # The private name is unlinked in finally.
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM):
                 raise
-            time.sleep(0.1)
-    _fsync_directory(target.parent)
+            # Some filesystems have neither primitive. Only cooperating creators
+            # are excluded between this final check and ordinary POSIX rename.
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                os.rename(source, target)
+            else:
+                raise FileExistsError(target) from exc
 
 
-def _build_first_database(target: Path, *, interrupted: bool = False) -> MigrationPreflight:
-    """Under the target's migration lock, publish all pre-bridge DDL and stamps together."""
+def _build_first_database(target: Path, binding: RegistryBinding | None) -> MigrationPreflight:
+    """Under the real migration lock, publish pre-bridge DDL and stamps together."""
     prefix = f'.{target.name}.building-'
-    for entry in target.parent.iterdir():
-        if entry.name.startswith(prefix) and re.fullmatch(r'[0-9a-f]{32}(?:-wal|-shm|-journal)?', entry.name[len(prefix):]):
-            entry.unlink()
+    try:
+        for entry in target.parent.iterdir():
+            if entry.name.startswith(prefix) and re.fullmatch(r'[0-9a-f]{32}(?:-wal|-shm|-journal)?', entry.name[len(prefix):]):
+                _discard_build_file(entry)
+    except OSError as exc:
+        logger.warning('Could not list SQLite build files: %s', exc)
     stage = target.with_name(prefix + uuid.uuid4().hex)
     try:
-        result = _run_migrations_locked(stage, revision='head', prune_backups_after_upgrade=False)
-        with closing(sqlite3.connect(stage)) as db:
-            if db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
+        cfg = alembic_config(stage)
+        result = _run_migrations_locked(stage, revision='head', prune_backups_after_upgrade=False, cfg=cfg)
+        staged = _migration_binding(stage, cfg)
+        with closing(_open_existing_for_write(stage, staged)) as db:
+            busy, frames, copied = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+            if busy or frames != copied:
                 raise sqlite3.OperationalError('The new database is still in use')
-        if interrupted:
-            with closing(sqlite3.connect(target.as_uri() + '?mode=rw', uri=True)) as db:
-                if db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
-                    raise sqlite3.OperationalError('The old database is still in use')
-            if not _empty_interrupted_registry(target) or any(os.path.lexists(f'{target}{s}') for s in _DB_FILES[1:]):
-                raise IncompatibleDatabaseRevisionError('Cannot replace a changed or open registry')
-            kept = target.with_name(f'{target.name}.unfinished-{time.time_ns()}')
-            _publish_database(target, kept)
-            logger.warning('Kept the empty interrupted registry as %s', kept.name)
-            # A crash between renames leaves the original safe and the next start free to build anew.
-        _publish_database(stage, target)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                if staged is not None:
+                    staged.check()
+                _fsync_file(stage)
+                if binding is not None:
+                    binding.check()
+                if any(os.path.lexists(f'{p}{s}') for p in (stage, target) for s in _DB_FILES[1:]):
+                    raise IncompatibleDatabaseRevisionError('SQLite recovery files present before publication')
+                _publish_database(stage, target)
+                break
+            except PermissionError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        _fsync_directory(target.parent)
         return result
     except Exception as exc:
         if _is_disk_full_error(exc):
-            raise DatabaseDiskFullError(rollback_confirmed=not interrupted and not target.exists()) from exc
+            raise DatabaseDiskFullError(rollback_confirmed=not target.exists()) from exc
         raise
     finally:
         for suffix in _DB_FILES:
-            Path(f'{stage}{suffix}').unlink(missing_ok=True)
+            _discard_build_file(Path(f'{stage}{suffix}'))
 
 
 def _run_migrations_locked(
