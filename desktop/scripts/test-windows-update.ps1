@@ -20,17 +20,23 @@ function Start-Process {
     if ($returnProcess) { return $process }
 }
 
+$isDisposableCiRunner = ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted')
+
 function New-TrustedTestCodeSignCert([string]$SubjectCn) {
+    if (-not $isDisposableCiRunner) {
+        throw 'Refusing to modify host certificate stores outside a disposable GitHub-hosted CI runner'
+    }
     $cert = New-SelfSignedCertificate `
         -Type CodeSigningCert `
         -Subject "CN=$SubjectCn" `
         -KeyExportPolicy Exportable `
         -CertStoreLocation 'Cert:\CurrentUser\My' `
         -NotAfter (Get-Date).AddHours(1)
+    # Register before opening LocalMachine\Root so CurrentUser\My is always cleaned on error.
+    $createdCerts.Add($cert)
     $rootStore = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
     $rootStore.Open('ReadWrite')
     try { $rootStore.Add($cert) } finally { $rootStore.Close() }
-    $createdCerts.Add($cert)
     return $cert
 }
 
@@ -95,10 +101,7 @@ try {
     $ps51DeletedTarget = -not (Test-Path -LiteralPath (Join-Path $probeExt 'probe.txt'))
     Write-Output "PS51_NESTED_JUNCTION_PROBE: ps_version=$($PSVersionTable.PSVersion) deleted_target=$ps51DeletedTarget"
 
-    # Build real executables & real Authenticode test certs (NO stubbing of Get-AuthenticodeSignature).
-    $goodCert = New-TrustedTestCodeSignCert 'YUHAO CHEN'
-    $wrongPubCert = New-TrustedTestCodeSignCert 'Other Publisher'
-
+    # Build real executables; real Authenticode host-store signing runs ONLY on disposable GitHub-hosted CI runners.
     function Build-App($path, $version, $marker, $class) {
         $source = @"
 using System;
@@ -134,11 +137,15 @@ public class $class {
     Copy-Item -LiteralPath $driverUnsigned -Destination $driver
     Copy-Item -LiteralPath $oldUnsigned -Destination $oldWrongPub
     Copy-Item -LiteralPath $driverUnsigned -Destination $driverWrongPub
-    Set-TestPeSignature $old $goodCert
-    Set-TestPeSignature $next $goodCert
-    Set-TestPeSignature $driver $goodCert
-    Set-TestPeSignature $oldWrongPub $wrongPubCert
-    Set-TestPeSignature $driverWrongPub $wrongPubCert
+    if ($isDisposableCiRunner) {
+        $goodCert = New-TrustedTestCodeSignCert 'YUHAO CHEN'
+        $wrongPubCert = New-TrustedTestCodeSignCert 'Other Publisher'
+        Set-TestPeSignature $old $goodCert
+        Set-TestPeSignature $next $goodCert
+        Set-TestPeSignature $driver $goodCert
+        Set-TestPeSignature $oldWrongPub $wrongPubCert
+        Set-TestPeSignature $driverWrongPub $wrongPubCert
+    }
 
     $installer = Join-Path $root 'installer.exe'
     Add-Type -TypeDefinition @'
@@ -301,66 +308,7 @@ public class Installer {
         throw 'Installation was modified when backup copy failed'
     }
 
-    # --- Items 1, 2, 4, B5, C: Happy signed forward install -> real signed rollback (with CWD inside $INSTDIR) ---
-    $rbParent = Join-Path $root 'rb-happy'
-    $rbDir = Join-Path $rbParent 'Avibe'
-    $rbBackup = Join-Path $rbParent '.avibe-rollback-previous'
-    $rbFwdStage = Join-Path $root 'stage-rb-fwd'
-    $rbBackStage = Join-Path $root 'stage-rb-back'
-    foreach ($d in @($rbDir, (Join-Path $rbDir 'computer-use'), $rbFwdStage, $rbBackStage)) { [IO.Directory]::CreateDirectory($d) | Out-Null }
-    Copy-Item -LiteralPath $old -Destination (Join-Path $rbDir 'app.exe')
-    Copy-Item -LiteralPath $driver -Destination (Join-Path $rbDir 'computer-use\cua-driver.exe')
-    [IO.File]::WriteAllText((Join-Path $rbDir 'resources.txt'), 'previous resources')
-    $rbRuntimeId = Write-TestRuntimeBundle $rbDir 'old-runtime-zip-bytes'
-    [IO.File]::WriteAllText((Join-Path $root 'mode'), 'success')
-    $fwdReqPath = Join-Path $root 'rb-fwd-request.json'
-    [pscustomobject]@{
-        action='install'; directory=$rbDir; staging=$rbFwdStage; executable=(Join-Path $rbDir 'app.exe');
-        installer=$installer; version='3.1.2'; pid=2147483647; rollbackBackup=$rbBackup
-    } | ConvertTo-Json | Set-Content -LiteralPath $fwdReqPath -Encoding UTF8
-    & {
-        function Add-Type { throw 'Forward install attempted a failure dialog' }
-        & "$PSScriptRoot/../src-tauri/src/update_windows.ps1" -Request $fwdReqPath
-    }
-    if (Test-Path -LiteralPath $rbFwdStage) { throw 'Forward install did not delete staging dir' }
-    if (-not (Test-Path -LiteralPath (Join-Path $rbBackup 'app.exe'))) { throw 'Forward install did not keep rollback backup' }
-    if ((Get-FileHash (Join-Path $rbDir 'app.exe')).Hash -ne (Get-FileHash $next).Hash) { throw 'Forward install did not install new version' }
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while (-not (Test-Path -LiteralPath (Join-Path $rbDir 'ran-new'))) {
-        if ([DateTime]::UtcNow -gt $deadline) { throw 'Forward install did not relaunch new app' }
-        Start-Sleep -Milliseconds 100
-    }
-    $fwdAppProc = $fixtureProcesses[$fixtureProcesses.Count - 1]
-    $backReqPath = Join-Path $root 'rb-back-request.json'
-    [pscustomobject]@{
-        action='rollback'; directory=$rbDir; staging=$rbBackStage; executable=(Join-Path $rbDir 'app.exe');
-        backup=$rbBackup; version='3.1.1'; expectedRuntimeId=$rbRuntimeId; pid=$fwdAppProc.Id;
-        errorTitle='Avibe'; errorMessage='Rollback failed'
-    } | ConvertTo-Json | Set-Content -LiteralPath $backReqPath -Encoding UTF8
-    $savedCwd = [Environment]::CurrentDirectory
-    try {
-        [Environment]::CurrentDirectory = $rbDir
-        & {
-            function Add-Type { throw 'Rollback entry attempted a failure dialog' }
-            & "$PSScriptRoot/../src-tauri/src/update_windows.ps1" -Request $backReqPath
-        }
-    } finally {
-        [Environment]::CurrentDirectory = $savedCwd
-    }
-    if (-not $fwdAppProc.WaitForExit(5000)) { throw 'Rollback did not wait for target app process to exit' }
-    if (Test-Path -LiteralPath $rbBackStage) { throw 'Rollback did not delete staging dir' }
-    if ((Get-FileHash (Join-Path $rbDir 'app.exe')).Hash -ne (Get-FileHash $old).Hash) { throw 'Rollback did not restore old executable' }
-    if ([IO.File]::ReadAllText((Join-Path $rbDir 'resources.txt')) -ne 'previous resources') { throw 'Rollback did not restore old resources' }
-    if ((Test-Path -LiteralPath $rbBackup) -or (Test-Path -LiteralPath (Join-Path $rbParent '.avibe-rollback-displaced'))) {
-        throw 'Rollback left backup or displaced directory behind'
-    }
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while (-not (Test-Path -LiteralPath (Join-Path $rbDir 'ran-old'))) {
-        if ([DateTime]::UtcNow -gt $deadline) { throw 'Restored old app was not relaunched after rollback' }
-        Start-Sleep -Milliseconds 100
-    }
-
-    # --- Items 1 & 2 real red tests (NO stubbed Get-AuthenticodeSignature): fail-closed on unsigned/wrong-pub/tampered/bad-driver/bad-runtime-id ---
+    # --- Items 1, 2, 4, B5, C: Real Authenticode-signed rollback & tamper fixtures (disposable CI runner only; hermetic unsigned fail-closed always runs) ---
     function New-SignedRollbackCase([string]$Name) {
         $p = Join-Path $root "rb-neg-$Name"
         $inst = Join-Path $p 'Avibe'
@@ -376,7 +324,73 @@ public class Installer {
         $rtId = Write-TestRuntimeBundle $bak "bundle-$Name"
         return @{ Parent=$p; Inst=$inst; Bak=$bak; Stage=$stg; RtId=$rtId }
     }
-    foreach ($neg in @('unsigned-current', 'unsigned-backup', 'wrong-publisher-backup', 'tampered-backup-exe', 'unsigned-driver', 'wrong-publisher-driver', 'wrong-version', 'runtime-id-mismatch', 'runtime-zip-tampered', 'junction-backup')) {
+
+    if ($isDisposableCiRunner) {
+        $rbParent = Join-Path $root 'rb-happy'
+        $rbDir = Join-Path $rbParent 'Avibe'
+        $rbBackup = Join-Path $rbParent '.avibe-rollback-previous'
+        $rbFwdStage = Join-Path $root 'stage-rb-fwd'
+        $rbBackStage = Join-Path $root 'stage-rb-back'
+        foreach ($d in @($rbDir, (Join-Path $rbDir 'computer-use'), $rbFwdStage, $rbBackStage)) { [IO.Directory]::CreateDirectory($d) | Out-Null }
+        Copy-Item -LiteralPath $old -Destination (Join-Path $rbDir 'app.exe')
+        Copy-Item -LiteralPath $driver -Destination (Join-Path $rbDir 'computer-use\cua-driver.exe')
+        [IO.File]::WriteAllText((Join-Path $rbDir 'resources.txt'), 'previous resources')
+        $rbRuntimeId = Write-TestRuntimeBundle $rbDir 'old-runtime-zip-bytes'
+        [IO.File]::WriteAllText((Join-Path $root 'mode'), 'success')
+        $fwdReqPath = Join-Path $root 'rb-fwd-request.json'
+        [pscustomobject]@{
+            action='install'; directory=$rbDir; staging=$rbFwdStage; executable=(Join-Path $rbDir 'app.exe');
+            installer=$installer; version='3.1.2'; pid=2147483647; rollbackBackup=$rbBackup
+        } | ConvertTo-Json | Set-Content -LiteralPath $fwdReqPath -Encoding UTF8
+        & {
+            function Add-Type { throw 'Forward install attempted a failure dialog' }
+            & "$PSScriptRoot/../src-tauri/src/update_windows.ps1" -Request $fwdReqPath
+        }
+        if (Test-Path -LiteralPath $rbFwdStage) { throw 'Forward install did not delete staging dir' }
+        if (-not (Test-Path -LiteralPath (Join-Path $rbBackup 'app.exe'))) { throw 'Forward install did not keep rollback backup' }
+        if ((Get-FileHash (Join-Path $rbDir 'app.exe')).Hash -ne (Get-FileHash $next).Hash) { throw 'Forward install did not install new version' }
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath (Join-Path $rbDir 'ran-new'))) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'Forward install did not relaunch new app' }
+            Start-Sleep -Milliseconds 100
+        }
+        $fwdAppProc = $fixtureProcesses[$fixtureProcesses.Count - 1]
+        $backReqPath = Join-Path $root 'rb-back-request.json'
+        [pscustomobject]@{
+            action='rollback'; directory=$rbDir; staging=$rbBackStage; executable=(Join-Path $rbDir 'app.exe');
+            backup=$rbBackup; version='3.1.1'; expectedRuntimeId=$rbRuntimeId; pid=$fwdAppProc.Id;
+            errorTitle='Avibe'; errorMessage='Rollback failed'
+        } | ConvertTo-Json | Set-Content -LiteralPath $backReqPath -Encoding UTF8
+        $savedCwd = [Environment]::CurrentDirectory
+        try {
+            [Environment]::CurrentDirectory = $rbDir
+            & {
+                function Add-Type { throw 'Rollback entry attempted a failure dialog' }
+                & "$PSScriptRoot/../src-tauri/src/update_windows.ps1" -Request $backReqPath
+            }
+        } finally {
+            [Environment]::CurrentDirectory = $savedCwd
+        }
+        if (-not $fwdAppProc.WaitForExit(5000)) { throw 'Rollback did not wait for target app process to exit' }
+        if (Test-Path -LiteralPath $rbBackStage) { throw 'Rollback did not delete staging dir' }
+        if ((Get-FileHash (Join-Path $rbDir 'app.exe')).Hash -ne (Get-FileHash $old).Hash) { throw 'Rollback did not restore old executable' }
+        if ([IO.File]::ReadAllText((Join-Path $rbDir 'resources.txt')) -ne 'previous resources') { throw 'Rollback did not restore old resources' }
+        if ((Test-Path -LiteralPath $rbBackup) -or (Test-Path -LiteralPath (Join-Path $rbParent '.avibe-rollback-displaced'))) {
+            throw 'Rollback left backup or displaced directory behind'
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath (Join-Path $rbDir 'ran-old'))) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'Restored old app was not relaunched after rollback' }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+
+    $negCases = if ($isDisposableCiRunner) {
+        @('unsigned-current', 'unsigned-backup', 'wrong-publisher-backup', 'tampered-backup-exe', 'unsigned-driver', 'wrong-publisher-driver', 'wrong-version', 'runtime-id-mismatch', 'runtime-zip-tampered', 'junction-backup')
+    } else {
+        @('unsigned-current', 'unsigned-backup', 'wrong-version', 'runtime-id-mismatch', 'runtime-zip-tampered', 'junction-backup')
+    }
+    foreach ($neg in $negCases) {
         $c = New-SignedRollbackCase $neg
         $reqVersion = '3.1.1'
         $reqRtId = $c.RtId
@@ -416,11 +430,12 @@ public class Installer {
         if ($neg -eq 'junction-backup') { Remove-AvibePathNoFollow $reqBackup }
     }
 
-    # --- Item 4 real red test: tamper backup AFTER ready while helper waits on live pid -> post-wait pre-swap recheck refuses swap ---
-    $t4 = New-SignedRollbackCase 'post-wait-tamper'
-    $tamperTarget = Join-Path $t4.Bak 'app.exe'
-    $readyMarker = Join-Path $t4.Stage 'ready'
-    $tamperCmd = @"
+    if ($isDisposableCiRunner) {
+        # --- Item 4 real red test: tamper backup AFTER ready while helper waits on live pid -> post-wait pre-swap recheck refuses swap ---
+        $t4 = New-SignedRollbackCase 'post-wait-tamper'
+        $tamperTarget = Join-Path $t4.Bak 'app.exe'
+        $readyMarker = Join-Path $t4.Stage 'ready'
+        $tamperCmd = @"
 `$deadline = (Get-Date).AddSeconds(20)
 while (-not (Test-Path -LiteralPath '$readyMarker')) {
     if ((Get-Date) -gt `$deadline) { exit 1 }
@@ -430,22 +445,23 @@ while (-not (Test-Path -LiteralPath '$readyMarker')) {
 `$b[4096] = `$b[4096] -bxor 1
 [IO.File]::WriteAllBytes('$tamperTarget', `$b)
 "@
-    $tamperProc = Microsoft.PowerShell.Management\Start-Process `
-        -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
-        -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $tamperCmd) `
-        -PassThru
-    $fixtureProcesses.Add($tamperProc)
-    $t4Threw = $false
-    try {
-        Invoke-AvibeRollback ([pscustomobject]@{
-            directory=$t4.Inst; staging=$t4.Stage; executable=(Join-Path $t4.Inst 'app.exe');
-            backup=$t4.Bak; version='3.1.1'; expectedRuntimeId=$t4.RtId; pid=$tamperProc.Id
-        })
-    } catch { $t4Threw = $true }
-    if (-not $t4Threw) { throw 'Item 4: post-wait pre-swap recheck failed to catch tamper during Wait-Process' }
-    if (-not (Test-Path -LiteralPath $readyMarker)) { throw 'Item 4: pre-ready check should have passed before tamper' }
-    if ((Get-FileHash (Join-Path $t4.Inst 'app.exe')).Hash -ne (Get-FileHash $next).Hash) {
-        throw 'Item 4: tampered backup was swapped into installation directory'
+        $tamperProc = Microsoft.PowerShell.Management\Start-Process `
+            -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+            -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $tamperCmd) `
+            -PassThru
+        $fixtureProcesses.Add($tamperProc)
+        $t4Threw = $false
+        try {
+            Invoke-AvibeRollback ([pscustomobject]@{
+                directory=$t4.Inst; staging=$t4.Stage; executable=(Join-Path $t4.Inst 'app.exe');
+                backup=$t4.Bak; version='3.1.1'; expectedRuntimeId=$t4.RtId; pid=$tamperProc.Id
+            })
+        } catch { $t4Threw = $true }
+        if (-not $t4Threw) { throw 'Item 4: post-wait pre-swap recheck failed to catch tamper during Wait-Process' }
+        if (-not (Test-Path -LiteralPath $readyMarker)) { throw 'Item 4: pre-ready check should have passed before tamper' }
+        if ((Get-FileHash (Join-Path $t4.Inst 'app.exe')).Hash -ne (Get-FileHash $next).Hash) {
+            throw 'Item 4: tampered backup was swapped into installation directory'
+        }
     }
 
     # --- Item 3 real red tests: nested NTFS junction preserved by Remove-AvibePathNoFollow and refused by Copy-AvibeDirectoryContentsNoFollow ---
@@ -515,25 +531,27 @@ try {
     }
     if (Test-Path -LiteralPath $r5Displaced) { throw 'Item 6: R5 retried restore left displaced directory behind' }
 
-    # --- Item 6 R4-failure relaunches intact current app B ---
-    $r4 = New-SignedRollbackCase 'r4-fail-relaunch'
-    [IO.File]::WriteAllText((Join-Path $r4.Inst 'hold.txt'), 'held')
-    $holdR4 = [IO.File]::Open((Join-Path $r4.Inst 'hold.txt'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
-    $r4Threw = $false
-    try {
-        Invoke-AvibeRollback ([pscustomobject]@{
-            directory=$r4.Inst; staging=$r4.Stage; executable=(Join-Path $r4.Inst 'app.exe');
-            backup=$r4.Bak; version='3.1.1'; expectedRuntimeId=$r4.RtId; pid=2147483647
-        })
-    } catch { $r4Threw = $true } finally { $holdR4.Dispose() }
-    if (-not $r4Threw) { throw 'Expected R4 failure to throw when $INSTDIR has an open handle' }
-    if ((Get-FileHash (Join-Path $r4.Inst 'app.exe')).Hash -ne (Get-FileHash $next).Hash) {
-        throw 'R4 failure damaged current app'
-    }
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while (-not (Test-Path -LiteralPath (Join-Path $r4.Inst 'ran-new'))) {
-        if ([DateTime]::UtcNow -gt $deadline) { throw 'R4 failure did not relaunch intact current app B' }
-        Start-Sleep -Milliseconds 100
+    if ($isDisposableCiRunner) {
+        # --- Item 6 R4-failure relaunches intact current app B ---
+        $r4 = New-SignedRollbackCase 'r4-fail-relaunch'
+        [IO.File]::WriteAllText((Join-Path $r4.Inst 'hold.txt'), 'held')
+        $holdR4 = [IO.File]::Open((Join-Path $r4.Inst 'hold.txt'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        $r4Threw = $false
+        try {
+            Invoke-AvibeRollback ([pscustomobject]@{
+                directory=$r4.Inst; staging=$r4.Stage; executable=(Join-Path $r4.Inst 'app.exe');
+                backup=$r4.Bak; version='3.1.1'; expectedRuntimeId=$r4.RtId; pid=2147483647
+            })
+        } catch { $r4Threw = $true } finally { $holdR4.Dispose() }
+        if (-not $r4Threw) { throw 'Expected R4 failure to throw when $INSTDIR has an open handle' }
+        if ((Get-FileHash (Join-Path $r4.Inst 'app.exe')).Hash -ne (Get-FileHash $next).Hash) {
+            throw 'R4 failure damaged current app'
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath (Join-Path $r4.Inst 'ran-new'))) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'R4 failure did not relaunch intact current app B' }
+            Start-Sleep -Milliseconds 100
+        }
     }
 
     $assertionsPassed = $true

@@ -2187,9 +2187,10 @@ pub(crate) mod tests {
 
         // 2. Real directory containing a nested NTFS junction removes both without touching target.
         let outer = temp.path().join("outer-real");
-        fs::create_dir_all(outer.join("sub")).unwrap();
-        fs::write(outer.join("sub/file.txt"), b"owned").unwrap();
-        let nested = outer.join("sub/nested-junction");
+        let sub = outer.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("file.txt"), b"owned").unwrap();
+        let nested = sub.join("nested-junction");
         make_junction(&nested, &external);
         remove_path_no_follow(&outer).expect("remove outer dir with nested junction");
         assert!(fs::symlink_metadata(&outer).is_err());
@@ -2199,9 +2200,8 @@ pub(crate) mod tests {
     #[test]
     fn verify_bundle_runtime_id_matches_manifest_and_rejects_mismatch_or_tamper() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let manifest = write_bundle(temp.path(), None);
         let bundle_dir = temp.path().join("bundle");
-        fs::create_dir_all(&bundle_dir).unwrap();
-        let manifest = write_bundle(&bundle_dir, None);
         assert_eq!(
             read_bundle_runtime_id(&bundle_dir).as_deref(),
             Some(manifest.archive_sha256.as_str())
