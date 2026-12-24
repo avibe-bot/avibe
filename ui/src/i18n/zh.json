@@ -3800,6 +3800,16 @@
         "loadFailed": "读取存档点设置失败，请重试。",
         "saveFailed": "没能保存存档点设置，请重试。"
       },
+      "topicList": {
+        "title": "话题",
+        "summary": "实验中：会话和项目合成一个列表。",
+        "use": "启用话题",
+        "description": "关掉后回到原来的界面，内容都保留。",
+        "badgeOn": "已开启",
+        "badgeOff": "关闭",
+        "loadFailed": "没能读取话题设置。",
+        "saveFailed": "没能保存话题设置，请重试。"
+      },
       "contextRewrite": {
         "title": "上下文改写",
         "description": "实验中：查看并改写 Vibey 会话的对话上下文（删除、修改、添加消息）；系统提示词只读。",
@@ -10364,6 +10374,30 @@
       "group-emptied": "没有标签页留在 Agent 那里。",
       "instance-ended": "实例结束了这次交接。",
       "connection-lost": "连接断开，交接已结束。"
+    }
+  },
+  "topics": {
+    "title": "话题",
+    "all": "全部 {{count}} 个",
+    "unreadCount": "{{count}} 条未读",
+    "menu": {
+      "move": "移到…",
+      "moveTitle": "移到…",
+      "noProject": "不放进项目",
+      "sharedTitle": "移到「{{name}}」？",
+      "sharedDescription": "这个项目的其他成员能看到这个话题，包括以前的内容。",
+      "sharedConfirm": "移过去",
+      "sharedCancel": "取消"
+    },
+    "plus": {
+      "label": "新建",
+      "newTopic": "新话题",
+      "newProject": "新项目"
+    },
+    "new": {
+      "title": "新话题",
+      "whoLabel": "选择回答的 Agent",
+      "projectLabel": "选择项目"
     }
   }
 }

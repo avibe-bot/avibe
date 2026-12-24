@@ -10,6 +10,7 @@ import {
   OWNER_INSTANCE_CAPABILITIES,
 } from '../lib/sessionInfo';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
+import { setShownExperiments } from '../lib/experimentsChanged';
 import { tellTopicListSwitch } from '../lib/topicList/switchStore';
 
 export const InstanceAuthorizationProvider = ({
@@ -67,7 +68,12 @@ export const InstanceAuthorizationProvider = ({
   // For the list's provider, which stands above this boundary. A layout effect: the
   // list's readers ask for it in theirs after paint, and it turns over in this frame.
   const topicList = value.topicList === true;
+  const reviseLatest = value.reviseLatest === true;
   useLayoutEffect(() => tellTopicListSwitch(topicList), [topicList]);
+  useLayoutEffect(() => {
+    setShownExperiments({ revise_latest: reviseLatest, topic_list: topicList });
+    return () => setShownExperiments(null);
+  }, [reviseLatest, topicList]);
 
   return (
     <InstanceAuthorizationContext.Provider value={value}>

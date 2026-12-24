@@ -22,9 +22,11 @@ import {
   HarnessPage,
   InboxPage,
   LazyAccessBlocked,
+  NewTopicPage,
   PermissionsPage,
   preloadInitialRoute,
   ProjectsPage,
+  TopicsPlacePage,
   ConnectionPage,
   DevicesPage,
   SettingsBackendPage,
@@ -40,6 +42,7 @@ import {
   ContextRewriteSessionPickerPage,
   ContextRewritePage,
   SettingsVoiceboxPage,
+  SettingsTopicListPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
   SettingsLayout,
@@ -166,6 +169,7 @@ import { legacySettingsRedirectTarget, LEGACY_SETTINGS_REDIRECTS } from './lib/s
 import { installNavigationMotion } from './lib/navigationMotion';
 import { VoiceInputFallbackNotice } from './components/voice/VoiceInputFallbackNotice';
 import { withCopy } from './i18n/surfaceCopy';
+import { applyTopicListCopySync, isTopicListCopyEnabled, preloadTopicListCopy } from './i18n/topicList';
 
 const LegacySettingsRedirectRoute = ({ to }: { to: string }) => {
   const { hash } = useLocation();
@@ -619,13 +623,38 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         // flag as soon as the session answers, before the setup check).
         const behindReplay = provisionalRef.current;
 
-        checkRemoteAuthForPath(location.pathname, getAuthSession).then(({ session, loginRequired, checkSetup }) => {
+        const commitAuthorizationSession = (session: SessionInfo): Promise<void> | void => {
+            const applySession = () => {
+                provisionalRef.current = false;
+                setProvisional(false);
+                setAuthorizationSession(session);
+            };
+            const wantsTopicList = 'topic_list' in session && session.topic_list === true;
+            if (wantsTopicList && !isTopicListCopyEnabled()) {
+                return preloadTopicListCopy().then((loaded) => {
+                    if (superseded()) return;
+                    if (loaded) applyTopicListCopySync(true);
+                    applySession();
+                });
+            }
+            applyTopicListCopySync(wantsTopicList);
+            applySession();
+        };
+
+        checkRemoteAuthForPath(location.pathname, getAuthSession).then(async ({ session, loginRequired, checkSetup }) => {
             if (superseded()) return;
-            provisionalRef.current = false;
-            setProvisional(false);
             const unavailable = session.remote && session.authenticated && session.authorization_state === 'unavailable';
             // Behind a mounted shell, no verdict is not a new session: the shell keeps its own.
-            if (!(behindShell && unavailable)) setAuthorizationSession(session);
+            if (!(behindShell && unavailable)) {
+                const pending = commitAuthorizationSession(session);
+                if (pending) {
+                    await pending;
+                    if (superseded()) return;
+                }
+            } else {
+                provisionalRef.current = false;
+                setProvisional(false);
+            }
             if (loginRequired) {
                 forgetBootSession();
                 setGuardStatus('remote-login-required');
@@ -709,11 +738,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 setAwaitingReconnect(true);
                 return;
             }
-            provisionalRef.current = false;
-            setProvisional(false);
             const retryUnavailable = Boolean(authCheck?.session.remote && authCheck.session.authenticated
                 && authCheck.session.authorization_state === 'unavailable');
-            if (authCheck?.session && !(behindShell && retryUnavailable)) setAuthorizationSession(authCheck.session);
+            if (authCheck?.session && !(behindShell && retryUnavailable)) {
+                const pending = commitAuthorizationSession(authCheck.session);
+                if (pending) {
+                    await pending;
+                    if (superseded()) return;
+                }
+            } else {
+                provisionalRef.current = false;
+                setProvisional(false);
+            }
             if (authCheck?.loginRequired) {
                 forgetBootSession();
                 setGuardStatus('remote-login-required');
@@ -1223,6 +1259,10 @@ const settingsRoute = () => (
       path="experimental/voicebox"
       element={<InstanceOwnerGate><SettingsVoiceboxPage /></InstanceOwnerGate>}
     />
+    <Route
+      path="experimental/topics"
+      element={<InstanceOwnerGate><SettingsTopicListPage /></InstanceOwnerGate>}
+    />
   </Route>
 );
 
@@ -1254,6 +1294,8 @@ const WorkbenchRouteSurface = () => {
     <Route path="/harness" element={<HarnessPage />} />
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
+    <Route path="/topics/new" element={<NewTopicPage />} />
+    <Route path="/topics/:place" element={<TopicsPlacePage />} />
     <Route path="/more" element={<Navigate to="/" replace />} />
 
     <Route path="/apps" element={<Navigate to="/apps/files" replace />} />

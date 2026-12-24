@@ -4,6 +4,19 @@
 
 export const EXPERIMENTS_CHANGED_EVENT = 'avibe.experiments-changed';
 
+export type ShownExperiments = {
+  revise_latest: boolean;
+  topic_list: boolean;
+};
+
+let shown: ShownExperiments | null = null;
+
+export const getShownExperiments = (): ShownExperiments | null => shown;
+
+export function setShownExperiments(next: ShownExperiments | null): void {
+  shown = next;
+}
+
 export function announceExperimentsChanged(): void {
   window.dispatchEvent(new Event(EXPERIMENTS_CHANGED_EVENT));
 }

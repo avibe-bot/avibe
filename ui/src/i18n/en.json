@@ -3800,6 +3800,16 @@
         "loadFailed": "Could not load restore points setting. Try again.",
         "saveFailed": "Couldn't save restore points setting. Try again."
       },
+      "topicList": {
+        "title": "Topics",
+        "summary": "Experimental: sessions and projects in one list.",
+        "use": "Use Topics",
+        "description": "Turning it off brings back the previous interface. Everything is kept.",
+        "badgeOn": "On",
+        "badgeOff": "Off",
+        "loadFailed": "Couldn't load the Topics setting.",
+        "saveFailed": "Couldn't save the Topics setting. Try again."
+      },
       "contextRewrite": {
         "title": "Context rewrite",
         "description": "Experimental: inspect and rewrite a Vibey session's conversation context (delete, edit, or insert messages); system prompts stay read-only.",
@@ -10364,6 +10374,30 @@
       "group-emptied": "There are no tabs left with the Agent.",
       "instance-ended": "The instance ended this handover.",
       "connection-lost": "The connection ended this handover."
+    }
+  },
+  "topics": {
+    "title": "Topics",
+    "all": "All {{count}}",
+    "unreadCount": "{{count}} unread",
+    "menu": {
+      "move": "Move to…",
+      "moveTitle": "Move to…",
+      "noProject": "No project",
+      "sharedTitle": "Move to {{name}}?",
+      "sharedDescription": "Other members of this project will be able to see this topic, including earlier messages.",
+      "sharedConfirm": "Move",
+      "sharedCancel": "Cancel"
+    },
+    "plus": {
+      "label": "New",
+      "newTopic": "New topic",
+      "newProject": "New project"
+    },
+    "new": {
+      "title": "New topic",
+      "whoLabel": "Choose agent",
+      "projectLabel": "Choose project"
     }
   }
 }
