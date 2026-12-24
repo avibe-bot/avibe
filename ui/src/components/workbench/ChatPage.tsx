@@ -1803,6 +1803,18 @@ export const ChatPage: React.FC = () => {
     scheduleActivityRefresh();
   }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
 
+  // When `revise_latest` turns on while a Bot chat is already open, re-read its
+  // tail in place so rows fetched while the switch was off pick up revision
+  // metadata without remounting the shell or disturbing scroll/composer state.
+  const prevReviseLatestRef = useRef(reviseLatestEnabled);
+  useEffect(() => {
+    const prev = prevReviseLatestRef.current;
+    prevReviseLatestRef.current = reviseLatestEnabled;
+    if (!prev && reviseLatestEnabled && botConversation && sessionId && !historicalWindowRef.current) {
+      void reconcile({ force: true });
+    }
+  }, [botConversation, reconcile, reviseLatestEnabled, sessionId]);
+
   // The send-while-busy queue (pending messages shown above the composer).
   // Re-fetched on mount + on every ``queue.updated`` (enqueue / flush / remove).
   // A queue read began after a send was queued and its queue is now on screen.
