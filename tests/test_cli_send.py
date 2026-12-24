@@ -1,6 +1,8 @@
 """Pin the Agent send protocol: client-only materialization, one submission and no blind replay."""
 
+import errno
 import io
+import json
 import sys
 from unittest.mock import Mock
 
@@ -19,7 +21,7 @@ def invoke(monkeypatch, capsys):
     monkeypatch.setattr(internal_client, "control_request_sync", submit)
 
     def run(*argv, stdin="brief\n"):
-        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin) if isinstance(stdin, str) else stdin)
         code = cmd_send(parser.parse_args(["send", *argv]))
         out, err = capsys.readouterr()
         assert not (out if code else err)
@@ -44,13 +46,24 @@ def test_utf8_file_is_not_a_service_path(invoke, tmp_path):
     path.write_text("  café\n", encoding="utf-8")
     submit.return_value = result({"ok": True, "run": {"number": 50415}})
     assert run("product", "--text-file", str(path)) == (0, "Sent to product as 50415.\n")
-    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="café")
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
+
+
+def test_dash_reads_stdin_as_utf8_verbatim(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    raw = io.TextIOWrapper(io.BytesIO("  café\n".encode("utf-8")), encoding="ascii")
+    assert run("product", "--text-file", "-", stdin=raw) == (0, "Sent to product as 50415.\n")
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="  café\n")
 
 
 @pytest.mark.parametrize("argv, expected", [
     (["product"], "there is no text. Give it on standard input or with --text-file."),
-    (["product", "qa-bot"], "one address at a time for now."),
-    (["product", "do this"], "the text goes on standard input or into --text-file, not behind the address."),
+    (["product", "qa-bot"], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
+    (["product", "do this"], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
+    (["product", "The", "build", "is", "done."], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
     (["slack::channel::C0A1B2"], 'vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.'),
 ])
 def test_local_refusals_are_never_submitted(invoke, argv, expected):
@@ -59,8 +72,50 @@ def test_local_refusals_are_never_submitted(invoke, argv, expected):
     submit.assert_not_called()
 
 
+def test_input_forms_refuse_locally_without_submission(invoke, tmp_path):
+    run, submit = invoke
+    no_text = "Not sent: there is no text. Give it on standard input or with --text-file.\n"
+
+    class _Tty(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    class _ClosedFd:
+        def isatty(self) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+
+    closed = io.StringIO("hi")
+    closed.close()
+    empty_file = tmp_path / "empty"
+    empty_file.write_text(" \n", encoding="utf-8")
+    bad_utf8 = tmp_path / "bad"
+    bad_utf8.write_bytes(b"\xff")
+
+    cases = [
+        (("product",), _Tty("ignored"), no_text),
+        (("product", "--text-file", "-"), _Tty("ignored"), no_text),
+        (("product",), None, no_text),
+        (("product",), closed, no_text),
+        (("product",), _ClosedFd(), no_text),
+        (("product",), "", no_text),
+        (("product", "--text-file", ""), "brief\n", no_text),
+        (("product", "--text-file", str(empty_file)), "brief\n", no_text),
+        (("product", "--text-file", str(tmp_path / "missing")), "brief\n", "Not sent: the file cannot be read: No such file or directory.\n"),
+        (("product",), io.TextIOWrapper(io.BytesIO(b"\xff")), "Not sent: the text is not UTF-8.\n"),
+        (("product", "--text-file", str(bad_utf8)), "brief\n", "Not sent: the text is not UTF-8.\n"),
+    ]
+    for argv, stdin, expected in cases:
+        assert run(*argv, stdin=stdin) == (1, expected)
+    submit.assert_not_called()
+
+
 @pytest.mark.parametrize("address, code, expected", [
     ("prodcut", "bot_not_found", 'there is no Bot or Session "prodcut" here. `vibe who --all` lists them.'),
+    ("Product", "unknown_address", 'there is no Bot or Session "Product" here. `vibe who --all` lists them.'),
+    ("sesr3l8q5w2n7", "session_not_found", 'there is no Bot or Session "sesr3l8q5w2n7" here. `vibe who --all` lists them.'),
     ("sesr3l8q5w2n7", "archived", "sesr3l8q5w2n7 is archived."),
     ("product/50414", "wrong_answer", "50414 is not a message from product to you. The header of a message shows the address to answer."),
     ("product", "unsupported_operation", "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."),
@@ -96,6 +151,59 @@ def test_unknown_submission_points_to_correct_registry_without_retry(invoke, add
         db.dispose()
     run, submit = invoke
     submit.side_effect = internal_client.InternalServerTimeout
-    assert run(address) == (1, "Not certain: the service did not answer in time, so this may have been sent. "
+    assert run(address) == (1, "Not certain: no clear answer came from the service, so this may have been sent. "
                         f"Look for it in `vibe runs list --session-id {receiver}` before you send it again.\n")
     submit.assert_called_once()
+
+
+@pytest.mark.parametrize("response", [
+    failure("timeout", "lost", execution="execution_unknown"),
+    result({"ok": False}),
+    result({"ok": True, "run": {"id": "r1"}}),
+    result({"ok": True, "run": {"number": 0}}),
+    result({"ok": True, "run": {"number": True}}),
+])
+def test_unclear_service_answers_report_uncertainty_once(invoke, response):
+    run, submit = invoke
+    submit.return_value = response
+    assert run("product") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been sent. "
+        "Look for it in `vibe runs list --session-id ses_product` before you send it again.\n",
+    )
+    submit.assert_called_once()
+
+
+def test_unclear_answer_omits_list_when_receiver_is_unknown(invoke):
+    run, submit = invoke
+    submit.return_value = failure("timeout", "lost", execution="execution_unknown")
+    assert run("Product") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
+    submit.assert_called_once()
+
+
+def test_help_and_usage_match_words(capsys):
+    parser = cli.VibeArgumentParser(prog="vibe")
+    add_send_parser(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit) as help_exit:
+        parser.parse_args(["send", "--help"])
+    assert help_exit.value.code == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert out == (
+        "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n"
+        "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
+        "  ADDRESS            product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+        "  --text-file FILE   read the text from a UTF-8 file instead\n"
+        "  --no-reply         no answer and no read receipt wanted\n"
+        "  --when {now,next}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended\n"
+        "example:\n"
+        "  vibe send product <<'MSG_END'\n"
+        "  The build is done.\n"
+        "  MSG_END\n"
+    )
+    with pytest.raises(SystemExit) as err_exit:
+        parser.parse_args(["send"])
+    assert err_exit.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert json.loads(err)["usage"] == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"

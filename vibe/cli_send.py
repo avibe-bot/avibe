@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -23,7 +24,7 @@ example:
 
 def add_send_parser(subparsers: Any) -> None:
     parser = subparsers.add_parser("send", help="Send a message to a Bot or a Session of this Avibe.",
-                                   exact_help=_HELP, allow_abbrev=False)
+                                   usage=_HELP.splitlines()[0].removeprefix("usage: "), exact_help=_HELP, allow_abbrev=False)
     parser.add_argument("address")
     parser.add_argument("extra", nargs="*")
     parser.add_argument("--text-file", metavar="FILE")
@@ -58,7 +59,7 @@ def _uncertain(address: SendAddress) -> int:
     from core.bots import bot_session_id
     from storage.db import sqlite_engine_scope
 
-    line = "Not certain: the service did not answer in time, so this may have been sent."
+    line = "Not certain: no clear answer came from the service, so this may have been sent."
     try:
         with sqlite_engine_scope(read_only=True) as engine, engine.connect() as conn:
             target = address.target(conn)
@@ -68,30 +69,38 @@ def _uncertain(address: SendAddress) -> int:
     return _error(f"{line} Look for it in `vibe runs list --session-id {receiver}` before you send it again.")
 
 
+def _read_text(text_file: str | None) -> str | int:
+    try:
+        if text_file in (None, "-"):
+            try:
+                stream = sys.stdin
+                data: str | bytes = "" if stream is None or stream.isatty() else (getattr(stream, "buffer", None) or stream).read()
+            except UnicodeDecodeError:
+                raise
+            except (ValueError, OSError):
+                data = ""
+        else:
+            data = Path(text_file).read_bytes() if text_file else ""
+        text = data.decode("utf-8") if isinstance(data, bytes) else data
+    except UnicodeDecodeError:
+        return _error("Not sent: the text is not UTF-8.")
+    except (OSError, ValueError) as exc:
+        return _error(f"Not sent: the file cannot be read: {getattr(exc, 'strerror', None) or exc}.")
+    return text if text.strip() else _refusal("empty_message", "", None, "")
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
-    from vibe import cli, internal_client
+    from vibe import internal_client
 
     try:
         address = parse_address(args.address)
     except AddressError as exc:
         return _refusal(exc.code, exc.name, exc.suffix, "")
     if args.extra:
-        try:
-            for word in args.extra:
-                parse_address(word)
-        except AddressError:
-            return _error("Not sent: the text goes on standard input or into --text-file, not behind the address.")
-        return _error("Not sent: one address at a time for now.")
-    if args.text_file in (None, "-", "/dev/stdin") and (sys.stdin is None or sys.stdin.isatty()):
-        return _refusal("empty_message", address.name, None, "")
-    try:
-        message = cli._resolve_message_input(
-            argparse.Namespace(message_file=args.text_file if args.text_file is not None else "-"),
-            help_command="vibe send --help", example_command="vibe send product",
-        )
-    except (cli.TaskCliError, ValueError, OSError) as exc:
-        return _refusal(getattr(exc, "code", ""), address.name, None, str(exc))
+        return _error("Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file.")
+    if isinstance(message := _read_text(args.text_file), int):
+        return message
     request = new_request("message.send", {
         "address": args.address, "message": message, "queue": args.when == "next", "no_reply": args.no_reply,
     })
@@ -105,9 +114,10 @@ def cmd_send(args: argparse.Namespace) -> int:
     if response["execution"] == "execution_unknown":
         return _uncertain(address)
     if response["exit_code"]:
-        if not payload.get("error"):
+        error = payload.get("error")
+        if not isinstance(error, str) or not error.strip():
             return _uncertain(address)
-        return _refusal(payload.get("code", ""), address.name, address.answers, payload["error"])
+        return _refusal(payload.get("code", ""), address.name, address.answers, error)
     run = payload.get("run")
     number = run.get("number") if isinstance(run, dict) else None
     if type(number) is not int or number <= 0:
