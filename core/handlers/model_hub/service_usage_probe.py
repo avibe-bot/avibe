@@ -1250,6 +1250,13 @@ class _ModelHubUsageAndProbeMixin:
         config = self.store.load()
         return self._agent_chain(config, backend, model_id, live_recovery=self.recovery.annotations(config))
 
+    async def bot_supply(self) -> list[dict]:
+        from .bot_supply import read_bot_supply
+
+        return await asyncio.to_thread(
+            read_bot_supply, self, self.recovery.inspection_snapshot(), self.exhausted_balance_sources(),
+        )
+
     def agent_chains(self, backend: str) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:
             raise ModelHubError("mapping_target_unavailable", status=409)
