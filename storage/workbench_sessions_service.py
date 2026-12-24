@@ -50,6 +50,7 @@ from storage.agent_session_rows import (
     deliberate_session_title,
     hidden_bot_session_ids,
     is_bot_session,
+    is_bot_session_id,
     is_reserved_bot_session,
     new_session_id,
     pending_backend_handoff,
@@ -1445,7 +1446,9 @@ def update_session(
     ``system`` itself is not assignable in the other direction either: see the
     ``visibility`` branch below.
     """
-    reserve_write_lock(conn)
+    # A Bot may be reconnected concurrently. Only its namespace needs the role decided under lock.
+    if is_bot_session_id(session_id):
+        reserve_write_lock(conn)
     is_bot_session_row = is_bot_session(conn, session_id)
     authorization = require_instance_role(
         authorization_context,
@@ -1472,6 +1475,8 @@ def update_session(
         is_bot_session_row and not requested_fields.issubset(BOT_SESSION_UPDATABLE_FIELDS)
     ):
         raise ReservedSessionError(str(session_id))
+    if not is_bot_session_id(session_id):
+        reserve_write_lock(conn)
     existing = conn.execute(
         select(
             agent_sessions.c.id,
