@@ -16,6 +16,7 @@ from typing import Any, NoReturn, Protocol, TypeVar
 from core.read_attribution import count_runtime, track_read_op
 from core.inbox_events import (
     DEFINITIONS_UPDATED_EVENT,
+    MAILBOXES_UPDATED_EVENT,
     QUEUE_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
     VAULTS_UPDATED_EVENT,
@@ -183,6 +184,7 @@ _PAGE_DRIVEN = (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_S
 
 _EVENT_LANES = {
     "mail.updated": (RuntimeWorkLane.MAIL_NOTICES,),
+    MAILBOXES_UPDATED_EVENT: (RuntimeWorkLane.MAIL_EXCHANGE,),
     QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
     RUNS_UPDATED_EVENT: (
         RuntimeWorkLane.REQUESTS,

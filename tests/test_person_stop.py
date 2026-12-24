@@ -334,14 +334,17 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
 
         manager.controller.command_handler.handle_stop = refused
     if case in ("im", "refusal"):
-        handler = AsyncMock(spec=CommandHandlers)
+        handler = CommandHandlers.__new__(CommandHandlers)
         handler.controller = manager.controller
-        handler._skip_bot_room.return_value = False
+        handler._skip_bot_room = AsyncMock(return_value=False)
         context.platform = "telegram"
-        handler._get_im_client.return_value.send_message = AsyncMock()
-        handler.handle_stop.return_value = False
-        assert await CommandHandlers.handle_im_stop(handler, context) == (case != "refusal")
-        assert handler._get_im_client.return_value.send_message.await_count == int(case == "refusal")
+        im_client = SimpleNamespace(send_message=AsyncMock())
+        handler._get_im_client = lambda _ctx: im_client
+        handler._get_channel_context = lambda ctx: ctx
+        handler._t = lambda key, **_kw: key
+        handler.handle_stop = AsyncMock(return_value=False)
+        assert await handler.handle_im_stop(context) == (case != "refusal")
+        assert im_client.send_message.await_count == int(case == "refusal")
         assert handler.handle_stop.await_count == int(case == "refusal")
     else:
         result = await manager.cancel("ses_fsm", person_stop=case != "not_person")
@@ -440,11 +443,14 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
 
         assert (await _settle_workbench_turn(controller, "ses_fsm", backend="codex"))["ok"]
     elif entry == "inline":
-        handler = AsyncMock(spec=MessageHandler)
+        handler = MessageHandler.__new__(MessageHandler)
         handler.controller = controller
         handler.session_handler = SimpleNamespace(get_session_info=lambda _: ("base", "/", "composite"))
+        handler._get_session_key = lambda _ctx: "slack::C1"
+        handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=AsyncMock())
+        handler._t = lambda key, **_kw: key
         ctx.platform = "slack"
-        assert await MessageHandler._handle_inline_stop(handler, ctx)
+        assert await handler._handle_inline_stop(ctx)
     else:
         if entry == "prior_control":
             assert (await manager.cancel("ses_fsm"))["ok"]
