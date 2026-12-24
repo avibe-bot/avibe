@@ -492,12 +492,17 @@ class AntigravityAgent(AcpRuntimeBase):
         )
 
         enabled_agents = await asyncio.to_thread(get_enabled_agents_for_prompt, self.controller)
+        platform = (
+            request.context.platform
+            or (request.context.platform_specific or {}).get("platform")
+            or getattr(self.controller, "primary_platform", None)
+        )
         skill_catalog_sink: list[dict[str, Any]] = []
         prompt_text = await asyncio.to_thread(
             build_system_prompt_injection,
             agent_instructions=request.vibe_agent_system_prompt or "",
             backend=self.name,
-            include_quick_replies=bool(getattr(self.config, "reply_enhancements", True)),
+            include_quick_replies=bool(getattr(self.config, "reply_enhancements", True)) and platform != "wechat",
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=enabled_agents,

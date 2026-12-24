@@ -930,7 +930,9 @@ def resolve_session_id_target(
 
     anchor = str(row["session_anchor"] or "")
     thread_id = scoped_thread_id
-    if thread_id is None and persisted_scope_id is not None and anchor != raw:
+    # Workbench Projects have no IM threads. A preserved legacy runtime
+    # anchor may contain a *previous* Project id, never a delivery address.
+    if thread_id is None and persisted_scope_id is not None and anchor != raw and scope_type != "project":
         thread_id = _thread_id_from_session_anchor(anchor, platform=platform, scope_id=native_scope_id)
     session_metadata = _json_loads(row["session_metadata_json"], {})
     visibility = str(row["visibility"] or "foreground")

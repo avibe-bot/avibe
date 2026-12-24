@@ -885,6 +885,8 @@ def session_project_base_from_row(row: Mapping[str, Any], workdir: str) -> Optio
         metadata = json.loads(str(row.get("metadata_json") or "{}"))
     except (TypeError, ValueError):
         metadata = {}
+    if isinstance(metadata, dict) and metadata.get(SESSION_PROJECT_BASE_METADATA_KEY, ...) is None:
+        return None  # Explicitly unscoped before moving; not a legacy missing snapshot.
     stored = metadata.get(SESSION_PROJECT_BASE_METADATA_KEY) if isinstance(metadata, dict) else None
     return _project_base_for_workdir(workdir, stored) or _project_base_for_workdir(
         workdir,

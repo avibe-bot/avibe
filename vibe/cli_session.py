@@ -920,6 +920,9 @@ def _session_update(args, invocation: _ServiceInvocation):
                 }
                 if notes:
                     route_fields["notes"] = notes
+            if "scope_id" in updates:
+                caller = cli._default_session_id_from_caller(cli.caller_context_from_env(invocation.caller_env))
+                updates["move_actor"] = f"agent:{caller}" if caller else "person"
             payload = (
                 sessions_service.update_session(conn, session_id, **updates)
                 if updated

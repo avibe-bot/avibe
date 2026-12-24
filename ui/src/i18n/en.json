@@ -6732,6 +6732,8 @@
       "notifyOnFailure": "Notify on failure",
       "effort": "effort {{value}}",
       "waitingSince": "Waiting since",
+      "finished": "Finished",
+      "endedByWaiter": "This Watch finished on its own.",
       "onFailure": "On failure",
       "timeout": "Timeout",
       "timeoutSeconds": "{{seconds}}s",
@@ -7074,7 +7076,7 @@
         "busy": "This session is busy. Wait for the current turn or operation to finish and try again.",
         "stale_head": "This session just changed. Refresh the list and try again.",
         "unavailable": "Restore points are temporarily unavailable. Try again in a moment; if it keeps failing, restart Avibe.",
-        "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Restore it from the archive, or start a new session.",
+        "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Start a new session.",
         "not_found": "That restore point could not be found. Refresh the list.",
         "not_vibey": "Restore points are available only for Vibey sessions. Switch to a Vibey session.",
         "not_owner": "Only the instance owner can manage restore points. Ask the owner, or sign in as the owner.",
@@ -7108,7 +7110,7 @@
       "attempting": "Trying again…"
     },
     "notifyLabel": "Notify",
-    "retryRequested": "Retry requested",
+    "retryRequested": "Retried",
     "workspaceNotice": {
       "openSession": "Open session"
     },
@@ -9525,6 +9527,7 @@
       "downloading": "Downloading the update…",
       "downloadingProgress": "Downloading the update: {{progress}}%",
       "installing": "Installing the update…",
+      "installingSlow": "This is taking longer than usual. The network may be slow or blocked. Avibe keeps trying, and your current version keeps working.",
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",

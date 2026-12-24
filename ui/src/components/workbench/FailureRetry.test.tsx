@@ -48,7 +48,7 @@ describe('failed-turn retry action', () => {
     });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试' })); });
     expect(onRetry).toHaveBeenCalledExactlyOnceWith('notice');
-    expect(screen.getByRole('button', { name: '已请求重试' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '已重试' })).toBeTruthy();
   });
 
   it('MESSAGE-DELIVERY-322: offers no retry when the interrupted command continues as a Watch', () => {
@@ -77,7 +77,7 @@ describe('failed-turn retry action', () => {
     expect(onRetry).toHaveBeenCalledExactlyOnceWith('notice');
     expect((button as HTMLButtonElement).disabled).toBe(true);
     await act(async () => { finish(true); });
-    expect(screen.getByRole('button', { name: '已请求重试' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '已重试' })).toBeTruthy();
   });
 
   it('unlocks after an unsuccessful submission', async () => {
@@ -91,7 +91,7 @@ describe('failed-turn retry action', () => {
 
   it.each(['queued', 'claimed', 'accepted'])('restores %s feedback on reload', (state) => {
     mount({ message: { ...notice, content: { failure_retry: { delivery_id: 'delivery', state } } } });
-    expect((screen.getByRole('button', { name: '已请求重试' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '已重试' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it.each(['queued', 'claimed'])('unlocks a %s retry after durable retirement without remounting', async (state) => {
@@ -103,7 +103,7 @@ describe('failed-turn retry action', () => {
     );
     const { rerender } = render(row(notice));
     await act(async () => { fireEvent.click(screen.getByRole('button')); });
-    expect((screen.getByRole('button', { name: '已请求重试' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '已重试' }) as HTMLButtonElement).disabled).toBe(true);
     rerender(row({ ...notice, content: { failure_retry: { delivery_id: 'delivery', state } } }));
     expect((screen.getByRole('button') as HTMLButtonElement).disabled).toBe(true);
     rerender(row({
@@ -115,7 +115,7 @@ describe('failed-turn retry action', () => {
     rerender(row({
       ...notice, content: { failure_retry: { delivery_id: 'next-delivery', state: 'accepted' } },
     }));
-    expect((screen.getByRole('button', { name: '已请求重试' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '已重试' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it.each([

@@ -21,6 +21,40 @@ async function openLab(page: Page, query: string) {
 const fromBottom = (page: Page) =>
   transcript(page).evaluate((el) => Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop));
 
+// Wait until a jump/glide animation has finished moving the transcript rather
+// than using a fixed timeout that can race reloadLatest + 250-350ms glideToLatest.
+const waitForScrollSettled = (page: Page) =>
+  transcript(page).evaluate(
+    (el) =>
+      new Promise<void>((resolve) => {
+        const deadline = performance.now() + 3000;
+        let lastTop = el.scrollTop;
+        let lastHeight = el.scrollHeight;
+        let stableFrames = 0;
+        const tick = () => {
+          const top = el.scrollTop;
+          const height = el.scrollHeight;
+          if (top === lastTop && height === lastHeight) {
+            stableFrames += 1;
+            if (stableFrames >= 4) {
+              resolve();
+              return;
+            }
+          } else {
+            lastTop = top;
+            lastHeight = height;
+            stableFrames = 0;
+          }
+          if (performance.now() >= deadline) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      }),
+  );
+
 const dividerOffsetFromViewportTop = (page: Page) =>
   page.evaluate(() => {
     const scroller = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
@@ -61,7 +95,8 @@ test('40 unread messages: chip count equals badge, lands at bottom, tap scrolls 
   // Scrolling back down to latest must NOT resurrect the chip in this visit,
   // even after new live messages arrive while pinned at the bottom.
   await toLatest(page).click();
-  await page.waitForTimeout(350);
+  await expect(toLatest(page)).toBeHidden();
+  await waitForScrollSettled(page);
   expect(await fromBottom(page)).toBeLessThanOrEqual(1);
   await expect(unreadChip(page)).toBeHidden();
   await page.evaluate(() => window.__scrollLab.push('New live reply after returning to bottom.'));
@@ -156,7 +191,8 @@ test('more than 50 unread (outside loaded tail window): shows 99+ cap and loads 
 
   // Bottom jump-to-latest button reloads the live tail as before.
   await toLatest(page).click();
-  await page.waitForTimeout(350);
+  await expect(toLatest(page)).toBeHidden();
+  await waitForScrollSettled(page);
   expect(await fromBottom(page)).toBeLessThanOrEqual(1);
 });
 

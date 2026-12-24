@@ -183,6 +183,28 @@ async def test_claude_prompt_guidance_respects_the_effective_tool_allowlist(
     assert all("include_computer_use" not in kwargs for kwargs in captured)
 
 
+@pytest.mark.asyncio
+async def test_claude_custom_agent_prompt_preserves_claude_code_preset(
+    tmp_path: Path,
+) -> None:
+    """Custom Vibe Agent instructions append to the claude_code preset instead of replacing it."""
+    handler = SessionHandler(_Controller(tmp_path))
+    context = MessageContext(user_id="U123", channel_id="C123")
+    result = await handler._build_claude_system_prompt(
+        context=context,
+        session_key="test::C123",
+        agent_name="claude-reviewer",
+        session_anchor="slack_C123",
+        agent_system_prompt="Focus on security boundaries.",
+        model="claude-opus-5-6",
+    )
+
+    assert isinstance(result, dict)
+    assert result["type"] == "preset"
+    assert result["preset"] == "claude_code"
+    assert "Focus on security boundaries." in result["append"]
+
+
 @pytest.mark.parametrize("allowed_tools", [["Read", "Bash"], None])
 def test_selected_agent_launch_uses_cli_skill_path_without_computer_use_mcp(
     monkeypatch: pytest.MonkeyPatch,
@@ -1410,8 +1432,10 @@ async def test_session_handler_reuses_claude_client_until_passed_agent_system_pr
 
     first = await handler.get_or_create_claude_session(context, agent_system_prompt=policy)
     prompt = first.options.system_prompt
-    assert prompt.endswith("\n\n" + policy)
-    assert prompt.count(policy) == 1
+    assert isinstance(prompt, dict)
+    assert prompt["type"] == "preset" and prompt["preset"] == "claude_code"
+    assert prompt["append"].endswith("\n\n" + policy)
+    assert prompt["append"].count(policy) == 1
 
     second = await handler.get_or_create_claude_session(context, agent_system_prompt=policy)
     assert second is first
@@ -1421,7 +1445,9 @@ async def test_session_handler_reuses_claude_client_until_passed_agent_system_pr
     third = await handler.get_or_create_claude_session(context, agent_system_prompt=edited_policy)
     assert third is not first
     assert clients == [first, third]
-    assert third.options.system_prompt.endswith("\n\n" + edited_policy)
+    assert isinstance(third.options.system_prompt, dict)
+    assert third.options.system_prompt["preset"] == "claude_code"
+    assert third.options.system_prompt["append"].endswith("\n\n" + edited_policy)
 
 
 def test_session_handler_includes_show_pages_despite_legacy_opt_out(
