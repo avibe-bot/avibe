@@ -1,4 +1,19 @@
 {
+  "bots": {
+    "changedBy": {
+      "session": "另一个对话",
+      "other": {
+        "name": "{actor}把「{old}」改名为「{new}」",
+        "avatar": "{actor}给「{old}」换了头像",
+        "both": "{actor}把「{old}」改名为「{new}」，还换了头像"
+      },
+      "self": {
+        "name": "{actor}给自己改名为「{new}」",
+        "avatar": "{actor}换了自己的头像",
+        "both": "{actor}给自己改名为「{new}」，还换了头像"
+      }
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Agent 是谁",
