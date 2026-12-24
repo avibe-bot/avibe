@@ -378,7 +378,7 @@ async def test_claude_stop_during_signal(managers, monkeypatch, case):
             assert await asyncio.wait_for(handler.handle_im_stop(incoming), 2) is False
             send.assert_awaited_once()
             assert "error.stopFailed" in send.await_args.args[1]
-            assert len(calls) == 2 and calls[-1] is incoming  # existing direct IM fallback, not P0
+            assert len(calls) == 1  # unknown outcome never sends a second interrupt via fallback
         else:
             result = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
             assert len(calls) == 1
