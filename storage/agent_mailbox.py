@@ -82,24 +82,20 @@ def expire_messages(conn: Connection, now: datetime) -> int:
 
 
 def archive_mailbox(conn: Connection, sid: str, now: datetime) -> None:
-    for side in ('sender', 'receiver'):
-        _erase(conn, f'{side}_session_id=?', (sid,), now)
+    # An outgoing report belongs to its receiver even if the reporting Session is gone.
+    _erase(conn, "receiver_session_id=? AND held_state IN ('waiting','read')", (sid,), now)
     conn.exec_driver_sql('DELETE FROM session_message_when WHERE session_id=?', (sid,))
 
 
-# Each arm is indexed by the caller and live state or end time. Old live pushes
-# and new failures of old messages must not disappear at the history cutoff.
-_OPEN = """m.number IN (
-    SELECT number FROM agent_messages WHERE sender_session_id=:sid AND held_state='waiting'
-    UNION ALL SELECT number FROM agent_messages WHERE sender_session_id=:sid
-        AND held_state='not_delivered' AND settled_at>:week
-    UNION ALL SELECT a.number FROM agent_runs r INDEXED BY ix_agent_runs_sender_end
-        CROSS JOIN agent_messages a ON a.run_id=r.id
-        WHERE r.source_kind='agent' AND r.run_type='agent_run' AND r.source_actor=:sid AND r.completed_at IS NULL
-    UNION ALL SELECT a.number FROM agent_runs r INDEXED BY ix_agent_runs_sender_end
-        CROSS JOIN agent_messages a ON a.run_id=r.id
-        WHERE r.source_kind='agent' AND r.run_type='agent_run' AND r.source_actor=:sid AND r.completed_at>=:week
+# The same receiver/state/date index serves the unread badge and both kinds of history.
+_HISTORY = """m.number IN (
+    SELECT number FROM agent_messages WHERE receiver_session_id=:sid AND held_state IS NULL AND created_at>=:month
+    UNION ALL SELECT number FROM agent_messages WHERE receiver_session_id=:sid
+        AND held_state IN ('waiting','read') AND created_at>=:month
 )"""
+# Only kept mail can expire at day 30 and still need seven days in the default outbox.
+_OPEN = """m.created_at>=:earliest AND (m.held_state IN ('waiting','not_delivered')
+    OR (m.created_at>=:month AND m.run_id IS NOT NULL AND (r.completed_at IS NULL OR r.completed_at>=:week)))"""
 
 
 def _push(row):
@@ -142,13 +138,13 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False):
         WHERE m.{owner}_session_id=:sid AND {where}
     """
     params = dict(sid=sid, incoming=incoming, body=body, now=now.isoformat(), number=number,
-                  month=(now-_MONTH).isoformat(), week=(now-_WEEK).isoformat())
+                  month=(now-_MONTH).isoformat(), week=(now-_WEEK).isoformat(), earliest=(now-_MONTH-_WEEK).isoformat())
     for row in conn.exec_driver_sql(sql, params):
         yield row, row.peer if row.shadowed or row.handle == 'read' else row.handle or row.peer
 
 
-def _state(row, now):
-    if row.held_state == 'waiting' and (row.body_until <= now.isoformat() or row.peer_status != 'active'):
+def _state(row, now, *, incoming):
+    if row.held_state == 'waiting' and (row.body_until <= now.isoformat() or not incoming and row.peer_status != 'active'):
         return 'not_delivered'
     return row.held_state or _push(row)
 
@@ -159,22 +155,29 @@ def _matches(row, name, address):
 
 def list_box(conn, sid, *, incoming, address, q, all_rows, now) -> dict:
     words = (q or '').casefold().split()
-    summary = incoming and not all_rows
-    where = "m.held_state='waiting'" if summary else 'm.created_at>=:month' if all_rows else _OPEN
-    groups, items = {}, []
+    search = incoming and q is not None
+    summary = incoming and not all_rows and not search
+    if incoming:
+        where = "m.held_state='waiting'" if summary else _HISTORY
+    else:
+        where = 'm.created_at>=:month' if all_rows else _OPEN
+    groups, items, unsearched = {}, [], 0
     for row, name in _rows(conn, sid, incoming, where, now, body=not incoming):
         if not _matches(row, name, address):
             continue
-        state = _state(row, now)
+        state = _state(row, now, incoming=incoming)
         if incoming:
             if state in ('not_delivered', 'withdrawn') or (state == 'waiting' and row.run_id):
+                continue
+            if search and state == 'waiting':
+                unsearched += 1
                 continue
             state = 'unread' if state == 'waiting' else 'read'
         elif not all_rows and state != 'waiting':
             end = row.completed_at or row.settled_at or min(row.body_until or '', now.isoformat())
             if state != 'not_delivered' or not end or datetime.fromisoformat(end) <= now-_WEEK:
                 continue
-        content = row.content if row.run_id or row.peer_status == 'active' else None
+        content = row.content if incoming or row.run_id or row.peer_status == 'active' else None
         if words:
             folded = (content or '').casefold()
             if not any(word in folded for word in words):
@@ -190,28 +193,31 @@ def list_box(conn, sid, *, incoming, address, q, all_rows, now) -> dict:
             state = 'delivered'
         item = dict(number=row.number, address=name, at=row.created_at, state=state)
         if content:
-            item['text'] = content[:80].splitlines()[0]
+            item['text'] = next((line[:80] for line in content.splitlines() if line.strip()), '')
         items.append(item)
     if summary:
         return dict(ok=True, unread=sum(g['count'] for g in groups.values()), senders=list(groups.values()))
     items.sort(key=lambda i: (i['at'], i['number']))
-    return dict(ok=True, items=items, remaining=0)
+    result = dict(ok=True, items=items, remaining=0)
+    if search:
+        result['unsearched'] = unsearched
+    return result
 
 
 def read_box(conn, sid, *, address, number, now) -> dict:
     """Writer reserved before authorization. Fetch only selected bodies in number order."""
-    where = 'm.number=:number' if number else "m.held_state='waiting' ORDER BY m.number"
+    where = 'm.number=:number' if number else "m.held_state='waiting' ORDER BY m.created_at,m.number"
     items, changed, total, size = [], [], 0, 0
     matches = {}
     for row, name in _rows(conn, sid, True, where, now, number=number):
         if not _matches(row, name, address):
             continue
-        state = _state(row, now)
+        state = _state(row, now, incoming=True)
         if state == 'waiting' and not row.run_id:
             total += 1
             if len(matches) < 100:
                 matches[row.number] = (name, row.created_at)
-        elif state in ('read', 'delivered') and row.content and (row.run_id or row.peer_status == 'active'):
+        elif state in ('read', 'delivered') and row.content:
             items.append(dict(number=row.number, address=name, at=row.created_at, state='read', text=row.content))
     if matches:
         bodies = conn.exec_driver_sql('SELECT number,body FROM agent_message_bodies WHERE number IN '
@@ -239,7 +245,7 @@ def read_box(conn, sid, *, address, number, now) -> dict:
 
 def withdraw(conn, sid, *, number, now) -> dict:
     for row, name in _rows(conn, sid, False, 'm.number=:number', now, number=number):
-        state = _state(row, now)
+        state = _state(row, now, incoming=False)
         if not row.held_state or state in ('read', 'not_delivered'):
             code = 'not_later' if not row.held_state else 'already_read' if state == 'read' else state
             return dict(ok=False, code=code, number=number, address=name)

@@ -81,14 +81,32 @@ def test_kept_never_wakes_and_receiver_cannot_search_or_preview(db):
     assert keep(db) == dict(ok=True, number=1, kept=True)
     assert box(db) == dict(ok=True, unread=1, senders=[dict(address=ALICE, count=1, since=START.isoformat())])
     assert box(db, all=True)['items'] == [dict(number=1, address=ALICE, at=START.isoformat(), state='unread')]
-    assert box(db, q='Secret')['unread'] == 0
-    assert box(db, all=True, q='first')['items'] == []
+    assert box(db, q='Secret') == box(db, all=True, q='absent') == dict(ok=True, items=[], remaining=0, unsearched=1)
     assert out(db, address='b*b', q='none SECRET')[0]['text'] == 'first'
     assert out(db, q='%_')[0]['state'] == 'waiting' and out(db, q='%%%') == []
     with db.connect() as conn:
         for table in ('agent_runs', 'message_deliveries', 'session_delegations', 'session_turns'):
             assert not conn.exec_driver_sql(f'SELECT 1 FROM {table}').first()
         assert 'Secret' not in str(conn.exec_driver_sql('SELECT * FROM agent_messages').all())
+
+
+def test_inbox_query_searches_read_history_and_counts_only_matching_unread(db, clock):
+    body = '\r\n \t\n' + 'x'*81 + '\nneedle'
+    keep(db, body)
+    assert out(db)[0]['text'] == 'x'*80
+    assert read(db)['items'][0]['text'] == body
+    keep(db, 'needle')
+    keep(db, 'hidden')
+    keep(db, sender=FORK)
+    keep(db, 'withdrawn')
+    withdraw(db, 5)
+    query = box(db, q='missing NEEDLE', address='sesa*')
+    assert query == box(db, all=True, q='needle', address=ALICE)
+    assert query['unsearched'] == 2 and query['items'] == [
+        dict(number=1, address=ALICE, at=START.isoformat(), state='read', text='x'*80)]
+    assert box(db, q='anything')['unsearched'] == 3
+    clock(31)
+    assert box(db, q='needle') == dict(ok=True, items=[], remaining=0, unsearched=0)
 
 
 def test_invocation_not_a_flag_controls_ownership_and_authority(db):
@@ -232,13 +250,31 @@ def test_expiry_runs_on_distinct_clocks_even_if_sweep_is_late(db, clock):
         assert conn.exec_driver_sql('SELECT held_state FROM agent_messages ORDER BY number').all() == [('not_delivered',), ('read',)]
 
 
-@pytest.mark.parametrize('sid', [ALICE, BOB])
-def test_archive_of_either_end_erases_both_states_without_changing_a_read(db, sid):
+@pytest.mark.parametrize('delete', [False, True])
+def test_sender_teardown_preserves_unread_and_reread_until_their_deadlines(db, clock, delete):
+    keep(db, 'read earlier')
+    read(db)
+    keep(db, 'report\nwhole text')
+    with db.begin() as conn:
+        store.archive_mailbox(conn, ALICE, START)
+        sql = 'DELETE FROM agent_sessions' if delete else "UPDATE agent_sessions SET status='archived'"
+        conn.exec_driver_sql(sql+' WHERE id=?', (ALICE,))
+    clock(29)
+    assert box(db)['unread'] == 1
+    assert box(db, q='earlier')['items'][0]['text'] == 'read earlier'
+    assert read(db, ALICE+'/1')['items'][0]['text'] == 'read earlier'
+    assert read(db, ALICE)['items'][0]['text'] == 'report\nwhole text'
+    clock(31)
+    assert read(db, ALICE+'/1')['code'] == 'not_to_you'
+    assert read(db, ALICE+'/2')['items'][0]['text'] == 'report\nwhole text'
+
+
+def test_receiver_archive_erases_both_states_without_changing_a_read(db):
     keep(db)
     keep(db)
     read(db, ALICE+'/1')
     with db.begin() as conn:
-        store.archive_mailbox(conn, sid, START)
+        store.archive_mailbox(conn, BOB, START)
         assert not conn.exec_driver_sql('SELECT * FROM agent_message_bodies').first()
     assert withdraw(db)['code'] == 'already_read'
     assert withdraw(db, 2)['code'] == 'not_delivered'
@@ -279,7 +315,7 @@ def test_push_handoff_evidence_not_run_success_or_current_queue_alone(db, clock)
     with db.begin() as conn:
         conn.exec_driver_sql("UPDATE agent_runs SET status='canceled',completed_at=? WHERE id='live'", (now.isoformat(),))
     assert not out(db, all=True)
-    assert [i['state'] for i in out(db)] == ['not_delivered', 'waiting']
+    assert not out(db)  # even a recent cancellation cannot bring back a push sent over 30 days ago
 
 
 @pytest.mark.parametrize('outcome,expected', [('steer_unconfirmed', 'delivered'), ('not_written', 'not_delivered')])
@@ -335,10 +371,13 @@ def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
         store.expire_messages(conn, START)
         plans = ['\n'.join(r[3] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params))
                  for sql, params in statements]
+        assert len(conn.exec_driver_sql('PRAGMA index_list(agent_messages)').all()) <= 6
+        assert not any(i.name == 'ix_agent_runs_sender_end' for i in conn.exec_driver_sql('PRAGMA index_list(agent_runs)'))
     plan = '\n'.join(plans)
-    for index in ('unread', 'in (receiver_session_id=? AND created_at>', 'out (sender_session_id=? AND created_at>',
-                  'waiting', 'failed', 'pair', 'answer', 'expire', 'in_body', 'out_body'):
+    for index in ('in (receiver_session_id=? AND held_state=? AND created_at>',
+                  'out (sender_session_id=? AND created_at>', 'pair', 'answer', 'expire'):
         assert 'ix_agent_messages_'+index in plan, plan
-    assert 'ix_agent_runs_sender_end (source_actor=? AND completed_at' in plan, plan
+    assert plan.count('ix_agent_messages_out (sender_session_id=? AND created_at>') == 2, plan
+    assert plan.count('ix_agent_messages_in (receiver_session_id=? AND held_state=?)') >= 3, plan
     for scan in ('SCAN m ', 'SCAN agent_', 'SCAN r ', 'TEMP B-TREE', 'ix_agent_messages_out (sender_session_id=?)'):
         assert scan not in plan, plan

@@ -35,21 +35,14 @@ def upgrade() -> None:
                     sa.Column("line", sa.Text(), nullable=False), sa.Column("set_at", sa.String(), nullable=False),
                     if_not_exists=True)
     for name, columns, predicate in (
-        ("in", ["receiver_session_id", "created_at"], None),
+        ("in", ["receiver_session_id", "held_state", "created_at"], None),
         ("out", ["sender_session_id", "created_at"], None),
         ("pair", ["sender_session_id", "receiver_session_id", "created_at"], None),
         ("answer", ["answers"], "answers IS NOT NULL"),
-        ("unread", ["receiver_session_id", "number"], "held_state='waiting'"),
-        ("waiting", ["sender_session_id"], "held_state='waiting'"),
-        ("failed", ["sender_session_id", "settled_at"], "held_state='not_delivered'"),
         ("expire", ["body_until"], "body_until IS NOT NULL"),
-        ("in_body", ["receiver_session_id"], "body_until IS NOT NULL"),
-        ("out_body", ["sender_session_id"], "body_until IS NOT NULL"),
     ):
         op.create_index(f"ix_agent_messages_{name}", "agent_messages", columns, if_not_exists=True,
                         sqlite_where=sa.text(predicate) if predicate else None)
-    op.create_index("ix_agent_runs_sender_end", "agent_runs", ["source_actor", "completed_at"],
-                    sqlite_where=sa.text("source_kind='agent' AND run_type='agent_run'"), if_not_exists=True)
 
 
 def downgrade() -> None:
