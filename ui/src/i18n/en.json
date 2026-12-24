@@ -7232,6 +7232,12 @@
       "cancel": "Don't continue",
       "cancelFailed": "Couldn't cancel. You can try again."
     },
+    "quotaNotice": {
+      "plain": "{{source}} quota used up.",
+      "plainReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}.",
+      "waiting": "{{source}} quota used up. This Session continues by itself when it is back.",
+      "waitingReset": "{{source}} quota used up. Expected back {{month}} {{day}}, {{time}}; this Session continues by itself then."
+    },
     "collapse": "Collapse",
     "harnessGroup": {
       "count": "{{count}} Harness messages",
@@ -10603,6 +10609,41 @@
         "cancel": "Keep open",
         "failed": "Could not close the mailbox. Try again."
       }
+    }
+  },
+  "contacts": {
+    "title": "Contacts",
+    "friends": "Friends",
+    "none": "None",
+    "list": {
+      "loadFailed": "Cannot read the list right now; trying again soon."
+    },
+    "header": {
+      "nothingNew": "Nothing new.",
+      "problemWaits_one": "{{count}} timer has a problem.",
+      "problemWaits_other": "{{count}} timers have a problem."
+    },
+    "partner": {
+      "lastTurnFailed": "Last turn failed"
+    },
+    "waitsRow": {
+      "label": "Timers and waits",
+      "problem": "{{count}} failing"
+    },
+    "card": {
+      "openConversation": "Open conversation",
+      "settings": "Settings",
+      "doing": "Working on now",
+      "writtenByItself": "In its own words",
+      "writtenByItselfWithTime": "In its own words · {{time}}",
+      "interrupt": "What may interrupt it",
+      "interruptEmpty": "It has not written this yet. To have it write a line, tell it.",
+      "interruptHint": "Other Bots see this when they message it. Your messages always arrive at once. To change it, just tell it.",
+      "waits": "Waiting on",
+      "allWaits": "All {{count}}",
+      "runningSessions": "Running sessions",
+      "loadFailed": "Could not load this card. Try again in a moment.",
+      "notFound": "This Bot is not in your contacts."
     }
   }
 }
