@@ -353,6 +353,39 @@ def bot_display_name(agent: VibeAgent, language: str) -> Optional[str]:
     return t("error.bots.mainBotDefaultName", language)
 
 
+def _record_profile_change(conn: Connection, before: Bot, after: Bot, caller: str, language: str) -> None:
+    from storage import messages_service
+    from vibe.i18n import t
+
+    def name(bot: Bot) -> str:
+        # Old records may predate display name normalization.
+        return " ".join((bot_display_name(bot.agent, language) or bot.handle).split())
+
+    old, new = name(before), name(after)
+    picture = before.avatar != after.avatar
+    if old == new and not picture:
+        return
+    if caller == before.session_id:
+        actor = old
+    else:
+        # Never copy a private Session title or ID into a shared chat.
+        actor = t("bots.changedBy.session", language)
+        agent_id = visible_bot_session_agent_id(conn, caller)
+        if agent_id:
+            row = conn.execute(select(agents).where(agents.c.id == agent_id)).mappings().one()
+            partner = bot_from_agent(VibeAgentStore._from_row(row))
+            if partner:
+                actor = name(partner)
+    change = "both" if picture and old != new else "avatar" if picture else "name"
+    # Substitute once: braces inside a display name are data, not placeholders.
+    text = t(f"bots.changedBy.{change}", language).format(actor=actor, old=old, new=new)
+    messages_service.append(
+        conn, scope_id=None, session_id=before.session_id, platform="avibe", author="system",
+        message_type="notify", text=text, read_on_insert=True,
+        metadata={"event": messages_service.BOT_PROFILE_EVENT},
+    )
+
+
 def _creation_order(bot: Bot) -> tuple[int, str, str]:
     return (0 if bot.builtin else 1, canonical_message_timestamp(bot.agent.created_at) or "", bot.handle)
 
@@ -831,10 +864,16 @@ class BotService:
         display_name: Any = ...,
         avatar: Any = ...,
         hide_details: Any = ...,
+        caller_session_id: str | None = None,
         authorization_context: Any = None,
     ) -> Bot:
         """Change a Bot's profile or conversation settings (D5 ``PATCH``). Its place follows use (D13)."""
         context = require_instance_role(authorization_context, "owner")
+        if caller_session_id:
+            from core.mention_resolution import _configured_language
+            from storage.message_revisions import optional
+
+            language = _configured_language()  # Read configuration before taking the write lock.
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
             bot = self._require_bot(conn, handle)
@@ -854,6 +893,9 @@ class BotService:
             if display_name is not ...:
                 self._sync_session_title(conn, bot.session_id, record["display_name"])
             updated = self._require_bot(conn, handle)
+            if caller_session_id:
+                with optional(conn):
+                    _record_profile_change(conn, bot, updated, caller_session_id, language)
         publish_bots_changed(handle)
         return updated
 

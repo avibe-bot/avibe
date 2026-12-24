@@ -240,6 +240,108 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
     assert after["last_turn_failed"] is False and after["last_turn_error"] is None
 
 
+@pytest.fixture
+def change_partner(installed_state, in_process_cli_control, monkeypatch, capsys):
+    from tests.test_bot_cli import _run
+
+    def change(caller, *args, target="visible", success=True):
+        if caller:
+            monkeypatch.setenv("AVIBE_SESSION_ID", caller)
+        else:
+            monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+        code, data = _run(monkeypatch, capsys, "bot", "update", target, *args)
+        assert (code == 0) == success, data
+        return data.get("bot")
+
+    return change
+
+
+def test_partner_change_is_one_history_row_not_a_reply_or_inbox_activity(installed_state, change_partner):
+    """An ordinary notify would replace the preview, settle a pending input and reorder the inbox."""
+    from core.web_push_notifications import _is_notifiable_message
+
+    viewer = signed_client(installed_state, "viewer")
+    with create_sqlite_engine().begin() as conn:
+        for sid, kind, author in (("ses_visible", "user", "user"), ("ses_main", "result", "agent")):
+            messages_service.append(conn, scope_id=None, session_id=sid, platform="avibe", author=author,
+                                    message_type=kind, text="Still here")
+
+    def inbox():
+        data = call(viewer, "GET", "/api/inbox").get_json()
+        # The fixture's preview includes a live mention; its label follows the new name.
+        return [(r["session_id"], r["last_activity_at"], r["preview_at"], r["replied"], r["unread_count"])
+                for r in data["sessions"]]
+
+    before = inbox()
+    assert [r[0] for r in before] == ["ses_main", "ses_visible"]
+    owner = signed_client(installed_state, "owner")
+    change_partner(None, "--name", "Ada", target="main")
+    change_partner("ses_main", "--name", "New", "--emoji", "🌊", "--hue", "45")
+    change_partner("ses_main", "--name", " New ", "--emoji", "🌊", "--hue", "45")
+    # A page edit is the owner's, even if the Web process inherited a Session ID.
+    for handle in ("main", "visible"):
+        result = call(owner, "PATCH", f"/api/bots/{handle}", json={"display_name": handle, "hide_details": False})
+        assert result.status_code == 200
+    assert inbox() == before
+    target = call(viewer, "GET", "/api/sessions/ses_visible/messages").get_json()["messages"]
+    assert len(target) == 3
+    row = target[-1]
+    assert (row["author"], row["type"], row["text"]) == (
+        "system", "notify", 'Ada changed the name from "Visible" to "New" and the picture',
+    )
+    assert not _is_notifiable_message(row["type"], row["metadata"])
+    assert len(call(viewer, "GET", "/api/sessions/ses_main/messages").get_json()["messages"]) == 1
+    with create_sqlite_engine().connect() as conn:
+        assert conn.exec_driver_sql("SELECT context_seq,read_at IS NOT NULL FROM messages WHERE id=?",
+                                    (row["id"],)).one() == (None, 1)
+        assert not conn.exec_driver_sql("SELECT 1 FROM session_turns WHERE session_id='ses_visible'").first()
+
+
+def test_partner_change_keeps_self_name_and_never_copies_private_titles(installed_state, change_partner):
+    """Persist the pre-edit actor once, not a live mention or a private Session's title."""
+    from tests.test_who import session
+
+    installed_state.language = "zh"
+    installed_state.save()
+    with create_sqlite_engine().begin() as conn:
+        session(conn, "sesabcdefghij")
+    viewer = signed_client(installed_state, "viewer")
+    assert call(viewer, "GET", "/api/sessions/sesabcdefghij/messages").status_code in {403, 404}
+    name = '"{new}" <b>**A**</b>' + '林' * 40
+    change_partner("ses_visible", "--name", name.replace(" ", "\n"))
+    change_partner("ses_visible", "--name", "B")
+    change_partner("sesabcdefghij", "--emoji", "☀", "--hue", "10")
+    change_partner("ses_main", "--emoji", "☀", "--hue", "11")
+    change_partner("ses_main", "--clear-avatar")
+    change_partner("ses_main", "--clear-avatar")
+    rows = call(viewer, "GET", "/api/sessions/ses_visible/messages").get_json()["messages"][1:]
+    assert [r["text"] for r in rows] == [
+        f"Visible把名字从「Visible」改成了「{name}」", f"{name}把名字从「{name}」改成了「B」",
+        "一个会话换了头像", "歪比换了头像", "歪比换了头像",
+    ]
+    assert "sesabcdefghij" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize("fault", ["ABORT", "ROLLBACK"])
+def test_partner_change_notice_fault_does_not_lose_or_falsely_acknowledge_edit(change_partner, fault):
+    """ABORT affects only the notice. A whole transaction rollback must not report success."""
+    with create_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql(f"""CREATE TRIGGER no_notice BEFORE INSERT ON messages WHEN NEW.type='notify'
+                               BEGIN SELECT RAISE({fault}, 'notice fault'); END""")
+    ok = fault == "ABORT"
+    change_partner("ses_main", "--name", "Renamed", success=ok)
+    with BotService() as service:
+        assert service.get_bot("visible").display_name == ("Renamed" if ok else "Visible")
+    with create_sqlite_engine().begin() as conn:
+        assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='notify'").first()
+        conn.exec_driver_sql("DROP TRIGGER no_notice")
+    change_partner("ses_main", "--name", "After")
+    with create_sqlite_engine().connect() as conn:
+        assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='notify'").scalar_one() == (
+            'Vibey changed the name from "Renamed" to "After"' if ok else 'Vibey changed the name from "Visible" to "After"'
+        )
+
+
 def test_roster_and_card_require_the_same_chat_read_as_messages(installed_state, monkeypatch):
     """A name in the roster must not authorize the Session's line or last Turn."""
     from datetime import datetime, timezone

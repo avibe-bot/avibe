@@ -135,7 +135,8 @@ def cmd_bot_update(args):
                 help_command=help_command,
             )
         with BotService() as service:
-            bot = service.update_bot(args.handle, **fields)
+            caller = cli.caller_context_from_env()
+            bot = service.update_bot(args.handle, caller_session_id=caller.session_id if caller else None, **fields)
         cli._print_cli_payload("bot", bot=_bot_cli_payload(bot))
         return 0
     except Exception as exc:

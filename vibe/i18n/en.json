@@ -1,4 +1,12 @@
 {
+  "bots": {
+    "changedBy": {
+      "name": "{actor} changed the name from \"{old}\" to \"{new}\"",
+      "avatar": "{actor} changed the picture",
+      "both": "{actor} changed the name from \"{old}\" to \"{new}\" and the picture",
+      "session": "A session"
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Who the Agent is",
