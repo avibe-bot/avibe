@@ -197,7 +197,7 @@ function WaitsPageContent() {
   const prevSelectionKeyRef = useRef<string | null>(selectionKey);
 
   const listSeqRef = useRef(0);
-  const listInFlightRef = useRef(false);
+  const inFlightRefreshCountRef = useRef(0);
   const listPendingBackgroundRef = useRef(false);
   const lastEventRefreshAtRef = useRef(0);
   const loadedPagesRef = useRef(1);
@@ -313,12 +313,16 @@ function WaitsPageContent() {
     const pending = deferredRowsRef.current;
     if (!pending) return;
     deferredRowsRef.current = null;
-    if (pending.scopeKey === scopeKeyRef.current) {
-      loadedPagesRef.current = pending.loadedPages;
-      setListData(pending);
-      setListError(null);
+    if (pending.scopeKey !== scopeKeyRef.current) return;
+    const current = listDataRef.current;
+    // Never replace a list that has since appended more pages with an older, shorter snapshot.
+    if (current && current.scopeKey === pending.scopeKey && pending.loadedPages < current.loadedPages) {
+      return;
     }
-  }, [isRowsHeld, scopeKeyRef]);
+    loadedPagesRef.current = pending.loadedPages;
+    setListData(pending);
+    setListError(null);
+  }, [isRowsHeld, listDataRef, scopeKeyRef]);
 
   const scheduleClickSafeFlush = useCallback(() => {
     if (clickReleaseTimerRef.current !== null) {
@@ -434,7 +438,7 @@ function WaitsPageContent() {
       const pagesToRead = resetPages ? 1 : Math.max(1, loadedPagesRef.current);
       const seq = listSeqRef.current + 1;
       listSeqRef.current = seq;
-      listInFlightRef.current = true;
+      inFlightRefreshCountRef.current += 1;
       lastEventRefreshAtRef.current = Date.now();
       if (!background || forceApply) {
         deferredRowsRef.current = null;
@@ -506,13 +510,11 @@ function WaitsPageContent() {
           },
         )
         .finally(() => {
-          if (listSeqRef.current === seq) {
-            listInFlightRef.current = false;
-            if (listPendingBackgroundRef.current) {
-              listPendingBackgroundRef.current = false;
-              if (document.visibilityState !== 'hidden') {
-                scheduleCoalescedRefreshRef.current(false);
-              }
+          inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
+          if (inFlightRefreshCountRef.current === 0 && listPendingBackgroundRef.current) {
+            listPendingBackgroundRef.current = false;
+            if (document.visibilityState !== 'hidden') {
+              scheduleCoalescedRefreshRef.current(false);
             }
           }
         });
@@ -563,6 +565,10 @@ function WaitsPageContent() {
         .then(
           (result) => {
             if (scopeKeyRef.current !== reqScope) return;
+            // Invalidate any earlier in-flight or deferred refresh covering fewer pages
+            // so it cannot overwrite the newly appended page and shrink loadedPagesRef.
+            listSeqRef.current += 1;
+            deferredRowsRef.current = null;
             setCounts(normalizeCounts(result.counts));
             const nextHasMore = resultHasMore(result, nextPage);
             setListData((prev) => {
@@ -724,7 +730,7 @@ function WaitsPageContent() {
         coalesceTimerRef.current = null;
         if (document.visibilityState === 'hidden') return;
         lastEventRefreshAtRef.current = Date.now();
-        if (listInFlightRef.current) {
+        if (inFlightRefreshCountRef.current > 0) {
           listPendingBackgroundRef.current = true;
         } else {
           void fetchListRef.current({ background: true });

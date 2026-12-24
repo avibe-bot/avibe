@@ -22,6 +22,8 @@ import argparse
 from datetime import datetime, timezone
 import http.cookiejar
 import json
+import os
+from pathlib import Path
 import sys
 import time
 import urllib.error
@@ -30,6 +32,21 @@ import urllib.request
 import uuid
 
 from storage.background import SQLiteBackgroundTaskStore
+
+
+def resolve_test_owned_avibe_home(raw_home: str | None) -> Path:
+    """Require an explicit, non-production AVIBE_HOME before touching SQLite."""
+    candidate = (raw_home or os.environ.get("AVIBE_HOME") or "").strip()
+    if not candidate:
+        raise ValueError("Missing --avibe-home / AVIBE_HOME; refusing to write default user state.")
+    resolved = Path(candidate).expanduser().resolve()
+    home = Path.home().resolve()
+    forbidden = {home, (home / ".avibe").resolve(), (home / ".vibe_remote").resolve()}
+    if resolved in forbidden:
+        raise ValueError(f"Refusing to seed production Avibe home: {resolved}")
+    if not resolved.is_dir():
+        raise ValueError(f"Test-owned AVIBE_HOME directory does not exist: {resolved}")
+    return resolved
 
 
 def report(stage: str, **fields: object) -> None:
@@ -129,8 +146,9 @@ def wait_for_run_settled(
     while time.monotonic() < deadline:
         qs = urllib.parse.urlencode({"definition_id": definition_id, "limit": 5})
         status, body = client.request("GET", f"/api/harness/runs?{qs}")
-        assert status == 200 and body.get("ok") is True, f"runs read failed: {status} {body}"
-        last_runs = body.get("runs") or []
+        runs = body.get("runs") if isinstance(body, dict) else None
+        assert status == 200 and isinstance(runs, list), f"runs read failed: {status} {body}"
+        last_runs = runs
         matching = [r for r in last_runs if r.get("id") == run_id]
         if matching and matching[0].get("status") in ("succeeded", "completed", "failed", "canceled"):
             return {"runs": last_runs, "target": matching[0]}
@@ -138,9 +156,23 @@ def wait_for_run_settled(
     raise TimeoutError(f"Run {run_id} did not settle within {timeout_s}s (runs={last_runs})")
 
 
+def cleanup_local_tasks(task_ids: tuple[str, ...]) -> None:
+    store = SQLiteBackgroundTaskStore()
+    try:
+        for task_id in task_ids:
+            store.remove_task(task_id)
+    finally:
+        store.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Waits run-now against an isolated Incus Avibe service.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8765", help="Guest UI server base URL")
+    parser.add_argument(
+        "--avibe-home",
+        default=None,
+        help="Explicit test-owned AVIBE_HOME shared with --base-url (defaults to AVIBE_HOME env var; refuses ~/.avibe)",
+    )
     parser.add_argument("--timeout", type=float, default=30.0, help="Seconds to wait for the manual run to settle")
     parser.add_argument("--allow-non-linux", action="store_true", help="Override Linux-guest safety check")
     args = parser.parse_args()
@@ -149,15 +181,30 @@ def main() -> int:
         print("Refusing to run outside a Linux Incus guest (use --allow-non-linux only in an isolated test).", file=sys.stderr)
         return 2
 
+    try:
+        test_home = resolve_test_owned_avibe_home(args.avibe_home)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    os.environ["AVIBE_HOME"] = str(test_home)
     suffix = uuid.uuid4().hex[:8]
     enabled_id = f"waits_proof_enabled_{suffix}"
     paused_id = f"waits_proof_paused_{suffix}"
     client = ApiClient(args.base_url)
 
     seed_tasks(enabled_id, paused_id)
-    report("seeded", enabled_id=enabled_id, paused_id=paused_id)
+    report("seeded", avibe_home=str(test_home), enabled_id=enabled_id, paused_id=paused_id)
 
     try:
+        # Verify the target HTTP service reads the exact same test-owned SQLite DB before mutating.
+        st_probe, probe_body = client.request("GET", f"/api/harness/tasks/{enabled_id}")
+        if st_probe != 200 or not isinstance(probe_body, dict) or probe_body.get("ok") is not True:
+            raise RuntimeError(
+                f"Target service {args.base_url} does not share AVIBE_HOME={test_home}: "
+                f"GET /api/harness/tasks/{enabled_id} returned status={st_probe} body={probe_body}"
+            )
+
         # 1. Verify unified list sees both tasks in the right groups.
         st_w, waiting_body = client.request("GET", "/api/harness/waits?group=waiting&q=waits-proof")
         assert st_w == 200 and waiting_body.get("ok") is True, f"waiting list failed: {st_w} {waiting_body}"
@@ -168,9 +215,7 @@ def main() -> int:
         assert any(row.get("id") == paused_id for row in paused_body.get("waits", [])), paused_body
 
         # 2. Capture the enabled task's schedule before manual run-now.
-        st_before, before_body = client.request("GET", f"/api/harness/tasks/{enabled_id}")
-        assert st_before == 200 and before_body.get("ok") is True, f"task before failed: {st_before} {before_body}"
-        before_task = before_body["task"]
+        before_task = probe_body["task"]
         before_plan = {
             "next_run_at": before_task.get("next_run_at"),
             "run_at": before_task.get("run_at"),
@@ -213,7 +258,7 @@ def main() -> int:
 
         qs_paused = urllib.parse.urlencode({"definition_id": paused_id, "limit": 5})
         st_pr, paused_runs = client.request("GET", f"/api/harness/runs?{qs_paused}")
-        assert st_pr == 200 and len(paused_runs.get("runs") or []) == 0, paused_runs
+        assert st_pr == 200 and isinstance(paused_runs.get("runs"), list) and len(paused_runs["runs"]) == 0, paused_runs
 
         st_pd, paused_detail = client.request("GET", f"/api/harness/tasks/{paused_id}")
         assert st_pd == 200 and paused_detail["task"]["enabled"] is False, paused_detail
@@ -221,6 +266,7 @@ def main() -> int:
     finally:
         for task_id in (enabled_id, paused_id):
             client.request("DELETE", f"/api/harness/tasks/{task_id}")
+        cleanup_local_tasks((enabled_id, paused_id))
 
     report("done", status="passed")
     return 0

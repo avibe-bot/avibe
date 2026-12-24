@@ -511,6 +511,24 @@ describe('waitsModel opened item formatting', () => {
       value: '发布通道会话',
       linkTo: '/chat/ses_deploy_target',
     });
+
+    // When a command Task has a live ordinary-session creator but no execution binding
+    // (`session_openable: false` belongs to the blank binding), the owner still links to its chat.
+    const unboundCommandTask = formatOpenedWait(
+      makeTask({
+        owner: { session_id: 'ses_creator', title: '创建者会话', handle: null, deleted: false },
+        session_id: null,
+        session_title: null,
+        session_label: null,
+        session_is_workbench: false,
+        session_openable: false,
+      }),
+      'task',
+      [],
+      { botsByHandle: BOTS_BY_HANDLE, botsBySessionId: BOTS_BY_SESSION, mainDefaultName: 'Vibey', t: tZh, now: NOW },
+    );
+    expect(unboundCommandTask.owner.label).toBe('创建者会话');
+    expect(unboundCommandTask.owner.linkTo).toBe('/chat/ses_creator');
   });
 
   it('handles missed and canceled before generic failure, and keeps waiter-ended / circuit-paused / orphan reasons intact', () => {

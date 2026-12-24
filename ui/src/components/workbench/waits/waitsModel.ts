@@ -1019,12 +1019,18 @@ export function formatOpenedWait(
     readerTimeZone,
   );
   const rawOwner = ownerFromDetailItem(item, botsBySessionId);
+  // `item.session_openable` and `item.session_label`/`session_title` belong to the
+  // execution binding (`item.session_id`), which can differ from the creation owner
+  // (`rawOwner.session_id`). Apply them only when both name the same session.
+  const ownerMatchesBinding = Boolean(
+    rawOwner.session_id && item.session_id && rawOwner.session_id === item.session_id,
+  );
   const owner = resolveWaitOwner(rawOwner, {
     botsByHandle,
     mainDefaultName,
     t,
-    fallbackTitle: item.session_label || item.session_title,
-    sessionOpenable: item.session_openable,
+    fallbackTitle: ownerMatchesBinding ? (item.session_label || item.session_title) : null,
+    sessionOpenable: ownerMatchesBinding ? item.session_openable : undefined,
   });
   const does = formatOpenedDoes(item, kind, t);
   const recentRuns = runs.slice(0, 5).map((run) => formatRecentRun(run, t, now));

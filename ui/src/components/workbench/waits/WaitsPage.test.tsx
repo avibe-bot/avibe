@@ -436,13 +436,44 @@ describe('WaitsPage', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByText('第二页 C')).toBeTruthy();
 
-    // 2. Refresh while 2 pages are loaded re-reads BOTH pages 1 and 2, dropping a gone row.
+    // Concurrent background refresh (started for 2 pages) vs page 3 append: an older
+    // shorter refresh resolving after page 3 finishes must not drop page 3.
+    let resolveStaleRefresh1!: (v: HarnessWaitsResult) => void;
+    let resolveStaleRefresh2!: (v: HarnessWaitsResult) => void;
+    api.listHarnessWaits
+      .mockReturnValueOnce(new Promise<HarnessWaitsResult>((r) => { resolveStaleRefresh1 = r; }))
+      .mockReturnValueOnce(new Promise<HarnessWaitsResult>((r) => { resolveStaleRefresh2 = r; }));
+    vi.useFakeTimers();
+    act(() => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(5100);
+    });
+    vi.useRealTimers();
+
+    const rowD = makeWaitRow({ id: 'd', name: '第三页 D' });
+    api.listHarnessWaits.mockResolvedValueOnce(
+      makeWaitsResult([rowD], { page: 3, total: 4, has_more: false, counts: { waiting: 4, problem: 0, paused: 0, finished: 0 } }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+    expect(await screen.findByText('第三页 D')).toBeTruthy();
+
+    // Now the older 2-page background refresh finishes; page 3 must NOT disappear.
+    await act(async () => {
+      resolveStaleRefresh1(makeWaitsResult([rowA], { page: 1, total: 4, has_more: true }));
+      resolveStaleRefresh2(makeWaitsResult([rowC], { page: 2, total: 4, has_more: true }));
+    });
+    expect(screen.getByText('第三页 D')).toBeTruthy();
+
+    // 2. Refresh while 3 pages are loaded re-reads all 3 pages, dropping a gone row.
     api.listHarnessWaits
       .mockResolvedValueOnce(
         makeWaitsResult([rowA], { page: 1, total: 2, has_more: true, counts: { waiting: 2, problem: 0, paused: 0, finished: 0 } }),
       )
       .mockResolvedValueOnce(
         makeWaitsResult([rowC], { page: 2, total: 2, has_more: false, counts: { waiting: 2, problem: 0, paused: 0, finished: 0 } }),
+      )
+      .mockResolvedValueOnce(
+        makeWaitsResult([], { page: 3, total: 2, has_more: false, counts: { waiting: 2, problem: 0, paused: 0, finished: 0 } }),
       );
     vi.useFakeTimers();
     await act(async () => {
