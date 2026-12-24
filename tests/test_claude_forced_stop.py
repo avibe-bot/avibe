@@ -18,7 +18,7 @@ from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest
 from modules.agents.base import AgentRequest
 from storage import message_deliveries as store, messages_service
-from storage.models import agent_runs, messages
+from storage.models import agent_runs, agent_sessions, messages
 from tests.test_claude_receiver_result_settle import _build_agent
 from tests.test_harness_failure_visibility import _workbench_session
 from tests.test_quota_episode import _manager, episode  # noqa: F401
@@ -31,7 +31,7 @@ from tests.test_workbench_stop_wait import SID, _active, _press, _row
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', [
     'term', 'caught', 'code0', 'code1', 'code15', 'stall', 'kill', 'chat', 'late',
-    'missed', 'survived', 'cancel', 'crash', 'refresh',
+    'missed', 'survived', 'cancel', 'crash', 'eof', 'refresh', 'unbound', 'subagent', 'changed', 'reset', 'queued',
 ])
 async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monkeypatch, tmp_path, case):
     engine, pushes = episode
@@ -50,7 +50,8 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
     gate.register_turn_sink(resolve_turn_sink_key(controller, context), on_chunk=None,
                             done_event=asyncio.Event(), turn_token=tid, context=context)
     base = f'avibe_proj_stop:{SID}'
-    row = _row(gate, 'claude', base, monkeypatch)
+    with monkeypatch.context() as registry:
+        row = _row(gate, 'claude', base, registry)
     key = row['composite_key']
     gate._run.reset_mock()
     if case == 'caught':
@@ -63,6 +64,7 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
     agent = _build_agent([])
     del agent._handle_receiver_eof  # Use the real EOF path as well as the receiver exception path.
     agent.controller.emit_agent_message = controller.emit_agent_message
+    agent.controller.flush_session_bind = Controller.flush_session_bind.__get__(agent.controller)
     agent.record_model_hub_native_failure = AsyncMock()
     handler = object.__new__(SessionHandler)
     handler.controller = controller
@@ -84,14 +86,16 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
     controller.session_handler = agent.session_handler = handler
     request = AgentRequest(context=context, message='work', user_message='work', working_path=str(tmp_path),
                            base_session_id=base, composite_session_id=key, session_key=SID)
+    if case == 'subagent':
+        request.subagent_name = 'helper'
     agent._pending_requests[key] = [request]
     entered, release = asyncio.Event(), asyncio.Event()
     child = await asyncio.create_subprocess_exec(
         sys.executable, '-I', '-S', '-c',
         'import signal, sys, time\n'
         'if sys.argv[1] == "kill": signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
-        'elif sys.argv[1] != "term": signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[2])))\n'
-        'print("ready", flush=True)\ntime.sleep(20)', case, case[4:] if case.startswith('code') else '143',
+        'elif sys.argv[1] not in ("term", "crash"): signal.signal(signal.SIGTERM, lambda *_: sys.exit(int(sys.argv[2])))\n'
+        'print("ready", flush=True)\ntime.sleep(20)', case, case[4:] if case.startswith('code') else '1' if case == 'eof' else '143',
         cwd=tmp_path, env={'HOME': str(tmp_path)}, stdout=asyncio.subprocess.PIPE,
     )
 
@@ -105,7 +109,7 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
         code = await child.wait()
         if case == 'late':
             await release.wait()
-        if case != 'term':
+        if case not in ('term', 'eof'):
             raise RuntimeError(f'Command failed with exit code {code}')
         for message in ():  # Clean EOF with no result.
             yield message
@@ -118,6 +122,7 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
 
     client = SimpleNamespace(_transport=SimpleNamespace(_process=child), interrupt=AsyncMock(side_effect=interrupt),
                              receive_messages=receive, disconnect=AsyncMock(), _vibe_agent_session_id=SID)
+    client._vibe_native_session_id = None if case == 'unbound' else 'different' if case == 'changed' else f'native-{SID}'
     agent.claude_sessions[key] = client
     controller.command_handler.handle_stop.side_effect = stop
     receiver = agent.receiver_tasks[key] = asyncio.create_task(
@@ -137,7 +142,7 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
         monkeypatch.setattr(reaper, '_signal_pid', then_block)
     try:
         assert await asyncio.wait_for(child.stdout.readline(), 5) == b'ready\n'
-        if case in ('crash', 'refresh'):
+        if case in ('crash', 'eof', 'refresh', 'unbound', 'subagent', 'changed', 'reset', 'queued'):
             if case == 'refresh':
                 handler._mark_claude_teardown_intentional(key, client)
             child.terminate()
@@ -172,30 +177,40 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
                     assert result['ok'] and result['process_killed'], result
         await asyncio.wait_for(asyncio.gather(*tasks), 5)
         assert child.returncode == {
+            'crash': -signal.SIGTERM, 'eof': 1,
             'term': -signal.SIGTERM, 'kill': -signal.SIGKILL, 'code0': 0, 'code1': 1, 'code15': 15,
         }.get(case, 143)
         with engine.connect() as conn:
             turn = store.get_turn(conn, tid)
             notices = [messages_service.get_message(conn, mid) for mid in conn.scalars(select(messages.c.id).where(
                 messages.c.session_id == SID, messages.c.type == 'notify'))]
-            if case in ('crash', 'missed', 'survived', 'cancel'):
+            if case in ('crash', 'eof', 'missed', 'survived', 'cancel', 'unbound', 'subagent', 'changed', 'reset', 'queued'):
                 assert turn['terminal_outcome'] == 'failed'
                 failures = [notice for notice in notices if notice['metadata'].get('event') == 'backend_failure']
                 assert len(failures) == 1
                 assert [p['message_id'] for p in pushes if p['message_id'] == failures[0]['id']] == [failures[0]['id']]
                 send.assert_awaited_once()
                 agent.record_model_hub_native_failure.assert_awaited_once()
-                assert not notice_retryable(failures[0])
-                return
-            assert (turn['terminal_outcome'], turn['settled_by']) == (
-                'canceled', 'backend_refresh' if case == 'refresh' else 'stopped')
-            assert not notices and not pushes, ([notice['text'] for notice in notices], len(pushes))
-            send.assert_not_awaited()
-            agent.record_model_hub_native_failure.assert_not_awaited()
+                assert 'claude_process_exited' not in failures[0]['metadata']
+                if case in ('unbound', 'subagent', 'changed'):
+                    assert not notice_retryable(failures[0])
+                    return
+                assert notice_retryable(failures[0])
+                assert failures[0]['metadata']['turn_id'] == tid
+            else:
+                assert (turn['terminal_outcome'], turn['settled_by']) == (
+                    'canceled', 'backend_refresh' if case == 'refresh' else 'stopped')
+                assert not notices and not pushes, ([notice['text'] for notice in notices], len(pushes))
+                send.assert_not_awaited()
+                agent.record_model_hub_native_failure.assert_not_awaited()
             if case == 'caught':
                 carry = conn.scalar(select(agent_runs.c.delivery_id).where(agent_runs.c.id == 'joined'))
                 assert carry == report.delivery_id + '~carry'
                 assert store.get_delivery(conn, carry)['turn_id'] != tid
+        if turn['terminal_outcome'] == 'failed':
+            if case in ('crash', 'eof', 'reset', 'queued'):
+                await _retry_crash(engine, failures[0], turn, monkeypatch, case)
+            return
         if case != 'caught':
             await gate.deliver(DeliveryRequest(SID, 'p3', 'next'), context=_context())
         assert [c.args[2] for c in gate._run.await_args_list] == ['report' if case == 'caught' else 'next']
@@ -205,6 +220,109 @@ async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monk
             child.kill()
         await child.wait()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _retry_crash(engine, notice, turn, monkeypatch, case):
+    """MESSAGE-DELIVERY-026: the receiver's real notice must authorize one continuation."""
+    import httpx
+    from core import internal_server
+    from tests.test_internal_server import _bind_test_native_start, _build_controller_double
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import ui_server
+
+    controller = _build_controller_double()
+    transport = httpx.ASGITransport(app=internal_server.create_app(controller))
+    starts = []
+
+    async def capture(sid, context, text, *, logical_turn_id=None, **kwargs):
+        starts.append((sid, logical_turn_id, text, SessionHandler._reserved_native_session_id(context)))
+        _bind_test_native_start(engine, context)
+        controller.session_turns._terminalize_durable_turn(
+            logical_turn_id, 'completed', settled_by='terminal_result', evidence_kind='test_terminal')
+
+    def reset_native():
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+                native_session_id='' if case == 'reset' else 'another'))
+
+    async def dispatch(payload):
+        if case == 'queued':
+            reset_native()  # Between reservation and the controller's admission recheck.
+        async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as internal:
+            response = await internal.post('/internal/dispatch_async', json=payload)
+        return {'status_code': response.status_code, 'body': response.json()}
+
+    controller.session_turns._run = capture
+    monkeypatch.setattr('vibe.internal_client.dispatch_async', dispatch)
+
+    def retry_twice():
+        client = ui_server.app.test_client()
+        headers = csrf_headers(client)
+        return [client.post(f'/api/sessions/{SID}/messages', headers=headers,
+                            json={'retry_for': notice['id'], 'text': 'ignored'}) for _ in range(2)]
+
+    if case == 'reset':
+        reset_native()
+    first, second = await asyncio.to_thread(retry_twice)
+    if case in ('reset', 'queued'):
+        assert first.status_code == 409 and not starts, (first.get_json(), starts)
+        return
+    assert first.status_code == second.status_code == 201, first.get_json()
+    assert first.get_json()['id'] == second.get_json()['id']
+    assert 'claude_process_exited' not in first.get_json()['retry_notice']['metadata']
+    with engine.connect() as conn:
+        accepted = messages_service.get_message(conn, first.get_json()['id'])
+        assert accepted['type'] == accepted['author'] == 'user' and accepted['text'] == 'continue'
+        assert not accepted['metadata'].get('vibey_source_turn_id')
+    (sid, retry_tid, text, native), = starts
+    assert sid == SID and retry_tid != turn['id'] and native == f'native-{SID}'
+    reason = 'signal 15' if case == 'crash' else 'exit code 1'
+    assert text.startswith('Your previous Turn failed at ')
+    assert f': the Claude Code process ended ({reason}). Retry was requested at ' in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['slow', 'landed', 'read_fault', 'canceled'])
+async def test_resume_proof_is_bounded_without_canceling_the_session_bind(episode, monkeypatch, mode):
+    engine, _ = episode
+    _workbench_session(SID, project='proj_stop')
+    agent = _build_agent([])
+    client = SimpleNamespace(_vibe_native_session_id='bound', _vibe_agent_session_id=SID,
+                             _vibe_claude_resumable=True, _transport=SimpleNamespace(_process=SimpleNamespace(returncode=1)))
+    request = SimpleNamespace(context=_context(), subagent_name=None)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def bind():
+        entered.set()
+        await release.wait()
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+                agent_backend='claude', native_session_id='bound'))
+
+    task = asyncio.create_task(bind())
+    agent.controller._pending_session_binds = {SID: task}
+    agent.controller.flush_session_bind = Controller.flush_session_bind.__get__(agent.controller)
+    try:
+        await entered.wait()
+        if mode == 'read_fault':
+            monkeypatch.setattr('storage.db.get_cached_sqlite_engine', lambda **kwargs: 1 / 0)
+        proof = asyncio.create_task(agent._prove_claude_resume(request, client))
+        await asyncio.sleep(0)
+        if mode in ('landed', 'read_fault'):
+            release.set()
+        if mode == 'canceled':
+            proof.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await proof
+        else:
+            result = await asyncio.wait_for(proof, 2)
+            assert bool(result) == (mode == 'landed')
+            assert bool(getattr(client, '_vibe_claude_resumable', False)) == (mode == 'landed')
+    finally:
+        release.set()
+        await task
+    with engine.connect() as conn:
+        assert conn.scalar(select(agent_sessions.c.native_session_id).where(agent_sessions.c.id == SID)) == 'bound'
 
 
 @pytest.mark.parametrize('code', [None, 143])

@@ -73,6 +73,20 @@ async def test_interrupt_failure_has_one_reporter(managers, monkeypatch, path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('unsupported', [False, True])
+async def test_dead_process_does_not_report_still_working(unsupported):
+    agent = _build_agent([])
+    client = SimpleNamespace(_transport=SimpleNamespace(_process=SimpleNamespace(returncode=0)))
+    if not unsupported:
+        client.interrupt = AsyncMock(side_effect=BrokenPipeError())
+    agent.claude_sessions['key'] = client
+    request = AgentRequest(context=_context(), message='', user_message='', working_path='/tmp',
+                           base_session_id=SID, composite_session_id='key', session_key=SID)
+    assert not await agent.handle_stop(request)
+    agent.controller.emit_agent_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_bot_reset_returns_one_failed_stop_receipt(episode):
     # Conversation reset is Vibey-only; its caller, not Claude, owns the refusal.
     engine, pushes = episode
