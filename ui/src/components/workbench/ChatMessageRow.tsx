@@ -698,9 +698,12 @@ const MessageRowInner = memo(function MessageRowInner({
                   ) : (
                     <mark
                       key={idx}
-                      data-chat-find-hit=""
-                      data-chat-find-active={part.active ? 'true' : undefined}
-                      className={part.active ? 'rounded-[2px] bg-gold/45 text-foreground' : 'rounded-[2px] bg-gold/25 text-foreground'}
+                      data-chat-find-mark={part.kind}
+                      className={
+                        part.kind === 'active'
+                          ? CHAT_FIND_ACTIVE_MARK_CLASS
+                          : CHAT_FIND_PASSIVE_MARK_CLASS
+                      }
                     >
                       {part.text}
                     </mark>
