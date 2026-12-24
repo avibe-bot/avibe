@@ -19,7 +19,7 @@ from core.agent_input import (
 )
 from core.control_requests import failure, result
 from vibe import cli, internal_client
-from vibe.cli_send import add_send_parser, cmd_send
+from vibe.cli_send import add_send_parser, cmd_send, refusal_text
 
 
 @pytest.fixture
@@ -140,6 +140,17 @@ def test_service_refusals_preserve_the_decision(invoke, address, code, bots, exp
     submit.return_value = res
     assert run(address) == (1, f"Not sent: {expected}\n")
     submit.assert_called_once()
+
+
+def test_refusal_text_helper_matches_without_prefix():
+    assert refusal_text("unknown_address", "prodcut", None, bots=["main", "product"]) == (
+        'there is no Bot or Session "prodcut" here. The Bots are main, product; a Session goes by its id.'
+    )
+    assert refusal_text("wrong_answer", "product", 50414) == (
+        "50414 is not a message from product to you. The header of a message shows the address to answer."
+    )
+    assert refusal_text("role_required", "product", None, "Owner only.") == "Owner only."
+    assert refusal_text("unknown_custom", "product", None, "  ") is None
 
 
 def test_unreachable_is_not_a_timeout(invoke):

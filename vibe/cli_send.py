@@ -40,7 +40,7 @@ def _error(line: str) -> int:
     return 1
 
 
-def _refusal(code: str, name: str, number: str | int | None, error: str = "", bots: Any = None) -> int | None:
+def refusal_text(code: str, name: str, number: str | int | None, error: str = "", bots: Any = None) -> str | None:
     handles = [b for b in bots if isinstance(b, str) and b] if isinstance(bots, list) else []
     unknown = (
         f'there is no Bot or Session "{name}" here. The Bots are {", ".join(handles)}; a Session goes by its id.'
@@ -58,7 +58,11 @@ def _refusal(code: str, name: str, number: str | int | None, error: str = "", bo
             "unsupported_operation": "the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`.",
         }.get(code)
     )
-    msg = text if text is not None else error if isinstance(error, str) and error.strip() else None
+    return text if text is not None else error if isinstance(error, str) and error.strip() else None
+
+
+def _refusal(code: str, name: str, number: str | int | None, error: str = "", bots: Any = None) -> int | None:
+    msg = refusal_text(code, name, number, error, bots)
     return _error(f"Not sent: {msg}") if msg is not None else None
 
 
