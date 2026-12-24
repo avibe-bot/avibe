@@ -184,6 +184,7 @@ def _row_to_payload(
     metadata.pop(assistant_history.SESSION_NAME, None)
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     metadata.pop("topic_root", None)
+    metadata.pop("archive_anchor", None)
     metadata.pop("pending_inputs", None)
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
@@ -2548,6 +2549,85 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
     return items
 
 
+class RestoreError(Exception):
+    def __init__(self, code: str, status: int = 409):
+        self.code, self.status = code, status
+        super().__init__(code)
+
+
+def archive_unfinished():
+    """Correlated with agent_sessions; also used for a page of archived chats."""
+    from storage import message_deliveries as delivery_store
+    from storage.delivery_states import DELIVERY_STATE_MATRIX
+
+    sid = agent_sessions.c.id
+    live = [state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"]
+    return or_(
+        delivery_store.open_turn_keys(session_turns.c.session_id == sid).exists(),
+        select(agent_runs.c.id).where(
+            agent_runs.c.session_id == sid, agent_runs.c.status.in_(_ACTIVE_RUN_STATUSES),
+        ).exists(),
+        select(message_deliveries.c.id).where(
+            message_deliveries.c.session_id == sid, message_deliveries.c.state.in_(live),
+        ).exists(),
+    )
+
+
+def restore_blocker(
+    conn: Connection, context: AuthorizationContext, session_id: str, *, project_archived: bool, unfinished: bool,
+) -> str | None:
+    """Same Member authority as archive (including Show Page management)."""
+    if not context.has_role("member"):
+        return "forbidden"
+    if not _has_runtime_management_access(context) and not project_access_service.role_allows(
+        project_access_service.get_effective_session_role(conn, context, session_id), "editor",
+    ):
+        return "forbidden"
+    if project_archived:
+        return "project_archived"
+    return "archive_unfinished" if unfinished else None
+
+
+def restore_session(
+    conn: Connection, session_id: str, *, authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reopen a chat, never its old work. Serialize with archive and other restores."""
+    context = require_instance_role(authorization_context, "member")
+    reserve_write_lock(conn)
+    if session_id == WORKSPACE_NOTICE_SESSION_ID or is_bot_session(conn, session_id):
+        raise RestoreError("reserved_session", 403)
+    session = get_session(conn, session_id, authorization_context=context)
+    scope = session["scope_id"]
+    if session["visibility"] != "foreground" or (
+        scope is not None and not project_access_service.project_id_from_scope_id(scope)
+    ):
+        raise RestoreError("not_chat")
+    if session["status"] == "active":
+        return session
+    project, enabled, unfinished, raw = conn.execute(
+        select(scopes.c.id, scope_settings.c.enabled, archive_unfinished(), agent_sessions.c.metadata_json)
+        .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
+                     .outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
+        .where(agent_sessions.c.id == session_id)
+    ).one()
+    code = restore_blocker(conn, context, session_id, project_archived=enabled == 0, unfinished=unfinished)
+    if code:
+        raise RestoreError(code, 403 if code == "forbidden" else 409)
+    # Same anchor, same adapter cache. Older archives and occupied slots
+    # need their own key; never take an anchor from a live replacement.
+    metadata = _load_metadata(raw)
+    anchor = metadata.pop("archive_anchor", None)
+    if not isinstance(anchor, str) or not anchor or conn.scalar(select(agent_sessions.c.id).where(
+        agent_sessions.c.scope_id == project, agent_sessions.c.session_anchor == anchor,
+    ).limit(1)):
+        anchor = f"restored:{session_id}:{uuid.uuid4().hex}"
+    conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(
+        status="active", scope_id=project, updated_at=_utc_now_iso(),
+        session_anchor=anchor, metadata_json=_dumps_metadata(metadata),
+    ))
+    return dict(get_session(conn, session_id, authorization_context=context), restored=True)
+
+
 def archive_session(
     conn: Connection,
     session_id: str,
@@ -2555,10 +2635,9 @@ def archive_session(
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     user_context: Any = None,
 ) -> dict[str, Any]:
-    """Permanently archive a session and reclaim everything bound to it.
+    """Archive a session and permanently reclaim everything bound to it.
 
-    Archive is terminal (there is no un-archive) — so we don't just flip a flag,
-    we tear down the resources that would otherwise keep firing into a hidden
+    We tear down the resources that would otherwise keep firing into a hidden
     session: affected scheduled tasks + callback-targeted watches are soft-deleted,
     queued/running runs are cancelled, and the Show Page is taken offline. All of it rides the
     caller's transaction so the teardown is atomic with the status flip.
@@ -2588,6 +2667,7 @@ def archive_session(
     Checked BEFORE the existence lookup so the answer is the same on every install,
     whether or not the lazily-created row exists yet.
     """
+    reserve_write_lock(conn)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID or is_reserved_bot_session(conn, session_id):
         raise ReservedSessionError(str(session_id))
     context = require_instance_role(authorization_context, "member")
@@ -2597,8 +2677,9 @@ def archive_session(
         # Archiving a Bot's retained conversation remains owner-only.
         raise LookupError(f"Session not found: {session_id}")
     existing = conn.execute(
-        select(agent_sessions.c.id).where(agent_sessions.c.id == session_id)
-    ).scalar_one_or_none()
+        select(agent_sessions.c.status, agent_sessions.c.session_anchor, agent_sessions.c.metadata_json)
+        .where(agent_sessions.c.id == session_id)
+    ).one_or_none()
     if existing is None:
         raise LookupError(f"Session not found: {session_id}")
     if not _has_runtime_management_access(context):
@@ -2623,11 +2704,15 @@ def archive_session(
     #    that thread collide on INSERT (the lookup guards force a fresh-row create).
     #    Re-anchoring to a per-row sentinel frees the (scope, anchor) slot while
     #    keeping this row's own anchor unique; the session stays viewable by id.
+    metadata = _load_metadata(existing.metadata_json)
+    if existing.status == "active":
+        metadata["archive_anchor"] = existing.session_anchor
     conn.execute(
         update(agent_sessions)
         .where(agent_sessions.c.id == session_id)
         .values(
             status="archived",
+            metadata_json=_dumps_metadata(metadata),
             agent_status="idle",
             session_anchor=f"archived:{session_id}",
             updated_at=now,
@@ -2723,6 +2808,9 @@ def archive_session(
     )
 
     payload = get_session(conn, session_id, authorization_context=context)
+    # A delayed Stop must not hit a successor after the conversation returns.
+    owner = delivery_store.active_turn(conn, session_id)
+    payload["archive_turn_id"] = owner["id"] if owner else None
     payload["reclaimed"] = reclaimed
     payload["revoked_vault_grant_scopes"] = revoked_vault_grant_scopes
     return payload

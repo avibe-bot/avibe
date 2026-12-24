@@ -12530,6 +12530,28 @@ async def topic_list_read(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.get("/api/archived-chats", include_in_schema=False)
+async def archived_chats_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+
+        def read(conn):
+            conn.exec_driver_sql("BEGIN")  # pin roles, count, keys and blockers together
+            return topic_list.archived_chats(conn, context, limit=args.get("limit", "30"), cursor=args.get("cursor"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions", methods=["GET"])
 def sessions_list():
     from core.services import sessions as workbench_sessions_service
@@ -13873,11 +13895,37 @@ async def sessions_cli_activity(session_id: str):
     return jsonify({"ok": True})
 
 
+@app.route("/api/sessions/<session_id>/restore", methods=["POST"])
+async def sessions_restore(session_id: str):
+    from storage import workbench_sessions_service as sessions
+    from vibe.sse_broker import broker
+
+    engine = await asyncio.to_thread(_projects_engine)
+    try:
+        session = await _session_db(
+            engine.begin, sessions.restore_session, session_id,
+            authorization_context=getattr(g, "authorization_context", None),
+        )
+    except sessions.RestoreError as err:
+        return jsonify({"code": err.code}), err.status
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    except PermissionError:
+        return jsonify({"code": "forbidden"}), 403
+    if session.pop("restored", False):
+        broker.publish("session.activity", {
+            "session_id": session_id, "event": "restored", "visibility": session["visibility"],
+            "scope_id": session["scope_id"], "project_id": session["project_id"],
+        })
+    return jsonify({"session": session})
+
+
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
 def sessions_archive_preview(session_id: str):
-    """Counts of resources archiving this session will permanently reclaim
-    (bound tasks/watches + active runs) — powers the irreversible-confirm dialog."""
+    """Resources archiving reclaims and whether it takes a live Show Page offline."""
     from core.services import sessions as workbench_sessions_service
+    from sqlalchemy import select
+    from storage.models import show_pages
 
     engine = _projects_engine()
     try:
@@ -13888,9 +13936,12 @@ def sessions_archive_preview(session_id: str):
                 authorization_context=getattr(g, "authorization_context", None),
             )
             counts = workbench_sessions_service.count_bound_resources(conn, session_id)
+            online = conn.scalar(select(show_pages.c.session_id).where(
+                show_pages.c.session_id == session_id, show_pages.c.offline_at.is_(None),
+            )) is not None
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
-    return jsonify(counts)
+    return jsonify({**counts, "show_page_online": online})
 
 
 def _publish_session_archived(session_id: str) -> None:
@@ -13900,14 +13951,17 @@ def _publish_session_archived(session_id: str) -> None:
     broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "archived"})
 
 
-async def _archive_cancel_turn(session_id: str) -> None:
+async def _archive_cancel_turn(session_id: str, archive_turn_id: str | None = None) -> None:
     """Best-effort, background cancel of an in-flight turn for a just-archived
     session — kept off the archive request path so a slow/refused backend
     interrupt never delays the response or broadcast."""
     from vibe import internal_client
 
     try:
-        await internal_client.cancel_dispatch(session_id)
+        if archive_turn_id is None:
+            await internal_client.cancel_dispatch(session_id)
+        else:
+            await internal_client.cancel_dispatch(session_id, archive_turn_id=archive_turn_id)
     except internal_client.InternalServerUnavailable:
         pass
     except Exception:
@@ -14147,7 +14201,10 @@ async def sessions_archive(session_id: str):
     loop = asyncio.get_running_loop()
     if revoked_vault_scopes:
         loop.create_task(_archive_release_vault_scopes(session_id, revoked_vault_scopes))
-    loop.create_task(_archive_cancel_turn(session_id))
+    if "archive_turn_id" not in session:  # older controller: preserve its best-effort Stop
+        loop.create_task(_archive_cancel_turn(session_id))
+    elif archive_turn_id := session.pop("archive_turn_id"):
+        loop.create_task(_archive_cancel_turn(session_id, archive_turn_id))
 
     return jsonify(session)
 

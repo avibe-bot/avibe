@@ -1253,6 +1253,7 @@ async def cancel_dispatch(
     *,
     run_id: str | None = None,
     person_stop: bool = False,
+    archive_turn_id: str | None = None,
     socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Ask the controller to cancel a running ``dispatch_turn`` for
@@ -1276,9 +1277,10 @@ async def cancel_dispatch(
             # room so a slow-but-successful stop isn't read-timed-out into a 500.
             timeout=httpx.Timeout(30.0, connect=1.0),
         ) as client:
+            params = {"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None)
             resp = await client.post(
                 f"/internal/cancel/{session_id}",
-                params={"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None),
+                params={"archive_turn_id": archive_turn_id} if archive_turn_id is not None else params,
             )
             _validate_response(resp, endpoint)
     except _SOCKET_ERRORS as exc:

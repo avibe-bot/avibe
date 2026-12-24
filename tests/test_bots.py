@@ -295,7 +295,7 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
     Session (one left over from an earlier deletion too) archives like any other, still hidden as a Bot's Session."""
     from storage.agent_session_rows import hidden_bot_session_ids
     from storage.db import create_sqlite_engine
-    from storage.workbench_sessions_service import ReservedSessionError, archive_session
+    from storage.workbench_sessions_service import ReservedSessionError, RestoreError, archive_session, restore_session
     from vibe.authorization import AuthorizationContext
 
     gone = service.create_bot(display_name="Gone")
@@ -316,6 +316,10 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
     with create_sqlite_engine().begin() as conn:
         archive_session(conn, gone.session_id)
         assert gone.session_id in hidden_bot_session_ids(conn, can_read=True)
+        for sid in (gone.session_id, kept.session_id):
+            for context in (None, editor):
+                with pytest.raises(RestoreError, match="reserved_session"):
+                    restore_session(conn, sid, authorization_context=context)
     assert _session(gone.session_id)["status"] == "archived"
     assert _session(kept.session_id)["status"] == "active"
 
