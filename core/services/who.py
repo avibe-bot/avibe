@@ -192,7 +192,7 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
         raise WhoNotFound(f"No Session {session_id}.")
 
 
-_SESSION_PREFIX = """SELECT s.id, s.status, s.agent_backend backend, s.scope_id, substr(s.title,1,200) title, s.created_at,
+_SESSION_PREFIX = """SELECT s.id, s.status, s.agent_status, s.agent_backend backend, s.scope_id, substr(s.title,1,200) title, s.created_at,
  s.last_active_at, w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
  FROM agent_sessions s LEFT JOIN session_who_lines w ON w.session_id=s.id
  LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'"""
@@ -986,6 +986,8 @@ class Roster:
 
     def state(self, row, *, _batch: _DetailBatch | None = None):
         sid = row["id"]
+        if is_partner_topic(sid):
+            return row["agent_status"], row["last_active_at"] or row["created_at"]
         batch = _batch or _DetailBatch()
         if sid not in batch.live_states:
             self._prefetch_states([sid], batch)

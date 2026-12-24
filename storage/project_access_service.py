@@ -393,6 +393,8 @@ def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids:
 def partner_topic_owner(context: AuthorizationContext) -> bool:
     from vibe.authorization import InstanceAuthorizationError, require_room_owner
 
+    if not isinstance(context, (AuthorizationContext, Mapping)):
+        return False
     try:
         require_room_owner(context)
     except InstanceAuthorizationError:

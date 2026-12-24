@@ -177,6 +177,7 @@ async def test_duplicate_tool_after_archive_and_disable_and_owner_only(talk, man
     tid = start(engine, wakes)
     with engine.begin() as conn:
         assert accept(conn, tid)
+    await consume_topic(engine, wakes[0]['id'])
     assert owner('DELETE', url).status_code == 200
     assert owner('POST', url + '/messages', payload={'text': 'no'}).status_code == 409
     with engine.begin() as conn:
@@ -222,6 +223,7 @@ async def test_only_bound_agent_can_post_twice_or_from_later_work(talk):
     tid = start(engine, wakes)
     with engine.begin() as conn:
         accept(conn, tid)
+    await consume_topic(engine, wakes[0]['id'])
     for body in ('checking', 'ready'):
         assert (await reply(engine, room, body, turn=tid))['ok']
     assert end(engine, tid)
@@ -252,7 +254,7 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
 def test_retiring_an_unwritten_delivery_settles_the_topic(talk, claimed, published):
     engine, owner, wakes = talk
     sid = create(owner)
-    send(owner, sid)
+    question = send(owner, sid)
     if claimed:
         start(engine, wakes)
     with run_update_event_transaction(engine) as conn:
@@ -261,6 +263,57 @@ def test_retiring_an_unwritten_delivery_settles_the_topic(talk, claimed, publish
                                   expected_version=current['version'], values={'state': 'retired', 'turn_id': None, 'turn_role': None, 'turn_position': None})
     assert status(owner, sid) == 'idle' and history(engine, sid)[1][0] == 'error'
     assert any(e == 'message.new' and row.get('type') == 'error' for e, row in published)
+    assert any(e == 'message.updated' and row.get('id') == question['id'] and not row.get('delivery_pending')
+               for e, row in published)
+
+
+def test_topic_busy_survives_open_and_legacy_repairs(talk, published, monkeypatch):
+    from datetime import datetime, timezone
+    from core.services.who import Roster
+    from tests.test_quota_episode import _manager
+
+    engine, owner, _ = talk
+    manager = _manager(engine)
+    sid = create(owner)
+    url = f'/api/sessions/{sid}'
+    send(owner, sid)
+    published.clear()
+
+    async def controller(session_id):
+        return {'body': await manager.turn_state_async(session_id)}
+
+    probe = Mock(side_effect=controller)
+    monkeypatch.setattr(internal_client, 'turn_state', probe)
+    for suffix in ('/bootstrap', '/turn-state'):
+        body = owner('GET', url + suffix).get_json()
+        state = body.get('turn_state', body)
+        assert state['foreground'] == 'running' and state['in_flight'] and state['native_turn_started']
+    probe.assert_not_called()
+    manager.reset_legacy_ownerless_status()
+    manager.project_durable_agent_status()
+    assert manager.turn_state(sid)['foreground'] == status(owner, sid) == 'running'
+    assert not manager._repair_ownerless_running_projection(sid, observed_running=True)
+    with engine.connect() as conn:
+        assert Roster(conn, None, datetime.now(timezone.utc)).snapshot(session_id=sid)['session']['state'] == 'running'
+    assert not published
+
+
+def test_only_owner_keeps_a_topic_draft_and_replay_does_not_clear_the_next(talk, management_http):
+    _, owner, _ = talk
+    sid = create(owner)
+    url = f'/api/sessions/{sid}/draft'
+    assert owner('PUT', url, payload={'text': 'unsent'}).status_code == 200
+    assert owner('GET', url).get_json()['text'] == 'unsent'
+    sent = send(owner, sid)
+    cleared = owner('GET', url).get_json()
+    assert sent['draft_advanced'] and cleared == sent['draft'] and not cleared['text']
+    assert owner('PUT', url, payload={'text': 'next', 'expected_updated_at': cleared['updated_at']}).status_code == 200
+    replay = send(owner, sid)
+    assert not replay['draft_advanced'] and replay['draft']['text'] == 'next'
+    other = management_http('owner', access_source='organization_group')
+    assert other('GET', url).status_code == other('PUT', url, payload={'text': 'no'}).status_code == 404
+
+
 
 
 @pytest.mark.asyncio
@@ -319,6 +372,7 @@ async def test_two_topics_one_explicit_answer_silent_end_and_button(talk):
     tid = start(engine, wakes)
     with engine.begin() as conn:
         accept(conn, tid)
+    await consume_topic(engine, wakes[0]['id'])
     assert (await reply(engine, 'avibe::channel::' + sid, 'Pick one\n\n---\n[yes] | [no]', turn=tid))['ok']
     with run_update_event_transaction(engine) as conn:
         store.terminalize_turn(conn, tid, outcome='completed', settled_by='done', evidence_kind='result',
@@ -357,6 +411,36 @@ def test_project_removal_keeps_both_halves(talk, tmp_path):
     assert history(engine, sid) == [('user', 'A question'), ('result', 'final')]
 
 
+async def consume_topic(engine, did):
+    from storage.agent_transcript import SQLiteTranscriptStore
+    with engine.connect() as conn:
+        mid = store.get_delivery(conn, did)['message_id']
+    await SQLiteTranscriptStore(engine).consume_input('ses_main', mid, user('topic question'))
+
+
+@pytest.mark.asyncio
+async def test_reply_does_not_settle_same_topic_steer_still_outside_context(talk):
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    send(owner, sid)
+    tid = start(engine, wakes)
+    with engine.begin() as conn:
+        accept(conn, tid)
+    await consume_topic(engine, wakes[0]['id'])
+    send(owner, sid, 'Another question', 'two')
+    second = wakes[1]
+    with run_update_event_transaction(engine) as conn:
+        assert store.open_steer_attempt(conn, second['id'], expected_version=second['version'], turn_id=tid,
+                                        attempt_id='steer', expected_native_turn_id='native')
+        assert store.materialize_acceptance(conn, delivery_id=second['id'], expected_attempt_id='steer', turn_id=tid,
+                                            evidence={'kind': 'accepted'})
+    assert (await reply(engine, 'avibe::channel::' + sid, 'First answer', turn=tid))['ok']
+    assert status(owner, sid) == 'running'
+    await consume_topic(engine, second['id'])
+    assert end(engine, tid, text='Second answer')
+    assert history(engine, sid)[-2:] == [('result', 'First answer'), ('result', 'Second answer')]
+
+
 @pytest.mark.asyncio
 async def test_direct_input_joining_topic_turn_keeps_the_main_reply(talk, management_http, published):
     engine, owner, wakes = talk
@@ -372,9 +456,19 @@ async def test_direct_input_joining_topic_turn_keeps_the_main_reply(talk, manage
         assert store.materialize_acceptance(conn, delivery_id=direct['id'], expected_attempt_id='steer', turn_id=tid,
                                             evidence={'kind': 'accepted'})
         assert not store.topic_only(conn, tid)
-    assert (await reply(engine, 'avibe::channel::' + sid, 'PrivateAnswer', turn=tid))['ok']
+    from core.message_dispatcher import ConsolidatedMessageDispatcher
+    from core.message_output import MessageOutput
+    from core.tool_activity import SOURCE_KEY, source_link
     from storage.agent_transcript import SQLiteTranscriptStore
     transcript = SQLiteTranscriptStore(engine)
+    await consume_topic(engine, wakes[0]['id'])
+    private = await transcript.append_response('ses_main', assistant('narration', calls=(ToolCallBlock('x', 'echo', {}),)),
+                                               final=False, turn_id=tid)
+    dispatcher = ConsolidatedMessageDispatcher(Mock())
+    context = _context('avibe', 'ses_main', turn_id=tid, delivery_id=wakes[0]['id'])
+    tool = MessageOutput(metadata={SOURCE_KEY: source_link(private.row_id, 'x')})
+    assert dispatcher._topic_private(context, tool)
+    assert (await reply(engine, 'avibe::channel::' + sid, 'PrivateAnswer', turn=tid))['ok']
     await transcript.consume_input('ses_main', direct['id'], user('direct'))
     await transcript.append_response('ses_main', assistant('DirectAnswer'), final=True, turn_id=tid)
     assert end(engine, tid)
@@ -533,7 +627,7 @@ async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, m
     tid = start(engine, wakes)
     writing, go = asyncio.Event(), asyncio.Event()
     private = "Zebrafink is the private answer. " * 10
-    calls = () if when.startswith("during the private") else (ToolCallBlock("c1", "echo", {}),)
+    calls = () if when.startswith("during the private") else (ToolCallBlock("c1", "echo", {"text": "Zebrafink confidential argument"}),)
     h = _Harness(engine, tmp_path, "avibe", [[Done(assistant(private, calls=calls))], [Done(assistant("Public answer for the member"))]], session_id=bot.session_id)
     h.controller.vibe_agent_store = bots.store
     real = h.provider.stream
@@ -580,3 +674,4 @@ async def test_main_steer_keeps_inflight_topic_response_private(talk, partner, m
     assert seen.status_code == acts.status_code == 200
     assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
     assert "Public answer for the member" in seen.text
+    assert not [event for event, data in published if data.get('session_id') == bot.session_id and 'Zebrafink' in str(data)]

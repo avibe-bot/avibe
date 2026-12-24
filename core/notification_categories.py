@@ -38,7 +38,7 @@ def current_bot_session_ids(conn: Connection) -> frozenset[str]:
     return frozenset(bot.session_id for bot in list_bots_in(conn) if bot.agent.enabled)
 
 
-def current_bot_session_predicate(session_id_column):
+def current_bot_session_predicate(session_id_column, *, topics=True):
     """Return a SQL predicate for a current Bot permanent Session.
 
     Keeping this expression here lets the Inbox query classify and filter in the
@@ -62,10 +62,10 @@ def current_bot_session_predicate(session_id_column):
             removed_at.is_(None),
         )
     )
-    return and_(
-        session_id_column.is_not(None),
-        or_(session_id_column.in_(bot_session_ids), session_id_column.op("GLOB")("top" + f"[{SESSION_ID_ALPHABET}]" * 10)),
-    )
+    match = session_id_column.in_(bot_session_ids)
+    if topics:
+        match = or_(match, session_id_column.op("GLOB")("top" + f"[{SESSION_ID_ALPHABET}]" * 10))
+    return and_(session_id_column.is_not(None), match)
 
 
 def category_expression(session_id_column):

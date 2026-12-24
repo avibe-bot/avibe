@@ -14234,6 +14234,8 @@ class SessionTurnManager:
         turn-state read retries it.
         """
 
+        if is_partner_topic(session_id):
+            return False
         engine = self._sqlite_engine()
         if not callable(getattr(engine, "connect", None)):
             return False
@@ -14312,6 +14314,9 @@ class SessionTurnManager:
         read = _TurnStateRead()
         try:
             with self._sqlite_engine().connect() as conn:
+                if is_partner_topic(session_id):
+                    read.projected_running = self._projected_running(conn, session_id)
+                    return read
                 read.pending_input_count = delivery_store.count_queued(conn, session_id)
                 if self._has_durable_schema(conn):
                     read.durable_turn = delivery_store.active_turn(conn, session_id)
@@ -14340,6 +14345,9 @@ class SessionTurnManager:
         return self._compose_turn_state(session_id, read)
 
     def _compose_turn_state(self, session_id: str, read: _TurnStateRead) -> dict:
+        if is_partner_topic(session_id):
+            from core.partner_topics import turn_state
+            return dict(turn_state(read.projected_running), ok=True, session_id=session_id, recovered_agent_status=False)
         # Sample all loop-owned facts together *after* the last await. A Turn
         # registered during the read always wins over the durable projection.
         entry = self._live_turn(session_id)
@@ -16661,6 +16669,7 @@ class SessionTurnManager:
                 result = conn.execute(
                     update(agent_sessions)
                     .where(agent_sessions.c.agent_status == "running")
+                    .where(agent_sessions.c.visibility != "topic")
                     .where(~agent_sessions.c.id.in_(live))
                     .values(agent_status="idle")
                 )

@@ -3522,6 +3522,8 @@ def enforce_project_role_capabilities():
             return None
         # Only the partner receives the input; the topic itself never runs.
         suffix = request.path.split("/", 4)
+        if request.method == 'PUT' and suffix[4:] == ['draft']:
+            return None
         if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
@@ -13164,6 +13166,9 @@ async def sessions_bootstrap(session_id: str):
         return jsonify({"error": str(err)}), 404
 
     async def runtime():
+        if is_partner_topic(session_id):
+            from core.partner_topics import turn_state
+            return turn_state(session['agent_status'] == 'running'), True
         try:
             turn_result = await internal_client.turn_state(session_id)
             return turn_result.get("body") or {}, True
@@ -15159,6 +15164,7 @@ async def sessions_messages_create(session_id: str):
             return jsonify({'code': str(exc)}), 409
         if delivery['state'] not in ('accepted', 'retired'):
             row['delivery_pending'] = True
+        draft = {'draft': _session_draft_payload(row.pop('_draft')), 'draft_advanced': row.pop('_draft_advanced', False)}
         if not row.pop('duplicate', False):
             if answered := row.pop('_answered', None):
                 broker.publish('message.updated', answered)
@@ -15169,8 +15175,8 @@ async def sessions_messages_create(session_id: str):
             try:
                 await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
             except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
-                return jsonify({**row, 'dispatch_error': 'dispatch_pending'}), 503
-        return jsonify({**row, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']}), 200
+                return jsonify({**row, **draft, 'dispatch_error': 'dispatch_pending'}), 503
+        return jsonify({**row, **draft, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']}), 200
     retry_for = payload.get("retry_for")
     # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
@@ -16094,6 +16100,13 @@ async def sessions_turn_state(session_id: str):
     """Return independent foreground, Inbox, Activity, and connection facts."""
     from vibe import internal_client
 
+    if is_partner_topic(session_id):
+        from core.partner_topics import turn_state
+        try:
+            session = await asyncio.to_thread(_bootstrap_session, session_id, g.authorization_context)
+        except LookupError:
+            return jsonify({'code': 'not_found'}), 404
+        return jsonify(_session_runtime_projection(turn_state(session['agent_status'] == 'running')))
     try:
         result = await internal_client.turn_state(session_id)
     except internal_client.InternalServerUnavailable:
