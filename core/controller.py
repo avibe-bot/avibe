@@ -1632,9 +1632,9 @@ class Controller:
         except Exception:
             # Coverage is not a prerequisite for an ordinary scheduler firing.
             logger.exception("Failed to prepare cron clocks")
-        if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
-            return
         try:
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                return
             self.scheduled_task_service.start()
         except Exception as e:
             logger.error("Failed to start scheduled task service: %s", e, exc_info=True)
