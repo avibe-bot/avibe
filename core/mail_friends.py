@@ -52,8 +52,8 @@ def resolve(conn: Connection, binding: Binding, label: str):
     if known == binding.local_instance_id:
         return None
     owner = _friend(conn, scope, known) if known else None
-    if owner and owner.state in _ACTIVE:
-        return owner
+    if known is not None:
+        return owner if owner and owner.state in _ACTIVE else None
     matches = conn.execute(select(friends).filter_by(**scope, label=label).where(friends.c.state.in_(_ACTIVE)).limit(2)).all()
     return matches[0] if len(matches) == 1 else None
 
@@ -66,25 +66,28 @@ def display_peer(conn: Connection, binding: Binding, label: str, peer: Peer, fri
     """A directory rename must not redirect another friend's address or alias."""
     if peer.label == friend.label:
         return peer
-    local = peer.label in ("local", label) or _owner(conn, asdict(binding), peer.label) == binding.local_instance_id
+    known = _owner(conn, asdict(binding), peer.label)
     owner = resolve(conn, binding, peer.label)
-    if local or (owner and owner.instance_id != peer.instance_id):
+    if (peer.label in ("local", label) or (known is not None and known != peer.instance_id)
+            or (owner and owner.instance_id != peer.instance_id)):
         return replace(peer, label=friend.label)
     return peer
 
 
-def follow(conn: Connection, binding: Binding, label: str, peer: Peer, now: datetime) -> Peer:
+def follow(conn: Connection, binding: Binding, label: str, peer: Peer, now: datetime, *, claim: bool = False) -> Peer:
     scope = asdict(binding)
     prior = _friend(conn, scope, peer.instance_id)
-    if prior:
+    if prior and not claim:
         peer = display_peer(conn, binding, label, peer, prior)
     # Pre-existing grants may not have been used yet, so cover a current
     # name even when the first friend's address row has not been written.
     owner = resolve(conn, binding, peer.label)
     if owner and owner.instance_id != peer.instance_id:
+        if claim:
+            raise MailError("already_asked" if owner.state == "asked" else "already_friend")
         conn.execute(insert(addresses).values(**scope, label=peer.label, instance_id=owner.instance_id)
                      .on_conflict_do_nothing())
-    mail_holds.follow_friend(conn, binding, label, peer, now)
+    mail_holds.follow_friend(conn, binding, label, peer, now, claim=claim)
     if prior and prior.label != peer.label:
         conn.execute(insert(addresses).values(**scope, label=prior.label, instance_id=peer.instance_id).on_conflict_do_nothing())
         conn.execute(friends.update().filter_by(**scope, instance_id=peer.instance_id).values(label=peer.label))
@@ -189,7 +192,8 @@ class Friends:
             _put(conn, self.scope, "list", "", state, mail._now())
             return True
 
-    def _grant(self, conn, peer: Peer, name: str, now, *, incoming=None, note="", proposer=None, confirmed=False):
+    def _grant(self, conn, peer: Peer, name: str, now, *, incoming=None, note="", proposer=None, confirmed=False,
+               claim=False):
         if peer.instance_id == self.binding.local_instance_id or _owner(conn, self.scope, peer.label) == self.binding.local_instance_id:
             raise MailError("self")
         mail_pins.validate_peer(peer, self.binding, self.label)
@@ -205,7 +209,7 @@ class Friends:
         if not incoming and not confirmed and pin and pin.keys() != peer.keys():
             raise MailError("confirm", key_changed_on=now.date().isoformat())
         request = incoming["request"] if incoming else str(uuid4())
-        peer = follow(conn, self.binding, self.label, peer, now)
+        peer = follow(conn, self.binding, self.label, peer, now, claim=claim)
         conn.execute(work.delete().filter_by(**self.scope, slot=peer.instance_id).where(work.c.kind.in_(("blocked", "incoming"))))
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend" if incoming else "asked",
                       since=now.isoformat(), added_by=proposer, name=name, note=note,
@@ -218,7 +222,7 @@ class Friends:
 
     def add(self, peer: Peer, name: str, *, note="", proposer=None, confirmed=False) -> str:
         with self.store._connection(write=True) as conn:
-            return self._grant(conn, peer, name, mail._now(), note=note, proposer=proposer, confirmed=confirmed)
+            return self._grant(conn, peer, name, mail._now(), note=note, proposer=proposer, confirmed=confirmed, claim=True)
 
     def answer(self, entry_id: str, answer: str) -> str | None:
         with self.store._connection(write=True, history=True) as conn:
