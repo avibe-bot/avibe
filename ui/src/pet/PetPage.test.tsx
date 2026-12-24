@@ -2649,8 +2649,11 @@ describe('desktop mini v2 interaction contract', () => {
     expect((await screen.findAllByText('Revised v2')).length).toBeGreaterThan(0);
     expect(api.listSessionMessages.mock.calls.length).toBe(tailCallsAfterMount + 1);
 
-    // Clicking the refreshed quick reply carries held_revision for the newly adopted revision.
-    await userEvent.click(await screen.findByText('Go'));
+    // Clicking the refreshed quick reply (once #6154's ~530 ms revision-rise safety hold releases)
+    // carries held_revision for the newly adopted revision.
+    const goButton = (await screen.findByRole('button', { name: 'Go' })) as HTMLButtonElement;
+    await waitFor(() => expect(goButton.disabled).toBe(false));
+    await userEvent.click(goButton);
     expect(api.sendSessionMessage).toHaveBeenCalledWith('S', {
       text: 'Go',
       metadata: {
