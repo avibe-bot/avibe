@@ -146,9 +146,11 @@ def _next(trigger, after):
     return tick
 
 
-def resolve(engine, key, facts, command):
+def resolve(engine, key, facts, command, baseline):
     """Count only at claim, except for a command which will never be claimed."""
     due, floor, now = (datetime.fromisoformat(facts[k]) for k in ('due', 'after', 'admitted'))
+    # Live admission can have read a clock left by a record-only binary.
+    floor = max(floor, baseline)
     trigger = CronTrigger.from_crontab(facts['cron'], timezone=ZoneInfo(facts['timezone']))
     first = _next(trigger, floor)
     if first < due:
@@ -170,7 +172,7 @@ def resolve(engine, key, facts, command):
         yield dict(facts, first_due=first.isoformat(), latest_due=last.isoformat(), missed_count=count, notice=True)
 
 
-def discover(engine, task, now):
+def discover(engine, task, now, baseline=datetime.min.replace(tzinfo=timezone.utc)):
     with engine.connect() as conn:
         clock = conn.execute(clock_row(task.id)).first()
     if not clock or (clock.cron, clock.timezone) != (task.cron, task.timezone):
@@ -180,6 +182,7 @@ def discover(engine, task, now):
         with engine.begin() as conn:
             conn.execute(_move(clock, now.isoformat(), reset=True))
         return
+    floor = max(floor, baseline)
     trigger = CronTrigger.from_crontab(clock.cron, timezone=ZoneInfo(clock.timezone))
     first = _next(trigger, floor)
     if first <= now:

@@ -19,6 +19,25 @@ class TaskRecovery:
         self.service = service
         self.definitions, self.due, self.pending = {}, {}, {}
         self.previous = self.last = None
+        self.baseline = datetime.min.replace(tzinfo=timezone.utc)
+        self.seed_pending = False
+
+    async def prepare(self):
+        from storage import task_clock
+
+        if not self.seed_pending:
+            # Conservative floor even when the seed writer is busy. Retry with
+            # this same timestamp, never license work from before the update.
+            self.baseline = datetime.fromisoformat(task_clock.utc_now_iso())
+        self.seed_pending = True
+        engine = self.service.store.sqlite_backend.engine
+        stamp = await self.service._run_runtime_sync(task_clock.seed_cron_clocks, engine, self.baseline.isoformat())
+        if stamp:
+            baseline = datetime.fromisoformat(stamp)
+            if baseline.tzinfo is None:
+                raise ValueError('Invalid scheduler recovery baseline')
+            self.baseline = baseline
+            self.seed_pending = False
 
     def sync(self, tasks):
         active = {}
@@ -29,7 +48,8 @@ class TaskRecovery:
                 active[task.id] = task
             elif task.schedule_type == 'at' and not task.has_command:
                 try:
-                    if datetime.fromisoformat(task.updated_at) <= resolve_run_at(task.run_at, task.timezone):
+                    due = resolve_run_at(task.run_at, task.timezone)
+                    if due > self.baseline and datetime.fromisoformat(task.updated_at) <= due:
                         active[task.id] = task
                 except (TypeError, ValueError, KeyError):
                     continue  # Leave malformed dates to the scheduler's registration error path.
@@ -55,11 +75,13 @@ class TaskRecovery:
 
     async def resolve(self, key, facts, command):
         engine = self.service.request_store.sqlite_backend.engine
-        return await self._steps(resolve(engine, key, facts, command))
+        return await self._steps(resolve(engine, key, facts, command, self.baseline))
 
     async def run(self):
         while self.service._running and self.service._owns_service_instance():
             try:
+                if self.seed_pending:
+                    await self.prepare()
                 await self.poll(datetime.now(timezone.utc))
             except Exception:
                 logger.exception('Scheduled recovery pass failed')
@@ -103,7 +125,8 @@ class TaskRecovery:
                     if task.session_id in busy and key in self.pending and now - self.pending[key] < timedelta(minutes=10):
                         self.due[key] = now + _RECHECK
                         continue
-                fire = None if date else await self._steps(discover(service.request_store.sqlite_backend.engine, task, now))
+                fire = None if date else await self._steps(discover(
+                    service.request_store.sqlite_backend.engine, task, now, self.baseline))
                 if self.definitions.get(key) is not task:
                     continue
                 if not date and not isinstance(fire, CronFire):

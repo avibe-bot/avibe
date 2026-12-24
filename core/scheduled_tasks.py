@@ -1473,11 +1473,8 @@ class ScheduledTaskService:
             raise ValueError(f"unsupported task platform: {platform}")
 
     async def prepare_cron_clocks(self) -> None:
-        from storage.task_clock import seed_cron_clocks
-
-        backend = self.store.sqlite_backend
-        if backend is not None:
-            await self._run_runtime_sync(seed_cron_clocks, backend.engine)
+        if self.store.sqlite_backend is not None:
+            await self._recovery.prepare()
 
     def start(self) -> None:
         if self._running:
@@ -2885,6 +2882,15 @@ class ScheduledTaskService:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
             return
+        if due and due <= self._recovery.baseline:
+            return
+        if expected_run_at is not None and expected_job_id is not None:
+            scheduled = resolve_run_at(expected_run_at, expected_timezone)
+            if scheduled <= self._recovery.baseline:
+                # APS can submit a pre-install date inside its ordinary grace.
+                await self._handle_scheduler_event(JobExecutionEvent(
+                    EVENT_JOB_MISSED, expected_job_id, 'default', scheduled))
+                return
         with track_read_op("scheduler_tick"):
             task = await self._run_runtime_sync(self.store.refresh_task, task_id)
         if self._running is False:

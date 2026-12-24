@@ -94,6 +94,106 @@ async def _dispatch(service, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('live', [False, True])
+async def test_first_start_ignores_old_clock_and_preserves_later_debt(service, monkeypatch, live):
+    task = _add(service, cron='0,1,2 * * * *')
+    activation = FIRST + timedelta(days=3, minutes=1, seconds=30)
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: activation.isoformat())
+    await service.prepare_cron_clocks()
+    await service._recovery.poll(activation + timedelta(seconds=1))
+    backend = service.request_store.sqlite_backend
+    assert not backend.list_runs()
+
+    # A second start must not move the fence past the new outage.
+    later = activation + timedelta(minutes=59)
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: later.isoformat())
+    owner = _restart(service)
+    await owner.prepare_cron_clocks()
+    if live:
+        await _live(owner, task, later.replace(second=0))
+    else:
+        await owner._recovery.poll(later + timedelta(seconds=1))
+    assert await _dispatch(owner, monkeypatch) == [('task', False)]
+    row, = backend.list_runs()
+    facts = row['metadata']['cron_fire']
+    assert facts['first_due'] == (activation + timedelta(seconds=30)).isoformat()
+    assert facts['missed_count'] == (1 if live else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('age', [10, 601])
+async def test_first_start_excludes_pre_update_dates_even_within_grace(service, monkeypatch, age):
+    from apscheduler.events import EVENT_JOB_MISSED, JobExecutionEvent
+
+    task = _add(service, cron=None)
+    activation = FIRST + timedelta(seconds=age)
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: activation.isoformat())
+    await service.prepare_cron_clocks()
+    service.reconcile_jobs()
+    await service._recovery.poll(activation)
+    assert not service.request_store.list_pending()
+    job = service._job_ids[task.id]
+    if age <= 300:
+        await service._run_task(task.id, task.run_at, task.timezone, task.updated_at, job)
+    else:
+        await service._handle_scheduler_event(JobExecutionEvent(EVENT_JOB_MISSED, job, 'default', FIRST))
+    row, = service.request_store.sqlite_backend.list_runs()
+    assert row['status'] == 'failed' and row['started_at'] is None
+    assert service.store.refresh_task(task.id).retirement_reason == 'schedule_missed'
+
+
+@pytest.mark.asyncio
+async def test_busy_activation_does_not_replay_or_move_the_baseline(service, monkeypatch):
+    _add(service, cron='0,10 * * * *')
+    backend = service.request_store.sqlite_backend
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    with backend.engine.connect() as writer:
+        writer.exec_driver_sql('BEGIN IMMEDIATE')
+        await service.prepare_cron_clocks()
+        await service._recovery.poll(LATE)
+        assert not backend.list_runs()
+    later = FIRST + timedelta(minutes=20)
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: later.isoformat())
+    await service.prepare_cron_clocks()
+    owner = _restart(service)
+    await owner.prepare_cron_clocks()
+    await owner._recovery.poll(later)
+    assert await _dispatch(owner, monkeypatch) == [('task', False)]
+    row, = backend.list_runs()
+    facts = row['metadata']['cron_fire']
+    assert facts['first_due'] == (FIRST + timedelta(minutes=10)).isoformat()
+    assert facts['missed_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_older_writer_in_between_does_not_replay_covered_ticks(service, monkeypatch):
+    task = _add(service, cron='0-3 * * * *')
+    await service.prepare_cron_clocks()
+    backend = service.request_store.sqlite_backend
+    # A prior binary committed two scheduler Runs without touching task_clock.
+    with backend.engine.begin() as conn:
+        for minute in (0, 1):
+            stamp = (FIRST + timedelta(minutes=minute, seconds=4)).isoformat()
+            conn.exec_driver_sql("""INSERT INTO agent_runs
+                (id,definition_id,run_type,source_kind,status,created_at,updated_at,metadata_json)
+                VALUES (?,?,'scheduled','scheduler','succeeded',?,?,'{}')""",
+                (f'old-{minute}', task.id, stamp, stamp))
+        assert conn.scalar(select(clocks.c.through_utc)) == BASE.isoformat()
+    owner = _restart(service)
+    monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: LATE.isoformat())
+    await owner.prepare_cron_clocks()
+    await owner._recovery.poll(FIRST + timedelta(minutes=1, seconds=40))
+    assert not owner.request_store.list_pending()
+    await owner._recovery.poll(LATE)
+    assert await _dispatch(owner, monkeypatch) == [('task', False)]
+    rows = backend.list_runs()
+    assert len(rows) == 3
+    facts, = [r['metadata']['cron_fire'] for r in rows if not r['id'].startswith('old-')]
+    assert facts['first_due'] == (FIRST + timedelta(minutes=2)).isoformat()
+    assert facts['missed_count'] == 2
+
+
+@pytest.mark.asyncio
 async def test_recovered_date_does_not_block_replacement_cron(service, monkeypatch):
     task = _add(service, cron=None)
     await service._recovery.poll(LATE)
@@ -549,7 +649,7 @@ async def test_hundred_overdue_crons_rotate_without_replanning_behind_full_slots
     recovery.sync(tasks)
     admitted, occupied, planned = [], [], []
 
-    def due(engine, task, now):
+    def due(engine, task, now, baseline):
         planned.append(task.id)
         yield plan
 
