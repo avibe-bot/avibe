@@ -221,7 +221,8 @@ import { fileURLToPath } from 'node:url';
 import { desktopEn as en, desktopZh as zh } from './desktop';
 
 import { createInstance, type i18n as I18n } from 'i18next';
-import { API, type Checker, type Type } from 'typescript/unstable/sync';
+import { serverFS } from 'typescript/fs';
+import { API, type Checker, type Type } from 'typescript/sync';
 import {
   SyntaxKind,
   isAsExpression,
@@ -246,7 +247,7 @@ import {
   type Node,
   type ObjectLiteralElementLike,
   type SourceFile,
-} from 'typescript/unstable/ast';
+} from 'typescript/ast';
 import { describe, expect, it } from 'vitest';
 
 import { parseSource } from '../../scripts/typescriptSource.mjs';
@@ -608,12 +609,20 @@ const typedApp = (files: string[]) => {
   const api = new API({
     cwd: APP_ROOT,
     fs: {
-      readFile: (name) => (name === config ? tsconfig : undefined),
-      fileExists: (name) => (name === config ? true : undefined),
+      readFile: (name) => (name === config ? tsconfig : serverFS.useOS),
+      fileExists: (name) => (name === config ? true : serverFS.useOS),
+      directoryExists: serverFS.useOS,
+      getAccessibleEntries: serverFS.useOS,
+      realpath: serverFS.useOS,
+      stat: (name) => (name === config ? serverFS.fakeStat : serverFS.useOS),
+      writeFile: serverFS.noop,
+      removeFile: serverFS.noop,
     },
   });
   try {
-    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
+    const project = api.createSnapshot({ openProjects: [config] })
+      .getProjects()
+      .find((entry) => entry.configFileName === config);
     if (project === undefined) throw new Error('TypeScript did not open the key-coverage program');
     return { api, program: project.program, checker: project.checker };
   } catch (error) {
