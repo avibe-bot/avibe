@@ -100,7 +100,14 @@ import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
 
-const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = false }) => {
+// `overlay`: a full-screen page on a phone lies under the notice. `above`: a page as tall as the
+// window stands below it. Both pages give up what the notice takes (`MACOS_SESSION_NOTICE_HEIGHT_VAR`).
+// `toolbar`: the Desktop app's fixed chat toolbar covers the top of the page; the notice stands below it.
+const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; toolbar?: boolean }> = ({
+  overlay = false,
+  above = false,
+  toolbar = false,
+}) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
   const [state, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
@@ -144,10 +151,15 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
   useLayoutEffect(() => {
     const notice = noticeRef.current;
     const main = notice?.closest('main');
-    if (!overlay || !message || !notice || !main) return undefined;
+    if (!(overlay || above) || !message || !notice || !main) return undefined;
 
     const updateHeight = () => {
-      main.style.setProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR, `${notice.getBoundingClientRect().height}px`);
+      const box = notice.getBoundingClientRect();
+      // In the flow, the page begins below the notice's gap; laid over a phone's page, right at its edge.
+      const taken = above
+        ? box.bottom - main.getBoundingClientRect().top + (Number.parseFloat(getComputedStyle(notice).marginBottom) || 0)
+        : box.height;
+      main.style.setProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR, `${taken}px`);
     };
     updateHeight();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateHeight);
@@ -156,10 +168,10 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
       observer?.disconnect();
       main.style.removeProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR);
     };
-  }, [overlay, message]);
+  }, [overlay, above, toolbar, message]);
 
   if (!message) return null;
-  return (
+  const line = (
     <div
       ref={noticeRef}
       role="alert"
@@ -173,6 +185,7 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
       <span>{message}</span>
     </div>
   );
+  return toolbar ? <div className="pt-[var(--desktop-chat-toolbar-h)]">{line}</div> : line;
 };
 
 type ConfigRecoveryProjection = {
@@ -1088,7 +1101,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 : undefined
         )}
       >
-        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} />
+        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic) && isDesktop} toolbar={windowChrome} />
         <div className={clsx(
           'w-full',
           isFullHeightApp
