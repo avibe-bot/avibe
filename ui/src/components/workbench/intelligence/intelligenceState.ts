@@ -737,7 +737,9 @@ export function deriveBalanceRows(
         negative: entry.amount < 0,
       }));
       const fresh = freshBalances(account);
-      const isStale = readFailedAtMs !== null || account.state === 'stale' || fresh.length === 0;
+      const hasStaleBalance = visibleBalances.some((entry) => entry.state === 'stale');
+      const isStale =
+        readFailedAtMs !== null || account.state === 'stale' || hasStaleBalance || fresh.length === 0;
       // Prefer the balance entry's own `fetched_at` (oldest stale entry when stale), then account's.
       const ownFetchedAtMs = (() => {
         const candidates = (isStale ? visibleBalances.filter((e) => e.state === 'stale') : visibleBalances)

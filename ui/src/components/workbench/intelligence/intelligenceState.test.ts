@@ -874,6 +874,49 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
     expect(planRow.amounts).toEqual([]);
     expect(planRow.limit?.leftPct).toBe(65);
     expect(planRow.to).toBe('/settings/models?balance=bal_zhipu');
+
+    // Partially refreshed multi-wallet account (1 fresh + 1 stale): marks the aggregate
+    // row stale with the stale wallet's own `fetched_at` and suppresses `lastsDays`.
+    const partialRelay: BalanceAccount = {
+      id: 'bal_partial',
+      kind: 'relay',
+      host: 'partial.example.com',
+      display_name: null,
+      state: 'ok',
+      error_key: null,
+      fetched_at: newerAccountIso,
+      balances: [
+        {
+          currency: 'USD',
+          amount: 50,
+          topped_up: null,
+          granted: null,
+          daily_fall: 10,
+          days_left: 5,
+          state: 'ok',
+          fetched_at: newerAccountIso,
+          source_ids: ['s_fresh'],
+        },
+        {
+          currency: 'CNY',
+          amount: 100,
+          topped_up: null,
+          granted: null,
+          daily_fall: 20,
+          days_left: 5,
+          state: 'stale',
+          fetched_at: staleEntryIso,
+          source_ids: ['s_stale'],
+        },
+      ],
+      sources: [],
+    };
+    const [partialRow] = deriveBalanceRows(
+      { refresh_interval_seconds: 300, accounts: [partialRelay], unsupported: [], pending: [] },
+      NOW,
+    );
+    expect(partialRow.staleFetchedAtMs).toBe(Date.parse(staleEntryIso));
+    expect(partialRow.lastsDays).toBeNull();
   });
 
   it('produces all four gateway sentences with proper EN singular/plural agreement', () => {
