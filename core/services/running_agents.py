@@ -790,7 +790,7 @@ async def _end_antigravity(controller: "Controller", base_session_id: Optional[s
     }
 
 
-async def _end_opencode(controller: "Controller", base_session_id: Optional[str]) -> dict[str, Any]:
+async def _end_opencode(controller: "Controller", base_session_id: Optional[str], *, require_abort: bool = False) -> dict[str, Any]:
     if not base_session_id:
         return {"ok": False, "error": "base_session_id_required"}
     agent = _get_agent(controller, "opencode")
@@ -804,15 +804,19 @@ async def _end_opencode(controller: "Controller", base_session_id: Optional[str]
     if task is not None and not task.done():
         # Active End has already gone through the canonical stop path. Finish
         # interrupting its native poll, but do not retire a shared server here.
+        aborted = False
         try:
             # Only the generation running this native turn can abort it.
             bound = getattr(agent, "_bound_generation", None)
             server = bound(base_session_id) if callable(bound) else None
             if req_info and server is not None:
-                await server.abort_session(req_info[0], req_info[1])
+                aborted = await server.abort_session(req_info[0], req_info[1])
         except Exception:  # noqa: BLE001
             logger.debug("end: opencode remote abort failed for %s", base_session_id, exc_info=True)
         task.cancel()
+        # Ending the local poll does not prove a shared server stopped the work.
+        if require_abort and not aborted:
+            return {"ok": False, "error": "stop_failed", "backend": "opencode"}
         return {"ok": True, "action": "ended", "backend": "opencode", "process_killed": False}
 
     retire_req = getattr(session_mgr, "retire_request_session", None)
@@ -1512,10 +1516,12 @@ async def _end_active_agent(
         if teardown.get("process_killed"):
             stop_result["process_killed"] = True
     elif backend == "opencode":
-        teardown = await _end_opencode(controller, base_session_id)
+        teardown = await _end_opencode(controller, base_session_id, require_abort=bool(unconfirmed))
         if isinstance(teardown, dict) and not teardown.get("ok"):
-            # The turn stopped, but the runtime End asked to retire survived.
-            return teardown
+            # Even a refused abort cancels the poll. Keep the hold through its settlement.
+            if not unconfirmed:
+                return teardown
+            stop_ok, stop_result = False, teardown
         if isinstance(teardown, dict) and teardown.get("process_killed"):
             stop_result["process_killed"] = True
     elif backend == "claude" and isinstance(claude_pid, int):

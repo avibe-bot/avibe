@@ -1056,6 +1056,80 @@ async def test_end_that_lost_its_hold_cannot_tear_down_the_next_runtime(managers
         assert owner['id'] == starts[0][0] and owner['control_attempt_id'] is None
 
 
+async def test_failed_end_waits_for_terminal_writer_that_saw_the_closed_queue(managers, monkeypatch):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    starts.clear()
+    row = _row(gate, 'codex', SID, monkeypatch)
+    _queue_task(engine)
+    with engine.connect() as conn:
+        tid = store.active_turn(conn, SID)['id']
+    loop = asyncio.get_running_loop()
+    blocked, release = asyncio.Event(), threading.Event()
+    write = gate._run_terminalize_transaction
+    pending = []
+
+    def delayed(**kwargs):
+        loop.call_soon_threadsafe(blocked.set)
+        assert release.wait(4)
+        return write(**kwargs)
+
+    async def fail(base):
+        pending.append(asyncio.create_task(gate._terminalize_durable_turn_async(
+            tid, 'canceled', settled_by='stopped', evidence_kind='terminal_result')))
+        await asyncio.wait_for(blocked.wait(), 2)
+        raise RuntimeError('teardown failed')
+
+    monkeypatch.setattr(gate, '_run_terminalize_transaction', delayed)
+    _teardown(gate, 'codex', monkeypatch, fail)
+    pressing = asyncio.create_task(_press(gate, row))
+    try:
+        await asyncio.wait_for(blocked.wait(), 2)
+        await asyncio.sleep(0.1)
+        assert not starts
+    finally:
+        release.set()
+    assert not (await asyncio.wait_for(pressing, 3))['ok']
+    assert (await pending[0])['successor_turn_id'] is None
+    assert [text for _, text in starts] == ['Daily report']
+
+
+@pytest.mark.parametrize('outcome', ['refused', 'timeout', 'accepted'])
+async def test_opencode_local_poll_cancellation_does_not_prove_remote_abort(managers, monkeypatch, outcome):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'opencode')
+    starts.clear()
+    row = _row(gate, 'opencode', SID, monkeypatch)
+    _queue_task(engine)
+
+    async def refused(ctx):
+        ctx.platform_specific['stop_failure_reason'] = 'refused'
+        return False
+
+    async def poll():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await _settle(gate)
+
+    abort = AsyncMock(return_value=outcome == 'accepted')
+    if outcome == 'timeout':
+        abort.side_effect = asyncio.TimeoutError()
+    gate.controller.command_handler.handle_stop.side_effect = refused
+    adapter = _teardown(gate, 'opencode', monkeypatch, abort)
+    task = adapter._active_requests[SID] = asyncio.create_task(poll())
+    try:
+        result = await _press(gate, row)
+        abort.assert_awaited_once_with('shared', 'cwd')
+        assert task.cancelled() and [text for _, text in starts] == ['Daily report']
+        assert result['ok'] is (outcome == 'accepted'), result
+        if not result['ok']:
+            assert result['error'] == 'stop_failed' and 'action' not in result
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_late_stop_receipt_is_shared_and_a_later_press_can_confirm_it(managers, monkeypatch):
     gate, _, _, _, _ = managers
     await _active(gate, 'claude')

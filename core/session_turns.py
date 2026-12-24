@@ -15057,7 +15057,10 @@ class SessionTurnManager:
             if self._shutting_down:
                 return
             try:
-                await self._resume_post_terminal(session_id)
+                # A terminal writer may already have observed the closed queue.
+                await asyncio.wait_for(self._join_session_terminal(session_id), 2.0)
+                if not self._shutting_down:
+                    await self._resume_post_terminal(session_id)
             except Exception:
                 logger.warning("Could not resume the queue after End for Session=%s", session_id, exc_info=True)
 
