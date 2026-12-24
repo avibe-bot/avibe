@@ -2934,8 +2934,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     metadata = {}
                 if cron_due_at and definition["schedule_type"] == "cron":
                     # A scheduler callback submitted while the Bot was away can arrive after its return.
+                    # A cutoff still ahead of us came from a wrong clock and must not silence the Task.
                     resumed = _parse_iso_instant(metadata.get(BOT_CRON_RESUMED))
-                    if resumed and (due := _parse_iso_instant(cron_due_at)) and due <= resumed:
+                    if resumed and (due := _parse_iso_instant(cron_due_at)) and due <= resumed <= datetime.now(timezone.utc):
                         return None
                 if (
                     drop_definition_resource_context

@@ -1,4 +1,5 @@
 """Removal owns only the pauses it made, not the Bot's whole definition list."""
+from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
@@ -97,6 +98,21 @@ def test_return_skips_elapsed_one_shot_and_old_cron_callback(bots):
         store.close()
     with bots.engine.connect() as conn:
         assert conn.scalars(select(agent_runs.c.id)).all() == ["next"]
+
+
+def test_future_return_cutoff_does_not_silence_cron_after_clock_correction(bots):
+    now = datetime.now(timezone.utc)
+    ahead = (now + timedelta(days=365)).isoformat()
+    add(bots, "cron", metadata_json=json.dumps({bg.BOT_CRON_RESUMED: ahead}))
+    store = bg.SQLiteBackgroundTaskStore()
+    try:
+        store.enqueue_definition_run(dict(id="due-now", task_id="cron", source_kind="scheduler",
+                                          run_type="scheduled", status="queued", created_at=now.isoformat()),
+                                     suppress_scheduler_successor=True, cron_due_at=now.isoformat())
+    finally:
+        store.close()
+    with bots.engine.connect() as conn:
+        assert conn.scalars(select(agent_runs.c.id)).all() == ["due-now"]
 
 
 def test_manual_pause_defeats_stale_full_row_and_reclaim_defeats_return(bots):
