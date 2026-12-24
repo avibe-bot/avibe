@@ -6,17 +6,18 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_deliveries as deliveries
+from storage.optional_step import StepFailed, optional_step
 from storage.agent_session_rows import reserve_write_lock
 from storage.background_turn_runs import (
     _defer_queue_updated_from_connection,
     run_update_event_transaction,
     settle_agent_runs_for_turn_in_connection,
 )
-from storage.models import agent_runs, session_turns
+from storage.models import agent_runs, message_deliveries, session_turns
 
 STEER_GRACE = timedelta(minutes=1)
 TASK_IDLE_LIMIT = timedelta(minutes=5)
@@ -32,16 +33,13 @@ def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: s
         outcome=reason, next_state="retired",
     ):
         raise RuntimeError("Retirement lost its Delivery")
-    from storage.state_switches import quota_auto_continue_enabled
-
-    if quota_auto_continue_enabled(conn):
-        try:
+    try:
+        with optional_step(conn):
             from storage.quota_continuations import record_closed
 
-            with conn.begin_nested():
-                record_closed(conn, row, run_ids, reason)
-        except Exception:
-            logging.getLogger(__name__).warning("Quota closure recording failed for Delivery=%s", row["id"])
+            record_closed(conn, row, run_ids, reason)
+    except StepFailed:
+        logging.getLogger(__name__).warning("Quota closure recording failed for Delivery=%s", row["id"])
     if run_ids:
         settle_agent_runs_for_turn_in_connection(
             conn, run_ids, ok=False, error=reason,
@@ -174,10 +172,46 @@ def mark_restart_holds(conn: Connection, run_ids: list[str]) -> None:
     ).values(metadata_json=func.json_set(metadata, "$.held_for_restart", func.json("true"))))
 
 
+def _overtakes(conn: Connection, run) -> int:
+    if run.source_kind != "agent" or not (run.source_actor or "").strip():
+        return 0
+    # The pair index ends in rowid: stored later even if the clock went backwards.
+    # Bound candidates BEFORE filtering, including canceled or never accepted Runs.
+    # Unary + keeps SQLite on ID seeks, not state or Session scans after ANALYZE.
+    seqs = conn.exec_driver_sql("""SELECT coalesce(m.context_seq, 0) FROM (
+        SELECT delivery_id, session_id, run_type, cancel_requested, status
+        FROM agent_runs INDEXED BY ix_agent_runs_source_session
+        WHERE source_kind='agent' AND session_id=? AND source_actor=? AND rowid>?
+        ORDER BY rowid DESC LIMIT 64) b
+        CROSS JOIN message_deliveries d ON d.id=b.delivery_id AND +d.session_id=b.session_id
+        CROSS JOIN messages m ON m.id=d.message_id AND +m.session_id=b.session_id
+        CROSS JOIN session_turns t ON t.id=d.turn_id AND +t.session_id=b.session_id
+        CROSS JOIN agent_sessions s ON s.id=b.session_id AND +s.agent_backend=t.backend
+        WHERE b.run_type='agent_run' AND b.cancel_requested=0
+        AND b.status IN ('running','processing','succeeded','completed','failed')
+        AND +d.state='accepted' AND d.turn_id IS NOT ?
+        AND coalesce(m.context_seq, 0) > coalesce((SELECT max(context_seq) FROM agent_events
+            INDEXED BY ix_agent_events_session_type_context_seq
+            WHERE session_id=? AND event_type='context_return'), -1)""",
+        (run.session_id, run.source_actor, run.position, run.target, run.session_id)).scalars().all()
+    if not seqs:
+        return 0
+    from core.agent_core.harness.projection import is_reset_payload
+    # Stop at a reset, not a summary. Don't claim evidence beyond the bounded read.
+    cuts = conn.exec_driver_sql("""SELECT context_seq, content_json
+        FROM agent_events INDEXED BY ix_agent_events_session_type_context_seq
+        WHERE session_id=? AND event_type='context_compaction' AND context_seq>?
+        ORDER BY context_seq DESC LIMIT 9""", (run.session_id, min(seqs)))
+    for index, (seq, payload) in enumerate(cuts):
+        if index == 8 or is_reset_payload(seq, json.loads(payload)):
+            return sum(s > seq for s in seqs)
+    return len(seqs)
+
+
 def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> list[str]:
     """A Task keeps its due time; a Watch or dispatch keeps its original Run time."""
+    from core.agent_input import _address, _token, format_harness_time
     from storage.background import _parse_iso_instant
-    from storage.state_switches import quota_auto_continue_enabled
 
     now = datetime.now(timezone.utc)
     c = agent_runs.c
@@ -187,7 +221,7 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
             c.id.in_(run_ids), c.run_type == "scheduled", c.source_kind == "scheduler",
         ).order_by(c.created_at, c.id))
     else:
-        if trigger not in ("watch", "agent_run") or not run_ids or not quota_auto_continue_enabled(conn):
+        if trigger not in ("watch", "agent_run") or not run_ids:
             return []
         from storage.background_failure_notices import WATCH_HOOK_OUTCOME_EVENT, WATCH_HOOK_OUTCOME_METADATA_KEY
 
@@ -195,9 +229,20 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
         stmt = select(c.id, c.created_at, c.run_type, c.source_kind).where(c.id.in_(run_ids))
         if trigger == "watch":
             stmt = stmt.add_columns(c.metadata_json)
+        else:
+            d = message_deliveries.c
+            stmt = stmt.join(message_deliveries, d.id == c.delivery_id).add_columns(
+                c.source_actor, c.session_id, d.session_id.label("receiver"),
+                literal_column("agent_runs.rowid").label("position"),
+                func.coalesce(d.turn_id, d.current_target_turn_id).label("target"))
         written = {}
+        senders = set()
         try:
             for row in conn.execute(stmt):
+                if trigger == "agent_run":
+                    if row.receiver != row.session_id:
+                        continue
+                    senders.add((row.source_kind, row.source_actor))
                 if row.run_type != trigger or row.source_kind not in sources:
                     continue
                 if trigger == "watch":
@@ -208,12 +253,12 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
                         continue
                     if not isinstance(hook, dict) or hook.get(WATCH_HOOK_OUTCOME_METADATA_KEY) != WATCH_HOOK_OUTCOME_EVENT:
                         continue
-                written[row.id] = row.created_at
+                written[row.id] = row
         except Exception:
             logging.getLogger(__name__).warning("Late timing lookup failed for Run=%s", run_ids[0])
             return []
         # Delivery FIFO, not timestamp order. Only the same Run is a duplicate.
-        rows = ((None, written[key]) for key in dict.fromkeys(run_ids) if key in written)
+        rows = ((written[key], written[key].created_at) for key in dict.fromkeys(run_ids) if key in written)
 
     result = []
     for metadata, created_at in rows:
@@ -230,13 +275,23 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
             if due is None:
                 continue
             delay = now - due
-        except (ValueError, TypeError, KeyError):
+            stamp = due.isoformat() if scheduled else format_harness_time(due.astimezone())
+        except Exception:
             # A missing/legacy timestamp must never prevent dispatch.
             continue
+        if trigger == "agent_run":
+            try:
+                if count := _overtakes(conn, metadata):
+                    noun = "message" if count == 1 else "messages"
+                    sender = _address(_token(metadata.source_actor))[0] if len(senders) > 1 else "this sender"
+                    result.append(f"Written {stamp}, before {count} newer {noun} from {sender} that you already have.")
+                    continue
+            except Exception:
+                pass  # Missing evidence of an overtake must not hide a known delay.
         if delay > TASK_IDLE_LIMIT or (isinstance(facts, dict) and facts.get("held_for_restart") is True):
             seconds = max(0, int(delay.total_seconds()))
             elapsed = f"{seconds // 60} minutes" if seconds >= 120 else ("1 second" if seconds == 1 else f"{seconds} seconds")
             prefix = "Scheduled for" if scheduled else "Written"
-            result.append(f"{prefix} {due.isoformat()}; delivered {elapsed} late: "
+            result.append(f"{prefix} {stamp}; delivered {elapsed} late: "
                           "check that it still applies before acting.")
     return result

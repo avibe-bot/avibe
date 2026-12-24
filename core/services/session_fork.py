@@ -245,6 +245,10 @@ def reserve_forked_session(
     from storage.session_reclaim import reconcile_explicit_overrides
     from storage.workbench_sessions_service import require_enabled_agent_identity
 
+    from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
+
+    if is_partner_topic(source_session_id):
+        raise SessionForkError(TOPIC_NOT_RUNNABLE, code=TOPIC_NOT_RUNNABLE)
     path = db_path or paths.get_sqlite_state_path()
     if db_path is None:
         ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))

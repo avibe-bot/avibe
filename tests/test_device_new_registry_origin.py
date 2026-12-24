@@ -49,9 +49,12 @@ with main._shipping_preparation() as prepare:
         result = subprocess.run([sys.executable, '-c', code, edge], cwd=Path(main.__file__).resolve().parent,
                                 env=env, timeout=40)
         assert result.returncode == 71
-        # Before the first schema transaction commits we have only Alembic's
-        # empty version table, even if its INSERT was already executed.
-        with closing(sqlite3.connect(main_db)) as db:
+        # Only the private build may contain Alembic's empty version table,
+        # even if its first INSERT was already executed. Do not create main here.
+        assert not main_db.exists()
+        prefix = f'.{main_db.name}.building-'
+        stage, = main_db.parent.glob(prefix + '?' * 32)
+        with closing(sqlite3.connect(stage.as_uri() + '?mode=rw', uri=True)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchall() == []
             assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='state_meta'").fetchone()
     monkeypatch.setattr(device_cutover_processes.psutil, 'pids', lambda: [os.getpid()])
@@ -60,6 +63,7 @@ with main._shipping_preparation() as prepare:
             prepare(SimpleNamespace(platform='avibe'))
         assert prepare.device_storage.state == 'unusable' and not getattr(prepare, 'device_staged_generation', None)
         assert private.read_bytes() == before
+        assert not list(main_db.parent.glob(f'.{main_db.name}.building-*'))
         with closing(sqlite3.connect(main_db)) as db:
             assert db.execute('SELECT version_num FROM alembic_version').fetchone()[0]
             assert db.execute("SELECT value_json FROM state_meta WHERE key='device.storage.new-registry.v1'").fetchone() == ('true',)

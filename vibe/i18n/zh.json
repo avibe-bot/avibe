@@ -779,7 +779,8 @@
     "settingsFailed": "无法打开设置。请重试。",
     "cwdChangeFailed": "无法打开目录更改对话框。请重试。",
     "resumeFailed": "无法打开恢复对话框。请重试。",
-    "stopFailed": "发送停止命令时出错：{error}",
+    "stopFailed": "没能确认它已停下，可能还在做。发 /new 可以重新开始一段对话。",
+    "stopFailedShort": "没能确认它已停下，可能还在做。",
     "cwdSetFailed": "设置工作目录时出错：{error}",
     "cwdCreateFailed": "无法创建目录：{error}",
     "cwdNotDirectory": "路径存在但不是目录：`{path}`",
@@ -820,7 +821,9 @@
     "sessionConnectionLost": "与 Claude 的连接已断开，请重试。",
     "claudeProcessSignal": "{signal}（信号 {number}）",
     "claudeProcessExitCode": "退出码 {code}",
-    "claudeProcessTerminated": "Claude Code 进程已终止（{reason}）；会话已重置，请重试。",
+    "claudeProcessTerminatedRetryable": "Claude Code 意外退出了（{reason}）。对话还在，可以重试。",
+    "claudeProcessTerminatedResumable": "Claude Code 意外退出了（{reason}）。对话还在。",
+    "claudeProcessTerminatedUnproved": "Claude Code 意外退出了（{reason}）。它可能不记得前面说过的话，请再发一次消息。",
     "agentPidsLimit": "共享 Agent cgroup 记录到进程/线程上限事件（{current}/{limit}）；并发 Agent 进程可能受到影响。",
     "agentPidsCurrentUnavailable": "未知",
     "agentPidsLimitUnavailable": "未知或不限",
@@ -828,6 +831,7 @@
     "claudeCredentialTypeInvalid": "Claude Code 凭据类型只能选择 API Key 或 Auth Token。",
     "claudeSessionNotFound": "Claude Code 在当前工作目录下找不到历史会话 `{sessionId}`：\n`{path}`\n\nClaude Code 的会话和工作目录相关。通常是恢复会话后切换了工作目录，或本地 Claude Code 会话数据发生变化。请在原工作目录恢复原会话，再手动重试待发送的输入；也可以在当前目录开始一个新会话。",
     "claudeInputRuntimeChanged": "这条消息尚未发送，因为 Claude 连接在本地写入前发生了变化。会话和后台任务均已保留，请在准备好后重试待发送的消息。",
+    "claudeInterruptFailed": "没能打断 Claude，它还在做前一件事。",
     "sessionGeneric": "发生错误：{error}",
     "codexPromptRefreshUnavailable": "Codex 无法确认能否安全刷新此现有会话的 Avibe 指令。请检查或升级 Codex 后重试本回合。",
     "codexForkBoundaryUnavailable": "Codex 无法确定此次分叉的安全历史边界。请等待源会话当前回合结束后重试；如果问题持续，请检查或升级 Codex。",
@@ -1197,7 +1201,8 @@
   "message": {
     "ack": "{agent} 已收到，正在处理...",
     "quickReplyNote": "回复：{text}",
-    "citationUnresolved": "（来源不可用）"
+    "citationUnresolved": "（来源不可用）",
+    "removedBotNotice": "{name}已经不在这里回答了。"
   },
   "reasoning": {
     "none": "无",
@@ -1304,7 +1309,7 @@
         "targetBusy": "请求的 Computer Use 目标正忙，请在当前操作完成后重试。",
         "appDialogUnresolved": "电脑操作暂时无法确认窗口不可用的原因，也无法确认输入会作用于该窗口。请手动检查窗口，再重新观察。",
         "desktopAuditUnavailable": "Avibe 无法在本机记录桌面操作。请停止操作并告知用户。",
-        "desktopDragUnsupported": "整个桌面操作不支持拖拽。请手动拖拽；如果起点和终点都在同一个已授权窗口内，也可以使用针对该窗口的电脑操作。",
+        "desktopDragUnsupported": "当前版本的 Avibe Desktop 不支持在整个桌面操作中拖拽。请更新 Avibe Desktop，或手动拖拽；如果起点和终点都在同一个已授权窗口内，也可以使用针对该窗口的电脑操作。",
         "desktopInputFailed": "桌面操作可能在开始后中断。请先查看发生了什么，再决定下一步。",
         "desktopModeDisabled": "实例所有者可以在「设置 → 电脑操作」中允许操作整个桌面。",
         "desktopTargetChanged": "桌面目标已变化。请查看最新观察，再决定如何操作。",

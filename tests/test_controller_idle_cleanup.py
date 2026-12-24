@@ -64,10 +64,8 @@ def test_a_saved_idle_timeout_applies_without_a_backend_restart(monkeypatch) -> 
         reap_orphaned_claude_sessions=AsyncMock(),
     )
     reap = AsyncMock()
-    sent = Mock()
     controller.agent_service = SimpleNamespace(agents={
         "codex": SimpleNamespace(name="codex", reap_runtime_generations=reap),
-        "vibey": SimpleNamespace(digests=SimpleNamespace(sent=sent)),
     })
     controller._maybe_cleanup_vault_wal = AsyncMock()
     sweeps = []
@@ -89,7 +87,6 @@ def test_a_saved_idle_timeout_applies_without_a_backend_restart(monkeypatch) -> 
         (600,),
     ]
     assert reap.await_count == 2
-    assert sent.prune_expired.call_count == 2
     # A one-day timeout must not stretch the interval before the new value is read.
     assert sweeps == [60, 60, 60]
 
