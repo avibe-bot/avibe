@@ -316,6 +316,37 @@ def test_revision_identity_and_privacy():
     assert runtime.skill_descriptor(builtin) == runtime.skill_descriptor(moved)
 
 
+def test_catalog_shares_daily_offers_but_not_loads_or_event_attribution(engine):
+    first = seed_session(engine)
+    second = "ses-other"
+    with engine.begin() as conn:
+        row = conn.execute(select(agent_sessions).where(agent_sessions.c.id == first)).mappings().one()
+        conn.execute(agent_sessions.insert().values(dict(row, id=second, native_session_id=second, session_anchor=second)))
+    catalog = runtime.catalog_result([skill(), skill("listed")])
+    for sid in (first, second):
+        event = runtime.observation("skill.catalog_result", catalog, session_id=sid)
+        event["metadata"]["observed_at"] = store.timestamp(NOW)
+        assert write(engine, event) == "accepted"
+        assert write(engine, event) == "duplicate"
+    write(engine, load(session_id=first))
+    write(engine, load(session_id=second, error="output_interrupted"))
+    with engine.connect() as conn:
+        daily = skill_usage_daily.c
+        rows = conn.execute(select(
+            daily.scope_id, daily.session_id, daily.skill_name, daily.catalog_offer_count,
+            daily.load_success_count, daily.load_failure_count,
+        ).order_by(daily.session_id, daily.skill_name)).all()
+        assert rows == [
+            ("scope-test", None, "docs", 2, 0, 0),
+            ("scope-test", None, "listed", 2, 0, 0),
+            ("scope-test", second, "docs", 0, 0, 1),
+            ("scope-test", first, "docs", 0, 1, 0),
+        ]
+        assert set(conn.scalars(select(agent_events.c.session_id).where(
+            agent_events.c.event_type == "skill.catalog_result"
+        ))) == {first, second}
+
+
 def test_catalog_counts_actual_page_and_failures_only_load_attempts(engine):
     items = [skill(f"skill-{i}") for i in range(26)]
     content = runtime.catalog_result(items, page=2)

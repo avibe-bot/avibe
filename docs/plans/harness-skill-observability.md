@@ -8,7 +8,8 @@ Schema contract: [harness-skill-observability.sql](harness-skill-observability.s
 
 ## Decision
 
-Add **one table**, `skill_usage_daily`, for session-grained daily Skill metrics.
+Add **one table**, `skill_usage_daily`, for daily Skill metrics. Loads keep Session
+identity; new catalog offers share a bucket within a scope and runtime grain.
 Reuse `agent_events` for structured observations, adding one partial index and
 two event types without adding columns. Keep operational Sessions, Turns, Runs,
 deliveries, and Model Hub usage under their existing owners.
@@ -209,7 +210,9 @@ The writer validates ISO dates, fixed-width UTC microsecond timestamps, bounded
 strings, integer counters, and consistent identity descriptors before insertion.
 Check constraints defend the stored shape; they do not replace input validation.
 Catalog offers have unknown instruction revisions and must be grouped across
-revisions to compare with loads of the same logical Skill.
+revisions to compare with loads of the same logical Skill. Since [Write once](storage-write-once.md),
+new offers use `session_id IS NULL`; sum `catalog_offer_count` across old and new
+rows. Read `skill_events` for per-Session offers during raw retention.
 
 No lifetime counter is added to a Skill registry: a registry entry is mutable,
 and removal/reinstallation must not redefine historical observations.
@@ -322,7 +325,8 @@ make a global statistics endpoint implicitly available to every remote caller.
   cannot erase pending aggregation work. Do not rebuild older daily rows from
   a partially retained raw window or reset them on upgrade.
 - Purging a Session deletes its Skill events before the existing event FK can
-  set `session_id` to null; daily rows cascade. Purging a scope removes both.
+  set `session_id` to null; Session-owned daily rows cascade. Shared offer
+  counts survive a Session purge. Purging a scope removes both surfaces.
   Archiving is not purging. Restore/replay must not resurrect purged events.
   Late submissions referencing deleted ownership are rejected, not reassigned
   to an unassociated bucket.

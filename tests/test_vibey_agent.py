@@ -4678,7 +4678,7 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
     assert sorted(row["id"] for row in agent_rows) == sorted(responses)
     [row] = [row for row in agent_rows if row["type"] == site]
     body = json.loads(row["content_json"])
-    assert body["kind"] == site and body["text"] == row["content_text"]
+    assert body["kind"] == site and "text" not in body
     # The model payload is untouched: the context still reads the raw reply.
     assert responses[row["id"]].content[0] == text(_SHIP)
     assert json.loads(row["metadata_json"]).get("delivery_suppressed", False) is suppressed

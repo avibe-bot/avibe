@@ -1179,8 +1179,7 @@ def _write_committed_row(
         return None
     _keep_close_result(body, content)
     body = {key: value for key, value in body.items() if key not in _DISPLAY_CONTENT_KEYS}
-    body.update({key: value for key, value in (content or {}).items() if key != "model"})
-    body["text"] = text
+    body.update({key: value for key, value in (content or {}).items() if key not in ("model", "text")})
     merged_metadata = {key: value for key, value in old_metadata.items() if key != "delivery_suppressed"}
     merged_metadata.update(metadata or {})
     if suppress_delivery:

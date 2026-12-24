@@ -61,7 +61,8 @@ async def test_command_serializes_rewrites_and_replays_only_the_matching_receipt
     assert answers[winner] == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=False)
     assert answers[1-winner]['code'] == 'stale' and answers[1-winner]['current_ref'] == f'{mid}@2'
     row = _row(engine, mid)
-    assert row['content_text'] == row['content']['text'] == ('first', 'second')[winner]
+    assert row['content_text'] == ('first', 'second')[winner]
+    assert 'text' not in row['content']
     assert row['content'].get('quick_replies') == (['new'], None)[winner]
     for key in ('id', 'created_at', 'context_seq', 'delivered_at', 'read_at', 'metadata_json'):
         assert row[key] == before[key]
@@ -78,7 +79,7 @@ async def test_withdrawal_consumes_unread_once_and_no_command_reopens_it(live):
     result = _call(engine, f'{mid}@1')
     assert result == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=True)
     after = _row(engine, mid)
-    assert after['content_text'] == after['content']['text'] == ''
+    assert after['content_text'] == '' and 'text' not in after['content']
     assert after['read_at'] and after['content']['withdrawn'] and after['content']['revised_at']
     assert not after['content'].get('quick_replies')
     assert _call(engine, f'{mid}@1') == {**result, 'changed': False, 'replayed': True}

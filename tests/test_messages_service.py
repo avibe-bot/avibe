@@ -166,6 +166,36 @@ def test_native_message_identity_is_scoped_to_conversation(isolated_state):
     )
 
 
+def test_message_text_is_stored_once_without_losing_rich_or_legacy_content(isolated_state):
+    engine = create_sqlite_engine(isolated_state / "state" / "vibe.sqlite")
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, "ses-text")
+        for text, rich, plain, stored in (
+            ("direct", "direct", "direct", {}),
+            (None, "inferred", "inferred", {}),
+            ("", "", "", {}),
+            ("plain", "different", "plain", {"text": "different"}),
+            ("plain", None, "plain", {"text": None}),
+        ):
+            content = {"text": rich, "attachments": [{"name": "note"}]}
+            row = messages_service.append(conn, scope_id=scope, session_id="ses-text", platform="avibe",
+                                          author="user", text=text, content=content)
+            raw = conn.execute(select(messages.c.content_text, messages.c.content_json).where(
+                messages.c.id == row["id"]
+            )).one()
+            assert raw.content_text == plain
+            assert json.loads(raw.content_json) == {**stored, "attachments": [{"name": "note"}]}
+            assert row["content"] == content == {"text": rich, "attachments": [{"name": "note"}]}
+            reread = messages_service.get_message(conn, row["id"])
+            assert reread["text"] == row["text"] == plain
+            assert reread["content"] == content
+        conn.execute(messages.update().where(messages.c.id == row["id"]).values(
+            content_text=None, content_json='{"text":"legacy"}',
+        ))
+        assert messages_service.get_message(conn, row["id"])["text"] == "legacy"
+
+
 def test_native_message_lookup_returns_canonical_result_payload(isolated_state):
     engine = create_sqlite_engine(isolated_state / "state" / "vibe.sqlite")
     with engine.begin() as conn:

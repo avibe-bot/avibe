@@ -110,6 +110,14 @@ def _new_message_id() -> str:
     return f"msg_{int(time.time() * 1_000_000):015x}{uuid.uuid4().hex[:8]}"
 
 
+def stored_content(content: Mapping[str, Any] | None, text: str | None) -> dict[str, Any]:
+    """Keep distinct rich text, but never duplicate the display column on a Message."""
+    body = dict(content or {})
+    if isinstance(text, str) and body.get("text") == text:
+        del body["text"]
+    return body
+
+
 def _row_to_payload(
     row: dict[str, Any],
     *,
@@ -127,6 +135,9 @@ def _row_to_payload(
         # A transcript row's model payload (the Avibe Agent's context) is not display:
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
+        # The public payload (also used for revision receipts) still has both spellings.
+        if row.get("content_text") is not None:
+            content.setdefault("text", row["content_text"])
         if row.get('type') in ('result', 'output'):
             coordinates = (revisions or revision_display.Projection(conn)).take(content, row.get('session_id'), row['type'])
         if isinstance(content.get("quick_replies"), list) and content["quick_replies"]:
@@ -1188,12 +1199,8 @@ def append(
     uses the creation timestamp when no explicit read time was supplied.
     """
 
-    body: dict[str, Any] = {}
-    if content:
-        body.update(content)
-    if text is not None:
-        body.setdefault("text", text)
-    plain = text if text is not None else body.get("text") or None
+    plain = text if text is not None else (content or {}).get("text") or None
+    body = stored_content(content, plain)
 
     # Default the type from the author so legacy callers that only set ``author``
     # (e.g. show-page transcript annotations) stay correctly typed — a human row
@@ -1359,10 +1366,7 @@ def promote_suppressed_native_message(
     native_message_id = str(native_message_id or "").strip()
     if not platform or not native_message_id:
         return None
-    body: dict[str, Any] = {}
-    if content:
-        body.update(content)
-    body.setdefault("text", text)
+    body = stored_content(content, text)
     now = canonical_message_timestamp(_utc_now_iso())
     assert now is not None
     scope_predicate = (

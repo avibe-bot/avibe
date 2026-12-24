@@ -104,8 +104,9 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     assert (head['freeze_delivery_id'], head['revision']) == (did, 4)
     with engine.connect() as conn:
         assert not conn.exec_driver_sql('SELECT 1 FROM messages WHERE id=?', (did,)).first()
-        display = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
-        assert display['text'] == 'held' and display['quick_replies'] == ['then']
+        plain, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        display = json.loads(raw)
+        assert plain == 'held' and 'text' not in display and display['quick_replies'] == ['then']
         assert display['revision'] == 4 and 'frozen_from' not in display
         assert conn.exec_driver_sql("SELECT json_extract(display_json,'$.frozen_from') FROM message_revisions "
                                     'WHERE message_id=? AND revision=4', (mid,)).scalar_one() == f'{mid}@2'
@@ -548,9 +549,10 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
     assert fact.case == 'stale_older' and not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, [did])
-        body = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
+        words, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        body = json.loads(raw)
         if plain or transcript:
-            assert (body['text'], body['revision']) == display
+            assert (words, body['revision']) == display
         elif intervene != 'speech_before_reclaim':
             assert body['quick_reply_chosen'] == ('then' if before else 'now')
         assert body['revision'] == (4 if before else 5)
@@ -587,8 +589,8 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
     with engine.begin() as conn:
         _accept(conn, queue)
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
-        raw = conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one()
-        assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
+        words, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        assert words == 'newer' and 'quick_reply_chosen' not in raw
 
 
 @pytest.mark.parametrize('author', ['harness', 'user'])
@@ -634,11 +636,11 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(b
     assert [(fact.case, fact.slots['split']) for fact in facts] == [('withdrawn', True), ('withdrawn', False)]
     with engine.begin() as conn:
         _accept(conn, queue)
-        raw, stamp = conn.exec_driver_sql('SELECT content_json,read_at FROM messages WHERE id=?', (mid,)).one()
+        raw, words, stamp = conn.exec_driver_sql('SELECT content_json,content_text,read_at FROM messages WHERE id=?', (mid,)).one()
         body = json.loads(raw)
-        assert (body['revision'], body['text'], body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
+        assert (body['revision'], words, body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
         extra_id, extra = conn.exec_driver_sql("SELECT id,content_json FROM messages WHERE type='output'").one()
-        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'text': '', 'revision_successor': True}
+        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'revision_successor': True}
         output = messages_service.get_message(conn, extra_id)
     assert output['revision_successor'] is True and output['withdrawn'] is True
     held_event = json.dumps({'type': 'message.new', 'data': output})

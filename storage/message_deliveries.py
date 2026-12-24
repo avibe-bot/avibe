@@ -832,6 +832,9 @@ def _delivery_payload_from_snapshot(
     snapshot: dict[str, Any],
 ) -> dict[str, Any]:
     content = _json_object(snapshot.get("content_json"))
+    if snapshot.get("content_text") is not None:
+        # An accepted Delivery reads its Message instead of the original snapshot.
+        content.setdefault("text", snapshot["content_text"])
     metadata = _json_object(snapshot.get("metadata_json"))
     retry_receipt = explicit_start_retry_receipt(row) if row.get("state") == "queued" else None
     return {
@@ -1882,7 +1885,7 @@ def _insert_message(
     accepted_at: str,
 ) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
-    from storage.messages_service import canonical_message_timestamp
+    from storage.messages_service import canonical_message_timestamp, stored_content
 
     existing = conn.execute(select(messages).where(messages.c.id == message_id)).mappings().first()
     normalized_accepted_at = canonical_message_timestamp(accepted_at)
@@ -1904,6 +1907,13 @@ def _insert_message(
             metadata[revision_replies.FACTS] = facts
         metadata[_ACCEPTED_MESSAGE_KIND_KEY] = normalize_message_kind(snapshot["message_kind"])
         metadata_json = _canonical_json(metadata)
+    # Keep the hashed snapshot and dispatch payload intact. On retry a released
+    # writer may already have materialized the original (uncompacted) JSON.
+    content_json = snapshot["content_json"]
+    if existing is None or existing["content_json"] != content_json:
+        content = _json_object(content_json)
+        if "text" in content:
+            content_json = _canonical_json(stored_content(content, snapshot.get("content_text")))
     values = {
         "id": message_id,
         "scope_id": snapshot.get("scope_id"),
@@ -1917,7 +1927,7 @@ def _insert_message(
         "native_message_id": snapshot.get("native_message_id"),
         "parent_native_message_id": snapshot.get("parent_native_message_id"),
         "content_text": snapshot.get("content_text"),
-        "content_json": snapshot["content_json"],
+        "content_json": content_json,
         "metadata_json": metadata_json,
         "created_at": normalized_created_at,
         "updated_at": normalized_accepted_at,
