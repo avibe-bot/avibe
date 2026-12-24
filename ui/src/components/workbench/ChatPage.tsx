@@ -412,7 +412,7 @@ export const ChatPage: React.FC = () => {
   const composerRef = useRef<ComposerHandle>(null);
   const { dragging: fileDragging, handlers: fileDropHandlers } = useFileDrop(
     (files) => composerRef.current?.addFiles(files),
-    { disabled: !sessionId || !writable || partnerTopic },
+    { disabled: !sessionId || !writable },
   );
 
   // Show Page toggle: swap the chat surface (transcript + composer, NOT the
@@ -601,13 +601,13 @@ export const ChatPage: React.FC = () => {
   // the Show Page iframe hasn't replaced the composer. Otherwise an insert would
   // silently no-op against a null composerRef. An archived (read-only) chat is
   // also not insertable — its composer is disabled, so the insert would land in a
-  // box that can never be sent.
+  // box that can never be sent. Neither is a partner's topic, which takes no references.
   const composerTarget = useMemo<ComposerInsertTarget | null>(
     () =>
-      sessionId && session != null && !showPageActive && writable
+      sessionId && session != null && !showPageActive && writable && !partnerTopic
         ? { sessionId, insertSessionReference }
         : null,
-    [sessionId, session, showPageActive, writable, insertSessionReference],
+    [sessionId, session, showPageActive, writable, partnerTopic, insertSessionReference],
   );
 
   // Pending vault requests for this session. Provision requests are attached to
@@ -3271,6 +3271,10 @@ export const ChatPage: React.FC = () => {
             const localized = parseServerLocalizedRejection(body);
             if (localized) {
               setError(localized.message);
+            } else if (partnerTopic) {
+              // A topic's refusals are bare codes: a person reads what became of his words.
+              const gone = body?.code === 'bot_unavailable' || body?.code === 'unknown_bot';
+              setError(t(gone ? 'topics.partnerGoneUnsent' : 'chat.compose.sendFailed'));
             } else {
               const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
               setError(
