@@ -12466,6 +12466,28 @@ async def topic_list_read(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.get("/api/archived-chats", include_in_schema=False)
+async def archived_chats_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+
+        def read(conn):
+            conn.exec_driver_sql("BEGIN")  # pin roles, count, keys and blockers together
+            return topic_list.archived_chats(conn, context, limit=args.get("limit", "30"), cursor=args.get("cursor"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions", methods=["GET"])
 def sessions_list():
     from core.services import sessions as workbench_sessions_service
@@ -13782,9 +13804,10 @@ async def sessions_restore(session_id: str):
 
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
 def sessions_archive_preview(session_id: str):
-    """Counts of resources archiving this session will permanently reclaim
-    (bound tasks/watches + active runs) — powers the irreversible-confirm dialog."""
+    """Resources archiving reclaims and whether it takes a live Show Page offline."""
     from core.services import sessions as workbench_sessions_service
+    from sqlalchemy import select
+    from storage.models import show_pages
 
     engine = _projects_engine()
     try:
@@ -13795,9 +13818,12 @@ def sessions_archive_preview(session_id: str):
                 authorization_context=getattr(g, "authorization_context", None),
             )
             counts = workbench_sessions_service.count_bound_resources(conn, session_id)
+            online = conn.scalar(select(show_pages.c.session_id).where(
+                show_pages.c.session_id == session_id, show_pages.c.offline_at.is_(None),
+            )) is not None
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
-    return jsonify(counts)
+    return jsonify({**counts, "show_page_online": online})
 
 
 def _publish_session_archived(session_id: str) -> None:
