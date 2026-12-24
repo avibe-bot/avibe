@@ -30,3 +30,19 @@ it.each([403, 404, 503])('keeps a recoverable handover on temporary 503, then cl
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   expect(screen.queryByRole('button', { name: 'chat.browserHandover.takeBack' })).toBeNull();
 });
+
+it('can show a new handover without remounting the chat after the previous one disappeared', async () => {
+  vi.useFakeTimers();
+  vi.mocked(apiFetch)
+    .mockResolvedValueOnce(Response.json({ handovers: [{ hold_id: 'old', online: false }] }))
+    .mockResolvedValueOnce(Response.json({ code: 'not_found' }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ handovers: [{ hold_id: 'new', online: true }] }));
+  render(<BrowserHandovers sessionId="example" active />);
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByText('chat.browserHandover.offline')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(screen.queryByRole('button', { name: 'chat.browserHandover.takeBack' })).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(screen.getByText('chat.browserHandover.online')).toBeTruthy();
+});

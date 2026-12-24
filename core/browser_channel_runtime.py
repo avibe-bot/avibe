@@ -121,8 +121,13 @@ class AccountOutput:
         except MobileError as error:
             if not output.started:
                 code = error.code
+                status = error.status
                 if self.refusal_code is not None and error.status == 503:
-                    code = await self.refusal_code(scope) or code
-                await JSONResponse({"code": code}, status_code=error.status)(scope, receive, send)
+                    refusal = await self.refusal_code(scope)
+                    if refusal is not None:
+                        code = refusal
+                        if code == "not_found":
+                            status = 404
+                await JSONResponse({"code": code}, status_code=status)(scope, receive, send)
             elif not refusal_sent:
                 await output.finish()
