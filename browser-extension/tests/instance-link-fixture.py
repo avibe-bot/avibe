@@ -171,6 +171,9 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
         from tests.test_browser_channel_identity import _start_snapshot_turn
 
         state.client.portal.call(_start_snapshot_turn, state, caller)
+    else:
+        # Attachment needs a live receiving turn even when snapshot execution is off.
+        state.client.portal.call(state.live_turns.add, (caller.session_id, caller.turn_id))
     with settings_writer() as db:
         _create_session(db, caller.session_id, title="Read the sample page")
 

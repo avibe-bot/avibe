@@ -266,6 +266,14 @@ pub struct RuntimeHost {
     launch_reservation: tokio::sync::Mutex<()>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackStopOutcome {
+    Clear,
+    NewRuntimeReady,
+    Occupied,
+    StopFailed,
+}
+
 /// What the last successful bootstrap run adopted: the monitor's baseline.
 #[derive(Clone)]
 struct Adoption {
@@ -525,6 +533,17 @@ impl RuntimeHost {
     /// Whether this host retains a launch attempt for launch deduplication.
     pub fn has_launched(&self) -> bool {
         self.launched_runtime().attempt.is_some()
+    }
+
+    pub fn has_uncollected_launch(&self) -> bool {
+        let mut s = self.launched_runtime();
+        if s.attempt
+            .as_ref()
+            .is_some_and(|a| a.watch.failed() && a.watch.receipt_failure_presented())
+        {
+            s.attempt = None;
+        }
+        s.attempt.is_some()
     }
 
     /// Whether the served Controller last carried this shell's Runtime identity.
@@ -1049,6 +1068,95 @@ impl RuntimeHost {
         (status.phase == BootstrapPhase::Ready).then_some(status)
     }
 
+    fn apply_stop_outcome(&self, outcome: &CliOutcome) {
+        let mut state = self.launched_runtime();
+        match outcome {
+            CliOutcome::Completed => state.forget(),
+            CliOutcome::Refused { .. } => {
+                state.retain_completed_attempt_liveness();
+                state.attempt = None;
+                state.owner = None;
+            }
+            CliOutcome::Failed { .. } | CliOutcome::Unrunnable => {}
+        }
+        state.finish_stopping();
+    }
+
+    pub async fn stop_new_runtime_for_rollback(
+        &self,
+        origin: Option<&LoopbackOrigin>,
+        allowed_predecessor_runtime_id: Option<&str>,
+        stop: impl FnOnce(&str) -> CliOutcome + Send + 'static,
+    ) -> RollbackStopOutcome {
+        let launcher = self.launcher.clone();
+        let resolved = tokio::task::spawn_blocking(move || launcher.resolve())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let new_id = resolved
+            .as_ref()
+            .and_then(|r| r.expected_runtime_id())
+            .map(str::to_owned);
+        let probe_origin = match (origin, resolved) {
+            (Some(o), _) => Some(o.clone()),
+            (None, Some(r)) => tokio::task::spawn_blocking(move || r.fast_origin_hint().or_else(|| r.endpoint().ok()))
+                .await
+                .ok()
+                .flatten(),
+            (None, None) => None,
+        };
+        let initial = match probe_origin.as_ref() {
+            Some(o) => self.probe.presence(o, new_id.as_deref()).await,
+            None => Presence::Absent,
+        };
+        if matches!(initial, Presence::Mine { ready: true }) {
+            return RollbackStopOutcome::NewRuntimeReady;
+        }
+        if initial == Presence::Migrating {
+            return RollbackStopOutcome::Occupied;
+        }
+        let launched = {
+            let s = self.launched_runtime();
+            s.runtime_may_be_running || s.attempt.is_some() || matches!(initial, Presence::Mine { .. })
+        };
+        let (presence, stop_refused) = if !launched {
+            (initial, false)
+        } else {
+            let Some(id) = new_id.clone() else {
+                return RollbackStopOutcome::StopFailed;
+            };
+            {
+                let mut s = self.launched_runtime();
+                if s.stopping || s.launch_pending() {
+                    return RollbackStopOutcome::StopFailed;
+                }
+                s.retire_claim();
+                s.stopping = true;
+            }
+            let outcome = run_blocking(move || stop(&id)).await;
+            self.apply_stop_outcome(&outcome);
+            let refused = match outcome {
+                CliOutcome::Completed => false,
+                CliOutcome::Refused { .. } => true,
+                _ => return RollbackStopOutcome::StopFailed,
+            };
+            let after = match probe_origin.as_ref() {
+                Some(o) => self.probe.presence(o, new_id.as_deref()).await,
+                None => Presence::Absent,
+            };
+            (after, refused)
+        };
+        match presence {
+            Presence::Mine { ready: true } => RollbackStopOutcome::NewRuntimeReady,
+            Presence::Absent if !stop_refused => RollbackStopOutcome::Clear,
+            Presence::Foreign { runtime_id, .. } if allowed_predecessor_runtime_id == Some(runtime_id.as_str()) => {
+                RollbackStopOutcome::Clear
+            }
+            Presence::Mine { .. } => RollbackStopOutcome::StopFailed,
+            _ => RollbackStopOutcome::Occupied,
+        }
+    }
+
     /// Stops this shell's Runtime, scoped to its identity, for Stop and Quit.
     ///
     /// `Refused` with `not_owned` means the shell has no Runtime to stop, and
@@ -1080,20 +1188,7 @@ impl RuntimeHost {
             .unwrap_or_else(|_| CliOutcome::Failed {
                 part: "unknown".to_owned(),
             });
-        let mut state = self.launched_runtime();
-        match &outcome {
-            CliOutcome::Completed => state.forget(),
-            CliOutcome::Refused { .. } => {
-                // The service now carries another identity. That revokes stop
-                // authority but does not prove this shell's Runtime is gone, so
-                // the uninstall fence stays.
-                state.retain_completed_attempt_liveness();
-                state.attempt = None;
-                state.owner = None;
-            }
-            CliOutcome::Failed { .. } | CliOutcome::Unrunnable => {}
-        }
-        state.finish_stopping();
+        self.apply_stop_outcome(&outcome);
         outcome
     }
 

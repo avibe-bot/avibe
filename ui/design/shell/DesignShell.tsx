@@ -193,6 +193,7 @@ export function DesignShell({
       capabilities: fixtures.capabilities ?? owner,
       readerPrincipal: fixtures.readerPrincipal,
       topicList: fixtures.topicList === true,
+      letters: fixtures.letters === true,
     }),
     [fixtures],
   );

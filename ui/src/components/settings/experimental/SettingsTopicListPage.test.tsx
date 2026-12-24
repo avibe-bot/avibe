@@ -284,7 +284,9 @@ describe.each([
     const toggle = screen.getByRole('switch', { name: use }) as HTMLButtonElement;
     expect(toggle.disabled).toBe(true);
 
-    const retryButton = within(alert).getByRole('button', { name: retryLabel });
+    const retryButton = within(alert).getByRole('button', { name: retryLabel }) as HTMLButtonElement;
+    // Wait for .finally(() => setRetryingLoad(false)) so the Retry button is enabled before clicking.
+    await waitFor(() => expect(retryButton.disabled).toBe(false));
     server.setOnGet(null);
     fireEvent.click(retryButton);
     await waitFor(() => expect(toggle.disabled).toBe(false));
@@ -525,9 +527,12 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     server.install();
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    await screen.findByRole('alert');
+    const alert = await screen.findByRole('alert');
     const toggle = screen.getByRole('switch', { name: 'Use Topics' }) as HTMLButtonElement;
     expect(toggle.disabled).toBe(true);
+    // Wait for passive effects (errorKindRef) and Retry button settle before reactivating.
+    await waitFor(() => expect((within(alert).getByRole('button', { name: 'Retry' }) as HTMLButtonElement).disabled).toBe(false));
+    await act(async () => undefined);
 
     // Server comes back while user is away; returning the page to the front recovers automatically.
     server.setOnGet(null);
@@ -634,7 +639,8 @@ describe('Settings › Experimental › Topics reconciliation, timeouts, and rec
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain("Couldn't load the Topics setting.");
     const retryButton = within(alert).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
-    expect(retryButton.disabled).toBe(false);
+    // Wait for .finally(() => setRetryingLoad(false)) so the Retry button is enabled.
+    await waitFor(() => expect(retryButton.disabled).toBe(false));
     expect(toggle.disabled).toBe(true);
 
     // Pressing Retry after the server recovers enables the switch and clears the alert.
