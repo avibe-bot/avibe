@@ -7284,6 +7284,12 @@
       "cancel": "不用继续",
       "cancelFailed": "没能取消，可以再点一次。"
     },
+    "quotaNotice": {
+      "plain": "{{source}} 额度已用完。",
+      "plainReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复。",
+      "waiting": "{{source}} 额度已用完，恢复后自动继续。",
+      "waitingReset": "{{source}} 额度已用完，预计 {{month}} 月 {{day}} 日 {{time}} 恢复，届时自动继续。"
+    },
     "collapse": "收起",
     "harnessGroup": {
       "count": "{{count}} 条 Harness 消息",
@@ -10655,6 +10661,41 @@
         "cancel": "不关",
         "failed": "没有关上，再试一次。"
       }
+    }
+  },
+  "contacts": {
+    "title": "通讯录",
+    "friends": "好友",
+    "none": "没有",
+    "list": {
+      "loadFailed": "暂时读不到名单，稍后会再试。"
+    },
+    "header": {
+      "nothingNew": "没有新的事。",
+      "problemWaits_one": "{{count}} 个定时出了问题。",
+      "problemWaits_other": "{{count}} 个定时出了问题。"
+    },
+    "partner": {
+      "lastTurnFailed": "上一轮出错了"
+    },
+    "waitsRow": {
+      "label": "定时和等待",
+      "problem": "{{count}} 个出了问题"
+    },
+    "card": {
+      "openConversation": "打开对话",
+      "settings": "它的设置",
+      "doing": "现在在做",
+      "writtenByItself": "它自己写的",
+      "writtenByItselfWithTime": "它自己写的 · {{time}}",
+      "interrupt": "什么事可以打断它",
+      "interruptEmpty": "它还没有写。想让它写一句，直接告诉它。",
+      "interruptHint": "别的伙伴给它发消息时，会看到这句话。你的话总是马上到。想改，直接告诉它。",
+      "waits": "在等什么",
+      "allWaits": "全部 {{count}} 件",
+      "runningSessions": "正在跑的会话",
+      "loadFailed": "暂时读不到名片，稍后再试。",
+      "notFound": "通讯录里没有这位伙伴。"
     }
   }
 }

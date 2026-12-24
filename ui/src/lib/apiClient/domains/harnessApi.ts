@@ -12,6 +12,7 @@ import type {
   HarnessTasksResult,
   HarnessWaitsParams,
   HarnessWaitsResult,
+  HarnessWaitsCountsResult,
   HarnessWatch,
   HarnessWatchesResult,
 } from '../types';
@@ -19,15 +20,37 @@ import type {
 export function createHarnessApi(transport: ApiTransport) {
   const {
     readHarnessDefinitionJson,
+    getJson,
     getCachedJson,
     deleteJson,
     patchJson,
     postJson,
   } = transport;
 
+  const parseFiniteCount = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) ? value : null;
+
   return {
     getHarnessCounts: (): Promise<HarnessCountsResult> =>
       getCachedJson<HarnessCountsResult>('/api/harness/counts'),
+    getHarnessWaitsCounts: async (
+      opts?: { cache?: boolean; handleError?: boolean },
+    ): Promise<HarnessWaitsCountsResult> => {
+      const path = '/api/harness/waits/counts';
+      const raw = opts?.cache === false
+        ? await getJson<Record<string, unknown>>(path, { handleError: opts?.handleError ?? false })
+        : await getCachedJson<Record<string, unknown>>(path, 1500, { handleError: opts?.handleError ?? false });
+      const countsRaw = raw && typeof raw.counts === 'object' && raw.counts !== null
+        ? (raw.counts as Record<string, unknown>)
+        : null;
+      return {
+        ok: raw?.ok !== false,
+        counts: {
+          waiting: countsRaw ? parseFiniteCount(countsRaw.waiting) : null,
+          problem: countsRaw ? parseFiniteCount(countsRaw.problem) : null,
+        },
+      };
+    },
     getHarnessBootstrap: (params?: HarnessBootstrapParams): Promise<HarnessBootstrapResult> => {
       const search = new URLSearchParams();
       if (params?.tab) search.set('tab', params.tab);

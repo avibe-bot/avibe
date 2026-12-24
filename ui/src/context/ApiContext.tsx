@@ -204,6 +204,7 @@ const MODELS_DEFERRED_METHODS: Record<keyof Omit<ModelsApi, keyof InitialModelsA
 };
 
 const BOTS_AGENTS_DEFERRED_METHODS: Record<keyof Omit<BotsAgentsApi, keyof InitialBotsAgentsApi>, true> = {
+  getBotCard: true,
   createBot: true,
   setBot: true,
   updateBot: true,
@@ -305,6 +306,7 @@ const VAULT_DEFERRED_METHODS: Record<keyof Omit<VaultApi, keyof InitialVaultApi>
 
 const HARNESS_DEFERRED_METHODS: Record<keyof HarnessApi, true> = {
   getHarnessCounts: true,
+  getHarnessWaitsCounts: true,
   getHarnessBootstrap: true,
   listHarnessTasks: true,
   getHarnessTask: true,

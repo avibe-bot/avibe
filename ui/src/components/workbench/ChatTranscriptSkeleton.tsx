@@ -98,7 +98,7 @@ export function ChatPageSkeleton({ onBack }: { onBack: () => void }) {
     <div
       data-chat-skeleton="page"
       className={clsx(
-        'fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent',
+        'fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[calc(var(--app-vvh)-var(--macos-stale-login-session-notice-h,0px))] md:bg-transparent',
         isAndroidCompatibility() && 'android-compat-chat-skeleton',
       )}
     >
