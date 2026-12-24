@@ -171,7 +171,7 @@ def _quota_notice(turn, cut):
 
 
 def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
-            quota_notice=None):
+            quota_notice=None, person_stopped=False):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
@@ -196,12 +196,15 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
     if not silent:
-        if failed and match and quota_notice:
+        if failed and match and (quota_notice or person_stopped):
             from vibe.i18n import t
 
             error = True
-            body = t('modelHub.recovery.quota', lang, source=quota_notice['source'])
-            content = {'quota_notice': quota_notice}
+            if quota_notice:
+                body = t('modelHub.recovery.quota', lang, source=quota_notice['source'])
+                content = {'quota_notice': quota_notice}
+            else:
+                body, content = t('topicList.personStopped', lang), {}
         else:
             parsed = process_reply(text, include_quick_replies=True)
             error = failed or not parsed.text.strip()
@@ -211,7 +214,7 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
             author_id=agent, author_name=handle, message_type='error' if error else 'result',
-            text=body, content=content, native_message_id=native)
+            text=body, content=content, native_message_id=native, read_on_insert=person_stopped)
         update = update.values(last_active_at=row['created_at'], updated_at=row['created_at'])
     conn.execute(update)
     return sid, status, row
@@ -273,7 +276,11 @@ def settle(conn, turn, rows):
             if inputs.difference(json.loads(pending or '{}')):
                 silent = False
                 break
-    quota_notice = _quota_notice(turn, facts.get('ending'))
+    ending = facts.get('ending')
+    quota_notice = _quota_notice(turn, ending)
+    # A system cancel can also settle as stopped. Only the originating control identifies a person.
+    person_stopped = (turn['terminal_outcome'] == 'canceled' and turn['settled_by'] == 'stopped'
+                      and ending == {'cause': 'person_stop', 'at': turn['terminal_at'], 'turn_id': turn['id']})
     said = _said(conn, turn)
     for sid, inputs in rooms.items():
         for earlier in said:
@@ -281,7 +288,7 @@ def settle(conn, turn, rows):
             _defer(conn, _answer(conn, sid, turn['session_id'], heard, earlier.content_text))
             inputs = inputs - heard
         _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
-                             buttons=facts.get('topic_buttons'), quota_notice=quota_notice))
+                             buttons=facts.get('topic_buttons'), quota_notice=quota_notice, person_stopped=person_stopped))
 
 
 def publish(engine, change):
@@ -298,6 +305,10 @@ def publish(engine, change):
     try:
         with engine.connect() as conn:
             inbox = messages_service.get_inbox_session(conn, sid)
-        message_mirror.publish_inbox_answer(row, inbox)
+        if row.get('read_at'):
+            if inbox is not None:
+                message_mirror._publish_event('inbox.session.updated', inbox)
+        else:
+            message_mirror.publish_inbox_answer(row, inbox)
     except Exception:
         logging.getLogger(__name__).exception('Could not announce committed topic answer')

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from core import partner_topics
+from core import partner_topics, web_push_notifications
 from modules.agents.vibey.errors import error_text
 from storage import message_deliveries as store, quota_continuations, quota_notices
 from storage.background import run_update_event_transaction
@@ -91,6 +91,42 @@ async def test_private_dispatcher_passes_the_exact_cut_before_silencing_the_main
     _, answer = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
     assert answer['content']['quota_notice'] == {'source': 'Fixture7', 'waiting': False}
     assert not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('person,lang', [(True, 'zh'), (True, 'en'), (False, 'en')])
+async def test_only_person_stop_of_the_partner_turn_explains_the_interruption(talk, monkeypatch, person, lang):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from tests.test_quota_episode import _manager
+
+    engine, owner, wakes = talk
+    push = Mock()
+    monkeypatch.setattr(web_push_notifications, 'maybe_notify_inbox_message', push)
+    monkeypatch.setattr('vibe.ui_server._request_ui_language', lambda: lang)
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_main').values(
+            agent_backend='vibey', model='fixture-model'))
+    sid = create(owner, 'main')
+    send(owner, sid)
+    gate = _manager(engine)
+    gate.controller.command_handler = SimpleNamespace(handle_stop=AsyncMock(return_value=True))
+    _, tid = await _start_topic(gate, engine, 'ses_main', wakes[0])
+    assert (await gate.cancel('ses_main', person_stop=person))['ok']
+    with run_update_event_transaction(engine) as conn:
+        ended = store.terminalize_turn(conn, tid, outcome='canceled', settled_by='stopped', evidence_kind='terminal_result')
+        turn = ended['turn']
+        assert turn['terminal_outcome'] == 'canceled'
+        assert ('ending' in json.loads(turn['terminal_evidence_json'])) is person
+        assert not store.list_queued(conn, 'ses_main')
+    _, row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    expected = t('topicList.personStopped', lang) if person else error_text(None, lang)
+    assert row['text'] == expected and expected != 'topicList.personStopped'
+    assert 'quota_notice' not in row['content'] and status(owner, sid) == 'idle'
+    assert bool(row['read_at']) is person
+    if person:
+        assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 0
+    assert sum(c.args[0]['session_id'] == sid for c in push.call_args_list) == int(not person)
 
 
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):

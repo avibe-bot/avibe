@@ -2388,6 +2388,7 @@
     "compactFailed": "Offline compaction failed: {detail}"
   },
   "topicList": {
+    "personStopped": "This run was stopped. This message has no answer yet.",
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",
