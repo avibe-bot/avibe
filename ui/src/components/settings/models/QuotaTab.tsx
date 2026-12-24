@@ -50,7 +50,7 @@ import {
 } from './quotaProjection';
 
 /** The copy helpers every panel shares, bound to one `now`. */
-const useQuotaText = (now: number) => {
+export const useQuotaText = (now: number) => {
   const { t, i18n } = useTranslation();
   const duration = React.useCallback((ms: number) => {
     const d = quotaDuration(ms);

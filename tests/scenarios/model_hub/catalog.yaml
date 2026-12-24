@@ -2377,6 +2377,24 @@ scenarios:
     layer: unit
     test:
       - tests/test_model_hub_balance.py::test_a_balance_read_lifts_no_pause_and_a_served_request_clears_an_empty_wallet
+  - id: MH-BALANCE-007
+    name: A relay's detail says its balance, whole days rounded down, and what each of its providers really spent
+    status: covered
+    kind: observation
+    layer: unit
+    test: ui/src/components/settings/models/Balance.test.tsx::MH-BALANCE-007
+  - id: MH-BALANCE-008
+    name: A direct source's detail names the parts of its balance in its own currency beside its list-price use
+    status: covered
+    kind: observation
+    layer: unit
+    test: ui/src/components/settings/models/Balance.test.tsx::MH-BALANCE-008
+  - id: MH-BALANCE-009
+    name: The addresses a row of quota or balance opens land on what they name once it is known, and leave the address
+    status: covered
+    kind: observation
+    layer: unit
+    test: ui/src/components/settings/models/SettingsModelsPage.render.test.tsx::MH-BALANCE-009
   - id: MH-PRICE-001
     name: A models.dev price fills a missing cache price from input and a one-hour cache write from twice input
     status: covered

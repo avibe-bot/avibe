@@ -2410,6 +2410,57 @@
         "needs_action": "Needs attention",
         "error": "Needs attention"
       },
+      "balance": {
+        "title": "Balance",
+        "relay": "Relay",
+        "describe": "What is left on this relay, and which providers use it",
+        "thisKey": "This key",
+        "relaySources": "Providers on this relay",
+        "models": "{{model}} and others, {{count}} in all",
+        "today": "today {{amount}}",
+        "month": "30 days {{amount}}",
+        "unsupported": "This provider does not report a balance.",
+        "dailyFall": "It fell {{amount}} a day on average over the last 7 days.",
+        "monthAtList": "Used in 30 days: about {{amount}} (at list price, not a bill)",
+        "partlyUnpriced": "Some usage has no price yet.",
+        "state": {
+          "amount": "{{amount}} left.",
+          "amountDays_one": "{{amount}} left, enough for about {{count}} day.",
+          "amountDays_other": "{{amount}} left, enough for about {{count}} days.",
+          "amountUnderADay": "{{amount}} left, enough for less than a day.",
+          "stale": "The balance could not be read. These figures are from {{ago}}.",
+          "limitsOnly": "The relay reports the limits of these keys, not a balance."
+        },
+        "part": {
+          "total": "Total",
+          "toppedUp": "Topped up",
+          "granted": "Granted"
+        },
+        "limit": {
+          "5h": "5-hour limit",
+          "1d": "Daily limit",
+          "7d": "Weekly limit",
+          "30d": "Monthly limit",
+          "total": "Total limit",
+          "left": "{{pct}}% left",
+          "spent": "Used up",
+          "of": "{{used}} of {{limit}} used",
+          "unlimited": "Unlimited, {{used}} used",
+          "back": "back in {{duration}}"
+        },
+        "expiry": {
+          "label": "Expires",
+          "never": "Never",
+          "past": "Expired",
+          "soon_one": "In {{count}} day",
+          "soon_other": "In {{count}} days"
+        },
+        "asked": {
+          "at": "Read {{ago}}",
+          "missed": "Could not be read; still the figures from {{ago}}",
+          "again": "Check again"
+        }
+      },
       "quota": {
         "title": "Subscription quota",
         "header_one": "{{count}} signed-in subscription account",

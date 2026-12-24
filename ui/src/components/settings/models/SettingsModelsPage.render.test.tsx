@@ -290,6 +290,7 @@ const renderPage = (
   vi.spyOn(modelsApi, 'getUsageSummary').mockResolvedValue(usageSummary);
   vi.spyOn(modelsApi, 'getQuota').mockResolvedValue(quotaSummary);
   vi.spyOn(modelsApi, 'refreshQuota').mockResolvedValue(quotaSummary);
+  vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({ refresh_interval_seconds: 300, accounts: [], unsupported: [] });
   vi.spyOn(modelsApi, 'getHostedTools').mockResolvedValue(toolsValue);
   const page = (
     <ToastProvider>
@@ -525,6 +526,68 @@ describe('SettingsModelsPage surface branches', () => {
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/settings/models'));
     if (opens) {
       expect(await screen.findByRole('dialog', { name: retainedSource.display_name })).toBeTruthy();
+    } else {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    }
+  });
+
+  // The three addresses a row of 智能 opens.
+  it.each([
+    ['balance=bal_1', 'dialog', /^中转站$|^Relay$/],
+    ['balance=bal_gone', null, null],
+    ['tab=quota&account=src_retained', 'tab', /^Subscription quota$|^订阅额度$/],
+  ] as const)('MH-BALANCE-009: ?%s opens what it names once that is known, and leaves the address', async (query, role, name) => {
+    vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource]);
+    vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([takeoverAgent]);
+    vi.spyOn(modelsApi, 'getRuntimeStatus').mockResolvedValue(runtime);
+    vi.spyOn(modelsApi, 'listEvents').mockResolvedValue([]);
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(takeoverAgent);
+    vi.spyOn(modelsApi, 'getQuota').mockResolvedValue({
+      refresh_interval_seconds: 300,
+      sources: [{
+        source_id: 'src_retained', vendor: 'openai', display_name: 'Account', account_label: null, plan: null,
+        fetched_at: null, state: 'error', error_key: 'models.quota.error.unavailable', windows: [],
+      }],
+    });
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) { scrolled(this.getAttribute('data-quota-source')); };
+    const balance = vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({
+      refresh_interval_seconds: 300, unsupported: [],
+      accounts: [{
+        id: 'bal_1', kind: 'relay', host: 'relay.example.com', display_name: null, state: 'ok', error_key: null,
+        fetched_at: '2026-12-24T12:00:00Z', balances: [],
+        sources: [{
+          source_id: 'src_retained', display_name: 'Retained source', vendor: 'openai', state: 'ok', error_key: null,
+          fetched_at: '2026-12-24T12:00:00Z', basis: 'plan', limits: [], expires_at: null, expiry_known: false,
+          currency: 'USD', today_spend: 1, month_spend: 2,
+        }],
+      }],
+    });
+    const LocationProbe = () => {
+      const location = useLocation();
+      return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+    };
+    render(
+      <ToastProvider>
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={[`/settings/models?${query}`]}>
+            <SettingsModelsRoute />
+            <LocationProbe />
+          </MemoryRouter>
+        </I18nextProvider>
+      </ToastProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/settings/models'));
+    if (role === 'tab') {
+      expect((await screen.findByRole('tab', { name })).getAttribute('aria-selected')).toBe('true');
+      expect(scrolled).toHaveBeenCalledWith('src_retained');
+      expect(balance).not.toHaveBeenCalled();
+    } else if (role === 'dialog') {
+      const dialog = await screen.findByRole('dialog', { name });
+      // A source on the relay opens its own detail in the relay's place.
+      await userEvent.click(within(dialog).getByRole('button', { name: /Retained source/ }));
+      expect(await screen.findByRole('dialog', { name: retainedSource.display_name })).toBeTruthy();
+      expect(screen.queryByRole('dialog', { name })).toBeNull();
     } else {
       expect(screen.queryByRole('dialog')).toBeNull();
     }
