@@ -46,6 +46,7 @@ const RESTORABLE_EXACT_PATHS = new Set([
   '/settings/experimental/source-filter/log',
   '/settings/experimental/source-filter/context',
   '/settings/experimental/voicebox',
+  '/settings/experimental/topics',
 ]);
 
 const RESTORABLE_DYNAMIC_PATHS = [
