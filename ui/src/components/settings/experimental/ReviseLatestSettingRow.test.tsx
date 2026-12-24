@@ -431,4 +431,39 @@ describe('Settings › Experimental › Rewrite the last message unclear saves a
     });
     expect(toggle.getAttribute('aria-checked')).toBe('true');
   });
+
+  it('reconciles with server truth when experiments.changed arrives while a PUT is in flight', async () => {
+    const server = createServer(false);
+    let resolvePut!: (response: Response) => void;
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return new Promise<Response>((resolve) => {
+        resolvePut = resolve;
+      });
+    });
+    server.install();
+
+    await renderExperimental('en', 'owner');
+    const toggle = screen.getByRole('switch', { name: 'Rewrite the last message' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    // Start PUT ON; before its HTTP answer returns, another owner window turns it OFF
+    // and broadcasts experiments.changed.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(resolvePut).toBeTypeOf('function'));
+    server.enabled = false;
+    act(() => {
+      announceExperimentsChanged();
+    });
+
+    // Delayed PUT ON answer returns stale `true`; once the mutation settles, the hook
+    // performs a fresh GET and reconciles the switch back to server truth (`false`).
+    await act(async () => {
+      resolvePut(answer({ enabled: true }));
+    });
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
+    expect(server.getInits.length).toBeGreaterThanOrEqual(2);
+  });
 });

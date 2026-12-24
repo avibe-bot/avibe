@@ -192,6 +192,7 @@ function useExperimentalToggleSetting(
   const pendingMutations = useRef(0);
   const mutated = useRef(false);
   const eventAppliedRef = useRef(false);
+  const eventDuringMutationRef = useRef(false);
   const notifyingSelfRef = useRef(false);
   const eventReadControllerRef = useRef<AbortController | null>(null);
   const eventReadEpochRef = useRef(0);
@@ -204,6 +205,32 @@ function useExperimentalToggleSetting(
       notifyingSelfRef.current = false;
     }
   }, []);
+
+  const refreshFromEvent = useCallback(() => {
+    if (!liveRef.current || pendingMutations.current > 0) return;
+    eventReadControllerRef.current?.abort();
+    const controller = new AbortController();
+    eventReadControllerRef.current = controller;
+    const epoch = ++eventReadEpochRef.current;
+    void api.get(controller.signal).then(
+      (next) => {
+        if (
+          !liveRef.current
+          || controller.signal.aborted
+          || eventReadEpochRef.current !== epoch
+          || pendingMutations.current > 0
+        ) {
+          return;
+        }
+        const changed = enabledRef.current !== next.enabled;
+        eventAppliedRef.current = true;
+        enabledRef.current = next.enabled;
+        setEnabledState(next.enabled);
+        if (changed) setErrorKind(null);
+      },
+      () => undefined,
+    );
+  }, [api]);
 
   useEffect(() => {
     if (!owner) return;
@@ -229,29 +256,12 @@ function useExperimentalToggleSetting(
   useEffect(() => {
     if (!owner || !syncWithExperiments) return;
     const onChanged = () => {
-      if (!liveRef.current || notifyingSelfRef.current || pendingMutations.current > 0) return;
-      eventReadControllerRef.current?.abort();
-      const controller = new AbortController();
-      eventReadControllerRef.current = controller;
-      const epoch = ++eventReadEpochRef.current;
-      void api.get(controller.signal).then(
-        (next) => {
-          if (
-            !liveRef.current
-            || controller.signal.aborted
-            || eventReadEpochRef.current !== epoch
-            || pendingMutations.current > 0
-          ) {
-            return;
-          }
-          const changed = enabledRef.current !== next.enabled;
-          eventAppliedRef.current = true;
-          enabledRef.current = next.enabled;
-          setEnabledState(next.enabled);
-          if (changed) setErrorKind(null);
-        },
-        () => undefined,
-      );
+      if (!liveRef.current || notifyingSelfRef.current) return;
+      if (pendingMutations.current > 0) {
+        eventDuringMutationRef.current = true;
+        return;
+      }
+      refreshFromEvent();
     };
     window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
     return () => {
@@ -259,7 +269,7 @@ function useExperimentalToggleSetting(
       eventReadControllerRef.current = null;
       window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
     };
-  }, [api, owner, syncWithExperiments]);
+  }, [owner, refreshFromEvent, syncWithExperiments]);
 
   const setEnabled = useCallback((nextEnabled: boolean): Promise<boolean> => {
     mutated.current = true;
@@ -297,12 +307,18 @@ function useExperimentalToggleSetting(
         throw cause;
       } finally {
         pendingMutations.current -= 1;
-        if (liveRef.current && pendingMutations.current === 0) setSaving(false);
+        if (pendingMutations.current === 0) {
+          if (liveRef.current) setSaving(false);
+          if (syncWithExperiments && eventDuringMutationRef.current) {
+            eventDuringMutationRef.current = false;
+            refreshFromEvent();
+          }
+        }
       }
     });
     mutationChain.current = task.then(() => undefined, () => undefined);
     return task;
-  }, [announce, api, isUnclearFailure, syncWithExperiments]);
+  }, [announce, api, isUnclearFailure, refreshFromEvent, syncWithExperiments]);
 
   return { enabled, errorKind, saving, setEnabled };
 }
