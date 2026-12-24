@@ -310,6 +310,8 @@ describe('SidebarTopics (desktop sidebar)', () => {
     const oakGroup = section.querySelector(`[data-topic-group="${PROJ_OAK.id}"]`) as HTMLElement;
     const oakHeaderRow = oakGroup.firstElementChild as HTMLElement;
     expect(oakHeaderRow.querySelector('[data-unread-count]')).toBeNull();
+    // Folder drag icon keeps pointer events so `.project-drag-icon` grab cursor stays active.
+    expect(oakHeaderRow.querySelector('.project-drag-icon')?.getAttribute('class')).not.toContain('pointer-events-none');
     expect(oakGroup.querySelectorAll('[data-topic]').length).toBe(8);
     expect(screen.queryByText(/Should never render in sidebar/)).toBeNull();
 

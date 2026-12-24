@@ -275,6 +275,8 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       const cedarCard = document.querySelector(`[data-topic-group="${PROJ_A.id}"]`) as HTMLElement;
       const cedarHeader = within(cedarCard).getByRole('button', { expanded: true });
       expect(cedarHeader.querySelector('[data-unread-count]')).toBeNull();
+      // Folder drag icon keeps pointer events so `.project-drag-icon` grab cursor stays active.
+      expect(cedarHeader.querySelector('.project-drag-icon')?.getAttribute('class')).not.toContain('pointer-events-none');
       expect(cedarCard.querySelectorAll('[data-topic]').length).toBe(8);
       const cedarAllLink = cedarCard.querySelector('[data-topics-all]') as HTMLAnchorElement;
       expect(cedarAllLink.textContent).toContain('All 14');
