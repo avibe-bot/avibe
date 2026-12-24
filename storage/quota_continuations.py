@@ -5,25 +5,23 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
-from datetime import datetime
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text, update
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import format_harness_time
 from core.input_admission import HarnessFact, InputEnvelope, InputProvenance, InputSender, decide_admission, reserve_input
 from storage import message_deliveries as store
-from storage.models import agent_events, session_turns
-from storage.state_switches import quota_auto_continue_enabled
+from storage.models import agent_events, message_deliveries
 
 KIND = "quota_continuation"
 Row = dict[str, Any]
 
 
 def pending(conn: Connection, session_id: str) -> Row | None:
-    if not quota_auto_continue_enabled(conn):
-        return None
     row = store.get_delivery_by_dedupe(conn, f"quota:{session_id}")
     return row if row and row["session_id"] == session_id and row["state"] in ("queued", "claimed") else None
 
@@ -44,6 +42,7 @@ def record_closed(conn: Connection, row: Row, run_ids: list[str], reason: str) -
 
 def cancel_queued(
     engine: Engine, session_id: str, delivery_id: str | None = None, *, stopped_by: str | None = None,
+    matches: Callable[[Row], bool] | None = None,
 ) -> bool:
     from storage.agent_session_rows import reserve_write_lock
 
@@ -51,6 +50,8 @@ def cancel_queued(
     with engine.connect() as conn:
         observed = pending(conn, session_id)
     if not observed or observed["state"] != "queued" or (delivery_id is not None and observed["id"] != delivery_id):
+        return False
+    if matches and not matches(observed):
         return False
     from storage.background import run_update_event_transaction
     from storage.db import SQLITE_WRITE_RETRY_DELAYS, _is_sqlite_busy
@@ -64,12 +65,17 @@ def cancel_queued(
                 writing = True
                 reserve_write_lock(conn)
                 row = pending(conn, session_id)
-                if not row or row["state"] != "queued" or row["id"] != observed["id"]:
+                # A later quota cut can reuse this very Delivery. Recheck its
+                # newest source while holding the same writer as retirement.
+                if (not row or row["state"] != "queued" or row["id"] != observed["id"]
+                        or (matches and not matches(row))):
                     writing = False
                     return False
                 retired = store.retire_not_written(
                     conn, session_id, row["id"], reason="quota_continuation_stopped", stopped_by=stopped_by,
                 )
+                if matches and not retired:
+                    raise RuntimeError("pinned quota wait retirement lost")
                 writing = False
             break
         except Exception as exc:
@@ -86,7 +92,7 @@ def cancel_queued(
 def canceled(engine: Engine, session_id: str, delivery_id: str) -> bool:
     """An exact repeat is harmless, but not a cancellation of a successor."""
     with engine.connect() as conn:
-        if not quota_auto_continue_enabled(conn) or pending(conn, session_id):
+        if pending(conn, session_id):
             return False
         row = store.get_delivery(conn, delivery_id)
         if not row or row["session_id"] != session_id or row["state"] != "retired" or not cuts(row):
@@ -95,20 +101,18 @@ def canceled(engine: Engine, session_id: str, delivery_id: str) -> bool:
         return last.get("kind") == "retire" and last.get("reason") == "quota_continuation_stopped"
 
 
-def wake(controller: Any, engine: Engine) -> None:
+def wake(controller: Any) -> None:
     from core.runtime_work import RuntimeWorkLane
 
-    if not quota_auto_continue_enabled(engine):
-        return
     supervisor = getattr(controller, "runtime_work_supervisor", None)
     if supervisor is not None:
         supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
 
-def try_wake(controller: Any, engine: Engine, *, turn_id: str | None = None) -> None:
+def try_wake(controller: Any, *, turn_id: str | None = None) -> None:
     """A missed hint is covered by the regular delivery scan."""
     try:
-        wake(controller, engine)
+        wake(controller)
     except Exception:
         logging.getLogger(__name__).warning("Quota wake failed for Turn=%s", turn_id or "-")
 
@@ -133,6 +137,11 @@ async def selected_route(controller: Any, session_id: str) -> tuple[str, str] | 
 def cuts(row: Row) -> list[Row]:
     return [event for event in store._history(row.get("delivery_history_json"))["events"]
             if isinstance(event, dict) and event.get("kind") == KIND]
+
+
+def latest_cut_turn_id(row: Row) -> str | None:
+    history = cuts(row)
+    return history[-1]["cut_turn_id"] if history else None
 
 
 def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
@@ -214,12 +223,25 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
             provenance=InputProvenance("harness", platform=first["platform"], origin="harness", trigger=KIND),
             metadata=preserved, requested_intent="queue",
         )
-        # The ordinary queue stamps to seconds. Sort after retained inputs in
-        # the same second, without changing the ordering of existing rows.
+        # Keep unfinished work ahead of queued automation, even if a P1 passed
+        # an older queue. .000000Z sorts before the ordinary whole-second Z.
+        c = message_deliveries.c
+        oldest = conn.scalar(select(func.min(c.submitted_at)).where(c.session_id == sid, c.state == "queued"))
+        submitted = accepted[0]["submitted_at"]
+        place = min(submitted, oldest or submitted)[:19] + ".000000Z"
+        if oldest and place >= oldest:
+            # A subsecond queue can have an exact .000000Z tie; ~quota_ loses
+            # the id tie-break. Move once, not another second on every trial.
+            place = (store._utc_instant(place) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
         owner = reserve_input(conn, envelope, decide_admission(envelope), delivery_id="~quota_" + store.new_delivery_id(),
                               dedupe_key=f"quota:{sid}", history=event)
+        if conn.execute(update(message_deliveries).where(c.id == owner["id"]).values(submitted_at=place)).rowcount != 1:
+            raise RuntimeError("lost quota reservation")
+        owner["submitted_at"] = place
     quota_callers.transfer(conn, owner, runs, cut)
     store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
+    store.record_quota_distance(conn, route, cut, trial=store.is_outage_trial(accepted[0], turn["id"]),
+                                person=any(p["author"] == "user" for p in payloads))
     return owner["id"]
 
 
@@ -271,15 +293,14 @@ def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) ->
         return None
     # A definitive no-write (including a lost trial before its native fence)
     # never took the Session forward. Any other intervening ending did.
-    c = session_turns.c
-    later = select(c.id).where(
-        c.session_id == owner["session_id"], c.created_at >= turn["created_at"], c.id != turn["id"],
-        c.terminal_outcome.is_distinct_from("not_written"),
-    )
-    if for_notice:
-        # An in-flight Turn (including the claimed trial) isn't a later ending.
-        later = later.where(c.state == "terminal")
-    return None if conn.scalar(later.limit(1)) else (turn, cut)
+    # Seek this Session, then compare insertion order. The Turn shape constraint
+    # equates a non-null outcome with a terminal state; a claim also counts live work.
+    later = conn.scalar(text("""SELECT 1 FROM session_turns AS cut
+        CROSS JOIN session_turns AS later INDEXED BY ix_session_turns_session_outcome
+        WHERE cut.id=:tid AND later.rowid > cut.rowid AND later.session_id=:sid
+        AND later.terminal_outcome IS NOT 'not_written' AND (:claim OR later.terminal_outcome IS NOT NULL) LIMIT 1
+    """), {"tid": turn["id"], "sid": owner["session_id"], "claim": not for_notice})
+    return None if later else (turn, cut)
 
 
 def current_cut(conn: Connection, owner: Row) -> Row | None:
