@@ -26,6 +26,7 @@ from core.agent_core.ai.claude_thinking import (
 from core.agent_core.ai.hosted import anthropic_hosted_block, citation, reported_counts
 from core.agent_core.ai.image_limits import LoadedImage
 from core.agent_core.ai._common import (
+    FIRST_BYTE_CUT,
     PIN_MODEL_HEADER,
     ServedHopResolver,
     WireRequest,
@@ -971,7 +972,6 @@ class AnthropicAdapter(ProviderAdapter):
                         repair=observation.ordinary_retry or bool(prepared.hosted_render_omitted),
                         ordinary=plain_replay,
                         create_only=replacement,
-                        retain_full=request.on_upload is not None,
                     )
                     if replacement and attempt.mode == "create":
                         attempt.record["reason"] = "recovery_create"
@@ -985,11 +985,6 @@ class AnthropicAdapter(ProviderAdapter):
                 def remember_body(body: bytes) -> None:
                     nonlocal encoded_body
                     encoded_body = body
-
-                async def uploaded(body: bytes, source: str | None) -> None:
-                    if attempt and attempt.full_body:
-                        body, attempt.full_body = attempt.full_body, None
-                    await request.on_upload(body, source)
 
                 def binding(reason: str) -> None:
                     nonlocal parent_state
@@ -1014,7 +1009,8 @@ class AnthropicAdapter(ProviderAdapter):
 
                 speculative = bool(attempt and attempt.mode != "full")
                 explicit_thread_refusal = False
-                recovering_thread = unsupported_replay and not continuations
+                silence_replay = plain_replay == FIRST_BYTE_CUT.reason and not continuations
+                recovering_thread = silence_replay or (unsupported_replay and not continuations)
                 if recovering_thread and self._gateway:
                     # The failed attempt was pinned to this exact Source. Keep
                     # its authorization, but not the thread beta or declarations.
@@ -1053,9 +1049,8 @@ class AnthropicAdapter(ProviderAdapter):
                     successful_wires=request.successful_wires,
                     stream_requests=request.stream_requests,
                     on_encoded=remember_body,
-                    on_upload=uploaded if request.on_upload and not continuations else None,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
-                    bound_pin_handback=speculative,
+                    bound_pin_handback=speculative or silence_replay,
                     on_send=record_send if attempt else None,
                     on_http_error=record_http_error if attempt else None,
                     refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) and not recovering_thread else None,
@@ -1068,6 +1063,16 @@ class AnthropicAdapter(ProviderAdapter):
                 stop_reason = refusal_detail = None
                 try:
                     async for event in driver:
+                        if event is FIRST_BYTE_CUT:
+                            binding(event.reason)
+                            if cancel.cancelled:
+                                yield assembler.aborted(cancel.reason)
+                                return
+                            if speculative and not replacement and not (visible or message_started or assembler.streamed):
+                                failed = plain_replay = event.reason
+                                break
+                            yield ProviderError("stalled", event.reason, False, silence_exhausted=True)
+                            return
                         if isinstance(event, PinUnavailable):
                             binding("pin_unavailable")
                             if recovering_thread:
@@ -1107,7 +1112,7 @@ class AnthropicAdapter(ProviderAdapter):
                                     malformed_tool_calls=(),
                                     partial=replace(event.partial, error_message=diagnostic) if event.partial else None,
                                     pending_input_retry=(
-                                        http_error_status in (400, 404)
+                                        not silence_replay and http_error_status in (400, 404)
                                         and event.kind == "invalid_request"
                                         and not (visible or assembler.streamed or event.silence_exhausted)
                                     ),
