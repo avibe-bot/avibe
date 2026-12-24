@@ -29,13 +29,8 @@ export function useBalance(active: boolean): BalanceRead {
   const [read, setRead] = React.useState<RegionRead<BalanceSummary>>(loadingRegion);
   const [refreshing, setRefreshing] = React.useState(false);
   const rereads = React.useRef(0);
-  const alive = React.useRef(true);
-  React.useEffect(() => {
-    alive.current = true;
-    return () => { alive.current = false; };
-  }, []);
   const [authority] = React.useState(() => createLatestAsyncAuthority<RegionRead<BalanceSummary>>((incoming) => {
-    if (alive.current) setRead((previous) => settleRegionRead(previous, incoming));
+    setRead((previous) => settleRegionRead(previous, incoming));
   }));
   const load = React.useCallback(async (force: boolean) => {
     setRead(beginRegionRead);
@@ -67,7 +62,7 @@ export function useBalance(active: boolean): BalanceRead {
     try {
       await load(true);
     } finally {
-      if (alive.current) setRefreshing(false);
+      setRefreshing(false);
     }
   }, [load]);
 

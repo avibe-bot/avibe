@@ -21,10 +21,11 @@ import {
   sourceBalance,
 } from './balanceProjection';
 import { atLeast, formatNameList } from './format';
-import { useQuotaText } from './QuotaTab';
 import type { BalanceAccount, BalanceLimit, BalanceSource, BalanceSummary, Source, UsageReport } from './types';
 import { TimeHint } from './TimeHint';
 import type { BalanceRead } from './useBalance';
+import { useMonthCost } from './useMonthCost';
+import { useQuotaText } from './useQuotaText';
 import { VendorGlyph } from './vendorGlyph';
 
 const GROUP = 'divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
@@ -224,22 +225,6 @@ export const RelayBalance: React.FC<{
   );
 };
 
-/** What 30 days of this source's use cost at list price; null while unknown. */
-export const useMonthCost = (sourceId: string, read: () => Promise<UsageReport>) => {
-  const [cost, setCost] = React.useState<{ usd: number; lowerBound: boolean; excluded: boolean } | null>(null);
-  React.useEffect(() => {
-    let current = true;
-    setCost(null);
-    read().then((report) => {
-      const row = report.sources.find((source) => source.source_id === sourceId);
-      if (!current || (row !== undefined && typeof row.api_cost_usd !== 'number')) return;
-      setCost({ usd: row?.api_cost_usd ?? 0, lowerBound: row?.api_cost_lower_bound === true, excluded: (row?.excluded_tokens ?? 0) > 0 });
-    }).catch(() => undefined);
-    return () => { current = false; };
-  }, [read, sourceId]);
-  return cost;
-};
-
 export const SourceBalance: React.FC<{
   sourceId: string;
   balance: BalanceRead;
@@ -272,7 +257,7 @@ const SourceBalanceBlock: React.FC<{
         : <>
             <p className={cn('font-medium', account.state === 'ok' && account.balances.some(balanceIsLow) ? 'text-destructive-ink' : 'text-foreground')}>
               {state(account)}
-              {only?.daily_fall != null && account.state === 'ok' && <span className="font-normal text-muted">{' '}{t('settings.models.balance.dailyFall', { amount: money(only.daily_fall, only.currency) })}</span>}
+              {only?.daily_fall != null && account.state === 'ok' && <span className="ml-1 font-normal text-muted">{t('settings.models.balance.dailyFall', { amount: money(only.daily_fall, only.currency) })}</span>}
             </p>
             {/* A lone total is already in the sentence, unless that says it could not be read. */}
             {(only === null || only.topped_up !== null || only.granted !== null || account.state !== 'ok') && account.balances.map((item) => (
@@ -291,7 +276,7 @@ const SourceBalanceBlock: React.FC<{
         <button type="button" disabled={!onOpenUsage} onClick={onOpenUsage} className="flex min-w-0 items-center gap-1 self-start text-left text-xs text-muted enabled:hover:text-foreground">
           <span>
             {t('settings.models.balance.monthAtList', { amount: atLeast(money(cost.usd, 'USD'), cost.lowerBound) })}
-            {cost.excluded && <>{' '}{t('settings.models.balance.partlyUnpriced')}</>}
+            {cost.excluded && <span className="ml-1">{t('settings.models.balance.partlyUnpriced')}</span>}
           </span>
           <ChevronRight aria-hidden className="size-3.5 shrink-0" />
         </button>

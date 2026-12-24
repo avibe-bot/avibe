@@ -1293,31 +1293,28 @@ export const SettingsModelsPage: React.FC<{
     && sources.some((source) => source.id === selectedSourceId && source.kind === 'api_key' && source.protocol !== 'search');
   const balance = useBalance(requestedBalanceId !== null || balanceAccountId !== null || selectedIsKey);
   const balanceAccount = balance.summary?.accounts.find((account) => account.id === balanceAccountId) ?? null;
+  const requestedBalanceKnown = requestedBalanceId !== null
+    && (balance.summary?.accounts.some((account) => account.id === requestedBalanceId) ?? false);
+  const requestedBalanceSettled = requestedBalanceKnown || balance.failed
+    || (requestedBalanceId !== null && balance.summary !== null && !balance.summary.pending?.includes(requestedBalanceId));
+  if (requestedBalanceKnown && balanceAccountId !== requestedBalanceId) setBalanceAccountId(requestedBalanceId);
   React.useEffect(() => {
-    if (requestedBalanceId === null) return;
-    const settled = balance.failed || (balance.summary !== null && !balance.summary.pending?.includes(requestedBalanceId));
-    const known = balance.summary?.accounts.some((account) => account.id === requestedBalanceId) ?? false;
-    if (!known && !settled) return;
-    if (known) setBalanceAccountId(requestedBalanceId);
+    if (requestedBalanceId === null || !requestedBalanceSettled) return;
     const next = new URLSearchParams(searchParams);
     next.delete(MODEL_HUB_BALANCE_PARAM);
     setSearchParams(next, { replace: true, state: location.state });
-  }, [balance.failed, balance.summary, location.state, requestedBalanceId, searchParams, setSearchParams]);
+  }, [location.state, requestedBalanceId, requestedBalanceSettled, searchParams, setSearchParams]);
   const openBalanceSource = React.useCallback((sourceId: string) => {
     setBalanceAccountId(null);
     selectSource({ sourceId, returnFocus: () => null });
-  }, [selectSource]);
+  }, [selectSource, setBalanceAccountId]);
   // `?tab=quota&account=<source id>` is a quota row's way in: that tab, at that account.
   const requestedTab = windowed ? null : searchParams.get(MODEL_HUB_TAB_PARAM);
   const requestedAccountId = searchParams.get(MODEL_HUB_ACCOUNT_PARAM);
   const quotaKnown = quotaRead.kind === 'ready' || quotaRead.kind === 'unread' || (quotaRead.kind === 'degraded' && quotaRead.cause === 'read_failed');
+  if (requestedTab === 'quota' && runtimeConfigurationVisible && tab !== 'quota') setTab('quota');
   React.useEffect(() => {
-    if (requestedTab !== 'quota' || !runtimeConfigurationVisible) return undefined;
-    if (tab !== 'quota') {
-      setTab('quota');
-      return undefined;
-    }
-    if (!quotaKnown) return undefined;
+    if (requestedTab !== 'quota' || tab !== 'quota' || !quotaKnown) return;
     if (requestedAccountId !== null) {
       [...document.querySelectorAll<HTMLElement>('[data-quota-source]')]
         .find((card) => card.dataset.quotaSource === requestedAccountId)?.scrollIntoView({ block: 'center' });
@@ -1326,8 +1323,7 @@ export const SettingsModelsPage: React.FC<{
     next.delete(MODEL_HUB_TAB_PARAM);
     next.delete(MODEL_HUB_ACCOUNT_PARAM);
     setSearchParams(next, { replace: true, state: location.state });
-    return undefined;
-  }, [location.state, quotaKnown, requestedAccountId, requestedTab, runtimeConfigurationVisible, searchParams, setSearchParams, tab]);
+  }, [location.state, quotaKnown, requestedAccountId, requestedTab, searchParams, setSearchParams, tab]);
   /**
    * A committed delete leaves the detail dialog with no entity to render, so the
    * page closes it and returns the user to the list. It goes through

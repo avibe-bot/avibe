@@ -91,7 +91,7 @@ const both = (name: string, title: string, height: number, render: FrameSpec['re
   { name: `${name}-phone`, title: `余额 · ${title} · 手机`, width: 390, height, status: 'shipped', fixtures: { api: baseApi }, render },
 ];
 
-export default frames([
+const designFrames = frames([
   ...both('relay', '中转站', 560, relay(wallet)),
   ...both('relay-limits', '密钥有限额', 640, relay(limits)),
   ...both('relay-stale', '没查到', 640, relay(stale)),
@@ -99,3 +99,5 @@ export default frames([
   detail('detail', 1280, 860),
   detail('detail-phone', 390, 844),
 ]);
+
+export default designFrames;
