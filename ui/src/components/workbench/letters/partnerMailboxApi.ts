@@ -18,6 +18,8 @@ export const RESERVED_MAILBOX_NAMES: ReadonlySet<string> = new Set([
 
 export type MailboxNameInvalidRule = 'chars' | 'length' | 'hyphen';
 
+export type MailboxUnavailableReason = 'not_paired' | 'pair_again' | 'not_offered' | 'later';
+
 export interface PartnerMailboxName {
   name: string;
   note: string;
@@ -25,10 +27,10 @@ export interface PartnerMailboxName {
   since: string;
   closed_at: string | null;
   back_until: string | null;
+  /** Whether this name comes back when a closed mailbox is reopened without a name. */
+  returns: boolean;
   /** Optional: number of friends who have written to this address. Omitted when unknown. */
   used?: number;
-  /** Optional: incoming letters currently in transit to this address. Omitted when unknown. */
-  waiting?: number;
 }
 
 export interface PartnerMailboxBot {
@@ -42,6 +44,10 @@ export interface PartnerMailboxBot {
 }
 
 export interface PartnerMailboxesSnapshot {
+  /** False when the server answers `{available: false, reason, avibe: null, bots: []}`. */
+  available: boolean;
+  /** Reason mailboxes cannot be served when `available` is false; omitted if unknown. */
+  reason?: MailboxUnavailableReason;
   avibe: string | null;
   /** True while the first mailbox is open here but not yet known at avibe.bot (offline). */
   registering?: boolean;
@@ -55,6 +61,7 @@ export type MailboxRefusal =
   | { error: 'name_invalid'; rule: MailboxNameInvalidRule }
   | { error: 'last_name' }
   | { error: 'writes_from' }
+  | { error: 'changed' }
   | { error: 'not_paired' }
   | { error: 'not_offered' }
   | { error: 'pair_again' }
@@ -102,7 +109,6 @@ export function parsePartnerMailboxName(raw: unknown): PartnerMailboxName | null
   const name = raw.name.trim();
   if (!name) return null;
   const used = optionalNonNegativeInt(raw.used);
-  const waiting = optionalNonNegativeInt(raw.waiting);
   return {
     name,
     note: typeof raw.note === 'string' ? raw.note : '',
@@ -110,8 +116,8 @@ export function parsePartnerMailboxName(raw: unknown): PartnerMailboxName | null
     since: typeof raw.since === 'string' ? raw.since : '',
     closed_at: typeof raw.closed_at === 'string' && raw.closed_at ? raw.closed_at : null,
     back_until: typeof raw.back_until === 'string' && raw.back_until ? raw.back_until : null,
+    returns: raw.returns === true,
     ...(used !== undefined ? { used } : {}),
-    ...(waiting !== undefined ? { waiting } : {}),
   };
 }
 
@@ -135,10 +141,24 @@ export function parsePartnerMailboxBot(raw: unknown): PartnerMailboxBot | null {
   };
 }
 
+function parseUnavailableReason(value: unknown): MailboxUnavailableReason | undefined {
+  if (
+    value === 'not_paired'
+    || value === 'pair_again'
+    || value === 'not_offered'
+    || value === 'later'
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
 export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSnapshot {
   if (!isRecord(raw)) {
-    return { avibe: null, bots: [] };
+    return { available: true, avibe: null, bots: [] };
   }
+  const available = raw.available !== false;
+  const reason = available ? undefined : parseUnavailableReason(raw.reason);
   const avibe = typeof raw.avibe === 'string' && raw.avibe.trim() ? raw.avibe.trim() : null;
   const rawBots = Array.isArray(raw.bots) ? raw.bots : [];
   const bots: PartnerMailboxBot[] = [];
@@ -147,6 +167,8 @@ export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSna
     if (parsed) bots.push(parsed);
   }
   return {
+    available,
+    ...(reason !== undefined ? { reason } : {}),
     avibe,
     ...(raw.registering === true ? { registering: true } : {}),
     bots,
@@ -179,6 +201,8 @@ export function parseMailboxRefusal(status: number, body: unknown): MailboxRefus
       return { error: 'last_name' };
     case 'writes_from':
       return { error: 'writes_from' };
+    case 'changed':
+      return { error: 'changed' };
     case 'not_paired':
       return { error: 'not_paired' };
     case 'not_offered':
@@ -230,6 +254,13 @@ export function createPartnerMailboxClient(): PartnerMailboxClient {
       if (!res.ok) {
         throw new PartnerMailboxApiError(res.status, parseMailboxRefusal(res.status, body));
       }
+      if (!isRecord(body)) {
+        throw new PartnerMailboxApiError(
+          res.status,
+          { error: 'later' },
+          'Invalid response from /api/mail/mailboxes',
+        );
+      }
       return parsePartnerMailboxesSnapshot(body);
     },
 
@@ -252,7 +283,7 @@ export function createPartnerMailboxClient(): PartnerMailboxClient {
     addName: ({ bot, name, note }) =>
       postMailboxJson(
         '/api/mail/mailboxes/add',
-        note !== undefined && note.length > 0 ? { bot, name, note } : { bot, name },
+        note !== undefined ? { bot, name, note } : { bot, name },
       ),
 
     changeName: ({ bot, name, note, writes_from }) => {
@@ -355,26 +386,47 @@ export function recoverableMailboxNames(
   });
 }
 
+/** True when a closed mailbox has at least one name that comes back on `open {bot}` without a name. */
+export function canReopenWithoutName(entry: PartnerMailboxBot | null): boolean {
+  if (!entry || entry.open) return false;
+  return entry.names.some((item) => item.returns === true);
+}
+
 /** The address this Bot writes from (active `writes_from`, falling back to first active name). */
 export function primaryMailboxName(entry: PartnerMailboxBot | null): PartnerMailboxName | null {
   const active = activeMailboxNames(entry);
   return active.find((item) => item.writes_from) ?? active[0] ?? null;
 }
 
-/** Formats an ISO 8601 UTC timestamp into a short month/day date for `name_kept`. */
+/** Formats an ISO 8601 UTC timestamp into a short local month/day date for `name_kept`. */
 export function formatMailboxHeldUntil(iso: string, language: string): string {
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return iso;
   if (language.toLowerCase().startsWith('zh')) {
-    return `${parsed.getUTCMonth() + 1} 月 ${parsed.getUTCDate()} 日`;
+    return `${parsed.getMonth() + 1} 月 ${parsed.getDate()} 日`;
   }
   return new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
-    timeZone: 'UTC',
   }).format(parsed);
 }
 
 export function formatFullAddress(name: string, avibe: string | null): string {
   return `${name}@${avibe || '…'}`;
+}
+
+/** Selects the text content of `element` so the user can copy manually when clipboard fails. */
+export function selectElementText(element: HTMLElement | null): boolean {
+  if (!element || typeof document === 'undefined' || typeof window === 'undefined') return false;
+  const selection = window.getSelection();
+  if (!selection) return false;
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return true;
+  } catch {
+    return false;
+  }
 }

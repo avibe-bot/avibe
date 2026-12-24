@@ -63,7 +63,7 @@ export type SessionInfo =
       revise_latest?: boolean;
       /** True when the instance owner enabled the experimental topic-list switch. */
       topic_list?: boolean;
-      /** True when this reader is the owner, the Avibe is paired, and letters are released. */
+      /** True when this reader is the owner and letters are released, paired or not. */
       letters?: boolean;
     };
 

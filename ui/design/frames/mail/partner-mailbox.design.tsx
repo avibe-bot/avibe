@@ -1,9 +1,8 @@
 // Shipped frames for PartnerMailbox (`ui/src/components/workbench/letters/PartnerMailbox.tsx`),
-// covering every scene of `spec-mailbox.md` on phone and desktop in both themes.
+// covering every owner-visible scene of `spec-mailbox.md` on phone (including 320px) and desktop in both themes.
 import { PartnerMailbox } from '@/components/workbench/letters/PartnerMailbox';
-import { MAILBOX_SCENE_FIXTURES } from '@/components/workbench/letters/partnerMailboxFixtures';
+import { MAILBOX_SCENE_FIXTURES } from '@/lib/__fixtures__/partnerMailboxServer';
 import type { Bot } from '@/lib/bots';
-import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { frames, type FrameSpec } from '../../frame';
 import { type WorkbenchFixtures } from '../../shell/fixtures';
@@ -72,7 +71,7 @@ function mailFixtures(
 const specs: FrameSpec[] = [
   {
     name: 'empty',
-    title: '邮箱：还没有邮箱（所有者）',
+    title: '邮箱：还没有邮箱',
     width: 390,
     height: 260,
     status: 'shipped',
@@ -80,15 +79,12 @@ const specs: FrameSpec[] = [
     render: () => cardWrap('main'),
   },
   {
-    name: 'empty-viewer',
-    title: '邮箱：还没有邮箱（查看者）',
+    name: 'load-failed',
+    title: '邮箱：没读到状态（重试）',
     width: 390,
-    height: 240,
+    height: 220,
     status: 'shipped',
-    fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.empty, {
-      instanceRole: 'viewer',
-      capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
-    }),
+    fixtures: mailFixtures({ available: false, reason: 'later', avibe: null, bots: [] }),
     render: () => cardWrap('main'),
   },
   {
@@ -139,12 +135,41 @@ const specs: FrameSpec[] = [
     render: () => cardWrap('main'),
   },
   {
+    name: 'pair-again',
+    title: '开通：需要重新配对',
+    width: 390,
+    height: 720,
+    status: 'shipped',
+    fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.pairAgain),
+    click: ['role=button[name="{t:letters.mailbox.empty.openAction}"]'],
+    wait: 150,
+    render: () => cardWrap('main'),
+  },
+  {
     name: 'card',
     title: '名片：开通之后（多名字、已删可恢复）',
     width: 390,
     height: 440,
     status: 'shipped',
     fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.multiNames),
+    render: () => cardWrap('product'),
+  },
+  {
+    name: 'registering',
+    title: '名片：正在登记',
+    width: 390,
+    height: 320,
+    status: 'shipped',
+    fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.registering),
+    render: () => cardWrap('main'),
+  },
+  {
+    name: 'long-address-320',
+    title: '名片：长地址（320px 宽）',
+    width: 320,
+    height: 540,
+    status: 'shipped',
+    fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.longAddress),
     render: () => cardWrap('product'),
   },
   {
@@ -172,6 +197,20 @@ const specs: FrameSpec[] = [
     render: () => cardWrap('product'),
   },
   {
+    name: 'add-name-error',
+    title: '加一个名字：表单报错',
+    width: 390,
+    height: 660,
+    status: 'shipped',
+    fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.multiNames),
+    click: [
+      'role=button[name="{t:letters.mailbox.card.addName}"]',
+      { fill: 'input >> nth=0', text: 'helper' },
+    ],
+    wait: 150,
+    render: () => cardWrap('product'),
+  },
+  {
     name: 'name-detail',
     title: '一个名字：换掉或删掉',
     width: 390,
@@ -182,6 +221,17 @@ const specs: FrameSpec[] = [
       'text=hiring@studio',
       'role=button[name="{t:letters.mailbox.nameDetail.deleteAction}"]',
     ],
+    wait: 150,
+    render: () => cardWrap('product'),
+  },
+  {
+    name: 'close-non-last',
+    title: '关掉邮箱：还有别的邮箱',
+    width: 390,
+    height: 540,
+    status: 'shipped',
+    fixtures: mailFixtures(MAILBOX_SCENE_FIXTURES.multiNames),
+    click: ['role=button[name="{t:letters.mailbox.card.closeMailbox}"]'],
     wait: 150,
     render: () => cardWrap('product'),
   },

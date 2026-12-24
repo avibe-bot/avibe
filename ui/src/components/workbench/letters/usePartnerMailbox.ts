@@ -1,12 +1,15 @@
-// Data hook for a partner's mailbox on its card.
-// Strictly gated on `/api/session`'s `letters: true` flag: when absent or false,
-// makes zero requests and opens zero event subscriptions.
-// Re-reads `GET /api/mail/mailboxes` on `mail.mailboxes.updated` and on stream
-// reconnect (`onConnected`), guarding against stale out-of-order responses.
+// Data hook for a partner's mailbox on its card (owner-only).
+// Strictly gated on `/api/session`'s `letters: true` flag and owner role: when
+// absent or false, makes zero requests and opens zero event subscriptions.
+// Re-reads `GET /api/mail/mailboxes` on `mail.mailboxes.updated`, on stream
+// reconnect (`onConnected`), and on return from an overlay route (`useRouteSurfaceActive`),
+// guarding against stale out-of-order responses and transient `reason: "later"` blips.
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { ApiContext } from '@/context/apiContextInstance';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
+import { useLatestRef } from '@/lib/useLatestRef';
 
 import {
   defaultPartnerMailboxClient,
@@ -23,17 +26,15 @@ export type MailboxActionResult =
   | { ok: false; refusal: MailboxRefusal };
 
 export interface PartnerMailboxState {
-  /** True only when `/api/session` reported `letters: true` and server has not returned 403. */
+  /** True only when `/api/session` reported `letters: true` for the owner and GET has not returned 403. */
   enabled: boolean;
-  /** True when the current reader is the instance owner (can open, edit, close). */
-  canManage: boolean;
   /** Full snapshot from `GET /api/mail/mailboxes`, or null before the first response. */
   snapshot: PartnerMailboxesSnapshot | null;
   /** This partner's mailbox entry, or null when it has never had one. */
   entry: PartnerMailboxBot | null;
   /** True while the first `GET /api/mail/mailboxes` has not yet answered. */
   loading: boolean;
-  /** True when the initial read failed and no snapshot is available yet. */
+  /** True when the initial read failed (or answered `reason: "later"`) and no snapshot is available yet. */
   loadError: boolean;
   /** True while no partner on this Avibe currently has an open mailbox. */
   isFirstMailbox: boolean;
@@ -45,11 +46,17 @@ export interface PartnerMailboxState {
   suggestName: (signal?: AbortSignal) => Promise<string | null>;
   openMailbox: (name: string) => Promise<MailboxActionResult>;
   reopenMailbox: () => Promise<MailboxActionResult>;
-  addName: (name: string, note?: string) => Promise<MailboxActionResult>;
+  addName: (name: string, note: string) => Promise<MailboxActionResult>;
   restoreName: (name: string) => Promise<MailboxActionResult>;
   changeName: (input: { name: string; note?: string; writes_from?: boolean }) => Promise<MailboxActionResult>;
   closeName: (name: string) => Promise<MailboxActionResult>;
   closeMailbox: () => Promise<MailboxActionResult>;
+}
+
+interface ReadTicket {
+  controller: AbortController;
+  gen: number;
+  lifecycle: number;
 }
 
 function isPageHidden(): boolean {
@@ -60,7 +67,7 @@ function mergeBotEntry(
   prev: PartnerMailboxesSnapshot | null,
   entry: PartnerMailboxBot,
 ): PartnerMailboxesSnapshot {
-  const base: PartnerMailboxesSnapshot = prev ?? { avibe: null, bots: [] };
+  const base: PartnerMailboxesSnapshot = prev ?? { available: true, avibe: null, bots: [] };
   const idx = base.bots.findIndex((item) => item.bot === entry.bot);
   const nextBots = idx === -1
     ? [...base.bots, entry]
@@ -74,23 +81,34 @@ function shouldRefetchAfterRefusal(refusal: MailboxRefusal): boolean {
     || refusal.error === 'name_kept'
     || refusal.error === 'last_name'
     || refusal.error === 'writes_from'
+    || refusal.error === 'changed'
     || refusal.error === 'not_paired'
     || refusal.error === 'pair_again'
     || refusal.error === 'not_offered'
+    || refusal.error === 'forbidden'
+    || refusal.error === 'unknown'
   );
+}
+
+/** True when `GET /api/mail/mailboxes` reports a transient backend refusal rather than an actionable pairing state. */
+function isTransientUnavailable(next: PartnerMailboxesSnapshot): boolean {
+  return !next.available && (next.reason === 'later' || next.reason === undefined);
 }
 
 export function usePartnerMailbox(bot: string): PartnerMailboxState {
   const api = useContext(ApiContext);
   const { letters, capabilities } = useInstanceAuthorization();
-  const lettersEnabled = letters === true;
-  const canManage = capabilities.is_instance_owner === true;
+  const routeSurfaceActive = useRouteSurfaceActive();
+  const lettersEnabled = letters === true && capabilities.is_instance_owner === true;
 
   const [rawSnapshot, setRawSnapshot] = useState<PartnerMailboxesSnapshot | null>(null);
   const [rawLoadError, setRawLoadError] = useState(false);
   const [rawForbidden, setRawForbidden] = useState(false);
 
   const snapshotRef = useRef<PartnerMailboxesSnapshot | null>(null);
+  const lettersEnabledRef = useLatestRef(lettersEnabled);
+  const routeSurfaceActiveRef = useLatestRef(routeSurfaceActive);
+  const lifecycleRef = useRef(0);
   const generationRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   const deferredRefreshRef = useRef(false);
@@ -114,84 +132,101 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
     snapshotRef.current = snapshot;
   }, [snapshot]);
 
-  const startListRequest = useCallback((): Promise<void> => {
-    if (!lettersEnabled) return Promise.resolve();
-    if (isPageHidden()) {
+  const isTicketCurrent = useCallback(
+    (ticket: ReadTicket): boolean =>
+      mountedRef.current
+      && lettersEnabledRef.current
+      && ticket.lifecycle === lifecycleRef.current
+      && ticket.gen === generationRef.current,
+    [lettersEnabledRef],
+  );
+
+  const prepareRead = useCallback((): ReadTicket | null => {
+    if (!lettersEnabledRef.current) return null;
+    if (isPageHidden() || !routeSurfaceActiveRef.current) {
       deferredRefreshRef.current = true;
-      return Promise.resolve();
+      return null;
     }
     deferredRefreshRef.current = false;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    const gen = ++generationRef.current;
+    return {
+      controller,
+      gen: ++generationRef.current,
+      lifecycle: lifecycleRef.current,
+    };
+  }, [lettersEnabledRef, routeSurfaceActiveRef]);
 
-    return defaultPartnerMailboxClient
-      .listMailboxes(controller.signal)
-      .then((next) => {
-        if (!mountedRef.current || gen !== generationRef.current) return;
-        setRawSnapshot(next);
-        setRawLoadError(false);
-        setRawForbidden(false);
-      })
-      .catch((err) => {
-        if (!mountedRef.current || gen !== generationRef.current) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        if (err instanceof PartnerMailboxApiError && err.refusal.error === 'forbidden') {
-          setRawForbidden(true);
-          setRawSnapshot(null);
-          setRawLoadError(false);
-          return;
-        }
+  const handleListSuccess = useCallback(
+    (ticket: ReadTicket, next: PartnerMailboxesSnapshot) => {
+      if (!isTicketCurrent(ticket)) return;
+      if (isTransientUnavailable(next)) {
+        // Transient `reason: "later"` counts as a failed read: retain any last good
+        // snapshot instead of replacing an open mailbox with "no mailbox yet".
         if (snapshotRef.current === null) {
           setRawLoadError(true);
         }
-      });
-  }, [lettersEnabled]);
+        return;
+      }
+      setRawSnapshot(next);
+      setRawLoadError(false);
+      setRawForbidden(false);
+    },
+    [isTicketCurrent],
+  );
 
-  const refresh = startListRequest;
+  const handleListError = useCallback(
+    (ticket: ReadTicket, err: unknown) => {
+      if (!isTicketCurrent(ticket)) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof PartnerMailboxApiError && err.refusal.error === 'forbidden') {
+        setRawForbidden(true);
+        setRawSnapshot(null);
+        setRawLoadError(false);
+        return;
+      }
+      if (snapshotRef.current === null) {
+        setRawLoadError(true);
+      }
+    },
+    [isTicketCurrent],
+  );
 
-  // Initial read & abort any in-flight read when `letters` flag turns off.
+  const refresh = useCallback((): Promise<void> => {
+    const ticket = prepareRead();
+    if (!ticket) return Promise.resolve();
+    return defaultPartnerMailboxClient
+      .listMailboxes(ticket.controller.signal)
+      .then(
+        (next) => handleListSuccess(ticket, next),
+        (err) => handleListError(ticket, err),
+      );
+  }, [handleListError, handleListSuccess, prepareRead]);
+
+  // Initial read, flag-off abort, and re-read whenever returning from an overlay route (e.g. Settings).
   useEffect(() => {
     if (!lettersEnabled) {
+      lifecycleRef.current += 1;
       generationRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
       deferredRefreshRef.current = false;
       return;
     }
-    if (isPageHidden()) {
+    if (!routeSurfaceActive) {
       deferredRefreshRef.current = true;
       return;
     }
-    deferredRefreshRef.current = false;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const gen = ++generationRef.current;
-
+    const ticket = prepareRead();
+    if (!ticket) return;
     void defaultPartnerMailboxClient
-      .listMailboxes(controller.signal)
-      .then((next) => {
-        if (!mountedRef.current || gen !== generationRef.current) return;
-        setRawSnapshot(next);
-        setRawLoadError(false);
-        setRawForbidden(false);
-      })
-      .catch((err) => {
-        if (!mountedRef.current || gen !== generationRef.current) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-        if (err instanceof PartnerMailboxApiError && err.refusal.error === 'forbidden') {
-          setRawForbidden(true);
-          setRawSnapshot(null);
-          setRawLoadError(false);
-          return;
-        }
-        if (snapshotRef.current === null) {
-          setRawLoadError(true);
-        }
-      });
-  }, [lettersEnabled]);
+      .listMailboxes(ticket.controller.signal)
+      .then(
+        (next) => handleListSuccess(ticket, next),
+        (err) => handleListError(ticket, err),
+      );
+  }, [handleListError, handleListSuccess, lettersEnabled, prepareRead, routeSurfaceActive]);
 
   // Live SSE (`mail.mailboxes.updated`) + reconnect catch-up (`onConnected`) + visibility return.
   useEffect(() => {
@@ -223,9 +258,17 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
 
   const runMutation = useCallback(
     async (task: () => Promise<PartnerMailboxBot>): Promise<MailboxActionResult> => {
+      if (!lettersEnabledRef.current) {
+        return { ok: false, refusal: { error: 'later' } };
+      }
+      const startLifecycle = lifecycleRef.current;
       try {
         const entry = await task();
-        if (mountedRef.current) {
+        if (
+          mountedRef.current
+          && lettersEnabledRef.current
+          && startLifecycle === lifecycleRef.current
+        ) {
           // Advance generation so any older in-flight GET cannot clobber this result.
           generationRef.current += 1;
           abortRef.current?.abort();
@@ -239,23 +282,25 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
       } catch (err) {
         const refusal: MailboxRefusal =
           err instanceof PartnerMailboxApiError ? err.refusal : { error: 'later' };
-        if (mountedRef.current) {
-          if (refusal.error === 'forbidden') {
-            setRawForbidden(true);
-            setRawSnapshot(null);
-          } else if (shouldRefetchAfterRefusal(refusal)) {
-            void refresh();
-          }
+        if (
+          mountedRef.current
+          && lettersEnabledRef.current
+          && startLifecycle === lifecycleRef.current
+          && shouldRefetchAfterRefusal(refusal)
+        ) {
+          // A 403 on POST (e.g. stale CSRF) does not hide the section directly:
+          // surface the ordinary failure and re-read GET to confirm authority.
+          void refresh();
         }
         return { ok: false, refusal };
       }
     },
-    [refresh],
+    [lettersEnabledRef, refresh],
   );
 
   const suggestName = useCallback(
     async (signal?: AbortSignal): Promise<string | null> => {
-      if (!lettersEnabled) return null;
+      if (!lettersEnabledRef.current) return null;
       try {
         const suggested = await defaultPartnerMailboxClient.suggestName(bot, signal);
         return suggested || null;
@@ -263,7 +308,7 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
         return null;
       }
     },
-    [bot, lettersEnabled],
+    [bot, lettersEnabledRef],
   );
 
   const openMailbox = useCallback(
@@ -277,7 +322,7 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
   );
 
   const addName = useCallback(
-    (name: string, note?: string) =>
+    (name: string, note: string) =>
       runMutation(() => defaultPartnerMailboxClient.addName({ bot, name, note })),
     [bot, runMutation],
   );
@@ -314,7 +359,6 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
 
   return {
     enabled: lettersEnabled && !forbidden,
-    canManage,
     snapshot,
     entry,
     loading,

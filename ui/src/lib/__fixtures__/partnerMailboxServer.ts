@@ -1,19 +1,23 @@
 // Single source of contract-faithful mock responses and stateful fake server
 // matching `pages-api.md` ("Mailboxes of partners") to the letter.
-// Used by focused tests and design frames while lane M's server endpoints land.
+// Performs its own independent server-side rule checks (never calling client
+// `validateMailboxName`) so tests can exercise real two-device server refusals.
 import {
   MAILBOX_NOTE_MAX_LENGTH,
   PartnerMailboxApiError,
-  validateMailboxName,
   type MailboxRefusal,
+  type MailboxUnavailableReason,
   type PartnerMailboxBot,
   type PartnerMailboxClient,
   type PartnerMailboxesSnapshot,
-} from './partnerMailboxApi';
+} from '@/components/workbench/letters/partnerMailboxApi';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const SERVER_RESERVED = new Set(['postmaster', 'abuse', 'mailer-daemon', 'noreply']);
 
 export interface FakePartnerMailboxServerOptions {
+  available?: boolean;
+  reason?: MailboxUnavailableReason;
   avibe?: string | null;
   registering?: boolean;
   bots?: PartnerMailboxBot[];
@@ -21,12 +25,16 @@ export interface FakePartnerMailboxServerOptions {
   now?: () => number;
   /** Simulate server-side precondition refusal on `open` (e.g. `not_paired`, `pair_again`, `not_offered`, `allow`, `later`). */
   openRefusal?: MailboxRefusal | null;
+  /** Optional one-shot or persistent refusal for any POST action (`open`, `add`, `change`, `close`). */
+  actionRefusals?: Partial<Record<'open' | 'add' | 'change' | 'close', MailboxRefusal | null>>;
   /** Called whenever a mutation succeeds so tests can emit `mail.mailboxes.updated`. */
   onMutated?: () => void;
 }
 
 function cloneSnapshot(snapshot: PartnerMailboxesSnapshot): PartnerMailboxesSnapshot {
   return {
+    available: snapshot.available,
+    ...(snapshot.reason !== undefined ? { reason: snapshot.reason } : {}),
     avibe: snapshot.avibe,
     ...(snapshot.registering ? { registering: true } : {}),
     bots: snapshot.bots.map((b) => ({
@@ -43,14 +51,56 @@ function cloneBot(bot: PartnerMailboxBot): PartnerMailboxBot {
   };
 }
 
+/** Independent server-side validation matching lane M's contract rules. */
+function checkServerName(
+  name: string,
+  state: PartnerMailboxesSnapshot,
+  bot: string,
+  nowMs: number,
+): { status: number; refusal: MailboxRefusal } | null {
+  if (/[^a-z0-9-]/.test(name)) {
+    return { status: 422, refusal: { error: 'name_invalid', rule: 'chars' } };
+  }
+  if (name.startsWith('-') || name.endsWith('-')) {
+    return { status: 422, refusal: { error: 'name_invalid', rule: 'hyphen' } };
+  }
+  if (name.length < 2 || name.length > 32) {
+    return { status: 422, refusal: { error: 'name_invalid', rule: 'length' } };
+  }
+  if (SERVER_RESERVED.has(name)) {
+    return { status: 422, refusal: { error: 'name_reserved' } };
+  }
+  for (const other of state.bots) {
+    for (const item of other.names) {
+      if (item.name !== name) continue;
+      if (other.open && item.closed_at === null) {
+        return { status: 409, refusal: { error: 'name_taken', bot: other.bot } };
+      }
+      if (other.bot !== bot && item.back_until) {
+        const untilMs = Date.parse(item.back_until);
+        if (Number.isFinite(untilMs) && untilMs > nowMs) {
+          return { status: 409, refusal: { error: 'name_kept', bot: other.bot, until: item.back_until } };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function createFakePartnerMailboxServer(options: FakePartnerMailboxServerOptions = {}) {
   const nowFn = options.now ?? (() => Date.parse('2026-12-24T13:30:00Z'));
+  const available = options.available ?? (options.reason === undefined);
   let state: PartnerMailboxesSnapshot = cloneSnapshot({
-    avibe: options.avibe === undefined ? 'studio' : options.avibe,
+    available,
+    ...(options.reason !== undefined ? { reason: options.reason } : {}),
+    avibe: !available ? null : (options.avibe === undefined ? 'studio' : options.avibe),
     ...(options.registering ? { registering: true } : {}),
-    bots: options.bots ?? [],
+    bots: !available ? [] : (options.bots ?? []),
   });
   let openRefusal: MailboxRefusal | null = options.openRefusal ?? null;
+  const actionRefusals: Partial<Record<'open' | 'add' | 'change' | 'close', MailboxRefusal | null>> = {
+    ...(options.actionRefusals ?? {}),
+  };
   const suggestions = new Map<string, string>(Object.entries(options.suggestions ?? {}));
 
   const findOrCreateBot = (bot: string): PartnerMailboxBot => {
@@ -62,25 +112,40 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     return entry;
   };
 
+  const throwIfActionRefused = (action: 'open' | 'add' | 'change' | 'close') => {
+    const refusal = actionRefusals[action];
+    if (refusal) {
+      const status = refusal.error === 'forbidden' ? 403 : 409;
+      throw new PartnerMailboxApiError(status, refusal);
+    }
+  };
+
   const client: PartnerMailboxClient = {
     listMailboxes: async () => cloneSnapshot(state),
 
     suggestName: async (bot: string) => {
+      if (!state.available) {
+        throw new PartnerMailboxApiError(409, { error: state.reason ?? 'not_paired' });
+      }
       const configured = suggestions.get(bot);
       if (configured !== undefined) return configured;
       const cleaned = bot.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/^-+|-+$/g, '');
       const base = cleaned.length >= 2 && cleaned !== 'main' ? cleaned : 'partner';
-      if (!validateMailboxName(base, state, bot, nowFn())) return base;
+      if (!checkServerName(base, state, bot, nowFn())) return base;
       for (let i = 2; i < 100; i += 1) {
         const candidate = `${base}-${i}`;
-        if (!validateMailboxName(candidate, state, bot, nowFn())) return candidate;
+        if (!checkServerName(candidate, state, bot, nowFn())) return candidate;
       }
       return `${base}-mail`;
     },
 
     openMailbox: async ({ bot, name }) => {
+      throwIfActionRefused('open');
       if (openRefusal) {
         throw new PartnerMailboxApiError(409, openRefusal);
+      }
+      if (!state.available) {
+        throw new PartnerMailboxApiError(409, { error: state.reason ?? 'not_paired' });
       }
       if (!state.avibe) {
         throw new PartnerMailboxApiError(409, { error: 'not_paired' });
@@ -89,26 +154,26 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
       const entry = findOrCreateBot(bot);
 
       if (name === undefined) {
-        // Reopen after a whole close: bring previous names back.
-        if (entry.names.length === 0) {
+        const returning = entry.names.filter((item) => item.returns === true);
+        if (returning.length === 0) {
           throw new PartnerMailboxApiError(422, { error: 'name_invalid', rule: 'length' });
         }
         entry.open = true;
-        for (const item of entry.names) {
+        for (const item of returning) {
           item.closed_at = null;
           item.back_until = null;
+          item.returns = false;
         }
-        if (!entry.names.some((item) => item.writes_from)) {
-          entry.names[0].writes_from = true;
+        if (!returning.some((item) => item.writes_from)) {
+          returning[0].writes_from = true;
         }
         options.onMutated?.();
         return cloneBot(entry);
       }
 
-      const violation = validateMailboxName(name, state, bot, nowFn());
+      const violation = checkServerName(name, state, bot, nowFn());
       if (violation) {
-        const status = violation.error === 'name_invalid' || violation.error === 'name_reserved' ? 422 : 409;
-        throw new PartnerMailboxApiError(status, violation);
+        throw new PartnerMailboxApiError(violation.status, violation.refusal);
       }
 
       entry.open = true;
@@ -116,9 +181,13 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
       if (existing) {
         existing.closed_at = null;
         existing.back_until = null;
+        existing.returns = false;
         existing.writes_from = true;
       } else {
-        for (const item of entry.names) item.writes_from = false;
+        for (const item of entry.names) {
+          item.writes_from = false;
+          item.returns = false;
+        }
         entry.names.push({
           name,
           note: '',
@@ -126,6 +195,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
           since: nowIso,
           closed_at: null,
           back_until: null,
+          returns: false,
         });
       }
       options.onMutated?.();
@@ -133,27 +203,27 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     },
 
     addName: async ({ bot, name, note }) => {
+      throwIfActionRefused('add');
       const nowIso = new Date(nowFn()).toISOString();
       const entry = findOrCreateBot(bot);
       if (!entry.open) {
-        throw new PartnerMailboxApiError(409, { error: 'later' });
+        throw new PartnerMailboxApiError(409, { error: 'changed' });
       }
       const existing = entry.names.find((item) => item.name === name);
       if (existing && existing.closed_at !== null) {
         existing.closed_at = null;
         existing.back_until = null;
+        existing.returns = false;
         if (note !== undefined) existing.note = note.slice(0, MAILBOX_NOTE_MAX_LENGTH);
         options.onMutated?.();
         return cloneBot(entry);
       }
 
-      const violation = validateMailboxName(name, state, bot, nowFn());
+      const violation = checkServerName(name, state, bot, nowFn());
       if (violation) {
-        const status = violation.error === 'name_invalid' || violation.error === 'name_reserved' ? 422 : 409;
-        throw new PartnerMailboxApiError(status, violation);
+        throw new PartnerMailboxApiError(violation.status, violation.refusal);
       }
 
-      // Take over a name whose 30-day hold on another bot has expired.
       for (const other of state.bots) {
         if (other.bot === bot) continue;
         other.names = other.names.filter((item) => item.name !== name);
@@ -166,16 +236,18 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
         since: nowIso,
         closed_at: null,
         back_until: null,
+        returns: false,
       });
       options.onMutated?.();
       return cloneBot(entry);
     },
 
     changeName: async ({ bot, name, note, writes_from }) => {
+      throwIfActionRefused('change');
       const entry = state.bots.find((b) => b.bot === bot && b.open);
       const target = entry?.names.find((item) => item.name === name && item.closed_at === null);
       if (!entry || !target) {
-        throw new PartnerMailboxApiError(409, { error: 'later' });
+        throw new PartnerMailboxApiError(409, { error: 'changed' });
       }
       if (note !== undefined) {
         target.note = note.slice(0, MAILBOX_NOTE_MAX_LENGTH);
@@ -192,12 +264,13 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     },
 
     closeMailbox: async ({ bot, name }) => {
+      throwIfActionRefused('close');
       const nowMs = nowFn();
       const nowIso = new Date(nowMs).toISOString();
       const backUntilIso = new Date(nowMs + THIRTY_DAYS_MS).toISOString();
       const entry = state.bots.find((b) => b.bot === bot && b.open);
       if (!entry) {
-        throw new PartnerMailboxApiError(409, { error: 'later' });
+        throw new PartnerMailboxApiError(409, { error: 'changed' });
       }
 
       if (name === undefined) {
@@ -206,6 +279,9 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
           if (item.closed_at === null) {
             item.closed_at = nowIso;
             item.back_until = backUntilIso;
+            item.returns = true;
+          } else {
+            item.returns = false;
           }
         }
         options.onMutated?.();
@@ -215,7 +291,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
       const active = entry.names.filter((item) => item.closed_at === null);
       const target = active.find((item) => item.name === name);
       if (!target) {
-        throw new PartnerMailboxApiError(409, { error: 'later' });
+        throw new PartnerMailboxApiError(409, { error: 'changed' });
       }
       if (active.length <= 1) {
         throw new PartnerMailboxApiError(409, { error: 'last_name' });
@@ -225,6 +301,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
       }
       target.closed_at = nowIso;
       target.back_until = backUntilIso;
+      target.returns = false;
       target.writes_from = false;
       options.onMutated?.();
       return cloneBot(entry);
@@ -239,6 +316,9 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     },
     setOpenRefusal: (refusal: MailboxRefusal | null) => {
       openRefusal = refusal;
+    },
+    setActionRefusal: (action: 'open' | 'add' | 'change' | 'close', refusal: MailboxRefusal | null) => {
+      actionRefusals[action] = refusal;
     },
     /**
      * HTTP `Response`-returning handler matching `apiFetch` for tests that
@@ -323,16 +403,27 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
 /** Public-safe example fixtures matching the `spec-mailbox.md` scenes (no personal hosts/addresses). */
 export const MAILBOX_SCENE_FIXTURES = {
   empty: {
+    available: true,
     avibe: 'studio',
     bots: [],
   } satisfies PartnerMailboxesSnapshot,
 
   unpaired: {
+    available: false,
+    reason: 'not_paired',
+    avibe: null,
+    bots: [],
+  } satisfies PartnerMailboxesSnapshot,
+
+  pairAgain: {
+    available: false,
+    reason: 'pair_again',
     avibe: null,
     bots: [],
   } satisfies PartnerMailboxesSnapshot,
 
   firstOpened: {
+    available: true,
     avibe: 'studio',
     bots: [
       {
@@ -347,6 +438,7 @@ export const MAILBOX_SCENE_FIXTURES = {
             since: '2026-12-24T10:00:00Z',
             closed_at: null,
             back_until: null,
+            returns: false,
             used: 0,
           },
         ],
@@ -355,6 +447,7 @@ export const MAILBOX_SCENE_FIXTURES = {
   } satisfies PartnerMailboxesSnapshot,
 
   registering: {
+    available: true,
     avibe: 'studio',
     registering: true,
     bots: [
@@ -369,6 +462,7 @@ export const MAILBOX_SCENE_FIXTURES = {
             since: '2026-12-24T13:20:00Z',
             closed_at: null,
             back_until: null,
+            returns: false,
           },
         ],
       },
@@ -376,6 +470,7 @@ export const MAILBOX_SCENE_FIXTURES = {
   } satisfies PartnerMailboxesSnapshot,
 
   multiNames: {
+    available: true,
     avibe: 'studio',
     bots: [
       {
@@ -389,6 +484,7 @@ export const MAILBOX_SCENE_FIXTURES = {
             since: '2026-12-20T09:00:00Z',
             closed_at: null,
             back_until: null,
+            returns: false,
           },
         ],
       },
@@ -404,6 +500,7 @@ export const MAILBOX_SCENE_FIXTURES = {
             since: '2026-12-21T09:00:00Z',
             closed_at: null,
             back_until: null,
+            returns: false,
             used: 5,
           },
           {
@@ -413,8 +510,8 @@ export const MAILBOX_SCENE_FIXTURES = {
             since: '2026-12-22T09:00:00Z',
             closed_at: null,
             back_until: null,
+            returns: false,
             used: 3,
-            waiting: 2,
           },
           {
             name: 'old-desk',
@@ -423,6 +520,38 @@ export const MAILBOX_SCENE_FIXTURES = {
             since: '2026-12-10T09:00:00Z',
             closed_at: '2026-12-24T08:00:00Z',
             back_until: '2027-01-23T08:00:00Z',
+            returns: false,
+          },
+        ],
+      },
+    ],
+  } satisfies PartnerMailboxesSnapshot,
+
+  longAddress: {
+    available: true,
+    avibe: 'north-engineering-workstation-cluster-east-01-example-avibe-org',
+    bots: [
+      {
+        bot: 'product',
+        open: true,
+        names: [
+          {
+            name: 'customer-onboarding-desk-primary',
+            note: 'Long address wraps cleanly in full at 320px width',
+            writes_from: true,
+            since: '2026-12-21T09:00:00Z',
+            closed_at: null,
+            back_until: null,
+            returns: false,
+          },
+          {
+            name: 'customer-onboarding-desk-archive',
+            note: '',
+            writes_from: false,
+            since: '2026-12-10T09:00:00Z',
+            closed_at: '2026-12-24T08:00:00Z',
+            back_until: '2027-01-23T08:00:00Z',
+            returns: false,
           },
         ],
       },
@@ -430,6 +559,7 @@ export const MAILBOX_SCENE_FIXTURES = {
   } satisfies PartnerMailboxesSnapshot,
 
   closed: {
+    available: true,
     avibe: 'studio',
     bots: [
       {
@@ -443,6 +573,7 @@ export const MAILBOX_SCENE_FIXTURES = {
             since: '2026-12-21T09:00:00Z',
             closed_at: '2026-12-24T12:00:00Z',
             back_until: '2027-01-23T12:00:00Z',
+            returns: true,
           },
         ],
       },

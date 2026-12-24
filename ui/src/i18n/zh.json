@@ -10417,8 +10417,7 @@
       "sectionTitle": "邮箱",
       "empty": {
         "body": "它还没有邮箱。别的 Avibe 上的伙伴找不到它，它也不能给外面写信。",
-        "openAction": "开通邮箱",
-        "ownerOnly": "只有所有者能开通。"
+        "openAction": "开通邮箱"
       },
       "closed": {
         "body": "邮箱已经关掉。收过的、寄过的信都还在，它照常能读。",
@@ -10444,8 +10443,8 @@
         "meansIsolated": "别的伙伴不受影响，各开各的。",
         "submit": "开通",
         "submitting": "正在开通…",
-        "footer": "现在只能和别的 Avibe 上的伙伴通信。普通邮箱（Gmail 等）是第二步。",
-        "allowKeychain": "macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。请先允许后再试。",
+        "footer": "只能和别的 Avibe 上的伙伴通信，不能和普通邮箱（Gmail 等）通信。",
+        "allowKeychain": "macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。",
         "failed": "没有开通，再试一次。"
       },
       "nameError": {
@@ -10470,7 +10469,6 @@
         "closeMailbox": "关掉邮箱",
         "copyAddressAria": "复制 {{address}}",
         "copiedAddressAria": "已复制 {{address}}",
-        "openNameDetailAria": "管理地址 {{address}}",
         "loadFailed": "没读到邮箱状态。",
         "retry": "重试"
       },
@@ -10489,10 +10487,10 @@
       "nameDetail": {
         "noteLabel": "备注",
         "noNote": "没有备注",
-        "editNoteAria": "编辑备注",
         "saveNote": "保存",
         "cancelEdit": "取消",
         "writesFromLabel": "写信用这个",
+        "writesFromOnlyName": "它只有这一个名字，写信就用它。",
         "writesFromMustKeepOne": "总有一个开着：要先打开别的，才能关掉这个。",
         "usedLabel": "谁在用",
         "usedNone": "还没有人写过这个地址",
@@ -10504,8 +10502,6 @@
         "deleteAction": "删掉这个名字",
         "deleteConfirmTitle": "删掉 {{address}}？",
         "deleteConfirmBody": "以后写到这个地址的信会被退回，和写错了地址一样。手里有这个地址的人不会收到通知。",
-        "deleteConfirmBodyWithWaiting_one": "以后写到这个地址的信会被退回，和写错了地址一样。还在路上的 {{count}} 封也会退回。手里有这个地址的人不会收到通知。",
-        "deleteConfirmBodyWithWaiting_other": "以后写到这个地址的信会被退回，和写错了地址一样。还在路上的 {{count}} 封也会退回。手里有这个地址的人不会收到通知。",
         "deleteConfirmMustSwitch": "这是现在写信用的名字。请先在别的名字上打开「写信用这个」，再删掉它。",
         "deleteConfirmLastName": "这是它唯一的名字。要关掉整个邮箱，请点「关掉邮箱」。",
         "deleteConfirm": "删掉",

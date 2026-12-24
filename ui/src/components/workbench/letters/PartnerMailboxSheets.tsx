@@ -4,7 +4,15 @@
 // no accent bars, no lasting halos.
 // Each sheet mounts a keyed inner body only while open, so transient form state
 // resets cleanly on open/close or target change without synchronous setState in effects.
-import { type FormEvent, type KeyboardEvent, type MouseEvent, useEffect, useId, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Copy } from 'lucide-react';
 
@@ -18,6 +26,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { isComposingKey } from '@/lib/imeComposition';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 
 import {
@@ -27,6 +36,7 @@ import {
   MAILBOX_NOTE_MAX_LENGTH,
   PAIR_AVIBE_HREF,
   RENAME_AVIBE_HREF,
+  selectElementText,
   validateMailboxName,
   type MailboxRefusal,
   type PartnerMailboxName,
@@ -111,21 +121,18 @@ function isNameRefusal(
   );
 }
 
-function selectNode(node: HTMLElement | null): void {
-  if (!node || typeof document === 'undefined' || typeof window === 'undefined') return;
-  const selection = window.getSelection();
-  if (!selection) return;
-  try {
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    selection.removeAllRanges();
-    selection.addRange(range);
-  } catch {
-    // Ignore selection failures in constrained environments.
+function preventComposingEnter(event: KeyboardEvent<HTMLInputElement>): void {
+  if (event.key === 'Enter' && isComposingKey(event)) {
+    event.preventDefault();
   }
 }
 
 type AvibeBlockReason = 'not_paired' | 'pair_again' | 'not_offered' | null;
+
+interface RefusalRecord {
+  refusal: MailboxRefusal;
+  atSnapshot: PartnerMailboxesSnapshot | null;
+}
 
 // ----- Open mailbox sheet -----
 
@@ -139,6 +146,7 @@ export interface OpenMailboxSheetProps {
   resolveBotName: (handle: string) => string;
   suggestName: (signal?: AbortSignal) => Promise<string | null>;
   onSubmit: (name: string) => Promise<MailboxActionResult>;
+  onCompleted?: () => void;
   onNavigate?: (href: string) => void;
 }
 
@@ -151,6 +159,7 @@ function OpenMailboxSheetBody({
   resolveBotName,
   suggestName,
   onSubmit,
+  onCompleted,
   onNavigate,
 }: Omit<OpenMailboxSheetProps, 'open'>) {
   const { t, i18n } = useTranslation();
@@ -159,12 +168,50 @@ function OpenMailboxSheetBody({
 
   const [name, setName] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [serverRefusal, setServerRefusal] = useState<MailboxRefusal | null>(null);
+  const [refusalRecord, setRefusalRecord] = useState<RefusalRecord | null>(null);
 
-  // Guard against late `suggest` responses overwriting what the user already typed.
+  // Guard against late `suggest` or POST responses acting after user edit or unmount.
   const userEditedRef = useRef(false);
-
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const avibe = snapshot?.avibe ?? null;
+  const snapshotAvailable = snapshot?.available !== false;
+  const snapshotReason = snapshotAvailable ? null : (snapshot?.reason ?? null);
+
+  // Drop a prior availability refusal (`not_paired`/`pair_again`/`not_offered`) once
+  // a newer available snapshot arrives (e.g. after returning from pairing).
+  const isStaleAvailabilityRefusal =
+    refusalRecord !== null
+    && snapshotAvailable
+    && snapshot !== refusalRecord.atSnapshot
+    && (refusalRecord.refusal.error === 'not_paired'
+      || refusalRecord.refusal.error === 'pair_again'
+      || refusalRecord.refusal.error === 'not_offered');
+  const effectiveRefusal = isStaleAvailabilityRefusal ? null : (refusalRecord?.refusal ?? null);
+
+  // Drive 「还没有配对」 / `pair_again` / `not_offered` strictly from server `reason`
+  // or POST refusal, never from a missing Avibe name alone.
+  const avibeBlock: AvibeBlockReason =
+    effectiveRefusal?.error === 'not_offered' || snapshotReason === 'not_offered'
+      ? 'not_offered'
+      : effectiveRefusal?.error === 'pair_again' || snapshotReason === 'pair_again'
+        ? 'pair_again'
+        : effectiveRefusal?.error === 'not_paired' || snapshotReason === 'not_paired'
+          ? 'not_paired'
+          : null;
+
+  const blockedByUnavailable = !snapshotAvailable || avibeBlock !== null;
+
+  // Ask for a suggested name on open AND again if an unavailability block clears
+  // (e.g. after pairing) while the owner has not typed a name yet.
+  useEffect(() => {
+    if (blockedByUnavailable || userEditedRef.current) return;
     let active = true;
     const controller = new AbortController();
     void suggestName(controller.signal).then((suggested) => {
@@ -175,22 +222,9 @@ function OpenMailboxSheetBody({
       active = false;
       controller.abort();
     };
-  }, [bot, suggestName]);
+  }, [bot, suggestName, blockedByUnavailable]);
 
-  const avibe = snapshot?.avibe ?? null;
-  // If pairing completes while the sheet stays open, drop any stale `not_paired` refusal.
-  const effectiveRefusal = avibe && serverRefusal?.error === 'not_paired' ? null : serverRefusal;
-
-  const avibeBlock: AvibeBlockReason =
-    effectiveRefusal?.error === 'not_offered'
-      ? 'not_offered'
-      : effectiveRefusal?.error === 'pair_again'
-        ? 'pair_again'
-        : effectiveRefusal?.error === 'not_paired' || !avibe
-          ? 'not_paired'
-          : null;
-
-  const showAvibeSection = first || avibeBlock !== null;
+  const showAvibeSection = (first && avibe !== null) || avibeBlock !== null;
 
   const localViolation = validateMailboxName(name, snapshot, bot);
   const activeNameRefusal = localViolation ?? (isNameRefusal(effectiveRefusal) ? effectiveRefusal : null);
@@ -201,18 +235,30 @@ function OpenMailboxSheetBody({
   const nonNameErrorText =
     effectiveRefusal?.error === 'allow'
       ? t('letters.mailbox.open.allowKeychain')
-      : effectiveRefusal?.error === 'later' || effectiveRefusal?.error === 'unknown'
+      : effectiveRefusal !== null
+          && !isNameRefusal(effectiveRefusal)
+          && effectiveRefusal.error !== 'not_paired'
+          && effectiveRefusal.error !== 'pair_again'
+          && effectiveRefusal.error !== 'not_offered'
         ? t('letters.mailbox.open.failed')
         : null;
 
-  const canSubmit = !submitting && avibeBlock === null && name.length > 0 && activeNameRefusal === null;
-  const previewDimmed = avibeBlock !== null || name.length === 0 || activeNameRefusal !== null;
+  const canSubmit = !submitting && !blockedByUnavailable && name.length > 0 && activeNameRefusal === null;
+  const previewDimmed = blockedByUnavailable || name.length === 0 || activeNameRefusal !== null;
 
   const handleNameChange = (value: string) => {
     userEditedRef.current = true;
     setName(value);
-    if (isNameRefusal(serverRefusal) || serverRefusal?.error === 'later' || serverRefusal?.error === 'allow') {
-      setServerRefusal(null);
+    if (
+      refusalRecord
+      && (isNameRefusal(refusalRecord.refusal)
+        || refusalRecord.refusal.error === 'later'
+        || refusalRecord.refusal.error === 'changed'
+        || refusalRecord.refusal.error === 'forbidden'
+        || refusalRecord.refusal.error === 'unknown'
+        || refusalRecord.refusal.error === 'allow')
+    ) {
+      setRefusalRecord(null);
     }
   };
 
@@ -220,18 +266,27 @@ function OpenMailboxSheetBody({
     event.preventDefault();
     if (!canSubmit) return;
     setSubmitting(true);
-    setServerRefusal(null);
+    setRefusalRecord(null);
     const result = await onSubmit(name);
+    if (!mountedRef.current) return;
     setSubmitting(false);
     if (result.ok) {
       onOpenChange(false);
+      onCompleted?.();
     } else {
-      setServerRefusal(result.refusal);
+      setRefusalRecord({ refusal: result.refusal, atSnapshot: snapshot });
     }
   };
 
   return (
-    <DialogContent keepOnOutsideClick closeLabel={t('common.close')} className="max-w-md">
+    <DialogContent
+      keepOnOutsideClick
+      closeLabel={t('common.close')}
+      onEscapeKeyDown={(event) => {
+        if (isComposingKey(event)) event.preventDefault();
+      }}
+      className="max-w-md"
+    >
       <DialogHeader>
         <DialogTitle>{t('letters.mailbox.open.title', { partner: partnerName })}</DialogTitle>
       </DialogHeader>
@@ -244,9 +299,15 @@ function OpenMailboxSheetBody({
             </span>
             {avibeBlock !== null ? (
               <>
-                <div className="flex h-11 items-center rounded-lg border border-edge bg-field px-3 text-base text-muted/70">
-                  {avibe ?? t('letters.mailbox.open.noAvibeName')}
-                </div>
+                {avibeBlock === 'not_paired' ? (
+                  <div className="flex h-11 items-center rounded-lg border border-edge bg-field px-3 text-base text-muted/70">
+                    {t('letters.mailbox.open.noAvibeName')}
+                  </div>
+                ) : avibe ? (
+                  <div className="flex h-11 items-center rounded-lg border border-edge bg-field px-3 font-mono text-base text-foreground">
+                    <span className="min-w-0 truncate">{avibe}</span>
+                  </div>
+                ) : null}
                 <p role="alert" className="text-xs leading-relaxed text-destructive-ink">
                   {avibeBlock === 'pair_again'
                     ? t('letters.mailbox.open.pairAgain')
@@ -292,8 +353,10 @@ function OpenMailboxSheetBody({
             id={nameInputId}
             value={name}
             onChange={(event) => handleNameChange(event.target.value)}
+            onKeyDown={preventComposingEnter}
             placeholder={t('letters.mailbox.open.namePlaceholder')}
             maxLength={MAILBOX_NAME_MAX_LENGTH + 8}
+            disabled={submitting}
             autoComplete="off"
             autoCorrect="off"
             autoCapitalize="none"
@@ -375,6 +438,7 @@ export interface CloseMailboxSheetProps {
   sentOpen?: number;
   last: boolean;
   onConfirm: () => Promise<MailboxActionResult>;
+  onCompleted?: () => void;
 }
 
 function CloseMailboxSheetBody({
@@ -383,20 +447,32 @@ function CloseMailboxSheetBody({
   sentOpen,
   last,
   onConfirm,
+  onCompleted,
 }: Omit<CloseMailboxSheetProps, 'open'>) {
   const { t } = useTranslation();
   const listId = useId();
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleClose = async () => {
     if (submitting) return;
     setSubmitting(true);
     setFailed(false);
     const result = await onConfirm();
+    if (!mountedRef.current) return;
     setSubmitting(false);
     if (result.ok) {
       onOpenChange(false);
+      onCompleted?.();
     } else {
       setFailed(true);
     }
@@ -405,7 +481,16 @@ function CloseMailboxSheetBody({
   const hasSentOpen = typeof sentOpen === 'number' && sentOpen > 0;
 
   return (
-    <DialogContent closeLabel={t('common.close')} aria-describedby={listId} className="max-w-md">
+    <DialogContent
+      closeLabel={t('common.close')}
+      aria-describedby={listId}
+      onOpenAutoFocus={(event) => {
+        // Keep button order `[关掉] [不关]`, but land initial keyboard/SR focus on safe 「不关」.
+        event.preventDefault();
+        cancelBtnRef.current?.focus();
+      }}
+      className="max-w-md"
+    >
       <DialogHeader>
         <DialogTitle>{t('letters.mailbox.close.title', { partner: partnerName })}</DialogTitle>
       </DialogHeader>
@@ -444,6 +529,7 @@ function CloseMailboxSheetBody({
           {t('letters.mailbox.close.confirm')}
         </Button>
         <Button
+          ref={cancelBtnRef}
           type="button"
           variant="secondary"
           size="lg"
@@ -475,7 +561,7 @@ export interface AddNameSheetProps {
   partnerName: string;
   snapshot: PartnerMailboxesSnapshot | null;
   resolveBotName: (handle: string) => string;
-  onSubmit: (name: string, note?: string) => Promise<MailboxActionResult>;
+  onSubmit: (name: string, note: string) => Promise<MailboxActionResult>;
 }
 
 function AddNameSheetBody({
@@ -496,6 +582,14 @@ function AddNameSheetBody({
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [serverRefusal, setServerRefusal] = useState<MailboxRefusal | null>(null);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const avibe = snapshot?.avibe ?? null;
   const localViolation = validateMailboxName(name, snapshot, bot);
@@ -519,8 +613,10 @@ function AddNameSheetBody({
     if (!canSubmit) return;
     setSubmitting(true);
     setServerRefusal(null);
-    const trimmedNote = note.trim();
-    const result = await onSubmit(name, trimmedNote || undefined);
+    // Always pass `note` (including `""`) so reclaiming a removed name through
+    // 「加一个名字」 with an empty note clears any prior note rather than keeping it.
+    const result = await onSubmit(name, note.trim());
+    if (!mountedRef.current) return;
     setSubmitting(false);
     if (result.ok) {
       onOpenChange(false);
@@ -530,7 +626,14 @@ function AddNameSheetBody({
   };
 
   return (
-    <DialogContent keepOnOutsideClick closeLabel={t('common.close')} className="max-w-md">
+    <DialogContent
+      keepOnOutsideClick
+      closeLabel={t('common.close')}
+      onEscapeKeyDown={(event) => {
+        if (isComposingKey(event)) event.preventDefault();
+      }}
+      className="max-w-md"
+    >
       <DialogHeader>
         <DialogTitle>{t('letters.mailbox.addName.title', { partner: partnerName })}</DialogTitle>
       </DialogHeader>
@@ -544,8 +647,10 @@ function AddNameSheetBody({
             id={nameInputId}
             value={name}
             onChange={(event) => handleNameChange(event.target.value)}
+            onKeyDown={preventComposingEnter}
             placeholder={t('letters.mailbox.addName.namePlaceholder')}
             maxLength={MAILBOX_NAME_MAX_LENGTH + 8}
+            disabled={submitting}
             autoComplete="off"
             autoCorrect="off"
             autoCapitalize="none"
@@ -577,8 +682,10 @@ function AddNameSheetBody({
               setNote(event.target.value);
               if (submitErrorText) setServerRefusal(null);
             }}
+            onKeyDown={preventComposingEnter}
             placeholder={t('letters.mailbox.addName.notePlaceholder')}
             maxLength={MAILBOX_NOTE_MAX_LENGTH}
+            disabled={submitting}
             aria-describedby={noteHintId}
             className="h-11 text-base"
           />
@@ -643,6 +750,7 @@ export interface NameDetailSheetProps {
   activeCount: number;
   onChangeName: (input: { name: string; note?: string; writes_from?: boolean }) => Promise<MailboxActionResult>;
   onDeleteName: (name: string) => Promise<MailboxActionResult>;
+  onDeleted?: () => void;
 }
 
 function NameDetailSheetBody({
@@ -652,10 +760,16 @@ function NameDetailSheetBody({
   activeCount,
   onChangeName,
   onDeleteName,
+  onDeleted,
 }: Omit<NameDetailSheetProps, 'open' | 'item'> & { item: PartnerMailboxName }) {
   const { t } = useTranslation();
   const noteInputId = useId();
+  const deleteConfirmTitleId = useId();
+  const deleteConfirmBodyId = useId();
   const titleNodeRef = useRef<HTMLSpanElement | null>(null);
+  const confirmBoxRef = useRef<HTMLDivElement | null>(null);
+  const confirmTitleRef = useRef<HTMLHeadingElement | null>(null);
+  const keepBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
@@ -672,14 +786,30 @@ function NameDetailSheetBody({
   const [copySelectNotice, setCopySelectNotice] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
-  useEffect(() => () => {
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
   }, []);
+
+  // When the inline delete confirmation opens, scroll it into view and move focus
+  // to safe 「不删」 (or to its heading when `writes_from` blocks removal).
+  useEffect(() => {
+    if (!confirmDeleteOpen) return;
+    confirmBoxRef.current?.scrollIntoView?.({ block: 'nearest' });
+    if (item.writes_from) {
+      confirmTitleRef.current?.focus();
+    } else {
+      keepBtnRef.current?.focus();
+    }
+  }, [confirmDeleteOpen, item.writes_from]);
 
   const fullAddress = formatFullAddress(item.name, avibe);
   const canDeleteName = activeCount > 1;
   const hasUsedCount = typeof item.used === 'number';
-  const hasWaitingCount = typeof item.waiting === 'number' && item.waiting > 0;
 
   const startEditingNote = () => {
     setNoteDraft(item.note);
@@ -698,6 +828,7 @@ function NameDetailSheetBody({
     setSavingNote(true);
     setChangeError(null);
     const result = await onChangeName({ name: item.name, note: noteDraft.trim() });
+    if (!mountedRef.current) return;
     setSavingNote(false);
     if (result.ok) {
       setEditingNote(false);
@@ -706,27 +837,26 @@ function NameDetailSheetBody({
     }
   };
 
-  const handleNoteKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'Escape') {
-      event.stopPropagation();
-      cancelEditingNote();
-    }
-  };
+  const writesFromGuardText = () =>
+    activeCount <= 1
+      ? t('letters.mailbox.nameDetail.writesFromOnlyName')
+      : t('letters.mailbox.nameDetail.writesFromMustKeepOne');
 
   const handleToggleWritesFrom = async (next: boolean) => {
     if (savingWritesFrom) return;
     if (!next && item.writes_from) {
-      setWritesFromHint(t('letters.mailbox.nameDetail.writesFromMustKeepOne'));
+      setWritesFromHint(writesFromGuardText());
       return;
     }
     setWritesFromHint(null);
     setChangeError(null);
     setSavingWritesFrom(true);
     const result = await onChangeName({ name: item.name, writes_from: true });
+    if (!mountedRef.current) return;
     setSavingWritesFrom(false);
     if (!result.ok) {
       if (result.refusal.error === 'last_name') {
-        setWritesFromHint(t('letters.mailbox.nameDetail.writesFromMustKeepOne'));
+        setWritesFromHint(writesFromGuardText());
       } else {
         setChangeError(t('letters.mailbox.nameDetail.changeFailed'));
       }
@@ -735,17 +865,19 @@ function NameDetailSheetBody({
 
   const handleCopy = async () => {
     const ok = await copyTextToClipboard(fullAddress);
+    if (!mountedRef.current) return;
     if (ok) {
       setCopySelectNotice(false);
       setCopied(true);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) return;
         setCopied(false);
         copyTimerRef.current = null;
       }, SHEET_COPY_FEEDBACK_MS);
     } else {
       setCopied(false);
-      selectNode(titleNodeRef.current);
+      selectElementText(titleNodeRef.current);
       setCopySelectNotice(true);
     }
   };
@@ -755,9 +887,11 @@ function NameDetailSheetBody({
     setDeleting(true);
     setDeleteError(null);
     const result = await onDeleteName(item.name);
+    if (!mountedRef.current) return;
     setDeleting(false);
     if (result.ok) {
       onOpenChange(false);
+      onDeleted?.();
     } else if (result.refusal.error === 'writes_from') {
       setDeleteError(t('letters.mailbox.nameDetail.deleteConfirmMustSwitch'));
     } else if (result.refusal.error === 'last_name') {
@@ -768,7 +902,21 @@ function NameDetailSheetBody({
   };
 
   return (
-    <DialogContent keepOnOutsideClick={editingNote} closeLabel={t('common.close')} className="max-w-md">
+    <DialogContent
+      keepOnOutsideClick={editingNote}
+      closeLabel={t('common.close')}
+      onEscapeKeyDown={(event) => {
+        if (isComposingKey(event)) {
+          event.preventDefault();
+          return;
+        }
+        if (editingNote) {
+          event.preventDefault();
+          if (!savingNote) cancelEditingNote();
+        }
+      }}
+      className="max-w-md"
+    >
       <DialogHeader>
         <DialogTitle className="font-mono">
           <span ref={titleNodeRef}>{fullAddress}</span>
@@ -786,9 +934,10 @@ function NameDetailSheetBody({
                 id={noteInputId}
                 value={noteDraft}
                 onChange={(event) => setNoteDraft(event.target.value)}
-                onKeyDown={handleNoteKeyDown}
+                onKeyDown={preventComposingEnter}
                 maxLength={MAILBOX_NOTE_MAX_LENGTH}
                 placeholder={t('letters.mailbox.addName.notePlaceholder')}
+                disabled={savingNote}
                 autoFocus
                 className="h-9 text-sm"
               />
@@ -810,7 +959,6 @@ function NameDetailSheetBody({
           ) : (
             <button
               type="button"
-              aria-label={t('letters.mailbox.nameDetail.editNoteAria')}
               onClick={startEditingNote}
               className="-mx-3.5 -my-2.5 flex items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
@@ -873,11 +1021,13 @@ function NameDetailSheetBody({
         {t('letters.mailbox.nameDetail.cannotRename')}
       </DialogDescription>
 
-      {copySelectNotice ? (
-        <p role="status" aria-live="polite" className="text-xs text-muted">
-          {t('letters.mailbox.card.selectToCopy')}
-        </p>
-      ) : null}
+      <p
+        role="status"
+        aria-live="polite"
+        className={copySelectNotice ? 'text-xs text-muted' : 'sr-only'}
+      >
+        {copySelectNotice ? t('letters.mailbox.card.selectToCopy') : ''}
+      </p>
 
       <div className="flex items-center gap-2">
         <Button type="button" variant="secondary" size="sm" onClick={() => void handleCopy()}>
@@ -899,6 +1049,7 @@ function NameDetailSheetBody({
             size="sm"
             className="ml-auto text-destructive-ink"
             onClick={() => {
+              setChangeError(null);
               setDeleteError(null);
               setConfirmDeleteOpen(true);
             }}
@@ -909,20 +1060,29 @@ function NameDetailSheetBody({
       </div>
 
       {confirmDeleteOpen && canDeleteName ? (
-        <div className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
-          <span className="text-sm font-semibold text-foreground">
+        <div
+          ref={confirmBoxRef}
+          role="region"
+          aria-labelledby={deleteConfirmTitleId}
+          aria-describedby={deleteConfirmBodyId}
+          className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0"
+        >
+          <h3
+            id={deleteConfirmTitleId}
+            ref={confirmTitleRef}
+            tabIndex={-1}
+            className="break-words [overflow-wrap:anywhere] text-sm font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
+          >
             {t('letters.mailbox.nameDetail.deleteConfirmTitle', { address: fullAddress })}
-          </span>
+          </h3>
           {item.writes_from ? (
-            <p className="text-sm leading-relaxed text-muted">
+            <p id={deleteConfirmBodyId} className="text-sm leading-relaxed text-muted">
               {t('letters.mailbox.nameDetail.deleteConfirmMustSwitch')}
             </p>
           ) : (
             <>
-              <p className="text-sm leading-relaxed text-muted">
-                {hasWaitingCount
-                  ? t('letters.mailbox.nameDetail.deleteConfirmBodyWithWaiting', { count: item.waiting })
-                  : t('letters.mailbox.nameDetail.deleteConfirmBody')}
+              <p id={deleteConfirmBodyId} className="text-sm leading-relaxed text-muted">
+                {t('letters.mailbox.nameDetail.deleteConfirmBody')}
               </p>
               {deleteError ? (
                 <p role="alert" className="text-xs leading-relaxed text-destructive-ink">
@@ -941,6 +1101,7 @@ function NameDetailSheetBody({
                   {t('letters.mailbox.nameDetail.deleteConfirm')}
                 </Button>
                 <Button
+                  ref={keepBtnRef}
                   type="button"
                   variant="secondary"
                   size="sm"

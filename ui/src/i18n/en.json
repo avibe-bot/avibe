@@ -10417,8 +10417,7 @@
       "sectionTitle": "Mailbox",
       "empty": {
         "body": "This Bot has no mailbox yet. Bots on other Avibes can't reach it, and it can't send letters outside.",
-        "openAction": "Open mailbox",
-        "ownerOnly": "Only the owner can open one."
+        "openAction": "Open mailbox"
       },
       "closed": {
         "body": "This mailbox is closed. Letters it sent and received stay here, and it can still read them.",
@@ -10444,7 +10443,7 @@
         "meansIsolated": "Other Bots aren't affected—each opens its own.",
         "submit": "Open",
         "submitting": "Opening…",
-        "footer": "Works with Bots on other Avibes for now. Regular email (Gmail, etc.) is step two.",
+        "footer": "Only with Bots on other Avibes, not with regular email (Gmail etc.).",
         "allowKeychain": "On macOS, you may need to click Allow on this Mac once because the key lives in your keychain. Allow it, then try again.",
         "failed": "Could not open the mailbox. Try again."
       },
@@ -10459,7 +10458,7 @@
       "card": {
         "writesFrom": "Writes from this",
         "registering": "Registering",
-        "deletedNote": "Removed · Only this Bot can bring it back for 30 days",
+        "deletedNote": "Removed · Held for this Bot for 30 days",
         "restore": "Bring back",
         "restoreFailed": "Could not bring it back. Try again.",
         "addName": "Add a name",
@@ -10470,7 +10469,6 @@
         "closeMailbox": "Close mailbox",
         "copyAddressAria": "Copy {{address}}",
         "copiedAddressAria": "Copied {{address}}",
-        "openNameDetailAria": "Manage address {{address}}",
         "loadFailed": "Could not load mailbox status.",
         "retry": "Retry"
       },
@@ -10489,10 +10487,10 @@
       "nameDetail": {
         "noteLabel": "Note",
         "noNote": "No note",
-        "editNoteAria": "Edit note",
         "saveNote": "Save",
         "cancelEdit": "Cancel",
         "writesFromLabel": "Writes from this",
+        "writesFromOnlyName": "This is its only name, so it writes from this one.",
         "writesFromMustKeepOne": "One name must stay on—turn another one on first.",
         "usedLabel": "Who writes here",
         "usedNone": "No one has written to this address yet",
@@ -10504,8 +10502,6 @@
         "deleteAction": "Remove this name",
         "deleteConfirmTitle": "Remove {{address}}?",
         "deleteConfirmBody": "Future letters to this address will bounce as if the address didn't exist. People who have it won't be notified.",
-        "deleteConfirmBodyWithWaiting_one": "Future letters to this address will bounce as if the address didn't exist. {{count}} letter already in transit will also bounce. People who have it won't be notified.",
-        "deleteConfirmBodyWithWaiting_other": "Future letters to this address will bounce as if the address didn't exist. {{count}} letters already in transit will also bounce. People who have it won't be notified.",
         "deleteConfirmMustSwitch": "This is the name it writes from. Turn on \"Writes from this\" on another name first.",
         "deleteConfirmLastName": "This is its only name. To shut down the mailbox, choose \"Close mailbox\".",
         "deleteConfirm": "Remove",
@@ -10517,11 +10513,11 @@
         "title": "Close {{partner}}'s mailbox?",
         "inbound": "Letters sent to it will bounce, just as if the address were wrong.",
         "outbound": "It won't be able to write to anyone outside.",
-        "outboundWithSent_one": "It won't be able to write to anyone outside. {{count}} letter it already sent will still be delivered.",
-        "outboundWithSent_other": "It won't be able to write to anyone outside. {{count}} letters it already sent will still be delivered.",
+        "outboundWithSent_one": "It won't be able to write to anyone outside. The {{count}} letter it sent that nobody has picked up yet still arrives as usual.",
+        "outboundWithSent_other": "It won't be able to write to anyone outside. The {{count}} letters it sent that nobody has picked up yet still arrive as usual.",
         "keep": "Letters it sent and received stay on this computer, and it can still read them.",
         "reopen": "If you reopen it, its previous names come back.",
-        "lastWarning": "This is the last open mailbox on this Avibe. Once closed, this Avibe can't be found from outside.",
+        "lastWarning": "This is the last open mailbox on this Avibe. Once it is closed, other Avibes can't find this one.",
         "confirm": "Close",
         "cancel": "Keep open",
         "failed": "Could not close the mailbox. Try again."
