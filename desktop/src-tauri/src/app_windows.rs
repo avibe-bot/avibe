@@ -402,26 +402,31 @@ impl Cleanup {
     }
 }
 
-fn retire_window_step<W>(
+fn retire_window_step<V, W>(
     observed: &AtomicBool,
     directory: &Mutex<Option<tempfile::TempDir>>,
-    find_owned: impl Fn() -> Option<W>,
-    retire_and_destroy: impl FnOnce(W) -> Result<(), String>,
+    find_webview: impl Fn() -> Option<V>,
+    find_window: impl Fn() -> Option<W>,
+    retire_webview: impl FnOnce(V) -> Result<(), String>,
+    destroy_window: impl FnOnce(W) -> Result<(), String>,
 ) -> Result<(), String> {
-    if let Some(window) = find_owned() {
+    let step = if let Some(view) = find_webview() {
         observed.store(true, Ordering::SeqCst);
-        let retired = retire_and_destroy(window);
-        let removed = if find_owned().is_none() {
-            crate::instance_store::remove_store_directory(&mut directory.lock().expect("directory"))
-        } else {
-            Err("app_window_still_registered".to_owned())
-        };
-        return retired.and(removed);
-    }
-    if !observed.load(Ordering::SeqCst) {
+        let physical = find_window();
+        let erased = retire_webview(view);
+        let destroyed = physical.or_else(&find_window).map_or(Ok(()), destroy_window);
+        erased.and(destroyed)
+    } else if !observed.load(Ordering::SeqCst) {
         return Err("app_window_retirement_unobserved".to_owned());
-    }
-    crate::instance_store::remove_store_directory(&mut directory.lock().expect("directory"))
+    } else {
+        find_window().map_or(Ok(()), destroy_window)
+    };
+    let removed = if find_webview().is_none() && find_window().is_none() {
+        crate::instance_store::remove_store_directory(&mut directory.lock().expect("directory"))
+    } else {
+        Err("app_window_still_registered".to_owned())
+    };
+    step.and(removed)
 }
 
 /// Shared discovery, independent of the live label index. Snapshots retain the
@@ -1504,16 +1509,16 @@ fn begin_retirement(app: &AppHandle, label: &str, entry: &Arc<AppWindow>) -> Cle
                             .get_webview_window(&label_owned)
                             .filter(|window| owned.document.owns(window.as_ref()))
                     },
+                    || app_owned.get_window(&label_owned),
                     |window| {
                         let _ = window.hide();
-                        let erased = if owned.runtime.disposable {
+                        if owned.runtime.disposable {
                             crate::instance_store::retire(window.as_ref())
                         } else {
                             crate::instance_store::destroy_completed(window.as_ref())
-                        };
-                        let destroyed = crate::instance_store::destroy_window_completed(&window);
-                        erased.and(destroyed)
+                        }
                     },
+                    |window| crate::instance_store::destroy_window_completed(&window),
                 )
             })
             .await
@@ -2100,7 +2105,16 @@ mod tests {
         let run_step = |obs: &Arc<AtomicBool>, dir: &Arc<Mutex<Option<tempfile::TempDir>>>| {
             let obs = obs.clone();
             let dir = dir.clone();
-            async move { retire_window_step(&obs, &dir, || Option::<()>::None, |_| Ok(())) }
+            async move {
+                retire_window_step(
+                    &obs,
+                    &dir,
+                    || Option::<()>::None,
+                    || Option::<()>::None,
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )
+            }
         };
         settle_close(&entry.retired, &asking, async { true }, || async {
             let result = begin_synthetic(&records, "closed", &entry, run_step(&observed, &directory)).await;
@@ -2138,9 +2152,11 @@ mod tests {
                     &observed,
                     &directory,
                     || present.load(Ordering::SeqCst).then_some(()),
+                    || present.load(Ordering::SeqCst).then_some(()),
+                    |()| Err("instance store erasure timed out".into()),
                     |()| {
                         present.store(false, Ordering::SeqCst);
-                        Err("instance store erasure timed out".into())
+                        Ok(())
                     },
                 )
             })
@@ -2159,6 +2175,8 @@ mod tests {
                     &observed,
                     &directory,
                     || present.load(Ordering::SeqCst).then_some(()),
+                    || present.load(Ordering::SeqCst).then_some(()),
+                    |()| panic!("webview is already gone"),
                     |()| panic!("window is already gone"),
                 )
             })
@@ -2167,7 +2185,7 @@ mod tests {
         assert_eq!(second, Ok(()));
         assert!(records.lock().unwrap().snapshot().is_empty());
 
-        // 2. While the view is still registered, retries keep failing closed
+        // 2. While the WebView is still registered, retries keep failing closed
         // and never drop or delete the directory.
         let live_records = Arc::new(Mutex::new(RetiredWork::default()));
         let live_entry = Arc::new(SyntheticWindow::default());
@@ -2183,7 +2201,9 @@ mod tests {
                     &obs,
                     &dir,
                     || Some(()),
+                    || Some(()),
                     |()| Err("instance store erasure timed out".into()),
+                    |()| Ok(()),
                 )
             })
             .await;
@@ -2192,8 +2212,79 @@ mod tests {
             assert_eq!(live_records.lock().unwrap().snapshot().len(), 1);
         }
 
-        // 3. While the directory cannot be removed, retries keep failing closed
-        // even after the view is gone; once removable, the next retry settles.
+        // 3. If WebView destruction succeeds but physical window destruction
+        // times out, retries keep trying physical window destruction and fail
+        // closed until both registrations disappear.
+        let win_records = Arc::new(Mutex::new(RetiredWork::default()));
+        let win_entry = Arc::new(SyntheticWindow::default());
+        let win_observed = Arc::new(AtomicBool::new(false));
+        let view_alive = Arc::new(AtomicBool::new(true));
+        let phys_alive = Arc::new(AtomicBool::new(true));
+        let destroy_calls = Arc::new(AtomicU64::new(0));
+        let win_dir = tempfile::tempdir().unwrap();
+        let win_path = win_dir.path().to_path_buf();
+        let win_directory = Arc::new(Mutex::new(Some(win_dir)));
+        for attempt in 0..2 {
+            let obs = win_observed.clone();
+            let v_alive = view_alive.clone();
+            let p_alive = phys_alive.clone();
+            let calls = destroy_calls.clone();
+            let dir = win_directory.clone();
+            let res = begin_synthetic(&win_records, "phys-stuck", &win_entry, async move {
+                retire_window_step(
+                    &obs,
+                    &dir,
+                    || v_alive.load(Ordering::SeqCst).then_some(()),
+                    || p_alive.load(Ordering::SeqCst).then_some(()),
+                    |()| {
+                        v_alive.store(false, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |()| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Err("app window destruction timed out".into())
+                    },
+                )
+            })
+            .await;
+            assert_eq!(
+                res,
+                Err("app window destruction timed out".into()),
+                "attempt {attempt} must fail while physical window remains"
+            );
+            assert!(win_path.exists());
+            assert_eq!(win_records.lock().unwrap().snapshot().len(), 1);
+        }
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 2);
+        let settled_win = {
+            let obs = win_observed.clone();
+            let v_alive = view_alive.clone();
+            let p_alive = phys_alive.clone();
+            let calls = destroy_calls.clone();
+            let dir = win_directory.clone();
+            begin_synthetic(&win_records, "phys-stuck", &win_entry, async move {
+                retire_window_step(
+                    &obs,
+                    &dir,
+                    || v_alive.load(Ordering::SeqCst).then_some(()),
+                    || p_alive.load(Ordering::SeqCst).then_some(()),
+                    |()| panic!("webview is already gone"),
+                    |()| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        p_alive.store(false, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+            })
+            .await
+        };
+        assert_eq!(settled_win, Ok(()));
+        assert_eq!(destroy_calls.load(Ordering::SeqCst), 3);
+        assert!(!win_path.exists());
+        assert!(win_records.lock().unwrap().snapshot().is_empty());
+
+        // 4. While the directory cannot be removed, retries keep failing closed
+        // even after the view and window are gone; once removable, the next retry settles.
         let locked_records = Arc::new(Mutex::new(RetiredWork::default()));
         let locked_entry = Arc::new(SyntheticWindow::default());
         let locked_observed = Arc::new(AtomicBool::new(false));
@@ -2230,9 +2321,11 @@ mod tests {
                     &obs,
                     &dir,
                     || pres.load(Ordering::SeqCst).then_some(()),
+                    || pres.load(Ordering::SeqCst).then_some(()),
+                    |()| Err("instance store erasure timed out".into()),
                     |()| {
                         pres.store(false, Ordering::SeqCst);
-                        Err("instance store erasure timed out".into())
+                        Ok(())
                     },
                 )
             })
@@ -2256,6 +2349,8 @@ mod tests {
                 &locked_observed,
                 &locked_directory,
                 || locked_present.load(Ordering::SeqCst).then_some(()),
+                || locked_present.load(Ordering::SeqCst).then_some(()),
+                |()| panic!("webview is already gone"),
                 |()| panic!("window is already gone"),
             )
         })

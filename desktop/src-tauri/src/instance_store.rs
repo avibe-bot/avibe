@@ -116,7 +116,7 @@ pub fn destroy_completed(window: &Webview) -> Result<(), String> {
 
 /// The WebView store is retired first; then observe physical App-window removal
 /// on the same native event mechanism before releasing its directory receipt.
-pub(crate) fn destroy_window_completed(window: &tauri::WebviewWindow) -> Result<(), String> {
+pub(crate) fn destroy_window_completed(window: &tauri::Window) -> Result<(), String> {
     let app = window.app_handle();
     let label = window.label();
     if app.get_window(label).is_some() {
