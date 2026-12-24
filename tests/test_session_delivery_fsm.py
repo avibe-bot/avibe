@@ -10314,6 +10314,29 @@ def test_send_now_does_not_partially_steer_unavailable_attachments(managers, tmp
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
+async def test_archive_cancel_and_late_completion_cannot_stop_the_restored_chat(managers):
+    manager, _, engine, _, starts = managers
+    old, old_context = await _activate(manager)
+    queued = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="obsolete"), context=_context())
+    with engine.begin() as conn:
+        archived = workbench_sessions_service.archive_session(conn, "ses_fsm")
+        with pytest.raises(workbench_sessions_service.RestoreError, match="archive_unfinished"):
+            workbench_sessions_service.restore_session(conn, "ses_fsm")
+    assert archived["archive_turn_id"] == old
+    assert _row(engine, queued.delivery_id)["state"] == "retired"
+    manager._terminalize_durable_turn(old, "canceled", settled_by="stopped")
+    with engine.begin() as conn:
+        workbench_sessions_service.restore_session(conn, "ses_fsm")
+    new, _ = await _activate(manager, text="new request")
+    result = await manager.cancel("ses_fsm", archive_turn_id=archived["archive_turn_id"])
+    assert result["code"] == "not_in_flight"
+    assert manager.on_native_terminal(old_context, outcome="completed") is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, "ses_fsm")["id"] == new
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
+    assert [text for _, text in starts] == ["primary", "new request"]
+
+
 def test_archive_keeps_unknown_and_materializes_late_positive_evidence(managers) -> None:
     first, restarted, engine, _engine_b, starts = managers
 
@@ -10330,6 +10353,8 @@ def test_archive_keeps_unknown_and_materializes_late_positive_evidence(managers)
     )
     with engine.begin() as conn:
         workbench_sessions_service.archive_session(conn, "ses_fsm")
+        with pytest.raises(workbench_sessions_service.RestoreError, match="archive_unfinished"):
+            workbench_sessions_service.restore_session(conn, "ses_fsm")
     assert _row(engine, str(admitted.delivery_id))["state"] == "claimed"
     restarted._active_identity = lambda _b, _s, logical: (logical, f"native-{logical}")
     asyncio.run(restarted.recover_durable_delivery_state())

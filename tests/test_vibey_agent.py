@@ -2530,6 +2530,23 @@ async def test_user_metadata_cannot_trigger_vibey_resume(
     assert harness.controller.im_client.sent[-1] == "answered"
 
 
+async def test_restored_chat_uses_its_original_transcript(engine, session, tmp_path, published):
+    from storage.workbench_sessions_service import archive_session, restore_session
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("a plum"))], [Done(assistant("still a plum"))]])
+    first = harness.request("pick a fruit")
+    await harness.agent.handle_message(first)
+    with engine.begin() as conn:
+        message_deliveries.terminalize_turn(conn, _turn(first.context), outcome="completed",
+                                           settled_by="terminal_result", evidence_kind="terminal_result")
+        archive_session(conn, session)
+    with engine.begin() as conn:
+        restore_session(conn, session)
+    await harness.new_agent().handle_message(harness.request("which fruit?"))
+    sent = str(harness.provider.requests[1].messages)
+    assert "pick a fruit" in sent and "a plum" in sent and "which fruit?" in sent
+
+
 async def test_a_transient_failure_shows_one_notice_after_five_continuations(
     engine, session, tmp_path, published, continuation_policy
 ) -> None:

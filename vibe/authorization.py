@@ -767,6 +767,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("POST", r"^/api/sessions/[^/]+/cli-activity$"),
         ("POST", r"^/api/sessions/[^/]+/fork$"),
         ("PATCH", r"^/api/sessions/[^/]+$"),
+        ("POST", r"^/api/sessions/[^/]+/restore$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
         ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
         ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),

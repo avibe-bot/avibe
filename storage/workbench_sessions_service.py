@@ -2424,6 +2424,77 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
     return items
 
 
+class RestoreError(Exception):
+    def __init__(self, code: str, status: int = 409):
+        self.code, self.status = code, status
+        super().__init__(code)
+
+
+def archive_unfinished():
+    """Correlated with agent_sessions; also used for a page of archived chats."""
+    from storage import message_deliveries as delivery_store
+    from storage.delivery_states import DELIVERY_STATE_MATRIX
+
+    sid = agent_sessions.c.id
+    live = [state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"]
+    return or_(
+        delivery_store.open_turn_keys(session_turns.c.session_id == sid).exists(),
+        select(agent_runs.c.id).where(
+            agent_runs.c.session_id == sid, agent_runs.c.status.in_(_ACTIVE_RUN_STATUSES),
+        ).exists(),
+        select(message_deliveries.c.id).where(
+            message_deliveries.c.session_id == sid, message_deliveries.c.state.in_(live),
+        ).exists(),
+    )
+
+
+def restore_blocker(
+    conn: Connection, context: AuthorizationContext, session_id: str, *, project_archived: bool, unfinished: bool,
+) -> str | None:
+    """Same Member authority as archive (including Show Page management)."""
+    if not context.has_role("member"):
+        return "forbidden"
+    if not _has_runtime_management_access(context) and not project_access_service.role_allows(
+        project_access_service.get_effective_session_role(conn, context, session_id), "editor",
+    ):
+        return "forbidden"
+    if project_archived:
+        return "project_archived"
+    return "archive_unfinished" if unfinished else None
+
+
+def restore_session(
+    conn: Connection, session_id: str, *, authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reopen a chat, never its old work. Serialize with archive and other restores."""
+    context = require_instance_role(authorization_context, "member")
+    reserve_write_lock(conn)
+    if session_id == WORKSPACE_NOTICE_SESSION_ID or is_bot_session(conn, session_id):
+        raise RestoreError("reserved_session", 403)
+    session = get_session(conn, session_id, authorization_context=context)
+    scope = session["scope_id"]
+    if session["visibility"] != "foreground" or (
+        scope is not None and not project_access_service.project_id_from_scope_id(scope)
+    ):
+        raise RestoreError("not_chat")
+    if session["status"] == "active":
+        return session
+    project, enabled, unfinished = conn.execute(
+        select(scopes.c.id, scope_settings.c.enabled, archive_unfinished())
+        .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
+                     .outerjoin(scope_settings, scope_settings.c.scope_id == scopes.c.id))
+        .where(agent_sessions.c.id == session_id)
+    ).one()
+    code = restore_blocker(conn, context, session_id, project_archived=enabled == 0, unfinished=unfinished)
+    if code:
+        raise RestoreError(code, 403 if code == "forbidden" else 409)
+    conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(
+        status="active", scope_id=project, updated_at=_utc_now_iso(),
+        session_anchor=f"restored:{session_id}:{uuid.uuid4().hex}",
+    ))
+    return dict(get_session(conn, session_id, authorization_context=context), restored=True)
+
+
 def archive_session(
     conn: Connection,
     session_id: str,
@@ -2431,10 +2502,9 @@ def archive_session(
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     user_context: Any = None,
 ) -> dict[str, Any]:
-    """Permanently archive a session and reclaim everything bound to it.
+    """Archive a session and permanently reclaim everything bound to it.
 
-    Archive is terminal (there is no un-archive) — so we don't just flip a flag,
-    we tear down the resources that would otherwise keep firing into a hidden
+    We tear down the resources that would otherwise keep firing into a hidden
     session: affected scheduled tasks + callback-targeted watches are soft-deleted,
     queued/running runs are cancelled, and the Show Page is taken offline. All of it rides the
     caller's transaction so the teardown is atomic with the status flip.
@@ -2597,6 +2667,10 @@ def archive_session(
     )
 
     payload = get_session(conn, session_id, authorization_context=context)
+    # A delayed Stop must not hit a successor after the conversation returns.
+    owner = delivery_store.active_turn(conn, session_id)
+    if owner:
+        payload["archive_turn_id"] = owner["id"]
     payload["reclaimed"] = reclaimed
     payload["revoked_vault_grant_scopes"] = revoked_vault_grant_scopes
     return payload

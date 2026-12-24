@@ -106,7 +106,8 @@ def test_archive_reclaims_bound_resources(tmp_path: Path) -> None:
     db_path = tmp_path / "vibe.sqlite"
     service = SQLiteSessionsService(db_path)
     try:
-        sid = _bind_session(service, channel="C1", anchor="slack_C1", native="nat1")
+        with service.engine.begin() as conn:
+            sid = wss.create_session(conn, scope_id=None, agent_backend="codex")["id"]
     finally:
         service.close()
 
@@ -211,6 +212,11 @@ def test_archive_reclaims_bound_resources(tmp_path: Path) -> None:
     assert result["reclaimed"] == {"tasks": 1, "watches": 1, "runs": 2, "queued": 0}
     assert {scope["grant_id"] for scope in result["revoked_vault_grant_scopes"]} == {grant["id"], reserved_grant["id"]}
 
+    with engine.begin() as conn:
+        with pytest.raises(wss.RestoreError, match="archive_unfinished"):
+            wss.restore_session(conn, sid)
+        conn.execute(agent_runs.update().where(agent_runs.c.id == "run_r").values(status="canceled"))
+        assert wss.restore_session(conn, sid)["status"] == "active"
     with engine.connect() as conn:
         live_defs = (
             conn.execute(

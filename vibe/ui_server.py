@@ -13755,6 +13755,31 @@ async def sessions_cli_activity(session_id: str):
     return jsonify({"ok": True})
 
 
+@app.route("/api/sessions/<session_id>/restore", methods=["POST"])
+async def sessions_restore(session_id: str):
+    from storage import workbench_sessions_service as sessions
+    from vibe.sse_broker import broker
+
+    engine = await asyncio.to_thread(_projects_engine)
+    try:
+        session = await _session_db(
+            engine.begin, sessions.restore_session, session_id,
+            authorization_context=getattr(g, "authorization_context", None),
+        )
+    except sessions.RestoreError as err:
+        return jsonify({"code": err.code}), err.status
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    except PermissionError:
+        return jsonify({"code": "forbidden"}), 403
+    if session.pop("restored", False):
+        broker.publish("session.activity", {
+            "session_id": session_id, "event": "restored", "visibility": session["visibility"],
+            "scope_id": session["scope_id"], "project_id": session["project_id"],
+        })
+    return jsonify({"session": session})
+
+
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
 def sessions_archive_preview(session_id: str):
     """Counts of resources archiving this session will permanently reclaim
@@ -13782,14 +13807,14 @@ def _publish_session_archived(session_id: str) -> None:
     broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "archived"})
 
 
-async def _archive_cancel_turn(session_id: str) -> None:
+async def _archive_cancel_turn(session_id: str, archive_turn_id: str) -> None:
     """Best-effort, background cancel of an in-flight turn for a just-archived
     session — kept off the archive request path so a slow/refused backend
     interrupt never delays the response or broadcast."""
     from vibe import internal_client
 
     try:
-        await internal_client.cancel_dispatch(session_id)
+        await internal_client.cancel_dispatch(session_id, archive_turn_id=archive_turn_id)
     except internal_client.InternalServerUnavailable:
         pass
     except Exception:
@@ -14008,7 +14033,8 @@ async def sessions_archive(session_id: str):
     loop = asyncio.get_running_loop()
     if revoked_vault_scopes:
         loop.create_task(_archive_release_vault_scopes(session_id, revoked_vault_scopes))
-    loop.create_task(_archive_cancel_turn(session_id))
+    if archive_turn_id := session.pop("archive_turn_id", None):
+        loop.create_task(_archive_cancel_turn(session_id, archive_turn_id))
 
     return jsonify(session)
 
