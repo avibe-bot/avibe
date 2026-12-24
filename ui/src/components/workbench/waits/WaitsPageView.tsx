@@ -299,12 +299,7 @@ export function WaitsPageView({
 
   return (
     <div className="mx-auto w-full max-w-[1180px] py-1">
-      <div
-        className={cn(
-          'grid gap-6',
-          hasDetail ? 'grid-cols-1 lg:grid-cols-[minmax(0,1fr)_440px]' : 'grid-cols-1 lg:max-w-[720px]',
-        )}
-      >
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_440px]">
         <div className={cn('min-w-0', hasDetail && 'max-lg:hidden')}>{listColumn}</div>
 
         {hasDetail ? (

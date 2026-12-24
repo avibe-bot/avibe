@@ -325,12 +325,12 @@ describe('WaitsPage', () => {
     });
     expect(await screen.findByText('保留的行')).toBeTruthy();
 
-    // Trigger a failing refresh by switching back or via definitions.updated
+    // Trigger a failing refresh via definitions.updated after the 5s throttle window
     api.listHarnessWaits.mockRejectedValueOnce(new Error('network down'));
     vi.useFakeTimers();
     act(() => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
-      vi.advanceTimersByTime(300);
+      vi.advanceTimersByTime(5100);
     });
     vi.useRealTimers();
 
@@ -339,10 +339,11 @@ describe('WaitsPage', () => {
     expect(screen.getByText('保留的行')).toBeTruthy();
   });
 
-  it('maps ?session= to owner= on GET /api/harness/waits and paginates server-side', async () => {
+  it('maps ?session= to owner= on GET /api/harness/waits, paginates server-side, and keeps page 2 rows across background events', async () => {
     const api = createFakeApi(
       makeWaitsResult([makeWaitRow({ id: 'task_p1', name: '第 1 页任务' })], {
         total: 65,
+        has_more: true,
         counts: { waiting: 65, problem: 0, paused: 0, finished: 0 },
       }),
     );
@@ -360,6 +361,7 @@ describe('WaitsPage', () => {
       makeWaitsResult([makeWaitRow({ id: 'task_p2', name: '第 2 页任务' })], {
         page: 2,
         total: 65,
+        has_more: true,
         counts: { waiting: 65, problem: 0, paused: 0, finished: 0 },
       }),
     );
@@ -369,9 +371,20 @@ describe('WaitsPage', () => {
       { group: 'waiting', owner: 'ses_pm', q: undefined, page: 2, limit: 30 },
       { handleError: false, cache: false },
     );
+
+    // On page 2, background definitions.updated must not replace the user's rows.
+    const callsBefore = api.listHarnessWaits.mock.calls.length;
+    vi.useFakeTimers();
+    act(() => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(6000);
+    });
+    vi.useRealTimers();
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(callsBefore);
+    expect(screen.getByText('第 2 页任务')).toBeTruthy();
   });
 
-  it('coalesces a storm of definitions.updated events into one read and defers while hidden', async () => {
+  it('throttles definitions.updated to at most one read per 5s, follows the last event with a trailing read, skips while hidden, and reads once on return', async () => {
     const api = createFakeApi();
     apiRef.current = api;
 
@@ -380,28 +393,104 @@ describe('WaitsPage', () => {
     expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
 
     vi.useFakeTimers();
+    // Storm of events right after load: no read before 5s, then exactly one read.
     act(() => {
       for (let i = 0; i < 12; i += 1) {
         eventHandlersRef.current?.onDefinitionsUpdated?.();
       }
-      vi.advanceTimersByTime(300);
+      vi.advanceTimersByTime(4500);
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+      await Promise.resolve();
     });
     expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
 
-    // While hidden, events must not trigger fetches.
+    // Another event shortly after gets one trailing read once 5s elapses.
+    act(() => {
+      eventHandlersRef.current?.onDefinitionsUpdated?.();
+      vi.advanceTimersByTime(4500);
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+      await Promise.resolve();
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(3);
+
+    // While hidden, events must not trigger fetches even past 5s.
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     act(() => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
-      vi.advanceTimersByTime(500);
+      vi.advanceTimersByTime(6000);
     });
-    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(3);
 
     // Returning to visible triggers one read.
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     act(() => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(4);
+  });
+
+  it('debounces search by ~300ms and ignores a late response from an earlier query', async () => {
+    let resolveSlow!: (value: HarnessWaitsResult) => void;
+    let resolveFast!: (value: HarnessWaitsResult) => void;
+    const api = createFakeApi(makeWaitsResult([makeWaitRow({ id: 'init', name: '初始行' })]));
+    apiRef.current = api;
+
+    renderWaitsPage();
+    expect(await screen.findByText('初始行')).toBeTruthy();
+
+    vi.useFakeTimers();
+    const input = screen.getByPlaceholderText('搜索…');
+
+    api.listHarnessWaits.mockReturnValueOnce(
+      new Promise<HarnessWaitsResult>((resolve) => {
+        resolveSlow = resolve;
+      }),
+    );
+    fireEvent.change(input, { target: { value: '旧词' } });
+    // Before 300ms: no search request yet.
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
+
+    // Past 300ms: first search fires.
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
+
+    // User types a newer query whose response arrives first.
+    api.listHarnessWaits.mockReturnValueOnce(
+      new Promise<HarnessWaitsResult>((resolve) => {
+        resolveFast = resolve;
+      }),
+    );
+    fireEvent.change(input, { target: { value: '新词' } });
+    act(() => {
+      vi.advanceTimersByTime(350);
+    });
     expect(api.listHarnessWaits).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+
+    await act(async () => {
+      resolveFast(makeWaitsResult([makeWaitRow({ id: 'fast', name: '最新查询结果' })]));
+    });
+    expect(await screen.findByText('最新查询结果')).toBeTruthy();
+
+    // Late answer from the earlier query must NOT overwrite the newer result.
+    await act(async () => {
+      resolveSlow(makeWaitsResult([makeWaitRow({ id: 'slow', name: '过期查询结果' })]));
+    });
+    expect(screen.getByText('最新查询结果')).toBeTruthy();
+    expect(screen.queryByText('过期查询结果')).toBeNull();
   });
 
   it('holds row order while a pointer is on the list and flushes on leave', async () => {
@@ -424,7 +513,7 @@ describe('WaitsPage', () => {
     vi.useFakeTimers();
     await act(async () => {
       eventHandlersRef.current?.onDefinitionsUpdated?.();
-      vi.advanceTimersByTime(300);
+      vi.advanceTimersByTime(5100);
       await Promise.resolve();
     });
     vi.useRealTimers();

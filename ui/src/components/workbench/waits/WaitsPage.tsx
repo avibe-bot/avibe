@@ -35,7 +35,9 @@ import { WaitOpenView, type WaitRunNowFeedback } from './WaitOpenView';
 import { WaitsPageView } from './WaitsPageView';
 
 const PAGE_LIMIT = 30;
+const SEARCH_DEBOUNCE_MS = 300;
 const EVENT_COALESCE_MS = 250;
+const EVENT_MIN_INTERVAL_MS = 5000;
 
 const EMPTY_COUNTS: HarnessWaitCounts = {
   waiting: 0,
@@ -116,6 +118,7 @@ export function WaitsPage() {
   const [waits, setWaits] = useState<HarnessWaitRow[]>([]);
   const [counts, setCounts] = useState<HarnessWaitCounts>(EMPTY_COUNTS);
   const [total, setTotal] = useState(0);
+  const [serverHasMore, setServerHasMore] = useState<boolean | null>(null);
   const [hasLoadedList, setHasLoadedList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -159,6 +162,7 @@ export function WaitsPage() {
   const listSeqRef = useRef(0);
   const listInFlightRef = useRef(false);
   const listPendingBackgroundRef = useRef(false);
+  const lastListReadAtRef = useRef(0);
   const detailSeqRef = useRef(0);
   const runningNowKeyRef = useRef<string | null>(null);
 
@@ -169,11 +173,12 @@ export function WaitsPage() {
 
   const queryKey = `${group}\0${ownerParam ?? ''}\0${debouncedSearch}\0${page}`;
   const queryKeyRef = useLatestRef(queryKey);
+  const pageRef = useLatestRef(page);
   const selectionRef = useLatestRef(selection);
 
-  // Debounce search input.
+  // Debounce search input (~300ms after the user stops typing).
   useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [search]);
 
@@ -238,6 +243,7 @@ export function WaitsPage() {
     setWaits(result.waits);
     setCounts(result.counts);
     setTotal(result.total);
+    setServerHasMore(typeof result.has_more === 'boolean' ? result.has_more : null);
     setHasLoadedList(true);
     setListError(null);
   }, []);
@@ -276,14 +282,20 @@ export function WaitsPage() {
   }, [flushDeferredList]);
 
   const fetchListRef = useRef<(opts?: { background?: boolean }) => Promise<void>>(async () => {});
+  const scheduleCoalescedRefreshRef = useRef<(includeOpened: boolean) => void>(() => {});
 
   const fetchList = useCallback(
     (opts?: { background?: boolean }): Promise<void> => {
       const background = opts?.background === true;
+      // Keep rows stable when the user has scrolled into page 2+ on background events.
+      if (background && page > 1) {
+        return Promise.resolve();
+      }
       const reqQueryKey = `${group}\0${ownerParam ?? ''}\0${debouncedSearch}\0${page}`;
       const seq = listSeqRef.current + 1;
       listSeqRef.current = seq;
       listInFlightRef.current = true;
+      lastListReadAtRef.current = Date.now();
       if (!background) {
         deferredListRef.current = null;
       }
@@ -301,13 +313,14 @@ export function WaitsPage() {
         .then(
           (result) => {
             if (listSeqRef.current !== seq) return;
-            if (background && isListHeld()) {
+            if (background && (isListHeld() || pageRef.current > 1)) {
               deferredListRef.current = { queryKey: reqQueryKey, result };
               return;
             }
             setWaits(result.waits);
             setCounts(result.counts);
             setTotal(result.total);
+            setServerHasMore(typeof result.has_more === 'boolean' ? result.has_more : null);
             setHasLoadedList(true);
             setListError(null);
           },
@@ -323,13 +336,13 @@ export function WaitsPage() {
             if (listPendingBackgroundRef.current) {
               listPendingBackgroundRef.current = false;
               if (document.visibilityState !== 'hidden') {
-                void fetchListRef.current({ background: true });
+                scheduleCoalescedRefreshRef.current(false);
               }
             }
           }
         });
     },
-    [api, debouncedSearch, group, isListHeld, ownerParam, page, t],
+    [api, debouncedSearch, group, isListHeld, ownerParam, page, pageRef, t],
   );
 
   useEffect(() => {
@@ -403,21 +416,29 @@ export function WaitsPage() {
     (includeOpened: boolean) => {
       if (document.visibilityState === 'hidden') return;
       if (coalesceTimerRef.current !== null) return;
+      const elapsed = Date.now() - lastListReadAtRef.current;
+      const delay = Math.max(EVENT_COALESCE_MS, EVENT_MIN_INTERVAL_MS - elapsed);
       coalesceTimerRef.current = window.setTimeout(() => {
         coalesceTimerRef.current = null;
         if (document.visibilityState === 'hidden') return;
-        if (listInFlightRef.current) {
-          listPendingBackgroundRef.current = true;
-        } else {
-          void fetchListRef.current({ background: true });
+        if (pageRef.current === 1) {
+          if (listInFlightRef.current) {
+            listPendingBackgroundRef.current = true;
+          } else {
+            void fetchListRef.current({ background: true });
+          }
         }
         if (selectionRef.current && includeOpened) {
           void fetchOpenedRef.current(selectionRef.current);
         }
-      }, EVENT_COALESCE_MS);
+      }, delay);
     },
-    [fetchOpenedRef, selectionRef],
+    [fetchOpenedRef, pageRef, selectionRef],
   );
+
+  useEffect(() => {
+    scheduleCoalescedRefreshRef.current = scheduleCoalescedRefresh;
+  }, [scheduleCoalescedRefresh]);
 
   // Subscribe to `definitions.updated` (gathered so an event storm triggers one read)
   // and refresh opened runs on `runs.updated` when an item is open.
@@ -441,18 +462,24 @@ export function WaitsPage() {
     };
   }, [api, scheduleCoalescedRefresh, selectionRef]);
 
-  // Refresh when the page comes back to the front; no polling while hidden.
+  // Refresh once when the page comes back to the front; no reads while hidden.
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return;
-      void fetchListRef.current({ background: true });
+      if (coalesceTimerRef.current !== null) {
+        window.clearTimeout(coalesceTimerRef.current);
+        coalesceTimerRef.current = null;
+      }
+      if (pageRef.current === 1) {
+        void fetchListRef.current({ background: true });
+      }
       if (selectionRef.current) {
         void fetchOpenedRef.current(selectionRef.current);
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [fetchOpenedRef, selectionRef]);
+  }, [fetchOpenedRef, pageRef, selectionRef]);
 
   // Bot lookup maps.
   const botsByHandle = useMemo(() => {
@@ -693,7 +720,7 @@ export function WaitsPage() {
     }
   }, [api, canEdit, fetchList, mutating, openedItem, openedKind, ownerParam, page, setSearchParams, waits.length]);
 
-  const hasMore = page * PAGE_LIMIT < total;
+  const hasMore = serverHasMore ?? page * PAGE_LIMIT < total;
   const detailNode = selection ? (
     <WaitOpenView
       key={selectionKey ?? undefined}

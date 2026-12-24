@@ -378,6 +378,7 @@ export type HarnessWaitsResult = {
   page: number;
   limit: number;
   total: number;
+  has_more?: boolean;
 };
 
 export type HarnessTaskRunNowResult = {

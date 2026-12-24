@@ -31,6 +31,22 @@ const designFrames = frames([
     ),
   },
   {
+    name: 'waits-desktop-none',
+    title: '定时和等待 · 桌面（未打开任何一项，右侧留空）',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: '/harness',
+    fixtures: frameFixtures,
+    render: consolePage(
+      <WaitsListFrame
+        group="waiting"
+        mode="waiting"
+        counts={DEFAULT_COUNTS}
+      />,
+    ),
+  },
+  {
     name: 'waits-desktop',
     title: '定时和等待 · 桌面双栏（左列表，右打开一件）',
     width: 1192,
