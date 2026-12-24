@@ -21,6 +21,7 @@ from core.message_dispatcher import turn_owes_direct_reply
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest
 from core.topics import TopicStore, auto_title
+from modules.agents.native_sessions.base import derive_first_prompt_title
 from modules.agents.vibey.prompt import BOT_REPLY_RULE
 from storage import message_deliveries as deliveries, migrations
 from storage.agent_transcript import SQLiteTranscriptStore
@@ -48,12 +49,25 @@ def rooms(store, app):
 
 @pytest.mark.parametrize(("text", "title"), [
     ("", "New topic"), ("  \nSecond", "New topic"), ("  Title  \r\nDetails", "Title"),
-    ("a" * 400, "a" * 40), ("你好" * 25, "你好" * 20), ("word " * 7 + "longer", " ".join(["word"] * 7)),
-    ("b" * 35 + " test more", "b" * 35 + " test"), ("a" * 38 + "  more", "a" * 38),
-    ("x " + "a" * 37 + " more", "x " + "a" * 37),
 ])
 def test_title_uses_only_the_first_line(text, title):
     assert auto_title(text) == title
+
+
+@pytest.mark.parametrize(("text", "title"), [
+    ('/check @bot **"literal"**', '/check @bot **"literal"**'),
+    ("a" * 400, "a" * 40), ("你好" * 25, "你好" * 20), ("word " * 7 + "longer", " ".join(["word"] * 7)),
+    ("b" * 35 + " test more", "b" * 35 + " test"), ("a" * 38 + "  more", "a" * 38),
+    ("x " + "a" * 37 + " more", "x " + "a" * 37),
+    ("好" * 39 + "🙂啊", "好" * 39 + "🙂"),
+    ("好" * 39 + "👍🏽", "好" * 39),
+    ("好" * 38 + "👩‍💻", "好" * 38),
+    ("好" * 39 + "🇫🇷", "好" * 39),
+])
+def test_first_message_title_boundary_for_chats_and_topics(text, title):
+    assert auto_title(text) == title
+    derived = derive_first_prompt_title(text)
+    assert derived is not None and derived.title == title
 
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram", "slack", "discord", "lark", "feishu", "wechat"])
