@@ -8,13 +8,13 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, literal_column, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_deliveries as store
 from storage.optional_step import StepFailed, optional_step
-from storage.models import messages, state_meta
+from storage.models import MESSAGE_TURN_ID_SQL, messages, state_meta
 
 Row = dict[str, Any]
 logger = logging.getLogger(__name__)
@@ -153,7 +153,12 @@ def _progress(conn: Connection, turn: Row, cut: Row, *, room: bool = False) -> b
     # Every silent IM ending has a boundary trace, even an empty quota cut.
     return bool(cut.get("reply") or cut.get("tool_calls") or cut.get("tool_results")
                 or cut.get("model_output_possible") or cut.get("stream_started")
-                or store.turn_has_native_output(conn, turn["id"], include_boundary=not room))
+                or store.turn_has_native_output(conn, turn["id"], include_boundary=not room)
+                # A mirrored partial answer need not be part of native context.
+                or conn.scalar(select(messages.c.id).where(
+                    literal_column(MESSAGE_TURN_ID_SQL) == turn["id"], messages.c.author == "agent",
+                    messages.c.type.in_(("output", "result", "interim", "assistant")), messages.c.content_text != "",
+                ).limit(1)))
 
 
 def trial_order(conn: Connection, sid: str) -> str | None:
@@ -255,11 +260,15 @@ def _empty_trial(conn: Connection, turn: Row, inputs: list[Row], cut: Row, progr
 def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: bool) -> Row:
     sid, initial = turn["session_id"], turn["initial_delivery_id"]
     receipt = _read(conn, sid)
-    first = not receipt
-    if first:
+    if not receipt:
         receipt = _first(conn, sid, mid, turn["terminal_at"])
     evidence = json.loads(turn["terminal_evidence_json"])
     cut = evidence["ending"]
+    # A receipt spans the outage, but its anchor belongs to just one wait.
+    # A join keeps the owner; an automatic trial consumes and replaces it.
+    # A missing or different owner is never proof the old request still waits.
+    first = not _same_wait(receipt, initial, cut["quota_delivery_id"])
+    receipt["owner"] = cut["quota_delivery_id"]
     trial = initial.startswith("~quota_")
     progress = trial and (receipt.get("progress") == initial or _progress(conn, turn, cut))
     result = {}
@@ -272,8 +281,9 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     if quiet:
         if conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic")).rowcount != 1:
             raise RuntimeError("missing diagnostic")
-    elif staged and not first and not trial and _agent_dispatch(conn, turn, inputs):
-        # The caller gets its own Run notice. Keep the Session's existing line.
+    elif (staged and not first and not trial and _automatic_dispatch(conn, turn, inputs)
+          and not _progress(conn, turn, cut)):
+        # An empty automatic join leaves the existing line in place.
         if conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "notify")
                         .values(type="quota_diagnostic")).rowcount != 1:
             raise RuntimeError("missing dispatch notice")
@@ -292,18 +302,22 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     return result
 
 
-def _agent_dispatch(conn: Connection, turn: Row, inputs: list[Row]) -> bool:
+def _automatic_dispatch(conn: Connection, turn: Row, inputs: list[Row]) -> bool:
     # The Run has already moved to the wait. Check the initiating input, not
     # the mere presence of a Run (which could be steering a person's Turn).
     if len(inputs) != 1 or inputs[0]["id"] != turn["initial_delivery_id"]:
         return False
     origin = store.scheduled_delivery_provenance(store.execution_delivery_payload(conn, inputs[0]))
     spec = origin["platform_specific"] if origin else {}
-    return (spec.get("task_trigger_kind") == "agent_run" and spec.get("source_kind") == "agent"
+    return (spec.get("task_trigger_kind") == "agent_run" and spec.get("source_kind") in {"agent", "callback", "hook"}
             and not store.turn_has_unresolved_steer(conn, turn["id"]))
 
 
-def _held_bot_notice(conn: Connection, turn: Row) -> str | None:
+def _same_wait(receipt: Row, initial: str, owner: str) -> bool:
+    return receipt.get("owner") == owner or (initial.startswith("~quota_") and receipt.get("owner") == initial)
+
+
+def _held_notice(conn: Connection, turn: Row, *, existing_episode: bool) -> str | None:
     from storage import messages_service
     from storage.agent_session_rows import is_bot_session
     from vibe.i18n import t
@@ -311,7 +325,7 @@ def _held_bot_notice(conn: Connection, turn: Row) -> str | None:
     evidence = json.loads(turn["terminal_evidence_json"])
     cut = evidence["ending"]
     sid = turn["session_id"]
-    if not cut.get("held_bot_ending") or not is_bot_session(conn, sid):
+    if not cut.get("held_bot_ending") or not (existing_episode or is_bot_session(conn, sid)):
         return None
     notice = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
     row = messages_service.append(
@@ -421,13 +435,15 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
             elif owner:
                 ids = quota_notices._notice_ids(conn, turn)
                 if not ids and not staged:
-                    # A suppressed Task/Watch failure still became the newest
-                    # cut. Point it at the existing notice, even after Stop.
-                    anchor = _read(conn, sid).get("anchor")
-                    if not anchor:
-                        staged = _held_bot_notice(conn, turn)
-                    if anchor or staged:
-                        ids = [anchor or staged]
+                    # Only reuse a line for its own live request. After Stop
+                    # even a suppressed Project Task needs its own silent line.
+                    receipt = _read(conn, sid)
+                    if _same_wait(receipt, initial, owner) and not _progress(conn, turn, {}):
+                        ids = [receipt["anchor"]]
+                    else:
+                        staged = _held_notice(conn, turn, existing_episode=bool(receipt))
+                        if staged:
+                            ids = [staged]
                 if ids and (not staged or staged == ids[0]):
                     bound = _bind(conn, turn, inputs, ids[0], staged=bool(staged))
                 else:
