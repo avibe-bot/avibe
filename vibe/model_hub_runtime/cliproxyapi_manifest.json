@@ -1,63 +1,13 @@
 {
   "schema_version": 1,
   "name": "cliproxyapi",
-  "version": "v8.1.28",
+  "version": "v8.1.37",
   "source": "avibe-bot/CLIProxyAPI",
-  "source_url": "https://github.com/avibe-bot/CLIProxyAPI/tree/d2eeed23994146dd01da6c0e1f0f2b1705a34a64",
-  "source_sha": "d2eeed23994146dd01da6c0e1f0f2b1705a34a64",
-  "release_tag": "v8.1.28",
-  "asset_release_tag": "model-hub-engine-v8.1.28-4",
+  "source_url": "https://github.com/avibe-bot/CLIProxyAPI/tree/50eb879092fdb1c27fe0a5ebb49d1610e32ffb96",
+  "source_sha": "50eb879092fdb1c27fe0a5ebb49d1610e32ffb96",
+  "release_tag": "v8.1.37",
+  "asset_release_tag": "model-hub-engine-v8.1.37-1",
   "license": "MIT",
-  "assets": [
-    {
-      "platform": "darwin-arm64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_darwin_aarch64.tar.gz",
-      "size_bytes": 51908254,
-      "sha256": "86243e457bb9c101ec80d3fc77b90eae11d1b24158a892175afc4479e308fdda",
-      "binary_sha256": "28a2246ce442d37eda47eb3b45bc78612be09c1c398623a7475d6f750ce574e5",
-      "bin_path": "cli-proxy-api"
-    },
-    {
-      "platform": "darwin-x64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_darwin_amd64.tar.gz",
-      "size_bytes": 55213745,
-      "sha256": "93bc99c25000a5ef6f5076bfdaa8e34aa1d435c004653f47c6fce2123dc63a43",
-      "binary_sha256": "0645ce5e10bf7684b2d98b4576576c8a4e05e5c31b2393fd2f1f8174a2effc1e",
-      "bin_path": "cli-proxy-api"
-    },
-    {
-      "platform": "linux-amd64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_linux_amd64.tar.gz",
-      "size_bytes": 52802959,
-      "sha256": "cc7889b8eb0563410b3ee9885e39812122735ce977698eb944a942cc8045d263",
-      "binary_sha256": "504ac23a13638ca1e8030c34776040c4f963b81ea6b569a9df7b24f9c0f2063d",
-      "bin_path": "cli-proxy-api"
-    },
-    {
-      "platform": "linux-arm64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_linux_aarch64.tar.gz",
-      "size_bytes": 48336318,
-      "sha256": "5d01c6487b90e007f37d09ce0fcf87209de528e70ffa4ed530a2f2fd3e9838f8",
-      "binary_sha256": "0c33587af7654f971023a8ce9a7f88be51280ee08a26905d5962756eeb9535df",
-      "bin_path": "cli-proxy-api"
-    },
-    {
-      "platform": "windows-amd64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_windows_amd64.tar.gz",
-      "size_bytes": 53415683,
-      "sha256": "6f388cc2aa5cb7455215c4b40a1ede2d043914119b877bcb183c4b31741364e4",
-      "binary_sha256": "24346452011b005db701edac816f9b993a868ed4958dbca8032b2e5ab23f886c",
-      "bin_path": "cli-proxy-api.exe"
-    },
-    {
-      "platform": "windows-arm64",
-      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.28-4/CLIProxyAPI_8.1.28_windows_aarch64.tar.gz",
-      "size_bytes": 48641741,
-      "sha256": "e4daf7d248271b193cc552c8185cc03590f5eba51aba1a75dcddf31013127f1c",
-      "binary_sha256": "ea4c6e8b0d3cd10c1cfb1a4de05d3c6b62fe0c84bb81baec1d78edbe9458881a",
-      "bin_path": "cli-proxy-api.exe"
-    }
-  ],
   "build": {
     "builder": "scripts/build_model_hub_engine.py",
     "go_version": "go1.26.10",
@@ -86,8 +36,8 @@
         "sha256": "0162cd93aacd08d1b2b1fe9575ca9b46263c568bb3c73c701023c2ca9ad82baf"
       },
       {
-        "path": "patches/model-hub-cpa-v8.1.28/codex-compat-upstream-item-ids.patch",
-        "sha256": "2be32abeb28727aeab945151f1a06383a44db1628cc3b1b15c5f7742d0e083dc"
+        "path": "patches/model-hub-cpa-v8.1.37/codex-compat-upstream-item-ids.patch",
+        "sha256": "0a7fc8bef35cb8facb05cb57d4ea1cdeddcc54b03a3de81f4e36a4ee87f3e9b0"
       },
       {
         "path": "patches/model-hub-cpa-v8.1.20/claude-retry-headers-on-error-responses.patch",
@@ -95,5 +45,55 @@
       }
     ],
     "source_date_epoch": 0
-  }
+  },
+  "assets": [
+    {
+      "platform": "darwin-arm64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-1/CLIProxyAPI_8.1.37_darwin_aarch64.tar.gz",
+      "size_bytes": 53833336,
+      "sha256": "b71f6541b8fb2e0488a2e487b1470af34bdd707324c97d9009971704fd97964e",
+      "binary_sha256": "f357071a306cb96cc1779aac585b7a1f2e74ab049e19d6bff465b3c6ea09d079",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "darwin-x64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-1/CLIProxyAPI_8.1.37_darwin_amd64.tar.gz",
+      "size_bytes": 57260191,
+      "sha256": "a3a2cf96eed466817d901087a9cf4aad4d27e66fb48184b4bb0572c5f8fdb3db",
+      "binary_sha256": "030295995d52595e518a51daf450bb9042e1150d1e2fc5624a5204dd9452c0ce",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "linux-amd64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-1/CLIProxyAPI_8.1.37_linux_amd64.tar.gz",
+      "size_bytes": 54730360,
+      "sha256": "ac8cb44a9ffc30ce6a6a3d934917970372922e13b9f909d03ea9978e7b8189e8",
+      "binary_sha256": "08fec62709ccc184ff2546cd399ef3ecb0c593209d8804b00edbe6b20021bfc9",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "linux-arm64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-1/CLIProxyAPI_8.1.37_linux_aarch64.tar.gz",
+      "size_bytes": 50127672,
+      "sha256": "bb69c0559b2d5a5a57284e0506b28ba466835457ecbc2dc2e3c9680dbbbf4719",
+      "binary_sha256": "0a839f09ef4d53d59bb8636b6dfc8781649655059f9adceec8e67c617e65f054",
+      "bin_path": "cli-proxy-api"
+    },
+    {
+      "platform": "windows-amd64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-1/CLIProxyAPI_8.1.37_windows_amd64.tar.gz",
+      "size_bytes": 55400694,
+      "sha256": "883e1859552652c51f79d4bd8a0246bbdb49257146263c9acf8114f67f4f6b4c",
+      "binary_sha256": "8085b012f234f492d4a355ff3ae572b905ab01ed3709a14f5e9b4625e18f0c48",
+      "bin_path": "cli-proxy-api.exe"
+    },
+    {
+      "platform": "windows-arm64",
+      "url": "https://github.com/avibe-bot/avibe/releases/download/model-hub-engine-v8.1.37-1/CLIProxyAPI_8.1.37_windows_aarch64.tar.gz",
+      "size_bytes": 50463271,
+      "sha256": "cb73d3fc7a0df955a9c71d17ab5139e470a0aef65589efd77f6b75e012f82ec3",
+      "binary_sha256": "099e7820e39c8862eb8109629a93aa57d8b2c48e83022674718bd2acb2dee8b9",
+      "bin_path": "cli-proxy-api.exe"
+    }
+  ]
 }
