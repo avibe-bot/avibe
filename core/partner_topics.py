@@ -201,10 +201,10 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
 
             error = True
             if quota_notice:
-                body = t('modelHub.recovery.quota', lang, source=quota_notice['source'])
+                body = t('partnerTopic.quota', lang, source=quota_notice['source'])
                 content = {'quota_notice': quota_notice}
             else:
-                body, content = t('topicList.personStopped', lang), {}
+                body, content = t('partnerTopic.personStopped', lang), {}
         else:
             parsed = process_reply(text, include_quick_replies=True)
             error = failed or not parsed.text.strip()
@@ -214,7 +214,7 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
             author_id=agent, author_name=handle, message_type='error' if error else 'result',
-            text=body, content=content, native_message_id=native, read_on_insert=person_stopped)
+            text=body, content=content, native_message_id=native)
         update = update.values(last_active_at=row['created_at'], updated_at=row['created_at'])
     conn.execute(update)
     return sid, status, row
@@ -234,15 +234,15 @@ def reply(conn, call, sid, receipt, text, reply_to):
     return change
 
 
-def _defer(conn, change):
+def _defer(conn, change, *, retired=None, push=True):
     if change and PENDING in conn.info:
-        conn.info[PENDING].append(change)
+        conn.info[PENDING].append((*change, retired, push))
 
 
 def retire(conn, row):
     if sid := origin(row):
         if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True):
-            _defer(conn, (*change, row['id']))
+            _defer(conn, change, retired=row['id'])
 
 
 def _said(conn, turn):
@@ -288,15 +288,19 @@ def settle(conn, turn, rows):
             _defer(conn, _answer(conn, sid, turn['session_id'], heard, earlier.content_text))
             inputs = inputs - heard
         _defer(conn, _answer(conn, sid, turn['session_id'], inputs, text, failed=failed, silent=silent,
-                             buttons=facts.get('topic_buttons'), quota_notice=quota_notice, person_stopped=person_stopped))
+                             buttons=facts.get('topic_buttons'), quota_notice=quota_notice, person_stopped=person_stopped),
+               push=not person_stopped)
 
 
 def publish(engine, change):
+    _publish(engine, *change)
+
+
+def _publish(engine, sid, status, row, retired=None, push=True):
     from core import message_mirror
 
-    sid, status, row, *retired = change
-    for did in retired:
-        publish_accepted(engine, did)
+    if retired:
+        publish_accepted(engine, retired)
     message_mirror._publish_event('session.status', {'session_id': sid, 'agent_status': status})
     if not row:
         return
@@ -305,7 +309,7 @@ def publish(engine, change):
     try:
         with engine.connect() as conn:
             inbox = messages_service.get_inbox_session(conn, sid)
-        if row.get('read_at'):
+        if not push:
             if inbox is not None:
                 message_mirror._publish_event('inbox.session.updated', inbox)
         else:

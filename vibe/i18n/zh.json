@@ -2387,8 +2387,11 @@
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
   },
+  "partnerTopic": {
+    "quota": "{source} 额度已用完。你的消息还没有得到回答，恢复后再发一次。",
+    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。"
+  },
   "topicList": {
-    "personStopped": "这一轮被停止了，这条还没回答。",
     "error": {
       "projectAccessDenied": "你没有权限在这个项目中创建话题。",
       "projectArchived": "这个项目已归档，无法在其中新建话题。",

@@ -3,11 +3,11 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core import partner_topics, web_push_notifications
 from modules.agents.vibey.errors import error_text
-from storage import message_deliveries as store, quota_continuations, quota_notices
+from storage import message_deliveries as store, messages_service, quota_continuations, quota_notices
 from storage.background import run_update_event_transaction
 from storage.models import agent_sessions, messages
 from tests.test_partner_topic_talk import (  # noqa: F401
@@ -55,7 +55,7 @@ def test_quota_error_live_and_reloaded_is_private_and_timeless(talk, management_
         assert not quota_continuations.pending(conn, 'ses_main')
         stored = conn.execute(select(messages.c.content_text, messages.c.content_json).where(
             messages.c.id == live['id'])).one()
-    expected = t('modelHub.recovery.quota', lang, source='Fixture')
+    expected = t('partnerTopic.quota', lang, source='Fixture')
     notice = {'source': 'Fixture', 'waiting': False}
     if case == 'future':
         notice['reset_at'] = reset.isoformat()
@@ -120,13 +120,47 @@ async def test_only_person_stop_of_the_partner_turn_explains_the_interruption(ta
         assert ('ending' in json.loads(turn['terminal_evidence_json'])) is person
         assert not store.list_queued(conn, 'ses_main')
     _, row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    expected = t('topicList.personStopped', lang) if person else error_text(None, lang)
-    assert row['text'] == expected and expected != 'topicList.personStopped'
+    expected = t('partnerTopic.personStopped', lang) if person else error_text(None, lang)
+    assert row['text'] == expected and expected != 'partnerTopic.personStopped'
     assert 'quota_notice' not in row['content'] and status(owner, sid) == 'idle'
-    assert bool(row['read_at']) is person
-    if person:
-        assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 0
+    assert row['read_at'] is None
+    assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['unread_count'] == 1
     assert sum(c.args[0]['session_id'] == sid for c in push.call_args_list) == int(not person)
+
+
+def test_only_topic_agent_errors_are_unread_and_seek_the_topic_range(talk, management_http):
+    engine, owner, wakes = talk
+    sid = create(owner, 'main')
+    send(owner, sid)
+    tid = start(engine, wakes)
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+    assert _finish(engine, tid)
+    with engine.begin() as conn:
+        for target, author in [('ses_main', 'agent'), (sid, 'user')]:
+            messages_service.append(conn, scope_id=None, session_id=target, author=author, platform='avibe',
+                                    message_type='error', text='not an unread answer')
+    _, answer, _ = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    with engine.connect() as conn:
+        statements = []
+        event.listen(conn, 'before_cursor_execute', lambda _, __, sql, params, *a: statements.append((sql, params)))
+        assert messages_service.unread_counts_by_session(conn, platform='avibe', topics=True) == {sid: 1}
+        assert messages_service.unread_summary(conn, platform='avibe', topics=True) == ({}, {sid: 1})
+        reads = [(sql, params) for sql, params in statements if 'error' in params]
+        assert len(reads) == 2
+        for sql, params in reads:
+            plan = [r[-1] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
+            assert any('ix_messages_unread_session' in s and 'session_id>? AND session_id<?' in s for s in plan), plan
+            assert not any('SCAN messages' in s or 'TEMP B-TREE' in s for s in plan), plan
+        assert messages_service.unread_counts(conn) == {}
+        assert messages_service.unread_summary(conn) == ({}, {})
+        assert messages_service.session_unread_summary(conn, sid, topics=True) == {
+            'unread_count': 1, 'first_unread_message_id': answer['id']}
+    assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 1
+    assert sid not in management_http('member')('GET', '/api/inbox').text
+    assert owner('POST', f'/api/sessions/{sid}/mark-read', payload={}).status_code == 200
+    assert owner('GET', f'/api/sessions/{sid}/bootstrap').get_json()['first_unread_message_id'] is None
+    assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 0
 
 
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):

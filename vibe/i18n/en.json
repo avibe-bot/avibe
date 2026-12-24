@@ -2387,8 +2387,11 @@
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
   },
+  "partnerTopic": {
+    "quota": "{source} quota used up. Your message has no answer yet. Send it again once it is back.",
+    "personStopped": "This run was stopped before it answered you. Send your message again if you still need it."
+  },
   "topicList": {
-    "personStopped": "This run was stopped. This message has no answer yet.",
     "error": {
       "projectAccessDenied": "You do not have permission to create a topic in this project.",
       "projectArchived": "This project was archived, so no new topic can start in it.",
