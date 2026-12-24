@@ -1192,7 +1192,9 @@ class _ModelHubUsageAndProbeMixin:
     async def bot_supply(self) -> list[dict]:
         from .bot_supply import read_bot_supply
 
-        return await asyncio.to_thread(read_bot_supply, self, self.recovery.inspection_snapshot())
+        return await asyncio.to_thread(
+            read_bot_supply, self, self.recovery.inspection_snapshot(), self.exhausted_balance_sources(),
+        )
 
     def agent_chains(self, backend: str) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:

@@ -119,6 +119,45 @@ async def test_relay_effort_selects_the_wire_hop_and_fallback_is_not_usual(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["empty", "fallback", "limit", "restart"])
+async def test_cached_relay_reading_changes_only_the_bot_projection(tmp_path, bots, case):
+    """A zero reading can stop a Bot before the first failure, without probing or editing its route."""
+    from tests.test_model_hub_balance import CAPPED, RELAY, WALLET, _Host, _ref
+
+    bots.create_bot(display_name="writer", model=MODEL)
+    relay = _source("src_relay0001", "Relay")
+    relay.base_url = RELAY
+    other = _source("src_other0001", "Other")
+    hub = _hub(tmp_path, relay, other) if case == "fallback" else _hub(tmp_path, relay)
+    host = _Host()
+    hub.now = lambda: host.now
+    cache = tmp_path / "balances.json"
+    hub.balance = host.book(cache)
+    host.answers[relay.id] = CAPPED if case == "limit" else {**WALLET, "balance": 0}
+    await hub.balance.summary([_ref(relay.id)])
+    if case == "restart":
+        await hub.balance.close()
+        hub.balance = host.book(cache)  # The new book has not loaded any readings yet.
+
+    _, row = await _read(hub)
+    assert host.asked == [relay.id]
+    assert hub.agent_chain("vibey", MODEL)["current"]["source_id"] == relay.id
+    if case in {"restart", "fallback"}:
+        assert row["state"] == "ok" and row["reason"] is None
+        assert row["current_source"]["id"] == (relay.id if case == "restart" else other.id)
+        assert row["usual"] is (case == "restart")
+    else:
+        assert row["reason"] == "balance_exhausted" and row["current_source"] is None
+        if case == "limit":
+            assert row["state"] == "waiting" and row["retry_at"] == "2026-12-24T14:00:00.123456Z"
+            assert row["action_source"] is None
+        else:
+            assert row["state"] == "interrupted" and row["retry_at"] is None
+            assert row["action_source"] == {"id": relay.id, "display_name": "Relay"}
+    await hub.balance.close()
+
+
+@pytest.mark.asyncio
 async def test_empty_and_disconnected_routes_are_data_not_errors(tmp_path, bots):
     bots.create_bot(display_name="writer", model=MODEL)
     source = _source("src_first0001", "First")

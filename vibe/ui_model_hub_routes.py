@@ -723,7 +723,7 @@ async def model_hub_bots_get(starlette_request: FastAPIRequest):
         if not is_model_hub_enabled():
             from core.handlers.model_hub.bot_supply import read_bot_supply
 
-            return _model_hub_success(bots=await asyncio.to_thread(read_bot_supply, None, None))
+            return _model_hub_success(bots=await asyncio.to_thread(read_bot_supply, None, None, {}))
         try:
             return _model_hub_success(bots=await _ui_server()._model_hub_service().bot_supply())
         except ModelHubError as exc:

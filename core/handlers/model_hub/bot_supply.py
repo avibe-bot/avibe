@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from config.v2_config import ModelHubConfig, ModelHubSourceConfig, hub_supply_block
@@ -9,7 +10,7 @@ from core.bots import BOT_BACKEND, list_bots_by_recent_use
 from storage.db import get_cached_sqlite_engine
 
 from .provenance import supply_blocker_reason, turn_supply_facts
-from .resolver import ModelHubTurnResolution, resolve_model_hub_turn
+from .resolver import ExactHopInspection, ModelHubTurnResolution, parse_model_hub_timestamp, resolve_model_hub_turn
 from .retry import RecoveryPolicy
 
 if TYPE_CHECKING:
@@ -20,15 +21,28 @@ def _source(source: ModelHubSourceConfig | None) -> dict | None:
     return {"id": source.id, "display_name": source.display_name} if source else None
 
 
-def _supply(config: ModelHubConfig, route: ModelHubTurnResolution) -> dict:
+def _with_balance(hop: ExactHopInspection, exhausted: dict[str, str | None]) -> ExactHopInspection:
+    if hop.source_id not in exhausted or not (hop.runnable or hop.temporary_blocker):
+        return hop
+    reset = exhausted[hop.source_id]
+    if reset and hop.retry_at:  # Both holds on this hop must end before it can run.
+        reset = max(reset, hop.retry_at, key=parse_model_hub_timestamp)
+    return replace(hop, runnable=False, reason="balance_exhausted", retry_at=reset,
+                   cooldown=bool(reset), backoff=False, recovery=None)
+
+
+def _supply(config: ModelHubConfig, route: ModelHubTurnResolution, exhausted: dict[str, str | None]) -> dict:
     if route.channel == "direct":
         return {"state": "ok"}
-    if route.source:
+    hops = tuple(_with_balance(hop, exhausted) for hop in route.inspected_hops)
+    current = next((hop for hop in hops if hop.runnable), None)
+    if current:
         return {
             "state": "ok",
-            "current_source": _source(route.source),
-            "usual": route.candidate_hops[0].identity == route.inspected_hops[0].identity,
+            "current_source": _source(current.source),
+            "usual": current.identity == hops[0].identity,
         }
+    route = replace(route, inspected_hops=hops)
 
     # A single unattended recovery is enough for the Bot, even when the
     # chain editor also needs to flag another hop for the operator.
@@ -38,12 +52,16 @@ def _supply(config: ModelHubConfig, route: ModelHubTurnResolution) -> dict:
     for hop in route.inspected_hops:
         if not hop.temporary_blocker and (reason := supply_blocker_reason(hop)):
             return {**result, "reason": reason, "action_source": _source(hop.source)}
+        if hop.reason == "balance_exhausted" and hop.retry_at == facts.retry_at:
+            result["reason"] = hop.reason
     if not route.inspected_hops:
         result["reason"] = facts.blockers[0].reason
     return result
 
 
-def read_bot_supply(service: ModelHubService | None, recovery: RecoveryPolicy | None) -> list[dict]:
+def read_bot_supply(
+    service: ModelHubService | None, recovery: RecoveryPolicy | None, exhausted: dict[str, str | None],
+) -> list[dict]:
     """Run on a worker. With the deployment switch off there is no Hub service."""
     with get_cached_sqlite_engine(read_only=True).connect() as conn:
         conn.exec_driver_sql("BEGIN")
@@ -75,5 +93,5 @@ def read_bot_supply(service: ModelHubService | None, recovery: RecoveryPolicy | 
                 live_recovery=annotations, unavailable_source_ids=unavailable,
             )
             row.update(reason=None)
-            row.update(_supply(config, route))
+            row.update(_supply(config, route, exhausted))
     return rows
