@@ -67,6 +67,7 @@ const designFrames = frames([
   frame('e-armed', '5 · 滑到取消（正上方）：取消按钮亮红，文字加删除线，松开取消（不可撤销）', hold({ ...recording, phase: 'armed', over: 'cancel', seconds: 7 })),
   frame('e-over-lock', '5b · 滑到锁定（左上方）：锁定按钮亮青，松开进入锁定录音', hold({ ...recording, over: 'lock', seconds: 7 })),
   frame('e-over-edit', '5c · 滑到编辑（右上方）：编辑按钮高亮，松开整理后放进输入框', hold({ ...recording, over: 'edit', seconds: 7 })),
+  frame('f-locked-starting', '6a · 开麦中已锁定（手指松开，仍在等麦克风出声）：卡片显示「正在开麦…」，不显示「点击发送」提示，出声后切到正在听', hold({ phase: 'locked', micStarting: true, seconds: 0 })),
   frame('f-locked', '6 · 已锁定（输入框入口）：三枚按钮统一为半透明毛玻璃，左上方为薄荷毛玻璃发送钮，取消与编辑可点按，输入框右端发送保留', hold({ ...recording, phase: 'locked', seconds: 8 })),
   frame('f-locked-over-text', '6d · 已锁定（密集对话文字上方）：验证三枚半透明毛玻璃按钮在深浅色正文上的可读性', hold({ ...recording, phase: 'locked', seconds: 8 }), csoFixtures({ messages: csoDenseMessages })),
   frame('f-locked-warn', '6b · 锁定最后 30 秒：发送钮与顶部标签转金提示 5 分钟上限', hold({ ...recording, phase: 'locked', seconds: 280 })),

@@ -210,7 +210,7 @@ function StaticBar({ height, mode, className }: { height: () => number; mode: Vo
     const node = fill.current;
     if (!node) return;
     const paint = () => {
-      const value = mode === 'live' ? read.current() : mode === 'settling' ? 1 : mode === 'starting' ? 0.35 : 0;
+      const value = mode === 'live' ? read.current() : mode === 'settling' ? 1 : 0;
       node.style.width = `${Math.round(Math.min(1, Math.max(0, value)) * 100)}%`;
     };
     paint();

@@ -98,7 +98,7 @@ export function HeldComposer({
     cancelSettling: noop,
     ...hold,
     geo: hold.geo ?? measuredGeo,
-    level: hold.level ?? meterFor(hold.phase ?? 'idle'),
+    level: hold.level ?? meterFor(hold.micStarting ? 'starting' : (hold.phase ?? 'idle')),
   };
   const { phase } = view;
   // Held, locked, interrupted, or settling: the box stays above the shield and halo, as Composer raises its own.

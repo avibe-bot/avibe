@@ -719,6 +719,39 @@ describe('ShowPageVoiceDictation', () => {
 
       await expect(take.dictation.done).resolves.toBe('heard');
     });
+
+    it('fires onAudio once on the first non-zero PCM sample, ignoring all-zero buffers', async () => {
+      const { stream } = fakeStream();
+      const onAudio = vi.fn();
+      let pipelineOptions: VoiceRecordingPipelineOptions | null = null;
+      const dictation = new ShowPageVoiceDictation({ before: '', after: '', onAudio }, {
+        getUserMedia: async () => stream,
+        createRealtime: () => ({
+          start: async () => undefined,
+          sendPcm: vi.fn(() => true),
+          finish: async () => ({ text: 'ok', cleanup: 'success' as const }),
+          abort: vi.fn(),
+        }),
+        createQueue: () => ({ enqueue: async () => undefined }),
+        createPipeline: (options) => {
+          pipelineOptions = options;
+          return { start: async () => true, abort: vi.fn(), finish: vi.fn() };
+        },
+      });
+      await dictation.start();
+      pipelineOptions!.onPcm?.(new Int16Array(1600));
+      expect(onAudio).not.toHaveBeenCalled();
+
+      const nonZero = new Int16Array(1600);
+      nonZero[42] = 12;
+      pipelineOptions!.onPcm?.(nonZero);
+      expect(onAudio).toHaveBeenCalledTimes(1);
+
+      pipelineOptions!.onPcm?.(nonZero);
+      expect(onAudio).toHaveBeenCalledTimes(1);
+      dictation.abort();
+      await expect(dictation.done).rejects.toMatchObject({ code: 'cancelled' });
+    });
   });
 });
 

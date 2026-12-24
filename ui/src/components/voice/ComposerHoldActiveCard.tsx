@@ -77,6 +77,8 @@ export function ComposerHoldActiveCard({
       seconds={hold.seconds}
       heard={heard}
       interruptReason={hold.interruptReason}
+      starting={hold.micStarting}
+      awaitingLive={hold.awaitingLive}
       card={cardNode}
       extraAboveArc={attachmentBadge}
       onSend={hold.sendLocked ?? hold.sendInterrupted}

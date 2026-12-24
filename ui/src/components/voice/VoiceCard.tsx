@@ -88,7 +88,7 @@ export function VoiceCard({
   const armed = phase === 'armed';
   const locked = phase === 'locked';
   const interrupted = phase === 'interrupted';
-  const micStarting = phase === 'starting' || (locked && starting);
+  const micStarting = phase === 'starting' || ((locked || armed) && starting);
   const running = phase === 'starting' || phase === 'listening' || phase === 'recording' || armed || locked;
   const nearCap = locked && seconds >= LOCKED_WARN_SECONDS;
   // Keep the newest words in view while they arrive (once the take is over the reader scrolls),

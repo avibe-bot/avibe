@@ -59,6 +59,7 @@ const designFrames = frames([
   frame('d-recording-recorder', '4d · 这台设备的实时音频卡住了：改用系统录音，没有实时文字和音量，波形静止；松手后整段识别', () => screen('recording', { phase: 'listening', seconds: 5, liveUnavailable: true, captureState: 'recorder' })),
   frame('d-recording-no-sound', '4e · 系统录音也收不到声音：卡片说「麦克风没有声音」，录音不会自己结束', () => screen('recording', { phase: 'listening', seconds: 4, liveUnavailable: true, captureState: 'no_sound' })),
   frame('e-armed', '5 · 滑到取消（正上方）：取消按钮亮红，文字加删除线，波形压平变红，松开取消', () => screen('away', { ...recording, phase: 'armed', over: 'cancel', seconds: 7 })),
+  frame('f-locked-starting', '6a · 开麦中已锁定（手指松开，仍在等麦克风出声）：卡片显示「正在开麦…」，不显示「点击发送」提示，出声后切到正在听', () => screen('locked', { phase: 'locked', micStarting: true, seconds: 0 })),
   frame('f-locked', '6 · 已锁定（头像入口）：左上方变为带脉动环的发送按钮，取消与编辑可点按，头像也可点击发送', () => screen('locked', { ...recording, phase: 'locked', seconds: 8 })),
   frame('f-long', '5b · 说得很长：转写在卡片里滚动，停在最新一行', () => screen('recording', { phase: 'recording', text: spoken.long, stash: '顺便提醒产品经理更新一下对外的发布说明', seconds: 95 })),
   frame('g-edit', '7 · 从头像编辑：底部卡片原地变为可编辑输入框，带取消与发送', () => screen('idle', { phase: 'editing', editText: spoken.final, text: spoken.final }, 6, true)),

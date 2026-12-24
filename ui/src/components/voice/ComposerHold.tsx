@@ -62,6 +62,8 @@ export type ComposerHoldView = Pick<
   liveUnavailable?: boolean;
   /** True while an iOS `voiceHold` 4+ take is still waiting for `live` past its grace window. */
   micStarting?: boolean;
+  /** True while an iOS `voiceHold` 4+ take is still waiting for `live` (including before 300 ms). */
+  awaitingLive?: boolean;
   /** How the take is recorded: through Web Audio, without it, or without it and getting no sound. */
   captureState?: VoiceCaptureState;
 };
