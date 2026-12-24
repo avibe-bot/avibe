@@ -364,7 +364,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
           >
             {step === 'actions' ? (
               <>
-                <DialogTitle className="flex items-center gap-2.5 px-3 pb-1.5 text-sm font-semibold">
+                <DialogTitle className="flex items-center gap-2.5 pl-3 pr-9 pb-1.5 text-sm font-semibold">
                   <TopicFace topic={topic} size={24} />
                   <span className="min-w-0 truncate">{displayTitle}</span>
                 </DialogTitle>
