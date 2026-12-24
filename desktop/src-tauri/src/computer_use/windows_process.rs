@@ -490,7 +490,10 @@ pub(crate) fn driver_environment(policy: &Path, desktop_policy: Option<&Path>) -
         ("CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS".into(), "500".into()),
     ]);
     if let Some(path) = desktop_policy {
-        env.push(("AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY".into(), path.as_os_str().to_owned()));
+        env.push((
+            "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY".into(),
+            path.as_os_str().to_owned(),
+        ));
     }
     env
 }
