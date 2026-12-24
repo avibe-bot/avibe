@@ -1316,23 +1316,25 @@ export const SettingsModelsPage: React.FC<{
   const requestedAccountId = searchParams.get(MODEL_HUB_ACCOUNT_PARAM);
   const quotaKnown = quotaRead.kind === 'ready' || quotaRead.kind === 'unread' || (quotaRead.kind === 'degraded' && quotaRead.cause === 'read_failed');
   if (requestedTab === 'quota' && runtimeConfigurationVisible && tab !== 'quota') setTab('quota');
-  const quotaAccountRef = React.useRef<string | null>(null);
+  const quotaAccountRef = React.useRef<{ id: string; settled: number } | null>(null);
   React.useEffect(() => {
     if (requestedTab !== 'quota' || tab !== 'quota') return;
-    quotaAccountRef.current = requestedAccountId;
+    quotaAccountRef.current = requestedAccountId === null ? null : { id: requestedAccountId, settled: quotaSettled };
     const next = new URLSearchParams(searchParams);
     next.delete(MODEL_HUB_TAB_PARAM);
     next.delete(MODEL_HUB_ACCOUNT_PARAM);
     setSearchParams(next, { replace: true, state: location.state });
-  }, [location.state, requestedAccountId, requestedTab, searchParams, setSearchParams, tab]);
+  }, [location.state, quotaSettled, requestedAccountId, requestedTab, searchParams, setSearchParams, tab]);
   React.useEffect(() => {
     if (tab !== 'quota') quotaAccountRef.current = null;
-    const accountId = quotaAccountRef.current;
-    if (accountId === null || !quotaKnown) return;
+    const wanted = quotaAccountRef.current;
+    if (wanted === null) return;
+    const card = [...document.querySelectorAll<HTMLElement>('[data-quota-source]')].find((item) => item.dataset.quotaSource === wanted.id);
+    // Figures from before this address may not know the account yet; only a later read can say there is none.
+    if (card === undefined && (!quotaKnown || quotaSettled === wanted.settled)) return;
     quotaAccountRef.current = null;
-    [...document.querySelectorAll<HTMLElement>('[data-quota-source]')]
-      .find((card) => card.dataset.quotaSource === accountId)?.scrollIntoView({ block: 'center' });
-  }, [quotaKnown, requestedTab, tab]);
+    card?.scrollIntoView({ block: 'center' });
+  }, [quotaKnown, quotaSettled, requestedTab, tab]);
   /**
    * A committed delete leaves the detail dialog with no entity to render, so the
    * page closes it and returns the user to the list. It goes through

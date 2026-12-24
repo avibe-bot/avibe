@@ -128,8 +128,13 @@ describe('RelayBalance', () => {
         key({ source_id: 'src_b', display_name: 'Key B', basis: 'key_limit', limits: [
           { period: '1d', limit: 10, used: 10, remaining: 0, used_pct: 100, resets_at: at(-1) },
         ] }),
+        key({ source_id: 'src_c', display_name: 'Key C', state: 'stale', error_key: 'models.balance.error.malformed', fetched_at: at(-120), limits: [
+          { period: '7d', limit: 10, used: 1, remaining: 9, used_pct: 10, resets_at: null },
+        ] }),
       ],
     }));
+    // Nor do its limits: each key kept from before says how old it is.
+    expect(screen.getAllByText(/^没查到，还是/).map((line) => line.textContent)).toEqual(['没查到，还是 2 小时前的数字']);
     expect(screen.getByText('没查到余额，下面是 3 天前的数字。')).toBeTruthy();
     expect(screen.getByText('3 天前读的')).toBeTruthy();
     expect(screen.getByText('$128.40')).toBeTruthy();
@@ -228,6 +233,22 @@ describe('SourceBalance', () => {
   ])('use without a price: %j', async (row, text, partly) => {
     wrap(<SourceBalance sourceId="src_x" balance={balanceRead(summaryOf(relay(), ['src_x']))} readMonth={month([{ source_id: 'src_x', ...row }])} />);
     expect((await screen.findByText(new RegExp(text.replace(/[$.()（）]/g, '\\$&')))).textContent?.includes('部分用量暂无价格')).toBe(partly);
+  });
+
+  it('waits for the first prices instead of saying there are none', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const report = (cost: number, excluded: number, pending: boolean) => ({
+      pricing: { pending }, sources: [{ source_id: 'src_x', api_cost_usd: cost, excluded_tokens: excluded }],
+    }) as unknown as UsageReport;
+    const read = vi.fn<() => Promise<UsageReport>>().mockResolvedValueOnce(report(0, 9, true)).mockResolvedValue(report(4.2, 0, false));
+    wrap(<SourceBalance sourceId="src_x" balance={balanceRead(summaryOf(relay(), ['src_x']))} readMonth={read} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/近 30 天/)).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText(/近 30 天用了约 \$4.20/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    expect(read).toHaveBeenCalledTimes(2);
   });
 
   it('a vendor that tells no balance says only that; an unknown source and a relay key say nothing', async () => {
