@@ -705,4 +705,48 @@ describe('heldOrder (the list stands still under his finger)', () => {
     fireEvent.click(screen.getByTestId('commit-moved'));
     expect(screen.getByTestId('ids').textContent).toBe('p1,moved_in');
   });
+
+  it('keeps a Project archived elsewhere in its slot rather than jumping it to the end on projectOrder commit', () => {
+    const mkProj = (id: string): WorkbenchProject => ({ ...PROJECT_ALPHA, id, display_name: id });
+    const pA = mkProj('A');
+    const pB = mkProj('B');
+    const pC = mkProj('C');
+    const pD = mkProj('D');
+
+    function ReorderHarness({ projects }: { projects: WorkbenchProject[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicTree(hold, {
+        root: { rows: [], total: 0, hasMore: false, showAll: false },
+        projects: projects.map((project) => ({
+          project,
+          open: false,
+          slice: { rows: [], total: 0, hasMore: false, showAll: false },
+        })),
+      });
+      return (
+        <div data-testid="reorder-tree" {...hold.bind}>
+          <div data-testid="proj-order">
+            {(held.projects ?? []).map((entry) => entry.project.id).join(',')}
+          </div>
+          <button
+            type="button"
+            data-testid="commit-order"
+            onClick={() => hold.commitOwnAction({ projectOrder: true })}
+          >
+            commit
+          </button>
+        </div>
+      );
+    }
+
+    const view = render(<ReorderHarness projects={[pD, pA, pB, pC]} />);
+    fireEvent.touchStart(screen.getByTestId('reorder-tree'), { touches: [{ clientX: 10, clientY: 10 }] });
+
+    // Another device archives B between drop and server answer -> live is [D, A, C].
+    view.rerender(<ReorderHarness projects={[pD, pA, pC]} />);
+    fireEvent.click(screen.getByTestId('commit-order'));
+
+    // B stays at slot 2 instead of jumping to the end (D,A,C,B).
+    expect(screen.getByTestId('proj-order').textContent).toBe('D,A,B,C');
+  });
 });

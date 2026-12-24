@@ -422,7 +422,7 @@ describe('NewTopicPage', () => {
     );
     viewReopened.unmount();
 
-    // Now test failure after leaving: draft keeps the words when the user returns.
+    // Now test failure after leaving: draft keeps the words and error shows on the second visit.
     let resolveFailPost!: (res: unknown) => void;
     mocks.apiFetch.mockImplementationOnce(
       () => new Promise((resolve) => { resolveFailPost = resolve; }),
@@ -435,11 +435,14 @@ describe('NewTopicPage', () => {
     await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(2));
 
     view2.unmount();
+    const viewSecondVisit = renderNewTopic();
     await act(async () => {
       resolveFailPost({ ok: false, status: 400, json: async () => ({ error: 'rejected' }) });
     });
 
     expect(readNewTopicDraft()).toBe('Fail after leave');
+    await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+    viewSecondVisit.unmount();
   });
 
   it('persists uncertain send warning + inspect link across leaving and returning', async () => {
@@ -558,6 +561,38 @@ describe('NewTopicPage', () => {
     }
   });
 
+  it('times out a hung session create after 60 s and ends as failed while keeping the draft', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.createSessionForProject.mockImplementationOnce(() => new Promise(() => {}));
+
+      renderNewTopic();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Hung create' } });
+      fireEvent.click(screen.getByTestId('send-btn'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(readNewTopicUncertain()).toBeNull();
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Hung create');
+      expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('pins the initial Project against activity elsewhere and holds Send if the pinned Project disappears', async () => {
     const view = renderNewTopic();
     await waitFor(() =>
@@ -629,6 +664,26 @@ describe('NewTopicPage', () => {
     writeNewTopicDraft('Reader B draft');
     forgetLocalSnapshots();
     expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('reseeds the stored draft on cold reload once the first reader principal becomes known', async () => {
+    // Seed reader-cold's draft in sessionStorage, then simulate cold boot with null principal.
+    setLocalSnapshotPrincipal('reader-cold');
+    writeNewTopicDraft('Saved before reload');
+    forgetLocalSnapshots();
+    window.sessionStorage.setItem('avibe:new-topic-draft:v1:reader-cold', 'Saved before reload');
+    setLocalSnapshotPrincipal(null);
+
+    renderNewTopic();
+    expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('');
+
+    act(() => {
+      setLocalSnapshotPrincipal('reader-cold');
+    });
+
+    await waitFor(() =>
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Saved before reload'),
+    );
   });
 
   it('double tap during in-flight send creates only one chat and failed send keeps words and staged files', async () => {

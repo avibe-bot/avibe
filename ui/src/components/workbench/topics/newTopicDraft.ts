@@ -14,6 +14,7 @@ export interface NewTopicUncertainState {
 
 const memoryDrafts = new Map<string, string>();
 const memoryUncertain = new Map<string, NewTopicUncertainState>();
+const memoryFailedError = new Map<string, string>();
 let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
 let inFlightSends = 0;
 let draftResetVersion = 0;
@@ -49,12 +50,13 @@ function removeStorageItem(key: string): void {
 function clearScope(scope: string): void {
   memoryDrafts.delete(scope);
   memoryUncertain.delete(scope);
+  memoryFailedError.delete(scope);
   removeStorageItem(draftStorageKey(scope));
   removeStorageItem(uncertainStorageKey(scope));
 }
 
 function clearAllScopes(): void {
-  for (const scope of new Set([...memoryDrafts.keys(), ...memoryUncertain.keys(), scopeKey()])) {
+  for (const scope of new Set([...memoryDrafts.keys(), ...memoryUncertain.keys(), ...memoryFailedError.keys(), scopeKey()])) {
     clearScope(scope);
   }
   if (lastKnownPrincipal) {
@@ -65,11 +67,21 @@ function clearAllScopes(): void {
 }
 
 // Ignore transient `null` principal (outage / shell remount / expired session for
-// the same reader) so the user's draft survives. Clear only when another account
-// signs in, or on an explicit local-snapshot forget (real sign-out).
+// the same reader) so the user's draft survives. When the first reader becomes known
+// after a cold reload, bump `draftResetVersion` so a mounted NewTopicPage reseeds from
+// that reader's stored draft/uncertain state without deleting it. Clear only when
+// another account signs in, or on an explicit local-snapshot forget (real sign-out).
 subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
-  if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
+  if (lastKnownPrincipal === null) {
+    lastKnownPrincipal = next;
+    if (!memoryDrafts.has('__anon__')) {
+      draftResetVersion += 1;
+      notify();
+    }
+    return;
+  }
+  if (next !== lastKnownPrincipal) {
     clearScope(lastKnownPrincipal);
     draftResetVersion += 1;
     notify();
@@ -205,6 +217,22 @@ export function writeNewTopicUncertain(state: NewTopicUncertainState | null): vo
   } catch {
     // Ignore quota / private-mode storage errors.
   }
+  notify();
+}
+
+export function readNewTopicFailedError(): string | null {
+  return memoryFailedError.get(scopeKey()) ?? null;
+}
+
+export function writeNewTopicFailedError(message: string | null): void {
+  const scope = scopeKey();
+  if (!message) {
+    if (!memoryFailedError.has(scope)) return;
+    memoryFailedError.delete(scope);
+    notify();
+    return;
+  }
+  memoryFailedError.set(scope, message);
   notify();
 }
 
