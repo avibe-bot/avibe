@@ -2424,6 +2424,13 @@ def create_app(
         bus.publish(event_type, data)
         return {"ok": True}
 
+    @app.post("/internal/mail/wake")
+    async def _wake_mail_exchange() -> Any:
+        lane = getattr(controller, "mail_exchange", None)
+        if lane is not None:
+            lane.wake()
+        return {"ok": True}
+
     @app.post("/internal/vault/request-created")
     async def _vault_request_created(request: Request) -> Any:
         """Notify the originating IM session that a Vault request needs web review."""
