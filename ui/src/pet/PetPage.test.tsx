@@ -2545,6 +2545,53 @@ describe('desktop mini v2 interaction contract', () => {
     expect(screen.queryByLabelText('pet.stop.stop')).toBeNull();
   });
 
+  it('refreshes the Pet tail in place when revise_latest flips off -> on without extra reads on mount or turn-off', async () => {
+    reviseLatest = false;
+    tails.S = [
+      message('u1', 'S', { author: 'user', type: 'user', text: 'hi' }),
+      message('a1', 'S', { text: 'Initial v1' }),
+    ];
+    mainSession('S');
+    const view = render(<PetPage />);
+    await showDetail();
+    expect((await screen.findAllByText('Initial v1')).length).toBeGreaterThan(0);
+    const tailCallsAfterMount = api.listSessionMessages.mock.calls.length;
+
+    // Server now serves revision metadata on a1 when revise_latest turns ON.
+    tails.S = [
+      message('u1', 'S', { author: 'user', type: 'user', text: 'hi' }),
+      message('a1', 'S', {
+        text: 'Revised v2',
+        revision: 2,
+        revised_at: '2026-12-23T04:15:00Z',
+        content: { text: 'Revised v2', quick_replies: ['Go'] },
+      }),
+    ];
+    reviseLatest = true;
+    view.rerender(<PetPage />);
+
+    expect((await screen.findAllByText('Revised v2')).length).toBeGreaterThan(0);
+    expect(api.listSessionMessages.mock.calls.length).toBe(tailCallsAfterMount + 1);
+
+    // Clicking the refreshed quick reply carries held_revision for the newly adopted revision.
+    await userEvent.click(await screen.findByText('Go'));
+    expect(api.sendSessionMessage).toHaveBeenCalledWith('S', {
+      text: 'Go',
+      metadata: {
+        quick_reply_for: 'a1',
+        held_revision: { message_id: 'a1', revision: 2 },
+        input_surface: 'mini',
+      },
+    });
+
+    // Turning back OFF does not issue an extra tail read.
+    const callsBeforeOff = api.listSessionMessages.mock.calls.length;
+    reviseLatest = false;
+    view.rerender(<PetPage />);
+    await Promise.resolve();
+    expect(api.listSessionMessages.mock.calls.length).toBe(callsBeforeOff);
+  });
+
 
 
 

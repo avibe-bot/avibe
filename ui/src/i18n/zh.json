@@ -3786,6 +3786,12 @@
         "loadFailed": "读取存档点设置失败，请重试。",
         "saveFailed": "没能保存存档点设置，请重试。"
       },
+      "reviseLatest": {
+        "title": "改写上一条消息",
+        "description": "实验中：你还没回复时，伙伴可以改写它的上一条消息，不再另发一条。",
+        "loadFailed": "没能读取「改写上一条消息」的设置，请重试。",
+        "saveFailed": "没能保存「改写上一条消息」的设置，请重试。"
+      },
       "contextRewrite": {
         "title": "上下文改写",
         "description": "实验中：查看并改写 Vibey 会话的对话上下文（删除、修改、添加消息）；系统提示词只读。",

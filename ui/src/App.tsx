@@ -371,8 +371,8 @@ const SIGNAL_RECHECK_WINDOW_MS = 60_000;
 function authorityOf(session: SessionInfo | null): string {
     if (!session) return '';
     return JSON.stringify(session, (key, value: unknown) => {
-        // The topic list turns over in the mounted shell, with what stands in an input.
-        if (key === 'session_expires_at' || key === 'topic_list') return undefined;
+        // Experimental UI switches turn over in the mounted shell, with what stands in an input.
+        if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
