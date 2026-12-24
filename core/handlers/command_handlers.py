@@ -1099,20 +1099,13 @@ class CommandHandlers(BaseHandler):
     @agent_room_command
     async def handle_im_stop(self, context: MessageContext, args: str = ""):
         """Only an incoming room command is subject to the current room route."""
-        from storage.state_switches import quota_auto_continue_enabled
-
         payload = context.platform_specific or {}
         sid = payload.get("agent_session_id")
         gate = getattr(self.controller, "session_turns", None)
         owned = False
         wait_may_exist = False
         lookup_failed = False
-        try:
-            enabled = gate is not None and await asyncio.to_thread(quota_auto_continue_enabled, gate._sqlite_engine())
-        except Exception:
-            logger.warning("Turn lookup failed during IM Stop")
-            enabled = False
-        if not sid and enabled:
+        if not sid and gate is not None:
             try:
                 # A slash trigger is not a thread root. Look up only an existing
                 # binding; resolving a new target could create or rebind a Session.
@@ -1134,7 +1127,7 @@ class CommandHandlers(BaseHandler):
                 logger.warning("Turn lookup failed during IM Stop")
                 wait_may_exist = True
                 lookup_failed = True
-        if sid and enabled:
+        if sid and gate is not None:
             try:
                 has_wait = bool(await gate.has_quota_wait(sid))
             except Exception:

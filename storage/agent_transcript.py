@@ -699,8 +699,7 @@ class SQLiteTranscriptStore:
                 return {"ok": False, "code": "session_reset_busy"}
             from storage import message_revisions, person_stop
 
-            # Cleanup follows the reset, not the switch: a previously recorded
-            # pointer must not leak across this cut if the switch is re-enabled.
+            # A pending Stop pointer must not leak across a reset.
             person_stop.clear(conn, session_id)
             message_revisions.clear_head(conn, session_id)
             payload = compaction_payload(

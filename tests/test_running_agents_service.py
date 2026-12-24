@@ -1325,9 +1325,10 @@ def test_end_opencode_settles_durable_owner_after_poll_is_gone(monkeypatch):
         def __init__(self):
             self.called = False
 
-        async def __call__(self, session_id):
+        async def __call__(self, session_id, *, person_stop=False):
             self.called = True
             assert session_id == "ses-zombie"
+            assert person_stop is True
             return {"ok": True, "status": "stale_released", "reason": "runtime_gone"}
 
     cancel = _Cancel()
@@ -1382,7 +1383,8 @@ def test_end_active_workbench_turn_settles_via_manager(monkeypatch):
         def __init__(self):
             self.called = False
 
-        async def __call__(self, _session_id):
+        async def __call__(self, _session_id, *, person_stop):
+            assert person_stop is True
             self.called = True
             sessions.pop("slack_x:/w", None)
             return {"ok": True, "status": "cancel_requested", "backend": "claude"}
@@ -1913,7 +1915,7 @@ def test_end_does_not_cancel_unrelated_inflight_turn_of_other_backend():
     # the codex row as idle, and runs the idle codex teardown instead.
     cancel_called = {"v": False}
 
-    async def _cancel(_sid):
+    async def _cancel(_sid, *, person_stop=False):
         cancel_called["v"] = True
         return {"ok": True, "status": "cancel_requested", "backend": "claude"}
 
@@ -1962,7 +1964,7 @@ def test_end_does_not_promote_unrelated_durable_owner_of_other_backend(monkeypat
 
     cancel_called = {"v": False}
 
-    async def _cancel(_sid):
+    async def _cancel(_sid, *, person_stop=False):
         cancel_called["v"] = True
         return {"ok": True, "status": "stale_released", "reason": "runtime_gone"}
 
@@ -2016,7 +2018,7 @@ def test_end_does_not_cancel_unrelated_durable_owner_when_clicked_row_is_live(
 
     cancel_called = {"v": False}
 
-    async def _cancel(_sid):
+    async def _cancel(_sid, *, person_stop=False):
         cancel_called["v"] = True
         return {"ok": True, "status": "stale_released", "reason": "runtime_gone"}
 

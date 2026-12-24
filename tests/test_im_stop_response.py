@@ -77,7 +77,6 @@ def _inline_handler(
 ) -> tuple[MessageHandler, AsyncMock, AsyncMock]:
     cancel = AsyncMock(return_value=cancel_result, side_effect=cancel_side_effect)
     manager = SimpleNamespace(
-        _sqlite_engine=lambda: object(),
         cancel=cancel,
     )
     controller = SimpleNamespace(
@@ -109,11 +108,51 @@ def _inline_context() -> MessageContext:
     )
 
 
-@pytest.fixture
-def enable_quota(monkeypatch):
-    import storage.state_switches as switches
-
-    monkeypatch.setattr(switches, "quota_auto_continue_enabled", lambda _engine: True)
+async def invoke_im_stop(gate, sid: str, *, inline: bool) -> None:
+    """Invoke the real slash or inline IM Stop handler against ``gate`` for ``sid``."""
+    controller = gate.controller
+    if getattr(controller, "session_turns", None) is None:
+        controller.session_turns = gate
+    if getattr(controller, "session_handler", None) is None:
+        controller.session_handler = SimpleNamespace(
+            get_session_info=lambda _ctx: (sid, "/", sid),
+            get_base_session_id=lambda _ctx: sid,
+        )
+    send = AsyncMock()
+    if inline:
+        handler = MessageHandler.__new__(MessageHandler)
+        handler.controller = controller
+        handler.session_handler = controller.session_handler
+        handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
+        handler._get_session_key = Mock(return_value="slack::C1")
+        handler._t = lambda key, **kwargs: _T(key, **kwargs)
+        handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+        ctx = MessageContext(
+            user_id="U1",
+            channel_id="C1",
+            thread_id="T1",
+            message_id="m1",
+            platform="slack",
+            platform_specific={"agent_session_id": sid},
+        )
+        await handler._handle_inline_stop(ctx)
+        return
+    handler = CommandHandlers.__new__(CommandHandlers)
+    handler.controller = controller
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="telegram::C1")
+    handler._get_channel_context = lambda ctx: ctx
+    handler._t = lambda key, **kwargs: _T(key, **kwargs)
+    handler.sessions = SimpleNamespace(find_session_for_anchor=Mock(return_value=None))
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+    ctx = MessageContext(
+        user_id="U1",
+        channel_id="C1",
+        platform="telegram",
+        message_id="m1",
+        platform_specific={"command": "/stop", "agent_session_id": sid},
+    )
+    await handler.handle_im_stop(ctx)
 
 
 @pytest.mark.parametrize(
@@ -122,7 +161,7 @@ def enable_quota(monkeypatch):
 )
 @pytest.mark.parametrize("fallback_outcome", ["succeeds", "returns_false", "raises"])
 async def test_slash_stop_falls_back_on_recoverable_cancel_failure(
-    enable_quota, failure_mode, fallback_outcome
+    failure_mode, fallback_outcome
 ):
     cancel_kwargs = {}
     if failure_mode == "exception":
@@ -178,7 +217,7 @@ async def test_slash_stop_falls_back_on_recoverable_cancel_failure(
     ids=["wait_only", "wait_and_stopped_turn", "accepted_interrupt_non_ok"],
 )
 async def test_slash_stop_never_falls_back_on_unretired_wait_or_accepted_interrupt(
-    enable_quota, result
+    result,
 ):
     fallback = AsyncMock(return_value=True)
     handler, gate, send = _slash_handler(cancel_result=result, handle_stop_mock=fallback)
@@ -196,7 +235,7 @@ async def test_slash_stop_never_falls_back_on_unretired_wait_or_accepted_interru
     assert "{error}" not in sent
 
 
-async def test_slash_stop_accepted_interrupt_with_ok_uses_normal_ok_path(enable_quota):
+async def test_slash_stop_accepted_interrupt_with_ok_uses_normal_ok_path():
     fallback = AsyncMock(return_value=True)
     handler, gate, send = _slash_handler(
         cancel_result={"ok": True, "status": "cancel_requested", "interrupt_accepted": True},
@@ -213,7 +252,7 @@ async def test_slash_stop_accepted_interrupt_with_ok_uses_normal_ok_path(enable_
 
 
 @pytest.mark.parametrize("adapter_mode", ["succeeds", "returns_false", "raises_both"])
-async def test_slash_stop_real_handle_stop_sends_at_most_one_answer(enable_quota, adapter_mode):
+async def test_slash_stop_real_handle_stop_sends_at_most_one_answer(adapter_mode):
     if adapter_mode == "succeeds":
         agent_stop = AsyncMock(return_value=True)
         cancel_result = {"ok": False, "code": "stop_failed", "reason": "refused"}
@@ -256,7 +295,7 @@ async def test_slash_stop_real_handle_stop_sends_at_most_one_answer(enable_quota
         assert "private fault" not in sent
 
 
-async def test_slash_stop_not_in_flight_keeps_ordinary_no_active_answer(enable_quota):
+async def test_slash_stop_not_in_flight_keeps_ordinary_no_active_answer():
     agent_stop = AsyncMock(return_value=False)
     handler, gate, send = _slash_handler(
         cancel_result={"ok": False, "code": "not_in_flight"},
@@ -273,7 +312,7 @@ async def test_slash_stop_not_in_flight_keeps_ordinary_no_active_answer(enable_q
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
 
 
-async def test_slash_stop_unrecognised_room_skips_gate_and_uses_handle_stop(enable_quota, monkeypatch):
+async def test_slash_stop_unrecognised_room_skips_gate_and_uses_handle_stop(monkeypatch):
     import core.services.agent_run_target as target_mod
 
     monkeypatch.setattr(target_mod, "find_existing_session_for_context", Mock(return_value=None))
@@ -292,7 +331,7 @@ async def test_slash_stop_unrecognised_room_skips_gate_and_uses_handle_stop(enab
     assert send.await_count == 0
 
 
-async def test_slash_stop_unrecognised_room_real_handle_stop_reports_adapter_error(enable_quota, monkeypatch):
+async def test_slash_stop_unrecognised_room_real_handle_stop_reports_adapter_error(monkeypatch):
     import core.services.agent_run_target as target_mod
 
     monkeypatch.setattr(target_mod, "find_existing_session_for_context", Mock(return_value=None))
@@ -312,7 +351,7 @@ async def test_slash_stop_unrecognised_room_real_handle_stop_reports_adapter_err
 
 
 @pytest.mark.parametrize("where", ["gate", "fallback"])
-async def test_slash_stop_propagates_cancelled_error(enable_quota, where):
+async def test_slash_stop_propagates_cancelled_error(where):
     if where == "gate":
         fallback = AsyncMock(return_value=True)
         handler, _, send = _slash_handler(
@@ -348,7 +387,7 @@ async def test_slash_stop_propagates_cancelled_error(enable_quota, where):
     ],
     ids=["quota_wait_not_canceled", "stop_failed_refused", "stop_failed_bare", "stop_unknown"],
 )
-async def test_inline_stop_maps_stop_failed_to_error_not_no_active(enable_quota, result):
+async def test_inline_stop_maps_stop_failed_to_error_not_no_active(result):
     handler, cancel, send = _inline_handler(cancel_result=result)
     ctx = _inline_context()
 
@@ -363,7 +402,7 @@ async def test_inline_stop_maps_stop_failed_to_error_not_no_active(enable_quota,
     assert "{error}" not in sent
 
 
-async def test_inline_stop_not_in_flight_keeps_no_active_session(enable_quota):
+async def test_inline_stop_not_in_flight_keeps_no_active_session():
     handler, cancel, send = _inline_handler(cancel_result={"ok": False, "code": "not_in_flight"})
     ctx = _inline_context()
 
@@ -383,7 +422,7 @@ async def test_inline_stop_not_in_flight_keeps_no_active_session(enable_quota):
     ],
     ids=["ok", "ok_interrupt_accepted"],
 )
-async def test_inline_stop_ok_sends_nothing(enable_quota, result):
+async def test_inline_stop_ok_sends_nothing(result):
     handler, cancel, send = _inline_handler(cancel_result=result)
     ctx = _inline_context()
 
@@ -394,7 +433,7 @@ async def test_inline_stop_ok_sends_nothing(enable_quota, result):
     assert send.await_count == 0
 
 
-async def test_inline_stop_exception_reports_stop_failed_and_returns_false(enable_quota):
+async def test_inline_stop_exception_reports_stop_failed_and_returns_false():
     handler, cancel, send = _inline_handler(cancel_side_effect=RuntimeError("private boom"))
     ctx = _inline_context()
 
@@ -416,7 +455,7 @@ async def test_inline_stop_exception_reports_stop_failed_and_returns_false(enabl
     ["ok_turn", "ok_wait", "not_in_flight", "quota_wait_not_canceled", "interrupt_accepted"],
 )
 async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
-    enable_quota, monkeypatch, sid_source, cancel_case
+    monkeypatch, sid_source, cancel_case
 ):
     import core.services.agent_run_target as target_mod
 
@@ -480,7 +519,7 @@ async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
 @pytest.mark.parametrize("gate_failure", ["exception", "stop_failed", "stop_unknown"])
 @pytest.mark.parametrize("fallback_ok", [True, False])
 async def test_slash_stop_unretired_wait_risk_never_hides_behind_fallback_success(
-    enable_quota, wait_state, gate_failure, fallback_ok
+    wait_state, gate_failure, fallback_ok
 ):
     cancel_kwargs = {}
     if gate_failure == "exception":
@@ -515,27 +554,7 @@ async def test_slash_stop_unretired_wait_risk_never_hides_behind_fallback_succes
     assert "{error}" not in sent
 
 
-async def test_slash_stop_flag_off_skips_gate_with_known_sid(monkeypatch):
-    import storage.state_switches as switches
-
-    monkeypatch.setattr(switches, "quota_auto_continue_enabled", lambda _engine: False)
-    fallback = AsyncMock(return_value=False)
-    handler, gate, send = _slash_handler(
-        wait_side_effect=AssertionError("has_quota_wait must not run with switch off"),
-        handle_stop_mock=fallback,
-    )
-    ctx = _slash_context(session_id="ses_1")
-
-    ok = await handler.handle_im_stop(ctx)
-
-    assert ok is False
-    gate.has_quota_wait.assert_not_awaited()
-    gate.cancel.assert_not_awaited()
-    fallback.assert_awaited_once_with(ctx, "")
-    assert send.await_count == 0
-
-
-async def test_slash_stop_wait_lookup_cancelled_error_propagates(enable_quota):
+async def test_slash_stop_wait_lookup_cancelled_error_propagates():
     fallback = AsyncMock(return_value=True)
     handler, gate, send = _slash_handler(
         wait_side_effect=asyncio.CancelledError(),
@@ -556,20 +575,12 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
     managers, active
 ):
     from storage import message_deliveries as store, quota_continuations as quota
-    from storage.models import state_meta
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import SID, _evidence
     from tests.test_session_delivery_fsm import _activate
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=store.turn_now_iso(),
-            )
-        )
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
         wait_id = quota.pending(conn, SID)["id"]
     if active:
@@ -629,7 +640,7 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
         ("zh", "已停止，额度恢复后不会自动继续。"),
     ],
 )
-async def test_slash_stop_wait_only_sends_localized_confirmation_once(enable_quota, lang, expected):
+async def test_slash_stop_wait_only_sends_localized_confirmation_once(lang, expected):
     fallback = AsyncMock(return_value=True)
     handler, gate, send = _slash_handler(
         owned_wait=True,
@@ -661,7 +672,7 @@ async def test_slash_stop_wait_only_sends_localized_confirmation_once(enable_quo
     ],
     ids=["cancel_requested", "interrupt_accepted", "stale_released"],
 )
-async def test_slash_stop_active_turn_ok_sends_no_wait_line(enable_quota, result):
+async def test_slash_stop_active_turn_ok_sends_no_wait_line(result):
     fallback = AsyncMock(return_value=True)
     handler, gate, send = _slash_handler(
         owned_wait=False,
@@ -679,7 +690,7 @@ async def test_slash_stop_active_turn_ok_sends_no_wait_line(enable_quota, result
     assert send.await_count == 0
 
 
-async def test_slash_stop_wait_only_respects_suppress_notice_flag(enable_quota):
+async def test_slash_stop_wait_only_respects_suppress_notice_flag():
     fallback = AsyncMock(return_value=True)
     handler, gate, send = _slash_handler(
         owned_wait=True,
@@ -716,21 +727,12 @@ async def test_slash_stop_wait_only_respects_suppress_notice_flag(enable_quota):
 async def test_slash_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     managers, lang, expected_wait, expected_idle
 ):
-    from storage import message_deliveries as store, quota_continuations as quota
-    from storage.models import state_meta
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import SID, _evidence
     from tests.test_session_delivery_fsm import _activate
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=store.turn_now_iso(),
-            )
-        )
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
 
     gate.controller.session_turns = gate
@@ -772,20 +774,12 @@ async def test_slash_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
 
 
 async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_line(managers):
-    from storage import message_deliveries as store, quota_continuations as quota
-    from storage.models import state_meta
+    from storage import quota_continuations as quota
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import SID, _evidence
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=store.turn_now_iso(),
-            )
-        )
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
         conn.exec_driver_sql(
             "CREATE TRIGGER fail_retire AFTER UPDATE ON message_deliveries "
@@ -831,7 +825,7 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
     import sqlite3
     from sqlalchemy import event
     from storage import message_deliveries as store, quota_continuations as quota
-    from storage.models import agent_sessions, state_meta
+    from storage.models import agent_sessions
     from storage.settings_service import upsert_scope
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import SID, _evidence
@@ -842,13 +836,6 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=store.turn_now_iso(),
-            )
-        )
         scope_id = upsert_scope(
             conn,
             "telegram",
@@ -928,28 +915,19 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
 
 @pytest.mark.parametrize(
     "case",
-    ["unknown_room_idle", "unknown_room_active", "archived_session", "switch_off", "switch_read_fails"],
+    ["unknown_room_idle", "unknown_room_active", "archived_session"],
 )
-async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
+async def test_slash_stop_real_sqlite_empty_lookup_unchanged(
     managers, monkeypatch, case
 ):
     import core.services.agent_run_target as target_mod
-    import storage.state_switches as switches
     from storage import message_deliveries as store
-    from storage.models import agent_sessions, state_meta
+    from storage.models import agent_sessions
     from storage.settings_service import upsert_scope
     from tests.test_quota_continuation import SID
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
-        if case != "switch_off":
-            conn.execute(
-                state_meta.insert().values(
-                    key="experimental.quota_auto_continue",
-                    value_json='{"enabled":true}',
-                    updated_at=store.turn_now_iso(),
-                )
-            )
         scope_id = upsert_scope(
             conn,
             "telegram",
@@ -963,13 +941,6 @@ async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
                 .where(agent_sessions.c.id == SID)
                 .values(scope_id=scope_id, session_anchor="telegram_C1", status="archived")
             )
-
-    if case == "switch_read_fails":
-        monkeypatch.setattr(
-            switches,
-            "quota_auto_continue_enabled",
-            Mock(side_effect=RuntimeError("switch read fault")),
-        )
 
     find_spy = Mock(wraps=target_mod.find_existing_session_for_context)
     monkeypatch.setattr(target_mod, "find_existing_session_for_context", find_spy)
@@ -996,10 +967,7 @@ async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
     ok = await handler.handle_im_stop(ctx)
 
     agent_stop.assert_awaited_once()
-    if case in {"switch_off", "switch_read_fails"}:
-        find_spy.assert_not_called()
-    else:
-        find_spy.assert_called_once()
+    find_spy.assert_called_once()
     assert ok is active
     if active:
         assert send.await_count == 0
@@ -1011,7 +979,7 @@ async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
 
 @pytest.mark.parametrize("fallback_mode", ["succeeds", "returns_false", "raises_adapter"])
 async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_error(
-    enable_quota, fallback_mode
+    fallback_mode
 ):
     if fallback_mode == "succeeds":
         agent_stop = AsyncMock(return_value=True)
@@ -1042,7 +1010,7 @@ async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_err
 
 
 @pytest.mark.parametrize("where", ["find_session", "fallback"])
-async def test_slash_stop_room_lookup_cancelled_error_propagates(enable_quota, monkeypatch, where):
+async def test_slash_stop_room_lookup_cancelled_error_propagates(monkeypatch, where):
     import core.services.agent_run_target as target_mod
 
     if where == "find_session":
@@ -1082,7 +1050,7 @@ async def test_slash_stop_room_lookup_cancelled_error_propagates(enable_quota, m
         ("zh", "已停止，额度恢复后不会自动继续。"),
     ],
 )
-async def test_inline_stop_wait_only_sends_localized_confirmation_once(enable_quota, lang, expected):
+async def test_inline_stop_wait_only_sends_localized_confirmation_once(lang, expected):
     handler, cancel, send = _inline_handler(
         cancel_result={"ok": True, "session_id": "ses_1", "status": "canceled"},
     )
@@ -1107,7 +1075,7 @@ async def test_inline_stop_wait_only_sends_localized_confirmation_once(enable_qu
     ],
     ids=["cancel_requested", "interrupt_accepted", "canceled_with_interrupt_accepted", "stale_released"],
 )
-async def test_inline_stop_active_turn_or_accepted_interrupt_sends_no_wait_line(enable_quota, result):
+async def test_inline_stop_active_turn_or_accepted_interrupt_sends_no_wait_line(result):
     handler, cancel, send = _inline_handler(cancel_result=result)
     ctx = _inline_context()
 
@@ -1118,7 +1086,7 @@ async def test_inline_stop_active_turn_or_accepted_interrupt_sends_no_wait_line(
     assert send.await_count == 0
 
 
-async def test_inline_stop_wait_only_send_failure_still_returns_true_without_stop_failed(enable_quota):
+async def test_inline_stop_wait_only_send_failure_still_returns_true_without_stop_failed():
     handler, cancel, send = _inline_handler(
         cancel_result={"ok": True, "session_id": "ses_1", "status": "canceled"},
     )
@@ -1150,21 +1118,12 @@ async def test_inline_stop_wait_only_send_failure_still_returns_true_without_sto
 async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     managers, lang, expected_wait, expected_idle
 ):
-    from storage import message_deliveries as store
-    from storage.models import state_meta
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import SID, _evidence
     from tests.test_session_delivery_fsm import _activate
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=store.turn_now_iso(),
-            )
-        )
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
 
     gate.controller.session_turns = gate
@@ -1286,7 +1245,7 @@ async def test_im_stop_matches_ordinary_session_across_platforms_without_mutatin
     from core.message_context import build_context_session_key, resolve_context_thread_id
     from core.services.agent_run_target import resolve_agent_run_target
     from storage import message_deliveries as store, quota_continuations as quota
-    from storage.models import agent_sessions, state_meta
+    from storage.models import agent_sessions
     from storage.settings_service import upsert_scope
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import _evidence
@@ -1405,13 +1364,6 @@ async def test_im_stop_matches_ordinary_session_across_platforms_without_mutatin
     platform, primary_scope, topic_scope, ordinary_ctx, slash_ctx, inline_ctx = specs[case]
 
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=now,
-            )
-        )
         primary_id = upsert_scope(conn, platform, primary_scope[0], primary_scope[1], now=now)
         _seed_scope_settings(conn, primary_id, workdir=workdir)
         if topic_scope is not None:
@@ -1563,7 +1515,6 @@ async def test_telegram_topic_stop_handles_wait_active_turn_and_starting_turn(
     from core.services.agent_run_target import resolve_agent_run_target
     from core.session_turns import DeliveryRequest
     from storage import message_deliveries as store, quota_continuations as quota
-    from storage.models import state_meta
     from storage.settings_service import upsert_scope
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import _evidence
@@ -1574,13 +1525,6 @@ async def test_telegram_topic_stop_handles_wait_active_turn_and_starting_turn(
     now = store.turn_now_iso()
 
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=now,
-            )
-        )
         channel_scope_id = upsert_scope(conn, "telegram", "channel", "-1001", now=now)
         _seed_scope_settings(conn, channel_scope_id, workdir=workdir)
         if has_topic_settings:
@@ -1724,19 +1668,11 @@ async def test_stop_on_unknown_thread_does_not_create_session_row(managers, tmp_
     from core.message_context import build_context_session_key
     from core.services.agent_run_target import resolve_agent_run_target
     from storage import message_deliveries as store
-    from storage.models import state_meta
     from storage.settings_service import upsert_scope
 
     gate, _, engine, _, _ = managers
     now = store.turn_now_iso()
     with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=now,
-            )
-        )
         scope_id = upsert_scope(conn, "slack", "channel", "C_EMPTY", now=now)
         _seed_scope_settings(conn, scope_id, workdir=str(tmp_path))
 
@@ -1816,7 +1752,7 @@ async def test_stop_on_unknown_thread_does_not_create_session_row(managers, tmp_
     ],
 )
 async def test_slash_stop_failure_line_never_leaks_not_active_when_wait_may_exist(
-    enable_quota, case
+    case
 ):
     async def claude_like_not_active(_agent_name, request):
         request.stop_failure_reason = "not_active"
@@ -1868,19 +1804,10 @@ async def test_slash_stop_active_turn_lookup_exception_routes_through_gate_cance
 ):
     from core.session_turns import DeliveryRequest
     from storage import message_deliveries as store
-    from storage.models import state_meta
     from tests.test_quota_continuation import SID
     from tests.test_session_delivery_fsm import _context
 
     gate, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        conn.execute(
-            state_meta.insert().values(
-                key="experimental.quota_auto_continue",
-                value_json='{"enabled":true}',
-                updated_at=store.turn_now_iso(),
-            )
-        )
 
     turn_id = None
     if state == "starting_turn":
@@ -1939,7 +1866,7 @@ async def test_slash_stop_active_turn_lookup_exception_routes_through_gate_cance
         assert _T("command.stop.noActiveSession") in send.await_args.args[1]
 
 
-async def test_slash_stop_preserves_computed_anchor_with_switch_off_and_pinned_workdir(
+async def test_slash_stop_preserves_computed_anchor_with_pinned_workdir(
     managers, tmp_path
 ):
     from core.handlers.session_handler import SessionHandler
@@ -2031,7 +1958,7 @@ async def test_slash_stop_preserves_computed_anchor_with_switch_off_and_pinned_w
         )
     before_snapshot = _db_session_snapshot(engine)
 
-    # Fresh /stop with quota switch OFF and a distinct message_id must preserve
+    # Fresh /stop with a distinct message_id must preserve
     # the channel anchor so it hits the pinned workdir/backend without creating a row.
     slash_ctx = MessageContext(
         user_id="U1",

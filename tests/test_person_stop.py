@@ -23,17 +23,6 @@ from tests.test_vibey_agent import (
 )
 
 
-@pytest.fixture
-def enabled(engine):
-    _enable(engine)
-
-
-def _enable(engine):
-    with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=store.turn_now_iso()))
-
-
 def _stop(conn, turn_id):
     conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
         control_state="waiting_terminal", control_mode="stop_only", control_receipt_outcome="accepted",
@@ -49,7 +38,7 @@ def _fact(turn):
 
 
 @pytest.mark.parametrize("next_input,late", [("What is 2+2?", True), ("Continue", False), ("Continue, but use Rust instead", False)])
-async def test_stop_history_precedes_the_next_request(engine, enabled, session, tmp_path, published, next_input, late):
+async def test_stop_history_precedes_the_next_request(engine, session, tmp_path, published, next_input, late):
     from tests.test_vibey_agent import FakeTool, ToolResult
 
     started = asyncio.Event()
@@ -105,8 +94,8 @@ async def test_stop_history_precedes_the_next_request(engine, enabled, session, 
         ))
 
 
-@pytest.mark.parametrize("reset_with_switch_off", [True, False])
-async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enabled, session, tmp_path, reset_with_switch_off):
+@pytest.mark.parametrize("recover_before_reset", [True, False])
+async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, session, tmp_path, recover_before_reset):
     from core.agent_core.messages import ToolCallBlock
     from tests.agent_core.fakes import assistant
 
@@ -128,12 +117,7 @@ async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enab
         turn = _stop(conn, tid)
     assert [entry.kind for entry in await bot.context_rows()] == ["input", "response"]
     bot.new_agent()
-    if reset_with_switch_off:
-        # Reset itself reconciles the open tool. No Stop projection may then
-        # cross the divider when an operator turns the experiment back on.
-        with engine.begin() as conn:
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    else:
+    if recover_before_reset:
         assert not await bot.agent.recover_runtime_state(session_id=sid)
         assert not await bot.agent.recover_runtime_state(session_id=sid)
         rows = await bot.context_rows()
@@ -141,8 +125,6 @@ async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enab
         assert rows[-1].message == UserMessage((text(_fact(turn)),))
     assert not bot.provider.requests and not bot.agent._unconsumed_inputs(sid)
     assert (await bot.agent.reset_conversation(sid, notice="reset"))["ok"]
-    if reset_with_switch_off:
-        _enable(engine)
     await bot.agent.handle_message(bot.request("hello"))
     assert _fact(turn) not in str(bot.provider.requests[0].messages)
 
@@ -165,8 +147,8 @@ def test_stop_queries_only_visit_the_turn(engine):
 
 
 @pytest.mark.parametrize("boundary", ["return", "new_work"])
-async def test_deferred_stop_requires_unchanged_history(engine, session, enabled, tmp_path, boundary):
-    """Recovery with the switch off must not let an old fact cross a branch or a real input."""
+async def test_deferred_stop_requires_unchanged_history(engine, session, tmp_path, boundary, monkeypatch):
+    """A missed projection must not let an old fact cross a branch or a real input."""
     from storage import context_return, restore_points
     from tests.test_restore_points import _save
     from tests.test_vibey_agent import _owner_settled
@@ -179,15 +161,15 @@ async def test_deferred_stop_requires_unchanged_history(engine, session, enabled
     harness.controller._native_start(request.context)
     with engine.begin() as conn:
         turn = _stop(conn, _turn(request.context))
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    assert not await harness.agent.recover_runtime_state(session_id=session)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr("storage.person_stop.finish_vibey", lambda *a, **k: None)
+        assert not await harness.agent.recover_runtime_state(session_id=session)
     if boundary == "return":
         context_return.switch(engine, session, empty, save_present=False)
     else:
         newer = harness.request("different request")
         harness.controller._native_start(newer.context)
         _owner_settled(engine, newer)
-    _enable(engine)
     await harness.agent.handle_message(harness.request("next"))
     history = harness.provider.requests[0].messages
     assert history[-1].content[-1].text == "next"
@@ -195,7 +177,7 @@ async def test_deferred_stop_requires_unchanged_history(engine, session, enabled
 
 
 @pytest.mark.parametrize("failure", ["terminal", "recovery"])
-async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(engine, enabled, session, tmp_path, failure):
+async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(engine, session, tmp_path, failure):
     harness = _Harness(engine, tmp_path, "avibe", _tool_turn())
     first = harness.request("Old work")
     tid = _turn(first.context)
@@ -214,11 +196,9 @@ async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(
         assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"pending_stop:{session}"))
 
 
-@pytest.mark.parametrize("case", ["im", "web", "cleanup", "refusal", "not_person", "completed", "disabled", "disable_at_end", "refresh"])
+@pytest.mark.parametrize("case", ["im", "web", "cleanup", "refusal", "not_person", "completed", "refresh"])
 async def test_control_winner_and_accepted_native_successor(managers, case):
     manager, restarted, db, _, starts = managers
-    if case != "disabled":
-        _enable(db)
     turn_id, context = await _activate(manager)
     manager.controller.session_turns = manager
     if case == "refusal":
@@ -243,11 +223,8 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
     with db.begin() as conn:
         before = store.get_turn(conn, turn_id)
         assert not before["terminal_at"]
-        if case == "disable_at_end":
+        if case in ("im", "web"):
             assert json.loads(before["control_receipt_json"])["origin"] == "person_stop"
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-        if case == "disabled":
-            assert json.loads(before["control_receipt_json"]) == {"kind": "stop_receipt"}
         if case == "refusal":
             assert before["control_state"] == "refused"
         turn = store.terminalize_turn(
@@ -298,7 +275,6 @@ async def test_native_projection_fault_does_not_block_input(managers, backend, m
     from storage import person_stop
 
     manager, _, db, _, _ = managers
-    _enable(db)
     manager.controller.session_turns = manager
     handler = SimpleNamespace(controller=manager.controller, sessions=None)
     ctx = _context()
@@ -315,10 +291,9 @@ async def test_native_projection_fault_does_not_block_input(managers, backend, m
     assert caplog.text.count("Stop context") == 1 and "private details" not in caplog.text
 
 
-@pytest.mark.parametrize("entry", ["web", "running", "inline", "missing_runtime", "prior_control", "off"])
+@pytest.mark.parametrize("entry", ["web", "running", "inline", "missing_runtime", "prior_control"])
 async def test_person_origin_survives_control_entry(managers, monkeypatch, entry):
     manager, _, db, _, _ = managers
-    _enable(db)
     tid, ctx = await _activate(manager)
     controller = manager.controller
     controller.session_turns = manager
@@ -347,9 +322,6 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
     else:
         if entry == "prior_control":
             assert (await manager.cancel("ses_fsm"))["ok"]
-        elif entry == "off":
-            with db.begin() as conn:
-                conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
         manager._active_identity = lambda *_: None
         assert (await manager.cancel("ses_fsm", person_stop=True))["reason"] == "runtime_gone"
     with db.begin() as conn:
@@ -357,7 +329,7 @@ async def test_person_origin_survives_control_entry(managers, monkeypatch, entry
             assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
             store.terminalize_turn(conn, tid, outcome="canceled", settled_by="stopped", evidence_kind="terminal_result")
         evidence = json.loads(store.get_turn(conn, tid)["terminal_evidence_json"])
-        if entry in ("off", "prior_control"):
+        if entry == "prior_control":
             assert "ending" not in evidence
         else:
             assert evidence["ending"]["cause"] == "person_stop"
@@ -368,7 +340,6 @@ async def test_run_and_reset_cannot_claim_person_control(managers, guard):
     from core.session_turns import DeliveryResult
 
     manager, _, db, _, _ = managers
-    _enable(db)
     tid, _ = await _activate(manager)
     manager.deliver = AsyncMock(return_value=DeliveryResult(None, None, "waiting_terminal"))
     options = {"reset_turn_id": tid} if guard == "reset" else {"agent_run_id": "run"}
@@ -379,7 +350,6 @@ async def test_run_and_reset_cannot_claim_person_control(managers, guard):
 @pytest.mark.parametrize("guard", ["start", "control"])
 async def test_stop_requires_accepted_start_and_live_control(managers, guard):
     manager, _, db, _, _ = managers
-    _enable(db)
     if guard == "start":
         tid = (await manager.deliver(DeliveryRequest("ses_fsm", "p3", "new"), context=_context())).turn_id
     else:
@@ -393,7 +363,7 @@ async def test_stop_requires_accepted_start_and_live_control(managers, guard):
         assert "ending" not in json.loads(turn["terminal_evidence_json"])
 
 
-async def test_context_marker_is_neither_activity_nor_new_work(engine, enabled, session, tmp_path):
+async def test_context_marker_is_neither_activity_nor_new_work(engine, session, tmp_path):
     from storage.agent_transcript import _turn_origin, committed_final
     from tests.agent_core.fakes import assistant
 
@@ -429,7 +399,7 @@ def _fail_pending_read(engine, session_id, *, at=1, error=RuntimeError):
 
 
 @pytest.mark.parametrize("case", ["ordinary", "stopped", "read", "recheck"])
-async def test_stop_read_cannot_cost_vibey_an_answer(engine, enabled, session, tmp_path, caplog, case):
+async def test_stop_read_cannot_cost_vibey_an_answer(engine, session, tmp_path, caplog, case):
     harness = _Harness(engine, tmp_path, "avibe", _tool_turn())
     if case != "ordinary":
         first = harness.request("Old work")
@@ -453,7 +423,6 @@ async def test_stop_read_cannot_cost_vibey_an_answer(engine, enabled, session, t
 
 async def test_stop_read_cannot_undo_native_acceptance(managers, caplog):
     gate, _, db, _, _ = managers
-    _enable(db)
     _fail_pending_read(db, "ses_fsm")
     tid, _ = await _activate(gate)
     with db.connect() as conn:
@@ -465,7 +434,6 @@ async def test_stop_read_cannot_undo_native_acceptance(managers, caplog):
 
 async def test_stop_read_does_not_swallow_cancellation(managers):
     gate, _, db, _, _ = managers
-    _enable(db)
     _fail_pending_read(db, "ses_fsm", error=asyncio.CancelledError)
     with pytest.raises(asyncio.CancelledError):
         await _activate(gate)

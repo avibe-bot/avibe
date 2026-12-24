@@ -32,16 +32,13 @@ def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: s
         outcome=reason, next_state="retired",
     ):
         raise RuntimeError("Retirement lost its Delivery")
-    from storage.state_switches import quota_auto_continue_enabled
+    try:
+        from storage.quota_continuations import record_closed
 
-    if quota_auto_continue_enabled(conn):
-        try:
-            from storage.quota_continuations import record_closed
-
-            with conn.begin_nested():
-                record_closed(conn, row, run_ids, reason)
-        except Exception:
-            logging.getLogger(__name__).warning("Quota closure recording failed for Delivery=%s", row["id"])
+        with conn.begin_nested():
+            record_closed(conn, row, run_ids, reason)
+    except Exception:
+        logging.getLogger(__name__).warning("Quota closure recording failed for Delivery=%s", row["id"])
     if run_ids:
         settle_agent_runs_for_turn_in_connection(
             conn, run_ids, ok=False, error=reason,
@@ -177,7 +174,6 @@ def mark_restart_holds(conn: Connection, run_ids: list[str]) -> None:
 def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> list[str]:
     """A Task keeps its due time; a Watch or dispatch keeps its original Run time."""
     from storage.background import _parse_iso_instant
-    from storage.state_switches import quota_auto_continue_enabled
 
     now = datetime.now(timezone.utc)
     c = agent_runs.c
@@ -187,7 +183,7 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
             c.id.in_(run_ids), c.run_type == "scheduled", c.source_kind == "scheduler",
         ).order_by(c.created_at, c.id))
     else:
-        if trigger not in ("watch", "agent_run") or not run_ids or not quota_auto_continue_enabled(conn):
+        if trigger not in ("watch", "agent_run") or not run_ids:
             return []
         from storage.background_failure_notices import WATCH_HOOK_OUTCOME_EVENT, WATCH_HOOK_OUTCOME_METADATA_KEY
 
