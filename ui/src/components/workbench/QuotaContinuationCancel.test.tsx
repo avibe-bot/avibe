@@ -190,6 +190,16 @@ describe('QuotaContinuationCancel', () => {
     expect(cancelButton(label)).toBeTruthy();
   });
 
+  it('says that it could not cancel when a topic’s server does not take the cancel, and keeps the button', async () => {
+    const onSettled = vi.fn(async () => undefined);
+    apiFetch.mockResolvedValue(json(409, { code: 'topic_not_runnable' }));
+    render(wrap(<QuotaContinuationCancel message={pendingNotice()} onSettled={onSettled} />));
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(showToast).toHaveBeenCalledWith(zh.chat.quotaContinuation.cancelFailed, 'warning');
+    expect(onSettled).not.toHaveBeenCalled();
+    expect(cancelButton().disabled).toBe(false);
+  });
+
   it('survives a failed read: no toast, nothing thrown, the button back', async () => {
     apiFetch.mockResolvedValueOnce(CANCELED());
     mount(pendingNotice(), { onSettled: () => Promise.reject(new Error('offline')) });
