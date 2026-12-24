@@ -251,12 +251,21 @@ export function ContactsPage({
       onSessionStatus: ({ session_id: sessionId, agent_status: status }) => {
         const partner = botsRef.current.find((b) => b.session_id === sessionId);
         if (!partner) return;
+        const isActiveCard = effectiveHandleRef.current === partner.handle;
         const shownFailed =
-          (cardsRef.current[partner.handle]?.last_turn_failed ?? partner.last_turn_failed) === true;
+          partner.last_turn_failed === true ||
+          (isActiveCard && cardsRef.current[partner.handle]?.last_turn_failed === true);
         if (status === 'failed' || (status === 'idle' && shownFailed)) {
           rosterGatherRef.current?.request();
-          if (effectiveHandleRef.current === partner.handle) {
+          if (isActiveCard) {
             cardGatherRef.current?.request();
+          } else if (partner.handle in cardsRef.current) {
+            setCardsByHandle((prev) => {
+              if (!(partner.handle in prev)) return prev;
+              const next = { ...prev };
+              delete next[partner.handle];
+              return next;
+            });
           }
         }
       },

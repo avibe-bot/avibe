@@ -406,6 +406,75 @@ describe('ContactsPage', () => {
     expect(getBotCardMock).toHaveBeenCalledTimes(2);
   });
 
+  it('uses roster failure state for an inactive partner whose cached card predates its failure', async () => {
+    vi.useFakeTimers();
+    let handlers: WorkbenchEventHandlers | null = null;
+    const refreshBotsMock = vi.fn(async () => undefined);
+    const getBotCardMock = vi.fn(async (handle: string): Promise<BotCard> => ({
+      handle,
+      session_id: `ses_${handle}`,
+      when: null,
+      last_turn_failed: false,
+      last_turn_error: null,
+      waits: [],
+      wait_count: 0,
+      running_count: 0,
+    }));
+    const api = {
+      getBotCard: getBotCardMock,
+      getHarnessWaitsCounts: vi.fn(async () => ({ ok: true, counts: { waiting: 1, problem: 0 } })),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+    const i18n = createI18n('zh');
+    const renderTree = (bots: Bot[]) => (
+      <I18nextProvider i18n={i18n}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: 'personal',
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+          }}
+        >
+          <ApiContext.Provider value={api}>
+            <BotsContext.Provider value={makeBotsState(bots, { refresh: refreshBotsMock })}>
+              <MemoryRouter initialEntries={['/contacts/release']}>
+                <Routes>
+                  <Route path="/contacts" element={<ContactsPage />} />
+                  <Route path="/contacts/:handle" element={<ContactsPage />} />
+                </Routes>
+              </MemoryRouter>
+            </BotsContext.Provider>
+          </ApiContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </I18nextProvider>
+    );
+
+    const { rerender } = render(renderTree([MAIN_BOT, RELEASE_BOT, SECURITY_BOT]));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // Cached card for `release` now has last_turn_failed: false; switch to `cso`
+    fireEvent.click(screen.getByRole('link', { name: /首席安全官/ }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // `release` subsequently fails (roster updates to last_turn_failed: true while inactive)
+    const failedRelease: Bot = { ...RELEASE_BOT, last_turn_failed: true };
+    rerender(renderTree([MAIN_BOT, failedRelease, SECURITY_BOT]));
+
+    // `release` recovers and emits idle -> must still trigger roster refresh despite stale inactive card cache
+    await act(async () => {
+      handlers?.onSessionStatus?.({ session_id: 'ses_release', agent_status: 'idle' });
+      vi.advanceTimersByTime(5_500);
+    });
+    expect(refreshBotsMock).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the previous card content on re-read failure and shows the error sentence small underneath', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
