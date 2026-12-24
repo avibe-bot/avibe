@@ -38,7 +38,7 @@ vi.mock('../../lib/workbenchUpload', async (importOriginal) => ({
   uploadWorkbenchAttachment,
 }));
 
-type Phase = 'idle' | 'pressing' | 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
+type Phase = 'idle' | 'pressing' | 'starting' | 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
 const hookMock = vi.hoisted(() => ({
   options: null as HoldToTalkOptions | null,
   state: {} as Record<string, unknown>,
@@ -82,6 +82,7 @@ vi.mock('../voice/useHoldToTalk', async (importOriginal) => ({
       available: true,
       holdable: true,
       canRetry: false,
+      micStarting: false,
       bind: { ...hookMock.bind, style: undefined },
       sendInterrupted: hookMock.sendInterrupted,
       sendLocked: hookMock.sendLocked,
@@ -488,6 +489,15 @@ describe('what the composer shows', () => {
     hookMock.state = { phase: 'listening' };
     renderComposer();
     await waitFor(() => expect(screen.getByRole('button', { name: en.chat.compose.voice })).toHaveProperty('disabled', true));
+  });
+
+  it('shows the starting words, starting meter, and slide arc on the composer while starting', async () => {
+    hookMock.state = { phase: 'starting', micStarting: true };
+    renderComposer();
+    expect(await screen.findByText('Starting the microphone…')).toBeTruthy();
+    expect(document.querySelector('[data-voice-meter="starting"]')).toBeTruthy();
+    expect(document.querySelector('[data-voice-target="lock"]')).toBeTruthy();
+    expect(document.querySelector('[data-voice-target="cancel"]')).toBeTruthy();
   });
 
   it.each([

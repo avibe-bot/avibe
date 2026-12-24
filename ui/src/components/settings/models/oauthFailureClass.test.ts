@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { isBlock, isCallExpression, isIdentifier, isVariableDeclaration, type CallExpression, type Node } from 'typescript/unstable/ast';
+import { isBlock, isCallExpression, isIdentifier, isVariableDeclaration, type CallExpression, type Node } from 'typescript/ast';
 import { describe, expect, it } from 'vitest';
 
 import { parseSource } from '../../../../scripts/typescriptSource.mjs';

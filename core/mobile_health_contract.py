@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 import math
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LEGACY_METRICS = ("steps", "activity", "workouts", "sleep")
 METRICS = (*LEGACY_METRICS, "heart_rate", "resting_heart_rate", "hrv")
@@ -98,6 +97,8 @@ def day(value: Any) -> date:
 
 
 def timezone_name(value: Any) -> str:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
     try:
         return ZoneInfo(text(value, limit=80)).key
     except (ValueError, ZoneInfoNotFoundError):

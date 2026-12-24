@@ -11,7 +11,15 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../../context/ApiContext', () => ({ useApi: () => mocks }));
 vi.mock('../../context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock('../ui/markdown-editor', () => ({ MarkdownEditor: () => null }));
+vi.mock('../ui/markdown-editor', () => ({
+  MarkdownEditor: ({ value, onChange, autoFocus = true }: {
+    value: string;
+    onChange: (value: string) => void;
+    autoFocus?: boolean;
+  }) => (
+    <textarea autoFocus={autoFocus} value={value} onChange={(event) => onChange(event.target.value)} />
+  ),
+}));
 
 afterEach(() => {
   cleanup();
@@ -54,5 +62,50 @@ describe('global prompts', () => {
     await waitFor(() => expect(mocks.saveGlobalPrompts).toHaveBeenCalledWith({
       content: 'Instructions', backends: ['claude', 'codex', 'opencode'],
     }));
+  });
+
+  it('resets to loading on close so a second open restores focus to its opener', async () => {
+    const files = ['vibey'].map(file);
+    let resolveSecond!: (value: { backends: ReturnType<typeof file>[] }) => void;
+    const secondLoad = new Promise<{ backends: ReturnType<typeof file>[] }>((resolve) => {
+      resolveSecond = resolve;
+    });
+    mocks.getGlobalPrompts
+      .mockResolvedValueOnce({ backends: files })
+      .mockReturnValueOnce(secondLoad);
+
+    const onClose = vi.fn();
+    const view = (open: boolean) => (
+      <>
+        <button type="button" data-testid="opener" />
+        <GlobalPromptsDialog open={open} onClose={onClose} />
+      </>
+    );
+
+    const { rerender } = render(view(false));
+    const opener = screen.getByTestId('opener');
+    opener.focus();
+    expect(document.activeElement).toBe(opener);
+
+    rerender(view(true));
+    await screen.findByRole('tab', { name: 'Vibey' });
+    expect(document.activeElement).toBe(screen.getByRole('textbox'));
+
+    rerender(view(false));
+    await waitFor(() => expect(document.activeElement).toBe(opener));
+
+    // Reopen while the refreshed fetch is still in flight: the dialog must start
+    // in its loading state rather than mounting and removing the previous editor.
+    rerender(view(true));
+    expect(screen.queryByRole('tab')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true);
+
+    resolveSecond({ backends: files });
+    await screen.findByRole('tab', { name: 'Vibey' });
+    expect(document.activeElement).toBe(screen.getByRole('textbox'));
+
+    rerender(view(false));
+    await waitFor(() => expect(document.activeElement).toBe(opener));
   });
 });

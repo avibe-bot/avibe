@@ -34,7 +34,7 @@ from sqlalchemy.engine import Engine
 from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display, example_query
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.managed_skills import is_skill_name
-from modules.agents.vibey.prompt import EnvironmentValue, render_environment
+from modules.agents.vibey.prompt import EnvironmentValue, instructions_notice_for, render_environment
 from storage.models import media_objects, messages
 
 #: Chunk size for primary-key ``IN (...)`` lookups against ``media_objects`` so SQLite variable limits are never hit.
@@ -104,7 +104,12 @@ class VibeyContextHost:
         return hint
 
     async def render_state(self, request: StateRequest) -> list[str]:
-        return [_environment(self._environment(request.session_id))]
+        fields = self._environment(request.session_id)
+        items = [_environment(fields)]
+        notice = instructions_notice_for(fields)
+        if notice is not None:
+            items.append(notice)
+        return items
 
     def user_messages(self, row_ids: Sequence[str]) -> dict[str, str]:
         """The text a person typed for each of ``row_ids`` that is a person's message (``messages.type = 'user'``);

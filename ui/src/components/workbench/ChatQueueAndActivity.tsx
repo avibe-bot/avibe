@@ -487,6 +487,8 @@ export const PendingSendLine = memo(function PendingSendLine({ rows }: { rows: W
 /** Hold reasons that mean "no model to run on" (modules/agents/model_hub.py), not a failed start. */
 const NO_MODEL_RETRY_REASONS: ReadonlySet<string> = new Set(['model_supply_refusal', 'model_hub_disabled']);
 
+const isHeld = (item: WorkbenchMessage) => item.requires_explicit_retry === true;
+
 export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, rows = queue }: {
   queue: WorkbenchMessage[];
   onRemove: (id: string) => void;
@@ -502,13 +504,19 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   pendingIds?: ReadonlySet<string>;
   /** The rows drawn, when some of `queue` is hidden (a Bot's queued Harness input
    *  with "Hide details" on, docs/plans/bots.md D5). Send now keeps reading the
-   *  whole `queue`: it promotes the real head, which may be a hidden row. */
+   *  whole `queue`: it promotes the real head, which may be a hidden row. A hidden
+   *  row that is held is never drawn, but the strip still says why it is stuck. */
   rows?: WorkbenchMessage[];
 }) {
   const { t } = useTranslation();
-  if (rows.length === 0 || queue.length === 0) return null;
-  const held = rows.filter((item) => item.requires_explicit_retry === true);
+  if (queue.length === 0) return null;
+  // The holds that explain what is drawn: the drawn rows' own, or that of a hidden head they all
+  // wait behind. A hidden hold further back explains nothing drawn. With no row drawn, every hold counts.
+  const head = queue[0];
+  const behindHiddenHold = isHeld(head) && !rows.includes(head);
+  const held = (rows.length === 0 ? queue : behindHiddenHold ? [head] : rows).filter(isHeld);
   const retryRequired = held.length > 0;
+  if (rows.length === 0 && !retryRequired) return null;
   // An input held because its Agent cannot run, whose notice offers Continue on Vibey
   // (``agent_unavailable``), is continued there rather than by fixing a startup error.
   // Any other hold keeps the general guidance, so the special copy needs every hold to
@@ -527,7 +535,7 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
   const buttonBusy = sendingNow || headFenced;
   const waiting = rows.some((item) => !isQueueDeliveryFenced(item));
   const title = retryRequired
-    ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length })
+    ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length || held.length })
     : botName
       ? t(waiting ? 'bots.conversation.notDelivered' : 'bots.conversation.delivering', { count: rows.length })
       : t('chat.queue.title', { count: rows.length });
@@ -573,23 +581,25 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
         {botName && !retryRequired && rows.some((item) => item.source === 'user' && !isQueueDeliveryFenced(item)) && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">{t('bots.conversation.notDeliveredHint', { name: botName })}</p>
         )}
-        <div
-          data-queue-batch="true"
-          className="flex max-h-32 flex-col overflow-y-auto rounded-lg bg-surface-2"
-        >
-          {/* Keyed so a row sent from here keeps its element from pending to the
-              server's queue row. */}
-          {rows.map((item) => (
-            <QueueRow
-              key={transcriptRowKey(item)}
-              item={item}
-              onRemove={onRemove}
-              onRecall={onRecall}
-              inBotConversation={botName !== null}
-              pending={pendingIds.has(item.id)}
-            />
-          ))}
-        </div>
+        {rows.length > 0 && (
+          <div
+            data-queue-batch="true"
+            className="flex max-h-32 flex-col overflow-y-auto rounded-lg bg-surface-2"
+          >
+            {/* Keyed so a row sent from here keeps its element from pending to the
+                server's queue row. */}
+            {rows.map((item) => (
+              <QueueRow
+                key={transcriptRowKey(item)}
+                item={item}
+                onRemove={onRemove}
+                onRecall={onRecall}
+                inBotConversation={botName !== null}
+                pending={pendingIds.has(item.id)}
+              />
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -137,7 +137,7 @@ it('ends its reads by itself: the watch when no panel came, the follow when an i
   api.getVersion.mockResolvedValue(installing);
   vi.setSystemTime(Date.now() + 10_000);
   await act(async () => { window.dispatchEvent(new Event('focus')); });
-  await tick(31 * 60_000);
+  await tick(121 * 60_000);
   const afterFollow = api.getVersion.mock.calls.length;
   await tick(60_000);
   expect(api.getVersion.mock.calls.length).toBe(afterFollow);

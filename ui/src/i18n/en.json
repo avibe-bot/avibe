@@ -1174,6 +1174,22 @@
     "startRefused": "Not started: the Avibe running here could not be confirmed as this desktop app's own. It was left running.",
     "configRestartRefused": "Saved, but the service was not restarted: the Avibe running here could not be confirmed as this desktop app's own.",
     "consoleServerTitle": "Console server",
+    "browserExtensionTitle": "Allow the Avibe browser extension to connect",
+    "browserExtensionHint": "Only the instance owner can change this setting. Members and viewers granted access can connect their own signed-in Avibe browser extension. Viewers can’t hand over tabs for an Agent to use.",
+    "browserExtensionApplied": "The saved setting is in effect.",
+    "browserExtensionRestart": "Saved. To apply this change, choose Restart under Runtime control.",
+    "browserExtensionStatusUnknown": "Could not confirm whether the saved setting is in effect. Refresh this page once Avibe is running.",
+    "browserExtensionRepairConfig": "Repair the Avibe configuration before turning on browser extension access. The setting was not changed.",
+    "browserExtensionReadConfigFailed": "Avibe can’t verify browser access. You can turn it off now. Repair the configuration before turning it back on.",
+    "browserExtensionDecisionChanged": "The browser access setting changed. Refresh this page, then try again.",
+    "browserExtensionSettingUnavailable": "The browser access setting is temporarily unavailable. Try again.",
+    "browserExtensionPairingChanged": "Browser access is paused because the pairing changed. Turn it off before enabling it for the new pairing.",
+    "browserExtensionPublicationPairingRequired": "Avibe can’t update this instance’s browser connection addresses. Pair this instance again under Remote access to resume updates.",
+    "browserExtensionPublicationPairingVerifying": "Avibe is checking the new pairing before updating browser connection addresses.",
+    "browserExtensionPaused": "Browser access is paused while Remote access is unavailable.",
+    "browserExtensionUnpaired": "Pair this instance to use browser access. You can turn off the saved setting now.",
+    "browserExtensionPairingUnavailable": "Browser access needs an active pairing. Check Remote access, then try again.",
+    "browserExtensionClosed": "Browser access is off. Actions allowed before you turned it off may still go through. If you turn access back on, hand over each tab again.",
     "browserLanTitle": "Let the browser extension connect over Wi-Fi",
     "browserLanDisclosure": "Avibe’s account service temporarily stores this instance’s local IP address and port so your signed-in extension can find it. macOS may ask you to allow incoming connections.",
     "consoleServerHint": "Saving these values restarts only the Web UI server.",
@@ -3785,6 +3801,16 @@
         "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",
         "loadFailed": "Could not load restore points setting. Try again.",
         "saveFailed": "Couldn't save restore points setting. Try again."
+      },
+      "topicList": {
+        "title": "Topics",
+        "summary": "Experimental: sessions and projects in one list.",
+        "use": "Use Topics",
+        "description": "Turning it off brings back the previous interface. Everything is kept.",
+        "badgeOn": "On",
+        "badgeOff": "Off",
+        "loadFailed": "Couldn't load the Topics setting.",
+        "saveFailed": "Couldn't save the Topics setting. Try again."
       },
       "contextRewrite": {
         "title": "Context rewrite",
@@ -6726,6 +6752,8 @@
       "notifyOnFailure": "Notify on failure",
       "effort": "effort {{value}}",
       "waitingSince": "Waiting since",
+      "finished": "Finished",
+      "endedByWaiter": "This Watch finished on its own.",
       "onFailure": "On failure",
       "timeout": "Timeout",
       "timeoutSeconds": "{{seconds}}s",
@@ -7068,7 +7096,7 @@
         "busy": "This session is busy. Wait for the current turn or operation to finish and try again.",
         "stale_head": "This session just changed. Refresh the list and try again.",
         "unavailable": "Restore points are temporarily unavailable. Try again in a moment; if it keeps failing, restart Avibe.",
-        "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Restore it from the archive, or start a new session.",
+        "archived": "Archived sessions are read-only and can't save, edit, or return to restore points. Start a new session.",
         "not_found": "That restore point could not be found. Refresh the list.",
         "not_vibey": "Restore points are available only for Vibey sessions. Switch to a Vibey session.",
         "not_owner": "Only the instance owner can manage restore points. Ask the owner, or sign in as the owner.",
@@ -7102,7 +7130,7 @@
       "attempting": "Trying again…"
     },
     "notifyLabel": "Notify",
-    "retryRequested": "Retry requested",
+    "retryRequested": "Retried",
     "workspaceNotice": {
       "openSession": "Open session"
     },
@@ -9229,6 +9257,7 @@
   },
   "voice": {
     "to": "To {{name}}",
+    "starting": "Starting the microphone…",
     "cutOff": "Cut off",
     "lockedChip": "Locked",
     "tidying": "Tidying…",
@@ -9519,6 +9548,7 @@
       "downloading": "Downloading the update…",
       "downloadingProgress": "Downloading the update: {{progress}}%",
       "installing": "Installing the update…",
+      "installingSlow": "This is taking longer than usual. The network may be slow or blocked. Avibe keeps trying, and your current version keeps working.",
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
@@ -10347,6 +10377,30 @@
       "group-emptied": "There are no tabs left with the Agent.",
       "instance-ended": "The instance ended this handover.",
       "connection-lost": "The connection ended this handover."
+    }
+  },
+  "topics": {
+    "title": "Topics",
+    "all": "All {{count}}",
+    "unreadCount": "{{count}} unread",
+    "menu": {
+      "move": "Move to…",
+      "moveTitle": "Move to…",
+      "noProject": "No project",
+      "sharedTitle": "Move to {{name}}?",
+      "sharedDescription": "Other members of this project will be able to see this topic, including earlier messages.",
+      "sharedConfirm": "Move",
+      "sharedCancel": "Cancel"
+    },
+    "plus": {
+      "label": "New",
+      "newTopic": "New topic",
+      "newProject": "New project"
+    },
+    "new": {
+      "title": "New topic",
+      "whoLabel": "Choose agent",
+      "projectLabel": "Choose project"
     }
   }
 }

@@ -13,6 +13,7 @@ from core.agent_input import (
     harness_hint,
     harness_label,
     harness_source,
+    mail_failure_notice_text,
     mail_notice_text,
 )
 from core.message_priority import delivery_intent_for_trigger
@@ -29,6 +30,17 @@ from core.message_priority import delivery_intent_for_trigger
 def test_mail_notice_text_exact_bytes(count: int, expected: str) -> None:
     assert isinstance(MAIL_NOTICE_TEXT, str)
     assert mail_notice_text(count) == expected
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (1, "Mailbox: 1 letter you sent failed or is unconfirmed. `vibe mail list --sent` shows which."),
+        (2, "Mailbox: 2 letters you sent failed or are unconfirmed. `vibe mail list --sent` shows which."),
+    ],
+)
+def test_mail_failure_notice_text_exact_bytes(count: int, expected: str) -> None:
+    assert mail_failure_notice_text(count) == expected
 
 
 def test_mail_trigger_renders_harness_mail_label_and_notice() -> None:

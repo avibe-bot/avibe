@@ -62,6 +62,8 @@ export type ShowPageVoiceDictationInput = {
   context?: VoiceContextSource;
   /** The microphone's loudness (RMS, 0–1) as it records, for a meter. */
   onLevel?: (rms: number) => void;
+  /** Called once when the first non-zero PCM sample arrives from the microphone. */
+  onAudio?: () => void;
   /** Keep the take on this device until its words land (lib/voiceTakeStore): where they go. */
   keep?: VoiceTakeKeep;
   /** Whether live recognition is working: false once the realtime path failed, or produced no
@@ -157,6 +159,8 @@ export class ShowPageVoiceDictation {
   private captureError: unknown;
   /** How much of what the microphone heard was loud enough to be speech. */
   private readonly activity = createVoiceActivity();
+  /** Non-zero PCM has arrived from capture (notified once via `onAudio`). */
+  private sawAudio = false;
   /** A live preview carried words: the take held speech, whatever the levels say. */
   private heardWords = false;
   /** Part of the take was recorded in a form this browser could not decode: its sound is unknown. */
@@ -295,6 +299,11 @@ export class ShowPageVoiceDictation {
         this.realtimeFailed();
       });
 
+      const notifyAudio = () => {
+        if (this.sawAudio || this.abortController.signal.aborted) return;
+        this.sawAudio = true;
+        this.input.onAudio?.();
+      };
       const pipeline = this.dependencies.createPipeline({
         stream,
         trace: this.trace,
@@ -313,8 +322,12 @@ export class ShowPageVoiceDictation {
           if (metadata.unjudged) this.unjudgedAudio = true;
           this.queueSegment(blob, metadata.durationMs, metadata.overlapMs, metadata.final);
         },
+        ...(this.input.onAudio ? { onAudio: notifyAudio } : {}),
         onPcm: (samples) => {
           if (this.abortController.signal.aborted && !this.setAsideRequested) return;
+          if (!this.sawAudio && this.input.onAudio && samples.some((sample) => sample !== 0)) {
+            notifyAudio();
+          }
           // What would be transcribed, its flushed tail included, is what the gate judges.
           this.activity.observePcm(samples);
           if (!this.abortController.signal.aborted && this.realtimeState !== 'failed') realtime.sendPcm(samples);

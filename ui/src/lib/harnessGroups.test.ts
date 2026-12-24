@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import { groupHarnessRuns, stableHarnessGroupKeys, type TranscriptItem } from './harnessGroups';
 
-type Row = { id: string; type: string; author: string; source?: string | null; content?: unknown; metadata?: Record<string, unknown> | null };
+type Row = {
+  id: string; type: string; author: string; author_name?: string | null; source?: string | null; content?: unknown;
+  metadata?: Record<string, unknown> | null;
+};
 
 const harness = (id: string): Row => ({ id, type: 'harness', author: 'harness', source: 'harness' });
 const user = (id: string): Row => ({ id, type: 'user', author: 'user', source: 'user' });
@@ -53,6 +56,16 @@ describe('groupHarnessRuns', () => {
     expect(shape(items)).toEqual(['r1', 'r2', 'u1']);
     // The replies keep their places in the loaded list.
     expect(items.map((item) => (item.kind === 'message' ? item.index : -1))).toEqual([1, 4, 5]);
+  });
+
+  // The notice's button says "Retried"; the input a Retry press admits draws no row, so it never
+  // joins a run, and it stays an item only for the Activity chips anchored to it.
+  it('keeps the input a Retry press admits out of runs, as its own item', () => {
+    const retry: Row = { id: 'rt', type: 'harness', author: 'harness', source: 'harness', author_name: 'retry' };
+
+    expect(shape(groupHarnessRuns([harness('h1'), harness('h2'), retry, harness('h3'), harness('h4')], { hasOlder: true })))
+      .toEqual([['h1', 'h2'], 'rt', ['h3', 'h4']]);
+    expect(shape(groupHarnessRuns([reply('r1'), retry], { hasOlder: true, hideHarness: true }))).toEqual(['r1']);
   });
 
   it("keeps the Session's first message out of groups, once it is known to be first", () => {

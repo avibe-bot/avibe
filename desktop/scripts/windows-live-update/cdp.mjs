@@ -33,6 +33,23 @@ export function isExpectedUrl(raw, expectedView) {
   } catch { return false; }
 }
 
+export function isExpectedWorkbenchOrigin(raw) {
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && !!url.port &&
+      url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password &&
+      raw === url.origin;
+  } catch { return false; }
+}
+
+export function isExpectedWorkbenchUrl(raw, expectedOrigin) {
+  if (!isExpectedWorkbenchOrigin(expectedOrigin)) return false;
+  try {
+    const url = new URL(raw);
+    return url.origin === expectedOrigin && !url.username && !url.password;
+  } catch { return false; }
+}
+
 export function parseCliArgs(args = process.argv.slice(2)) {
   const { values } = parseArgs({
     args,
@@ -41,12 +58,15 @@ export function parseCliArgs(args = process.argv.slice(2)) {
       action: { type: 'string' },
       channel: { type: 'string' },
       seconds: { type: 'string' },
+      origin: { type: 'string' },
       'current-version': { type: 'string' },
       'target-version': { type: 'string' },
       'previous-check': { type: 'string' },
+      'check-action': { type: 'string' },
     },
   });
-  const { action, channel } = values;
+  const { action, channel, origin } = values;
+  const checkAction = values['check-action'];
   const current = values['current-version'];
   const offer = values['target-version'];
   const port = Number(values.port);
@@ -57,17 +77,46 @@ export function parseCliArgs(args = process.argv.slice(2)) {
       !Number.isFinite(previousCheck) || previousCheck < 0) {
     throw new Error('cdp_invalid_bounds');
   }
-  if (!['account', 'verify', 'install'].includes(action) || !runtimeVersionPattern.test(current ?? '')) {
+  if (!['workbench', 'account', 'verify', 'install'].includes(action) || !runtimeVersionPattern.test(current ?? '')) {
+    throw new Error('cdp_invalid_action');
+  }
+  if (action === 'workbench') {
+    if (!isExpectedWorkbenchOrigin(origin ?? '') || channel !== undefined || checkAction !== undefined) {
+      throw new Error('cdp_invalid_action');
+    }
+  } else if (origin !== undefined) {
     throw new Error('cdp_invalid_action');
   }
   if (action === 'install') {
     if (channel !== 'stable' && channel !== 'rc') throw new Error('cdp_invalid_action');
     const offerPattern = channel === 'stable' ? stableVersionPattern : rcVersionPattern;
     if (!offerPattern.test(offer ?? '')) throw new Error('cdp_invalid_action');
-  } else if (channel !== undefined) {
+    if (checkAction !== undefined) {
+      const validActions = channel === 'stable'
+        ? ['stable_explicit_check', 'rc_explicit_check']
+        : ['prerelease_opt_in', 'rc_explicit_check'];
+      if (!validActions.includes(checkAction)) throw new Error('cdp_invalid_action');
+    }
+  } else if (channel !== undefined || checkAction !== undefined) {
     throw new Error('cdp_invalid_action');
   }
-  return { port, action, channel: channel ?? null, current, offer: offer ?? null, seconds, previousCheck };
+  const parsed = { port, action, channel: channel ?? null, current, offer: offer ?? null, seconds, previousCheck };
+  if (origin !== undefined) parsed.origin = origin;
+  if (checkAction !== undefined) parsed.checkAction = checkAction;
+  return parsed;
+}
+
+export function buildWorkbenchExpression(origin) {
+  return `(() => {
+    try {
+      const url = new URL(location.href);
+      if (url.origin !== ${JSON.stringify(origin)} || url.username || url.password) return null;
+    } catch { return null; }
+    if (document.visibilityState !== 'visible' || document.readyState !== 'complete') return null;
+    if (window.__AVIBE_DESKTOP_CLIENT_VERSION__ !== 1) return null;
+    if (document.querySelector('[role="status"][aria-busy="true"], [data-database-migrating]')) return null;
+    return { workbench_ready: !!document.querySelector('main') };
+  })()`;
 }
 
 export function buildPanelExpression(view) {
@@ -109,13 +158,14 @@ export function buildPanelExpression(view) {
   })()`;
 }
 
-export function buildCheckClickExpression(current) {
+export function buildCheckClickExpression(current, expectedPrereleases = false) {
   const readPanel = buildPanelExpression('updates');
+  const channelMismatchReason = expectedPrereleases ? 'update_test_channel_not_observed' : 'update_stable_channel_not_observed';
   return `(() => {
     const fresh = ${readPanel};
     if (!fresh) return { ok: false, reason: 'stable_check_not_actionable', panel: null };
     if (fresh.bridge_error) return { ok: false, reason: 'update_bridge_request_failed', panel: fresh };
-    if (fresh.prereleases !== false) return { ok: false, reason: 'update_stable_channel_not_observed', panel: fresh };
+    if (fresh.prereleases !== ${JSON.stringify(expectedPrereleases)}) return { ok: false, reason: ${JSON.stringify(channelMismatchReason)}, panel: fresh };
     if (fresh.auto_update !== false) return { ok: false, reason: 'update_auto_setting_changed', panel: fresh };
     if (!fresh.loaded || fresh.current !== ${JSON.stringify(current)} || !fresh.check_enabled) {
       return { ok: false, reason: 'stable_check_not_actionable', panel: fresh };
@@ -171,6 +221,16 @@ export async function runPanelSession(config, {
     throw error;
   };
 
+  if (action === 'workbench') {
+    const workbenchExpression = buildWorkbenchExpression(config.origin);
+    while (now() < deadline) {
+      const state = await evaluate(workbenchExpression);
+      if (state?.workbench_ready) return { ok: true, workbench_ready: true };
+      await pause();
+    }
+    fail('cdp_workbench_not_ready');
+  }
+
   if (action === 'account') {
     while (now() < deadline) {
       const state = await evaluate(panelExpression);
@@ -195,10 +255,12 @@ export async function runPanelSession(config, {
     fail('cdp_trusted_updates_not_ready');
   }
 
-  const expectedPrereleases = channel === 'rc';
+  const effectiveCheckAction = config.checkAction ?? (channel === 'stable' ? 'stable_explicit_check' : 'prerelease_opt_in');
+  const expectedPrereleases = effectiveCheckAction === 'rc_explicit_check' || channel === 'rc';
+  const explicitCheck = effectiveCheckAction === 'stable_explicit_check' || effectiveCheckAction === 'rc_explicit_check';
   let baselineMs = previousCheck;
 
-  if (channel === 'stable') {
+  if (explicitCheck) {
     // Wait only while an in-flight automatic check settles; fail closed immediately
     // if the trusted panel, preferences, or Check control are not actionable.
     let preState = null;
@@ -207,7 +269,9 @@ export async function runPanelSession(config, {
       if (!state) fail('stable_check_not_actionable');
       stateRef.lastPanel = state;
       if (state.bridge_error) fail('update_bridge_request_failed');
-      if (state.prereleases !== false) fail('update_stable_channel_not_observed');
+      if (state.prereleases !== expectedPrereleases) {
+        fail(expectedPrereleases ? 'update_test_channel_not_observed' : 'update_stable_channel_not_observed');
+      }
       if (state.auto_update !== false) fail('update_auto_setting_changed');
       if (state.status === 'checking' && state.loaded && state.current === current) {
         await pause();
@@ -227,7 +291,7 @@ export async function runPanelSession(config, {
     }
     if (now() >= deadline) fail('stable_check_not_actionable');
 
-    const clickResult = await evaluate(buildCheckClickExpression(current));
+    const clickResult = await evaluate(buildCheckClickExpression(current, expectedPrereleases));
     if (clickResult?.panel) stateRef.lastPanel = clickResult.panel;
     if (!clickResult || clickResult.ok !== true || clickResult.clicked !== true) {
       fail(typeof clickResult?.reason === 'string' ? clickResult.reason : 'stable_explicit_check_unproven');
@@ -253,8 +317,10 @@ export async function runPanelSession(config, {
           freshState = state;
           break;
         }
-        if (channel === 'stable') {
-          if (state.prereleases !== false) fail('update_stable_channel_not_observed');
+        if (explicitCheck) {
+          if (state.prereleases !== expectedPrereleases) {
+            fail(expectedPrereleases ? 'update_test_channel_not_observed' : 'update_stable_channel_not_observed');
+          }
           if (state.auto_update !== false) fail('update_auto_setting_changed');
         }
       }
@@ -287,11 +353,11 @@ export async function runPanelSession(config, {
   }));
   if (clicked !== true) fail('update_button_or_exact_offer_changed');
 
-  if (channel === 'stable') {
+  if (explicitCheck) {
     return {
       ok: true,
-      channel: 'stable',
-      check_action: 'stable_explicit_check',
+      channel,
+      check_action: effectiveCheckAction,
       check_clicked: true,
       check_via: STABLE_CHECK_CONTROL,
       prerelease_opt_in: false,
@@ -321,18 +387,37 @@ async function main() {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
     let target;
+    let lastMatchCount = 0;
     while (Date.now() < deadline) {
       let targets;
       try {
         const response = await fetch(`http://127.0.0.1:${config.port}/json/list`, { signal: AbortSignal.timeout(3000), redirect: 'error' });
         if (response.ok) targets = await response.json();
       } catch { /* A new native WebView may not be listed yet. */ }
-      const matches = Array.isArray(targets) ? targets.filter(t => t.type === 'page' && isExpectedUrl(t.url, view)) : [];
-      if (matches.length > 1) throw new Error('cdp_trusted_target_ambiguous');
+      const matches = Array.isArray(targets)
+        ? targets.filter(t => t.type === 'page' && (config.action === 'workbench'
+          ? isExpectedWorkbenchUrl(t.url, config.origin)
+          : isExpectedUrl(t.url, view)))
+        : [];
+      lastMatchCount = matches.length;
+      if (matches.length > 1) {
+        if (config.action === 'workbench') {
+          // WebView2 briefly lists both outgoing and incoming pages during the
+          // cross-origin swap from tauri.localhost to 127.0.0.1; wait for it to settle.
+          await sleep(250);
+          continue;
+        }
+        throw new Error('cdp_trusted_target_ambiguous');
+      }
       if (matches.length === 1) { [target] = matches; break; }
       await sleep(250);
     }
-    if (!target) throw new Error(`cdp_trusted_${view}_target_missing`);
+    if (!target) {
+      if (config.action === 'workbench') {
+        throw new Error(lastMatchCount > 1 ? 'cdp_workbench_target_ambiguous' : 'cdp_workbench_target_missing');
+      }
+      throw new Error(`cdp_trusted_${view}_target_missing`);
+    }
     const endpoint = new URL(target.webSocketDebuggerUrl);
     if (endpoint.protocol !== 'ws:' || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname) ||
         Number(endpoint.port) !== config.port || endpoint.username || endpoint.password) {

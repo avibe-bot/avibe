@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 import { Folder } from 'lucide-react';
 
 import type { MessageSearchMatch, MessageSearchSession } from '../../../context/ApiContext';
+import { useTopicListEnabled } from '../../../lib/topicList/useTopicListEnabled';
 import { Badge } from '../../ui/badge';
 import { SearchResultRow } from './SearchResultRow';
 
@@ -24,15 +25,17 @@ export const SearchResultGroup: React.FC<SearchResultGroupProps> = ({
   onSelect,
 }) => {
   const { t } = useTranslation();
-  const projectLabel = session.project_name || session.project_id || '—';
+  // A topic may stand in no project: no folder then, and no dash for a name.
+  const topics = useTopicListEnabled();
+  const projectLabel = session.project_name || session.project_id || (topics ? null : '—');
   const sessionLabel = session.title || session.session_id;
 
   return (
     <div className={`flex flex-col${session.archived ? ' opacity-70' : ''}`}>
       <div className="flex items-center gap-1.5 px-2.5 py-1.5">
-        <Folder className="size-[13px] shrink-0 text-muted" />
+        {projectLabel && <Folder className="size-[13px] shrink-0 text-muted" />}
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-bold text-muted">
-          {projectLabel} · {sessionLabel}
+          {projectLabel && `${projectLabel} · `}{sessionLabel}
         </span>
         {session.archived && (
           <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] font-bold">

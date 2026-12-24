@@ -3,8 +3,13 @@ name: Windows Desktop live update
 on:
   workflow_dispatch:
     inputs:
+      previous_tag:
+        description: Exact public release tag of predecessor (vX.Y.Z or gh-vX.Y.ZrcN)
+        required: false
+        default: v3.2.11
+        type: string
       previous_url:
-        description: Canonical public GitHub Windows 3.2.11 installer URL
+        description: Canonical public GitHub Windows predecessor installer URL
         required: true
         type: string
       previous_sha256:
@@ -51,6 +56,7 @@ jobs:
       - name: Observe the installed app's native self-update and relaunch
         shell: pwsh
         env:
+          LIVE_PREVIOUS_TAG: ${{ inputs.previous_tag || 'v3.2.11' }}
           LIVE_PREVIOUS_URL: ${{ inputs.previous_url }}
           LIVE_PREVIOUS_SHA256: ${{ inputs.previous_sha256 }}
           LIVE_TARGET_TAG: ${{ inputs.target_tag }}

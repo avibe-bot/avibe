@@ -14,6 +14,11 @@ import xml.etree.ElementTree as ET
 GUARD = 'junit-no-skip-count-guard.xml'
 TRANSPORT = 'logs/refusal-transport/junit.xml'
 ROLES = ('debug', 'release')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+
+
+def is_sha256(value: object) -> bool:
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
 
 
 def require(ok: bool, message: str) -> None:
@@ -76,9 +81,9 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
 
     tests, production = [read(r / 'provenance.json') for r in roots]
     shared = ('schema_version', 'avibe_head', 'source_commit', 'source_archive', 'source_archive_sha256',
-              'patch_0001', 'patch_0002', 'ordinary_profile')
+              'patch_0001', 'patch_0002', 'patch_0007', 'desktop_control_profile', 'ordinary_profile')
     require(all(tests[k] == production[k] for k in shared), 'Native source or ordinary-user profile differs')
-    require(tests['expected_test_count'] == 13 and production['expected_test_count'] == 0
+    require(tests['expected_test_count'] == 26 and production['expected_test_count'] == 0
             and production['test_binaries'] == [] and len(tests['test_binaries']) == 2, 'Invalid native test counts')
     require(not list(release.glob('junit-*.xml')) and not (debug / 'production').exists()
             and not (debug / 'logs/refusal-transport').exists(), 'Evidence supplied by the wrong leg')
@@ -98,6 +103,25 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
     verdict = read(release / 'logs/refusal-transport/verdict.json')
     require(production['production_binary_sha256'] == capture['binary_sha256'] == verdict['binary_sha256'] == binary
             and (release / 'production/cua-driver.exe.sha256').read_text().strip() == binary, 'Production binary digest mismatch')
+    dc_profile = production['desktop_control_profile']
+    dc_wire = release / 'production/desktop-control-wire.raw.json'
+    patch_0007_sha = capture.get('patch_0007_sha256')
+    dc_policy_sha = capture.get('desktop_control_policy_sha256')
+    dc_snapshot_sha = capture.get('desktop_control_snapshot_sha256')
+    dc_wire_sha = capture.get('desktop_control_wire_sha256')
+    require(
+        is_sha256(patch_0007_sha)
+        and patch_0007_sha == production['patch_0007'].get('sha256')
+        and capture.get('desktop_control_wire_verified') is True
+        and is_sha256(dc_policy_sha)
+        and dc_policy_sha == dc_profile.get('policy_sha256')
+        and is_sha256(dc_snapshot_sha)
+        and dc_snapshot_sha == dc_profile.get('tool_snapshot_sha256')
+        and dc_wire.is_file()
+        and is_sha256(dc_wire_sha)
+        and dc_wire_sha == digest(dc_wire),
+        'Windows desktop-control capture profile mismatch',
+    )
     require(verdict == production['native_refusal_transport'] and verdict['verdict'] == 'PASS', 'Missing source refusal verdict')
 
     # Preserve every public byte from either producer except the two JSON

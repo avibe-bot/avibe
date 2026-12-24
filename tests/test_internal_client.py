@@ -105,6 +105,8 @@ import sys
 from pathlib import Path
 from vibe import internal_client as ipc
 
+# Browser-channel errors share a base with mobile health checks, not their timezone validation.
+assert "zoneinfo" not in sys.modules
 sock = Path(sys.argv[1])
 for missing in (sock.with_name("missing"), sock.with_name("refused")):
     assert ipc.health_identity_sync(missing) is None

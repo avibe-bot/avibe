@@ -311,7 +311,9 @@ async def test_only_a_live_wrapper_decides_at_the_deadline(tmp_path, make_ctx, m
     quick_kill = functools.partial(jobs_module._terminate_group, timeout_s=0.3)
     monkeypatch.setattr(jobs_module, "_terminate_group", quick_kill)
     host = _host(tmp_path)
-    command = f"echo $$ > {tmp_path / 'sh.pid'}; sleep 30"
+    sh_pid = tmp_path / "sh.pid"
+    sh_pid_tmp = tmp_path / "sh.pid.tmp"
+    command = f"echo $$ > {sh_pid_tmp} && mv {sh_pid_tmp} {sh_pid}; sleep 30"
     if caller == "bash":
         running = asyncio.ensure_future(BashTool(host).execute({"command": command, "timeout": 60}, make_ctx()))
         job_id = None
@@ -328,11 +330,20 @@ async def test_only_a_live_wrapper_decides_at_the_deadline(tmp_path, make_ctx, m
         )
         running = asyncio.ensure_future(host.wait(job_id, deadline_s=None))
     wrapper_pid = os.path.join(host.job_dir(job_id), "pid")
-    # Written, not only created: ``echo $$ >`` creates the file before it writes the pid.
-    while not (os.path.exists(wrapper_pid) and (tmp_path / "sh.pid").exists() and (tmp_path / "sh.pid").read_text()):
+    wrapper_pid_val = None
+    while True:
+        if sh_pid.exists():
+            try:
+                with open(wrapper_pid, encoding="utf-8") as handle:
+                    text = handle.read().strip()
+                if text:
+                    wrapper_pid_val = int(text)
+                    break
+            except (OSError, ValueError):
+                pass
         await asyncio.sleep(0.01)
-    os.kill(int(open(wrapper_pid).read()), signal.SIGSTOP)  # the wrapper can no longer decide
-    shell_pid = int((tmp_path / "sh.pid").read_text())
+    os.kill(wrapper_pid_val, signal.SIGSTOP)  # the wrapper can no longer decide
+    shell_pid = int(sh_pid.read_text())
     # The deadline passes now, whatever the launch took; the host reads it from meta.json.
     meta = host.meta(job_id)
     meta["deadline_at"] = jobs_module._iso(datetime.now(timezone.utc))
