@@ -643,6 +643,13 @@ fn launch_encoding_preserves_arguments_and_never_inherits_environment() {
         "\"C:\\Program Files\\driver.exe\" \"\" \"a b\" \"trailing\\\\\" \"a\\\\\\\"b\" \"中文\""
     );
     assert_eq!(environment_block(&[]).unwrap(), vec![0, 0]);
+    let managed = Path::new(r"C:\Program Files\desktop-control\policy.yaml");
+    let live = Path::new(r"C:\Users\用户\desktop-control-policy.json");
+    let block = environment_block(&driver_environment(managed, Some(live))).unwrap();
+    let text = String::from_utf16(&block).unwrap();
+    let entries: Vec<_> = text.split('\0').collect();
+    assert!(entries.contains(&r"CUA_DRIVER_MANAGED_POLICY_FILE=C:\Program Files\desktop-control\policy.yaml"));
+    assert!(entries.contains(&r"AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY=C:\Users\用户\desktop-control-policy.json"));
     let env = environment_block(&[("z".into(), "value".into()), ("a".into(), "".into())]).unwrap();
     assert_eq!(String::from_utf16(&env).unwrap(), "A=\0Z=value\0\0");
     assert!(environment_block(&[("a".into(), "1".into()), ("A".into(), "2".into())]).is_err());

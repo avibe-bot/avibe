@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import sys
 from types import SimpleNamespace
 
 import httpx
@@ -40,19 +42,70 @@ def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, sys_pl
         expected["computer_use_desktop_profile"] = "mac-desktop-control-v2"
     if sys_platform == "win32":
         expected["computer_use_windows_schema"] = windows_schema
+        if windows_schema == 1:
+            expected["computer_use_desktop_profile"] = "win-desktop-control-v1"
     assert response.json() == expected
 
 
-@pytest.mark.parametrize("profile", [None, "session-display-v1", "mac-desktop-control-v1", "mac-desktop-control-v2"])
-def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatch, profile) -> None:
-    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
+@pytest.mark.parametrize("host,expected", [("macos", "mac-desktop-control-v2"), ("windows", "win-desktop-control-v1")])
+@pytest.mark.parametrize("profile", [
+    None, "session-display-v1", "mac-desktop-control-v1", "mac-desktop-control-v2", "win-desktop-control-v1",
+])
+def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatch, host, expected, profile) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: host)
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
 
     async def capabilities():
         return {} if profile is None else {"computer_use_desktop_profile": profile}
 
     monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
-    assert asyncio.run(ui_server._desktop_control_setting_supported()) is (profile == "mac-desktop-control-v2")
+    assert asyncio.run(ui_server._desktop_control_setting_supported()) is (profile == expected)
+
+
+@pytest.mark.parametrize("os_name,schema,machine", [("posix", 0, "AMD64"), ("nt", 1, "ARM64"), ("nt", 1, "x86")])
+def test_windows_desktop_setting_rejects_rollback_and_unsupported_hosts(monkeypatch, os_name, schema, machine):
+    from core import computer_use
+
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "windows")
+    monkeypatch.setattr(ui_server, "os", SimpleNamespace(name=os_name))
+    monkeypatch.setattr(computer_use, "COMPUTER_USE_WINDOWS_SCHEMA_VERSION", schema)
+    monkeypatch.setattr(computer_use.platform_module, "machine", lambda: machine)
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: False)
+    assert asyncio.run(ui_server._desktop_control_setting_availability()) == {
+        "supported": False, "available": False, "reason": "unsupported_host",
+    }
+
+
+@pytest.mark.parametrize("status,reason,expected", [
+    ("needs_permission", "accessibility", "unavailable"),
+    ("needs_permission", "screen_recording", "unavailable"),
+    ("unavailable", "permission_required", "unavailable"),
+    ("off", "toggle_off", "computer_use_off"),
+    ("unavailable", "pipe_unverified", "computer_use_state_unverified"),
+    ("unavailable", "session_locked", "session_locked"),
+    ("unavailable", "shell_not_running", "desktop_runtime_unavailable"),
+    ("ready", None, None),
+    ("ready", None, "desktop_profile_unavailable"),
+])
+def test_windows_setting_requires_windows_snapshot_and_never_requests_macos_grants(
+    monkeypatch, status, reason, expected,
+) -> None:
+    from core.computer_use import COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256
+
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "windows")
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
+
+    async def capabilities():
+        return {"computer_use_desktop_profile": "win-desktop-control-v1"}
+
+    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    digest = (COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 if expected == "desktop_profile_unavailable"
+              else COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256)
+    state = SimpleNamespace(tool_snapshot=SimpleNamespace(sha256=digest))
+    monkeypatch.setattr("core.computer_use.effective_computer_use_status", lambda: ComputerUseStatus(status, reason, state))
+    assert asyncio.run(ui_server._desktop_control_setting_availability()) == {
+        "supported": True, "available": expected is None, "reason": expected,
+    }
 
 
 @pytest.mark.parametrize("permission", ["accessibility", "screen_recording"])
@@ -248,12 +301,36 @@ def test_desktop_policy_protects_configured_cloud_origins(monkeypatch) -> None:
     config.remote_access.vibe_cloud.public_url = "https://custom.example.test/"
     config.remote_access.vibe_cloud.backend_url = "https://backend.example.test/api"
     monkeypatch.setattr("core.computer_desktop.socket.gethostname", lambda: "fixture")
-    monkeypatch.setattr("core.computer_desktop.psutil.net_if_addrs", lambda: {})
+    monkeypatch.setattr("core.computer_desktop.psutil.net_if_addrs", lambda: {"Ethernet": [
+        SimpleNamespace(family=socket.AF_INET, address="192.0.2.15"),
+        SimpleNamespace(family=socket.AF_INET6, address="fe80::1%11"),
+    ]})
 
     origins = _protected_origins(config, [5123])
 
     assert "https://custom.example.test" in origins
     assert "https://backend.example.test" in origins
+    assert {"http://fixture:5123", "http://192.0.2.15:5123", "https://[fe80::1]:5123"} <= set(origins)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file identity and DACL")
+def test_windows_policy_is_private_on_first_publish_and_replacement(tmp_path, monkeypatch):
+    from config.v2_config import V2Config
+    from core import computer_desktop
+    from core.private_fs import windows_security
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text("{}", encoding="utf-8")
+    config = V2Config.default()
+    config.runtime.computer_use_desktop_enabled = True
+    monkeypatch.setattr(computer_desktop, "get_config_path", lambda: cfg)
+    monkeypatch.setattr(computer_desktop.V2Config, "load", lambda *args, **kwargs: config)
+    state = tmp_path / "computer-use.json"
+    policy = tmp_path / "desktop-control-policy.json"
+    for _ in range(2):
+        assert computer_desktop.publish_desktop_policy(state)
+        windows_security().validate_path(policy)
+        assert json.loads(policy.read_bytes())["configuration_stamp"] == computer_desktop._config_stamp(cfg)
 
 
 def test_publish_desktop_policy_binds_the_config_revision_and_fails_closed(
@@ -351,7 +428,8 @@ def test_internal_client_preserves_valid_windows_capability_and_refuses_malforme
 def test_ui_desktop_capabilities_are_forwarded_from_controller(monkeypatch, profile) -> None:
     """Only the exact profile crosses Controller IPC and the shell's HTTP boundary."""
     legacy = {"computer_use_schema": 1, "controller_id": "controller-test"}
-    payload = {**legacy, "snapshot_path": "/untrusted"}
+    payload = {**legacy, "snapshot_path": "/untrusted", "computer_use_desktop_profile": "win-desktop-control-v1",
+               "computer_use_windows_schema": 1}
     if profile is not None:
         payload["computer_use_tool_profile"] = profile
     endpoint = SimpleNamespace(base_url="http://controller", headers={}, descriptor=None)
@@ -368,8 +446,9 @@ def test_ui_desktop_capabilities_are_forwarded_from_controller(monkeypatch, prof
         base_url="http://127.0.0.1:5123",
     )
     assert response.status_code == 200
-    expected = dict(legacy)
+    expected = dict(legacy, computer_use_windows_schema=1)
     if profile == "session-display-v1":
+        expected["computer_use_desktop_profile"] = "win-desktop-control-v1"
         expected["computer_use_tool_profile"] = profile
     assert response.get_json() == expected
     assert response.headers["Cache-Control"] == "no-store"

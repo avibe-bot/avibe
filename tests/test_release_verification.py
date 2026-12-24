@@ -1970,11 +1970,13 @@ def windows_receipt_inputs(tmp_path):
                    "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}).encode(),
                "computer-use/driver-provenance.json": b'{"origin":"prepared"}'}
     for name in ("policy.yaml", "sources.json", "LICENSE.md", "tools-windows-v0.31.0.json",
-                 "legacy/policy.yaml", "legacy/tools-windows-v0.31.0.json"):
+                 "legacy/policy.yaml", "legacy/tools-windows-v0.31.0.json",
+                 "desktop-control/policy.yaml", "desktop-control/tools-windows-v0.31.0.json"):
         payload["computer-use/" + name] = ("tracked " + name).encode()
     # Use the build's source slots; the fixture's installed paths are a separate namespace.
     slots = {"avibe-desktop.exe": resources.parent / "target/release/avibe-desktop.exe",
              "computer-use/cua-driver.exe": resources / f"binaries/cua-driver-{target}.exe",
+             "computer-use/desktop-control/policy.yaml": resources.parent / "cua-driver/desktop-control/policy-windows.yaml",
              "computer-use/driver-provenance.json": resources / f"binaries/cua-driver-{target}.exe.provenance.json"}
     for name, data in payload.items():
         path = slots.get(name, (resources / "resources" / name if name.startswith("runtime/")
@@ -1990,7 +1992,8 @@ def windows_receipt_inputs(tmp_path):
 @pytest.mark.parametrize("damage", [None, "avibe-desktop.exe", "computer-use/cua-driver.exe", "runtime/runtime.zip",
                                     "runtime/runtime-manifest.json", "computer-use/driver-provenance.json",
                                     "computer-use/LICENSE.md", "computer-use/legacy/policy.yaml",
-                                    "computer-use/legacy/tools-windows-v0.31.0.json", "signer-shell", "signer-driver"])
+                                    "computer-use/legacy/tools-windows-v0.31.0.json", "computer-use/desktop-control/policy.yaml",
+                                    "computer-use/desktop-control/tools-windows-v0.31.0.json", "signer-shell", "signer-driver"])
 def test_windows_receipt_binds_measured_bytes_to_staging_and_signer(windows_receipt_inputs, monkeypatch, damage):
     from scripts import windows_bundle_receipt as receipt
 

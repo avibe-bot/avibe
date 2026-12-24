@@ -1,4 +1,4 @@
-"""Host-owned admission for the optional macOS desktop tools."""
+"""Host-owned admission for the optional macOS and Windows desktop tools."""
 
 from __future__ import annotations
 
@@ -25,6 +25,10 @@ DESKTOP_POLICY_FILE = "desktop-control-policy.json"
 
 
 def _config_stamp(path: Path) -> list[int]:
+    if sys.platform == "win32":
+        from core.computer_windows import windows_config_stamp
+
+        return windows_config_stamp(path)
     record = path.stat(follow_symlinks=False)
     modified = divmod(record.st_mtime_ns, 1_000_000_000)
     changed = divmod(record.st_ctime_ns, 1_000_000_000)
@@ -32,7 +36,7 @@ def _config_stamp(path: Path) -> list[int]:
 
 
 def desktop_control_enabled() -> bool:
-    if sys.platform != "darwin":
+    if sys.platform not in {"darwin", "win32"}:
         return False
     try:
         config = V2Config.load(recover=False)
@@ -46,7 +50,7 @@ def _admits_desktop(config: V2Config) -> bool:
 
 
 def _protected_origins(config: V2Config, ports: list[int]) -> list[str]:
-    """Use configured public aliases and the Mac's active interface addresses."""
+    """Use configured public aliases and the host's active interface addresses."""
     normalized = {
         origin for entry in origin_entries(config, os.environ.get(ORIGINS_ENV, ""))
         if (origin := normalize_origin(entry)) is not None
@@ -87,13 +91,36 @@ def _protected_origins(config: V2Config, ports: list[int]) -> list[str]:
     return sorted(normalized)
 
 
+def _write_policy(target: Path, data: str) -> None:
+    if sys.platform != "win32":
+        write_atomic(target, data)
+        return
+    from config.atomic_io import replace_snapshot
+    from core.private_fs import windows_security
+
+    # Create with a private DACL before writing any bytes, not chmod or
+    # make_private_file after publication. Never repair the config's ACL.
+    fd, temporary = windows_security().create_private_temporary_file(target)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            fd = -1
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        replace_snapshot(temporary, target)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
+
+
 def publish_desktop_policy(state_path: Path) -> bool:
     """Bind protected origins to the current config revision before forwarding.
 
     The native helper rechecks this revision on dispatch. A concurrent config
     write can therefore revoke old observations even if no Python caller returns.
     """
-    if sys.platform != "darwin":
+    if sys.platform not in {"darwin", "win32"}:
         return False
     try:
         path = get_config_path().absolute()
@@ -117,7 +144,7 @@ def publish_desktop_policy(state_path: Path) -> bool:
         }
         if _config_stamp(path) != revision:
             return False
-        write_atomic(
+        _write_policy(
             state_path.with_name(DESKTOP_POLICY_FILE),
             json.dumps(payload, separators=(",", ":")),
         )
