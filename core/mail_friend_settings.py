@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from uuid import uuid4
 
 from sqlalchemy import func, select, union_all
 
@@ -277,8 +276,7 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
     elif action == "edit":
         row = _listed(conn, book, uid, (*grants._ACTIVE, "no_answer"))
         conn.execute(friends.update().filter_by(**book.scope, entry_id=uid).values(
-            nickname=data.get("name", row.nickname) or None, remark=data.get("remark", row.remark) or None,
-            entry_id=str(uuid4())))
+            nickname=data.get("name", row.nickname) or None, remark=data.get("remark", row.remark) or None))
         grants.changed(conn)
         return _one(conn, book, row.instance_id)
     else:

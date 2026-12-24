@@ -124,7 +124,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 if known := settings.find(conn, book, target.label):
                     return known
                 if not scope[3]:
-                    raise MailError("later")
+                    raise MailError("no_own_mailbox")
             identity = book.binding, pairing_epoch(book.store.config), book.label, scope[3]
 
         def fence():

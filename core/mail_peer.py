@@ -225,7 +225,7 @@ class PeerMailStore:
         elif confirmation and value.subject and friend.request == value.request and friend.display_name is None:
             # A real letter may have established the friendship before its yes.
             conn.execute(friends.update().filter_by(**asdict(self.binding), instance_id=peer.instance_id)
-                         .values(display_name=value.subject, entry_id=str(uuid4())))
+                         .values(display_name=value.subject))
             mail_friends.changed(conn)
         if confirmation:
             return Decision("discarded", receipt=value.receipt)

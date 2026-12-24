@@ -134,6 +134,7 @@ def test_owner_approval_and_promotion_notify_once_then_private_removal_and_expli
     assert proposal["id"] != sent["id"] != _only(one).request
     assert _api(homes, "One")["sent"] == [sent] and not _api(homes, "One")["proposals"]
     assert not _lines(one, "alice")
+    assert _api(homes, "One", "remove", 409, id=sent["id"]) == {"error": "changed"}
     _next(homes, "One")
     _next(homes, "Two")
     req, = _api(homes, "Two")["requests"]
@@ -147,6 +148,8 @@ def test_owner_approval_and_promotion_notify_once_then_private_removal_and_expli
     _next(homes, "Two")
     _next(homes, "One")
     assert _lines(one, "alice") == ["Your friend request was accepted: bob@two."]
+    accepted, = _api(homes, "One")["friends"]
+    assert accepted["id"] == sent["id"]
     assert _api(homes, "One", "withdraw", 409, id=sent["id"]) == {"error": "changed"}
     assert len(events) == 5
     topic = "mail.friends.updated"
@@ -157,14 +160,16 @@ def test_owner_approval_and_promotion_notify_once_then_private_removal_and_expli
     calls = homes.relay.calls.copy()
     edited = _api(homes, "Two", "edit", id=friend["id"], name="Mine", remark="private")
     assert edited["name"] == "Mine" and edited["remark"] == "private" and edited["named"]
-    assert _api(homes, "Two", "remove", 409, id=friend["id"]) == {"error": "changed"}
-    assert _api(homes, "Two", "remove", id=edited["id"]) == {}
+    assert edited["id"] == friend["id"]
+    assert _api(homes, "Two", "remove", id=friend["id"]) == {}
     ended = _only(two)
     assert ended.state == "ended" and not any((ended.request, ended.key_id, ended.seal_key, ended.sign_key, ended.label))
     assert not _api(homes, "Two")["friends"] and homes.relay.calls == calls
     homes.relay.advance(86400)
     added = _api(homes, "Two", "add", address="alice@one")
     assert added["state"] == "waiting" and added["named"] and added["name"] == "Mine"
+    assert added["id"] != friend["id"]
+    assert _api(homes, "Two", "withdraw", 409, id=friend["id"]) == {"error": "changed"}
     assert _only(two).remark == "private"
     with two.store.engine.connect() as conn:
         assert conn.scalar(select(models.mail_pins.c.key_since)) == friend["key_since"]
@@ -186,9 +191,10 @@ def test_unanswered_resend_by_number_and_local_withdrawal(homes):
     assert _lines(one, "alice") == [
         "The friend request to bob@two got no answer within 30 days. It is not sent again by itself."]
     expired, = _api(homes, "One")["sent"]
-    assert expired["state"] == "no_answer" and expired["id"] != sent["id"]
+    assert expired["state"] == "no_answer" and expired["id"] == sent["id"]
     homes.relay.keys["Two"] = replace(homes.relay.keys["Two"], label="renamed")
     again = _api(homes, "One", "again", id=expired["id"])
+    assert again["id"] == sent["id"]
     assert again["state"] == "waiting" and again["address"] == "bob@renamed" and again["by"] == sent["by"]
     calls = homes.relay.calls.copy()
     assert _api(homes, "One", "withdraw", id=again["id"]) == {}
@@ -559,3 +565,32 @@ def test_owner_edit_reserves_only_when_released(homes, monkeypatch):
     monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     with mailboxes.owner_access(engine, instance_owner_context(), write=True):
         assert len(reservations) == 1
+
+
+def test_card_identity_survives_confirmation_name_and_stopped_key_recovery(homes):
+    from core import mail, mail_friends
+
+    one, two, request = _ask(homes)
+    sent, = _api(homes, "One")["sent"]
+    uid = sent["id"]
+    two.answer(request, "agree")
+    _next(homes, "Two")
+    _next(homes, "One")
+    assert _api(homes, "One")["friends"][0]["id"] == uid
+    assert _api(homes, "One", "edit", id=uid, name="Desk")["id"] == uid
+    saved = homes.relay.keys["Two"]
+    other = homes.relay.keys["One"]
+    for peer, state in ((replace(other, instance_id=saved.instance_id), "stopped"), (saved, "friend")):
+        with one.store.engine.begin() as conn:
+            prior = mail_friends._friend(conn, one.scope, saved.instance_id)
+            mail_friends.observed(conn, one.binding, peer, prior, mail._now())
+        row, = _api(homes, "One")["friends"]
+        assert (row["id"], row["name"], row["state"]) == (uid, "Desk", state)
+
+
+def test_find_without_own_mailbox_reports_setup_not_an_outage(homes):
+    _two(homes)
+    homes.switch_off("One")
+    before = homes.relay.calls.copy()
+    assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "no_own_mailbox"}
+    assert homes.relay.calls == before

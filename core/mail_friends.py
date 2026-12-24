@@ -96,7 +96,7 @@ def follow(conn: Connection, binding: Binding, label: str, peer: Peer, now: date
     mail_holds.follow_friend(conn, binding, label, peer, now, claim=claim)
     if prior and prior.state != "ended" and prior.label != peer.label:
         conn.execute(insert(addresses).values(**scope, label=prior.label, instance_id=peer.instance_id).on_conflict_do_nothing())
-        conn.execute(friends.update().filter_by(**scope, instance_id=peer.instance_id).values(label=peer.label, entry_id=str(uuid4())))
+        conn.execute(friends.update().filter_by(**scope, instance_id=peer.instance_id).values(label=peer.label))
         changed(conn)
     return peer
 
@@ -106,11 +106,11 @@ def observed(conn: Connection, binding: Binding, peer: Peer, friend, now: dateti
     matches = peer.keys() == _peer(friend).keys()
     if friend.state == "friend" and not matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
-            state="stopped", key_changed=now.date().isoformat(), entry_id=str(uuid4())))
+            state="stopped", key_changed=now.date().isoformat()))
         changed(conn)
     elif friend.state == "stopped" and matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
-            state="friend", key_changed=None, entry_id=str(uuid4())))
+            state="friend", key_changed=None))
         changed(conn)
     return matches
 
@@ -179,7 +179,7 @@ def _tell_proposer(conn, bot, template, address, *, instance=None):
 def promote(conn, binding, instance, *, sender=None, display_name=None):
     scope = asdict(binding)
     row = conn.execute(friends.update().filter_by(**scope, instance_id=instance, state="asked").values(
-        state="friend", display_name=display_name or None, entry_id=str(uuid4())).returning(
+        state="friend", display_name=display_name or None).returning(
             friends.c.added_by, friends.c.proposal_bot, friends.c.name, friends.c.label)).first()
     if row:
         changed(conn)
@@ -244,7 +244,11 @@ class Friends:
         elif existing and existing.state == "no_answer":
             proposal_bot = existing.proposal_bot
         keep = existing and (existing.state == "no_answer" or (existing.state == "ended" and not expired(existing, now)))
-        values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend" if incoming else "asked",
+        # The local ID belongs to this relationship, not a particular request
+        # or a revision of its annotations. State gates each owner action.
+        entry_id = existing.entry_id if existing and existing.state != "ended" else None
+        values = dict(**asdict(peer), entry_id=entry_id or str(uuid4()), request=request,
+                      state="friend" if incoming else "asked",
                       since=now.isoformat(), added_by=proposer, name=name, note=note,
                       proposal_bot=proposal_bot if not incoming else None,
                       nickname=nickname if nickname is not None else existing.nickname if keep else None,
@@ -364,7 +368,7 @@ class Friends:
                 promote(conn, self.binding, instance, sender=value.from_name, display_name=value.subject)
                 changed(conn)
                 conn.execute(friends.update().filter_by(**self.scope, instance_id=instance).values(
-                    entry_id=str(uuid4()), request=value.request, name=value.from_name, same_owner=same_owner))
+                    request=value.request, name=value.from_name, same_owner=same_owner))
                 _schedule(conn, self.scope, peer, value.request, value.from_name, now, addressed=value.to_name)
             else:
                 _put(conn, self.scope, "incoming", instance, {
@@ -458,7 +462,7 @@ def expire_local(conn, scope, now):
         ids.append(row.instance_id)
         _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.UNANSWERED, f"{row.name}@{row.label}")
         conn.execute(friends.update().filter_by(**scope, instance_id=row.instance_id).values(
-            state="no_answer", entry_id=str(uuid4())))
+            state="no_answer"))
     if ids:
         conn.execute(work.delete().filter_by(**scope, kind="request").where(work.c.slot.in_(ids)))
         _invalidate(conn, Binding(**scope), now)
