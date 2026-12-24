@@ -311,7 +311,7 @@ const SourceBalanceBlock: React.FC<{
             {unpriced
               ? t('settings.models.balance.monthNoPrice')
               : t(cost.lowerBound ? 'settings.models.balance.monthAtLeast' : 'settings.models.balance.monthAtList', { amount: money(cost.usd, 'USD') })}
-            {cost.excluded && !unpriced && <>{' '}{t('settings.models.balance.partlyUnpriced')}</>}
+            {cost.excluded && !unpriced && <span className="mr-1 inline-block">{t('settings.models.balance.partlyUnpriced')}</span>}
           </span>
           <ChevronRight aria-hidden className="size-3.5 shrink-0" />
         </button>
