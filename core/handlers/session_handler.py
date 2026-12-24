@@ -69,8 +69,8 @@ logger = logging.getLogger(__name__)
 # text arrives in two shapes: the SDK transport reader raises "Command failed
 # with exit code -9", while write failures raise "Cannot write to terminated
 # process (exit code: -9)".
-CLAUDE_TEARDOWN_RETURNCODES = frozenset({-9, -15})
-CLAUDE_TEARDOWN_EXIT_PATTERN = re.compile(r"exit code:?\s*(-9|-15)\b")
+CLAUDE_TEARDOWN_RETURNCODES = frozenset({-9, -15, 143})
+CLAUDE_TEARDOWN_EXIT_PATTERN = re.compile(r"exit code:?\s*(-9|-15|143)\b")
 # Teardown intent is dropped as soon as a new client takes the key; this bound
 # only limits how long a stale record can survive when that never happens.
 CLAUDE_INTENTIONAL_TEARDOWN_TTL_SECONDS = 120.0
@@ -259,9 +259,12 @@ class SessionHandler(BaseHandler):
                 complete = False
         return pids, complete
 
-    def _mark_claude_teardown_intentional(self, composite_key: str, client) -> None:
-        """Record that this generation is being torn down by the service."""
-        if client is not None:
+    def _mark_claude_teardown_intentional(self, composite_key: str, client, *, stopped: bool = False) -> None:
+        """Keep a forced Stop on the exact client, even through subsequent receiver cleanup."""
+        if stopped:
+            client._vibe_intentional_teardown = "stopped"
+            return  # No key-level fallback: this process might survive the signal.
+        if client is not None and not getattr(client, "_vibe_intentional_teardown", False):
             setattr(client, "_vibe_intentional_teardown", True)
         if not composite_key:
             return
@@ -299,10 +302,12 @@ class SessionHandler(BaseHandler):
         """Was this failure our own SIGTERM/SIGKILL against a torn-down client?
 
         Cleanup escalates SIGTERM to SIGKILL, so the SDK reports ``exit code
-        -15``/``-9`` for a process the service killed on purpose. Reporting
+        -15``/``-9`` (or ``143`` if Claude caught TERM) for a process the service killed. Reporting
         that as a session error makes a deliberate teardown look like a backend
         crash.
         """
+        if getattr(client, "_vibe_intentional_teardown", None) == "stopped":
+            return True
         if not getattr(client, "_vibe_intentional_teardown", False):
             started_at = self.claude_intentional_teardowns.get(composite_key)
             if started_at is None:
@@ -310,9 +315,11 @@ class SessionHandler(BaseHandler):
             if time.monotonic() - started_at > CLAUDE_INTENTIONAL_TEARDOWN_TTL_SECONDS:
                 self.claude_intentional_teardowns.pop(composite_key, None)
                 return False
-        if returncode is not None:
-            return returncode in CLAUDE_TEARDOWN_RETURNCODES
-        return bool(CLAUDE_TEARDOWN_EXIT_PATTERN.search(str(error)))
+        if returncode is None and (match := CLAUDE_TEARDOWN_EXIT_PATTERN.search(str(error))):
+            returncode = int(match[1])
+        if returncode == 143 and not getattr(client, "_vibe_intentional_teardown", False):
+            return False
+        return returncode in CLAUDE_TEARDOWN_RETURNCODES
 
     def claude_teardown_is_intentional(
         self,

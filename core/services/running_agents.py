@@ -1559,16 +1559,34 @@ async def _end_active_agent(
         if isinstance(teardown, dict) and teardown.get("process_killed"):
             stop_result["process_killed"] = True
     elif backend == "claude" and isinstance(claude_pid, int):
-        # Claude's client is already removed by the stop path (so its row clears,
-        # and calling _end_claude here would wrongly report ``session_not_live``);
-        # only the leftover CLI subprocess needs reaping.
-        try:
-            from modules.agents.claude_process_reaper import _reap_pid_set
+        # The interrupt may have left its receiver running. Only mark that exact
+        # client, synchronously after a signal succeeds and before the receiver runs.
+        from modules.agents.claude_process_reaper import _reap_pid_set, get_claude_client_process
 
-            if (await _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger)) > 0:
+        handler = getattr(controller, "session_handler", None)
+        key = composite_key or _find_claude_composite_for_base(handler, base_session_id)
+        client = (getattr(handler, "claude_sessions", None) or {}).get(key)
+        process = get_claude_client_process(client)
+        marked = False
+
+        def mark_stop(pid: int) -> None:
+            nonlocal marked
+            if (getattr(process, "pid", None) == pid and getattr(process, "returncode", None) is None
+                    and not getattr(client, "_vibe_intentional_teardown", False)):
+                handler._mark_claude_teardown_intentional(key, client, stopped=True)
+                marked = True
+
+        try:
+            if await _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger, on_signal=mark_stop):
                 stop_result["process_killed"] = True
+            # The reaper returns immediately after KILL, before the SDK observes exit.
+            if marked and getattr(process, "returncode", None) is None:
+                await asyncio.wait_for(process.wait(), 0.5)
         except Exception:  # noqa: BLE001
             logger.debug("end: claude reap after stop failed for %s", claude_pid, exc_info=True)
+        finally:
+            if marked and getattr(process, "returncode", None) is None:
+                del client._vibe_intentional_teardown
     # The receiver can settle the pressed Turn during this wait. Check for
     # a surviving continuation *after* that final await, including a new cut.
     if unconfirmed is True or (unconfirmed and not await _turn_over(manager, session_id, unconfirmed)):
