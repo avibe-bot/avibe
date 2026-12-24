@@ -10584,10 +10584,13 @@
     "title": "通讯录",
     "friends": "好友",
     "none": "没有",
+    "list": {
+      "loadFailed": "暂时读不到名单，稍后会再试。"
+    },
     "header": {
       "nothingNew": "没有新的事。",
-      "problemWaits_one": "{{count}} 个定时出了问题",
-      "problemWaits_other": "{{count}} 个定时出了问题"
+      "problemWaits_one": "{{count}} 个定时出了问题。",
+      "problemWaits_other": "{{count}} 个定时出了问题。"
     },
     "partner": {
       "lastTurnFailed": "上一轮出错了"

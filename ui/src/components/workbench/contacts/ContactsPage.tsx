@@ -1,29 +1,33 @@
 // 通讯录 (Contacts) container: reads partners via `useBots()`, the active partner's card via
 // `GET /api/bots/<handle>/card`, and global wait counts via `GET /api/harness/waits/counts`.
-// Respects capabilities (never fetches or renders waits/running for unauthorized readers),
-// gathers bursty events to at most one read every 5 s (nothing while hidden), keeps list order
-// still while touched/hovered, and restores phone list scroll on Back.
+// Reconciles list row and card activity by newest request order, uses one 5 s gatherer for
+// roster + card and one for waits counts (nothing while hidden), retries an unreadable roster
+// once a minute while visible, holds list order while touched/hovered, and manages phone scroll.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 
-import { useApi } from '@/context/ApiContext';
+import { ApiError, useApi } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import type { BotCard, HarnessWaitsCounts } from '@/lib/apiClient/types';
+import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
+import { nextBotActivityReadOrder } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useMinute } from '@/lib/useMinute';
 
 import { CapabilityTabs } from '../CapabilityTabs';
 import {
+  CONTACTS_ROSTER_RETRY_MS,
   buildPartnerListRows,
   contactCardPath,
   createGatheredRefresh,
   resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolveWaitsRowSummary,
+  selectNewerActivity,
   type GatheredRefresh,
+  type TimedBotCard,
 } from './contactsModel';
 import { ContactsPageView } from './ContactsPageView';
 import { PartnerCardView } from './PartnerCardView';
@@ -37,6 +41,10 @@ function scrollOwner(root: HTMLElement | null): HTMLElement | null {
 
 function isPageHidden(): boolean {
   return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function isBotNotFoundError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.code === 'bot_not_found');
 }
 
 // Per-history-entry phone list scroll position so Back from a partner card restores the exact spot.
@@ -55,9 +63,17 @@ export function ContactsPage({
   const params = useParams<{ handle?: string }>();
   const isDesktop = useIsDesktop();
   const { capabilities } = useInstanceAuthorization();
-  const { bots, loaded: botsLoaded, botForHandle, holdOrder, refresh: refreshBots } = useBots();
+  const {
+    bots,
+    loaded: botsLoaded,
+    listed: botsListed,
+    rosterReadOrder = 0,
+    botForHandle,
+    holdOrder,
+    refresh: refreshBots,
+  } = useBots();
   const minute = useMinute();
-  const now = useMemo(() => Date.now(), [minute]);
+  const now = minute * 60_000;
 
   const canManageOwner = capabilities.is_instance_owner === true;
   const canReadBots = capabilities.can_read_instance === true || canManageOwner;
@@ -72,7 +88,7 @@ export function ContactsPage({
   const [pointerHeld, setPointerHeld] = useState(false);
   useEffect(() => (pointerHeld ? holdOrder() : undefined), [pointerHeld, holdOrder]);
 
-  // Preserve phone list scroll position when opening a partner card and returning via Back.
+  // Manage phone scroll: card opens at top (0), Back restores the list's previous position.
   const rootRef = useRef<HTMLDivElement | null>(null);
   const savePhoneScroll = useCallback(() => {
     const owner = scrollOwner(rootRef.current);
@@ -85,11 +101,16 @@ export function ContactsPage({
   }, [location.key]);
 
   useLayoutEffect(() => {
-    if (isDesktop || detailOpen) return;
-    const saved = savedPhoneListScrollByKey.get(location.key);
-    if (saved === undefined) return;
+    if (isDesktop) return;
     const owner = scrollOwner(rootRef.current);
     if (!owner) return;
+    if (detailOpen) {
+      writeAppShellScrollTop(owner, 0);
+      const frame = requestAnimationFrame(() => writeAppShellScrollTop(owner, 0));
+      return () => cancelAnimationFrame(frame);
+    }
+    const saved = savedPhoneListScrollByKey.get(location.key);
+    if (saved === undefined) return;
     savedPhoneListScrollByKey.delete(location.key);
     writeAppShellScrollTop(owner, saved);
     const frame = requestAnimationFrame(() => writeAppShellScrollTop(owner, saved));
@@ -97,103 +118,115 @@ export function ContactsPage({
   }, [isDesktop, detailOpen, location.key, bots.length]);
 
   const botsRef = useRef(bots);
-  useEffect(() => {
-    botsRef.current = bots;
-  }, [bots]);
-
+  const botsListedRef = useRef(botsListed);
+  const rosterReadOrderRef = useRef(rosterReadOrder);
   const refreshBotsRef = useRef(refreshBots);
   useEffect(() => {
+    botsRef.current = bots;
+    botsListedRef.current = botsListed;
+    rosterReadOrderRef.current = rosterReadOrder;
     refreshBotsRef.current = refreshBots;
-  }, [refreshBots]);
+  }, [bots, botsListed, rosterReadOrder, refreshBots]);
 
   // ----- Waits counts (`GET /api/harness/waits/counts`) -----
   const [waitsCounts, setWaitsCounts] = useState<HarnessWaitsCounts | null>(null);
-  const [waitsLoading, setWaitsLoading] = useState(false);
-  const waitsCountsRef = useRef<HarnessWaitsCounts | null>(null);
+  const [waitsSettled, setWaitsSettled] = useState(false);
+  const [waitsCountsStale, setWaitsCountsStale] = useState(false);
   const waitsReqRef = useRef(0);
-  useEffect(() => {
-    waitsCountsRef.current = waitsCounts;
-  }, [waitsCounts]);
 
   const fetchWaitsCounts = useCallback(async () => {
     if (!canReadWaits || isPageHidden()) return;
     const req = ++waitsReqRef.current;
-    if (waitsCountsRef.current === null) setWaitsLoading(true);
     try {
       const result = await api.getHarnessWaitsCounts({ cache: false, handleError: false });
       if (req !== waitsReqRef.current) return;
       if (result.ok) {
         setWaitsCounts(result.counts);
+        setWaitsCountsStale(false);
+      } else {
+        setWaitsCountsStale(true);
       }
     } catch {
-      // Keep the last known counts on transient failures (never replace with 0).
+      if (req !== waitsReqRef.current) return;
+      // Keep the last known number in the row; hide the stale header state line.
+      setWaitsCountsStale(true);
     } finally {
-      if (req === waitsReqRef.current) setWaitsLoading(false);
+      if (req === waitsReqRef.current) setWaitsSettled(true);
     }
   }, [api, canReadWaits]);
 
   // ----- Active partner card (`GET /api/bots/<handle>/card`) -----
-  const [cardsByHandle, setCardsByHandle] = useState<Record<string, BotCard>>({});
-  const [cardLoadingHandle, setCardLoadingHandle] = useState<string | null>(null);
+  const [cardsByHandle, setCardsByHandle] = useState<Record<string, TimedBotCard>>({});
+  const [cardNotFoundByHandle, setCardNotFoundByHandle] = useState<Record<string, boolean>>({});
   const [cardErrorByHandle, setCardErrorByHandle] = useState<Record<string, string | null>>({});
   const cardReqRef = useRef(0);
   const cardsRef = useRef(cardsByHandle);
-  useEffect(() => {
-    cardsRef.current = cardsByHandle;
-  }, [cardsByHandle]);
-
   const effectiveHandleRef = useRef(effectiveHandle);
   useEffect(() => {
+    cardsRef.current = cardsByHandle;
     effectiveHandleRef.current = effectiveHandle;
-  }, [effectiveHandle]);
+  }, [cardsByHandle, effectiveHandle]);
 
   const fetchPartnerCard = useCallback(async (handle: string) => {
     if (!canReadBots || isPageHidden()) return;
     const req = ++cardReqRef.current;
-    const hasCached = handle in cardsRef.current;
-    if (!hasCached) setCardLoadingHandle(handle);
+    const requestedOrder = nextBotActivityReadOrder();
     try {
       const card = await api.getBotCard(handle, { cache: false, handleError: false });
       if (req !== cardReqRef.current) return;
-      setCardsByHandle((prev) => ({ ...prev, [handle]: card }));
+      setCardsByHandle((prev) => ({ ...prev, [handle]: { card, requestedOrder } }));
+      setCardNotFoundByHandle((prev) => (prev[handle] ? { ...prev, [handle]: false } : prev));
       setCardErrorByHandle((prev) => (prev[handle] ? { ...prev, [handle]: null } : prev));
-    } catch {
+    } catch (err) {
       if (req !== cardReqRef.current) return;
-      setCardErrorByHandle((prev) => ({ ...prev, [handle]: t('contacts.card.loadFailed') }));
-    } finally {
-      if (req === cardReqRef.current) {
-        setCardLoadingHandle((prev) => (prev === handle ? null : prev));
+      if (isBotNotFoundError(err)) {
+        setCardNotFoundByHandle((prev) => (prev[handle] ? prev : { ...prev, [handle]: true }));
+        setCardsByHandle((prev) => {
+          if (!(handle in prev)) return prev;
+          const next = { ...prev };
+          delete next[handle];
+          return next;
+        });
+        setCardErrorByHandle((prev) => (prev[handle] ? { ...prev, [handle]: null } : prev));
+      } else {
+        setCardErrorByHandle((prev) => ({ ...prev, [handle]: t('contacts.card.loadFailed') }));
       }
     }
   }, [api, canReadBots, t]);
 
-  // ----- Gathered refreshers (at most one read per 5 s; nothing while hidden) -----
+  // ----- Gathered refreshers: one for waits counts, ONE shared gatherer for roster + card -----
   const waitsGatherRef = useRef<GatheredRefresh | null>(null);
-  const cardGatherRef = useRef<GatheredRefresh | null>(null);
-  const rosterGatherRef = useRef<GatheredRefresh | null>(null);
+  const partnerGatherRef = useRef<GatheredRefresh | null>(null);
+  const pendingPartnerRef = useRef({ roster: false, card: false });
+
+  const schedulePartnerRead = useCallback((what: { roster?: boolean; card?: boolean }) => {
+    if (what.roster) pendingPartnerRef.current.roster = true;
+    if (what.card) pendingPartnerRef.current.card = true;
+    partnerGatherRef.current?.request();
+  }, []);
 
   useEffect(() => {
     const waitsGather = createGatheredRefresh(() => {
       void fetchWaitsCounts();
     });
-    const cardGather = createGatheredRefresh(() => {
-      const handle = effectiveHandleRef.current;
-      if (handle) void fetchPartnerCard(handle);
-    });
-    const rosterGather = createGatheredRefresh(() => {
-      void refreshBotsRef.current?.();
+    const partnerGather = createGatheredRefresh(() => {
+      const { roster, card } = pendingPartnerRef.current;
+      pendingPartnerRef.current = { roster: false, card: false };
+      if (roster) void refreshBotsRef.current?.();
+      if (card) {
+        const handle = effectiveHandleRef.current;
+        if (handle) void fetchPartnerCard(handle);
+      }
     });
     waitsGatherRef.current = waitsGather;
-    cardGatherRef.current = cardGather;
-    rosterGatherRef.current = rosterGather;
+    partnerGatherRef.current = partnerGather;
 
     return () => {
       waitsGather.dispose();
-      cardGather.dispose();
-      rosterGather.dispose();
+      partnerGather.dispose();
       waitsGatherRef.current = null;
-      cardGatherRef.current = null;
-      rosterGatherRef.current = null;
+      partnerGatherRef.current = null;
+      pendingPartnerRef.current = { roster: false, card: false };
     };
   }, [fetchWaitsCounts, fetchPartnerCard]);
 
@@ -201,8 +234,6 @@ export function ContactsPage({
   useEffect(() => {
     if (!canReadWaits) {
       waitsReqRef.current += 1;
-      setWaitsCounts(null);
-      setWaitsLoading(false);
       return;
     }
     if (isPageHidden()) {
@@ -217,16 +248,26 @@ export function ContactsPage({
   useEffect(() => {
     if (!effectiveHandle || !canReadBots) {
       cardReqRef.current += 1;
-      setCardLoadingHandle(null);
       return;
     }
     if (isPageHidden()) {
-      cardGatherRef.current?.request();
+      schedulePartnerRead({ card: true });
       return;
     }
-    cardGatherRef.current?.noteDirectRun();
+    partnerGatherRef.current?.noteDirectRun();
     void fetchPartnerCard(effectiveHandle);
-  }, [effectiveHandle, canReadBots, fetchPartnerCard]);
+  }, [effectiveHandle, canReadBots, fetchPartnerCard, schedulePartnerRead]);
+
+  // Retry an unreadable roster once a minute while visible.
+  useEffect(() => {
+    if (!canReadBots || !botsLoaded || botsListed) return;
+    const timer = window.setInterval(() => {
+      if (!isPageHidden()) {
+        void refreshBotsRef.current?.();
+      }
+    }, CONTACTS_ROSTER_RETRY_MS);
+    return () => window.clearInterval(timer);
+  }, [canReadBots, botsLoaded, botsListed]);
 
   // ----- Live workbench events & foreground visibility refresh -----
   useEffect(() => {
@@ -235,38 +276,37 @@ export function ContactsPage({
     const disconnect = api.connectWorkbenchEvents({
       onConnected: () => {
         if (canReadWaits) waitsGatherRef.current?.request();
-        if (effectiveHandleRef.current) cardGatherRef.current?.request();
+        schedulePartnerRead({ roster: true, card: Boolean(effectiveHandleRef.current) });
       },
       onBotsChanged: ({ handle }) => {
         const active = effectiveHandleRef.current;
         if (active && (!handle || handle === active)) {
-          cardGatherRef.current?.request();
+          schedulePartnerRead({ card: true });
         }
       },
       onDefinitionsUpdated: () => {
         if (!canReadWaits) return;
         waitsGatherRef.current?.request();
-        if (effectiveHandleRef.current) cardGatherRef.current?.request();
+        if (effectiveHandleRef.current) schedulePartnerRead({ card: true });
+      },
+      onRunsUpdated: () => {
+        if (!canReadRunning || !effectiveHandleRef.current) return;
+        schedulePartnerRead({ card: true });
       },
       onSessionStatus: ({ session_id: sessionId, agent_status: status }) => {
         const partner = botsRef.current.find((b) => b.session_id === sessionId);
         if (!partner) return;
-        const isActiveCard = effectiveHandleRef.current === partner.handle;
-        const shownFailed =
-          partner.last_turn_failed === true ||
-          (isActiveCard && cardsRef.current[partner.handle]?.last_turn_failed === true);
+        const effectiveActivity = selectNewerActivity(
+          partner,
+          rosterReadOrderRef.current,
+          cardsRef.current[partner.handle],
+        );
+        const shownFailed = effectiveActivity.last_turn_failed === true;
         if (status === 'failed' || (status === 'idle' && shownFailed)) {
-          rosterGatherRef.current?.request();
-          if (isActiveCard) {
-            cardGatherRef.current?.request();
-          } else if (partner.handle in cardsRef.current) {
-            setCardsByHandle((prev) => {
-              if (!(partner.handle in prev)) return prev;
-              const next = { ...prev };
-              delete next[partner.handle];
-              return next;
-            });
-          }
+          schedulePartnerRead({
+            roster: true,
+            card: effectiveHandleRef.current === partner.handle,
+          });
         }
       },
     });
@@ -274,8 +314,11 @@ export function ContactsPage({
     const onVisibilityChange = () => {
       if (isPageHidden()) return;
       if (canReadWaits) waitsGatherRef.current?.onVisible(true);
-      if (effectiveHandleRef.current) cardGatherRef.current?.onVisible(true);
-      rosterGatherRef.current?.onVisible(false);
+      const needsCard = Boolean(effectiveHandleRef.current);
+      const needsRoster = !botsListedRef.current || pendingPartnerRef.current.roster;
+      if (needsCard) pendingPartnerRef.current.card = true;
+      if (needsRoster) pendingPartnerRef.current.roster = true;
+      partnerGatherRef.current?.onVisible(needsCard || needsRoster);
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
 
@@ -283,7 +326,7 @@ export function ContactsPage({
       disconnect();
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [api, canReadBots, canReadWaits]);
+  }, [api, canReadBots, canReadWaits, canReadRunning, schedulePartnerRead]);
 
   // ----- Navigation handlers -----
   const handleNavigate = useCallback((href: string) => {
@@ -291,9 +334,16 @@ export function ContactsPage({
   }, [navigate]);
 
   const handleSelectPartner = useCallback((handle: string) => {
+    if (handle === effectiveHandle) {
+      if (canReadBots && !isPageHidden()) {
+        partnerGatherRef.current?.noteDirectRun();
+        void fetchPartnerCard(handle);
+      }
+      return;
+    }
     if (!isDesktop) savePhoneScroll();
     navigate(contactCardPath(handle), { state: { fromContactsList: true } });
-  }, [isDesktop, navigate, savePhoneScroll]);
+  }, [canReadBots, effectiveHandle, fetchPartnerCard, isDesktop, navigate, savePhoneScroll]);
 
   const openedFromList = Boolean(
     location.state &&
@@ -310,34 +360,50 @@ export function ContactsPage({
   }, [navigate, openedFromList]);
 
   // ----- Build pure view models -----
+  const rosterUnavailable = canReadBots && botsLoaded && !botsListed;
+  const listError = rosterUnavailable ? t('contacts.list.loadFailed') : null;
+
   const partnerRows = useMemo(
-    () => buildPartnerListRows(bots, t, now, { includeRole: canManageOwner }),
-    [bots, t, now, canManageOwner],
+    () =>
+      buildPartnerListRows(bots, t, now, {
+        includeRole: canManageOwner,
+        rosterReadOrder,
+        cardsByHandle,
+      }),
+    [bots, t, now, canManageOwner, rosterReadOrder, cardsByHandle],
   );
 
+  const activeWaitsCounts = canReadWaits ? waitsCounts : null;
+  const activeWaitsStale = canReadWaits && waitsCountsStale;
+  const activeWaitsLoading = canReadWaits && !waitsSettled && waitsCounts === null;
+
   const headerState = useMemo(
-    () => resolveContactsHeaderState(waitsCounts, canReadWaits, t),
-    [waitsCounts, canReadWaits, t],
+    () => resolveContactsHeaderState(activeWaitsCounts, canReadWaits, t, { stale: activeWaitsStale }),
+    [activeWaitsCounts, canReadWaits, t, activeWaitsStale],
   );
 
   const waitsRow = useMemo(
-    () => resolveWaitsRowSummary(waitsCounts, canReadWaits, t, { loading: waitsLoading }),
-    [waitsCounts, canReadWaits, t, waitsLoading],
+    () => resolveWaitsRowSummary(activeWaitsCounts, canReadWaits, t, { loading: activeWaitsLoading }),
+    [activeWaitsCounts, canReadWaits, t, activeWaitsLoading],
   );
 
   const activePartner = effectiveHandle ? botForHandle(effectiveHandle) ?? null : null;
-  const activeCard = effectiveHandle ? cardsByHandle[effectiveHandle] ?? null : null;
+  const activeCardEntry = effectiveHandle ? cardsByHandle[effectiveHandle] ?? null : null;
+  const activeCardNotFound = Boolean(effectiveHandle && cardNotFoundByHandle[effectiveHandle]);
+  const activeCardError = effectiveHandle ? cardErrorByHandle[effectiveHandle] ?? null : null;
   const activeCardLoading =
     effectiveHandle !== null &&
-    cardLoadingHandle === effectiveHandle &&
-    activeCard === null;
-  const activeCardError = effectiveHandle ? cardErrorByHandle[effectiveHandle] ?? null : null;
+    canReadBots &&
+    activeCardEntry === null &&
+    !activeCardNotFound &&
+    activeCardError === null;
 
   const partnerCardModel = useMemo(() => {
     if (!activePartner) return null;
     return resolvePartnerCardModel({
       partner: activePartner,
-      card: activeCard,
+      cardEntry: activeCardEntry,
+      rosterReadOrder,
       canEditSettings: canManageOwner,
       canReadRole: canManageOwner,
       canReadWaits,
@@ -347,7 +413,8 @@ export function ContactsPage({
     });
   }, [
     activePartner,
-    activeCard,
+    activeCardEntry,
+    rosterReadOrder,
     canManageOwner,
     canReadWaits,
     canReadRunning,
@@ -357,9 +424,10 @@ export function ContactsPage({
 
   const detail = effectiveHandle ? (
     <PartnerCardView
-      model={partnerCardModel}
+      model={activeCardNotFound ? null : partnerCardModel}
       loading={activeCardLoading || (!botsLoaded && !activePartner)}
-      error={activeCardError}
+      notFound={activeCardNotFound || (botsListed && !activePartner)}
+      error={activePartner ? activeCardError : listError ?? activeCardError}
       onBack={!isDesktop && detailOpen ? handleBack : undefined}
       onNavigate={handleNavigate}
     />
@@ -372,6 +440,7 @@ export function ContactsPage({
         headerState={headerState}
         partners={partnerRows}
         partnersLoading={!botsLoaded}
+        listError={listError}
         waitsRow={waitsRow}
         selectedHandle={isDesktop ? effectiveHandle : null}
         detailOpen={detailOpen}

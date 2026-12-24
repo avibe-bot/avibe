@@ -21,12 +21,14 @@ import {
 export interface ContactsPageViewProps {
   /** Mobile sub-tab strip rendered above the page header when viewing the list. */
   topStrip?: ReactNode;
-  /** Subtitle line under the title ("N 个定时出了问题"), or undefined for no line. */
+  /** Subtitle line under the title ("N 个定时出了问题。" or "没有新的事。"), or undefined for no line. */
   headerState?: string;
   /** Partners of this Avibe in the Workbench's order. */
   partners: readonly PartnerListRowModel[];
   /** True while the first partner list read is still in flight. */
   partnersLoading?: boolean;
+  /** Shown in place of the partners list when the roster cannot be read yet. */
+  listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
   /** Handle highlighted on desktop (the partner open in the right column). */
@@ -46,6 +48,7 @@ export function ContactsPageView({
   headerState,
   partners,
   partnersLoading = false,
+  listError = null,
   waitsRow,
   selectedHandle,
   detailOpen,
@@ -72,18 +75,16 @@ export function ContactsPageView({
   };
 
   useEffect(() => {
+    // Release touch holds on touchend/touchcancel only: browsers fire pointercancel as
+    // soon as a touch becomes a scroll, while the finger is still resting on the list.
     const releaseTouch = () => {
       if (!touchActiveRef.current) return;
       touchActiveRef.current = false;
       syncHold();
     };
-    window.addEventListener('pointerup', releaseTouch, { passive: true });
-    window.addEventListener('pointercancel', releaseTouch, { passive: true });
     window.addEventListener('touchend', releaseTouch, { passive: true });
     window.addEventListener('touchcancel', releaseTouch, { passive: true });
     return () => {
-      window.removeEventListener('pointerup', releaseTouch);
-      window.removeEventListener('pointercancel', releaseTouch);
       window.removeEventListener('touchend', releaseTouch);
       window.removeEventListener('touchcancel', releaseTouch);
       mouseInsideRef.current = false;
@@ -117,6 +118,13 @@ export function ContactsPageView({
             <PageSectionTitle title={t('contacts.friends')} />
             {partnersLoading && partners.length === 0 ? (
               <ContactsListSkeleton label={t('common.loading')} />
+            ) : listError && partners.length === 0 ? (
+              <div
+                role="status"
+                className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted"
+              >
+                {listError}
+              </div>
             ) : partners.length > 0 ? (
               <div
                 onPointerEnter={(event) => {
@@ -128,12 +136,6 @@ export function ContactsPageView({
                 onPointerLeave={(event) => {
                   if (event.pointerType === 'mouse') {
                     mouseInsideRef.current = false;
-                    syncHold();
-                  }
-                }}
-                onPointerDown={(event) => {
-                  if (event.pointerType !== 'mouse') {
-                    touchActiveRef.current = true;
                     syncHold();
                   }
                 }}

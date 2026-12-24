@@ -9,6 +9,14 @@ export type BotAvatar =
   | { kind: 'emoji'; emoji: string; hue: number }
   | { kind: 'image'; url: string };
 
+/** Monotonic sequence shared by `GET /api/bots` and `GET /api/bots/<handle>/card` reads
+ *  so a view can always pick activity fields from the newer request, even within one ms. */
+let botActivityReadSeq = 0;
+export function nextBotActivityReadOrder(): number {
+  botActivityReadSeq += 1;
+  return botActivityReadSeq;
+}
+
 /** Error details for a Bot's latest finished turn (`GET /api/bots`, `GET /api/bots/<handle>/card`). */
 export type BotTurnError = {
   text?: string | null;

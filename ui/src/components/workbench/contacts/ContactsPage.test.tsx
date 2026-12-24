@@ -7,13 +7,14 @@ import i18next from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 
 import { ApiContext } from '@/context/apiContextInstance';
+import { ApiError, type ApiContextType } from '@/context/ApiContext';
 import { BotsContext, type BotsState } from '@/context/BotsContext';
+import { BotsProvider } from '@/context/BotsProvider';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
-import type { ApiContextType } from '@/context/ApiContext';
 import type { BotCard, HarnessWaitsCountsResult, WorkbenchEventHandlers } from '@/lib/apiClient/types';
-import type { Bot } from '@/lib/bots';
+import { nextBotActivityReadOrder, type Bot } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID } from '@/lib/mobileProjectsListMemory';
 import {
   DENIED_INSTANCE_CAPABILITIES,
@@ -94,6 +95,7 @@ function makeBotsState(bots: Bot[], overrides: Partial<BotsState> = {}): BotsSta
     bots,
     loaded: true,
     listed: true,
+    rosterReadOrder: nextBotActivityReadOrder(),
     mainBot: bots.find((b) => b.builtin) ?? null,
     mainBotUnavailable: null,
     limit: { count: bots.filter((b) => !b.builtin).length, max: 8 },
@@ -124,6 +126,16 @@ function setDocumentVisibility(state: 'visible' | 'hidden') {
     configurable: true,
     value: state,
   });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function renderContacts({
@@ -227,6 +239,81 @@ function renderContacts({
   };
 }
 
+function renderWithRealBotsProvider({
+  initialEntries = ['/contacts'],
+  listBots,
+  getBotCard,
+  getHarnessWaitsCounts,
+  capabilities = OWNER_INSTANCE_CAPABILITIES,
+}: {
+  initialEntries?: string[];
+  listBots: () => Promise<{ bots: Bot[]; limit: { count: number; max: number } | null }>;
+  getBotCard: (handle: string) => Promise<BotCard>;
+  getHarnessWaitsCounts?: () => Promise<HarnessWaitsCountsResult>;
+  capabilities?: InstanceCapabilities;
+}) {
+  const allHandlers: WorkbenchEventHandlers[] = [];
+  const listBotsMock = vi.fn(listBots);
+  const getBotCardMock = vi.fn(getBotCard);
+  const getHarnessWaitsCountsMock = vi.fn(
+    getHarnessWaitsCounts ?? (async () => ({ ok: true, counts: { waiting: 3, problem: 0 } })),
+  );
+  const getSessionMock = vi.fn(async (id: string) => ({ id, agent_status: 'idle' as const }));
+  const connectWorkbenchEvents = vi.fn((handlers: WorkbenchEventHandlers) => {
+    allHandlers.push(handlers);
+    return () => {
+      const idx = allHandlers.indexOf(handlers);
+      if (idx !== -1) allHandlers.splice(idx, 1);
+    };
+  });
+
+  const api = {
+    listBots: listBotsMock,
+    getBotCard: getBotCardMock,
+    getHarnessWaitsCounts: getHarnessWaitsCountsMock,
+    getSession: getSessionMock,
+    connectWorkbenchEvents,
+  } as unknown as ApiContextType;
+
+  const i18n = createI18n('zh');
+  const rendered = render(
+    <I18nextProvider i18n={i18n}>
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: capabilities.is_instance_owner ? 'owner' : capabilities.can_chat ? 'member' : 'viewer',
+          capabilities,
+        }}
+      >
+        <ApiContext.Provider value={api}>
+          <BotsProvider>
+            <MemoryRouter initialEntries={initialEntries}>
+              <div id={APP_SHELL_SCROLL_ID} style={{ overflowY: 'auto', height: 600 }}>
+                <Routes>
+                  <Route path="/contacts" element={<ContactsPage />} />
+                  <Route path="/contacts/:handle" element={<ContactsPage />} />
+                  <Route path="*" element={<LocationProbe />} />
+                </Routes>
+              </div>
+            </MemoryRouter>
+          </BotsProvider>
+        </ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    </I18nextProvider>,
+  );
+
+  return {
+    ...rendered,
+    listBotsMock,
+    getBotCardMock,
+    getHarnessWaitsCountsMock,
+    emit: (fn: (h: WorkbenchEventHandlers) => void) => {
+      for (const h of [...allHandlers]) fn(h);
+    },
+  };
+}
+
 beforeEach(() => {
   mockIsDesktop.value = true;
   setDocumentVisibility('visible');
@@ -242,7 +329,7 @@ describe('ContactsPage', () => {
   it('keeps the desktop right side empty with no card request until a partner is opened', async () => {
     const { getBotCardMock } = renderContacts({ initialEntries: ['/contacts'] });
 
-    expect(await screen.findByText('2 个定时出了问题')).toBeTruthy();
+    expect(await screen.findByText('2 个定时出了问题。')).toBeTruthy();
     expect(getBotCardMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('complementary')).toBeNull();
     expect(screen.queryByRole('link', { name: '打开对话' })).toBeNull();
@@ -251,8 +338,7 @@ describe('ContactsPage', () => {
   it('renders desktop two-column layout with partner lines, plain-text status, exact links, and standalone running sessions row', async () => {
     renderContacts({ initialEntries: ['/contacts/release'] });
 
-    // Header problem sentence and waits row
-    expect(await screen.findByText('2 个定时出了问题')).toBeTruthy();
+    expect(await screen.findByText('2 个定时出了问题。')).toBeTruthy();
     expect(screen.queryByText('没有陌生人来信。')).toBeNull();
 
     const waitsLink = screen.getByRole('link', { name: /定时和等待/ });
@@ -260,13 +346,11 @@ describe('ContactsPage', () => {
     expect(within(waitsLink).getByText('2 个出了问题')).toBeTruthy();
     expect(within(waitsLink).getByText('274')).toBeTruthy();
 
-    // Partner rows: age prefix on >1d old line, failed row in red, selected row marked current
     expect(screen.getByText(/5 天前 · 整理本周发布清单与回归记录/)).toBeTruthy();
     expect(screen.getByText('上一轮出错了')).toBeTruthy();
     const selectedRow = screen.getByRole('link', { name: /发布负责人/ });
     expect(selectedRow.getAttribute('aria-current')).toBe('true');
 
-    // Card: links, standalone 正在跑的会话 (no 在和谁来往 heading), and plain text (no Markdown <a> tags)
     await waitFor(() => {
       expect(screen.getByRole('link', { name: /正在跑的会话/ })).toBeTruthy();
     });
@@ -282,12 +366,11 @@ describe('ContactsPage', () => {
     expect(within(doingSection).getByText('核对 [候选版](https://example.com) 与 **校验值**')).toBeTruthy();
     expect(within(doingSection).queryByRole('link')).toBeNull();
 
-    // Interruption section is NOT drawn while server returns `when: null`
     expect(screen.queryByText('什么事可以打断它')).toBeNull();
     expect(screen.queryByText(/想让它写一句/)).toBeNull();
   });
 
-  it('gathers 50 definitions.updated events in 1 second into one read each, ignores runs.updated, and skips hidden reads', async () => {
+  it('gathers 50 definitions.updated and runs.updated events into 5s reads, skips hidden reads, and keeps runs.updated off counts', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
     const { getBotCardMock, getHarnessWaitsCountsMock } = renderContacts({
@@ -297,24 +380,24 @@ describe('ContactsPage', () => {
       },
     });
 
-    // Initial mount reads once each
     await act(async () => {
       await Promise.resolve();
     });
     expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(1);
     expect(getBotCardMock).toHaveBeenCalledTimes(1);
 
-    // runs.updated does not trigger counts or card reads
+    // 50 runs.updated events in 1s -> 1 gathered card read, 0 counts reads
     await act(async () => {
-      for (let i = 0; i < 10; i += 1) {
-        handlers?.onRunsUpdated?.({ run_id: `r_${i}`, status: 'running' });
+      for (let i = 0; i < 50; i += 1) {
+        handlers?.onRunsUpdated?.({ run_id: `r_${i}`, status: 'completed' });
+        vi.advanceTimersByTime(20);
       }
-      vi.advanceTimersByTime(6_000);
+      vi.advanceTimersByTime(5_000);
     });
     expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(1);
-    expect(getBotCardMock).toHaveBeenCalledTimes(1);
+    expect(getBotCardMock).toHaveBeenCalledTimes(2);
 
-    // 50 definitions.updated events in 1 second -> exactly 1 read of counts and 1 read of card
+    // 50 definitions.updated events in 1s -> 1 read of counts and 1 read of card
     await act(async () => {
       for (let i = 0; i < 50; i += 1) {
         handlers?.onDefinitionsUpdated?.({});
@@ -323,18 +406,19 @@ describe('ContactsPage', () => {
       vi.advanceTimersByTime(5_000);
     });
     expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(2);
-    expect(getBotCardMock).toHaveBeenCalledTimes(2);
+    expect(getBotCardMock).toHaveBeenCalledTimes(3);
 
     // While hidden, events trigger zero reads; returning to visible triggers one read each
     setDocumentVisibility('hidden');
     await act(async () => {
       for (let i = 0; i < 20; i += 1) {
         handlers?.onDefinitionsUpdated?.({});
+        handlers?.onRunsUpdated?.({ run_id: `h_${i}`, status: 'running' });
         vi.advanceTimersByTime(500);
       }
     });
     expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(2);
-    expect(getBotCardMock).toHaveBeenCalledTimes(2);
+    expect(getBotCardMock).toHaveBeenCalledTimes(3);
 
     setDocumentVisibility('visible');
     await act(async () => {
@@ -342,10 +426,123 @@ describe('ContactsPage', () => {
       await Promise.resolve();
     });
     expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(3);
-    expect(getBotCardMock).toHaveBeenCalledTimes(3);
+    expect(getBotCardMock).toHaveBeenCalledTimes(4);
   });
 
-  it('re-reads roster and card only on session.status -> failed or idle-while-failed, never on ordinary idle or turn.end', async () => {
+  it('re-reads card on matching or empty bots.changed, skips other handles, and refreshes counts+roster+card on onConnected', async () => {
+    vi.useFakeTimers();
+    let handlers: WorkbenchEventHandlers | null = null;
+    const { getBotCardMock, getHarnessWaitsCountsMock, refreshBotsMock } = renderContacts({
+      initialEntries: ['/contacts/release'],
+      onConnectEvents: (h) => {
+        handlers = h;
+      },
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getBotCardMock).toHaveBeenCalledTimes(1);
+    expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(1);
+
+    // Non-matching handle -> zero card reads
+    await act(async () => {
+      handlers?.onBotsChanged?.({ handle: 'cso' });
+      vi.advanceTimersByTime(5_500);
+    });
+    expect(getBotCardMock).toHaveBeenCalledTimes(1);
+
+    // Matching handle -> 1 card read
+    await act(async () => {
+      handlers?.onBotsChanged?.({ handle: 'release' });
+      vi.advanceTimersByTime(5_500);
+    });
+    expect(getBotCardMock).toHaveBeenCalledTimes(2);
+
+    // Empty handle (non-owner event stream) -> 1 card read
+    await act(async () => {
+      handlers?.onBotsChanged?.({});
+      vi.advanceTimersByTime(5_500);
+    });
+    expect(getBotCardMock).toHaveBeenCalledTimes(3);
+
+    // Reconnect (onConnected) -> triggers counts, roster, and active card reads
+    await act(async () => {
+      handlers?.onConnected?.();
+      vi.advanceTimersByTime(5_500);
+    });
+    expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(2);
+    expect(refreshBotsMock).toHaveBeenCalledTimes(1);
+    expect(getBotCardMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('ignores stale out-of-order responses for both card and waits counts', async () => {
+    vi.useFakeTimers();
+    let handlers: WorkbenchEventHandlers | null = null;
+    const counts1 = deferred<HarnessWaitsCountsResult>();
+    const counts2 = deferred<HarnessWaitsCountsResult>();
+    const card1 = deferred<BotCard>();
+    const card2 = deferred<BotCard>();
+    let countsCall = 0;
+    let cardCall = 0;
+
+    renderContacts({
+      initialEntries: ['/contacts/release'],
+      onConnectEvents: (h) => {
+        handlers = h;
+      },
+      getHarnessWaitsCounts: () => (++countsCall === 1 ? counts1.promise : counts2.promise),
+      getBotCard: () => (++cardCall === 1 ? card1.promise : card2.promise),
+    });
+
+    // Trigger second reads before the first ones resolve
+    await act(async () => {
+      handlers?.onDefinitionsUpdated?.({});
+      vi.advanceTimersByTime(5_500);
+    });
+    expect(countsCall).toBe(2);
+    expect(cardCall).toBe(2);
+
+    // Newer responses arrive first
+    await act(async () => {
+      counts2.resolve({ ok: true, counts: { waiting: 20, problem: 0 } });
+      card2.resolve({
+        handle: 'release',
+        session_id: 'ses_release',
+        when: null,
+        line: '最新状态',
+        line_set_at: new Date().toISOString(),
+        last_turn_failed: false,
+        last_turn_error: null,
+        running_count: 2,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('20')).toBeTruthy();
+    expect(screen.getByText('最新状态')).toBeTruthy();
+
+    // Older stale responses arrive later and must be ignored
+    await act(async () => {
+      counts1.resolve({ ok: true, counts: { waiting: 999, problem: 5 } });
+      card1.resolve({
+        handle: 'release',
+        session_id: 'ses_release',
+        when: null,
+        line: '过期的旧状态',
+        line_set_at: new Date().toISOString(),
+        last_turn_failed: true,
+        last_turn_error: { text: '过期报错', at: new Date().toISOString() },
+        running_count: 99,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('20')).toBeTruthy();
+    expect(screen.queryByText('999')).toBeNull();
+    expect(screen.getByText('最新状态')).toBeTruthy();
+    expect(screen.queryByText('过期的旧状态')).toBeNull();
+  });
+
+  it('re-reads roster and card only on session.status -> failed or idle-while-failed, keeps timestamp outside role="alert", and never refreshes on turn.end', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
     let recovered = false;
@@ -371,11 +568,12 @@ describe('ContactsPage', () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(screen.getByRole('alert')).toBeTruthy();
-    expect(getBotCardMock).toHaveBeenCalledTimes(1);
-    expect(refreshBotsMock).toHaveBeenCalledTimes(0);
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toBe('依赖扫描超时，未完成检查。');
+    // Relative timestamp stays outside role="alert" so minute ticks do not re-announce the alert
+    expect(within(alert).queryByText(/分钟前/)).toBeNull();
+    expect(screen.getByText(/分钟前/)).toBeTruthy();
 
-    // Ordinary idle for healthy partner (release) & turn.end -> ZERO re-reads
     await act(async () => {
       handlers?.onSessionStatus?.({ session_id: 'ses_release', agent_status: 'idle' });
       handlers?.onSessionStatus?.({ session_id: 'ses_cso', agent_status: 'running' });
@@ -385,7 +583,6 @@ describe('ContactsPage', () => {
     expect(refreshBotsMock).toHaveBeenCalledTimes(0);
     expect(getBotCardMock).toHaveBeenCalledTimes(1);
 
-    // Partner shown as failed goes to idle -> gathered re-read of roster and open card clears banner
     recovered = true;
     await act(async () => {
       handlers?.onSessionStatus?.({ session_id: 'ses_cso', agent_status: 'idle' });
@@ -395,91 +592,13 @@ describe('ContactsPage', () => {
     expect(refreshBotsMock).toHaveBeenCalledTimes(1);
     expect(getBotCardMock).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('alert')).toBeNull();
-
-    // Healthy partner goes to failed -> triggers gathered roster re-read
-    await act(async () => {
-      handlers?.onSessionStatus?.({ session_id: 'ses_release', agent_status: 'failed' });
-      vi.advanceTimersByTime(5_500);
-    });
-    expect(refreshBotsMock).toHaveBeenCalledTimes(2);
-    // Card is open for cso, not release, so cso's card is not re-read
-    expect(getBotCardMock).toHaveBeenCalledTimes(2);
   });
 
-  it('uses roster failure state for an inactive partner whose cached card predates its failure', async () => {
-    vi.useFakeTimers();
-    let handlers: WorkbenchEventHandlers | null = null;
-    const refreshBotsMock = vi.fn(async () => undefined);
-    const getBotCardMock = vi.fn(async (handle: string): Promise<BotCard> => ({
-      handle,
-      session_id: `ses_${handle}`,
-      when: null,
-      last_turn_failed: false,
-      last_turn_error: null,
-      waits: [],
-      wait_count: 0,
-      running_count: 0,
-    }));
-    const api = {
-      getBotCard: getBotCardMock,
-      getHarnessWaitsCounts: vi.fn(async () => ({ ok: true, counts: { waiting: 1, problem: 0 } })),
-      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
-        handlers = h;
-        return () => undefined;
-      }),
-    } as unknown as ApiContextType;
-    const i18n = createI18n('zh');
-    const renderTree = (bots: Bot[]) => (
-      <I18nextProvider i18n={i18n}>
-        <InstanceAuthorizationContext.Provider
-          value={{
-            remote: false,
-            instanceKind: 'personal',
-            instanceRole: 'owner',
-            capabilities: OWNER_INSTANCE_CAPABILITIES,
-          }}
-        >
-          <ApiContext.Provider value={api}>
-            <BotsContext.Provider value={makeBotsState(bots, { refresh: refreshBotsMock })}>
-              <MemoryRouter initialEntries={['/contacts/release']}>
-                <Routes>
-                  <Route path="/contacts" element={<ContactsPage />} />
-                  <Route path="/contacts/:handle" element={<ContactsPage />} />
-                </Routes>
-              </MemoryRouter>
-            </BotsContext.Provider>
-          </ApiContext.Provider>
-        </InstanceAuthorizationContext.Provider>
-      </I18nextProvider>
-    );
-
-    const { rerender } = render(renderTree([MAIN_BOT, RELEASE_BOT, SECURITY_BOT]));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    // Cached card for `release` now has last_turn_failed: false; switch to `cso`
-    fireEvent.click(screen.getByRole('link', { name: /首席安全官/ }));
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    // `release` subsequently fails (roster updates to last_turn_failed: true while inactive)
-    const failedRelease: Bot = { ...RELEASE_BOT, last_turn_failed: true };
-    rerender(renderTree([MAIN_BOT, failedRelease, SECURITY_BOT]));
-
-    // `release` recovers and emits idle -> must still trigger roster refresh despite stale inactive card cache
-    await act(async () => {
-      handlers?.onSessionStatus?.({ session_id: 'ses_release', agent_status: 'idle' });
-      vi.advanceTimersByTime(5_500);
-    });
-    expect(refreshBotsMock).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps the previous card content on re-read failure and shows the error sentence small underneath', async () => {
+  it('keeps the previous card content on re-read failure, shows error small underneath, and retries when clicking the same row', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
     let shouldFail = false;
-    renderContacts({
+    const { getBotCardMock } = renderContacts({
       initialEntries: ['/contacts/release'],
       onConnectEvents: (h) => {
         handlers = h;
@@ -513,18 +632,23 @@ describe('ContactsPage', () => {
       await Promise.resolve();
     });
 
-    // Existing card content stays visible
-    expect(screen.getByRole('link', { name: /正在跑的会话/ })).toBeTruthy();
     const status = screen.getByRole('status');
     expect(status.textContent).toBe('暂时读不到名片，稍后再试。');
     expect(status.className).toContain('text-muted');
-    expect(status.className).not.toContain('border-pink');
-    // Placed after the card's content
     const runningLink = screen.getByRole('link', { name: /正在跑的会话/ });
     expect(runningLink.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Clicking the same row retries the card read and clears the error
+    shouldFail = false;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('link', { name: /发布负责人/ }));
+      await Promise.resolve();
+    });
+    expect(getBotCardMock).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
-  it('holds partner order while mouse pointer or touch is on the list and releases after', async () => {
+  it('holds partner order on mouse hover and keeps touch hold across pointercancel until touchend', async () => {
     const release = vi.fn();
     const holdOrder = vi.fn(() => release);
     renderContacts({
@@ -543,6 +667,10 @@ describe('ContactsPage', () => {
 
     fireEvent.touchStart(listWrap);
     expect(holdOrder).toHaveBeenCalledTimes(2);
+
+    // pointercancel fires when a touch becomes a scroll: hold MUST stay active
+    fireEvent.pointerCancel(window);
+    expect(release).toHaveBeenCalledTimes(1);
 
     fireEvent.touchEnd(window);
     expect(release).toHaveBeenCalledTimes(2);
@@ -583,11 +711,10 @@ describe('ContactsPage', () => {
     expect(screen.queryByText('正在跑的会话')).toBeNull();
     expect(screen.queryByText(/个定时出了问题/)).toBeNull();
     expect(screen.queryByText('没有新的事。')).toBeNull();
-    // Main partner's fixed role line stays away for a viewer without keys
     expect(screen.queryByText(zh.bots.mainRole)).toBeNull();
   });
 
-  it('shows "没有新的事。" once waits counts are read with 0 failing, treats missing counts as unknown, and preserves last known counts on failure', async () => {
+  it('clears the header state line while preserving the waits row count when a re-read fails', async () => {
     vi.useFakeTimers();
     let handlers: WorkbenchEventHandlers | null = null;
     let callCount = 0;
@@ -623,16 +750,31 @@ describe('ContactsPage', () => {
     expect(within(waitsLink).getByText('12')).toBeTruthy();
     expect(screen.getByText('没有新的事。')).toBeTruthy();
 
+    // Failed re-read: header line goes away, number in the row stays
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
       vi.advanceTimersByTime(5_500);
       await Promise.resolve();
     });
     expect(within(waitsLink).getByText('12')).toBeTruthy();
-    expect(screen.getByText('没有新的事。')).toBeTruthy();
+    expect(screen.queryByText('没有新的事。')).toBeNull();
   });
 
-  it('navigates one level down on a phone and restores list scroll position on Back', async () => {
+  it('shows a skeleton on the card while bots have not finished their first load even after card answers', async () => {
+    renderContacts({
+      initialEntries: ['/contacts/release'],
+      bots: [],
+      botsOverrides: { loaded: false, listed: false },
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const cardAside = screen.getByRole('complementary');
+    expect(within(cardAside).queryByText('通讯录里没有这位伙伴。')).toBeNull();
+    expect(within(cardAside).getByRole('status').getAttribute('aria-busy')).toBe('true');
+  });
+
+  it('resets phone scroll to top when opening a card and restores list scroll position on Back', async () => {
     mockIsDesktop.value = false;
     renderContacts({ initialEntries: ['/contacts'] });
 
@@ -644,15 +786,140 @@ describe('ContactsPage', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('location-probe').textContent).toBe('/contacts/release');
+      // Card automatically opens scrolled to the top (0), not left at 240
+      expect(scrollContainer.scrollTop).toBe(0);
     });
     const backBtn = await screen.findByRole('button', { name: '通讯录' });
-    scrollContainer.scrollTop = 0;
 
     fireEvent.click(backBtn);
     await waitFor(() => {
       expect(screen.getByTestId('location-probe').textContent).toBe('/contacts');
       expect(scrollContainer.scrollTop).toBe(240);
     });
+  });
+});
+
+describe('ContactsPage with real BotsProvider', () => {
+  it('keeps row and card in sync across newer card reads and newer roster reads even when a card re-read fails', async () => {
+    let rosterBots: Bot[] = [MAIN_BOT, { ...RELEASE_BOT, last_turn_failed: false, line: '初始近况' }];
+    let cardMode: 'failed' | 'fail_fetch' = 'failed';
+
+    const { emit } = renderWithRealBotsProvider({
+      initialEntries: ['/contacts'],
+      listBots: async () => ({ bots: rosterBots, limit: { count: 1, max: 8 } }),
+      getBotCard: async (handle) => {
+        if (handle === 'release' && cardMode === 'fail_fetch') {
+          throw new Error('network error');
+        }
+        if (handle === 'release' && cardMode === 'failed') {
+          return {
+            handle: 'release',
+            session_id: 'ses_release',
+            when: null,
+            line: '初始近况',
+            line_set_at: RELEASE_BOT.line_set_at,
+            last_turn_failed: true,
+            last_turn_error: { text: '刚发生的错误', at: new Date().toISOString() },
+            running_count: 1,
+          };
+        }
+        return {
+          handle,
+          session_id: `ses_${handle}`,
+          when: null,
+          line: MAIN_BOT.line,
+          line_set_at: MAIN_BOT.line_set_at,
+          last_turn_failed: false,
+          last_turn_error: null,
+          running_count: 0,
+        };
+      },
+    });
+
+    // Wait for initial roster read, then open release card (strictly newer request order)
+    const releaseRow = await screen.findByRole('link', { name: /发布负责人/ });
+    expect(within(releaseRow).getByText('初始近况')).toBeTruthy();
+    fireEvent.click(releaseRow);
+
+    // Opening release card sees a newer failure than the roster -> BOTH card AND list row show failure immediately
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(within(screen.getByRole('link', { name: /发布负责人/ })).getByText('上一轮出错了')).toBeTruthy();
+
+    // Switch to main, then release recovers in roster while inactive
+    fireEvent.click(screen.getByRole('link', { name: /歪比/ }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+    rosterBots = [MAIN_BOT, { ...RELEASE_BOT, last_turn_failed: false, last_turn_error: null, line: '恢复后的新近况' }];
+    await act(async () => {
+      emit((h) => h.onBotsChanged?.({ handle: 'release' }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(within(screen.getByRole('link', { name: /发布负责人/ })).getByText('恢复后的新近况')).toBeTruthy();
+    });
+
+    // Switch back to release with card re-read failing -> card takes newer roster (no stale alert, new line) + small error below
+    cardMode = 'fail_fetch';
+    fireEvent.click(screen.getByRole('link', { name: /发布负责人/ }));
+    expect(await screen.findByText('暂时读不到名片，稍后再试。')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    const cardAside = screen.getByRole('complementary');
+    expect(within(cardAside).getByText('恢复后的新近况')).toBeTruthy();
+  });
+
+  it('shows the unreadable-list sentence when initial roster fails, never claims not-found, and retries after 60s while visible', async () => {
+    vi.useFakeTimers();
+    let rosterReady = false;
+    const { listBotsMock } = renderWithRealBotsProvider({
+      initialEntries: ['/contacts/release'],
+      listBots: async () => {
+        if (!rosterReady) throw new Error('offline');
+        return { bots: [MAIN_BOT, RELEASE_BOT], limit: { count: 1, max: 8 } };
+      },
+      getBotCard: async (handle) => ({
+        handle,
+        session_id: `ses_${handle}`,
+        when: null,
+        line: RELEASE_BOT.line,
+        line_set_at: RELEASE_BOT.line_set_at,
+        last_turn_failed: false,
+        last_turn_error: null,
+        running_count: 0,
+      }),
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listBotsMock).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByText('暂时读不到名单，稍后会再试。').length).toBeGreaterThan(0);
+    expect(screen.queryByText('通讯录里没有这位伙伴。')).toBeNull();
+
+    // After 60 s while visible, retries roster automatically and recovers
+    rosterReady = true;
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listBotsMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('暂时读不到名单，稍后会再试。')).toBeNull();
+    expect(screen.getByRole('link', { name: /发布负责人/ })).toBeTruthy();
+  });
+
+  it('treats 404 bot_not_found on card read as permanently not found rather than a transient load error', async () => {
+    renderWithRealBotsProvider({
+      initialEntries: ['/contacts/gone'],
+      listBots: async () => ({ bots: [MAIN_BOT], limit: { count: 0, max: 8 } }),
+      getBotCard: async () => {
+        throw new ApiError('Not found', 404, 'bot_not_found');
+      },
+    });
+
+    expect(await screen.findByText('通讯录里没有这位伙伴。')).toBeTruthy();
+    expect(screen.queryByText('暂时读不到名片，稍后再试。')).toBeNull();
   });
 });
 

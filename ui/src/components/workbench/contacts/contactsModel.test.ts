@@ -9,6 +9,7 @@ import type { Bot } from '@/lib/bots';
 import {
   ONE_DAY_MS,
   allWaitsPath,
+  buildPartnerListRows,
   contactCardPath,
   createGatheredRefresh,
   partnerChatPath,
@@ -19,6 +20,7 @@ import {
   resolvePartnerCardModel,
   resolvePartnerRowLine,
   resolveWaitsRowSummary,
+  selectNewerActivity,
 } from './contactsModel';
 
 function createT(lng: 'zh' | 'en') {
@@ -126,13 +128,15 @@ describe('contactsModel: header sentence and waits row (book & book-first-day)',
   const tZh = createT('zh');
   const tEn = createT('en');
 
-  it('shows failing count when > 0, "没有新的事。"/"Nothing new." once read with 0 failing, and no line when unread or forbidden', () => {
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh)).toBe('2 个定时出了问题');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 1 }, true, tEn)).toBe('1 timer failing');
-    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tEn)).toBe('2 timers failing');
+  it('shows failing count with full stop when > 0, "没有新的事。"/"Nothing new." when 0, and no line when unread, stale, or forbidden', () => {
+    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh)).toBe('2 个定时出了问题。');
+    expect(resolveContactsHeaderState({ waiting: 12, problem: 1 }, true, tEn)).toBe('1 timer has a problem.');
+    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tEn)).toBe('2 timers have a problem.');
     expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh)).toBe('没有新的事。');
     expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tZh)).toBe('没有新的事。');
     expect(resolveContactsHeaderState({ waiting: 0, problem: 0 }, true, tEn)).toBe('Nothing new.');
+    expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, true, tZh, { stale: true })).toBeUndefined();
+    expect(resolveContactsHeaderState({ waiting: 12, problem: 0 }, true, tZh, { stale: true })).toBeUndefined();
     expect(resolveContactsHeaderState({ waiting: null, problem: null }, true, tZh)).toBeUndefined();
     expect(resolveContactsHeaderState(null, true, tZh)).toBeUndefined();
     expect(resolveContactsHeaderState({ waiting: 12, problem: 2 }, false, tZh)).toBeUndefined();
@@ -404,5 +408,89 @@ describe('createGatheredRefresh', () => {
     expect(run).toHaveBeenCalledTimes(3);
 
     gather.dispose();
+  });
+});
+
+describe('selectNewerActivity: row and card agree on the newer read', () => {
+  const tZh = createT('zh');
+
+  it('prefers the newer card over an older roster on both list row and partner card', () => {
+    const partner = makeBot({
+      line: '旧近况',
+      line_set_at: new Date(NOW - 30 * 60_000).toISOString(),
+      last_turn_failed: false,
+      last_turn_error: null,
+    });
+    const newerCard = {
+      card: {
+        handle: 'release',
+        session_id: 'ses_release',
+        when: null as null,
+        line: '旧近况',
+        line_set_at: partner.line_set_at,
+        last_turn_failed: true,
+        last_turn_error: { text: '上游失败', at: new Date(NOW - 60_000).toISOString() },
+      },
+      requestedOrder: 5,
+    };
+
+    const rows = buildPartnerListRows([partner], tZh, NOW, {
+      rosterReadOrder: 2,
+      cardsByHandle: { release: newerCard },
+    });
+    expect(rows[0].line).toEqual({ text: '上一轮出错了', tone: 'failed' });
+
+    const cardModel = resolvePartnerCardModel({
+      partner,
+      cardEntry: newerCard,
+      rosterReadOrder: 2,
+      canEditSettings: true,
+      canReadWaits: true,
+      canReadRunning: true,
+      t: tZh,
+      now: NOW,
+    });
+    expect(cardModel.failedTurn?.message).toBe('上游失败');
+  });
+
+  it('prefers a newer roster over a stale cached card on both list row and partner card', () => {
+    const newerPartner = makeBot({
+      line: '最新近况',
+      line_set_at: new Date(NOW - 60_000).toISOString(),
+      last_turn_failed: false,
+      last_turn_error: null,
+    });
+    const staleCard = {
+      card: {
+        handle: 'release',
+        session_id: 'ses_release',
+        when: null as null,
+        line: '旧近况',
+        line_set_at: new Date(NOW - 60 * 60_000).toISOString(),
+        last_turn_failed: true,
+        last_turn_error: { text: '旧报错', at: new Date(NOW - 30 * 60_000).toISOString() },
+      },
+      requestedOrder: 3,
+    };
+
+    expect(selectNewerActivity(newerPartner, 7, staleCard).last_turn_failed).toBe(false);
+    const rows = buildPartnerListRows([newerPartner], tZh, NOW, {
+      rosterReadOrder: 7,
+      cardsByHandle: { release: staleCard },
+    });
+    expect(rows[0].line).toEqual({ text: '最新近况', tone: 'default' });
+
+    const cardModel = resolvePartnerCardModel({
+      partner: newerPartner,
+      cardEntry: staleCard,
+      rosterReadOrder: 7,
+      canEditSettings: true,
+      canReadWaits: true,
+      canReadRunning: true,
+      t: tZh,
+      now: NOW,
+    });
+    expect(cardModel.failedTurn).toBeNull();
+    expect(cardModel.doing?.text).toBe('最新近况');
   });
 });

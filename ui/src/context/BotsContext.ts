@@ -26,6 +26,8 @@ export interface BotsState {
   loaded: boolean;
   /** The server has returned a list: a failed read is not "no Bots". */
   listed: boolean;
+  /** Monotonic request order (`nextBotActivityReadOrder`) of the latest successful `GET /api/bots` read. */
+  rosterReadOrder?: number;
   mainBot: Bot | null;
   /** Non-null for an owner when `GET /api/bots` reports the main Bot cannot be opened. */
   mainBotUnavailable?: MainBotUnavailableCode | null;
@@ -72,6 +74,7 @@ const EMPTY: BotsState = {
   bots: [],
   loaded: false,
   listed: false,
+  rosterReadOrder: 0,
   mainBot: null,
   mainBotUnavailable: null,
   limit: null,

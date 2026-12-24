@@ -26,6 +26,8 @@ export interface PartnerCardViewProps {
   loading?: boolean;
   /** Non-null when a re-read failed; displayed small under the existing card content. */
   error?: string | null;
+  /** True when the server confirmed this partner does not exist (404 / bot_not_found). */
+  notFound?: boolean;
   /** Phone back control ("< 通讯录"). Omitted on desktop split view. */
   onBack?: () => void;
   /** SPA navigator for links (打开对话, 它的设置, 全部 N 件, 正在跑的会话). */
@@ -57,6 +59,7 @@ export function PartnerCardView({
   model,
   loading = false,
   error = null,
+  notFound = false,
   onBack,
   onNavigate,
   renderWaitRow,
@@ -64,15 +67,15 @@ export function PartnerCardView({
 }: PartnerCardViewProps) {
   const { t } = useTranslation();
 
-  if (!model) {
+  if (notFound || !model) {
     return (
       <div className="flex w-full flex-col gap-5">
         {onBack ? <PhoneCardBackButton onBack={onBack} /> : null}
-        {loading ? (
+        {!notFound && loading ? (
           <PartnerCardBodySkeleton label={t('common.loading')} />
         ) : (
           <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-            {error ?? t('contacts.card.notFound')}
+            {notFound ? t('contacts.card.notFound') : error ?? t('contacts.card.notFound')}
           </div>
         )}
       </div>
@@ -86,11 +89,11 @@ export function PartnerCardView({
       {onBack ? <PhoneCardBackButton onBack={onBack} /> : null}
 
       {model.failedTurn ? (
-        <div
-          role="alert"
-          className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-surface px-4 py-3.5 shadow-elevation-0"
-        >
-          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-destructive-ink">
+        <div className="flex flex-col gap-2.5 rounded-xl border border-pink/40 bg-surface px-4 py-3.5 shadow-elevation-0">
+          <p
+            role="alert"
+            className="whitespace-pre-wrap break-words text-sm leading-relaxed text-destructive-ink"
+          >
             {model.failedTurn.message}
           </p>
           <div className="flex items-center justify-between gap-2">

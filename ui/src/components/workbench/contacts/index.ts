@@ -4,6 +4,7 @@ export { PartnerCardView, type PartnerCardViewProps } from './PartnerCardView';
 export {
   CONTACTS_GATHER_INTERVAL_MS,
   CONTACTS_GATHER_SETTLE_MS,
+  CONTACTS_ROSTER_RETRY_MS,
   ONE_DAY_MS,
   allWaitsPath,
   buildPartnerListRows,
@@ -21,6 +22,8 @@ export {
   resolvePartnerCardModel,
   resolvePartnerRowLine,
   resolveWaitsRowSummary,
+  selectNewerActivity,
+  type BotActivityFields,
   type GatheredRefresh,
   type PartnerCardFailedTurn,
   type PartnerCardInterruptModel,
@@ -31,5 +34,6 @@ export {
   type PartnerCardWaitsModel,
   type PartnerListRowModel,
   type PartnerRowLine,
+  type TimedBotCard,
   type WaitsRowModel,
 } from './contactsModel';

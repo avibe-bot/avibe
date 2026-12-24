@@ -10,6 +10,17 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 export const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 export const CONTACTS_GATHER_INTERVAL_MS = 5_000;
 export const CONTACTS_GATHER_SETTLE_MS = 250;
+export const CONTACTS_ROSTER_RETRY_MS = 60_000;
+
+export type BotActivityFields = Pick<
+  Bot,
+  'line' | 'line_set_at' | 'last_turn_failed' | 'last_turn_error'
+>;
+
+export type TimedBotCard = {
+  card: BotCard;
+  requestedOrder: number;
+};
 
 export type PartnerRowLine = {
   text: string;
@@ -199,6 +210,37 @@ export function createGatheredRefresh(
   };
 }
 
+// ----- Shared activity reconciliation (row & card agree on the newer read) -----
+
+/**
+ * Pick `line`, `line_set_at`, `last_turn_failed`, and `last_turn_error` from whichever of
+ * the roster read (`rosterOrder`) or the partner card read (`cardEntry.requestedOrder`) was
+ * requested more recently, so list row and partner card never disagree.
+ */
+export function selectNewerActivity(
+  partner: BotActivityFields,
+  rosterOrder: number,
+  cardEntry: TimedBotCard | null | undefined,
+): BotActivityFields {
+  if (!cardEntry) return partner;
+  const { card, requestedOrder } = cardEntry;
+  const cardHasActivity =
+    card.line !== undefined ||
+    card.line_set_at !== undefined ||
+    card.last_turn_failed !== undefined ||
+    card.last_turn_error !== undefined;
+  if (!cardHasActivity) return partner;
+  if (requestedOrder > rosterOrder) {
+    return {
+      line: card.line !== undefined ? card.line : partner.line,
+      line_set_at: card.line_set_at !== undefined ? card.line_set_at : partner.line_set_at,
+      last_turn_failed: card.last_turn_failed !== undefined ? card.last_turn_failed : partner.last_turn_failed,
+      last_turn_error: card.last_turn_error !== undefined ? card.last_turn_error : partner.last_turn_error,
+    };
+  }
+  return partner;
+}
+
 // ----- Routes (Addresses in CONTRACT.md) -----
 
 export function contactCardPath(handle: string): string {
@@ -317,30 +359,41 @@ export function buildPartnerListRows(
   partners: readonly Bot[],
   t: TFunction,
   now: number,
-  options?: { includeRole?: boolean },
+  options?: {
+    includeRole?: boolean;
+    rosterReadOrder?: number;
+    cardsByHandle?: Readonly<Record<string, TimedBotCard>>;
+  },
 ): PartnerListRowModel[] {
   const mainDefault = t('bots.mainDefaultName');
-  return partners.map((partner) => ({
-    handle: partner.handle,
-    displayName: botDisplayName(partner, mainDefault),
-    avatar: partner.avatar,
-    line: resolvePartnerRowLine(partner, t, now, options),
-    href: contactCardPath(partner.handle),
-  }));
+  const rosterOrder = options?.rosterReadOrder ?? 0;
+  return partners.map((partner) => {
+    const activity = selectNewerActivity(partner, rosterOrder, options?.cardsByHandle?.[partner.handle]);
+    return {
+      handle: partner.handle,
+      displayName: botDisplayName(partner, mainDefault),
+      avatar: partner.avatar,
+      line: resolvePartnerRowLine({ ...partner, ...activity }, t, now, {
+        includeRole: options?.includeRole,
+      }),
+      href: contactCardPath(partner.handle),
+    };
+  });
 }
 
 /**
  * Sentence under the Contacts title:
- * - Reader cannot read waits, or count has not been read yet: no line (`undefined`).
- * - At least one failing timer (`problem > 0`): "N 个定时出了问题".
- * - Count read with no failing timers (`problem === 0`): "没有新的事。".
+ * - Reader cannot read waits, count has not been read yet, or last re-read failed (`stale`): no line (`undefined`).
+ * - At least one failing timer (`problem > 0`): "N 个定时出了问题。" / "N timers have a problem.".
+ * - Count read with no failing timers (`problem === 0`): "没有新的事。" / "Nothing new.".
  */
 export function resolveContactsHeaderState(
   counts: HarnessWaitsCounts | null | undefined,
   canReadWaits: boolean,
   t: TFunction,
+  options?: { stale?: boolean },
 ): string | undefined {
-  if (!canReadWaits) return undefined;
+  if (!canReadWaits || options?.stale) return undefined;
   const problem = counts?.problem;
   if (typeof problem !== 'number' || !Number.isFinite(problem)) return undefined;
   if (problem > 0) {
@@ -396,6 +449,9 @@ function resolveTurnErrorMessage(
 export interface PartnerCardModelInput {
   partner: Bot;
   card?: BotCard | null;
+  /** Optional timestamped card entry paired with `rosterReadOrder` so newer activity wins. */
+  cardEntry?: TimedBotCard | null;
+  rosterReadOrder?: number;
   canEditSettings: boolean;
   /** Whether the reader sees the partner's role line (owner roster only; omitted for viewers). */
   canReadRole?: boolean;
@@ -407,7 +463,9 @@ export interface PartnerCardModelInput {
 
 export function resolvePartnerCardModel({
   partner,
-  card,
+  card: rawCard,
+  cardEntry,
+  rosterReadOrder = 0,
   canEditSettings,
   canReadRole = true,
   canReadWaits,
@@ -415,29 +473,28 @@ export function resolvePartnerCardModel({
   t,
   now,
 }: PartnerCardModelInput): PartnerCardModel {
+  const card = cardEntry?.card ?? rawCard ?? null;
+  const effectiveEntry: TimedBotCard | null =
+    cardEntry ?? (card ? { card, requestedOrder: rosterReadOrder + 1 } : null);
+  const activity = selectNewerActivity(partner, rosterReadOrder, effectiveEntry);
+
   const mainDefault = t('bots.mainDefaultName');
   const displayName = botDisplayName(partner, mainDefault);
   const role = resolveVisiblePartnerRole(partner, canReadRole, t);
 
-  const failed =
-    (card?.last_turn_failed !== undefined ? card.last_turn_failed : partner.last_turn_failed) === true;
+  const failed = activity.last_turn_failed === true;
+  const failedTurn: PartnerCardFailedTurn | null = failed
+    ? {
+        message: resolveTurnErrorMessage(activity.last_turn_error, t),
+        when: formatRelativeTimestamp(activity.last_turn_error?.at, t, now),
+      }
+    : null;
 
-  let failedTurn: PartnerCardFailedTurn | null = null;
-  if (failed) {
-    const err = card?.last_turn_error !== undefined ? card.last_turn_error : partner.last_turn_error;
-    failedTurn = {
-      message: resolveTurnErrorMessage(err, t),
-      when: formatRelativeTimestamp(err?.at, t, now),
-    };
-  }
-
-  const rawLine = card?.line !== undefined ? card.line : partner.line;
-  const rawLineSetAt = card?.line_set_at !== undefined ? card.line_set_at : partner.line_set_at;
-  const doingText = typeof rawLine === 'string' ? normalizeMultilinePlainText(rawLine) : '';
+  const doingText = typeof activity.line === 'string' ? normalizeMultilinePlainText(activity.line) : '';
   const doing: PartnerCardOwnLine | null = doingText
     ? {
         text: doingText,
-        when: formatRelativeTimestamp(rawLineSetAt, t, now),
+        when: formatRelativeTimestamp(activity.line_set_at, t, now),
       }
     : null;
 
