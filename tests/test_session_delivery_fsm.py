@@ -10359,6 +10359,27 @@ async def test_restart_settles_archived_opencode_start_only_without_poll(manager
     assert [text for _, text in starts] == ['old']
 
 
+_DURABLE_RECOVERY_BACKENDS = {"vibey", "claude", "codex", "antigravity"}
+
+
+@pytest.mark.parametrize("backend", sorted(_DURABLE_RECOVERY_BACKENDS))
+async def test_archive_orphan_scan_leaves_durable_recovery_owners_alone(managers, backend):
+    from core.controller import Controller
+    from core.session_turns import _NON_RESTORABLE_RUNTIME_BACKENDS
+
+    assert _NON_RESTORABLE_RUNTIME_BACKENDS == _DURABLE_RECOVERY_BACKENDS
+    first, restarted, engine, _, _ = managers
+    turn_id, _ = await _activate(first)
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(backend=backend))
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    await controller._settle_archived_orphans()
+    with engine.connect() as conn:
+        assert delivery_store.get_turn(conn, turn_id)['state'] == 'active'
+
+
 async def test_terminal_turn_with_uncertain_steer_still_blocks_restore(managers):
     manager, _, engine, _, _ = managers
     turn, _ = await _activate(manager)

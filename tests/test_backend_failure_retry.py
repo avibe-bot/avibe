@@ -852,7 +852,7 @@ def test_restart_notice_names_the_watch_running_the_command_and_offers_no_retry(
     dispatch.assert_not_awaited()
 
 
-@pytest.mark.parametrize("then", ["handed_over", "stopped"])
+@pytest.mark.parametrize("then", ["handed_over", "stopped", "archived"])
 def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolated_state, tmp_path, then):
     """MESSAGE-DELIVERY-322: with no Watch to take the command yet, the Turn stays open (T2 before
     T4): no notice without the Watch, nothing failed under a running command; the retry hands it
@@ -875,12 +875,24 @@ def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolate
     jobs.hand_over = locked_once
     cut = _accepted_turn(tmp_path, backend="vibey", jobs=jobs)
     _hold_restart_recovery_retry(cut.manager)
-    _then(_previous_process("running"), _switch_off_vibey)(cut.engine, cut.session_id, cut.turn_id)
+    _then(_previous_process("running"), _archive if then == "archived" else _switch_off_vibey)(
+        cut.engine, cut.session_id, cut.turn_id,
+    )
     cut.manager._active_identity = lambda *_args: None
 
     async def startup():
+        from core.controller import Controller
+        from storage import workbench_sessions_service as sessions
+
         assert await cut.manager.controller.vibey_recovery.start() == []
         await cut.manager.recover_durable_delivery_state(cut.session_id, service_restart=True)
+        if then == "archived":
+            # The retry owns this Turn even without an in-flight adapter or poll.
+            await Controller._settle_archived_orphans(cut.manager.controller)
+            with cut.engine.begin() as conn:
+                with pytest.raises(sessions.RestoreError, match="archive_unfinished"):
+                    sessions.restore_session(conn, cut.session_id)
+            jobs.states["job_1"] = JobStatus("exited", exit_code=0)
         with cut.engine.connect() as conn:
             assert message_deliveries.get_turn(conn, cut.turn_id)["state"] == "active"
         assert _notices(cut.engine, cut.session_id) == []
@@ -893,9 +905,15 @@ def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolate
                 )
         retry = _wake_restart_recovery_retry(cut.manager, cut.session_id)
         await hang_guard.within(retry, "restart recovery retry to settle the Turn")
+        if then == "archived":
+            with cut.engine.begin() as conn:
+                assert sessions.restore_session(conn, cut.session_id)["status"] == "active"
 
     asyncio.run(startup())
 
+    if then == "archived":
+        assert jobs.killed == [] and jobs.watches == {}
+        return
     if then == "stopped":
         # Ended as the Stop would end it, never left running as a Watch, and no notice owed.
         assert jobs.killed == ["job_1"] and jobs.watches == {}

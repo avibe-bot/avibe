@@ -1748,6 +1748,7 @@ class Controller:
         OpenCode prompt) or a live adapter still owns its own settlement.
         """
         from sqlalchemy import or_, select
+        from core.session_turns import _NON_RESTORABLE_RUNTIME_BACKENDS
         from storage import message_deliveries, project_access_service
         from storage.models import agent_sessions, runtime_records, session_turns
 
@@ -1763,6 +1764,8 @@ class Controller:
                     .join(agent_sessions, agent_sessions.c.id == session_turns.c.session_id)
                     .where(
                         message_deliveries.live_turn_predicate(),
+                        # Durable recovery may deliberately keep a Turn open for a running command.
+                        session_turns.c.backend.not_in(_NON_RESTORABLE_RUNTIME_BACKENDS),
                         agent_sessions.c.status == "archived", agent_sessions.c.visibility == "foreground",
                         or_(agent_sessions.c.scope_id.is_(None),
                             agent_sessions.c.scope_id.startswith(project_access_service.PROJECT_SCOPE_PREFIX)),

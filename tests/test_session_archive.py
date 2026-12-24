@@ -202,6 +202,7 @@ def test_archive_reclaims_bound_resources(tmp_path: Path) -> None:
         )
         conn.execute(vault_requests.update().where(vault_requests.c.id == req['id']).values(callback_status='pending'))
         assert cache.has(grant["id"], "ARCHIVE_KEY")
+        assert vs.resolve_secret_access(conn, "ARCHIVE_KEY", session_id=sid)["grant"]["id"] == grant["id"]
         assert reserved["grant"]["status"] == "reserved"
         assert cache.has(reserved_grant["id"], "ARCHIVE_RESERVED_KEY")
 
@@ -267,6 +268,19 @@ def test_archive_reclaims_bound_resources(tmp_path: Path) -> None:
         assert request_statuses[other_req["id"]] == "pending"
         for ended in (req, pending_uncovered_req, provision_req, sign_req):
             assert conn.scalar(select(vault_requests.c.callback_status).where(vault_requests.c.id == ended['id'])) == 'skipped'
+        expired = vs.get_request(conn, pending_uncovered_req["id"])
+        assert expired["status"] == "expired" and expired["decided_at"]
+        card = expired["card"]
+        assert card["request_id"] == pending_uncovered_req["id"] and card["session_id"] == sid
+        assert card["card_type"] == "approval" and card["command"] == "python other.py"
+        assert "status" not in card and "secret_unlock_material" not in card
+        assert all("unlock_material" not in option for option in card["grant_options"])
+
+    with engine.begin() as conn:
+        assert vs.resolve_secret_access(conn, "ARCHIVE_KEY", session_id=sid, grant_id=grant["id"])["status"] == "grant_unavailable"
+        again = vs.resolve_secret_access(conn, "ARCHIVE_KEY", requester={"session_id": sid})
+        assert again["status"] == "approval_required" and again["request"]["status"] == "pending"
+        assert again["request"]["id"] not in request_statuses
 
 
 def test_hfr_287_new_session_teardown_publishes_run_updates_after_commit(
