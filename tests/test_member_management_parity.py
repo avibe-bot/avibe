@@ -202,6 +202,12 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/mail/mailboxes"),
+    ("GET", "/api/mail/mailboxes/suggest"),
+    ("POST", "/api/mail/mailboxes/open"),
+    ("POST", "/api/mail/mailboxes/add"),
+    ("POST", "/api/mail/mailboxes/change"),
+    ("POST", "/api/mail/mailboxes/close"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -511,12 +517,14 @@ def test_complete_registered_api_management_inventory():
     # + 1 Member chat restore.
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
+    # + 6 direct Owner mailbox methods.
     # + 1 Viewer archived chat list.
-    assert len(endpoints) == 507
+    assert len(endpoints) == 514
     assert ("GET", "/api/archived-chats") in endpoints
     assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
     assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
     assert http_authorization_policy("POST", "/api/sessions/ses_test/restore").minimum_role == "member"
+    assert ("GET", "/api/bots/{handle}/card") in endpoints
     for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
                          ("POST", "/api/harness/tasks/{task_id}/run"),
                          ("GET", "/api/models/balance"), ("POST", "/api/models/balance/refresh")):
@@ -670,6 +678,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.update({
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
+        "GET /api/bots/example/card": "viewer",
         "GET /api/antigravity/models": "editor",
         # Viewer reaches these handlers, not the operation: link checks the caller's
         # current installation SID, subject and binding; approval also checks the

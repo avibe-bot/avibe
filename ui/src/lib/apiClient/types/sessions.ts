@@ -247,6 +247,8 @@ export type WorkbenchEventHandlers = {
     secret_name?: string;
   }) => void;
   onDeviceRequestsUpdated?: (data: Record<string, unknown>) => void;
+  /** Partner mailboxes changed on this device or another: refetch `GET /api/mail/mailboxes`. */
+  onMailboxesUpdated?: () => void;
   onRemoteAccessQuality?: (data: TunnelQualitySnapshot) => void;
   onAny?: (event: WorkbenchEventEnvelope) => void;
   onError?: (err: Event) => void;

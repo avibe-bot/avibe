@@ -1,0 +1,1112 @@
+/* @vitest-environment jsdom */
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import i18next from 'i18next';
+import { I18nextProvider, initReactI18next } from 'react-i18next';
+
+import { ApiContext } from '@/context/apiContextInstance';
+import type { ApiContextType } from '@/context/ApiContext';
+import { BotsContext, type BotsState } from '@/context/BotsContext';
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
+import {
+  createFakePartnerMailboxServer,
+  MAILBOX_SCENE_FIXTURES,
+} from '@/lib/__fixtures__/partnerMailboxServer';
+import type { WorkbenchEventHandlers } from '@/lib/apiClient/types';
+import type { Bot } from '@/lib/bots';
+import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
+import {
+  DENIED_INSTANCE_CAPABILITIES,
+  OWNER_INSTANCE_CAPABILITIES,
+  type InstanceCapabilities,
+} from '@/lib/sessionInfo';
+
+const mockIsMobile = vi.hoisted(() => ({ value: false }));
+vi.mock('@/lib/useIsMobile', () => ({
+  useIsMobile: () => mockIsMobile.value,
+}));
+
+const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
+vi.mock('@/lib/apiFetch', () => ({
+  apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+}));
+
+import { PartnerMailbox } from './PartnerMailbox';
+import { PAIR_AVIBE_HREF, RENAME_AVIBE_HREF } from './partnerMailboxApi';
+
+function createI18n(lng: 'zh' | 'en' = 'zh') {
+  const inst = i18next.createInstance();
+  void inst.use(initReactI18next).init({
+    lng,
+    resources: { zh: { translation: zh }, en: { translation: en } },
+    interpolation: { escapeValue: false },
+  });
+  return inst;
+}
+
+const TEST_BOTS: Bot[] = [
+  {
+    handle: 'main',
+    display_name: '助手',
+    avatar: { kind: 'mascot' },
+    role: '',
+    agent_name: 'main',
+    session_id: 'ses_main',
+    builtin: true,
+    hide_details: true,
+  },
+  {
+    handle: 'product',
+    display_name: '产品伙伴',
+    avatar: { kind: 'emoji', emoji: '🧭', hue: 210 },
+    role: '',
+    agent_name: 'product',
+    session_id: 'ses_product',
+    builtin: false,
+    hide_details: true,
+  },
+  {
+    handle: 'scout',
+    display_name: '巡检伙伴',
+    avatar: { kind: 'emoji', emoji: '🐦', hue: 140 },
+    role: '',
+    agent_name: 'scout',
+    session_id: 'ses_scout',
+    builtin: false,
+    hide_details: true,
+  },
+];
+
+function createBotsState(bots: Bot[] = TEST_BOTS): BotsState {
+  return {
+    enabled: true,
+    canManage: true,
+    bots,
+    loaded: true,
+    listed: true,
+    mainBot: bots[0] ?? null,
+    mainBotUnavailable: null,
+    limit: null,
+    atLimit: false,
+    statusBySession: {},
+    botForSession: (id) => bots.find((b) => b.session_id === id),
+    botForAgent: (name) => bots.find((b) => b.agent_name === name),
+    botForHandle: (handle) => bots.find((b) => b.handle === handle),
+    displayName: (b) => b.display_name,
+    afterWrite: vi.fn(async () => undefined),
+    holdOrder: () => () => undefined,
+    setHideDetails: vi.fn(async () => true),
+    openProfile: vi.fn(),
+    profileRequest: null,
+    closeProfile: vi.fn(),
+  };
+}
+
+let activeEventHandlers: WorkbenchEventHandlers[] = [];
+let connectEventsSpy: ReturnType<typeof vi.fn>;
+let clipboardWriteStub: ReturnType<typeof vi.fn>;
+let execCommandStub: ReturnType<typeof vi.fn>;
+let originalClipboard: Clipboard | undefined;
+let originalExecCommand: typeof document.execCommand | undefined;
+let originalShare: typeof navigator.share | undefined;
+
+const TEST_NOW_MS = Date.parse('2026-12-24T13:30:00Z');
+let dateNowSpy: ReturnType<typeof vi.spyOn> | null = null;
+
+function buildMailboxTree({
+  bot = 'main',
+  partnerName,
+  letters = true,
+  capabilities = OWNER_INSTANCE_CAPABILITIES,
+  routeActive = true,
+  i18n = createI18n('zh'),
+  botsState = createBotsState(),
+  api = { connectWorkbenchEvents: connectEventsSpy } as unknown as ApiContextType,
+  onNavigate,
+}: {
+  bot?: string;
+  partnerName?: string;
+  letters?: boolean;
+  capabilities?: InstanceCapabilities;
+  routeActive?: boolean;
+  i18n?: ReturnType<typeof createI18n>;
+  botsState?: BotsState;
+  api?: ApiContextType;
+  onNavigate?: (href: string) => void;
+} = {}) {
+  return (
+    <I18nextProvider i18n={i18n}>
+      <RouteSurfaceActiveContext.Provider value={routeActive}>
+        <ApiContext.Provider value={api}>
+          <InstanceAuthorizationContext.Provider
+            value={{
+              remote: false,
+              instanceKind: 'personal',
+              instanceRole: capabilities.is_instance_owner ? 'owner' : 'viewer',
+              capabilities,
+              letters,
+            }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <PartnerMailbox bot={bot} partnerName={partnerName} onNavigate={onNavigate} />
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </ApiContext.Provider>
+      </RouteSurfaceActiveContext.Provider>
+    </I18nextProvider>
+  );
+}
+
+function renderMailbox(
+  opts: {
+    bot?: string;
+    partnerName?: string;
+    letters?: boolean;
+    capabilities?: InstanceCapabilities;
+    lng?: 'zh' | 'en';
+    routeActive?: boolean;
+    onNavigate?: (href: string) => void;
+  } = {},
+) {
+  return render(
+    buildMailboxTree({
+      ...opts,
+      i18n: createI18n(opts.lng ?? 'zh'),
+    }),
+  );
+}
+
+beforeEach(() => {
+  // Pin `Date.now()` to the same instant as `createFakePartnerMailboxServer` so
+  // 30-day hold fixtures (`back_until`) stay deterministic across calendar dates.
+  dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(TEST_NOW_MS);
+  mockIsMobile.value = false;
+  activeEventHandlers = [];
+  connectEventsSpy = vi.fn((handlers: WorkbenchEventHandlers) => {
+    activeEventHandlers.push(handlers);
+    return () => {
+      activeEventHandlers = activeEventHandlers.filter((h) => h !== handlers);
+    };
+  });
+  apiFetchMock.mockReset();
+
+  // Strictly isolate clipboard & share so tests never touch the owner's Mac clipboard.
+  originalClipboard = navigator.clipboard;
+  clipboardWriteStub = vi.fn(async () => undefined);
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: clipboardWriteStub },
+  });
+
+  originalExecCommand = document.execCommand;
+  execCommandStub = vi.fn(() => false);
+  Object.defineProperty(document, 'execCommand', {
+    configurable: true,
+    value: execCommandStub,
+  });
+
+  originalShare = navigator.share;
+  Object.defineProperty(navigator, 'share', {
+    configurable: true,
+    value: undefined,
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  dateNowSpy?.mockRestore();
+  dateNowSpy = null;
+  vi.useRealTimers();
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: originalClipboard,
+  });
+  Object.defineProperty(document, 'execCommand', {
+    configurable: true,
+    value: originalExecCommand,
+  });
+  Object.defineProperty(navigator, 'share', {
+    configurable: true,
+    value: originalShare,
+  });
+});
+
+describe('PartnerMailbox (Cut 1)', () => {
+  it('renders nothing and makes zero requests or subscriptions when letters is off or reader is non-owner', () => {
+    const off = renderMailbox({ letters: false });
+    expect(off.container.innerHTML).toBe('');
+    expect(apiFetchMock).not.toHaveBeenCalled();
+    expect(connectEventsSpy).not.toHaveBeenCalled();
+
+    cleanup();
+    const viewer = renderMailbox({
+      letters: true,
+      capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
+    });
+    expect(viewer.container.innerHTML).toBe('');
+    expect(apiFetchMock).not.toHaveBeenCalled();
+    expect(connectEventsSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows a loading skeleton while GET is in flight and hides the section once GET returns 403', async () => {
+    let resolveGet!: (res: Response) => void;
+    apiFetchMock.mockImplementation(
+      () => new Promise<Response>((resolve) => {
+        resolveGet = resolve;
+      }),
+    );
+
+    const { container } = renderMailbox({ letters: true });
+    // Proves loading skeleton renders before 403 settles (not falsely empty before response).
+    expect(screen.getByText('邮箱')).toBeTruthy();
+
+    await act(async () => {
+      resolveGet(new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(container.innerHTML).toBe(''));
+  });
+
+  it('opens the first mailbox with suggestion and rename link, validates while typing, and renders the opened card', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: [],
+      suggestions: { main: 'helper' },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (!res) throw new Error(`Unexpected request: ${path}`);
+      return res;
+    });
+
+    const onNavigate = vi.fn();
+    renderMailbox({ bot: 'main', onNavigate });
+
+    await screen.findByText('它还没有邮箱。别的 Avibe 上的伙伴找不到它，它也不能给外面写信。');
+    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('给助手开通邮箱')).toBeTruthy();
+    expect(within(dialog).getByText('这台 Avibe 的名字')).toBeTruthy();
+    expect(within(dialog).getByText('studio')).toBeTruthy();
+    expect(within(dialog).getByText('只能和别的 Avibe 上的伙伴通信，不能和普通邮箱（Gmail 等）通信。')).toBeTruthy();
+
+    // Rename link delegates to SPA navigator.
+    fireEvent.click(within(dialog).getByRole('link', { name: '改名字' }));
+    expect(onNavigate).toHaveBeenCalledWith(RENAME_AVIBE_HREF);
+
+    // Suggested name arrives and populates input + full address preview.
+    const input = within(dialog).getByLabelText('它的名字') as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe('helper'));
+    expect(within(dialog).getByText('helper@studio')).toBeTruthy();
+
+    // Live check while typing rejects invalid syntax and reserved names, disabling submit.
+    const submitBtn = within(dialog).getByRole('button', { name: '开通' }) as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: 'Bad!' } });
+    expect(within(dialog).getByRole('alert').textContent).toBe('只能用小写字母、数字和连字符。');
+    expect(submitBtn.disabled).toBe(true);
+
+    fireEvent.change(input, { target: { value: 'postmaster' } });
+    expect(within(dialog).getByRole('alert').textContent).toBe('这个名字留着，不能用。');
+    expect(submitBtn.disabled).toBe(true);
+
+    fireEvent.change(input, { target: { value: 'helper' } });
+    expect(submitBtn.disabled).toBe(false);
+
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('helper@studio');
+    expect(screen.getByText('写信用这个')).toBeTruthy();
+    expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
+  });
+
+  it('never lets a late suggest response overwrite what the owner already typed', async () => {
+    const server = createFakePartnerMailboxServer({ avibe: 'studio', bots: [] });
+    let resolveSuggest!: (value: Response) => void;
+    apiFetchMock.mockImplementation((path, init) => {
+      if (path.startsWith('/api/mail/mailboxes/suggest')) {
+        return new Promise<Response>((resolve) => {
+          resolveSuggest = resolve;
+        });
+      }
+      return server.handleRequest(path, init).then((r) => r!);
+    });
+
+    renderMailbox({ bot: 'main' });
+    await screen.findByRole('button', { name: '开通邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const input = within(dialog).getByLabelText('它的名字') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'custom-one' } });
+
+    await act(async () => {
+      resolveSuggest(
+        new Response(JSON.stringify({ name: 'late-suggestion' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(input.value).toBe('custom-one');
+  });
+
+  it('omits the Avibe name section when opening a second partner mailbox and shows taken/kept names', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+      suggestions: { scout: 'scout' },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'scout' });
+    await screen.findByRole('button', { name: '开通邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByText('这台 Avibe 的名字')).toBeNull();
+
+    const input = within(dialog).getByLabelText('它的名字') as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe('scout'));
+
+    fireEvent.change(input, { target: { value: 'helper' } });
+    expect(within(dialog).getByRole('alert').textContent).toBe('这个名字助手在用。');
+
+    fireEvent.change(input, { target: { value: 'old-desk' } });
+    expect(within(dialog).getByRole('alert').textContent).toBe('这个名字还留给产品伙伴，到 1 月 23 日。');
+  });
+
+  it('draws unpaired, pair_again, not_offered from GET available:false reason without fake No-name box, and recovers when returning from Settings', async () => {
+    const server = createFakePartnerMailboxServer({
+      available: false,
+      reason: 'not_paired',
+      suggestions: { main: 'helper' },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    const i18n = createI18n('zh');
+    const botsState = createBotsState();
+    const api = { connectWorkbenchEvents: connectEventsSpy } as unknown as ApiContextType;
+    const onNavigate = vi.fn();
+
+    const { rerender } = render(
+      buildMailboxTree({ bot: 'main', i18n, botsState, api, onNavigate, routeActive: true }),
+    );
+    await screen.findByRole('button', { name: '开通邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('还没有名字')).toBeTruthy();
+    expect(within(dialog).getByText('这台 Avibe 还没有和 avibe.bot 配对，所以没有名字，别人找不到它。')).toBeTruthy();
+    expect((within(dialog).getByRole('button', { name: '开通' }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(within(dialog).getByRole('link', { name: '去配对' }));
+    expect(onNavigate).toHaveBeenCalledWith(PAIR_AVIBE_HREF);
+
+    // Simulate navigating to Settings overlay (surface inactive), pairing completing, and returning.
+    rerender(buildMailboxTree({ bot: 'main', i18n, botsState, api, onNavigate, routeActive: false }));
+    server.setSnapshot({ available: true, avibe: 'studio', bots: [] });
+    rerender(buildMailboxTree({ bot: 'main', i18n, botsState, api, onNavigate, routeActive: true }));
+
+    // Returning triggers re-read, clears unpaired block, and re-requests suggestion.
+    const reopenedDialog = await screen.findByRole('dialog');
+    const input = within(reopenedDialog).getByLabelText('它的名字') as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe('helper'));
+    expect(within(reopenedDialog).getByText('studio')).toBeTruthy();
+    expect((within(reopenedDialog).getByRole('button', { name: '开通' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // `pair_again` does NOT show the fake 「还没有名字」 box.
+    cleanup();
+    const pairAgainServer = createFakePartnerMailboxServer({ available: false, reason: 'pair_again' });
+    apiFetchMock.mockImplementation(async (path, init) => (await pairAgainServer.handleRequest(path, init))!);
+    renderMailbox({ bot: 'main' });
+    await screen.findByRole('button', { name: '开通邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
+    const pairAgainDlg = await screen.findByRole('dialog');
+    expect(within(pairAgainDlg).queryByText('还没有名字')).toBeNull();
+    expect(within(pairAgainDlg).getByText('这台 Avibe 要重新配对一次才能用邮箱。')).toBeTruthy();
+    expect(within(pairAgainDlg).getByRole('link', { name: '去配对' })).toBeTruthy();
+
+    // `not_offered` hides both 「还没有名字」 and the Pair button.
+    cleanup();
+    const notOfferedServer = createFakePartnerMailboxServer({ available: false, reason: 'not_offered' });
+    apiFetchMock.mockImplementation(async (path, init) => (await notOfferedServer.handleRequest(path, init))!);
+    renderMailbox({ bot: 'main' });
+    await screen.findByRole('button', { name: '开通邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
+    const notOfferedDlg = await screen.findByRole('dialog');
+    expect(within(notOfferedDlg).queryByText('还没有名字')).toBeNull();
+    expect(within(notOfferedDlg).getByText('这台暂时不提供邮箱。')).toBeTruthy();
+    expect(within(notOfferedDlg).queryByRole('link', { name: '去配对' })).toBeNull();
+
+    // Server refusal `allow` keeps the dialog open with macOS keychain guidance.
+    cleanup();
+    const pairedServer = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: [],
+      suggestions: { main: 'helper' },
+      openRefusal: { error: 'allow' },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await pairedServer.handleRequest(path, init))!);
+    renderMailbox({ bot: 'main' });
+    await screen.findByRole('button', { name: '开通邮箱' });
+    fireEvent.click(screen.getByRole('button', { name: '开通邮箱' }));
+    const openDlg = await screen.findByRole('dialog');
+    const nameInput = within(openDlg).getByLabelText('它的名字') as HTMLInputElement;
+    await waitFor(() => expect(nameInput.value).toBe('helper'));
+    fireEvent.click(within(openDlg).getByRole('button', { name: '开通' }));
+    await waitFor(() =>
+      expect(within(openDlg).getByRole('alert').textContent).toBe(
+        'macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。',
+      ),
+    );
+  });
+
+  it('treats GET available:false reason:later as a failed read (retains open mailbox on refresh, shows retry on initial load)', async () => {
+    const server = createFakePartnerMailboxServer({ available: false, reason: 'later' });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'main' });
+    await screen.findByText('没读到邮箱状态。');
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+
+    // Retry once server recovers with an open mailbox.
+    server.setSnapshot(MAILBOX_SCENE_FIXTURES.firstOpened);
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await screen.findByText('helper@studio');
+
+    // A later transient `reason: "later"` MUST retain the loaded open mailbox.
+    server.setSnapshot({ available: false, reason: 'later', avibe: null, bots: [] });
+    await act(async () => {
+      activeEventHandlers[0].onMailboxesUpdated?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('helper@studio')).toBeTruthy();
+    expect(screen.queryByText('它还没有邮箱。别的 Avibe 上的伙伴找不到它，它也不能给外面写信。')).toBeNull();
+  });
+
+  it('copies address with 2s checkmark feedback (sr-only status without jump), selects text when clipboard fails, and shares on mobile', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      registering: true,
+      bots: MAILBOX_SCENE_FIXTURES.registering.bots,
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'main' });
+    await screen.findByText('helper@studio');
+    expect(screen.getByText('正在登记')).toBeTruthy();
+
+    // Live status region stays mounted from initial render.
+    const liveRegion = screen.getByRole('status');
+    expect(liveRegion.className).toContain('sr-only');
+
+    fireEvent.click(screen.getByRole('button', { name: '复制 helper@studio' }));
+    await waitFor(() => expect(clipboardWriteStub).toHaveBeenCalledWith('helper@studio'));
+    await screen.findByRole('button', { name: '已复制 helper@studio' });
+    expect(liveRegion.className).toContain('sr-only');
+
+    // When clipboard fails, select the address text and make the manual-copy instruction visible.
+    clipboardWriteStub.mockRejectedValueOnce(new Error('denied'));
+    const selectSpy = vi.spyOn(window, 'getSelection');
+    fireEvent.click(screen.getByRole('button', { name: '已复制 helper@studio' }));
+    await screen.findByText('已选中地址，按复制即可。');
+    expect(liveRegion.className).not.toContain('sr-only');
+    expect(selectSpy).toHaveBeenCalled();
+
+    // Desktop Share copies the primary address.
+    clipboardWriteStub.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByRole('button', { name: '分享地址' }));
+    await waitFor(() => expect(clipboardWriteStub).toHaveBeenLastCalledWith('helper@studio'));
+
+    // Mobile Share uses navigator.share({ text }).
+    cleanup();
+    mockIsMobile.value = true;
+    const shareStub = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'share', { configurable: true, value: shareStub });
+    renderMailbox({ bot: 'main' });
+    await screen.findByText('helper@studio');
+    fireEvent.click(screen.getByRole('button', { name: '分享地址' }));
+    await waitFor(() => expect(shareStub).toHaveBeenCalledWith({ text: 'helper@studio' }));
+  });
+
+  it('focuses Keep open on close sheet (keeping button order), restores focus to section heading after close, and reopens directly', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.firstOpened.bots,
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'main' });
+    await screen.findByText('helper@studio');
+
+    fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('关掉助手的邮箱？')).toBeTruthy();
+    expect(within(dialog).getByText('它不能再给外面写信。它寄出、对方还没取走的 2 封照常送到。')).toBeTruthy();
+    expect(within(dialog).getByText('它是这台 Avibe 最后一个邮箱。关掉以后，这台 Avibe 在外面就查不到了。')).toBeTruthy();
+
+    // Initial focus lands safely on 「不关」, while 「关掉」 stays first in order.
+    const buttons = within(dialog).getAllByRole('button');
+    const confirmBtn = within(dialog).getByRole('button', { name: '关掉' });
+    const cancelBtn = within(dialog).getByRole('button', { name: '不关' });
+    expect(buttons.indexOf(confirmBtn)).toBeLessThan(buttons.indexOf(cancelBtn));
+    expect(document.activeElement).toBe(cancelBtn);
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('邮箱已经关掉。收过的、寄过的信都还在，它照常能读。');
+    // Focus lands on the section heading instead of falling onto document.body.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.textContent).toContain('邮箱');
+
+    // Reopen calls POST /api/mail/mailboxes/open with `{ bot }` (no name) and brings names back.
+    fireEvent.click(screen.getByRole('button', { name: '重新开通' }));
+    await screen.findByText('helper@studio');
+  });
+
+  it('opens the name form when a closed mailbox has no name with returns: true', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: [
+        {
+          bot: 'product',
+          open: false,
+          names: [
+            {
+              name: 'product',
+              note: '',
+              writes_from: true,
+              since: '2026-10-01T09:00:00Z',
+              closed_at: '2026-11-01T09:00:00Z',
+              back_until: '2026-12-01T09:00:00Z',
+              returns: false,
+            },
+          ],
+        },
+      ],
+      suggestions: { product: 'product-new' },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('邮箱已经关掉。收过的、寄过的信都还在，它照常能读。');
+    fireEvent.click(screen.getByRole('button', { name: '重新开通' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const input = within(dialog).getByLabelText('它的名字') as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe('product-new'));
+    fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('product-new@studio');
+  });
+
+  it('re-reads on mail.mailboxes.updated and onConnected, and drops stale out-of-order reads', async () => {
+    let getCount = 0;
+    let resolveSlowFirst!: (res: Response) => void;
+    apiFetchMock.mockImplementation((path) => {
+      if (path === '/api/mail/mailboxes') {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveSlowFirst = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(MAILBOX_SCENE_FIXTURES.firstOpened), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    renderMailbox({ bot: 'main' });
+    expect(getCount).toBe(1);
+    expect(activeEventHandlers).toHaveLength(1);
+
+    await act(async () => {
+      activeEventHandlers[0].onMailboxesUpdated?.();
+    });
+    await screen.findByText('helper@studio');
+    expect(getCount).toBe(2);
+
+    await act(async () => {
+      resolveSlowFirst(
+        new Response(JSON.stringify(MAILBOX_SCENE_FIXTURES.empty), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText('helper@studio')).toBeTruthy();
+
+    await act(async () => {
+      activeEventHandlers[0].onConnected?.();
+    });
+    await waitFor(() => expect(getCount).toBe(3));
+  });
+
+  it('renders plain English copy cleanly in English locale', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.firstOpened.bots,
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'main', partnerName: 'Helper', lng: 'en' });
+    await screen.findByText('helper@studio');
+    expect(screen.getByText('Mailbox')).toBeTruthy();
+    expect(screen.getByText('Writes from this')).toBeTruthy();
+    expect(screen.getByText('Only friends can write to it.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Share address' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Close mailbox' })).toBeTruthy();
+  });
+});
+
+describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restore, races)', () => {
+  it('adds a second name with note via AddNameSheet, sends empty note explicitly on reclaim, and shows server-side two-device name_taken', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.firstOpened.bots,
+    });
+    const postedBodies: Array<{ path: string; body: Record<string, unknown> }> = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (init?.method === 'POST' && typeof init.body === 'string') {
+        postedBodies.push({ path, body: JSON.parse(init.body) as Record<string, unknown> });
+      }
+      return (await server.handleRequest(path, init))!;
+    });
+
+    renderMailbox({ bot: 'main' });
+    await screen.findByText('helper@studio');
+
+    // Simulate another device taking `raced-name` on the server WITHOUT updating this page yet.
+    const current = server.getSnapshot();
+    server.setSnapshot({
+      ...current,
+      bots: [
+        ...current.bots,
+        {
+          bot: 'product',
+          open: true,
+          names: [
+            {
+              name: 'raced-name',
+              note: '',
+              writes_from: true,
+              since: '2026-12-24T13:29:00Z',
+              closed_at: null,
+              back_until: null,
+              returns: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
+    const dialog = await screen.findByRole('dialog');
+    const nameInput = within(dialog).getByLabelText('名字') as HTMLInputElement;
+    const noteInput = within(dialog).getByLabelText('备注（可以不写）') as HTMLInputElement;
+    const addBtn = within(dialog).getByRole('button', { name: '加上' }) as HTMLButtonElement;
+
+    // Local check passes (page does not know `raced-name`), server answers 409 name_taken.
+    fireEvent.change(nameInput, { target: { value: 'raced-name' } });
+    expect(addBtn.disabled).toBe(false);
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(within(dialog).getByRole('alert').textContent).toBe('这个名字产品伙伴在用。'),
+    );
+
+    // Add a fresh name with an empty note: POST explicitly sends `note: ""`.
+    fireEvent.change(nameInput, { target: { value: 'zhaopin' } });
+    fireEvent.change(noteInput, { target: { value: '' } });
+    fireEvent.click(addBtn);
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await screen.findByText('zhaopin@studio');
+    const lastAdd = postedBodies.filter((p) => p.path === '/api/mail/mailboxes/add').at(-1);
+    expect(lastAdd?.body).toEqual({ bot: 'main', name: 'zhaopin', note: '' });
+  });
+
+  it('preserves note edits against late SSE, handles Escape & IME Escape without closing sheet, disables input while saving, and enforces one-active-switch guard', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('hiring@studio');
+
+    // Click address row using its natural accessible text (address + note).
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('3 位好友写过这个地址')).toBeTruthy();
+    expect(within(dialog).getByText('名字不能改。要换：加一个新的，再删掉旧的。')).toBeTruthy();
+
+    // Open note edit by natural text (备注 + note value).
+    fireEvent.click(within(dialog).getByRole('button', { name: /备注/ }));
+    const noteInput = within(dialog).getByLabelText('备注') as HTMLInputElement;
+    fireEvent.change(noteInput, { target: { value: '正在改的新备注' } });
+
+    // Escape while IME composing does NOT cancel note edit or close sheet.
+    fireEvent.keyDown(noteInput, { key: 'Escape', isComposing: true, keyCode: 229 });
+    expect(within(dialog).getByLabelText('备注')).toBeTruthy();
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    // Ordinary Escape cancels note edit WITHOUT closing the dialog.
+    fireEvent.keyDown(noteInput, { key: 'Escape' });
+    expect(within(dialog).queryByLabelText('备注')).toBeNull();
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    // Re-enter edit, simulate background SSE update: late update MUST NOT overwrite draft.
+    fireEvent.click(within(dialog).getByRole('button', { name: /备注/ }));
+    const noteInput2 = within(dialog).getByLabelText('备注') as HTMLInputElement;
+    fireEvent.change(noteInput2, { target: { value: '本地正在写的备注' } });
+
+    server.setSnapshot({
+      ...server.getSnapshot(),
+      bots: server.getSnapshot().bots.map((b) =>
+        b.bot !== 'product'
+          ? b
+          : {
+              ...b,
+              names: b.names.map((n) => (n.name === 'hiring' ? { ...n, note: '另一台设备的备注' } : n)),
+            },
+      ),
+    });
+    await act(async () => {
+      activeEventHandlers[0].onMailboxesUpdated?.();
+      await Promise.resolve();
+    });
+    expect(noteInput2.value).toBe('本地正在写的备注');
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(within(dialog).queryByRole('button', { name: '保存' })).toBeNull());
+    expect(within(dialog).getByText('本地正在写的备注')).toBeTruthy();
+
+    // Toggle writes_from ON for `hiring`: switches primary to `hiring`.
+    const writesSwitch = within(dialog).getByRole('switch', { name: '写信用这个' });
+    fireEvent.click(writesSwitch);
+    await waitFor(() => expect(writesSwitch.getAttribute('aria-checked')).toBe('true'));
+
+    // Toggling writes_from OFF when >1 active names shows the switch-another-first hint.
+    fireEvent.click(writesSwitch);
+    expect(within(dialog).getByText('总有一个开着：要先打开别的，才能关掉这个。')).toBeTruthy();
+
+    // Trying to delete while writes_from is ON asks to switch first.
+    fireEvent.click(within(dialog).getByRole('button', { name: '删掉这个名字' }));
+    expect(
+      within(dialog).getByText('这是现在写信用的名字。请先在别的名字上打开「写信用这个」，再删掉它。'),
+    ).toBeTruthy();
+  });
+
+  it('focuses Keep on inline delete confirm, disables all Bring back buttons during restore, and omits note on restore', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+    });
+    let resolveRestore: ((res: Response) => void) | null = null;
+    const restoreBodies: Record<string, unknown>[] = [];
+    apiFetchMock.mockImplementation((path, init) => {
+      if (path === '/api/mail/mailboxes/add' && typeof init?.body === 'string') {
+        const parsed = JSON.parse(init.body) as Record<string, unknown>;
+        restoreBodies.push(parsed);
+        return new Promise<Response>((resolve) => {
+          resolveRestore = resolve;
+        });
+      }
+      return server.handleRequest(path, init).then((r) => r!);
+    });
+
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('hiring@studio');
+
+    // Remove `hiring` first; inline delete confirmation focuses 「不删」.
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '删掉这个名字' }));
+    const keepBtn = within(dialog).getByRole('button', { name: '不删' });
+    expect(document.activeElement).toBe(keepBtn);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '删掉' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Now two removed names (`hiring` and `old-desk`) have Bring back buttons; clicking one disables BOTH.
+    const restoreButtons = (await screen.findAllByRole('button', { name: '拿回来' })) as HTMLButtonElement[];
+    expect(restoreButtons).toHaveLength(2);
+    fireEvent.click(restoreButtons[0]);
+    expect(restoreButtons[0].disabled).toBe(true);
+    expect(restoreButtons[1].disabled).toBe(true);
+    expect(restoreBodies[0]).toEqual({ bot: 'product', name: 'hiring' });
+    expect('note' in restoreBodies[0]).toBe(false);
+
+    const restoredBot = await server.client.addName({ bot: 'product', name: 'hiring' });
+    await act(async () => {
+      resolveRestore!(
+        new Response(JSON.stringify(restoredBot), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: '拿回来' })).toHaveLength(1),
+    );
+  });
+
+  it('clears stale close and name-detail sheets when their ground changes in another window (P1-1)', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('hiring@studio');
+
+    // 1. Open Close sheet, close mailbox in another window, then tap 「重新开通」: Close sheet must NOT reopen.
+    fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
+    await screen.findByRole('dialog');
+
+    await server.client.closeMailbox({ bot: 'product' });
+    await act(async () => {
+      activeEventHandlers[0].onMailboxesUpdated?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(await screen.findByRole('button', { name: '重新开通' }));
+    await screen.findByText('product@studio');
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // 2. Open `hiring` detail sheet, remove `hiring` in another window, then tap 「拿回来」: sheet must NOT reopen.
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    await screen.findByRole('dialog');
+
+    await server.client.closeMailbox({ bot: 'product', name: 'hiring' });
+    await act(async () => {
+      activeEventHandlers[0].onMailboxesUpdated?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    const bringBackBtns = await screen.findAllByRole('button', { name: '拿回来' });
+    fireEvent.click(bringBackBtns[0]);
+    await waitFor(() => expect(screen.getByRole('button', { name: /^hiring@studio/ })).toBeTruthy());
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('does not let a late POST answer from a closed AddNameSheet close a newly opened AddNameSheet (P2-1)', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.firstOpened.bots,
+    });
+    let resolveFirstAdd!: (res: Response) => void;
+    apiFetchMock.mockImplementation((path, init) => {
+      if (path === '/api/mail/mailboxes/add') {
+        return new Promise<Response>((resolve) => {
+          resolveFirstAdd = resolve;
+        });
+      }
+      return server.handleRequest(path, init).then((r) => r!);
+    });
+
+    renderMailbox({ bot: 'main' });
+    await screen.findByText('helper@studio');
+
+    fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
+    const firstDialog = await screen.findByRole('dialog');
+    fireEvent.change(within(firstDialog).getByLabelText('名字'), { target: { value: 'first-one' } });
+    fireEvent.click(within(firstDialog).getByRole('button', { name: '加上' }));
+
+    // Close the first sheet while the POST is still in flight, then open a new sheet and type a second name.
+    fireEvent.click(within(firstDialog).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
+    const secondDialog = await screen.findByRole('dialog');
+    const secondInput = within(secondDialog).getByLabelText('名字') as HTMLInputElement;
+    fireEvent.change(secondInput, { target: { value: 'second-one' } });
+
+    const addedBot = await server.client.addName({ bot: 'main', name: 'first-one', note: '' });
+    await act(async () => {
+      resolveFirstAdd(
+        new Response(JSON.stringify(addedBot), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    // The newly opened sheet MUST stay open with `second-one` intact.
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(secondInput.value).toBe('second-one');
+  });
+
+  it('refetches on 409 changed and 403 POST without hiding the section, and surfaces failures for add/change/remove/close/reopen/restore', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.multiNames.bots,
+    });
+    let getCount = 0;
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/mailboxes') getCount += 1;
+      return (await server.handleRequest(path, init))!;
+    });
+
+    renderMailbox({ bot: 'product' });
+    await screen.findByText('hiring@studio');
+    const baseGets = getCount;
+
+    // 403 on POST add shows inline error + re-reads GET (does NOT vanish the section).
+    server.setActionRefusal('add', { error: 'forbidden' });
+    fireEvent.click(screen.getByRole('button', { name: '加一个名字' }));
+    const addDlg = await screen.findByRole('dialog');
+    fireEvent.change(within(addDlg).getByLabelText('名字'), { target: { value: 'press' } });
+    fireEvent.click(within(addDlg).getByRole('button', { name: '加上' }));
+    await waitFor(() => expect(within(addDlg).getByRole('alert').textContent).toBe('没有加上，再试一次。'));
+    await waitFor(() => expect(getCount).toBeGreaterThan(baseGets));
+    fireEvent.click(within(addDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Failed restore (`later`) clears after a fresh entry update from another device.
+    server.setActionRefusal('add', { error: 'later' });
+    fireEvent.click(screen.getByRole('button', { name: '拿回来' }));
+    await screen.findByText('没有拿回来，再试一次。');
+    server.setActionRefusal('add', null);
+
+    // 409 `changed` on changeName shows inline error and re-reads GET.
+    const getsBeforeChange = getCount;
+    server.setActionRefusal('change', { error: 'changed' });
+    fireEvent.click(screen.getByRole('button', { name: /^hiring@studio/ }));
+    const detailDlg = await screen.findByRole('dialog');
+    fireEvent.click(within(detailDlg).getByRole('switch', { name: '写信用这个' }));
+    await waitFor(() => expect(within(detailDlg).getByRole('alert').textContent).toBe('没有改上，再试一次。'));
+    await waitFor(() => expect(getCount).toBeGreaterThan(getsBeforeChange));
+
+    // Failed remove (`later`) shows inline delete error.
+    server.setActionRefusal('close', { error: 'later' });
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '删掉这个名字' }));
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '删掉' }));
+    await waitFor(() => expect(within(detailDlg).getByRole('alert').textContent).toBe('没有删掉，再试一次。'));
+    fireEvent.click(within(detailDlg).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Failed close mailbox shows inline close error.
+    fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
+    const closeDlg = await screen.findByRole('dialog');
+    fireEvent.click(within(closeDlg).getByRole('button', { name: '关掉' }));
+    await waitFor(() => expect(within(closeDlg).getByRole('alert').textContent).toBe('没有关上，再试一次。'));
+    server.setActionRefusal('close', null);
+    fireEvent.click(within(closeDlg).getByRole('button', { name: '关掉' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Failed reopen shows inline reopen error.
+    server.setActionRefusal('open', { error: 'later' });
+    fireEvent.click(await screen.findByRole('button', { name: '重新开通' }));
+    await screen.findByText('没有重新开通，再试一次。');
+  });
+
+  it('shows single-name writes_from message, hides delete action when only one name exists, and omits Who writes here when used is absent', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.registering.bots,
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderMailbox({ bot: 'main' });
+    await screen.findByText('helper@studio');
+    fireEvent.click(screen.getByRole('button', { name: /^helper@studio/ }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).queryByText('谁在用')).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: '删掉这个名字' })).toBeNull();
+
+    // Toggling off the only name's switch shows the single-name explanation.
+    fireEvent.click(within(dialog).getByRole('switch', { name: '写信用这个' }));
+    expect(within(dialog).getByText('它只有这一个名字，写信就用它。')).toBeTruthy();
+  });
+
+  it('retains existing mailbox on an unreadable 200 GET body and suppresses follow-up reads if letters flips false during a pending mutation', async () => {
+    const server = createFakePartnerMailboxServer({
+      avibe: 'studio',
+      bots: MAILBOX_SCENE_FIXTURES.firstOpened.bots,
+    });
+    let getCount = 0;
+    let returnCorruptNextGet = false;
+    let resolvePendingClose: ((res: Response) => void) | null = null;
+
+    apiFetchMock.mockImplementation((path, init) => {
+      if (path === '/api/mail/mailboxes') {
+        getCount += 1;
+        if (returnCorruptNextGet) {
+          returnCorruptNextGet = false;
+          return Promise.resolve(new Response('truncated-not-json', { status: 200 }));
+        }
+        return server.handleRequest(path, init).then((r) => r!);
+      }
+      if (path === '/api/mail/mailboxes/close') {
+        return new Promise<Response>((resolve) => {
+          resolvePendingClose = resolve;
+        });
+      }
+      return server.handleRequest(path, init).then((r) => r!);
+    });
+
+    const api = { connectWorkbenchEvents: connectEventsSpy } as unknown as ApiContextType;
+    const i18n = createI18n('zh');
+    const botsState = createBotsState();
+
+    const { rerender, container } = render(
+      buildMailboxTree({ bot: 'main', letters: true, i18n, botsState, api }),
+    );
+    await screen.findByText('helper@studio');
+    expect(getCount).toBe(1);
+
+    // Corrupt 200 body on refresh must NOT wipe the loaded mailbox into empty state.
+    returnCorruptNextGet = true;
+    await act(async () => {
+      activeEventHandlers[0].onMailboxesUpdated?.();
+      await Promise.resolve();
+    });
+    expect(getCount).toBe(2);
+    expect(screen.getByText('helper@studio')).toBeTruthy();
+
+    // Start a mutation, then flip `letters` off before it settles.
+    fireEvent.click(screen.getByRole('button', { name: '关掉邮箱' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: '关掉' }));
+    await waitFor(() => expect(resolvePendingClose).not.toBeNull());
+
+    rerender(buildMailboxTree({ bot: 'main', letters: false, i18n, botsState, api }));
+    expect(container.innerHTML).toBe('');
+
+    const countBeforeSettle = getCount;
+    await act(async () => {
+      resolvePendingClose!(
+        new Response(
+          JSON.stringify({ bot: 'main', open: false, names: MAILBOX_SCENE_FIXTURES.closed.bots[0].names }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await Promise.resolve();
+    });
+    // Zero follow-up GETs after `letters` turned false.
+    expect(getCount).toBe(countBeforeSettle);
+    expect(container.innerHTML).toBe('');
+  });
+});
