@@ -125,6 +125,14 @@ describe('BotProfileDialog main partner model refresh', () => {
     await waitFor(() =>
       expect(screen.getByText(/gpt-6-astra · high/)).toBeTruthy(),
     );
+
+    // Reconnect gap -> onConnected refreshes the main partner model line too.
+    current = makeMainAgent('claude-sonnet-5-6', 'low');
+    act(() => mocks.handlers?.onConnected?.());
+
+    await waitFor(() =>
+      expect(screen.getByText(/claude-sonnet-5-6 · low/)).toBeTruthy(),
+    );
   });
 
   it('does not subscribe to workbench events in edit mode or on the existing-agent tab', async () => {

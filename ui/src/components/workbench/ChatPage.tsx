@@ -4663,7 +4663,7 @@ export const ChatPage: React.FC = () => {
           },
     [conversationBotName, conversationBotAvatar, sessionTitle, t],
   );
-  const showRoutePickerSkeleton = Boolean(chatSnapshotView?.partial && !session?.agent_name);
+  const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
   const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots));
   const composeActions = useMemo(
     () =>

@@ -53,7 +53,9 @@ import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
-import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useRememberedFastModel } from '../../lib/modelLabelMemory';
+import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useFastModelsKnown, useRememberedFastModel } from '../../lib/modelLabelMemory';
+import { patchLocalStoreSessionRoute } from '../../lib/localStore';
+import { overwritesRefusedFields } from '../../lib/useCoalescedWrite';
 import { FastToggle, FastUnconfirmedNote } from './FastToggle';
 import { deriveFastToggleState } from './useAgentRouteTriggerData';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
@@ -96,6 +98,21 @@ type SelectedMutationBatch = {
   version: number;
   operations: SelectedMutationOperation[];
 };
+
+type PartnerRouteWaiter = {
+  resolve: (agent: VibeAgentFull | undefined) => void;
+  reject: (error: unknown) => void;
+};
+
+type PartnerRouteQueue = {
+  inFlight: boolean;
+  reconcileAfter: boolean;
+  pending?: { patch: VibeAgentUpdatePayload; waiters: PartnerRouteWaiter[] };
+};
+
+const isPartnerRoutePatch = (agent: VibeAgentFull, botAgents: ReadonlySet<string> | null, patch: VibeAgentUpdatePayload): boolean =>
+  (botAgents ? botAgents.has(agent.name) : Boolean(agent.bot))
+  && ('model' in patch || 'reasoning_effort' in patch || 'speed' in patch);
 
 type SelectedMutationResult = { ok: true; agent?: VibeAgentFull | null } | { ok: false; error: unknown };
 
@@ -343,6 +360,7 @@ export const AgentsPage: React.FC = () => {
   const definitionsBarrierRef = useRef<DefinitionsBarrierState>({ publishedVersion: 0, waiters: [] });
   const onboardingVersionRef = useRef(createAgentRequestVersion());
   const selectedCoordinatorRef = useRef(createSelectedCoordinator());
+  const partnerWriteQueuesRef = useRef<Map<string, PartnerRouteQueue>>(new Map());
   const selectedMountedRef = useRef(true);
   const catchUpEpochRef = useRef(0);
   // Mobile drill-down: a row tap opens the detail full-screen. The agent
@@ -446,6 +464,10 @@ export const AgentsPage: React.FC = () => {
       }
       coordinator.reconciliationDebt.clear();
       coordinator.mutations.clear();
+      for (const queue of partnerWriteQueuesRef.current.values()) {
+        for (const waiter of queue.pending?.waiters ?? []) waiter.reject(new Error('Agent page unmounted'));
+      }
+      partnerWriteQueuesRef.current.clear();
     };
   }, []);
 
@@ -483,6 +505,14 @@ export const AgentsPage: React.FC = () => {
       }
     }
     setSelected(agent);
+    if (agent?.bot?.handle) {
+      patchLocalStoreSessionRoute(`ses_${agent.bot.handle}`, {
+        agent_name: agent.name,
+        model: agent.model,
+        reasoning_effort: agent.reasoning_effort,
+        speed: agent.speed ?? null,
+      });
+    }
     if (agent && coordinator.desiredName === agent.name && coordinator.desiredOpenDetail) {
       setDetailOpen(true);
     }
@@ -1086,6 +1116,11 @@ export const AgentsPage: React.FC = () => {
     const coordinator = selectedCoordinatorRef.current;
     const identity = coordinator.desiredName;
     if (!identity || coordinator.mutations.has(identity)) return;
+    const partnerQueue = partnerWriteQueuesRef.current.get(identity);
+    if (partnerQueue?.inFlight) {
+      partnerQueue.reconcileAfter = true;
+      return;
+    }
     if (edgeEpoch !== undefined && catchUpEpochRef.current !== edgeEpoch) return;
     if (
       edgeEpoch !== undefined &&
@@ -1378,8 +1413,80 @@ export const AgentsPage: React.FC = () => {
   };
 
 
+  const enqueuePartnerRoutePatch = (name: string, patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
+    const queues = partnerWriteQueuesRef.current;
+    const queue: PartnerRouteQueue = queues.get(name) ?? { inFlight: false, reconcileAfter: false };
+    queues.set(name, queue);
+    const promise = new Promise<VibeAgentFull | undefined>((resolve, reject) => {
+      if (queue.pending) {
+        queue.pending.patch = { ...queue.pending.patch, ...patch };
+        queue.pending.waiters.push({ resolve, reject });
+      } else {
+        queue.pending = { patch: { ...patch }, waiters: [{ resolve, reject }] };
+      }
+    });
+    if (queue.inFlight) return promise;
+    queue.inFlight = true;
+    void (async () => {
+      const coordinator = selectedCoordinatorRef.current;
+      let hadFailure = false;
+      try {
+        while (queue.pending && selectedMountedRef.current) {
+          const { patch: currentPatch, waiters } = queue.pending;
+          queue.pending = undefined;
+          const seq = ++coordinator.nextMutationVersion;
+          mutationErrorSequenceRef.current = Math.max(mutationErrorSequenceRef.current, seq);
+          beginResourceError('mutation');
+          advanceSelectedRead(coordinator, name);
+          definitionsVersionRef.current.invalidate();
+          try {
+            const result = await api.updateVibeAgent(name, currentPatch);
+            if (!result.ok) throw result;
+            let settledAgent: VibeAgentFull | undefined = result.agent;
+            if (!settledAgent) {
+              try {
+                const fresh = await api.getVibeAgent(name, { cache: false, expectedCodes: SELECTED_DISAPPEARANCE_CODES });
+                if (fresh.ok && fresh.agent?.name === name) settledAgent = fresh.agent;
+              } catch {
+                // The PATCH already succeeded; a transient follow-up read error must not fail it.
+              }
+            }
+            if (selectedMountedRef.current && settledAgent && coordinator.desiredName === name && !coordinator.retired.has(name)) {
+              commitSelected(settledAgent);
+            }
+            for (const waiter of waiters) waiter.resolve(settledAgent);
+          } catch (err) {
+            hadFailure = true;
+            if (selectedMountedRef.current) publishMutationError(err, seq);
+            for (const waiter of waiters) waiter.reject(err);
+            // A refused model drops any effort/speed chosen against it; a replacement that
+            // overwrites the refused fields still runs so the newer choice wins.
+            if (queue.pending && !overwritesRefusedFields(queue.pending.patch, currentPatch)) {
+              const dropped = queue.pending.waiters;
+              queue.pending = undefined;
+              for (const waiter of dropped) waiter.reject(err);
+            }
+          }
+        }
+      } finally {
+        const shouldReconcile = hadFailure || queue.reconcileAfter;
+        queue.inFlight = false;
+        queue.reconcileAfter = false;
+        if (!queue.pending) queues.delete(name);
+        if (selectedMountedRef.current) {
+          void refreshRef.current();
+          if (shouldReconcile && coordinator.desiredName === name) void reconcileSelected();
+        }
+      }
+    })();
+    return promise;
+  };
+
   const updateField = async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
     if (!selected) return undefined;
+    if (isPartnerRoutePatch(selected, botAgents, patch)) {
+      return enqueuePartnerRoutePatch(selected.name, patch);
+    }
     const name = selected.name;
     const operation = beginSelectedMutation(name);
     let mutationSettled = false;
@@ -2024,6 +2131,8 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   // be picked until the read (or its failure) lands.
   const effortsAnswered = activeModelCatalog !== undefined;
   const fastState = useRememberedFastModel(agent.backend, model || null, isBot);
+  const fastKnown = useFastModelsKnown(agent.backend);
+  const fastUnknown = !fastKnown && fastState === null;
   const { fastOn, fastOffered, fastActive, fastUnconfirmed } = deriveFastToggleState(speed, fastState);
   const markFieldEdit = (field: keyof typeof fieldRevisionRef.current) => {
     fieldRevisionRef.current[field] += 1;
@@ -2105,14 +2214,12 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   };
 
   const submitEffortChoice = (value: string) => {
-    if (!canEditRoute) return;
     markFieldEdit('effort');
     markFieldSubmitted('effort');
     setEffort(value);
     consumeBackgroundMutation(submitFields({ reasoning_effort: value }, ['effort']));
   };
   const submitSpeedChoice = (value: SessionSpeed) => {
-    if (!canEditRoute) return;
     markFieldEdit('speed');
     markFieldSubmitted('speed');
     setSpeed(value);
@@ -2455,14 +2562,15 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
               on={fastOn}
               offered={fastOffered}
               unconfirmed={fastState === 'unconfirmed'}
-              active={fastActive || fastUnconfirmed}
+              active={fastActive || fastUnconfirmed || (fastUnknown && fastOn)}
+              unknown={fastUnknown}
               disabled={!canEditRoute || !effortsAnswered}
               className="shrink-0"
               onToggle={() => submitSpeedChoice(fastOn ? null : 'fast')}
             />
             {!canEditRoute && <Lock className="size-3 shrink-0 text-muted" />}
           </div>
-          {effortsAnswered && !fastOffered && fastState !== 'unconfirmed' && (
+          {effortsAnswered && fastKnown && !fastOffered && fastState !== 'unconfirmed' && (
             <span className="text-[11px] text-muted">{t('chat.picker.fastUnavailable')}</span>
           )}
           {fastUnconfirmed && <FastUnconfirmedNote />}

@@ -55,9 +55,10 @@ type FakeModelCatalog = {
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
   fastModels?: string[];
   fastUnconfirmed?: string[];
+  hubUnread?: true;
 };
 
-const modelCatalog: FakeModelCatalog = {
+const defaultCatalog: FakeModelCatalog = {
   models: ['claude-opus-5-5', 'gpt-6-astra', 'claude-sonnet-5-6'],
   reasoningOptions: {
     'claude-opus-5-5': [
@@ -79,11 +80,19 @@ const modelCatalog: FakeModelCatalog = {
   fastUnconfirmed: ['claude-sonnet-5-6'],
 };
 
+let activeCatalog: FakeModelCatalog = defaultCatalog;
+let deferCatalog = false;
+const pendingCatalogResolvers: Array<() => void> = [];
+
 vi.mock('../../lib/backendModels', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/backendModels')>()),
   loadBackendModelsWithRefresh: (_api: unknown, _backend: string, onLoaded: (payload: FakeModelCatalog) => void) => {
-    onLoaded(modelCatalog);
-    return () => {};
+    const payload = activeCatalog;
+    let cancelled = false;
+    const deliver = () => { if (!cancelled) onLoaded(payload); };
+    if (deferCatalog) pendingCatalogResolvers.push(deliver);
+    else deliver();
+    return () => { cancelled = true; };
   },
 }));
 
@@ -188,7 +197,7 @@ const makeApi = (
       if (handlers === next) handlers = null;
     };
   }),
-  readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue({ ok: false }),
+  readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(null),
   removeBot: vi.fn().mockResolvedValue(undefined),
   ...overrides,
 });
@@ -223,8 +232,18 @@ const renderAgents = (
 
 const panel = () => document.querySelector('aside') as HTMLElement;
 
+const chooseModelInPanel = async (modelId: string) => {
+  fireEvent.click(within(panel()).getByRole('combobox'));
+  fireEvent.change(screen.getByPlaceholderText('Search...'), { target: { value: modelId } });
+  const option = await screen.findByText(modelId);
+  fireEvent.click(option);
+};
+
 beforeEach(() => {
   handlers = null;
+  activeCatalog = defaultCatalog;
+  deferCatalog = false;
+  pendingCatalogResolvers.length = 0;
   rememberFastModels('vibey', { offered: ['claude-opus-5-5'], unconfirmed: ['claude-sonnet-5-6'] });
 });
 
@@ -234,7 +253,8 @@ afterEach(() => {
 });
 
 describe('ONE MODEL PER PARTNER on AgentsPage', () => {
-  it('shows the Speed row with chat.picker.speed only for partners, never for ordinary Agents', async () => {
+  it('shows the Speed row with chat.picker.speed only for partners, disabled until catalog answers, never for ordinary Agents', async () => {
+    deferCatalog = true;
     const plain: VibeAgentBrief = {
       ...botRow('vibey', { bot: null, speed: undefined }),
       description: 'Ordinary Agent',
@@ -247,9 +267,15 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     await waitFor(() => expect(within(panel()).getByText('chat.picker.speed')).toBeTruthy());
     const speedField = panel().querySelector('[data-speed-field]') as HTMLElement;
     expect(within(speedField).getAllByText('chat.picker.fastDescription').length).toBeGreaterThanOrEqual(1);
-    const speedBtn = within(speedField).getByRole('button', { name: 'chat.picker.fast' });
+    const speedBtn = within(speedField).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
+    // Before catalog answers (!effortsAnswered), Fast stays disabled.
+    expect(speedBtn.disabled).toBe(true);
+
+    act(() => {
+      for (const deliver of pendingCatalogResolvers.splice(0)) deliver();
+    });
+    await waitFor(() => expect(speedBtn.disabled).toBe(false));
     expect(speedBtn.getAttribute('aria-pressed')).toBe('false');
-    await waitFor(() => expect((speedBtn as HTMLButtonElement).disabled).toBe(false));
 
     // Switch to the ordinary Agent: no Speed row.
     const plainBtn = screen.getByText('vibey').closest('button')!;
@@ -289,14 +315,20 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     expect(within(panel()).getAllByText('chat.picker.fastUnavailable').length).toBeGreaterThanOrEqual(1);
   });
 
-  it('settings -> server: changing speed, effort, or model sends PATCH and never snaps back when the drain resolves', async () => {
+  it('settings -> server: changing speed sends PATCH, takes the PATCH answer without failing on a broken follow-up read, and never snaps back', async () => {
     const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium', speed: null });
     const agentsRef = { current: [cso] };
-    const api = makeApi(agentsRef);
+    const getVibeAgent = vi.fn()
+      .mockResolvedValueOnce(full(cso))
+      .mockRejectedValue(new Error('follow-up read failed'));
+    const api = makeApi(agentsRef, { getVibeAgent });
     renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
 
-    await waitFor(() => expect(within(panel()).getByRole('button', { name: 'chat.picker.fast' })).toBeTruthy());
-    const fastBtn = within(panel()).getByRole('button', { name: 'chat.picker.fast' });
+    const fastBtn = await waitFor(() => {
+      const btn = within(panel()).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+      return btn;
+    });
 
     const observedPressed: Array<string | null> = [];
     const observer = new MutationObserver(() => {
@@ -306,15 +338,81 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
 
     fireEvent.click(fastBtn);
     await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalledWith('cso', { speed: 'fast' }));
-    await waitFor(() => expect(api.getVibeAgent).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     observer.disconnect();
 
     expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
-    // Once flipped to 'true', it must never snap back to 'false' while settling.
     expect(observedPressed).not.toContain('false');
+    expect(screen.queryByText('follow-up read failed')).toBeNull();
   });
 
-  it('does not overwrite an in-flight speed or effort PATCH when an external bots.changed arrives mid-flight', async () => {
+  it('serializes partner settings PATCHes so when the first PATCH is held back, the second choice goes out after it and wins', async () => {
+    const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium', speed: null });
+    const agentsRef = { current: [cso] };
+    let resolveFirst!: (value: { ok: true; agent: VibeAgentFull; default_agent_name: string }) => void;
+    const updateVibeAgent = vi.fn()
+      .mockImplementationOnce((_name: string, patch: Partial<VibeAgentBrief>) => new Promise((resolve) => {
+        resolveFirst = (val) => {
+          agentsRef.current = [{ ...agentsRef.current[0], ...patch }];
+          resolve(val);
+        };
+      }))
+      .mockImplementationOnce(async (_name: string, patch: Partial<VibeAgentBrief>) => {
+        agentsRef.current = [{ ...agentsRef.current[0], ...patch }];
+        return full(agentsRef.current[0]);
+      });
+    const api = makeApi(agentsRef, { updateVibeAgent });
+    renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
+
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+
+    // Pick first model (PATCH held back), then pick second model while first is still in flight.
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(1));
+    await chooseModelInPanel('claude-sonnet-5-6');
+    // Second PATCH must wait until first settles.
+    expect(updateVibeAgent).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst(full({ ...cso, model: 'gpt-6-astra' }));
+    });
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(2));
+    expect(updateVibeAgent).toHaveBeenNthCalledWith(1, 'cso', { model: 'gpt-6-astra' });
+    expect(updateVibeAgent).toHaveBeenNthCalledWith(2, 'cso', { model: 'claude-sonnet-5-6', reasoning_effort: 'low' });
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-sonnet-5-6'));
+  });
+
+  it('drops an effort chosen after a refused partner model PATCH instead of sending it', async () => {
+    const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium', speed: null });
+    const agentsRef = { current: [cso] };
+    let rejectFirst!: (reason: unknown) => void;
+    const updateVibeAgent = vi.fn().mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      rejectFirst = reject;
+    }));
+    const api = makeApi(agentsRef, { updateVibeAgent });
+    renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
+
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(1));
+    // Choose effort while model PATCH is in flight.
+    fireEvent.click(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.high' }));
+    expect(updateVibeAgent).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectFirst({ message: 'model refused' });
+    });
+    await waitFor(() => expect(screen.getByText('model refused')).toBeTruthy());
+    // Effort PATCH must never be sent after the model was refused, and both revert cleanly.
+    expect(updateVibeAgent).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5');
+      expect(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.medium' }).className).toContain('bg-mint-soft');
+    });
+  });
+
+  it('does not overwrite an in-flight speed PATCH when an external bots.changed arrives mid-flight, then converges both', async () => {
     const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium', speed: null });
     const agentsRef = { current: [cso] };
     let resolvePatch!: (value: { ok: true; agent: VibeAgentFull; default_agent_name: string }) => void;
@@ -331,8 +429,11 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     });
     renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
 
-    await waitFor(() => expect(within(panel()).getByRole('button', { name: 'chat.picker.fast' })).toBeTruthy());
-    const fastBtn = within(panel()).getByRole('button', { name: 'chat.picker.fast' });
+    const fastBtn = await waitFor(() => {
+      const btn = within(panel()).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+      return btn;
+    });
     fireEvent.click(fastBtn);
     expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
 
@@ -342,14 +443,33 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     await Promise.resolve();
     expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
 
-    // Once our PATCH settles, both our speed and the chat's effort converge.
+    // Once our PATCH settles, both our speed and the chat's effort converge (reconcileAfter reads the fresh row).
     await act(async () => {
-      resolvePatch(full({ ...agentsRef.current[0], speed: 'fast' }));
+      resolvePatch(full({ ...cso, speed: 'fast' }));
     });
     await waitFor(() => {
       expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
       expect(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.low' }).className).toContain('bg-mint-soft');
     });
+  });
+
+  it('when Model Hub has not answered (null / hubUnread), omits fastUnavailable and lets an active Fast still turn off', async () => {
+    activeCatalog = { models: ['custom-model'], reasoningOptions: {}, hubUnread: true };
+    const cso = botRow('cso', { backend: 'hub-unknown-backend', model: 'custom-model', reasoning_effort: null, speed: 'fast' });
+    const agentsRef = { current: [cso] };
+    const api = makeApi(agentsRef);
+    renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
+
+    const fastBtn = await waitFor(() => {
+      const btn = within(panel()).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+      return btn;
+    });
+    expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(within(panel()).queryByText('chat.picker.fastUnavailable')).toBeNull();
+
+    fireEvent.click(fastBtn);
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalledWith('cso', { speed: null }));
   });
 
   it('shows unconfirmed Fast as switchable with chat.picker.fastUnconfirmedNote', async () => {
@@ -379,16 +499,12 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     });
 
     await waitFor(() => expect(within(panel()).getByText('claude-opus-5-5')).toBeTruthy());
-    // Model renders as locked text (no combobox).
     expect(within(panel()).queryByRole('combobox')).toBeNull();
-    // Effort buttons are disabled.
     const lowBtn = within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.low' }) as HTMLButtonElement;
     expect(lowBtn.disabled).toBe(true);
-    // Speed button is visible with current state, disabled, and sends nothing when clicked.
     const fastBtn = within(panel()).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
     expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
     expect(fastBtn.disabled).toBe(true);
-    // Remove button is hidden for non-owners too.
     expect(within(panel()).queryByRole('button', { name: 'bots.menu.remove' })).toBeNull();
 
     fireEvent.click(lowBtn);

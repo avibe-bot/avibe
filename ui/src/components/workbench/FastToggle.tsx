@@ -12,10 +12,12 @@ export const FastToggle: React.FC<{
   offered: boolean;
   unconfirmed: boolean;
   active: boolean;
+  /** True when Model Hub has not answered yet: do not claim "unavailable", and let an already-on Fast be turned off. */
+  unknown?: boolean;
   disabled?: boolean;
   className?: string;
   onToggle: () => void;
-}> = ({ on, offered, unconfirmed, active, disabled, className = 'ml-auto', onToggle }) => {
+}> = ({ on, offered, unconfirmed, active, unknown = false, disabled, className = 'ml-auto', onToggle }) => {
   const { t } = useTranslation();
   const tipId = useId();
   return (
@@ -24,7 +26,7 @@ export const FastToggle: React.FC<{
         type="button"
         aria-pressed={on}
         aria-describedby={tipId}
-        disabled={disabled || !(offered || unconfirmed)}
+        disabled={disabled || !(offered || unconfirmed || (unknown && on))}
         onClick={onToggle}
         className={clsx(
           'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold transition-colors',
@@ -43,7 +45,7 @@ export const FastToggle: React.FC<{
         <span className="block font-semibold">{t('chat.picker.fastTitle')}</span>
         <span className="block">{t('chat.picker.fastDescription')}</span>
         <span className="block text-background/65">
-          {offered ? t('chat.picker.fastScope') : unconfirmed ? t('chat.picker.fastUnconfirmed') : t('chat.picker.fastUnavailable')}
+          {offered ? t('chat.picker.fastScope') : unconfirmed ? t('chat.picker.fastUnconfirmed') : unknown ? t('chat.picker.fastScope') : t('chat.picker.fastUnavailable')}
         </span>
       </span>
     </span>

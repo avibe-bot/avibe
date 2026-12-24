@@ -200,7 +200,7 @@ afterEach(async () => {
 });
 
 describe('ONE MODEL PER PARTNER on ChatPage', () => {
-  it('settings -> chat: refreshes model, effort, and speed on session.activity updated even without title, including while a Turn runs', async () => {
+  it('settings -> chat: refreshes model, effort, and speed on server-shaped session.activity updated while a Turn runs', async () => {
     mocks.bot = {
       handle: 'cso', display_name: 'CSO', avatar: null, role: '', agent_name: 'cso', session_id: 'ses_cso',
       builtin: false, hide_details: false,
@@ -215,23 +215,32 @@ describe('ONE MODEL PER PARTNER on ChatPage', () => {
     expect(picker.getAttribute('data-speed')).toBe('');
     expect(picker.getAttribute('data-disabled')).toBe('false');
 
-    // Model changed in settings while a Turn is running (no `title` key in event payload)
+    const serverUpdated = () => ({
+      event: 'updated',
+      session_id: 'ses_cso',
+      scope_id: null,
+      title: current.title,
+      visibility: 'foreground',
+      pinned: false,
+    });
+
+    // Model changed in settings while a Turn is running
     current = { ...current, model: 'gpt-6-astra' };
-    act(() => mocks.events?.onSessionActivity?.({ event: 'updated', session_id: 'ses_cso' } as never));
+    act(() => mocks.events?.onSessionActivity?.(serverUpdated() as never));
     await waitFor(() => expect(screen.getByTestId('route-picker').getAttribute('data-model')).toBe('gpt-6-astra'));
 
     // Effort-only change in settings
     current = { ...current, reasoning_effort: 'high' };
-    act(() => mocks.events?.onSessionActivity?.({ event: 'updated', session_id: 'ses_cso' } as never));
+    act(() => mocks.events?.onSessionActivity?.(serverUpdated() as never));
     await waitFor(() => expect(screen.getByTestId('route-picker').getAttribute('data-effort')).toBe('high'));
 
     // Speed-only change in settings
     current = { ...current, speed: 'fast' };
-    act(() => mocks.events?.onSessionActivity?.({ event: 'updated', session_id: 'ses_cso' } as never));
+    act(() => mocks.events?.onSessionActivity?.(serverUpdated() as never));
     await waitFor(() => expect(screen.getByTestId('route-picker').getAttribute('data-speed')).toBe('fast'));
   });
 
-  it('refreshes the main partner chat picker on session.activity updated without title', async () => {
+  it('refreshes the main partner chat picker on session.activity updated (with or without title)', async () => {
     mocks.bot = {
       handle: 'main', display_name: 'Vibey', avatar: null, role: '', agent_name: 'main', session_id: 'ses_main',
       builtin: true, hide_details: false,
@@ -243,12 +252,24 @@ describe('ONE MODEL PER PARTNER on ChatPage', () => {
     await screen.findByTestId('route-picker');
 
     current = { ...current, model: 'claude-sonnet-5-6', reasoning_effort: 'high', speed: 'fast' };
-    act(() => mocks.events?.onSessionActivity?.({ event: 'updated', session_id: 'ses_main' } as never));
+    act(() => mocks.events?.onSessionActivity?.({
+      event: 'updated',
+      session_id: 'ses_main',
+      scope_id: null,
+      title: current.title,
+      visibility: 'foreground',
+      pinned: false,
+    } as never));
     await waitFor(() => {
       const picker = screen.getByTestId('route-picker');
       expect(picker.getAttribute('data-model')).toBe('claude-sonnet-5-6');
       expect(picker.getAttribute('data-effort')).toBe('high');
       expect(picker.getAttribute('data-speed')).toBe('fast');
     });
+
+    // Also resilient if a future updated event omits title.
+    current = { ...current, model: 'gpt-6-astra' };
+    act(() => mocks.events?.onSessionActivity?.({ event: 'updated', session_id: 'ses_main' } as never));
+    await waitFor(() => expect(screen.getByTestId('route-picker').getAttribute('data-model')).toBe('gpt-6-astra'));
   });
 });

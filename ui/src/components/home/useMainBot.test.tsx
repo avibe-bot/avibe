@@ -67,7 +67,7 @@ afterEach(() => {
 });
 
 describe('useMainBotRoute live updates on Home', () => {
-  it('refreshes model, effort, and speed on bots.changed for main and session.activity updated for ses_main', async () => {
+  it('refreshes model, effort, and speed on bots.changed, session.activity updated, and reconnect onConnected with cache: false', async () => {
     let current = makeMainSession();
     mocks.api.getMainSession.mockImplementation(async () => ({ status: 200, session: current }));
 
@@ -79,6 +79,7 @@ describe('useMainBotRoute live updates on Home', () => {
 
     await waitFor(() => expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('claude-opus-5-5'));
     expect(mocks.api.getMainSession).toHaveBeenCalledTimes(1);
+    expect(mocks.api.listVibeAgents).toHaveBeenCalledWith({ includeDisabled: false, cache: false });
 
     // Change via settings -> bots.changed {handle: 'main'}
     current = { ...current, model: 'gpt-6-astra', reasoning_effort: 'high' };
@@ -90,8 +91,21 @@ describe('useMainBotRoute live updates on Home', () => {
 
     // Change via chat -> session.activity {event: 'updated', session_id: 'ses_main'}
     current = { ...current, speed: 'fast' };
-    act(() => mocks.handlers?.onSessionActivity?.({ event: 'updated', session_id: 'ses_main' } as never));
+    act(() => mocks.handlers?.onSessionActivity?.({
+      event: 'updated',
+      session_id: 'ses_main',
+      scope_id: null,
+      title: 'Vibey',
+      visibility: 'foreground',
+      pinned: false,
+    } as never));
     await waitFor(() => expect(screen.getByTestId('home-route').getAttribute('data-speed')).toBe('fast'));
+
+    // Reconnect gap -> onConnected re-reads with cache: false
+    current = { ...current, model: 'claude-sonnet-5-6' };
+    act(() => mocks.handlers?.onConnected?.());
+    await waitFor(() => expect(screen.getByTestId('home-route').getAttribute('data-model')).toBe('claude-sonnet-5-6'));
+    expect(mocks.api.listVibeAgents).toHaveBeenLastCalledWith({ includeDisabled: false, cache: false });
   });
 
   it('does not read on ordinary session activity or unrelated partner changes', async () => {

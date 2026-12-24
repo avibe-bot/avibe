@@ -290,4 +290,21 @@ describe('remembered effort menus', () => {
     expect(passive.result.current).toBeUndefined();
     expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(3);
   });
+
+  it('keeps a remembered fast-tier answer intact when Model Hub returns null', async () => {
+    const { rememberFastModels, refreshFastModels, useRememberedFastModel, useFastModelsKnown } = await freshMemory();
+    rememberFastModels('vibey', { offered: ['claude-opus-5-5'], unconfirmed: [] });
+    api.readModelHubAgentCatalogForModelPicker.mockResolvedValueOnce(null);
+
+    const state = renderHook(() => useRememberedFastModel('vibey', 'claude-opus-5-5', false));
+    const known = renderHook(() => useFastModelsKnown('vibey'));
+    expect(state.result.current).toBe('offered');
+    expect(known.result.current).toBe(true);
+
+    refreshFastModels(api as never, 'vibey');
+    await waitFor(() => expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledWith('vibey'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(state.result.current).toBe('offered');
+    expect(known.result.current).toBe(true);
+  });
 });
