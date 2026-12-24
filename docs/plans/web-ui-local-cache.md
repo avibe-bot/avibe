@@ -105,6 +105,7 @@ Caps:
 | --- | --- | --- | --- |
 | Inbox feed and unread map (`WorkbenchInboxProvider`) | First page (30 rows), unread map | Provider mount, before `listInbox` | The first `listInbox` page and unread map; later SSE upserts are written back, debounced |
 | Projects sidebar (`WorkbenchProjectsProvider`) | `projects-bootstrap` payload | Provider mount | `getWorkbenchProjectsBootstrap` |
+| Topic list, in place of the sidebar's record while `experimental.topic-list` is on (`lib/topicList/snapshot`) | Projects, the first 8 rows of the root and of up to 23 projects with their sentences, the places of unread chats | Provider mount, whole or not at all | `GET /api/topic-list`; live changes are written back, debounced and when the page is hidden |
 | Conversation (`ChatPage`) | Session row, tail messages, `next_before_id`, agents, default agent, `can_chat`, message font size | Session switch, before the bootstrap | `getSessionBootstrap`: cached rows are dropped and the bootstrap window installed, keeping any rows that arrived over SSE meanwhile |
 
 An IndexedDB read answers only after the first frame, so the conversations

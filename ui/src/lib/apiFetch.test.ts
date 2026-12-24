@@ -99,7 +99,8 @@ describe('apiFetch remote auth recovery', () => {
         vi.fn(async () => Response.json({ error }, { status: 401 })),
       );
 
-      const response = await apiFetch('/api/inbox');
+      const response = await apiFetch(error === 'remote_access_login_required'
+        ? '/api/sessions/example/browser-handovers' : '/api/inbox');
 
       expect(response.status).toBe(401);
       await vi.waitFor(() => expect(remoteAuth.reportRemoteAuthorizationState).toHaveBeenCalledWith(
@@ -121,7 +122,10 @@ describe('apiFetch remote auth recovery', () => {
     expect(remoteAuth.reportRemoteAuthorizationState).not.toHaveBeenCalled();
   });
 
-  it('replays a rejected mutation with the cookie that replaced its header token', async () => {
+  it.each([
+    '/api/sessions/ses-1/attachments',
+    '/api/sessions/ses-1/browser-handovers/hold/take-back',
+  ])('replays %s with the cookie that replaced its rejected CSRF header', async (path) => {
     let cookie = 'vibe_csrf_token=stale-token';
     vi.stubGlobal('document', {
       get cookie() {
@@ -141,9 +145,9 @@ describe('apiFetch remote auth recovery', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const response = await apiFetch('/api/sessions/ses-1/attachments', {
+    const response = await apiFetch(path, {
       method: 'POST',
-      body: new FormData(),
+      ...(path.endsWith('/attachments') ? { body: new FormData() } : {}),
     });
 
     expect(response.status).toBe(201);

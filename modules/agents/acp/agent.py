@@ -205,10 +205,15 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         )
         if not session.fresh:
             return blocks
+        platform = (
+            request.context.platform
+            or (request.context.platform_specific or {}).get("platform")
+            or getattr(self.controller, "primary_platform", None)
+        )
         instructions = build_system_prompt_injection(
             agent_instructions=request.vibe_agent_system_prompt or "",
             backend=self.name,
-            include_quick_replies=getattr(self.config, "reply_enhancements", True),
+            include_quick_replies=getattr(self.config, "reply_enhancements", True) and platform != "wechat",
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=get_enabled_agents_for_prompt(self.controller),

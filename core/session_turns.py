@@ -12691,6 +12691,9 @@ class SessionTurnManager:
                     and latest["state"] in delivery_store.TURN_OWNER_STATES
                     and latest.get("control_receipt_outcome") == "not_active"
                 )
+            from storage.browser_handover_receipts import reconcile
+
+            await asyncio.to_thread(reconcile, turn_id, engine=self._sqlite_engine())
             if terminal_stop_receipt:
                 terminal = await self._terminalize_durable_turn_async(
                     turn_id,

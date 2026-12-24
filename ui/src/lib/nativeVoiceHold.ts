@@ -27,8 +27,11 @@ export type HoldSurface = {
   /** A press or a take is live here: the surface stays as the App last had it, to its end
    *  (taking it back under a finger would end the press the App follows). */
   live: () => boolean;
-  /** The App recognised a hold here and gave the cue: true when this surface takes its take. */
+  /** The App recognised a hold here: true when this surface takes its take. */
   recognised: (take: string) => boolean;
+  /** The App's first real audio has arrived for this take (`voiceHold` 4), together with the
+   *  speak-now vibration. */
+  micLive?: (take: string) => void;
   /** The App could not open the microphone for the press it follows here. */
   failed: () => void;
 };
@@ -276,6 +279,8 @@ const listen = (): (() => void) => {
         void nativeVoiceHoldReject(event.take);
         refreshHoldSurfaces();
       }
+    } else if (event.phase === 'live') {
+      surface?.micLive?.(event.take);
     } else if (event.phase === 'failed') {
       surface?.failed();
     }

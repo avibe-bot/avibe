@@ -8,6 +8,7 @@ import {
   holdMobileProjectsListForChatReturn,
   isChatRoutePath,
   isMobileProjectsListHeldForChatReturn,
+  isWorkbenchTabPath,
   markMobileProjectsListRestored,
   readMobileProjectsListSnapshot,
   rememberMobileProjectsListCounts,
@@ -115,5 +116,18 @@ describe('mobile projects list memory', () => {
     expect(readAppShellScrollTop(node)).toBe(180);
     expect(appShellScrollElement({ getElementById: () => node })).toBe(node);
     expect(readAppShellScrollTop(null)).toBe(0);
+  });
+
+  it('matches /topics/:place under the Workbench tab only when topic_list is on, never /topics/new', () => {
+    expect(isWorkbenchTabPath('/projects', false)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/proj_harbor', false)).toBe(false);
+    expect(isWorkbenchTabPath('/topics/root', false)).toBe(false);
+    expect(isWorkbenchTabPath('/topics/new', false)).toBe(false);
+
+    expect(isWorkbenchTabPath('/projects', true)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/proj_harbor', true)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/root', true)).toBe(true);
+    expect(isWorkbenchTabPath('/topics/new', true)).toBe(false);
+    expect(isWorkbenchTabPath('/inbox', true)).toBe(false);
   });
 });

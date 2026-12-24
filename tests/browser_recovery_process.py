@@ -39,10 +39,11 @@ from vibe import browser_channel_identity, internal_client, remote_access
 
 
 class RestartableBrowserController:
-    def __init__(self, session_id, claims, test_root):
+    def __init__(self, session_id, claims, test_root, *, instance_setting=False):
         self.session_id = session_id
         self.claims = claims
         self.test_root = test_root
+        self.instance_setting = instance_setting
         self.directory = TemporaryDirectory(prefix="b5713-ipc-")
         self.path = Path(self.directory.name) / "c.sock"
         self.process = None
@@ -56,6 +57,7 @@ class RestartableBrowserController:
             json.dump({
                 **{name: self.claims[name] for name in ("sub", "instance_id", "binding_id", "key_version")},
                 "defer_rerun": defer_rerun,
+                "instance_setting": self.instance_setting,
             }, self.process.stdin)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -80,16 +82,25 @@ class RestartableBrowserController:
         async with self._client() as client:
             return (await client.post("/fixture", json=data)).raise_for_status().json()
 
-    async def request(self, operation, data):
+    async def request(self, operation, data, *, generation=None):
         async with self._client() as client:
-            reply = await client.post(f"/internal/browser-channel/{operation}", json=data)
+            reply = await client.post(f"/internal/browser-channel/{operation}", json=data,
+                                      headers=self._browser_headers(generation))
             return internal_client._browser_channel_response(reply, SimpleNamespace(descriptor=None))
 
-    async def events(self, ticket):
+    async def events(self, ticket, *, generation=None):
         async with self._client() as client:
-            async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket}, timeout=None) as reply:
+            async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket},
+                                     headers=self._browser_headers(generation), timeout=None) as reply:
                 async for line in reply.aiter_lines():
                     yield json.loads(line)
+
+    def _browser_headers(self, generation):
+        return internal_client._browser_generation_headers({}, generation)
+
+    async def health(self):
+        async with self._client() as client:
+            return (await client.get("/fixture/browser-health")).raise_for_status().json()
 
     def _client(self):
         return httpx.AsyncClient(
@@ -102,7 +113,16 @@ def child(path, session_id, test_root, claims):
     state_root = Path(os.environ["AVIBE_HOME"]).resolve()
     assert state_root == Path(test_root).resolve() and state_root != Path.home().resolve()
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
-    device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
+    if claims["instance_setting"]:
+        from vibe.runtime import acquire_service_instance_lock
+
+        acquire_service_instance_lock()
+        device_channel_release.configure_browser_channel_at_startup()
+        generation = device_channel_release.start_browser_controller()
+        assert generation is not None
+    else:
+        device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
+        generation = True
     browser_channel_identity._KEY_VERSION = claims["key_version"]
     cloud = V2Config.load().remote_access.vibe_cloud
     assert cloud.instance_id == claims["instance_id"] and cloud.backend_url == "https://backend.test"
@@ -183,7 +203,16 @@ def child(path, session_id, test_root, claims):
         yield
 
     app = FastAPI(lifespan=lifespan)
-    register_browser_channel_ipc(app, manager, _bounded_json_object)
+    register_browser_channel_ipc(app, manager, _bounded_json_object, generation=generation)
+
+    @app.get("/fixture/browser-health")
+    async def browser_health():
+        return {
+            "browser_account_loaded_generation": device_channel_release.decision_id(generation),
+            "browser_account_controller_generation": device_channel_release.controller_number(generation),
+            "browser_account_controller_id": device_channel_release.controller_incarnation(generation),
+            "browser_account_channel_active": device_channel_release.browser_account_channel_available(generation=generation),
+        }
 
     @app.post("/fixture")
     async def inspect(data: dict):

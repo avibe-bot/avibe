@@ -99,30 +99,65 @@ impl Coordinator {
             Some(latest) => json!({"target_version": latest}),
             None => json!({}),
         };
+        let mut upgraded = false;
+        let mut saw_install = false;
         match local_mutation(&mut session(), "/api/upgrade", body).await {
-            Ok(reply) => {
+            Ok(reply) if reply.success() => {
                 let body = reply.json().unwrap_or(Value::Null);
                 if body["code"] == "desktop_managed_runtime" {
                     return Ok(state("desktop_update"));
                 }
-                if !reply.success() || body["ok"] != true {
+                if body["ok"] != true {
                     return Err(failed());
                 }
             }
-            Err(error) if error.code == "network_unavailable" => {}
-            Err(_) => return Err(failed()),
+            Ok(reply) if reply.json().is_ok() => return Err(failed()),
+            other => {
+                // Request ended without an answer from Avibe (cut connection or non-JSON error).
+                let restarting_ok = match other {
+                    Ok(_) => false,
+                    Err(e) if e.code == "network_unavailable" => true,
+                    Err(_) => return Err(failed()),
+                };
+                match self.local_version(&mut session()).await {
+                    Some(v) if v["current"].as_str().is_some_and(|c| c != before) => upgraded = true,
+                    Some(v) if v.get("install").is_some_and(|i| !i.is_null()) => saw_install = true,
+                    Some(v) if v.get("install").is_none() => {}
+                    None if restarting_ok => {}
+                    _ => return Err(failed()),
+                }
+            }
         }
-        let deadline = Instant::now() + UPGRADE_WAIT;
-        let mut upgraded = false;
+        let mut deadline = Instant::now() + UPGRADE_WAIT;
+        let mut first = true;
+        let mut clear_reads_after_install: u8 = 0;
         while Instant::now() < deadline {
-            sleep(POLL).await;
+            if !first || !upgraded {
+                sleep(POLL).await;
+            }
+            first = false;
             if !upgraded {
-                upgraded = self
-                    .local_version(&mut session())
-                    .await
-                    .and_then(|v| v["current"].as_str().map(str::to_owned))
-                    .is_some_and(|current| current != before);
-                if !upgraded {
+                if let Some(version) = self.local_version(&mut session()).await {
+                    if version.get("install").is_some_and(|v| !v.is_null()) {
+                        // Still actively installing; keep the post-install restart wait intact.
+                        saw_install = true;
+                        clear_reads_after_install = 0;
+                        deadline = Instant::now() + UPGRADE_WAIT;
+                        continue;
+                    }
+                    if version["current"].as_str().is_some_and(|current| current != before) {
+                        upgraded = true;
+                    } else if saw_install {
+                        clear_reads_after_install = clear_reads_after_install.saturating_add(1);
+                        if clear_reads_after_install >= 2 {
+                            return Err(failed());
+                        }
+                        continue;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    clear_reads_after_install = 0;
                     continue;
                 }
             }

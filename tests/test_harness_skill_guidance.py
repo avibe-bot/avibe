@@ -170,8 +170,9 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
     assert "Watch waiter contract" in body
     assert "`--queue` waits for the running Turn instead" in body
     assert "`vibe agent run --bot <bot> --message-file - <<'MSG_END'`" in body
-    # The resident roster (core/prompts/harness-agents.md) owns the Bot and Agent
-    # rules and typed mentions; a copy here went stale once, without `--bot`.
+    assert "`vibe who set - <<'MSG_END'`" in body
+    # The resident roster (core/prompts/harness-agents.md) owns the live Bot/Agent tables
+    # and typed mentions; a copy here went stale once, without `--bot`.
     assert "### Agents" not in body
     assert "### Mentions" not in body
     # Loaded on demand, so it stays near the reviewed ~1.3k-token budget.

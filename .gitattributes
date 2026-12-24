@@ -12,6 +12,8 @@ desktop/cua-driver/legacy/* text eol=lf
 desktop/cua-driver/menu/* text eol=lf
 desktop/cua-driver/desktop-control/policy.yaml text eol=lf
 desktop/cua-driver/desktop-control/tools-v0.31.0.json text eol=lf
+desktop/cua-driver/desktop-control/policy-windows.yaml text eol=lf
+desktop/cua-driver/desktop-control/tools-windows-v0.31.0.json text eol=lf
 tests/fixtures/computer_use/*.json text eol=lf
 tests/fixtures/avault/mail_v1.json text eol=lf
 # A reviewed engine candidate is identified by the digest of these exact bytes.

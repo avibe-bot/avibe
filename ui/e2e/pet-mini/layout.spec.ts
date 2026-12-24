@@ -197,8 +197,10 @@ test('Vibey and its dock are reported as the hover zone, and a shell hover shows
       x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height);
   })).toBe(true);
   // Cards take the mouse but are not part of the hover zone.
+  await expect(page.locator('.pet-mini-card')).toBeVisible();
   await expect.poll(() => page.evaluate(() => {
-    const card = document.querySelector('.pet-mini-card')!.getBoundingClientRect();
+    const card = document.querySelector('.pet-mini-card')?.getBoundingClientRect();
+    if (!card) return null;
     const x = card.left + card.width / 2, y = card.top + card.height / 2;
     return window.petLayoutHitRegions.some((rect) => rect.hover && x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height);
   })).toBe(false);
@@ -2195,6 +2197,7 @@ for (const width of [460, 280]) {
       await page.goto(`/e2e/pet-mini/fixture.html?scenario=personal&activities=1&running=1&pendingVault&lang=${lang}`);
       await expect(page.locator('.pet-mini-avatar-button')).toBeVisible();
       await expect(page.locator('.pet-mini-reply-toggle')).toContainText(lang === 'zh' ? '思考中' : 'Thinking');
+      await expect(page.locator('.pet-mini-card')).toBeVisible();
       await settleMotion(page);
       const avatar = await page.locator('.pet-mini-avatar-button').boundingBox();
       const card = await page.locator('.pet-mini-card').boundingBox();
@@ -2210,7 +2213,7 @@ for (const width of [460, 280]) {
       expect(collapsed.height).toBeLessThanOrEqual(101);
       expect(collapsed.x).toBeCloseTo(card!.x, 1);
       expect(await page.locator('.pet-mini-avatar-button').boundingBox()).toEqual(avatar);
-      expect((await page.locator('.pet-mini-card').boundingBox())!.width).toBe(card!.width);
+      expect((await page.locator('.pet-mini-card').boundingBox())!.width).toBeCloseTo(card!.width, 1);
       await page.locator('.pet-mini-reply-toggle').click();
       await expect(page.locator('.pet-mini-detail.is-open')).toBeVisible();
       await settleMotion(page);

@@ -31,6 +31,7 @@ mod instance_credentials;
 mod instance_downloads;
 mod instance_passkeys;
 pub mod instance_store;
+mod login_launch;
 mod mic_authorization;
 mod migration;
 mod native_frame;
@@ -589,16 +590,15 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     let stop = MenuItem::with_id(app, STOP_MENU_ID, &catalog.stop, true, None::<&str>)?;
     // Enabled by `refresh_runtime_tray` once the window shows a Workbench.
     let settings = MenuItem::with_id(app, SETTINGS_MENU_ID, &catalog.settings, false, Some("CmdOrCtrl+,"))?;
-    let login_state = app.autolaunch().is_enabled();
+    let login_state = app
+        .autolaunch()
+        .is_enabled()
+        .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled));
     let login_unavailable = login_state.is_err();
-    let login = CheckMenuItem::with_id(
-        app,
-        LOGIN_MENU_ID,
-        &catalog.login,
-        true,
-        login_state.unwrap_or(false),
-        None::<&str>,
-    )?;
+    let login_enabled = login_state.unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    login_launch::sync_macos_relaunch_on_login(app, login_enabled);
+    let login = CheckMenuItem::with_id(app, LOGIN_MENU_ID, &catalog.login, true, login_enabled, None::<&str>)?;
     let quit = quit_menu_item(app, &catalog.quit)?;
     let notifications = CheckMenuItem::with_id(
         app,
@@ -1427,7 +1427,7 @@ fn toggle_start_at_login(app: &AppHandle) {
     let requested = migration::clear_pending_desktop_autostart_for_current_home(app).and_then(|()| {
         app.autolaunch()
             .is_enabled()
-            .map(|enabled| !enabled)
+            .map(|enabled| !login_launch::effective_start_at_login(&app.package_info().name, enabled))
             .map_err(|error| error.to_string())
     });
     set_start_at_login(app, requested);
@@ -1456,11 +1456,19 @@ fn apply_start_at_login(app: &AppHandle, requested: Result<bool, String>, show_f
             let written = if enabled { manager.enable() } else { manager.disable() };
             written.map_err(|error| error.to_string())
         },
-        || manager.is_enabled().map_err(|error| error.to_string()),
+        || {
+            let enabled = manager.is_enabled().map_err(|error| error.to_string())?;
+            Ok(login_launch::effective_start_at_login(
+                &app.package_info().name,
+                enabled,
+            ))
+        },
         |checked| {
             if let Some(menus) = app.try_state::<NativeMenus>() {
                 let _ = menus.login.set_checked(checked);
             }
+            #[cfg(target_os = "macos")]
+            login_launch::sync_macos_relaunch_on_login(app, checked);
         },
         || {
             if show_failure_dialog {
@@ -1488,9 +1496,17 @@ fn settle_start_at_login(
     render: impl FnOnce(bool),
     report_failure: impl FnOnce(),
 ) -> bool {
+    let requested_enable = matches!(requested, Ok(true));
     let written = requested.and_then(|enabled| write(enabled).map(|()| enabled));
     let observed = observe();
-    render(observed.as_ref().copied().unwrap_or(false));
+    // If enabling itself failed (for example, a locked pre-existing file or a
+    // half-written plist), show OFF rather than trusting a stale file on disk.
+    let displayed = if requested_enable && written.is_err() {
+        false
+    } else {
+        observed.as_ref().copied().unwrap_or(false)
+    };
+    render(displayed);
     let settled = matches!((&written, &observed), (Ok(requested), Ok(observed)) if requested == observed);
     if !settled {
         report_failure();
@@ -1890,6 +1906,13 @@ fn spawn_bootstrap(app: AppHandle, trigger: BootstrapTrigger) -> bool {
     true
 }
 
+/// Reveals the hidden main window on a terminal bootstrap failure ONLY when
+/// Desktop started hidden at login and has not yet been revealed. Manual
+/// sessions that were closed to the tray stay in the tray on recovery failure.
+fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate, phase: BootstrapPhase) -> bool {
+    phase == BootstrapPhase::Failed && gate.is_background_startup()
+}
+
 /// Runs bootstrap after the caller has atomically acquired bootstrap activity.
 ///
 /// Only the app-launch run and the user's Try again may hand over from a
@@ -1959,6 +1982,12 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                 .is_ok();
             if let (true, Some(origin), Some(observed_generation)) = (released, watcher_origin, observed_generation) {
                 start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
+            }
+            if app
+                .try_state::<native_frame::InitialMainWindowGate>()
+                .is_some_and(|gate| should_reveal_on_bootstrap_failure(&gate, status.phase))
+            {
+                focus_or_restore_main_window(&app);
             }
         }
         refresh_latest_tray(&app);
@@ -2164,6 +2193,7 @@ fn workbench_navigation_failure_status(ready: &BootstrapStatus, origin: &Loopbac
 /// anywhere earlier — before a navigation is known to have succeeded — leaves a
 /// live connection behind on every path that then fails.
 fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<AtomicU8>) {
+    migration::note_managed_runtime_active(&app);
     notifications::start(&app, origin.clone());
     let host = app.state::<Shell>().host.clone();
     let generation = app.state::<Shell>().monitor_generation.clone();
@@ -2651,6 +2681,12 @@ fn start_bootstrap_when_shell_url_ready(
                                     Ordering::SeqCst,
                                 );
                                 refresh_latest_tray(&app);
+                                if app
+                                    .try_state::<native_frame::InitialMainWindowGate>()
+                                    .is_some_and(|gate| gate.is_background_startup())
+                                {
+                                    focus_or_restore_main_window(&app);
+                                }
                             }
                             migration::StartupRecoveryResult::NonePending
                             | migration::StartupRecoveryResult::Recovered => {
@@ -2764,6 +2800,9 @@ pub(crate) fn focus_or_restore_main_window(app: &AppHandle) {
 }
 
 fn focus_or_restore_main_window_unlocked(app: &AppHandle) {
+    if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
+    }
     let created = app.get_window(MAIN_WINDOW).is_none();
     let Some(window) = ensure_main_window(app) else {
         return;
@@ -2885,6 +2924,9 @@ fn receive_startup_arguments(app: &AppHandle, arguments: Vec<String>) {
 
 fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item = impl AsRef<str>>) {
     let arguments: Vec<String> = arguments.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let Some(arguments) = login_launch::single_instance_forward_args(arguments) else {
+        return;
+    };
     let deferred = arguments.clone();
     let kind = if arguments.iter().any(|argument| {
         argument == updater::OPEN_URL
@@ -2900,6 +2942,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     // Result pages only restore the existing account surface; they cannot navigate it.
     if arguments.iter().all(|argument| argument == "avibe://open") && !arguments.is_empty() {
+        if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+            gate.mark_revealed();
+        }
         if app.try_state::<Shell>().is_some() {
             focus_or_restore_main_window(app);
         }
@@ -2935,6 +2980,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
         links.receive_owned(workbench_arguments, instance_client::presentation_owner(app));
+    }
+    if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
     }
     if app.try_state::<Shell>().is_none() {
         return;
@@ -3372,9 +3420,17 @@ fn render_saved_checkmarks(app: &AppHandle) {
         let login = app
             .try_state::<checkmark_peer::Login>()
             .map(|state| state.0)
-            .unwrap_or_else(|| app.autolaunch().is_enabled().unwrap_or(false));
+            .unwrap_or_else(|| {
+                login_launch::effective_start_at_login(
+                    &app.package_info().name,
+                    app.autolaunch().is_enabled().unwrap_or(false),
+                )
+            });
         #[cfg(not(all(target_os = "macos", feature = "app-lock-e2e")))]
-        let login = app.autolaunch().is_enabled().unwrap_or(false);
+        let login = login_launch::effective_start_at_login(
+            &app.package_info().name,
+            app.autolaunch().is_enabled().unwrap_or(false),
+        );
         let _ = menus.login.set_checked(login);
         if let Some(notifications) = app.try_state::<notifications::Notifications>() {
             notifications::sync_native_menu(app, notifications.enabled());
@@ -3425,9 +3481,17 @@ fn handle_menu(app: &AppHandle, id: &str) {
         }
         updater::CHANNEL_ID => updater::toggle_channel(app),
         LOGIN_MENU_ID => toggle_start_at_login(app),
-        "desktop-client-account" => instance_client::menu_present(app, "account"),
-        "desktop-client-instances" => instance_client::menu_present(app, "instances"),
-        "desktop-client-sign-out" => instance_client::menu_present(app, "sign-out"),
+        "desktop-client-account" | "desktop-client-instances" | "desktop-client-sign-out" => {
+            focus_or_restore_main_window(app);
+            instance_client::menu_present(
+                app,
+                match id {
+                    "desktop-client-account" => "account",
+                    "desktop-client-instances" => "instances",
+                    _ => "sign-out",
+                },
+            );
+        }
         notifications::MENU_ID => {
             notifications::toggle(app);
         }
@@ -3459,16 +3523,33 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 }
 
 pub fn run() {
+    let context = desktop_context();
+    let startup_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .filter_map(|a| a.into_string().ok())
+        .collect();
+    let start_hidden = login_launch::take_login_launch_at_startup(&context.package_info().name, &startup_args);
+    #[cfg(windows)]
+    let autostart_plugin = tauri_plugin_autostart::Builder::new()
+        .arg(login_launch::LOGIN_ARG)
+        .build();
+    #[cfg(not(windows))]
+    let autostart_plugin = tauri_plugin_autostart::Builder::new().build();
     let builder = tauri::Builder::default()
         .manage(Mutex::new(DeepLinks::default()))
         .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())
+        .manage(native_frame::InitialMainWindowGate::new(start_hidden))
         // Registered first, as the plugin documents: a second launch is handed to
         // the running shell instead of starting a competing Runtime.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             receive_native_deep_link(app, argv.iter().skip(1));
         }))
         .plugin(tauri_plugin_deep_link::init());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .manage(login_launch::MacosRelaunchSync::default())
+        .activate_ignoring_other_apps(login_launch::should_activate_ignoring_other_apps(start_hidden));
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(macos_deep_link::init());
     #[cfg(target_os = "macos")]
@@ -3484,7 +3565,7 @@ pub fn run() {
         )
         .plugin(native_frame::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(autostart_plugin)
         .plugin(tauri_plugin_notification::init())
         // Desktop Mini owns two global shortcuts. The native state machine
         // distinguishes voice press/release from the show/hide toggle and
@@ -3542,6 +3623,10 @@ pub fn run() {
                             api.prevent_close();
                             if let Some(window) = app.get_window(MAIN_WINDOW) {
                                 instance_client::retire_claim_presentation(app);
+                                instance_client::retire_pending_account_presentation(app);
+                                if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+                                    gate.mark_closed_to_tray();
+                                }
                                 let _ = window.hide();
                                 instance_client::retire_claim_presentation(app);
                             }
@@ -3699,8 +3784,20 @@ pub fn run() {
             let arguments: Vec<String> = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).collect();
             #[cfg(target_os = "macos")]
             let arguments = startup_arguments(arguments, computer_use::take_setup_resume(app.handle()));
+            if login_launch::has_interactive_startup_arg(&arguments) {
+                app.state::<native_frame::InitialMainWindowGate>().mark_revealed();
+            }
+            #[cfg(windows)]
+            login_launch::upgrade_legacy_windows_run_entry(&app.package_info().name);
+            let arguments: Vec<String> = arguments
+                .into_iter()
+                .filter(|arg| arg != login_launch::LOGIN_ARG)
+                .collect();
             receive_startup_arguments(app.handle(), arguments);
             updater::init(app.handle())?;
+            if let Ok(data_dir) = app.path().app_local_data_dir() {
+                instance_store::sweep_stale_stores_on_startup(data_dir.join(instance_store::INSTANCE_STORES_DIR));
+            }
             let bundled_origin = if cfg!(windows) {
                 "http://tauri.localhost/"
             } else {
@@ -3725,7 +3822,7 @@ pub fn run() {
             start_bootstrap_when_shell_url_ready(app.handle().clone(), window);
             Ok(())
         })
-        .run(desktop_context())
+        .run(context)
         .expect("failed to start the Avibe desktop shell");
 }
 
@@ -4636,6 +4733,19 @@ mod tests {
                 ],
             ),
         );
+        // A failed enable (e.g. locked pre-existing file) shows OFF even if a
+        // stale file still reads back true on disk.
+        assert_eq!(
+            settle_login(Ok(true), Err("enable failed".to_owned()), Ok(true)),
+            (
+                false,
+                vec![
+                    LoginEffect::Write(true),
+                    LoginEffect::Render(false),
+                    LoginEffect::ReportFailure,
+                ],
+            ),
+        );
         // The write claimed success but the OS reads back the other state.
         assert_eq!(
             settle_login(Ok(false), Ok(()), Ok(true)),
@@ -4666,6 +4776,31 @@ mod tests {
             settle_login(Err("state unavailable".to_owned()), Ok(()), Ok(true)),
             (false, vec![LoginEffect::Render(true), LoginEffect::ReportFailure]),
         );
+    }
+
+    #[test]
+    fn terminal_failure_reveals_only_hidden_login_startup_once() {
+        // Manual launch (closed to tray): a failed recovery opens NOTHING.
+        let manual = native_frame::InitialMainWindowGate::new(false);
+        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Failed));
+        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Ready));
+
+        // Hidden login launch: reveals on terminal failure once, then stays quiet if closed again.
+        let login = native_frame::InitialMainWindowGate::new(true);
+        assert!(!login.should_show_on_ready());
+        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Ready));
+        assert!(should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+        login.mark_revealed();
+        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+
+        // Hidden login launch already opened by the user and later closed to tray: opens NOTHING.
+        let opened_then_closed = native_frame::InitialMainWindowGate::new(true);
+        assert!(!opened_then_closed.should_show_on_ready());
+        opened_then_closed.mark_revealed();
+        assert!(!should_reveal_on_bootstrap_failure(
+            &opened_then_closed,
+            BootstrapPhase::Failed
+        ));
     }
 
     #[derive(Debug, PartialEq, Eq)]

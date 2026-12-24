@@ -17,7 +17,7 @@
 // pointer or key input during a transition finishes it at once, so motion never holds input.
 import type { DataRouter } from 'react-router-dom';
 
-import { isChatRoutePath } from './mobileProjectsListMemory';
+import { isChatRoutePath, isTopicsPlaceRoutePath } from './mobileProjectsListMemory';
 import { prefersReducedMotion } from './motion';
 import { isDesktopViewport } from './useIsDesktop';
 
@@ -31,6 +31,8 @@ export const APP_TRAVERSAL_WINDOW_MS = 1000;
 /** After a history step the system took, how long no transition starts, unless the reader acts first. */
 export const QUIET_AFTER_SYSTEM_TRAVERSAL_MS = 600;
 
+const isListPath = (path: string) => LIST_PATHS.has(path) || isTopicsPlaceRoutePath(path);
+
 /** How a navigation between two paths moves, before reduced motion; `null` for a cut. */
 export function navMotionBetween(from: string, to: string, phone: boolean): NavMotion | null {
   if (from === to) return null;
@@ -38,8 +40,8 @@ export function navMotionBetween(from: string, to: string, phone: boolean): NavM
   const toChat = isChatRoutePath(to);
   if (fromChat && toChat) return 'fade';
   if (!phone) return null;
-  if (toChat && LIST_PATHS.has(from)) return 'push';
-  if (fromChat && LIST_PATHS.has(to)) return 'pop';
+  if (toChat && isListPath(from)) return 'push';
+  if (fromChat && isListPath(to)) return 'pop';
   return null;
 }
 

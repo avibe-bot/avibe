@@ -1113,7 +1113,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
-        self._runtime_resume_task: asyncio.Task[None] | None = None
+        self._runtime_resume_task: asyncio.Task[bool | None] | None = None
+        self._startup_wait_deadline: float | None = None
+        self._startup_wait_stopped = asyncio.Event()
         self._runtime_resume_authorized = False
         self._runtime_resume_failed = False
         self._runtime_resume_deferred = False
@@ -1861,7 +1863,36 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # but that durable ownership does not permit another credential.
             raise ModelHubError("engine_down", status=503)
 
-    async def _prepare_engine_for_demand(self, *, already_synced: bool = False) -> None:
+    async def _wait_for_startup(self, resume: asyncio.Task[bool | None]) -> None:
+        stopped = self._startup_wait_stopped
+        withdrawn = getattr(self.adapter, "withdrawn", None)
+        if stopped.is_set() or (withdrawn is not None and withdrawn.is_set()) or not self.store.load().enabled:
+            return
+        clock = asyncio.get_running_loop().time
+        start = clock()
+        self._startup_wait_deadline = self._startup_wait_deadline or start + 10.0
+        remaining = self._startup_wait_deadline - start
+        if remaining <= 0:
+            return
+        interrupts = [asyncio.create_task(event.wait()) for event in (stopped, withdrawn) if event is not None]
+        outcome = "stopped"
+        try:
+            done, _ = await asyncio.wait([resume, *interrupts], timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if stopped.is_set() or (withdrawn is not None and withdrawn.is_set()):
+                raise ModelHubError("engine_down" if stopped.is_set() else "engine_withdrawn", status=503)
+            if resume not in done:
+                outcome = "timed_out"
+            elif not resume.cancelled():
+                outcome = "ready" if resume.exception() is None and resume.result() else "failed"
+        finally:
+            for waiter in interrupts:
+                waiter.cancel()
+            logger.info("Model Hub startup wait outcome=%s elapsed_ms=%d", outcome, round((clock() - start) * 1000))
+
+    async def _prepare_engine_for_demand(self, *, already_synced: bool = False, wait_for_resume: bool = True) -> None:
+        resume = self._runtime_resume_task
+        if wait_for_resume and resume is not None and not resume.done() and self._runtime_resume_authorized:
+            await self._wait_for_startup(resume)
         try:
             await self._ensure_runtime_dependency()
             repaired = await self._repair_stored_model_ids()
@@ -1875,6 +1906,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._engine_preparation_failed = False
 
     async def stop(self) -> None:
+        self._startup_wait_stopped.set()
         task = self._migration_task
         if task is not None and not task.done():
             try:

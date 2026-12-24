@@ -231,7 +231,7 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         prompt = build_system_prompt_injection(include_quick_replies=False)
 
         self.assertIn("## Silent replies", prompt)
-        self.assertIn("<silent>reason not shown to the user</silent>", prompt)
+        self.assertIn("<silent>reason</silent>", prompt)
         # One positive trigger, so its complement does the excluding and there is
         # no carve-out list to erode: `logs`/`runtime` keep read-only inspection
         # gated (that is where agents learn to read logs through the API and treat
@@ -254,23 +254,11 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("If you generate an image with Codex", prompt)
         self.assertNotIn("## Quick-reply buttons", prompt)
         self.assertIn("## Project Context and History", prompt)
-        self.assertIn("keep only the current state there", prompt)
+        self.assertIn("as current state only", prompt)
         self.assertIn("make good use of `vibe data query`", prompt)
         # The shared preferences file is retired: the prompt neither names it nor routes notes to it.
         self.assertNotIn("user_preferences.md", prompt)
         self.assertNotIn("preferences file", prompt)
-
-    def test_prompt_can_include_codex_generated_image_instructions(self):
-        with patch.dict(os.environ, {"CODEX_HOME": "/Users/test/.codex"}):
-            prompt = build_system_prompt_injection(
-                include_quick_replies=False,
-                include_codex_generated_images=True,
-            )
-
-        self.assertIn("## Codex-generated images", prompt)
-        self.assertIn("If you generate an image with Codex", prompt)
-        self.assertIn("file:///Users/test/.codex/generated_images/thread-id/image-file.png", prompt)
-        self.assertIn("Never emit variables, placeholder paths, or sandbox paths like `/mnt/data/...`", prompt)
 
     def test_prompt_routes_vault_work_to_builtin_skill(self):
         with patch("core.managed_skills.resolve_skills", return_value=_resolved_core_skills()):

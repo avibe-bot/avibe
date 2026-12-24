@@ -1,7 +1,7 @@
 import type * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Archive, Eye, EyeOff, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
+import { Archive, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import type { WorkbenchSession } from '../../context/ApiContext';
@@ -39,6 +39,8 @@ export interface SessionActionsOptions {
   /** Start the surface's own rename editor. Omit when that surface intentionally
    *  does not expose Rename, such as the compact Chat header menu. */
   onRenameStart?: () => void;
+  /** Open the topic move dialog (only when the one-list switch is on). */
+  onMoveStart?: () => void;
   /** Navigate to a session (the fork target). Always called inside the
    *  unsaved-changes authorization's runner (see below). */
   onOpenSession: (sessionId: string) => void;
@@ -74,6 +76,7 @@ export const useSessionActions = ({
   lifecycleWritable = writable,
   projectId,
   onRenameStart,
+  onMoveStart,
   onOpenSession,
   onArchived,
   onSessionPatched,
@@ -201,6 +204,17 @@ export const useSessionActions = ({
     // the chat header never shows this row for its own session.
     const canReference = insertTarget != null && insertTarget.sessionId !== target.id;
     const rows: SessionActionDescriptor[] = botSession ? [] : [
+      ...(onMoveStart
+        ? [
+            {
+              id: 'move' as const,
+              group: 'organize' as const,
+              icon: FolderInput,
+              label: t('topics.menu.move'),
+              onSelect: onMoveStart,
+            },
+          ]
+        : []),
       {
         id: 'pin',
         group: 'organize',
@@ -272,6 +286,7 @@ export const useSessionActions = ({
     pinning,
     forking,
     togglePinned,
+    onMoveStart,
     onRenameStart,
     fork,
     inBackground,

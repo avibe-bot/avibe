@@ -1,4 +1,4 @@
-import { SyntaxKind, isBinaryExpression, isElementAccessExpression, isIdentifier, isPropertyAccessExpression, isPropertyAssignment, isStringLiteralLikeNode } from 'typescript/unstable/ast';
+import { SyntaxKind, isBinaryExpression, isElementAccessExpression, isIdentifier, isPropertyAccessExpression, isPropertyAssignment, isStringLiteralLikeNode } from 'typescript/ast';
 
 import { childrenOf } from './typescriptSource.mjs';
 

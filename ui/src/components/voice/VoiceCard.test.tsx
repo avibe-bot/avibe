@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { VoiceCard } from './VoiceCard';
+import { VoiceArcOverlay } from './VoiceArcOverlay';
+import { fallbackVoiceArc } from './voiceArc';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -41,6 +43,82 @@ describe('VoiceCard', () => {
     card('帮我看一下发布', 'dropped');
     expect(screen.getByText('帮我看一下发布')).toBeTruthy();
     expect(screen.getByText(en.voice.interrupted.dropped)).toBeTruthy();
+  });
+
+  it('shows starting words and starting meter in starting, armed-starting, and locked-starting states without changing card layout', async () => {
+    const renderCard = (phase: 'starting' | 'listening' | 'armed' | 'locked', starting = false) => (
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard to={{ name: 'Vibey' }} phase={phase} seconds={0} starting={starting} />
+      </I18nextProvider>
+    );
+    const { container, rerender } = render(renderCard('starting'));
+    expect(screen.getByText('Starting the microphone…')).toBeTruthy();
+    expect(screen.queryByText(en.pet.voice.listening)).toBeNull();
+    const startingCardClass = (container.querySelector('.rounded-3xl') as HTMLElement).className;
+    const startingMeter = container.querySelector('[data-voice-meter="starting"]');
+    expect(startingMeter).toBeTruthy();
+
+    // Sliding onto Cancel while starting keeps the starting copy (never swaps to Listening…).
+    rerender(renderCard('armed', true));
+    expect(screen.getByText('Starting the microphone…')).toBeTruthy();
+    expect(screen.queryByText(en.pet.voice.listening)).toBeNull();
+    expect(container.querySelector('[data-voice-meter="armed"]')).toBeTruthy();
+
+    rerender(renderCard('listening'));
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(screen.queryByText('Starting the microphone…')).toBeNull();
+    expect((container.querySelector('.rounded-3xl') as HTMLElement).className).toBe(startingCardClass);
+    expect(container.querySelector('[data-voice-meter="live"]')).toBeTruthy();
+
+    // Locked while still starting keeps the starting words and animation until live arrives.
+    rerender(renderCard('locked', true));
+    expect(screen.getByText('Starting the microphone…')).toBeTruthy();
+    expect(container.querySelector('[data-voice-meter="starting"]')).toBeTruthy();
+
+    await i18n.changeLanguage('zh');
+    try {
+      rerender(renderCard('starting'));
+      expect(screen.getByText('正在开麦…')).toBeTruthy();
+    } finally {
+      await i18n.changeLanguage('en');
+    }
+  });
+
+  it('shows hintCancel while starting and hides the locked send hint until live (Ruling 5)', () => {
+    const geo = fallbackVoiceArc('composer', { left: 0, top: 0, right: 390, bottom: 844, width: 390, height: 844 });
+    const renderOverlay = (phase: 'starting' | 'listening' | 'locked', starting: boolean, awaitingLive: boolean) => (
+      <I18nextProvider i18n={i18n}>
+        <VoiceArcOverlay
+          geo={geo}
+          phase={phase}
+          over="home"
+          pointer="touch"
+          seconds={0}
+          heard={false}
+          starting={starting}
+          awaitingLive={awaitingLive}
+          card={<VoiceCard to={{ name: 'Vibey' }} phase={phase} seconds={0} starting={starting} />}
+        />
+      </I18nextProvider>
+    );
+
+    const { rerender } = render(renderOverlay('starting', true, true));
+    expect(screen.getByText(en.voice.hintCancel)).toBeTruthy();
+    expect(screen.queryByText(en.voice.hintHome)).toBeNull();
+
+    // Locked before live (both before and after 300 ms): no send hint pill at all.
+    rerender(renderOverlay('locked', false, true));
+    expect(document.querySelector('[data-voice-hint]')).toBeNull();
+    rerender(renderOverlay('locked', true, true));
+    expect(document.querySelector('[data-voice-hint]')).toBeNull();
+
+    // Once live arrives while locked, the send hint returns.
+    rerender(renderOverlay('locked', false, false));
+    expect(screen.getByText(en.voice.hintLocked)).toBeTruthy();
+
+    // Once live arrives while holding, the normal home hint returns.
+    rerender(renderOverlay('listening', false, false));
+    expect(screen.getByText(en.voice.hintHome)).toBeTruthy();
   });
 });
 
