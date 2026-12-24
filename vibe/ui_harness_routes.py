@@ -415,68 +415,48 @@ def harness_runs_list():
         page_request = _harness_page_request()
     except ValueError as exc:
         return jsonify({"ok": False, "code": "invalid_pagination", "message": str(exc)}), 400
-    status = request.args.get("status") or None
-    run_type = request.args.get("run_type") or None
-    exclude_run_type = _harness_exclude_run_type()
-    agent_name = request.args.get("agent_name") or None
-    definition_id = request.args.get("definition_id") or None
-    query = _harness_query_filter()
+    with _ui_server()._harness_store(read_only=True) as store:
+        page = _harness_runs_page(store, page_request, query=_harness_query_filter())
+    return jsonify(page)
+
+
+def _harness_runs_page(store, page_request, *, query: str | None, global_counts: dict[str, int] | None = None):
     from storage.background import normalize_run_status
     from storage.pagination import PageResult
 
-    with _ui_server()._harness_store(read_only=True) as store:
-        counts = store.count_runs_by_status(
-            run_type=run_type,
-            exclude_run_type=exclude_run_type,
-            agent_name=agent_name,
-            definition_id=definition_id,
-            query=query,
-        )
-        if not status:
-            total = counts["all"]
-        elif normalize_run_status(status) == "all":
-            total = store.count_runs(
-                status=status,
-                run_type=run_type,
-                exclude_run_type=exclude_run_type,
-                agent_name=agent_name,
-                definition_id=definition_id,
-                query=query,
-            )
-        else:
-            total = int(counts.get(normalize_run_status(status), 0))
-        if total == 0 or page_request.offset >= total:
-            page_result = PageResult(
-                items=[],
-                page=page_request.page,
-                limit=page_request.limit,
-                has_more=False,
-            )
-        else:
-            page_result = store.list_runs_page(
-                status=status,
-                run_type=run_type,
-                exclude_run_type=exclude_run_type,
-                agent_name=agent_name,
-                definition_id=definition_id,
-                query=query,
-                page_request=page_request,
-                newest_first=True,
-            )
-        # The types present in the ledger, so the selector can offer one the UI
-        # has no built-in name for instead of stranding those rows under All.
-        run_types = store.list_run_types()
-    return jsonify(
-        {
-            "runs": page_result.items,
-            "counts": counts,
-            "run_types": run_types,
-            "total": total,
-            "page": page_result.page,
-            "limit": page_result.limit,
-            "has_more": page_result.has_more,
-        }
-    )
+    status = request.args.get("status") or None
+    # Status selects a bucket, not the population counted for the badges.
+    filters = {
+        "run_type": request.args.get("run_type") or None,
+        "exclude_run_type": _harness_exclude_run_type(),
+        "agent_name": request.args.get("agent_name") or None,
+        "definition_id": request.args.get("definition_id") or None,
+        "query": query,
+    }
+    counts = global_counts
+    if counts is None or any(filters.values()):
+        counts = store.count_runs_by_status(**filters)
+    if not status:
+        total = counts["all"]
+    elif normalize_run_status(status) == "all":
+        # Literal status=all is a SQL filter, not the aggregate bucket.
+        total = store.count_runs(status=status, **filters)
+    else:
+        total = int(counts.get(normalize_run_status(status), 0))
+    if total == 0 or page_request.offset >= total:
+        page_result = PageResult(items=[], page=page_request.page, limit=page_request.limit, has_more=False)
+    else:
+        page_result = store.list_runs_page(status=status, **filters, page_request=page_request, newest_first=True)
+    return {
+        "runs": page_result.items,
+        "counts": counts,
+        # Always expose all ledger types, even for a filtered or empty page.
+        "run_types": store.list_run_types(),
+        "total": total,
+        "page": page_result.page,
+        "limit": page_result.limit,
+        "has_more": page_result.has_more,
+    }
 
 
 def harness_bootstrap():
@@ -501,85 +481,35 @@ def harness_bootstrap():
         return jsonify({"ok": False, "code": "invalid_pagination", "message": str(exc)}), 400
 
     measure = track_read_op("ui_runs_list") if tab == "runs" else nullcontext()
-    with measure, _ui_server()._harness_store() as store:
+    with measure, _ui_server()._harness_store(read_only=True) as store:
         counts_payload = {
             "tasks": store.count_scheduled_tasks(),
             "watches": store.count_watches(),
             "runs": store.count_runs_by_status(),
         }
-        if tab == "tasks":
-            page_result = store.list_scheduled_tasks_page(
-                status=definition_status,
-                query=query,
-                session_id=session_id,
-                page_request=page_request,
-                newest_first=True,
-            )
-            page_payload = _harness_page_payload_for_status(
-                page_result,
-                items_key="tasks",
-                counts=store.count_scheduled_tasks(query=query, session_id=session_id),
-                status=definition_status,
-            )
-        elif tab == "watches":
-            page_result = store.list_watches_page(
-                status=definition_status,
-                query=query,
-                session_id=session_id,
-                page_request=page_request,
-                newest_first=True,
-            )
-            page_payload = _harness_page_payload_for_status(
-                page_result,
-                items_key="watches",
-                counts=store.count_watches(query=query, session_id=session_id),
-                status=definition_status,
-            )
+        if tab == "runs":
+            page_payload = _harness_runs_page(store, page_request, query=query, global_counts=counts_payload["runs"])
         else:
-            run_status = request.args.get("status") or None
-            run_type = request.args.get("run_type") or None
-            exclude_run_type = _harness_exclude_run_type()
-            agent_name = request.args.get("agent_name") or None
-            definition_id = request.args.get("definition_id") or None
-            page_result = store.list_runs_page(
-                status=run_status,
-                run_type=run_type,
-                exclude_run_type=exclude_run_type,
-                agent_name=agent_name,
-                definition_id=definition_id,
+            list_page = store.list_scheduled_tasks_page if tab == "tasks" else store.list_watches_page
+            page_result = list_page(
+                status=definition_status,
                 query=query,
+                session_id=session_id,
                 page_request=page_request,
                 newest_first=True,
             )
-            page_payload = {
-                "runs": page_result.items,
-                "counts": store.count_runs_by_status(
-                    run_type=run_type,
-                    exclude_run_type=exclude_run_type,
-                    agent_name=agent_name,
-                    definition_id=definition_id,
-                    query=query,
-                ),
-                # Same facet as /api/harness/runs — the tab loads through
-                # whichever of the two the caller reached, so both must carry it.
-                "run_types": store.list_run_types(),
-                "total": store.count_runs(
-                    status=run_status,
-                    run_type=run_type,
-                    exclude_run_type=exclude_run_type,
-                    agent_name=agent_name,
-                    definition_id=definition_id,
-                    query=query,
-                ),
-                "page": page_result.page,
-                "limit": page_result.limit,
-                "has_more": page_result.has_more,
-            }
+            page_counts = counts_payload[tab]
+            if query or session_id:
+                count = store.count_scheduled_tasks if tab == "tasks" else store.count_watches
+                page_counts = count(query=query, session_id=session_id)
+            page_payload = _harness_page_payload_for_status(
+                page_result, items_key=tab, counts=page_counts, status=definition_status,
+            )
     return jsonify({"counts": counts_payload, "tab": tab, "page": page_payload})
 
 
 def harness_run_detail(run_id: str):
-    with _ui_server()._harness_store() as store:
+    with _ui_server()._harness_store(read_only=True) as store:
         run = store.get_run(run_id)
     if not run:
         return jsonify({"ok": False, "code": "run_not_found"}), 404
