@@ -13807,14 +13807,17 @@ def _publish_session_archived(session_id: str) -> None:
     broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "archived"})
 
 
-async def _archive_cancel_turn(session_id: str, archive_turn_id: str) -> None:
+async def _archive_cancel_turn(session_id: str, archive_turn_id: str | None = None) -> None:
     """Best-effort, background cancel of an in-flight turn for a just-archived
     session — kept off the archive request path so a slow/refused backend
     interrupt never delays the response or broadcast."""
     from vibe import internal_client
 
     try:
-        await internal_client.cancel_dispatch(session_id, archive_turn_id=archive_turn_id)
+        if archive_turn_id is None:
+            await internal_client.cancel_dispatch(session_id)
+        else:
+            await internal_client.cancel_dispatch(session_id, archive_turn_id=archive_turn_id)
     except internal_client.InternalServerUnavailable:
         pass
     except Exception:
@@ -14033,7 +14036,9 @@ async def sessions_archive(session_id: str):
     loop = asyncio.get_running_loop()
     if revoked_vault_scopes:
         loop.create_task(_archive_release_vault_scopes(session_id, revoked_vault_scopes))
-    if archive_turn_id := session.pop("archive_turn_id", None):
+    if "archive_turn_id" not in session:  # older controller: preserve its best-effort Stop
+        loop.create_task(_archive_cancel_turn(session_id))
+    elif archive_turn_id := session.pop("archive_turn_id"):
         loop.create_task(_archive_cancel_turn(session_id, archive_turn_id))
 
     return jsonify(session)

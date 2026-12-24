@@ -1741,12 +1741,11 @@ class Controller:
         except Exception as e:
             logger.error("Failed to start MCP Hub discovery: %s", e, exc_info=True)
 
-    async def _settle_archived_poll_orphans(self) -> None:
-        """At startup only, before admission, close an archive interrupted before Stop.
+    async def _settle_archived_orphans(self) -> None:
+        """Before admission, settle only archived Turns left without an owner.
 
-        Process-bound backends have their own restart settlement. OpenCode
-        persists its poll before writing the prompt. Without a poll or live
-        owner there is no adapter left to settle its durable Turn.
+        Run after normal recovery. A persisted poll (written before the
+        OpenCode prompt) or a live adapter still owns its own settlement.
         """
         from sqlalchemy import or_, select
         from storage import message_deliveries, project_access_service
@@ -1760,10 +1759,10 @@ class Controller:
         def orphans():
             with manager._sqlite_engine().connect() as conn:
                 return conn.execute(
-                    select(session_turns.c.id, session_turns.c.session_id)
+                    select(session_turns.c.id, session_turns.c.session_id, session_turns.c.backend)
                     .join(agent_sessions, agent_sessions.c.id == session_turns.c.session_id)
                     .where(
-                        message_deliveries.live_turn_predicate(), session_turns.c.backend == "opencode",
+                        message_deliveries.live_turn_predicate(),
                         agent_sessions.c.status == "archived", agent_sessions.c.visibility == "foreground",
                         or_(agent_sessions.c.scope_id.is_(None),
                             agent_sessions.c.scope_id.startswith(project_access_service.PROJECT_SCOPE_PREFIX)),
@@ -1774,10 +1773,10 @@ class Controller:
                     )
                 ).all()
 
-        for turn_id, sid in await asyncio.to_thread(orphans):
+        for turn_id, sid, backend in await asyncio.to_thread(orphans):
             try:
-                if sid not in manager.in_flight and manager._active_identity("opencode", sid, turn_id) is None:
-                    await settle(turn_id, backend="opencode", reason="archive_without_poll")
+                if sid not in manager.in_flight and manager._active_identity(backend, sid, turn_id) is None:
+                    await settle(turn_id, backend=backend, reason="archive_without_owner")
             except Exception:
                 logger.exception("Could not settle archived Turn %s; retry on next startup", turn_id)
 
@@ -1850,9 +1849,9 @@ class Controller:
                 self._log_startup_phase("recover_durable_delivery", deliveries_started_at)
 
         try:
-            await self._settle_archived_poll_orphans()
+            await self._settle_archived_orphans()
         except Exception:
-            logger.exception("Could not inspect archived OpenCode Turns; retry on next startup")
+            logger.exception("Could not inspect archived Turns; retry on next startup")
 
         recover_queue = getattr(
             self.session_turns,
@@ -2427,7 +2426,8 @@ class Controller:
             if callable(mark_non_admitting):
                 mark_non_admitting(raw_session_id)
             await retire_session_resources()
-            return existing
+            # Only the winning archive owns a Stop; an absent key means legacy.
+            return dict(existing, archive_turn_id=None)
 
         def archive_session() -> dict[str, Any]:
             with _sqlite_engine_scope() as engine:

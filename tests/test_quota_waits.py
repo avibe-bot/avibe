@@ -152,7 +152,7 @@ def test_archive_ends_the_quota_wait_before_a_late_stop(managers):
         assert SID in quota_waits.pending_heads(conn, [SID])
         waiting = quota.pending(conn, SID)['id']
         archived = archive_session(conn, SID)
-        assert 'archive_turn_id' not in archived
+        assert archived['archive_turn_id'] is None
         assert deliveries.get_delivery(conn, waiting)['state'] == 'retired'
     with engine.begin() as conn:
         assert restore_session(conn, SID)['status'] == 'active'

@@ -10314,8 +10314,9 @@ def test_send_now_does_not_partially_steer_unavailable_attachments(managers, tmp
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
-@pytest.mark.parametrize('poll,settle_error', [(True, False), (False, False), (False, True)])
-async def test_restart_settles_archived_opencode_start_only_without_poll(managers, poll, settle_error, caplog):
+@pytest.mark.parametrize('poll,settle_error,live', [(True, False, False), (False, False, False),
+                                                    (False, True, False), (False, False, True)])
+async def test_restart_settles_archived_opencode_start_only_without_poll(managers, poll, settle_error, live, caplog):
     """A crash between archive commit and Stop must not strand a lost start."""
     from core.controller import Controller
     from storage.models import runtime_records
@@ -10340,6 +10341,8 @@ async def test_restart_settles_archived_opencode_start_only_without_poll(manager
     controller.scheduled_task_service = SimpleNamespace(recover_processing_requests=lambda: None)
     controller.runtime_work_supervisor = SimpleNamespace(activate=AsyncMock())
     controller._delivery_recovery_complete = asyncio.Event()
+    if live:
+        restarted._active_identity = lambda backend, sid, turn_id: (turn_id, 'runtime-id')
     if settle_error:
         restarted.fail_restored_backend_turn_async = AsyncMock(side_effect=RuntimeError('settle failed'))
     await controller._recover_runtime_owners()
@@ -10347,13 +10350,28 @@ async def test_restart_settles_archived_opencode_start_only_without_poll(manager
     if settle_error:
         assert 'settle failed' in caplog.text
     with engine.begin() as conn:
-        if poll or settle_error:
+        if poll or settle_error or live:
             with pytest.raises(workbench_sessions_service.RestoreError, match='archive_unfinished'):
                 workbench_sessions_service.restore_session(conn, 'ses_fsm')
         else:
             assert workbench_sessions_service.restore_session(conn, 'ses_fsm')['status'] == 'active'
             assert delivery_store.get_delivery(conn, admitted.delivery_id)['state'] == 'retired'
     assert [text for _, text in starts] == ['old']
+
+
+async def test_terminal_turn_with_uncertain_steer_still_blocks_restore(managers):
+    manager, _, engine, _, _ = managers
+    turn, _ = await _activate(manager)
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN, reason='evidence_unavailable'))
+    result = await manager.deliver(DeliveryRequest(session_id='ses_fsm', priority='p1', content='unknown'), context=_context())
+    with engine.begin() as conn:
+        workbench_sessions_service.archive_session(conn, 'ses_fsm')
+    manager._terminalize_durable_turn(turn, 'canceled', settled_by='stopped')
+    with engine.begin() as conn:
+        assert delivery_store.active_turn(conn, 'ses_fsm') is None
+        assert delivery_store.get_delivery(conn, result.delivery_id)['state'] == 'reconciling_steer'
+        with pytest.raises(workbench_sessions_service.RestoreError, match='archive_unfinished'):
+            workbench_sessions_service.restore_session(conn, 'ses_fsm')
 
 
 async def test_late_completion_cannot_stop_the_restored_chat(managers):

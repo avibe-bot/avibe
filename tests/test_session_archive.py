@@ -200,6 +200,7 @@ def test_archive_reclaims_bound_resources(tmp_path: Path) -> None:
             delivery={"session_id": sid, "command": "python reserved.py"},
             reserve_one_shot=True,
         )
+        conn.execute(vault_requests.update().where(vault_requests.c.id == req['id']).values(callback_status='pending'))
         assert cache.has(grant["id"], "ARCHIVE_KEY")
         assert reserved["grant"]["status"] == "reserved"
         assert cache.has(reserved_grant["id"], "ARCHIVE_RESERVED_KEY")
@@ -264,6 +265,8 @@ def test_archive_reclaims_bound_resources(tmp_path: Path) -> None:
         assert request_statuses[provision_req["id"]] == "expired"
         assert request_statuses[sign_req["id"]] == "expired"
         assert request_statuses[other_req["id"]] == "pending"
+        for ended in (req, pending_uncovered_req, provision_req, sign_req):
+            assert conn.scalar(select(vault_requests.c.callback_status).where(vault_requests.c.id == ended['id'])) == 'skipped'
 
 
 def test_hfr_287_new_session_teardown_publishes_run_updates_after_commit(

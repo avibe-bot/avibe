@@ -84,6 +84,7 @@ def test_two_writers_restore_a_root_chat_once(management_http):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.map(restore, range(2))
+    assert bool(first.get('restored')) != bool(second.get('restored'))
     assert first['session_anchor'] == second['session_anchor']
     assert first['status'] == second['status'] == 'active'
     assert first['scope_id'] is second['scope_id'] is None
@@ -97,11 +98,45 @@ def test_restore_rejects_non_chats_and_unknown_ids(management_http):
         channel = upsert_scope(conn, platform='telegram', scope_type='channel', native_id='abc', now=NOW)
         _insert_session(conn, 'foreign', channel)
         sessions.archive_session(conn, 'foreign')
-    for sid, code in [('foreign', 'not_chat'), (WORKSPACE_NOTICE_SESSION_ID, 'reserved_session'),
+        background = _chat(conn, visibility='background')
+        sessions.archive_session(conn, background)
+    for sid, code in [(background, 'not_chat'), ('foreign', 'not_chat'), (WORKSPACE_NOTICE_SESSION_ID, 'reserved_session'),
                       ('ses_main', 'reserved_session'), ('absent', 'not_found')]:
         response = client('POST', f'/api/sessions/{sid}/restore')
         assert response.status_code in (403, 404, 409)
         assert response.get_json()['code'] == code
+
+
+def test_codex_routes_the_next_turn_in_the_same_process(management_http):
+    from modules.agents.codex.session import CodexSessionManager
+    from modules.agents.codex.turn_state import CodexTurnRegistry
+    from tests.codex_generation_support import codex_agent_shell
+
+    agent = codex_agent_shell()
+    agent._session_mgr = CodexSessionManager()
+    agent._turn_registry = CodexTurnRegistry()
+    with get_cached_sqlite_engine().begin() as conn:
+        sid = _chat(conn)
+        original = sessions.get_session(conn, sid)['session_anchor']
+        agent._session_mgr.set_thread_id(original, 'thread')
+        sessions.archive_session(conn, sid)
+        restored = sessions.restore_session(conn, sid)
+    request = SimpleNamespace(base_session_id=restored['session_anchor'], composite_session_id=sid,
+                              context=SimpleNamespace(platform_specific={}))
+    agent._session_mgr.set_thread_id(request.base_session_id, 'thread')
+    agent._prompt_state_agent_session_id = Mock(return_value=sid)
+    agent._resolve_codex_agent_settings = Mock(return_value=(None, None, None, None))
+    agent._write_caller_env_script = Mock()
+    agent._build_input = Mock(return_value=[{'type': 'text', 'text': 'continue'}])
+
+    async def send(method, params):
+        assert method == 'turn/start' and params['threadId'] == 'thread'
+        started = {'threadId': 'thread', 'turn': {'id': 'new'}}
+        assert agent._find_request_for_notification('turn/started', started) is request
+        return started
+
+    asyncio.run(agent._start_turn(SimpleNamespace(send_request=send), request, 'thread'))
+    assert agent._find_request_for_thread('thread') is request
 
 
 def test_opencode_validates_the_old_native_id_on_the_next_request(management_http):
