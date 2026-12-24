@@ -4361,10 +4361,11 @@ async fn switch_commit_failure_recovers_via_abort_commit_retry_and_accepts_next_
     assert!(action(&f.client, ClientAction::GetState).await.ok);
 
     f.view.open_failure.store(false, Ordering::SeqCst);
-    f.http.replies.lock().unwrap().extend([
-        ("/api/mobile/session", ok(session.clone())),
-        ("/api/session", Reply::Ready(ready("account-a", "two"))),
-    ]);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "two", Reply::Ready(ready("account-a", "two"))));
     let next_choice = action(
         &f.client,
         ClientAction::SelectInstance {
