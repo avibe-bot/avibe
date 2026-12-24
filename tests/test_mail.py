@@ -92,6 +92,42 @@ def test_paired_label_uses_only_final_suffix_and_letters_keep_their_written_addr
         assert instance_label(store.config) == "local"
 
 
+def test_explicit_local_addresses_resolve_open_names_but_handles_and_replies_do_not(store):
+    from core import mail_names as names
+    from core.handlers.mail import _resolve_send_target
+
+    store.config.remote_access.vibe_cloud = VibeCloudRemoteAccessConfig(
+        enabled=True, public_url="https://here-app.example.org", instance_id="example", instance_secret="fixture",
+    )
+    with store.engine.begin() as conn:
+        # Bob's writing name is desk. The separate name bob belongs to Carol.
+        conn.execute(mail_names.update().filter_by(bot="bob").values(name="desk"))
+        for name in ("bob", "7--desk"):
+            names.edit(conn, "add", {"bot": "carol", "name": name})
+
+    def deliver(to, session="ses_alice"):
+        target, remote = _resolve_send_target(to, "here")
+        assert remote is None
+        return store.create(session, target, "", "")
+
+    for addr in ("bob@here", "BOB@LOCAL.AVIBE.EMAIL", "7--desk@here.avibe.email", "7--desk@local"):
+        envelope = deliver(addr)
+        assert envelope.to_bot == "carol" and envelope.to_addr.partition("@")[0] == "carol"
+    assert store.unread_count("carol") == 4 and not store.unread_count("bob")
+    assert deliver("bob").to_bot == "bob"
+    with pytest.raises(MailError, match="unknown_bot"):
+        deliver("7--desk")
+    with pytest.raises(MailError, match="self_address"):
+        deliver("bob@here", "ses_carol")
+    parent = deliver("alice", "ses_bob")
+    assert store.create("ses_alice", parent.from_bot, "", "", reply_to=parent.id).to_bot == "bob"
+    with store.engine.begin() as conn:
+        names.edit(conn, "close", {"bot": "carol"})
+    assert deliver("bob@here").to_bot == "bob"
+    with pytest.raises(MailError, match="unknown_bot"):
+        deliver("7--desk@local")
+
+
 @pytest.mark.parametrize("label", ["local", "one-2", "3"])
 def test_address_roundtrip(label):
     address = Address("test-bot", label)
@@ -110,7 +146,7 @@ def test_refuse_malformed_and_remote_addresses(text, code):
         Address.parse(text)
 
 
-def test_only_open_names_enable_mail_but_old_reads_survive_close(store):
+def test_only_open_names_enable_mail_but_old_reads_survive_close(store, monkeypatch):
     letter = store.create("ses_alice", "bob", "", "body")
     with store.engine.begin() as conn:
         conn.execute(state_meta.insert().values(key="experimental.mailbox", value_json='{"enabled":true}', updated_at="t"))
@@ -124,6 +160,12 @@ def test_only_open_names_enable_mail_but_old_reads_survive_close(store):
     assert store.list_for("bob")[0].id == letter.id
     assert store.read("bob", [letter.id], "ses_bob")[0].body == "body"
     assert store.list_for("alice", sent=True)[0].id == letter.id
+    assert store.caller("", owner=True, history=True) == ""
+    assert store.log()[0].id == letter.id
+    _at(monkeypatch, days=2)
+    assert store.purge(1) == 1
+    with store.engine.begin() as conn:
+        conn.execute(state_meta.delete().filter_by(key="letters.preview"))
     sql = []
     event.listen(store.engine, "before_cursor_execute", lambda c, cur, stmt, *rest: sql.append(stmt))
     for call in (lambda: store.create("", "bob", "", ""), store.log, lambda: store.purge(1),

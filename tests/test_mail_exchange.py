@@ -29,7 +29,7 @@ from storage import models
 from storage.db import get_cached_sqlite_engine
 from tests.mail_relay_double import Connection, Pipes, RelayDouble, key_id, uid
 from tests.test_mail import _seed
-from tests.test_mail_peer import _friend, _owner
+from tests.test_mail_peer import _friend, _legacy_hold, _opened, _owner
 from vibe import mail_custody as custody, mail_identity as identity
 
 
@@ -802,6 +802,19 @@ def test_state_notes_and_key_change_relookup(homes):
     assert len(server.rows) == 2
 
 
+def test_legacy_failure_notes_do_not_stop_collection_of_current_notes(homes):
+    homes.start()
+    expected = {}
+    for outcome in (Outcome.NO_SUCH_BOT, Outcome.UNVERIFIED_SENDER, Outcome.REFUSED):
+        sent = homes.send()
+        expected[sent.letter_id] = outcome
+        row_id = next(key for key, row in homes.relay.rows.items() if row.row["letter_id"] == sent.letter_id)
+        homes.relay.note(row_id, outcome.value)
+    homes.tick("One")
+    assert not homes.relay.notes
+    assert {key: homes.outcome("One", key) for key in expected} == expected
+
+
 def test_no_sender_lookup_on_pull_and_first_note_wins(homes):
     homes.start()
     server = homes.relay
@@ -885,10 +898,15 @@ def _hold_after_rotation(homes):
     del homes.relay.keys["One"], homes.relay.registered["One"]
     assert homes.tick("One", restart=True) == State.READY
     assert homes.send().outcome == Outcome.ACCEPTED
-    homes.make_friends()  # Test a previously held pin despite matching admission.
+    homes.make_friends()
+    store = homes.store("Two")
+    row, = homes.relay.rows.values()
+    peer = homes.relay.keys["One"]
+    opened = _opened(peer, row.row["letter_id"], homes.relay.keys["Two"])
+    sealed = row.row["sealed"]
+    _legacy_hold(store, peer, opened=opened, sealed=custody.decode_field(sealed, len(sealed) * 3 // 4))
     assert homes.tick("Two") == State.READY and len(homes.received()) == 1
-    binding = Binding("https://backend.test", "Two")
-    return PeerMailStore(MailStore(homes.use("Two").engine), binding, "two")
+    return store
 
 
 def test_approved_hold_survives_restart_without_second_disposition(homes):

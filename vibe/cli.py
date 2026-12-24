@@ -19107,6 +19107,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("topic", "archive"): "owner",
     ("topic", "unarchive"): "owner",
     ("topic", "read"): "owner",
+    ("mail", "addresses"): "owner",
     ("mail", "send"): "owner",
     ("mail", "read"): "owner",
     ("mail", "list"): "owner",

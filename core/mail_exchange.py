@@ -24,7 +24,7 @@ from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_exchange_work import binding_tag, read_marker
-from core.mail_peer import Opened, PeerMailStore, Sealed, Wait
+from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait
 from core.mail_pins import Binding, Peer
 from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Returned, Row
 from storage.device_registry import pairing_retired
@@ -68,6 +68,7 @@ class Outcome(str, Enum):
     BLOCKED = "blocked"
     WAITING = "waiting"
     GIVEN_UP = "given_up"
+    WITHDRAWN = "withdrawn"
     PAIRING_RESET = "pairing_reset"
     NOT_CONFIRMED = "not_confirmed"
     FAILED = "failed"
@@ -451,12 +452,10 @@ class _Round:
         if isinstance(opened, custody.MailOpenUnavailable):
             raise custody.MailCustodyError(authorization_required=opened.authorization_required)
         if isinstance(opened, custody.MailOpenRejected):
-            return self.commit(self.store.reject_unreadable, recipient_key_id=row.key_id, relay_row_id=row.id)
+            return Decision("refused", "unreadable")
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
                        opened.sender_sign_key, opened.sender_key_id)
-        sealed = row.letter["sealed"]
-        return self.commit(self.store.receive, facts, opened.content, relay_row_id=row.id,
-                           sealed=custody.decode_field(sealed, len(sealed) * 3 // 4))
+        return self.commit(self.store.receive, facts, opened.content, relay_row_id=row.id)
 
     def pull(self) -> None:
         service = self.exchange

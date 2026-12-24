@@ -16,7 +16,7 @@ from storage.models import mail_decisions, mail_friends, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
 from tests.test_mail_identity import synthetic_slots as synthetic_slots
-from tests.test_mail_peer import BINDING, BOB, HOME, OTHER, PRIVATE, ROTATED, _friend, _owner, _from_friend as _receive
+from tests.test_mail_peer import BINDING, BOB, HOME, OTHER, PRIVATE, ROTATED, _friend, _legacy_hold, _owner, _from_friend as _receive
 from vibe import binding_admission as gate, binding_reset as reset
 from vibe.mail_identity import mail_key_path
 
@@ -99,10 +99,10 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert previous.attempting(old, b"sealed")
     client.remember_address()
     assert client.status(old).reason == "not_confirmed"
-    assert _receive(client, ROTATED, to_bot="desk").action == "held"
+    assert _legacy_hold(client, ROTATED).action == "held"
     owner = _owner(client)
     owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
-    assert _receive(client, BOB, to_bot="desk").action == "held"
+    assert _legacy_hold(client, BOB).action == "held"
     owner.block(BOB.instance_id)
     for key in (by_block, held, by_change, by_expiry):
         assert client.status(key).reason == "not_confirmed"

@@ -198,8 +198,7 @@ async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatc
 
 @pytest.mark.asyncio
 async def test_no_mailbox_exits_after_one_read_and_local_nudge_restarts(paired, monkeypatch):
-    from core import mail
-    from storage.models import mail_names
+    from core import mail, mail_names
 
     homes, calls = paired
     engine = homes.use("One").engine
@@ -217,7 +216,7 @@ async def test_no_mailbox_exits_after_one_read_and_local_nudge_restarts(paired, 
         now += 60
         assert reads.call_count == 1 and not calls and ring._keys is None and not wakes
         with engine.begin() as conn:
-            conn.execute(mail_names.update().values(closed_at=None))
+            mail_names.edit(conn, "open", {"bot": "alice"})
         ring.nudge(wake=True)
         await _until(lambda: ring._keys and wakes)
         assert ring._thread.is_alive() and len(calls) == 1

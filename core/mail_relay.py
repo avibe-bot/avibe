@@ -500,8 +500,8 @@ class Relay:
         for item in _batch(obj, "notes"):
             _exact(item, "id", "letter_id", "reason")
             row_id = _uuid(item["id"])
-            _require(row_id not in seen and item["reason"] in (
-                "refused", "unreadable", "expired", "key_replaced"))
+            # Collection can include pre-upgrade notes alongside current refusals.
+            _require(row_id not in seen and isinstance(item["reason"], str) and item["reason"] in mail.RELAY_NOTES)
             seen.add(row_id)
             notes.append(Note(row_id, _uuid(item["letter_id"]), item["reason"]))
         return notes

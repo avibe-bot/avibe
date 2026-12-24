@@ -304,6 +304,21 @@ async def test_busy_bot_never_steered_and_only_current_count_reaches_dispatch_an
     assert len(_items(handler)) == 1
 
 
+async def test_unread_notice_after_close_still_has_readable_history(mailbox):
+    from core.mail_names import edit
+
+    store, handler = mailbox
+    old = _send(store)
+    with store.engine.begin() as conn:
+        edit(conn, "close", {"bot": "bob"})
+    assert not store.addresses("ses_bob")
+    item, = _items(handler)
+    await handler.process(item)
+    assert [row["dispatch_text"] for row in _rows(store.engine)] == [mail_notice_text(1)]
+    assert store.read_batch("bob", 1, "ses_bob")[0][0].id == old.id
+
+
+@pytest.mark.asyncio
 async def test_reread_of_old_letter_does_not_cancel_two_new_arrivals(mailbox):
     store, handler = mailbox
     old = _send(store)

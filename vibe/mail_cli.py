@@ -46,12 +46,11 @@ _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _BODY_KEEP_CC = frozenset({"\n", "\t"})
-NON_ERROR_OUTCOMES = frozenset({"accepted", "taken", "waiting", "held"})
+NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
 _REFUSED = "Not delivered: {to_addr} does not take it. The name may be wrong or closed; which of the two is not told."
 # ``{avibe}`` is the part of the address after the @.
 OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Left at avibe.bot for {to_addr}. `vibe mail list --sent` shows when its Avibe has taken it.",
-    "taken": "The Avibe of {to_addr} has the letter. Whether it was read is never told.",
+    "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
     "refused": _REFUSED,
     "no_such_bot": _REFUSED,
     "unreadable": "Not delivered: the Avibe of {to_addr} could not open the letter.",
@@ -71,12 +70,13 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "None is open there, or it no longer lets this one in; which of the two is not told."
     ),
     "held": (
-        "Not sent yet: {avibe} has a new key. "
-        "Your user is asked whether it is still the same; the letter leaves after a yes."
+        "Not sent: {avibe} has a new key. "
+        "Your user has to remove it from the friends and add it again; then write again."
     ),
     "blocked": "Not sent: your user has blocked {avibe} since its key changed.",
     "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
     "given_up": "Not sent: it could not go out within 24 hours.",
+    "withdrawn": "Not sent: the name it was written from is closed, or {avibe} is no longer a friend.",
     "no_exchange": "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",
@@ -277,6 +277,8 @@ def print_result(verb: str, result: dict) -> None:
         if more > 0:
             print(f"\nmore: {more}" if letters else f"more: {more}")
     elif verb == "addresses":
+        if not result["addresses"]:
+            print(_NO_OWN_MAILBOX)
         for item in result["addresses"]:
             writes = "  writes from this one" if item.get("writes_from") else ""
             note = f"  note: {_quote_subject(item['note'])}" if item.get("note") else ""

@@ -11,14 +11,13 @@ from sqlalchemy.engine import Connection
 
 from core import mail
 from core.mail import MailError, MailStore
-from core.mail_pins import Binding, Peer, PinChange, _install, ask, blocked, snapshot, validate_peer
+from core.mail_pins import Binding, Peer, PinChange, _install, ask, remember_local, snapshot, validate_peer
 from storage.models import (
     mail_changes as changes, mail_decisions as decisions, mail_held as held, mail_outbox as outbox, mail_pins as pins,
 )
 from vibe.authorization import AuthorizationContext, current_invocation_authority, require_room_owner
 
 MAX_HELD = 100
-MAX_HELD_BYTES = 4 * 1024 * 1024
 RETENTION = timedelta(days=14)
 BLOCKED = "blocked"
 
@@ -49,23 +48,20 @@ def expire(conn: Connection, binding: Binding, now: datetime, sender_id: str | N
     return conn.execute(query.where(held.c.expires_at <= now.isoformat())).rowcount
 
 
-def keep(conn: Connection, change: PinChange, recipient_key_id: str, letter_id: str, sealed: bytes, now: datetime) -> bool:
-    sender = change.current.instance_id
-    expire(conn, change.binding, now, sender)
-    scope = dict(**asdict(change.binding), sender_id=sender)
-    count, size = conn.execute(select(func.count(), func.sum(func.length(held.c.sealed))).select_from(held)
-                               .filter_by(**scope)).one()
-    if count >= MAX_HELD or (size or 0) + len(sealed) > MAX_HELD_BYTES:
-        conn.execute(changes.update().filter_by(**asdict(change.binding), instance_id=sender, state="pending")
-                     .values(overflow=changes.c.overflow + 1))
-        return False
-    aging = blocked(conn, change.binding, sender)
-    conn.execute(held.insert().values(
-        **scope, recipient_key_id=recipient_key_id, letter_id=letter_id, sealed=sealed,
-        change_json=change.encode(), arrived_at=now.isoformat(),
-        state="aging" if aging else "pending", expires_at=(now + RETENTION).isoformat() if aging else None,
-    ))
-    return True
+def follow_friend(conn: Connection, binding: Binding, local_label: str, peer: Peer, now: datetime) -> None:
+    """The authorized pair settles its own pin, never a pending letter from an old friendship."""
+    scope = asdict(binding)
+    remember_local(conn, binding, local_label)
+    _install(conn, snapshot(conn, binding, peer))
+    mark_ready(conn, binding, peer, now)
+    resolved = conn.execute(changes.delete().filter_by(**scope, instance_id=peer.instance_id,
+                                                       state="pending", key_id=peer.key_id))
+    if resolved.rowcount:
+        conn.execute(held.update().filter_by(**scope, sender_id=peer.instance_id, state="pending").values(
+            state="aging", expires_at=(now + RETENTION).isoformat()))
+        c = outbox.c
+        mail.outbox_end(conn, (c.backend_origin == binding.backend_origin) & (c.local_instance_id == binding.local_instance_id)
+                        & (c.target_id == peer.instance_id) & (c.state == "held"), "withdrawn")
 
 
 def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) -> None:

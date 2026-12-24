@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -40,7 +40,6 @@ HEADER = dict(v=2, type="letter", **{"from": "bob", "to": "alice"}, from_avibe="
 
 
 def _friend(conn, peer, binding=BINDING, state="friend"):
-    from dataclasses import asdict
     from sqlalchemy.dialects.sqlite import insert
 
     conn.execute(insert(models.mail_friends).values(**asdict(binding), **asdict(peer), request=REQUEST, state=state)
@@ -61,17 +60,45 @@ def _opened(peer=BOB, letter_id=None, recipient=HOME):
 
 
 def _from_friend(client, peer=BOB, **options):
-    """Exercise the underlying pin/hold layer with an explicitly authorized pair."""
+    """Set up an authorized friend for a local storage test."""
     with client.store.engine.begin() as conn:
         _friend(conn, peer, client.binding)
     return _receive(client, peer, **options)
+
+
+def _legacy_hold(client, peer, *, opened=None, sealed=b"opaque", dropped=False):
+    """Seed the pre-upgrade sealed row and its decision. New arrivals never create holds."""
+    from core import mail_holds, mail_pins
+
+    opened = opened or _opened(peer)
+    scope = asdict(client.binding)
+    with client.store.engine.begin() as conn:
+        _friend(conn, peer, client.binding)
+        change = mail_pins.check_pin(conn, client.binding, client.local_label, peer)
+        assert change is not None
+        key = dict(**scope, sender_id=peer.instance_id, recipient_key_id=opened.recipient_key_id,
+                   letter_id=opened.letter_id)
+        now = mail._now()
+        if dropped:
+            changes = models.mail_changes
+            conn.execute(changes.update().filter_by(**scope, instance_id=peer.instance_id).values(overflow=changes.c.overflow + 1))
+        else:
+            aging = mail_pins.blocked(conn, client.binding, peer.instance_id)
+            conn.execute(models.mail_held.insert().values(
+                **key, sealed=sealed, change_json=change.encode(), arrived_at=now.isoformat(),
+                state="aging" if aging else "pending", expires_at=(now + mail_holds.RETENTION).isoformat() if aging else None,
+            ))
+        conn.execute(models.mail_decisions.insert().values(
+            **key, kind=1, sender_key_id=peer.key_id, action="dropped" if dropped else "held", charged_at=now.isoformat(),
+        ))
+    return _receive(client, peer, opened=opened)
 
 
 def _receive(client, peer=BOB, *, opened=None, content=None, relay_row_id="row", **changes):
     if "to_bot" in changes:
         changes["to"] = changes.pop("to_bot")
     return client.receive(opened or _opened(peer), _frame(HEADER | changes) if content is None else content,
-                          sealed=b"opaque", relay_row_id=relay_row_id)
+                          relay_row_id=relay_row_id)
 
 
 @pytest.fixture
@@ -224,7 +251,7 @@ def test_failed_decision_write_rolls_back_pin_letter_notice_and_hold(client):
         event.listen(engine, "before_cursor_execute", interrupt)
         try:
             with pytest.raises(RuntimeError, match="interrupted"):
-                _receive(client, peer)
+                _from_friend(client, peer)
         finally:
             event.remove(engine, "before_cursor_execute", interrupt)
         with engine.connect() as conn:
@@ -340,7 +367,7 @@ def test_invalid_content_or_recipient_never_even_reads_pins(client, monkeypatch)
                   dict(sender_key_id="wrong"), dict(kind=2, sender_id="smtp.avibe.email", sender_seal_key=None)):
         reason = "refused" if facts.get("sender_id") == "wrong" else "unreadable"
         assert _receive(client, opened=replace(_opened(), **facts), content=b"?") == Decision("refused", reason)
-    unknown = client.receive(_opened(), b"?", relay_row_id="row", sealed=b"?")
+    unknown = client.receive(_opened(), b"?", relay_row_id="row")
     assert unknown == Decision("refused", "unreadable")
     assert not any(name in stmt for name in ("mail_pins", "mail_addresses", "mail_retired_keys") for stmt in sql)
     assert not client.store.log()
@@ -414,8 +441,8 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     assert _from_friend(client).action == "stored"
     assert _from_friend(client, replace(BOB, label="renamed")).action == "stored"
     reassigned = replace(OTHER, label=BOB.label)
-    assert _from_friend(client, reassigned).action == "held"
-    assert _from_friend(client, ROTATED).action == "held"
+    assert _legacy_hold(client, reassigned).action == "held"
+    assert _legacy_hold(client, ROTATED).action == "held"
     assert client.queue("ses_alice", reassigned, "bob", "", "").state == "held"
     assert not client.pending() and len(client.store.list_for("alice")) == 2
     with client.store._connection(write=True) as conn:
@@ -432,7 +459,7 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     owner.approve(replacement.instance_id, replacement.key_id, replacement.change.current.label, updated)
     for rollback in (BOB, replace(BOB, sign_key="new"), replace(BOB, seal_key="new"),
                      replace(BOB, seal_key="a1", sign_key="new"), replace(BOB, seal_key="new", sign_key="x3")):
-        assert _from_friend(client, rollback).action == "held"
+        assert _legacy_hold(client, rollback).action == "held"
         question = next(q for q in owner.questions() if q.change.current == rollback)
         with pytest.raises(MailError, match="retired_key"):
             owner.approve(question.instance_id, question.key_id, question.change.current.label, rollback)

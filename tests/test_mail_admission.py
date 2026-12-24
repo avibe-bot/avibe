@@ -10,9 +10,9 @@ from core import mail_names
 from core.mail import Address, MailError
 from core.mail_content import build_content, parse_content
 from core.mail_peer import Decision
-from storage.models import mail_friends, mail_names as names, mail_outbox
+from storage.models import mail_decisions, mail_friends, mail_names as names, mail_outbox, mail_pins
 from tests.test_mail_peer import (
-    BOB, HEADER, REQUEST, ROTATED, _frame, _opened, _receive, client as client, clients as clients,
+    BOB, HEADER, REQUEST, ROTATED, _frame, _friend, _opened, _owner, _receive, client as client, clients as clients,
 )
 
 
@@ -59,7 +59,7 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     assert exc.value.details == {"name": alias}
     assert client.save_seal(answer.letter_id, BOB, b"reply")
     assert client.attempting(answer.letter_id, b"reply") is None
-    assert client.status(answer.letter_id).reason == "given_up"
+    assert client.status(answer.letter_id).reason == "withdrawn"
     assert client.save_seal(new.letter_id, BOB, b"fresh")
     assert client.attempting(new.letter_id, b"fresh") is not None
     for name in (alias, "never-here"):
@@ -105,6 +105,59 @@ def test_only_the_named_request_from_the_asked_pair_can_accept_and_store(client)
     assert _receive(client) == Decision("refused", "refused")
 
 
+def test_only_the_pinned_pair_can_record_a_decision_for_a_letter(client):
+    actual = _opened()
+    with client.store.engine.begin() as conn:
+        conn.execute(mail_friends.delete().filter_by(instance_id=BOB.instance_id))
+    assert _receive(client, opened=actual) == Decision("refused", "refused")
+    with client.store.engine.begin() as conn:
+        _friend(conn, BOB)
+    assert _receive(client, opened=_opened(ROTATED, actual.letter_id)) == Decision("refused", "unreadable")
+    with client.store.engine.connect() as conn:
+        assert not conn.execute(select(mail_decisions)).first()
+    saved = _receive(client, opened=actual)
+    assert saved.arrival and saved.receipt == HEADER["receipt"]
+    assert _receive(client, opened=replace(actual, recipient_key_id="other")) == saved
+
+
+def test_matching_answer_after_readding_a_changed_friend_replaces_the_old_pin(client):
+    assert _receive(client).arrival
+    with client.store.engine.begin() as conn:
+        conn.execute(mail_friends.delete().filter_by(instance_id=BOB.instance_id))
+        _friend(conn, ROTATED, state="asked")
+    answer = _receive(client, ROTATED)
+    assert answer.arrival and answer.receipt == HEADER["receipt"] and not _owner(client).questions()
+    with client.store.engine.connect() as conn:
+        assert conn.scalar(select(mail_friends.c.state).filter_by(instance_id=BOB.instance_id)) == "friend"
+        assert conn.scalar(select(mail_pins.c.key_id).filter_by(instance_id=BOB.instance_id)) == ROTATED.key_id
+    assert len(client.store.log()) == 2
+
+
+@pytest.mark.parametrize("closed", ["name", "friend"])
+def test_withdrawn_sender_cannot_open_a_key_question(client, closed):
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    with client.store.engine.begin() as conn:
+        if closed == "name":
+            mail_names.edit(conn, "close", {"bot": "alice"})
+        else:
+            conn.execute(mail_friends.delete().filter_by(instance_id=BOB.instance_id))
+    assert client.prepare(key, ROTATED) is None
+    assert client.status(key).reason == "withdrawn" and not _owner(client).questions()
+
+
+def test_legacy_decisions_prefer_the_stored_letter_across_receiving_keys(client):
+    actual = _opened()
+    with client.store.engine.begin() as conn:
+        for key, action in (("a", "refused"), ("b", "stored"), ("c", "refused")):
+            conn.execute(mail_decisions.insert().values(
+                backend_origin=client.binding.backend_origin, local_instance_id=client.binding.local_instance_id,
+                recipient_key_id=key, sender_id=BOB.instance_id, sender_key_id=BOB.key_id, kind=1,
+                letter_id=actual.letter_id, action=action, row_id="original" if action == "stored" else None,
+            ))
+    assert _receive(client, opened=actual) == Decision("stored", row_id="original")
+    assert not client.store.log()
+
+
 def test_dispatch_rechecks_the_friend_in_the_writer_transaction(client):
     for state in ("paused", "ended", "stopped"):
         key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
@@ -113,15 +166,40 @@ def test_dispatch_rechecks_the_friend_in_the_writer_transaction(client):
             conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state=state))
         assert client.save_seal(key, BOB, b"sealed")
         assert client.attempting(key, b"sealed") is None
+        assert client.status(key).reason == "withdrawn"
         assert _receive(client) == Decision("refused", "refused")
         with client.store.engine.begin() as conn:
             conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state="friend"))
-    for attempted in (False, True):
-        key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
-        if attempted:
+
+
+def test_new_friendship_does_not_release_old_letters_after_a_key_change(client):
+    old = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    assert client.prepare(old, ROTATED) is None and client.status(old).state == "held"
+    with client.store.engine.begin() as conn:
+        conn.execute(mail_friends.delete().filter_by(instance_id=BOB.instance_id))
+        _friend(conn, ROTATED)
+        conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(request=str(uuid4())))
+    _owner(client).approve(ROTATED.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
+    assert client.prepare(old, ROTATED) is None and client.status(old).reason == "withdrawn"
+    fresh = client.queue("ses_alice", ROTATED, "bob", "", "").letter_id
+    assert client.prepare(fresh, ROTATED) and client.save_seal(fresh, ROTATED, b"fresh")
+    assert client.attempting(fresh, b"fresh", peer=ROTATED)
+
+
+@pytest.mark.parametrize("boundary", ["activation", "prepare", "attempting"])
+def test_legacy_material_never_becomes_a_submission_or_a_timeout(client, boundary):
+    for missing in ("request", "receipt"):
+        for attempted in (False, True):
+            key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
             assert client.save_seal(key, BOB, b"sealed")
-            assert client.attempting(key, b"sealed")
-        with client.store.engine.begin() as conn:
-            conn.execute(mail_outbox.update().filter_by(letter_id=key).values(receipt=None, request=None))
-        assert client.prepare(key, BOB) is None
-        assert client.status(key).reason == ("not_confirmed" if attempted else "given_up")
+            if attempted:
+                assert client.attempting(key, b"sealed")
+            with client.store.engine.begin() as conn:
+                conn.execute(mail_outbox.update().filter_by(letter_id=key).values({missing: None}))
+            if boundary == "activation":
+                client.remember_address()
+            elif boundary == "prepare":
+                assert client.prepare(key, BOB) is None
+            else:
+                assert client.attempting(key, b"sealed") is None
+            assert client.status(key).reason == ("not_confirmed" if attempted else "failed")
