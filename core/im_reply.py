@@ -123,6 +123,8 @@ def _bound_rooms(handles):
 
 def bound_room_counts(conn: Connection, handles: list[str]) -> dict[str, dict[str, int]]:
     """Count explicit settings, including those retained after a Bot is removed."""
+    if not handles:
+        return {}
     result = {handle: {"groups": 0, "direct": 0} for handle in handles}
     for scope_id, handle in conn.execute(_bound_rooms(handles)):
         result[handle]["direct" if scope_id.split("::", 2)[1] == "user" else "groups"] += 1

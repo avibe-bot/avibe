@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 
-from sqlalchemy import case, func, literal_column, or_, select
+from sqlalchemy import func, literal_column, select
 
 from core.bots import BotService
 from core.im_reply import bound_room_counts
-from storage import context_visibility, messages_service
+from storage import context_visibility, message_deliveries, quota_waits
 from storage.db import get_cached_sqlite_engine
 from storage.models import (
     MESSAGE_TURN_ID_SQL, agent_runs, agent_sessions, messages, session_turns, session_who_lines,
@@ -19,18 +19,22 @@ from vibe.ui_compat import g, jsonify
 def _failure(conn, sid, turn_id, at):
     # Never use provider diagnostics or terminal evidence as a substitute for
     # what was actually written to this conversation.
+    # Keep only the turn expression in WHERE so even a missing notice seeks
+    # ix_messages_turn_id instead of walking the whole Bot transcript.
     m = messages.c
-    metadata = case((func.json_valid(m.metadata_json), m.metadata_json))
+    stmt = select(m.created_at, m.id, m.session_id, m.author, m.type, m.metadata_json,
+                  m.content_text, m.context_seq).where(literal_column(MESSAGE_TURN_ID_SQL) == turn_id)
     with context_visibility.scope(conn, sid) as mask:
-        key = conn.scalar(select(m.id).where(
-            literal_column(MESSAGE_TURN_ID_SQL) == turn_id,
-            m.session_id == sid, m.author == "agent", *context_visibility.visible(mask, messages),
-            or_(m.type == "error", (m.type == "notify") &
-                (func.json_extract(metadata, "$.event") == "backend_failure")),
-        ).order_by(m.created_at.desc(), m.id.desc()).limit(1))
-    message = messages_service.get_message(conn, key, session_id=sid) if key else None
-    if message and message["text"]:
-        return {"text": message["text"], "at": at}
+        for row in sorted(conn.execute(stmt), key=lambda r: (r.created_at, r.id), reverse=True):
+            if row.session_id != sid or row.author != "agent" or not row.content_text:
+                continue
+            if mask and not mask.message(sid, row.id, row.context_seq):
+                continue
+            meta = message_deliveries._json_object(row.metadata_json)
+            if row.type == "error" or (row.type == "notify" and meta.get("event") == "backend_failure"
+                                        and not meta.get("detached")):
+                # Only the stored public sentence, never a live quota projection.
+                return {"text": row.content_text, "at": at}
     return {"code": "turn_failed", "at": at}
 
 
@@ -41,16 +45,20 @@ def add_roster_facts(conn, rows: list[dict]) -> None:
     s, w, t = agent_sessions.c, session_who_lines.c, session_turns.c
     latest = select(t.id).where(
         t.session_id == s.id, t.state == "terminal", t.terminal_outcome != "not_written",
-    ).order_by(t.created_at.desc(), t.id.desc()).limit(1).correlate(agent_sessions).scalar_subquery()
+    ).order_by(t.created_at.desc(), t.terminal_at.desc(), t.id.desc()).limit(1).correlate(agent_sessions).scalar_subquery()
     stmt = select(s.id, w.line, w.set_at, t.id, t.terminal_outcome, t.terminal_at).select_from(
         agent_sessions.outerjoin(session_who_lines, w.session_id == s.id).outerjoin(session_turns, t.id == latest)
     ).where(s.id.in_([row["session_id"] for row in rows]))
     facts = {sid: values for sid, *values in conn.execute(stmt)}
+    # A pending self-continuation isn't a final failure for anyone. Use only
+    # membership here; bots_list separately fences wait details by subject.
+    failed = [sid for sid, values in facts.items() if values[3] == "failed"]
+    pending = quota_waits.visible_heads(conn, failed) if failed else {}
     rooms = bound_room_counts(conn, [row["handle"] for row in rows])
     for row in rows:
         sid = row["session_id"]
-        line, stamp, turn, outcome, at = facts[sid]
-        error = _failure(conn, sid, turn, at) if outcome == "failed" else None
+        line, stamp, turn, outcome, at = facts.get(sid, (None,) * 5)
+        error = _failure(conn, sid, turn, at) if outcome == "failed" and sid not in pending else None
         row.update(line=line, line_set_at=stamp, last_turn_failed=error is not None,
                    last_turn_error=error, rooms=rooms[row["handle"]])
 
