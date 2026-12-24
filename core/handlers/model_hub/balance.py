@@ -183,7 +183,8 @@ def _time(value: object) -> Optional[datetime]:
 
 def _week_end(started: Optional[datetime]) -> Optional[datetime]:
     try:
-        return started + timedelta(days=7) if started is not None else None
+        # In UTC, as it is written: a local year 9999 can be past the last writable moment.
+        return started.astimezone(timezone.utc) + timedelta(days=7) if started is not None else None
     except OverflowError:
         return None
 
@@ -924,9 +925,9 @@ class BalanceBook:
                 _stored_number(amount["amount"])
             for limit in figures["limits"]:
                 _stored_number(limit["used"])
-                if limit["limit"] is not None:
-                    _stored_number(limit["remaining"])
-                    _stored_number(limit["used_pct"])
+                for name in ("limit", "remaining", "used_pct"):
+                    if limit[name] is not None:
+                        _stored_number(limit[name])
                 _moment(limit["resets_at"])
             readings[str(source_id)] = _Reading((ref, generation), figures, _stored_time(row["fetched_at"]))
         balances = [

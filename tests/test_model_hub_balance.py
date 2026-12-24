@@ -186,8 +186,9 @@ def test_sub2api_plan_reports_each_period_and_marks_the_unlimited_one():
     # The relay clears a finished week at the next request only; until then its figure is last week's.
     assert parse_sub2api(json.dumps(PLAN), now=NOW + timedelta(days=5))["limits"][1]["used"] == 0
     assert parse_sub2api(json.dumps({**PLAN, "subscription": None}), now=NOW)["limits"] == []
-    far = {**PLAN["subscription"], "weekly_window_start": "9999-12-30T00:00:00Z"}
-    assert parse_sub2api(json.dumps({**PLAN, "subscription": far}), now=NOW)["limits"][1]["resets_at"] is None
+    for far in ("9999-12-30T00:00:00Z", "9999-12-24T23:00:00-05:00"):
+        plan = {**PLAN["subscription"], "weekly_window_start": far}
+        assert parse_sub2api(json.dumps({**PLAN, "subscription": plan}), now=NOW)["limits"][1]["resets_at"] is None
 
 
 def test_deepseek_reports_each_currency():
@@ -424,7 +425,8 @@ async def test_a_clock_set_back_ends_no_reading_for_good():
         "grant": ["cred_a", None], "fetched_at": "2026-12-24T11:59:00Z",
         "figures": {"basis": "balance", "balances": balances, "limits": limits, "expires_at": None, "expiry_known": False,
                     "currency": "USD", "today_spend": None, "month_spend": None},
-    }}}}}) for balances, limits in ((None, []), ([{"amount": float("nan")}], []), ([], "bad"), ([], [{"used": "\ud800"}]))),
+    }}}}}) for balances, limits in ((None, []), ([{"amount": float("nan")}], []), ([], "bad"), ([], [{"used": "\ud800"}]),
+                                   ([], [{"limit": None, "used": 1, "remaining": "bad", "used_pct": None, "resets_at": None}]))),
     "", "{}", '{"version":2,"accounts":{},"sites":{}}', '{"version":1,"accounts":{"x":{"readings":{"a":1}}},"sites":{}}',
     "[" * 200_000,
 ])
