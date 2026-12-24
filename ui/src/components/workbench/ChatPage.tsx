@@ -5146,12 +5146,11 @@ export const ChatPage: React.FC = () => {
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
           onStop={partnerTopic || (isBotTarget && !canManageBots) ? undefined : stopMessage}
-          attachable={!partnerTopic}
           busy={working}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
-          // A partner's topic takes words only: a mention would be refused.
+          // A mention would be refused in a partner's topic.
           onSearchAgents={partnerTopic ? undefined : searchAgents}
           onSearchSessions={partnerTopic ? undefined : searchSessions}
           readOnlyReason={readOnlyReason}

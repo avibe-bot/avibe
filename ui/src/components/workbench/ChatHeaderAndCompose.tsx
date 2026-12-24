@@ -56,8 +56,6 @@ export interface ComposeProps {
   readOnlyReason: SessionReadOnlyReason | null;
   /** A Bot's conversation, or a topic with it: the Bot's name, for the "working" placeholder. */
   botName?: string | null;
-  /** False where no files can be sent (a topic with a partner). */
-  attachable?: boolean;
   /** A message sent while the Session works reaches it at once (the steer setting), as in a Bot's
    *  conversation, so the composer promises no queue. */
   sendsNow?: boolean;
@@ -65,7 +63,7 @@ export interface ComposeProps {
   voiceTarget: VoiceTarget;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, attachable = true, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -90,7 +88,6 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         readVoiceContext={readVoiceContext}
         readHeldRevision={readHeldRevision}
         layout="stacked"
-        attachable={attachable}
         actions={actions}
         // Read-only archived session: reuse the composer's own disabled +
         // placeholder props rather than swapping in a notice bar. ``busy`` is NOT

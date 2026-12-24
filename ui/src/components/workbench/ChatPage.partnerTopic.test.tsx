@@ -288,12 +288,12 @@ afterEach(async () => {
 });
 
 describe('a topic with a partner', () => {
-  it('names the partner, and offers no Stop, no files and no Agent to choose, also while it works', async () => {
+  it('names the partner, and offers no Stop and no Agent to choose, also while it works', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
     expect(screen.getByRole('img', { name: 'Security' })).toBeTruthy();
-    expect(mocks.composer).toMatchObject({ busy: true, attachable: false, disabled: false });
+    expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
     expect(mocks.composer!.onStop).toBeUndefined();
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.queryByTestId('route-picker')).toBeNull();
@@ -396,7 +396,6 @@ describe('a topic with a partner', () => {
     ], 'running');
     await screen.findByText('Done.');
     expect(mocks.composer!.onStop).toBeTypeOf('function');
-    expect(mocks.composer!.attachable).toBe(true);
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });
 });
