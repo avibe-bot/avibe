@@ -200,6 +200,17 @@ def test_migration_is_mechanically_additive_no_copy_and_epoch_four(tmp_path: Pat
     assert pre_rows == []
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='payload_blobs'").fetchone() is None
+        raw = json.dumps(_sample_tool_result_payload())
+        conn.execute(
+            "INSERT INTO agent_events(id, platform, event_type, visibility, context_seq, content_json, "
+            "metadata_json, created_at, updated_at) VALUES ('old', 'avibe', 'tool_result', 'context', 1, ?, '{}', ?, ?)",
+            (raw, NOW, NOW),
+        )
+        conn.commit()
+    assert run_read_only_query(
+        "SELECT id, content_json FROM tool_results", page_request=None, db_path=db_path,
+        user_context=instance_owner_context(),
+    ).rows == [{"id": "old", "content_json": raw}]
 
     decision = migrations.preflight_database(db_path, revision=TARGET_REVISION)
     assert decision.backup_omitted is True
@@ -381,6 +392,34 @@ def test_deduplication_batching_and_non_shrinking_guards(tmp_path: Path) -> None
             assert json.loads(hydrated[0]) == payload
             assert hydrated[1] == tiny_json
             assert json.loads(hydrated[2]) == payload
+    finally:
+        engine.dispose()
+
+
+def test_blob_overhead_margin_includes_exactly_256_bytes(tmp_path: Path) -> None:
+    # Build both boundary cases independently of the writer. Compression
+    # lengths can vary between zlib implementations.
+    assert pb.MIN_SAVINGS_BYTES == 256
+    skeleton = json.dumps({
+        "version": 1, "content_blob_ref": "0" * 64,
+        "message": {"role": "tool_result", "tool_call_id": "call_1", "tool_name": "bash", "is_error": False},
+    }, separators=(",", ":"))
+    cases = {}
+    for n in range(300, 800):
+        raw = json.dumps(_sample_tool_result_payload(content_text="x" * n))
+        saved = len(raw.encode()) - len(skeleton.encode()) - len(zlib.compress(raw.encode(), 6))
+        if saved in (255, 256):
+            cases[saved] = raw
+        if len(cases) == 2:
+            break
+    _, engine = _make_engine(tmp_path, "margin.sqlite")
+    try:
+        with engine.begin() as conn:
+            assert compact_tool_result(conn, cases[255], created_at=NOW) is None
+            assert not conn.execute(select(payload_blobs)).first()
+            result = compact_tool_result(conn, cases[256], created_at=NOW)
+            assert result is not None and result[2] == 256
+            assert hydrate_tool_result(conn, result[0]) == cases[256]
     finally:
         engine.dispose()
 
@@ -987,13 +1026,12 @@ async def test_corrupt_or_missing_blobs_fail_closed_everywhere(tmp_path: Path, d
         fake_agent = types.SimpleNamespace(_engine=engine)
         with pytest.raises(PayloadBlobError):
             VibeyAgent._committed_tool_result(fake_agent, ev.row_id)
-        with pytest.raises(ReadOnlyQueryError, match="tool_result_payload"):
-            run_read_only_query(
-                "SELECT * FROM tool_calls",
-                page_request=None,
-                db_path=db_path,
-                user_context=instance_owner_context(),
-            )
+        for view in ("tool_calls", "tool_results"):
+            with pytest.raises(ReadOnlyQueryError, match="tool_result_payload") as error:
+                run_read_only_query(
+                    f"SELECT * FROM {view}", page_request=None, db_path=db_path, user_context=instance_owner_context(),
+                )
+            assert "tool_results" in error.value.hint
     finally:
         engine.dispose()
 

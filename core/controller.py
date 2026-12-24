@@ -3324,16 +3324,21 @@ class Controller:
         if not hasattr(self, "_next_tool_result_check"):
             self._next_tool_result_check = now + 60
         elif now >= self._next_tool_result_check and cancel_event is not None and not cancel_event.is_set():
-            delay = 60
-            try:
-                from storage import tool_result_compaction
+            from storage import tool_result_compaction
 
+            try:
                 delay = tool_result_compaction.run_pass(
                     get_cached_sqlite_engine(), cancel_event=cancel_event,
                     idle=lambda: not self._shutdown_requested and not self.session_turns.in_flight,
                 )
             except Exception as exc:
-                logger.warning("Tool result compaction deferred (%s)", type(exc).__name__)
+                delay = tool_result_compaction.RESCAN_SECONDS
+                original = getattr(exc, "orig", exc)
+                code = getattr(original, "sqlite_errorcode", None)
+                logger.warning(
+                    "Tool result compaction deferred (%s, sqlite_code=%s)",
+                    type(original).__name__, code if type(code) is int else None,
+                )
             self._tool_result_retry_delay = delay
             self._next_tool_result_check = time.monotonic() + delay
         if now < getattr(self, "_next_trace_retention_check", 0):

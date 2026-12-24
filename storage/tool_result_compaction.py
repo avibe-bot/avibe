@@ -16,9 +16,12 @@ from sqlalchemy import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
 from config.json_time import utc_now
+from storage import compatibility
 from storage.db import _is_sqlite_busy
 from storage.message_search_index import _capped_busy_timeout
-from storage.payload_blobs import MAX_DECOMPRESSED_BYTES, PayloadBlobError, compact_tool_result, prepare_tool_result
+from storage.payload_blobs import (
+    MAX_DECOMPRESSED_BYTES, PayloadBlobError, PreparedToolResult, compact_tool_result, prepare_tool_result,
+)
 from storage.sqlite_slimming import _is_older_than_cutoff, _is_sqlite_interrupted, _latest_clean_compaction_floor
 
 CURSOR_KEY = "tool_result_compaction.cursor"
@@ -37,12 +40,15 @@ RESCAN_SECONDS = 6 * 3600
 # long gap in rowids takes one bounded seek per batch. Stream bodies, not a
 # page of potentially multi-MiB results. The cursor is only a hint; each sweep
 # wraps so that aging, new checkpoints and rowid reuse need no invalidation.
+# Fetch TEXT as bytes so even a broken UTF-8 row can be skipped locally;
+# otherwise sqlite3 raises while advancing the cursor and loses the whole page.
 _PAGE = """
-    SELECT rowid, session_id, context_seq,
+    SELECT rowid, CAST(session_id AS BLOB),
+           CASE WHEN typeof(context_seq)='integer' THEN context_seq END,
            CASE WHEN event_type='tool_result' AND visibility='context'
                  AND typeof(content_json)='text' AND length(CAST(content_json AS BLOB)) <= ?
                  AND content_json NOT LIKE '%"content_blob_ref"%'
-                THEN content_json END
+                THEN CAST(content_json AS BLOB) END
     FROM agent_events NOT INDEXED WHERE rowid > ? ORDER BY rowid LIMIT ?
 """
 # These are the only raw SQL lookups on tool_result content. Refuse even
@@ -80,13 +86,34 @@ def _cold_before(conn: Connection, sid: str, cutoff: datetime) -> int | None:
     return _latest_clean_compaction_floor(conn, sid, has_compaction_index=True) or 0
 
 
+def _prepare_row(
+    conn: Connection, sid_bytes: bytes, seq: int | None, body: bytes, *,
+    cutoff: datetime, bounds: dict[str, int | None], interrupted: Callable[[], bool],
+) -> PreparedToolResult | None:
+    try:
+        sid = sid_bytes.decode("utf-8")
+        if sid not in bounds:
+            bounds[sid] = _cold_before(conn, sid, cutoff)
+        bound = bounds[sid]
+        if bound is not None and (seq is None or not 0 < seq < bound):
+            return None
+        raw = body.decode("utf-8")
+        prepared = prepare_tool_result(raw, interrupted=interrupted)
+    except (ValueError, OverflowError, RecursionError):
+        # Bad data is local to this row. SQLite failures still roll back the batch.
+        return None
+    if prepared is None or not conn.exec_driver_sql(_SAME_LOOKUPS, {"raw": raw, "ref": prepared.skeleton}).scalar():
+        return None
+    return prepared
+
+
 def _batch(conn: Connection, interrupted: Callable[[], bool]) -> bool:
     # sqlite3's legacy mode does not BEGIN on SELECT. Pin one deferred WAL
     # snapshot through the first INSERT: concurrent writes (including a Turn
     # start, new checkpoint or return) make promotion fail with BUSY_SNAPSHOT.
     # Never reserve the writer during the scan, projection, SHA or compression.
     conn.exec_driver_sql("BEGIN")
-    if conn.exec_driver_sql(_LIVE).first():
+    if not compatibility.permits_compact_writes(conn) or conn.exec_driver_sql(_LIVE).first():
         raise _Deferred
     cursor = conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key=?", (CURSOR_KEY,)).scalar()
     try:
@@ -103,21 +130,17 @@ def _batch(conn: Connection, interrupted: Callable[[], bool]) -> bool:
     size = 0
     last = start
     with conn.exec_driver_sql(_PAGE, (MAX_DECOMPRESSED_BYTES, start, SCAN_ROWS)) as page:
-        for rid, sid, seq, raw in page:
+        for rid, sid_bytes, seq, body in page:
             if interrupted():
                 raise _Deferred
             last = rid
-            if raw and sid:
-                if sid not in bounds:
-                    bounds[sid] = _cold_before(conn, sid, cutoff)
-                bound = bounds[sid]
-                if bound is None or (type(seq) is int and 0 < seq < bound):
-                    prepared = prepare_tool_result(raw, interrupted=interrupted)
-                    if prepared is not None and conn.exec_driver_sql(
-                        _SAME_LOOKUPS, {"raw": raw, "ref": prepared.skeleton}
-                    ).scalar():
-                        pending.append((rid, prepared))
-                        size += len(prepared.raw)
+            if body and sid_bytes:
+                prepared = _prepare_row(
+                    conn, sid_bytes, seq, body, cutoff=cutoff, bounds=bounds, interrupted=interrupted,
+                )
+                if prepared is not None:
+                    pending.append((rid, prepared))
+                    size += len(prepared.raw)
             if len(pending) >= BATCH_ROWS or size >= BATCH_BYTES or time.monotonic() >= deadline:
                 break
 

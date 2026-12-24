@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ import pytest
 from sqlalchemy import create_engine, event, select
 
 from core.controller import Controller
-from storage import models, tool_result_compaction as compact
+from storage import compatibility, models, tool_result_compaction as compact
 from storage.payload_blobs import has_blob_ref, hydrate_tool_result
 from tests.test_agent_transcript import COMPACTION
 from tests.test_payload_blobs import _sample_tool_result_payload
@@ -33,6 +34,9 @@ def engine(tmp_path, monkeypatch):
             models.agent_sessions, models.agent_events, models.payload_blobs, models.state_meta,
             models.session_turns, models.message_deliveries, models.messages,
         ])
+        conn.execute(models.state_meta.insert().values(
+            key=compatibility.COMPATIBILITY_EPOCH_KEY, value_json="3", updated_at=STAMP,
+        ))
         _insert_session(conn, "old", last_active_at=COLD)
     monkeypatch.setattr(compact, "utc_now", lambda: NOW)
     yield db
@@ -53,6 +57,32 @@ def _rows(engine):
 
 def _run(engine):
     return compact.run_pass(engine, idle=lambda: True, cancel_event=threading.Event())
+
+
+def test_writer_gate_blocks_both_compaction_and_cursor_progress(engine):
+    with engine.begin() as conn:
+        _event(conn, 1)
+        conn.execute(models.state_meta.update().values(value_json="2"))
+    assert _run(engine) == compact.DEFER_SECONDS
+    assert _rows(engine)["old-1"] == RAW
+    with engine.begin() as conn:
+        assert not conn.execute(select(models.payload_blobs)).first()
+        assert not conn.execute(select(models.state_meta).where(models.state_meta.c.key == compact.CURSOR_KEY)).first()
+        conn.execute(models.state_meta.update().values(value_json="3"))
+    _run(engine)
+    assert has_blob_ref(_rows(engine)["old-1"])
+
+
+def test_invalid_utf8_text_does_not_strand_later_rows(engine):
+    with engine.begin() as conn:
+        _event(conn, 1)
+        conn.exec_driver_sql("UPDATE agent_events SET content_json=CAST(x'ff' AS TEXT)")
+        _event(conn, 2)
+    assert _run(engine) == compact.RESCAN_SECONDS
+    with engine.connect() as conn:
+        rows = conn.exec_driver_sql("SELECT CAST(content_json AS BLOB) FROM agent_events ORDER BY rowid").scalars().all()
+        assert rows[0] == b"\xff"
+        assert has_blob_ref(rows[1].decode())
 
 
 def test_latest_clean_checkpoint_and_strict_silence_cutoff(engine):
@@ -188,7 +218,7 @@ def test_busy_writer_does_not_wait_or_leak_timeout(engine):
         assert observed == [0]
         with engine.connect() as worker:
             assert worker.exec_driver_sql("PRAGMA busy_timeout").scalar() == 1234
-            assert not worker.execute(select(models.state_meta)).first()
+            assert not worker.execute(select(models.state_meta).where(models.state_meta.c.key == compact.CURSOR_KEY)).first()
     assert _rows(engine)["old-1"] == RAW
     _run(engine)
     assert has_blob_ref(_rows(engine)["old-1"])
@@ -231,9 +261,8 @@ def test_bounded_page_crosses_non_candidates_and_uses_indexes(engine, monkeypatc
     assert has_blob_ref(_rows(engine)["old-3"])
 
 
-def test_controller_skips_startup_and_busy_then_runs_independent_of_retention(engine, monkeypatch):
-    with engine.begin() as conn:
-        _event(conn, 1)
+@pytest.fixture
+def controller(engine, monkeypatch):
     controller = Controller.__new__(Controller)
     controller._shutdown_requested = False
     controller.session_turns = SimpleNamespace(in_flight={})
@@ -242,6 +271,25 @@ def test_controller_skips_startup_and_busy_then_runs_independent_of_retention(en
     monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: engine)
     monkeypatch.setattr("storage.message_search_index.run_pass", lambda *a, **kw: "idle")
     monkeypatch.setattr(controller, "_run_agent_events_retention_pass", lambda _: {"status": "disabled"})
+    return controller
+
+
+def test_controller_unexpected_error_backs_off_without_payload_in_log(controller, monkeypatch, caplog):
+    def fail(*args, **kwargs):
+        error = sqlite3.DatabaseError("sensitive raw content")
+        error.sqlite_errorcode = 11
+        raise error
+
+    monkeypatch.setattr(compact, "run_pass", fail)
+    controller._next_tool_result_check = 0
+    controller._run_background_storage_pass(threading.Event())
+    assert controller._tool_result_retry_delay == compact.RESCAN_SECONDS
+    assert "sqlite_code=11" in caplog.text and "sensitive raw content" not in caplog.text
+
+
+def test_controller_skips_startup_and_busy_then_runs_independent_of_retention(engine, controller):
+    with engine.begin() as conn:
+        _event(conn, 1)
     stop = threading.Event()
     assert controller._run_background_storage_pass(stop) == {"status": "disabled"}
     assert _rows(engine)["old-1"] == RAW

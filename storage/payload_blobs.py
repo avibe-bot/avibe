@@ -39,6 +39,8 @@ BLOB_REF_KEY = "content_blob_ref"
 _BLOB_REF_NEEDLE = f'"{BLOB_REF_KEY}"'
 SUPPORTED_CODEC = "zlib"
 ZLIB_LEVEL = 6
+# Leave room for the blob record, codec, timestamp and SHA-256 primary-key index.
+MIN_SAVINGS_BYTES = 256
 MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024  # 32 MiB zip-bomb guard
 _BLOB_FETCH_BATCH_SIZE = 500
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -258,7 +260,7 @@ def prepare_tool_result(content_json: str, *, interrupted: Callable[[], bool] | 
         compressed = b"".join([*chunks, encoder.flush()])
     else:
         compressed = zlib.compress(raw_data, level=ZLIB_LEVEL)
-    if skeleton_bytes + len(compressed) >= len(raw_data):
+    if len(raw_data) - (skeleton_bytes + len(compressed)) < MIN_SAVINGS_BYTES:
         return None
     return PreparedToolResult(skeleton_json, digest, raw_data, compressed)
 
