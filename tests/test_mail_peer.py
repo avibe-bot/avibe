@@ -273,17 +273,19 @@ def test_receipt_belongs_to_sender_even_without_original_pairing(client):
 
 def test_dispatch_checks_generation_and_undo_restores_the_previous_poll_window(client, monkeypatch):
     key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
-    assert client.attempting(key, waiting_since="old") is None
+    assert client.save_seal(key, BOB, b"sealed")
+    assert client.attempting(key, b"other") is None
+    assert client.attempting(key, b"sealed", waiting_since="old") is None
     assert client.last_note_source() is None and client.status(key).attempted_at is None
-    client.attempting(key)
+    client.attempting(key, b"sealed")
     _at(monkeypatch, minutes=20)
-    retry = client.attempting(key)
+    retry = client.attempting(key, b"sealed")
     assert client.last_note_source() == NOW + timedelta(minutes=20)
     client.declined(key, retry)
     assert client.status(key).attempted_at == NOW.isoformat() and client.last_note_source() == NOW
     client.finish(key)
     assert client.status(key).attempted_at is None
-    assert client.attempting(key) is None
+    assert client.attempting(key, b"sealed") is None
     assert client.last_note_source() == NOW + timedelta(minutes=20)
 
 

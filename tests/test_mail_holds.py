@@ -225,26 +225,28 @@ def test_rejected_reopen_only_ends_the_exact_approved_hold(client):
     assert _receive(client, ROTATED, opened=first).action == "stored"
 
 
-def test_owner_release_restarts_wait_but_never_erases_a_prior_relay_attempt(client, monkeypatch):
-    queued = client.queue("ses_alice", BOB, "bob", "", "")
-    key = queued.letter_id
+@pytest.mark.parametrize("attempted,days", [(True, 0), (False, 0), (False, 2)])
+def test_approval_never_renews_the_day_or_reseals_a_possible_dispatch(client, monkeypatch, attempted, days):
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
     assert client.prepare(key, BOB)
-    assert client.status(key) == queued.envelope.outgoing
-    assert client.status(key).waiting_since == NOW.isoformat() and client.status(key).attempted_at is None
-    _at(monkeypatch, minutes=1)
-    client.attempting(key)
+    assert client.save_seal(key, BOB, b"original")
+    if attempted:
+        assert client.attempting(key, b"original")
     assert client.prepare(key, ROTATED) is None
-    _at(monkeypatch, days=2)
+    _receive(client, ROTATED)
+    _at(monkeypatch, days=days, minutes=5)
     _owner(client).approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     with client.store.engine.begin() as conn:
         _friend(conn, ROTATED)
-    assert client.prepare(key, ROTATED)
-    client.attempting(key)
     status = client.status(key, session_id="ses_alice")
-    assert status.state == "waiting" and status.queued_at == NOW.isoformat()
-    assert status.waiting_since == (NOW + timedelta(days=2)).isoformat()
-    assert status.attempted_at == (NOW + timedelta(minutes=1)).isoformat()
-    assert client.store.log(full=True)[0].outgoing == status
+    assert status.waiting_since == status.queued_at == NOW.isoformat()
+    if attempted or days:
+        assert status.reason == ("not_confirmed" if attempted else "given_up")
+        assert not client.prepare(key, ROTATED) and not client.save_seal(key, ROTATED, b"new")
+    else:
+        assert isinstance(client.prepare(key, ROTATED), bytes)
+        assert client.save_seal(key, ROTATED, b"new")
+        assert client.attempting(key, b"new", peer=ROTATED)
 
 
 def test_newest_acceptance_excludes_failed_letters_and_other_bindings(client, monkeypatch):

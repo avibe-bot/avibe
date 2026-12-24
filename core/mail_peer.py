@@ -65,6 +65,11 @@ class Wait:
 
 
 @dataclass(frozen=True)
+class Sealed:
+    data: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Dispatch:
     stamp: str
     previous: str | None
@@ -170,7 +175,7 @@ class PeerMailStore:
     def receive(self, opened: Opened, content: bytes, *, relay_row_id: str, sealed: bytes) -> Decision | Wait:
         """The decision, receipt, any friendship transition and delivery commit together."""
         identity = dict(**asdict(self.binding), kind=opened.kind, sender_id=opened.sender_id, letter_id=opened.letter_id)
-        with self.store._connection(write=True) as conn:
+        with self.store._connection(write=True, durable=True) as conn:
             prior = conn.execute(select(decisions).filter_by(**identity)).first()
             if prior:
                 reason = prior.reason
@@ -484,7 +489,7 @@ class PeerMailStore:
         return bool(friend and friend.state == "friend" and row.request == friend.request
                     and peer.keys() == (friend.seal_key, friend.sign_key, friend.key_id))
 
-    def prepare(self, letter_id: str, directory: Peer) -> bytes | None:
+    def prepare(self, letter_id: str, directory: Peer) -> bytes | Sealed | None:
         """Recheck continuity on every attempt, including retries. None means do not send."""
         with self.store._connection(write=True) as conn:
             row = conn.execute(select(outbox).filter_by(**asdict(self.binding), letter_id=letter_id, state="waiting")).first()
@@ -510,12 +515,23 @@ class PeerMailStore:
                 # Rows queued by an earlier build are local history, never v2 submissions.
                 mail.outbox_end(conn, target, "given_up")
                 return None
+            reusable = row.sealed and row.sealed_at and row.sealed_for == directory.key_id
+            if row.attempted_at and not reusable:
+                # Older queues may have recorded departure without retaining the
+                # envelope. Never reconstruct one that could have been sent.
+                mail.outbox_end(conn, target, "not_confirmed")
+                return None
             if check_pin(conn, self.binding, self.local_label, directory):
-                conn.execute(outbox.update().where(target).values(state="held"))
+                if row.attempted_at:
+                    mail.outbox_end(conn, target, "not_confirmed")
+                else:
+                    conn.execute(outbox.update().where(target).values(state="held"))
                 return None
             if not self._sender_still_admitted(conn, row, letter, directory):
                 mail.outbox_end(conn, target, "given_up")
                 return None
+            if reusable:
+                return Sealed(row.sealed)
             name = letter.from_addr.partition("@")[0]
             # A relay may accept a send whose response is lost. A reply can
             # arrive before finish(), so install the mapping before the attempt.
@@ -526,9 +542,20 @@ class PeerMailStore:
                 letter.message_id, row.wire_parent, row.wire_thread, letter.body, self.local_label, row.request, row.receipt,
             ))
 
-    def attempting(self, letter_id: str, *, waiting_since: str | None = None, peer: Peer | None = None) -> Dispatch | None:
-        """Reserve uncertainty under the writer at the last boundary before sending."""
+    def save_seal(self, letter_id: str, peer: Peer, sealed: bytes) -> bool:
+        """Remember even a pre-connect failure. Sealing itself never holds a writer."""
         with self.store._connection(write=True) as conn:
+            c = outbox.c
+            save = outbox.update().filter_by(**asdict(self.binding), letter_id=letter_id, target_id=peer.instance_id,
+                                             state="waiting", attempted_at=None)
+            save = save.where(c.sealed_for.is_(None) | (c.sealed_for != peer.key_id))
+            return bool(conn.execute(save.values(sealed=sealed, sealed_for=peer.key_id,
+                                                 sealed_at=mail._now().isoformat())).rowcount)
+
+    def attempting(self, letter_id: str, sealed: bytes, *, waiting_since: str | None = None,
+                   peer: Peer | None = None) -> Dispatch | None:
+        """Reserve uncertainty under the writer at the last boundary before sending."""
+        with self.store._connection(write=True, durable=True) as conn:
             scope = asdict(self.binding)
             row = conn.execute(select(outbox).filter_by(
                 **scope, letter_id=letter_id, state="waiting")).first()
@@ -540,6 +567,8 @@ class PeerMailStore:
             peer = peer or Peer(**json.loads(row.peer_json))
             if not letter or row.target_id != peer.instance_id or not self._sender_still_admitted(conn, row, letter, peer):
                 mail.outbox_end(conn, outbox.c.letter_id == letter_id, "given_up")
+                return None
+            if not sealed or row.sealed != sealed or row.sealed_for != peer.key_id or not row.sealed_at:
                 return None
             note = dict(**scope, kind="note", entry_id=letter_id)
             prior = conn.scalar(select(limits.c.expires_at).filter_by(**note))

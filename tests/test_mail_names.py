@@ -29,8 +29,10 @@ ROOT = "/api/mail/mailboxes"
 def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_path):
     path = tmp_path / "letters.sqlite"
     parent, revision = "20261223_0138", "20261224_0139"
-    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261224_0139_mail_names.py").read_text()
-    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    versions = Path(__file__).parents[1] / "storage/alembic/versions"
+    for name in ("20261224_0139_mail_names.py", "20261224_0140_mail_retry.py"):
+        source = (versions / name).read_text()
+        assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     migrations.run_migrations(path, revision=parent)
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO state_meta VALUES ('another', ?, 'before')", ('{"enabled":true}',))
@@ -49,8 +51,9 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
         conn.exec_driver_sql("INSERT INTO mail_outbox (letter_id,row_id,queued_at,waiting_since,state) "
                              "VALUES ('id','row','t','t','waiting')")
     engine.dispose()
-    migrations.run_migrations(path, revision=revision)
+    migrations.run_migrations(path, revision="20261224_0140")
     with sqlite3.connect(path) as db:
+        assert db.execute("SELECT sealed, sealed_at, sealed_for FROM mail_outbox").fetchone() == (None, None, None)
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
         assert db.execute("SELECT receipt, request FROM mail_outbox").fetchone() == (None, None)
         for table in (models.mail_names, models.mail_friends, models.mail_decisions, models.mail_outbox):

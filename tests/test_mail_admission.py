@@ -57,9 +57,11 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     with pytest.raises(MailError, match="reply_name_closed") as exc:
         client.preflight("ses_alice", None, "", "", reply_to=parent.row_id)
     assert exc.value.details == {"name": alias}
-    assert client.attempting(answer.letter_id) is None
+    assert client.save_seal(answer.letter_id, BOB, b"reply")
+    assert client.attempting(answer.letter_id, b"reply") is None
     assert client.status(answer.letter_id).reason == "given_up"
-    assert client.attempting(new.letter_id) is not None
+    assert client.save_seal(new.letter_id, BOB, b"fresh")
+    assert client.attempting(new.letter_id, b"fresh") is not None
     for name in (alias, "never-here"):
         assert _receive(client, to=name) == Decision("refused", "refused")
     with client.store.engine.begin() as conn:
@@ -109,14 +111,16 @@ def test_dispatch_rechecks_the_friend_in_the_writer_transaction(client):
         assert client.prepare(key, BOB)
         with client.store.engine.begin() as conn:
             conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state=state))
-        assert client.attempting(key) is None
+        assert client.save_seal(key, BOB, b"sealed")
+        assert client.attempting(key, b"sealed") is None
         assert _receive(client) == Decision("refused", "refused")
         with client.store.engine.begin() as conn:
             conn.execute(mail_friends.update().filter_by(instance_id=BOB.instance_id).values(state="friend"))
     for attempted in (False, True):
         key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
         if attempted:
-            client.attempting(key)
+            assert client.save_seal(key, BOB, b"sealed")
+            assert client.attempting(key, b"sealed")
         with client.store.engine.begin() as conn:
             conn.execute(mail_outbox.update().filter_by(letter_id=key).values(receipt=None, request=None))
         assert client.prepare(key, BOB) is None

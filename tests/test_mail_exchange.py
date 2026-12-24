@@ -260,6 +260,9 @@ def test_lost_answers_and_restarts(homes, side):
     assert homes.tick("One", restart=True) == State.RETRY
     assert homes.tick("One", restart=True) == State.READY
     assert {r.row["letter_id"] for r in server.rows.values()} == {good.letter_id, refused.letter_id}
+    copies = [sealed for sealed, (_, key, _) in homes.pipes.letters.items() if key == good.letter_id]
+    assert len(copies) == 1  # A lost reply and a restart must reuse the original envelope.
+    assert all(r.row["sealed"] == copies[0] for r in server.rows.values() if r.row["letter_id"] == good.letter_id)
     server.losses.update(pull=side, ack=side, refuse=side)
     for _ in range(4):
         server.advance(600)
@@ -281,6 +284,33 @@ def test_lost_answers_and_restarts(homes, side):
     before = server.calls.copy()
     homes.tick("One", restart=True)
     assert server.calls == before
+
+
+def test_envelope_and_departure_committed_before_send_and_cleared_on_acceptance(homes, monkeypatch):
+    from sqlalchemy import select
+
+    homes.start()
+    table = models.mail_outbox
+    engine = homes.use("One").engine
+    recorded = []
+    original = Connection.request
+
+    def observe(conn, method, path, data, headers):
+        if path.endswith("/send"):
+            body = json.loads(data)
+            with engine.connect() as db:
+                row = db.execute(select(table).filter_by(letter_id=body["letter_id"])).one()
+                recorded.append((row.attempted_at, row.sealed_at, row.sealed_for, row.sealed, body))
+        return original(conn, method, path, data, headers)
+
+    monkeypatch.setattr(Connection, "request", observe)
+    sent = homes.send()
+    assert sent.outcome == Outcome.ACCEPTED
+    (attempted, at, key, sealed, body), = recorded
+    assert attempted and at and key == body["recipient_key_id"] and custody.encode_field(sealed) == body["sealed"]
+    with engine.connect() as db:
+        row = db.execute(select(table).filter_by(letter_id=sent.letter_id)).one()
+        assert row.sealed is row.sealed_for is row.sealed_at is None
 
 
 def test_unusable_slot_defers_but_friend_delivery_needs_no_directory(homes):
@@ -1467,7 +1497,8 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
         assert not mail_failures.count(conn, "alice")
 
 
-def test_approved_outbox_gets_full_deadline(homes):
+@pytest.mark.parametrize("hours,expected", [(23, Outcome.ACCEPTED), (25, Outcome.GIVEN_UP)])
+def test_approved_outbox_keeps_its_original_deadline(homes, hours, expected):
     homes.start()
     homes.send()
     homes.use("Two")
@@ -1476,13 +1507,13 @@ def test_approved_outbox_gets_full_deadline(homes):
     homes.relay.keys["Two"] = peer
     sent = homes.send()
     assert sent.outcome == Outcome.HELD
-    homes.relay.advance(25 * 3600)
+    homes.relay.advance(hours * 3600)
     service = homes.use("One")
     store = PeerMailStore(MailStore(service.engine), Binding("https://backend.test", "One"), "one")
     _owner(store).approve(peer.instance_id, peer.key_id, peer.label, peer)
     homes.make_friends()
     homes.tick("One")
-    assert homes.outcome("One", sent.letter_id) == Outcome.ACCEPTED
+    assert homes.outcome("One", sent.letter_id) == expected
 
 
 def test_slow_pull_queues_only_from_known_pin(homes, monkeypatch):

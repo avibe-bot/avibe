@@ -197,6 +197,12 @@ class MailOwner:
         # Superseded keys get a deadline; already aging letters keep theirs.
         conn.execute(held.update().filter_by(**scope, sender_id=sender, state="pending").values(
             state="aging", expires_at=(now + RETENTION).isoformat()))
-        conn.execute(outbox.update().filter_by(**scope, target_id=sender, state="held").values(
-            state="waiting", waiting_since=now.isoformat(), peer_json=json.dumps(asdict(directory))))
+        # Approval neither restarts the original day nor grants another send
+        # if a previous attempt might have reached the relay.
+        c = outbox.c
+        pending = ((c.backend_origin == self.binding.backend_origin) & (c.local_instance_id == self.binding.local_instance_id)
+                   & (c.target_id == sender) & (c.state == "held"))
+        mail.outbox_end(conn, pending & (c.attempted_at.is_not(None) |
+                        (c.waiting_since <= (now - timedelta(days=1)).isoformat())), "given_up")
+        conn.execute(outbox.update().where(pending).values(state="waiting", peer_json=json.dumps(asdict(directory))))
         return ready(conn, self.binding, sender)

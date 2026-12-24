@@ -24,7 +24,7 @@ from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_exchange_work import binding_tag, read_marker
-from core.mail_peer import Opened, PeerMailStore, Wait
+from core.mail_peer import Opened, PeerMailStore, Sealed, Wait
 from core.mail_pins import Binding, Peer
 from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Row
 from storage.device_registry import pairing_retired
@@ -631,7 +631,7 @@ class _Round:
 
         def before_write(request_deadline: float) -> None:
             nonlocal dispatch
-            dispatch = self.commit(self.store.attempting, letter_id, waiting_since=status.waiting_since, peer=peer)
+            dispatch = self.commit(self.store.attempting, letter_id, raw, waiting_since=status.waiting_since, peer=peer)
             if dispatch is None:
                 raise _NotWaiting
             if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
@@ -655,8 +655,15 @@ class _Round:
                 if content is None:
                     return
                 self.check()
-                sealed = identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=letter_id,
-                                              content=content, config=self.config)
+                if isinstance(content, Sealed):
+                    raw = content.data
+                    sealed = custody.encode_field(raw)
+                else:
+                    sealed = identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=letter_id,
+                                                  content=content, config=self.config)
+                    raw = custody.decode_field(sealed, len(sealed) * 3 // 4)
+                    if not self.commit(self.store.save_seal, letter_id, peer, raw):
+                        return
                 self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write)
                 self.commit(self.store.finish, letter_id)
                 return
