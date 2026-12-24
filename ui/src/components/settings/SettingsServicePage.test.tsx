@@ -195,6 +195,26 @@ describe('browser extension access', () => {
     expect(JSON.parse(apiFetch.mock.calls[1][1].body)).toEqual({ enabled: false, decision_id: decisionId });
   });
 
+  it('shows the applied setting and Wi-Fi controls when pairing finishes without a service restart', async () => {
+    vi.useFakeTimers();
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true, browser_lan: true } });
+    apiFetch.mockResolvedValueOnce(Response.json({
+      enabled: true, activation: 'unknown', blocked: 'publication_pairing_verifying',
+    })).mockResolvedValueOnce(Response.json({ enabled: true, activation: 'applied' }));
+    renderPage();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(en.settings.browserExtensionPublicationPairingVerifying)).toBeTruthy();
+    expect(screen.queryByRole('switch', { name: en.settings.browserLanTitle })).toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.queryByText(en.settings.browserExtensionPublicationPairingVerifying)).toBeNull();
+    expect(screen.getByText(en.settings.browserExtensionApplied)).toBeTruthy();
+    expect(screen.getByRole('switch', { name: en.settings.browserLanTitle })).toBeTruthy();
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
   it('refreshes the saved setting on the same page as both processes restart', async () => {
     api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
     statusContext.control.mockResolvedValue({});

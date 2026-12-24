@@ -42,7 +42,7 @@ from tests.test_browser_channel_identity import (
     paired_config,
     synthetic_custody as synthetic_custody,
 )
-from vibe import browser_channel_identity, browser_channel_setting, internal_client, ui_browser_account_channel, ui_server
+from vibe import browser_channel_custody, browser_channel_identity, browser_channel_setting, internal_client, ui_browser_account_channel, ui_server
 from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_local_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,17 +68,17 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
         # the synthetic account fixture's switch override.
         monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", True)
         owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
-        generation = browser_channel_setting.save_choice(True, owner).transition.id
+        browser_channel_setting.save_choice(True, owner)
         monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
         monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
         device_channel_release.configure_browser_channel_at_startup()
         assert device_channel_release.browser_account_channel_enabled()
-        monkeypatch.setattr(account_socket.service, "generation", generation)
-
-        async def health():
-            return {"browser_account_loaded_generation": generation}
-
-        monkeypatch.setattr(internal_client, "health_identity", health)
+        # account_socket mounted the TLS route in forced-on mode. Mount the
+        # staging route from the saved decision, as a production UI would.
+        router = ui_server.app.router
+        router.routes[:] = [route for route in router.routes if getattr(route, "path", None) != CONNECTION_PATH]
+        ui_browser_account_channel.register_browser_account_channel(ui_server.app)
+        router.routes.insert(0, router.routes.pop())
     lan_fixture = staging and os.environ.get("AVIBE_LINK_FIXTURE_LAN") == "1"
     lan_exec = os.environ.get("AVIBE_LINK_FIXTURE_LAN_EXEC") if lan_fixture else None
     if lan_fixture:
@@ -164,7 +164,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
 
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "send", send_with_fixture_cut)
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "read", read_for_disconnect)
-    assert browser_channel_identity.load_registered_browser_identity().public_key == encode(state.key)
+    bootstrap = browser_channel_identity.load_registered_browser_identity()
+    assert bootstrap.public_key == encode(state.key)
     caller = _account_caller(state, "ses_extension_chromium_fixture")
     if run_snapshot:
         from tests.test_browser_channel_identity import _start_snapshot_turn
@@ -230,7 +231,32 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
         config = V2Config.load()
         config.remote_access.vibe_cloud.public_url = instance_origin
         config.save()
-        assert browser_channel_identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation()).public_key == encode(state.key)
+        generation = device_channel_release.browser_account_loaded_generation()
+        if staging:
+            # Keep the fixture's synthetic key, but start without the receipt
+            # that account_socket published using the test-only forced-on path.
+            browser_channel_identity._key_path().unlink()
+            generation = device_channel_release.start_browser_controller()
+            assert generation is not None
+            monkeypatch.setattr(state.service, "generation", generation)
+
+            async def health():
+                return {
+                    "browser_account_loaded_generation": generation.id,
+                    "browser_account_controller_generation": generation.number,
+                    "browser_account_controller_id": generation.incarnation,
+                    "browser_account_channel_active": device_channel_release.browser_account_channel_available(generation=generation),
+                }
+
+            monkeypatch.setattr(internal_client, "health_identity", health)
+            with monkeypatch.context() as custody:
+                custody.setattr(browser_channel_custody, "provision", lambda *_: bootstrap.static_key)
+                registered = browser_channel_identity.register_browser_identity(
+                    generation=generation, publish_sequence=1, loopback_port=loopback_port, lan_candidates=lan_candidates,
+                )
+        else:
+            registered = browser_channel_identity.register_browser_identity(generation=generation)
+        assert registered.public_key == encode(state.key)
         claims = state.claims
 
         async def fixture(request):
@@ -491,7 +517,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
 
         server = uvicorn.Server(uvicorn.Config(application, lifespan="off", log_config=None, access_log=False,
                                               ssl_keyfile=str(key), ssl_certfile=str(cert)))
-        local_app = create_local_browser_app(bindings)
+        local_app = create_local_browser_app(bindings, generation=generation)
 
         async def local_application(scope, receive, send):
             await application(scope, receive, send, loopback=True)

@@ -81,8 +81,9 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
         readRevision.current = runtimeRevision;
         setSetting(value);
         setError((current) => current === 'unavailable' ? null : current);
-        retry = value.enabled && !value.blocked && (
-          value.activation === 'unknown' || (revalidating && value.activation === 'restart_required')
+        retry = value.enabled && (
+          value.blocked === 'publication_pairing_verifying'
+          || (!value.blocked && (value.activation === 'unknown' || (revalidating && value.activation === 'restart_required')))
         );
       } catch {
         if (controller.signal.aborted) return;
