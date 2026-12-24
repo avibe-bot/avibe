@@ -248,6 +248,30 @@ async def test_keys_on_one_wallet_are_one_balance_even_while_it_falls():
 
 
 @pytest.mark.asyncio
+async def test_a_host_that_stops_answering_between_two_reads_of_a_key_is_left_alone():
+    host = _Host()
+    host.wallets = {"a": 50.0, "b": 50.0, "c": 50.0}
+    book, refs = host.book(), [_ref(key) for key in "abc"]
+    await book.summary(refs)
+    host.asked.clear()
+    host.now += BALANCE_REFRESH_INTERVAL
+
+    def spend():
+        for key in host.wallets:
+            host.wallets[key] -= 1
+        if len(host.asked) == 3:
+            host.answers = {"a": BalanceError("rate_limited", host_wide=True, retry_after_seconds=1200)}
+
+    host.after_read = spend
+    [account] = (await book.summary(refs, force=True))["accounts"]
+    # The fourth request was refused: the three figures stand, and nothing more is asked for 20 minutes.
+    assert [(item["amount"], item["source_ids"]) for item in account["balances"]] == [(48.0, ["a", "b", "c"])]
+    host.now += timedelta(minutes=19)
+    await book.summary(refs, force=True)
+    assert host.asked == ["a", "b", "c", "a"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_read_keeps_the_last_figure_and_its_age():
     """MH-BALANCE-004"""
     host = _Host()

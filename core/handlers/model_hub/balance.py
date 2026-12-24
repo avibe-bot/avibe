@@ -669,7 +669,7 @@ class BalanceBook:
         if group.target.kind == "relay" and not fresh and set(failures.values()) <= {"unsupported", "malformed"}:
             # The host no longer answers like the relay it was: ask what it is next time.
             self._sites.pop(group.key, None)
-        amounts = await self._same_wallets(group, site, fresh)
+        amounts, host_wide = await self._same_wallets(group, account, site, fresh, host_wide)
         account.readings.update(fresh)
         self._served.difference_update(fresh)
         account.failures = failures
@@ -683,14 +683,15 @@ class BalanceBook:
         return _Reading(ref.grant, figures, self._now())
 
     async def _same_wallets(
-        self, group: _Group, site: str, fresh: dict[str, _Reading],
-    ) -> list[tuple[dict[str, Any], datetime, list[str]]]:
+        self, group: _Group, account: _Account, site: str, fresh: dict[str, _Reading], host_wide: Optional[BalanceError],
+    ) -> tuple[list[tuple[dict[str, Any], datetime, list[str]]], Optional[BalanceError]]:
         """Put the keys that reported one wallet's balance together.
 
         A relay names no account, so equal balances are the only sign. A busy
         wallet falls between two reads, so when the first key and the others
         differ, the first is read once more: whatever lies between its two
-        answers was the same balance on its way.
+        answers was the same balance on its way. A host that stopped answering is
+        asked nothing more; keys that shared a wallet before then still do.
         """
 
         order = {ref.source_id: ref for ref in group.refs}
@@ -700,27 +701,33 @@ class BalanceBook:
             for row in fresh[source_id].figures["balances"]
         ]
         if group.target.kind == "direct":
-            return [(row, fresh[source_id].fetched_at, [source_id]) for source_id, row in waiting]
+            return [(row, fresh[source_id].fetched_at, [source_id]) for source_id, row in waiting], host_wide
         merged: list[tuple[dict[str, Any], datetime, list[str]]] = []
         while waiting:
             lead_id, lead = waiting[0]
             low = high = lead["amount"]
+            before: set[str] = set()
+            again: Optional[_Reading] = None
             if any(row["amount"] != low for _sid, row in waiting[1:]):
-                try:
-                    again = await self._figures(order[lead_id], site, group.target.root)
-                except BalanceError:
+                if host_wide is None:
+                    try:
+                        again = await self._figures(order[lead_id], site, group.target.root)
+                    except BalanceError as exc:
+                        host_wide = exc if exc.host_wide else None
+                if again is None or not again.figures["balances"]:
                     again = None
-                if again is not None and again.figures["balances"]:
+                    before = {sid for item in account.balances if lead_id in item.source_ids for sid in item.source_ids}
+                else:
                     fresh[lead_id] = again
                     lead = again.figures["balances"][0]
                     low, high = min(low, lead["amount"]), max(high, lead["amount"])
-            same = [(sid, row) for sid, row in waiting[1:] if low <= row["amount"] <= high]
+            same = [(sid, row) for sid, row in waiting[1:] if low <= row["amount"] <= high or sid in before]
             ids = [lead_id, *(sid for sid, _row in same)]
-            newest = max(ids, key=lambda sid: fresh[sid].fetched_at)
-            row = lead if newest == lead_id else next(row for sid, row in same if sid == newest)
+            # The newest answer: the first key's second one, or else the last key's.
+            newest, row = (lead_id, lead) if again is not None or not same else same[-1]
             merged.append((row, fresh[newest].fetched_at, ids))
             waiting = [item for item in waiting[1:] if item[0] not in ids]
-        return merged
+        return merged, host_wide
 
     def _merged(
         self,
