@@ -26,6 +26,11 @@ import { VOICE_LEVEL_INTERVAL_MS } from './voiceActivity';
 import type {
   VoiceCaptureAttempt,
   VoiceCaptureTrace,
+  VoiceHoldCueSource,
+  VoiceHoldHaptics,
+  VoiceHoldInputPort,
+  VoiceHoldInterruptReason,
+  VoiceHoldInterruptRestart,
   VoiceHoldRoute,
   VoiceHoldWhy,
   VoiceInputPort,
@@ -122,6 +127,10 @@ const count = (value: unknown): number | undefined => (
   typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
 );
 
+const dbfs = (value: unknown): number | undefined => (
+  typeof value === 'number' && Number.isInteger(value) && value >= -200 && value <= 0 ? value : undefined
+);
+
 /** The App's counts of the touches that were not holds (`taps`: `50:3 75:12 moved=2 open=1
  *  w50=9 …`, ios/Avibe/NativeHoldCapture.swift `NativeHoldTaps`), as the trace keeps them: the
  *  25 ms buckets summed into the lifted touches. Anything else is left out. */
@@ -202,6 +211,43 @@ const inputPort = (value: unknown): VoiceInputPort | undefined => (
   typeof value === 'string' ? (INPUT_PORTS.has(value as VoiceInputPort) ? value as VoiceInputPort : 'other') : undefined
 );
 
+const HOLD_INTERRUPT_REASONS = new Set<VoiceHoldInterruptReason>([
+  'default', 'app_suspended', 'mic_muted', 'route_disconnected', 'none', 'other',
+]);
+const holdInterruptReason = (value: unknown): VoiceHoldInterruptReason | undefined => (
+  typeof value === 'string' && HOLD_INTERRUPT_REASONS.has(value as VoiceHoldInterruptReason)
+    ? value as VoiceHoldInterruptReason
+    : undefined
+);
+
+const HOLD_INTERRUPT_RESTARTS = new Set<VoiceHoldInterruptRestart>(['helped', 'no_audio', 'failed']);
+const holdInterruptRestart = (value: unknown): VoiceHoldInterruptRestart | undefined => (
+  typeof value === 'string' && HOLD_INTERRUPT_RESTARTS.has(value as VoiceHoldInterruptRestart)
+    ? value as VoiceHoldInterruptRestart
+    : undefined
+);
+
+const HOLD_HAPTICS = new Set<VoiceHoldHaptics>(['allowed', 'failed', 'refused']);
+const holdHaptics = (value: unknown): VoiceHoldHaptics | undefined => (
+  typeof value === 'string' && HOLD_HAPTICS.has(value as VoiceHoldHaptics)
+    ? value as VoiceHoldHaptics
+    : undefined
+);
+
+const HOLD_INPUT_PORTS = new Set<VoiceHoldInputPort>(['built_in', 'bluetooth', 'wired', 'other']);
+const holdInputPort = (value: unknown): VoiceHoldInputPort | undefined => (
+  typeof value === 'string' && HOLD_INPUT_PORTS.has(value as VoiceHoldInputPort)
+    ? value as VoiceHoldInputPort
+    : undefined
+);
+
+const HOLD_CUE_SOURCES = new Set<VoiceHoldCueSource>(['audio', 'bluetooth_zeros']);
+const holdCueSource = (value: unknown): VoiceHoldCueSource | undefined => (
+  typeof value === 'string' && HOLD_CUE_SOURCES.has(value as VoiceHoldCueSource)
+    ? value as VoiceHoldCueSource
+    : undefined
+);
+
 /** The App's own timings of a hold, as the capture trace keeps them (ms from touch-down, except
  *  the two durations). Unknown values are left out. */
 const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<VoiceCaptureAttempt> => {
@@ -226,15 +272,23 @@ const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<Voice
     holdPrepMs: count(timings.prepareMs),
     ...tapCounts(timings.taps),
     ...lostTapCounts(timings.tapsLost),
-    // The engine's configuration changed under the take: how often it started again, and the
-    // last change's input before and after.
+    // The engine's configuration changed under the take: how often it started again, when it
+    // changed, and the last change's input before and after.
     holdRestarts: count(timings.restarts),
+    holdCfgMs: count(timings.cfgAt),
     holdCfgFrom: inputPort(timings.cfgFrom),
     holdCfgFromHz: count(timings.cfgFromHz),
     holdCfgFromCh: count(timings.cfgFromCh),
     holdCfgTo: inputPort(timings.cfgTo),
     holdCfgToHz: count(timings.cfgToHz),
     holdCfgToCh: count(timings.cfgToCh),
+    cueMs: count(timings.cueMs),
+    holdInput: holdInputPort(timings.inputPort),
+    holdCueSource: holdCueSource(timings.cueSource),
+    holdInterruptReason: holdInterruptReason(timings.interruptReason),
+    holdInterruptRestart: holdInterruptRestart(timings.interruptRestart),
+    holdHaptics: holdHaptics(timings.haptics),
+    holdCuePeakDbfs: dbfs(timings.cuePeakDbfs),
   };
   for (const key of Object.keys(fields) as (keyof VoiceCaptureAttempt)[]) {
     if (fields[key] === undefined) delete fields[key];
@@ -336,6 +390,8 @@ export class NativePcmCapture implements VoicePcmCapture {
             activateMs: started.activateMs,
             startMs: started.engineMs,
             firstBufferAt: started.firstBufferMs,
+            haptics: started.haptics,
+            inputPort: started.inputPort,
           }));
         }
       }

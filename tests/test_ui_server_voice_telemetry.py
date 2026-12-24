@@ -369,10 +369,18 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
         "holdTapsC100": 3,
         "holdTapsC120": 4,
         "holdRestarts": 1,
+        "holdCfgMs": 612,
         "holdCfgFrom": "MicrophoneBuiltIn",
         "holdCfgFromHz": 48_000,
         "holdCfgFromCh": 1,
         "holdCfgTo": "none",
+        "holdInput": "bluetooth",
+        "holdCueSource": "bluetooth_zeros",
+        "cueMs": 240,
+        "holdInterruptReason": "route_disconnected",
+        "holdInterruptRestart": "helped",
+        "holdHaptics": "refused",
+        "holdCuePeakDbfs": -18,
     }
     with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
         response = client.post(
@@ -405,6 +413,11 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
         {"holdRoute": "Owner AirPods Pro"}, {"holdRoute": ""},
         {"holdLiveMs": -139}, {"holdAdoptMs": "soon"}, {"holdActMs": True},
         {"holdT": "50"}, {"holdTapsW50": -1}, {"holdCfgTo": "Jabra Evolve"}, {"holdRestarts": "1"},
+        {"holdCfgMs": -1}, {"cueMs": -5},
+        {"holdInput": "BluetoothHFP"}, {"holdInput": "Owner AirPods"}, {"holdCueSource": "timeout"},
+        {"holdInterruptReason": "incoming call from Alice"}, {"holdInterruptRestart": "twice"},
+        {"holdHaptics": "muted"}, {"holdCuePeakDbfs": 1}, {"holdCuePeakDbfs": -201},
+        {"holdCuePeakDbfs": True},
     ):
         response = client.post(
             "/api/asr/telemetry",
