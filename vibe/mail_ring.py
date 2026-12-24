@@ -19,18 +19,22 @@ _REFRESH = 6 * 3600
 _CHECK = 30
 
 
+class _NoMailbox(Exception):
+    """Go dormant until a local change. An unpaired open mailbox is different."""
+
+
 def _binding() -> MailScope | None:
     from config.paths import get_sqlite_state_path
 
     if not get_sqlite_state_path().is_file():
-        return None
+        raise _NoMailbox
     from core.mail import mailbox_enabled
     from storage.db import get_cached_sqlite_engine
 
     engine = get_cached_sqlite_engine(read_only=True, binding_read=True)
     with engine.connect() as conn:
         if not mailbox_enabled(conn):
-            return None
+            raise _NoMailbox
     from config.v2_config import V2Config
     from storage.device_registry import pairing_retired
     from vibe.binding_admission import reset_in_progress
@@ -42,8 +46,9 @@ def _binding() -> MailScope | None:
     if cloud.issuer != binding.backend_origin or cloud.jwks_uri != cloud.issuer + "/oauth/jwks.json":
         return None
     with engine.connect() as conn:
-        if (reset_in_progress() or not mailbox_enabled(conn)
-                or pairing_retired(conn, binding=binding.device_binding, epoch=binding.pairing_epoch)):
+        if not mailbox_enabled(conn):
+            raise _NoMailbox
+        if reset_in_progress() or pairing_retired(conn, binding=binding.device_binding, epoch=binding.pairing_epoch):
             return None
     return binding
 
@@ -129,10 +134,27 @@ class MailRing:
         self._binding: MailScope | None = None
         self._fetch_at = 0.0
         self._retry = 30
-        self._thread = threading.Thread(target=self._run, daemon=True, name="mail-ring")
+        self._thread: threading.Thread | None = None
+        self._nudged = False
 
     def start(self) -> None:
-        self._thread.start()
+        self.nudge()
+
+    def nudge(self) -> None:
+        """Re-read local admission, starting the worker if it went dormant."""
+        with self._lock:
+            if self._closed:
+                return
+            self._nudged = True
+            if self._thread is not None:
+                self._event.set()
+                return
+            self._thread = worker = threading.Thread(target=self._run, daemon=True, name="mail-ring")
+        try:
+            worker.start()
+        except RuntimeError:
+            with self._lock:
+                self._thread = None
 
     def stop(self) -> None:
         with self._lock:
@@ -171,15 +193,22 @@ class MailRing:
         except Exception:
             return False
 
-    def _refresh(self, now: float) -> None:
-        # Only the timer calls this method, even after a miss or a new kid.
+    def _refresh(self, now: float) -> bool:
+        # Called only on startup, timer or a local change. A ring never nudges.
         try:
             binding = _binding()
+        except _NoMailbox:
+            with self._lock:
+                self._keys = self._binding = None
+                transport = self._transport
+            if transport:
+                transport.set()
+            return False
         except Exception:
             binding = None
         with self._lock:
             if self._closed:
-                return
+                return False
             if self._binding != binding:
                 self._binding = binding
                 self._fetch_at = 0
@@ -188,7 +217,7 @@ class MailRing:
             if self._keys and now >= self._keys.until:
                 self._keys = None
             if not binding or now < self._fetch_at or self._transport is not None:
-                return
+                return True
         from core.mail_relay import RelayStop
 
         # Keep serving the previous set during a slow refresh. Only one
@@ -196,13 +225,14 @@ class MailRing:
         stop = RelayStop()
         with self._lock:
             if self._closed:
-                return
+                return False
             self._transport = stop
         self._fetcher = threading.Thread(target=self._fetch, args=(binding, now, stop), daemon=True, name="mail-ring-keys")
         try:
             self._fetcher.start()
         except RuntimeError:
             self._transport = None
+        return True
 
     def _fetch(self, binding: MailScope, now: float, stop) -> None:
         from core.mail_relay import sign_in_keys
@@ -248,12 +278,24 @@ class MailRing:
         check_at = wake_at = 0
         trailing = None
         while True:
-            self._event.clear()
-            if self._closed:
-                return
+            with self._lock:
+                self._event.clear()
+                if self._closed:
+                    return
+                nudged, self._nudged = self._nudged, False
             now = suspend_elapsed()
-            if now >= check_at:
-                self._refresh(now)
+            if nudged or now >= check_at:
+                if not self._refresh(now):
+                    with self._lock:
+                        # A local open racing the last read must not lose its
+                        # nudge between the worker's decision and its exit.
+                        if self._nudged:
+                            continue
+                        self._thread = None
+                        pending, self._pending = self._pending, None
+                    if pending:
+                        pending[1].set_result(False)
+                    return
                 check_at = now + _CHECK
             with self._lock:
                 pending, self._pending = self._pending, None

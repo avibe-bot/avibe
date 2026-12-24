@@ -189,6 +189,39 @@ async def test_misses_are_untouched_and_never_refresh(paired, signer, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_no_mailbox_exits_after_one_read_and_local_nudge_restarts(paired, monkeypatch):
+    from core import mail
+    from storage.models import state_meta
+
+    homes, calls = paired
+    engine = homes.use("One").engine
+    with engine.connect() as conn:
+        setting = conn.execute(state_meta.select().filter_by(key="experimental.mailbox")).mappings().one()
+    homes.switch_off("One")
+    reads = Mock(wraps=mail.mailbox_enabled)
+    monkeypatch.setattr(mail, "mailbox_enabled", reads)
+    now = 0
+    monkeypatch.setattr(connection_settings, "suspend_elapsed", lambda: now)
+    ring = mail_ring.MailRing()
+    ring.start()
+    try:
+        await _until(lambda: not ring._thread or not ring._thread.is_alive())
+        now += 60
+        assert reads.call_count == 1 and not calls and ring._keys is None
+        with engine.begin() as conn:
+            conn.execute(state_meta.insert().values(**setting))
+        ring.nudge()
+        await _until(lambda: ring._keys)
+        assert ring._thread.is_alive() and len(calls) == 1
+        homes.switch_off("One")
+        ring.nudge()
+        await _until(lambda: not ring._thread or not ring._thread.is_alive())
+        assert ring._keys is None and len(calls) == 1
+    finally:
+        ring.stop()
+
+
+@pytest.mark.asyncio
 async def test_stop_during_refresh_and_restart_are_independent(paired, monkeypatch):
     started = threading.Event()
     drained = threading.Event()
