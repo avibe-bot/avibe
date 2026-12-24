@@ -2831,6 +2831,11 @@ def test_show_entry_new_click_before_effect_prevents_old_show_activation(account
     # when prepare_show settles for show-c; show-a is still never activated and
     # show-c opens only once show-a's retirement completes.
     f["wait"]("show_entry_opened")
+    if failed_cleanup:
+        assert sum(
+            1 for e in f["history"]
+            if e.get("event") == "window_destroy_failed" and e["label"] == old
+        ) == 1
     windows = w1_windows(f)
     assert [w["snapshot"].get("sessionId") for w in windows] == ["show-c"]
     assert old not in [w["label"] for w in windows]
@@ -3031,10 +3036,10 @@ def test_show_entry_returns_from_remote_to_paired_local_show(account_native, att
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "actual_ui": True}], indirect=True)
-def test_show_entry_account_cleanup_failure_blocks_next_click(account_native):
-    """F4 (#6225): a one-shot account destruction failure fails the first click
-    while the view stays registered; the next click retries retirement, destroys
-    the old account view, and only then opens the Show window."""
+def test_show_entry_account_cleanup_failure_blocks_until_retry_clears(account_native):
+    """F4 (#6225): while account destruction keeps failing, clicks fail closed
+    and open nothing; once the fault clears, the next click retries retirement,
+    destroys the old account view, and only then opens the Show window."""
     f = account_native
     f["send"](action="escape")
     assert f["wait"]("escaped")["ok"]
@@ -3051,15 +3056,26 @@ def test_show_entry_account_cleanup_failure_blocks_next_click(account_native):
     assert any(e.get("event") == "account_destroy_failed" and e["label"] == account
                for e in f["history"][start:])
     assert account in [v["label"] for v in f["state"]()["views"]]
+    # Re-arming the fault keeps the second click blocked while the view stays alive.
+    w1_control(f, "fail", phase="account-destroy")
     start = len(f["history"])
     show_entry_click(f, "second")
     second = show_entry_outcome(f, start)
-    result = {"first": first, "second": second, "account": account,
+    assert second["event"] == "show_entry_failed", second
+    assert any(e.get("event") == "account_destroy_failed" and e["label"] == account
+               for e in f["history"][start:])
+    assert account in [v["label"] for v in f["state"]()["views"]]
+    assert w1_windows(f) == []
+    # Once the fault clears, the third click retries retirement and opens.
+    start = len(f["history"])
+    show_entry_click(f, "third")
+    third = show_entry_outcome(f, start)
+    result = {"first": first, "second": second, "third": third, "account": account,
               "views": f["state"]()["views"], "apps": w1_windows(f)}
     (f["root"] / "account-cleanup-result.json").write_text(json.dumps(result, indent=2))
-    assert second["event"] == "show_entry_opened", result
+    assert third["event"] == "show_entry_opened", result
     assert account not in [v["label"] for v in result["views"]], result
-    assert [w["snapshot"].get("sessionId") for w in result["apps"]] == ["second"], result
+    assert [w["snapshot"].get("sessionId") for w in result["apps"]] == ["third"], result
 
 
 @pytest.mark.parametrize("account_native", [{"shell": True, "apps": True, "actual_ui": True}], indirect=True)
