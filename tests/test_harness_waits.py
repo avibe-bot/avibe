@@ -92,9 +92,15 @@ def test_old_once_is_finished_only_in_waits_and_order_is_by_end_not_edit(waits):
     # A scheduler Run from an earlier generation is not the end of this schedule.
     store.enqueue_run(dict(id="obsolete", request_type="scheduled", source_kind="scheduler", definition_id="past",
                            status="failed", created_at="2026-02-01", completed_at="2026-02-02"))
-    assert ids(page(client, group="finished")) == ["once", "past"]
-    assert page(client, group="finished")["waits"][0]["lifecycle_state"] == "finished"
-    assert ids(page(client, group="paused")) == ["never"]
+    store.upsert_scheduled_task(definition(id="missed", enabled=False, schedule_type="at",
+                                           retired_at="2025-12-30T00:00:00Z", retirement_reason="schedule_missed"))
+    finished = page(client, group="finished")["waits"]
+    assert [(r["id"], r["lifecycle_detail"]) for r in finished] == [
+        ("once", "error"), ("past", None), ("missed", "missed"),
+    ]
+    assert finished[0]["lifecycle_state"] == "finished"
+    paused, = page(client, group="paused")["waits"]
+    assert paused["id"] == "never" and paused["lifecycle_detail"] is None
     assert ids(page(client, group="problem")) == []
     detail = client.get("/api/harness/watches/once").get_json()["watch"]
     assert (detail["lifecycle_state"], detail["wait_group"]) == ("paused", "finished")
