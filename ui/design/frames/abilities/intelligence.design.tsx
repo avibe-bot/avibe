@@ -377,7 +377,27 @@ const csoAgent: VibeAgentFull = {
 const efforts = (...values: string[]) => values.map((value) => ({ value, label: value }));
 const detailFixtures = workbenchFixtures(
   {
-    '/api/models/agents/vibey/models': { ok: true, agent: { backend: 'vibey', mode: 'direct' } },
+    '/api/models/agents/vibey/models': {
+      ok: true,
+      agent: {
+        backend: 'vibey',
+        mode: 'hub',
+        catalog_models: [
+          {
+            id: OPUS,
+            display_name: MODEL_LABELS[OPUS],
+            routeable: true,
+            reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+          },
+          {
+            id: NEON,
+            display_name: MODEL_LABELS[NEON],
+            routeable: true,
+            reasoning_efforts: ['low', 'medium', 'high', 'xhigh'],
+          },
+        ],
+      },
+    },
     '/api/vibey/models': {
       ok: true,
       models: [OPUS, NEON],
