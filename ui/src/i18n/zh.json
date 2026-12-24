@@ -2414,6 +2414,8 @@
         "title": "余额",
         "relay": "中转站",
         "thisKey": "这把密钥",
+        "keyOf": "{{name}} 的密钥",
+        "plan": "套餐",
         "relaySources": "用这个中转站的来源",
         "models_one": "{{model}}",
         "models_other": "{{model}} 等 {{count}} 个",
@@ -2433,6 +2435,9 @@
           "amountDays_other": "余额 {{amount}}，约够 {{count}} 天。",
           "amountUnderADay": "余额 {{amount}}，不够一天。",
           "stale": "没查到余额，下面是 {{ago}}的数字。",
+          "amountOld": "余额 {{amount}}，{{ago}}的数字。",
+          "limit": "{{name}} {{left}}。",
+          "limitClock": "{{name}} {{left}}，{{clock}}。",
           "limitsOnly": "中转站只报了这些密钥的限额，没有报余额。",
           "limitsOnlyOne": "中转站只报了这把密钥的限额，没有报余额。",
           "nothing": "中转站没有报余额。"
@@ -2452,6 +2457,8 @@
           "left": "{{pct}}% 剩余",
           "spent": "已用完",
           "unlimited": "不限，已用 {{used}}",
+          "spentInline": "已用完",
+          "unlimitedInline": "不限，已用 {{used}}",
           "back": "{{time}} 恢复",
           "resets": "{{time}} 重置",
           "tomorrow": "明天 {{time}}"
@@ -4512,7 +4519,7 @@
     },
     "balance": {
       "error": {
-        "refused": "供应商拒绝了这把密钥",
+        "refused": "这把密钥被拒绝了",
         "rate_limited": "查询次数有限，稍后会再查",
         "unsupported": "供应商没有说这把密钥还剩多少",
         "unavailable": "暂时查不到还剩多少",
