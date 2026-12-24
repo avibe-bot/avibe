@@ -107,22 +107,29 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   // another Agent is the default, so the row says so instead of failing on submit.
   const pickedAgent = eligibleAgents.find((agent) => agent.name === agentName && agent.name !== defaultAgentName) ?? null;
 
+  const watchCreateAgents = request.kind === 'create' && tab === 'new';
   useEffect(() => {
     let live = true;
-    api
-      .listVibeAgents({ cache: false })
-      .then((result) => {
-        if (!live) return;
-        setAgents(result.agents ?? []);
-        setDefaultAgentName(result.default_agent_name ?? null);
-      })
-      .catch(() => {
-        if (live) setAgents([]);
-      });
-    return () => {
-      live = false;
+    let seq = 0;
+    const read = () => {
+      const readSeq = ++seq;
+      api.listVibeAgents({ cache: false }).then(
+        (result) => {
+          if (!live || readSeq !== seq) return;
+          setAgents(result.agents ?? []);
+          setDefaultAgentName(result.default_agent_name ?? null);
+        },
+        () => { if (live && readSeq === seq) setAgents((prev) => prev ?? []); },
+      );
     };
-  }, [api]);
+    read();
+    if (!watchCreateAgents) return () => { live = false; };
+    const disconnect = api.connectWorkbenchEvents({
+      onConnected: read,
+      onBotsChanged: ({ handle }) => { if (handle === (mainBot?.handle ?? 'main')) read(); },
+    });
+    return () => { live = false; disconnect(); };
+  }, [api, mainBot?.handle, watchCreateAgents]);
 
   // The existing-Agent tab's display name starts as the Agent's name until the user types one.
   const nameTouchedRef = useRef(Boolean(editing));

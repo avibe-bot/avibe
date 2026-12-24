@@ -6,6 +6,7 @@ import {
   useActionShortcuts,
 } from '../../lib/actionShortcuts';
 import {
+  deriveFastToggleState,
   useRememberedEffortMenus,
   useRememberedFastModel,
   useRememberedModelLabel,
@@ -133,17 +134,17 @@ export function useAgentRouteTriggerData({
   const currentEffort = displayValue.reasoning_effort;
   const currentModelLabel = useRememberedModelLabel(backend, currentModel) ?? currentModel;
   const fastControls = compact && Boolean(onSpeedChange);
-  const fastOn = speed === 'fast';
   const effectiveModel = currentModel || displayedAgent?.model || null;
   const rememberedEffortMenus = useRememberedEffortMenus(
     backend,
     Boolean(backend && effectiveModel && currentEffort),
   );
   const displayedEffort = displayEffortForMenu(currentEffort, effectiveModel, rememberedEffortMenus);
-  const fastState = useRememberedFastModel(backend, effectiveModel, fastControls && (fastOn || open));
-  const fastOffered = fastState === 'offered';
-  const fastActive = fastControls && fastOn && fastOffered;
-  const fastUnconfirmed = fastControls && fastOn && fastState === 'unconfirmed';
+  const fastState = useRememberedFastModel(backend, effectiveModel, fastControls && (speed === 'fast' || open));
+  const { fastOn, fastOffered, fastActive: rawFastActive, fastUnconfirmed: rawFastUnconfirmed } =
+    deriveFastToggleState(speed, fastState);
+  const fastActive = fastControls && rawFastActive;
+  const fastUnconfirmed = fastControls && rawFastUnconfirmed;
   const lockedModel = agentLocked ? effectiveModel : null;
   const lockedModelLabel = useRememberedModelLabel(backend, lockedModel) ?? lockedModel;
   const snapshotAgentLabel = displayValue.agent_display_name?.trim() || null;

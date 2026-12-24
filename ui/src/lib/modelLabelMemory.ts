@@ -1,6 +1,6 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 
-import { useApi, type ApiContextType } from '../context/ApiContext';
+import { useApi, type ApiContextType, type SessionSpeed } from '../context/ApiContext';
 import type { FastModels } from './backendModels';
 import type { EffortMenuRef } from './effortOptions';
 import { useRouteSurfaceActive } from './routeSurfaceActivity';
@@ -225,6 +225,12 @@ type FastByBackend = Record<string, FastModels>;
 /** Where a model stands: offered, asked for but not confirmed by its last fast
  *  response, or neither (no fast tier on its hop, or not known yet). */
 export type FastModelState = 'offered' | 'unconfirmed' | null;
+
+export const deriveFastToggleState = (speed: SessionSpeed, fastState: FastModelState) => {
+  const fastOn = speed === 'fast';
+  const fastOffered = fastState === 'offered';
+  return { fastOn, fastOffered, fastActive: fastOn && fastOffered, fastUnconfirmed: fastOn && fastState === 'unconfirmed' };
+};
 
 const isModelList = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((model) => typeof model === 'string');
