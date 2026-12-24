@@ -495,7 +495,14 @@ def build_snippet(content_text: str, query: str) -> dict[str, str]:
     prefix with an empty match (so the API contract — three string fields — holds
     regardless of where the DB matched)."""
     text = content_text or ""
-    idx = text.lower().find(query.lower())
+    # SQLite LIKE folds ASCII only. UTF-8 byte lower() leaves every non-ASCII
+    # character intact; decode before finding the offset used to slice text.
+    if text.isascii() and query.isascii():
+        idx = text.lower().find(query.lower())
+    elif not re.search("[A-Za-z]", query):
+        idx = text.find(query)
+    else:
+        idx = text.encode().lower().decode().find(query.encode().lower().decode())
     if idx == -1:
         head = text[:_SNIPPET_FALLBACK_HEAD]
         prefix = _collapse_ws(head)

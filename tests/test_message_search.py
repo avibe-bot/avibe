@@ -156,6 +156,22 @@ def test_search_finds_cjk_term(isolated_state):
     assert match["snippet"]["match"] == "部署"
 
 
+@pytest.mark.parametrize(("query", "before", "hit"), [
+    ("啄木鸟", "İ", "啄木鸟"),
+    ("é.x", "É.x éAx ", "é.X"),
+    ("ΟΣ", "", "ΟΣ"),
+])
+def test_search_snippet_marks_first_sqlite_hit(isolated_state, query, before, hit):
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn)
+        _seed_session(conn, scope_id, "ses_hit")
+        _insert_msg(conn, scope_id, "ses_hit", "user", before + hit + "A", "2026-06-01T10:00:00Z")
+        result = messages_service.search_messages(conn, query=query)
+
+    assert result["sessions"][0]["matches"][0]["snippet"] == {"prefix": before, "match": hit, "suffix": "A"}
+
+
 def test_search_finds_harness_prompt_by_default(isolated_state):
     engine = create_sqlite_engine()
     with engine.begin() as conn:
