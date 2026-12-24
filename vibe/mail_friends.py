@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from math import ceil
 from threading import BoundedSemaphore, Lock
 from time import monotonic
@@ -20,7 +20,7 @@ from storage.db import _is_sqlite_busy, retry_sqlite_write
 from storage.device_registry import pairing_retired
 from vibe.account_session_revoke import pairing_epoch
 from vibe.authorization import AuthorizationContext, require_room_owner
-from vibe.mailboxes import availability, owner_config
+from vibe.mailboxes import availability, owner_access
 from vibe.remote_access import device_binding
 
 
@@ -106,16 +106,12 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
     @contextmanager
     def admitted(*, write=False, expected=None):
         engine = get_engine()
-        with mail.transaction(engine, outer=config_file_lock() if write else None) as conn:
-            if write:
-                reserve_write_lock(conn)
-            with nullcontext() if write else config_file_lock():
-                config = owner_config(conn, context)
-                book = _book(conn, MailStore(engine, config), config)
-                cloud = config.remote_access.vibe_cloud
-                scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
-                if expected is not None and expected != scope:
-                    raise MailError("changed")
+        with owner_access(engine, context, write=write, history=action == "list") as (conn, config):
+            book = _book(conn, MailStore(engine, config), config)
+            cloud = config.remote_access.vibe_cloud
+            scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
+            if expected is not None and expected != scope:
+                raise MailError("changed")
             yield conn, book, scope
 
     def run():

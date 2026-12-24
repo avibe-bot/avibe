@@ -239,8 +239,8 @@ def test_rollback_never_announces_a_friend_or_leaves_a_line(homes, monkeypatch):
     monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: events.append(1))
     original = mail_lines.enqueue
 
-    def interrupted(*args):
-        original(*args)
+    def interrupted(*args, **kwargs):
+        original(*args, **kwargs)
         raise RuntimeError("interrupted")
 
     monkeypatch.setattr(mail_lines, "enqueue", interrupted)
@@ -347,7 +347,8 @@ def test_confirmation_supplies_display_name_once_and_private_name_wins(homes):
     assert not one.store.log()
 
 
-def test_owner_add_consumes_proposal_but_keeps_its_own_author_and_name(homes):
+@pytest.mark.parametrize("retry", [False, True])
+def test_owner_add_consumes_proposal_but_keeps_its_own_author_and_name(homes, retry):
     one, two = _two(homes)
     assert _propose(homes)["ok"]
     proposal, = _api(homes, "One")["proposals"]
@@ -355,6 +356,11 @@ def test_owner_add_consumes_proposal_but_keeps_its_own_author_and_name(homes):
     assert sent["by"]["kind"] == "owner" and not sent["note"]
     assert not _api(homes, "One")["proposals"] and not _lines(one, "alice")
     assert _api(homes, "One", "answer", 409, id=proposal["id"], answer="decline") == {"error": "changed"}
+    if retry:
+        homes.relay.advance(30 * 86400)
+        one.expire()
+        expired, = _api(homes, "One")["sent"]
+        assert _api(homes, "One", "again", id=expired["id"])["by"] == sent["by"]
     _next(homes, "One")
     _next(homes, "Two")
     incoming, = _api(homes, "Two")["requests"]
@@ -364,14 +370,18 @@ def test_owner_add_consumes_proposal_but_keeps_its_own_author_and_name(homes):
     _next(homes, "One")
     homes.relay.advance(30 * 86400)
     one.expire()
-    assert _lines(one, "alice") == ["Your friend request was accepted: bob@two."]
+    earlier = [mail_lines.UNANSWERED.format(to="bob@two")] if retry else []
+    assert _lines(one, "alice") == [*earlier, "Your friend request was accepted: bob@two."]
     assert not _lines(one, "main")
+    one.remove("Two", _only(one).request)
+    assert _lines(one, "alice") == earlier
 
 
-def test_incoming_agreement_settles_proposal_and_names_both_partners(homes):
+@pytest.mark.parametrize("recipient", ["alice", "carol"])
+def test_incoming_agreement_settles_proposal_and_names_both_partners(homes, recipient):
     one, two = _two(homes)
     assert _propose(homes)["ok"]
-    two.add(homes.relay.keys["One"], "carol", proposer="bob")
+    two.add(homes.relay.keys["One"], recipient, proposer="bob")
     _next(homes, "Two")
     _next(homes, "One")
     request, = _api(homes, "One")["requests"]
@@ -380,7 +390,9 @@ def test_incoming_agreement_settles_proposal_and_names_both_partners(homes):
     homes.relay.advance(30 * 86400)
     one.expire()
     assert _lines(one, "alice") == ["Your friend request was accepted: bob@two."]
-    assert _lines(one, "carol") == ["New friend: bob@two."]
+    assert _lines(one, "carol") == (["New friend: bob@two."] if recipient == "carol" else [])
+    one.remove("Two", _only(one).request)
+    assert not _lines(one, "alice") and not _lines(one, "carol")
 
 
 def test_explicit_approval_can_reassign_a_retired_alias(homes):
@@ -451,17 +463,23 @@ def test_history_outside_config_lock_and_writes_commit_before_publication(homes,
     _, two, uid = _ask(homes)
     two.answer(uid, "agree")
     engine = homes.use("Two").engine
-    held, log = False, []
+    held, log, checkouts = False, [], set()
 
     @contextmanager
     def lock():
         nonlocal held
-        assert not held
+        assert not held and not checkouts
         held = True
         try:
             yield
         finally:
             held = False
+
+    def checkout(db, *args):
+        checkouts.add(id(db))
+
+    def checkin(db, *args):
+        checkouts.remove(id(db))
 
     def sql(conn, cursor, statement, *args):
         if "mail_letters" in statement:
@@ -475,6 +493,8 @@ def test_history_outside_config_lock_and_writes_commit_before_publication(homes,
     monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: log.append(("event", held)))
     event.listen(engine, "before_cursor_execute", sql)
     event.listen(engine, "commit", commit)
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
     try:
         friend, = _api(homes, "Two")["friends"]
         assert ("history", False) in log and ("history", True) not in log
@@ -487,6 +507,8 @@ def test_history_outside_config_lock_and_writes_commit_before_publication(homes,
     finally:
         event.remove(engine, "before_cursor_execute", sql)
         event.remove(engine, "commit", commit)
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
 
 
 def test_friend_event_bypasses_the_exchange_deadline(homes, monkeypatch):

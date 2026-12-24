@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from config.v2_config import V2Config, config_file_lock
-from core import mail_names
+from core import mail, mail_names
 from core.inbox_events import publish_mailboxes_updated
 from core.mail import instance_label
 from core.mail_exchange_work import registration_known
@@ -40,9 +42,12 @@ def availability(context: AuthorizationContext, config: V2Config | None) -> str 
     return None
 
 
-def owner_config(conn, context: AuthorizationContext) -> V2Config:
+def _released(conn):
     if not letters_released(conn):
         raise mail_names.Refused("not_offered")
+
+
+def owner_config(context: AuthorizationContext) -> V2Config:
     try:
         config = V2Config.load(recover=False, persist_migrations=False)
     except FileNotFoundError:
@@ -54,25 +59,39 @@ def owner_config(conn, context: AuthorizationContext) -> V2Config:
     return config
 
 
+@contextmanager
+def owner_access(engine, context, *, write=False, history=False):
+    if history:
+        # No pool slot while waiting for config; no config lock while reading history.
+        with engine.connect() as conn:
+            _released(conn)
+        with config_file_lock():
+            config = owner_config(context)
+        with engine.connect() as conn:
+            _released(conn)
+            yield conn, config
+    else:
+        with mail.transaction(engine, outer=config_file_lock()) as conn:
+            if write:
+                reserve_write_lock(conn)
+            _released(conn)
+            yield conn, owner_config(context)
+
+
 def request_mailbox(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     """Off-loop. Retry admission and the complete transaction, never its notification."""
     require_room_owner(context)
 
     def attempt():
-        engine = get_engine()
-        if action in ("list", "suggest"):
-            with engine.connect() as conn:
-                with config_file_lock():
-                    config = owner_config(conn, context)
-                if action == "suggest":
-                    return {"name": mail_names.suggest(conn, data["bot"])}
+        reading = action in ("list", "suggest")
+        with owner_access(get_engine(), context, write=not reading, history=reading) as (conn, config):
+            if action == "suggest":
+                return {"name": mail_names.suggest(conn, data["bot"])}
+            if action == "list":
                 bots = mail_names.list_mailboxes(conn)
                 label = instance_label(config)
                 return dict(available=True, avibe=label, bots=bots,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
-        with config_file_lock(), engine.begin() as conn:
-            reserve_write_lock(conn)
-            config = owner_config(conn, context)
             return mail_names.edit(conn, action, data, label=instance_label(config))
 
     def unavailable(reason):

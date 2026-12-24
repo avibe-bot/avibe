@@ -170,10 +170,10 @@ def _schedule(conn, scope, peer, request, to, now, *, proposer=None, note="", ad
     return bot
 
 
-def _tell_proposer(conn, bot, template, address):
+def _tell_proposer(conn, bot, template, address, *, instance=None):
     # An owner may decide on a proposal after its author lost the role.
     if bot and mail._recipient_enabled(conn, bot):
-        mail_lines.enqueue(conn, bot, template.format(to=address))
+        mail_lines.enqueue(conn, bot, template.format(to=address), slot=f"friend:{instance}" if instance else None)
 
 
 def promote(conn, binding, instance, *, sender=None, display_name=None):
@@ -183,7 +183,8 @@ def promote(conn, binding, instance, *, sender=None, display_name=None):
             friends.c.added_by, friends.c.proposal_bot, friends.c.name, friends.c.label)).first()
     if row:
         changed(conn)
-        _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.ACCEPTED, f"{sender or row.name}@{row.label}")
+        _tell_proposer(conn, row.proposal_bot or row.added_by, mail_lines.ACCEPTED,
+                       f"{sender or row.name}@{row.label}", instance=instance)
     conn.execute(work.delete().filter_by(**scope, kind="request", slot=instance))
 
 
@@ -240,6 +241,8 @@ class Friends:
                                    .where(work.c.due_at > now.isoformat()).returning(work.c.payload_json))
             if proposal:
                 proposal_bot = json.loads(proposal)["bot"]
+        elif existing and existing.state == "no_answer":
+            proposal_bot = existing.proposal_bot
         keep = existing and (existing.state == "no_answer" or (existing.state == "ended" and not expired(existing, now)))
         values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend" if incoming else "asked",
                       since=now.isoformat(), added_by=proposer, name=name, note=note,
@@ -252,8 +255,10 @@ class Friends:
         bot = _schedule(conn, self.scope, peer, request, name, now, proposer=proposer, note=note,
                         addressed=incoming and incoming["to"])
         if incoming:
-            mail_lines.enqueue(conn, bot, mail_lines.FRIEND.format(to=f"{name}@{peer.label}"))
-            _tell_proposer(conn, proposal_bot, mail_lines.ACCEPTED, f"{name}@{peer.label}")
+            if bot != proposal_bot:
+                mail_lines.enqueue(conn, bot, mail_lines.FRIEND.format(to=f"{name}@{peer.label}"),
+                                   slot=f"friend:{peer.instance_id}")
+            _tell_proposer(conn, proposal_bot, mail_lines.ACCEPTED, f"{name}@{peer.label}", instance=peer.instance_id)
         _invalidate(conn, self.binding, now)
         return request
 
@@ -291,6 +296,8 @@ class Friends:
     def remove_in(self, conn, row):
         now = mail._now()
         _withdraw(conn, self.scope, row.instance_id)
+        conn.execute(work.delete().filter_by(backend_origin="", kind="notice", slot=f"friend:{row.instance_id}")
+                     .where(work.c.local_instance_id > ""))
         key = dict(**self.scope, instance_id=row.instance_id)
         if row.state in ("friend", "stopped") or row.nickname or row.remark:
             # The original schema requires strings. Empty values are not a
