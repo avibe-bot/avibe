@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 import socket
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,7 +16,7 @@ from core.mobile_health_contract import MobileError
 from storage.browser_publication import PAIRING_REQUIRED
 from vibe.browser_channel_identity import register_browser_identity
 from vibe.browser_lan_addresses import LanCandidate, lan_interfaces
-from vibe.ui_browser_account_channel import EXTENSION_ORIGINS_ENV, create_local_browser_app
+from vibe.ui_browser_account_channel import configured_extension_origins, create_local_browser_app
 
 logger = logging.getLogger(__name__)
 _REFRESH_SECONDS = 60
@@ -169,7 +168,7 @@ def local_browser_channel_enabled() -> bool:
     return bool(
         device_channel_release.SHIPS_V1
         and device_channel_release.browser_account_channel_enabled()
-        and os.environ.get(EXTENSION_ORIGINS_ENV, "").strip()
+        and configured_extension_origins().strip()
     )
 
 

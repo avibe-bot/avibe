@@ -1,0 +1,341 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "model-hub/balance-summary.schema.json",
+  "title": "BalanceSummary",
+  "description": "What is left on API-key Sources whose host tells an ordinary key. One account per relay host and one per direct Source. A report only: resolution, admission and quota pauses never read it.",
+  "type": "object",
+  "required": [
+    "refresh_interval_seconds",
+    "accounts",
+    "unsupported"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "refresh_interval_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "accounts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Account"
+      }
+    },
+    "unsupported": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Source ids whose host tells an ordinary key no balance."
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Ids of accounts still being read, listed in `accounts` or not yet; absent when none is."
+    }
+  },
+  "definitions": {
+    "Account": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "host",
+        "display_name",
+        "state",
+        "error_key",
+        "fetched_at",
+        "balances",
+        "sources"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^bal_[a-f0-9]{16}$"
+        },
+        "kind": {
+          "enum": [
+            "relay",
+            "direct"
+          ]
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The Source's name; null for a relay."
+        },
+        "state": {
+          "enum": [
+            "ok",
+            "stale",
+            "error"
+          ],
+          "description": "ok when at least one key was read at the last try; stale when none was and the figures are the last good ones; error when there are none."
+        },
+        "error_key": {
+          "enum": [
+            null,
+            "models.balance.error.refused",
+            "models.balance.error.rate_limited",
+            "models.balance.error.unsupported",
+            "models.balance.error.unavailable",
+            "models.balance.error.malformed"
+          ]
+        },
+        "fetched_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "balances": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Balance"
+          },
+          "description": "One entry per wallet and currency. Never to be added up."
+        },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/Source"
+          }
+        }
+      }
+    },
+    "Balance": {
+      "type": "object",
+      "required": [
+        "currency",
+        "amount",
+        "topped_up",
+        "granted",
+        "daily_fall",
+        "days_left",
+        "state",
+        "fetched_at",
+        "source_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        },
+        "amount": {
+          "type": "number",
+          "description": "May be negative."
+        },
+        "topped_up": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "granted": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "daily_fall": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Average fall per day over at most seven days of own readings, rises left out. Null before the readings span a day, or without a fall."
+        },
+        "days_left": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "state": {
+          "enum": [
+            "ok",
+            "stale"
+          ]
+        },
+        "fetched_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "source_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Source": {
+      "type": "object",
+      "required": [
+        "source_id",
+        "display_name",
+        "vendor",
+        "state",
+        "error_key",
+        "fetched_at",
+        "basis",
+        "limits",
+        "expires_at",
+        "expiry_known",
+        "currency",
+        "today_spend",
+        "month_spend"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "source_id": {
+          "type": "string"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "vendor": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "ok",
+            "stale",
+            "error"
+          ]
+        },
+        "error_key": {
+          "enum": [
+            null,
+            "models.balance.error.refused",
+            "models.balance.error.rate_limited",
+            "models.balance.error.unsupported",
+            "models.balance.error.unavailable",
+            "models.balance.error.malformed"
+          ]
+        },
+        "fetched_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "basis": {
+          "enum": [
+            "balance",
+            "key_limit",
+            "plan",
+            null
+          ],
+          "description": "What the key was told: its wallet, its own limits, or its plan. A key with limits is told nothing of the wallet behind it."
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Limit"
+          }
+        },
+        "expires_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "expiry_known": {
+          "type": "boolean",
+          "description": "False when the host does not say whether the key expires."
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Z]{3}$"
+        },
+        "today_spend": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "What the host really deducted for this key today, by its own day."
+        },
+        "month_spend": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The same over the last 30 days."
+        }
+      }
+    },
+    "Limit": {
+      "type": "object",
+      "required": [
+        "period",
+        "limit",
+        "used",
+        "remaining",
+        "used_pct",
+        "resets_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "period": {
+          "enum": [
+            "5h",
+            "1d",
+            "7d",
+            "30d",
+            "total"
+          ]
+        },
+        "limit": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Null means unlimited."
+        },
+        "used": {
+          "type": "number"
+        },
+        "remaining": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "used_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "resets_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}

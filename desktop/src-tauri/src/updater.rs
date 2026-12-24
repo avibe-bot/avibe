@@ -2,9 +2,12 @@
 mod activity;
 mod control;
 
+#[cfg(target_os = "macos")]
+use avibe_runtime_host::bootstrap::{BootstrapTrigger, RuntimeHost};
 use avibe_runtime_host::update_control::ControlStatus;
 use avibe_runtime_host::{
     download::{self, Length},
+    trampoline::atomic_write_bytes,
     update::{self, Channel, Manifest, Release, REPOSITORY},
     update_status::{
         read_desktop_update_request, DesktopUpdateRequest, DesktopUpdateRequestError, LocalInstall, RemoteRequestPhase,
@@ -557,7 +560,8 @@ fn claim_remote_request(
 
 fn startup_remote_request_outcome(request: &RemoteRequestStatus, current: &str) -> Option<Settlement> {
     match request.phase {
-        RemoteRequestPhase::Restarting if request.target == current => Some(Settlement::Completed),
+        // Requirement 4: "Completed" is written only after bootstrap reaches Ready.
+        RemoteRequestPhase::Restarting if request.target == current => None,
         RemoteRequestPhase::Restarting => Some(Settlement::RestartVersionMismatch),
         RemoteRequestPhase::Completed
         | RemoteRequestPhase::Failed
@@ -565,6 +569,188 @@ fn startup_remote_request_outcome(request: &RemoteRequestStatus, current: &str) 
         | RemoteRequestPhase::Expired => None,
         _ => Some(Settlement::ShellInterrupted),
     }
+}
+
+fn promote_startup_failed_remote(state: &mut State, current: &str, now: SystemTime) -> bool {
+    let Some(req) = state.remote_request.as_ref().filter(|r| {
+        r.phase == RemoteRequestPhase::Failed
+            && r.error_code.as_deref() == Some("startup_failed")
+            && r.target == current
+    }) else {
+        return false;
+    };
+    state.remote_request = Some(RemoteRequestStatus::new(
+        &req.request_id,
+        &req.target,
+        RemoteRequestPhase::Completed,
+        None,
+        None,
+        now,
+    ));
+    true
+}
+
+fn settle_restarting_remote(app: &AppHandle, outcome: Settlement) {
+    let current = app.package_info().version.to_string();
+    let Some(req) = app
+        .try_state::<Updater>()
+        .and_then(|u| u.state.lock().expect("updater state").remote_request.clone())
+        .filter(|r| r.phase == RemoteRequestPhase::Restarting && r.target == current)
+    else {
+        return;
+    };
+    settle_update(
+        app,
+        Some(&RemoteInstallContext {
+            request_id: req.request_id,
+            target: req.target,
+        }),
+        outcome,
+    );
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_installing_update(state: &State) -> bool {
+    matches!(state.phase, Phase::Downloading | Phase::Installing | Phase::Installed) || state.install.is_some()
+}
+
+pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
+    let current = app.package_info().version.to_string();
+    settle_restarting_remote(app, Settlement::Completed);
+    if app.try_state::<Updater>().is_some_and(|u| {
+        promote_startup_failed_remote(&mut u.state.lock().expect("updater state"), &current, SystemTime::now())
+    }) {
+        publish_status(app);
+        emit_state(app);
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(data_dir) = app.path().app_local_data_dir() {
+        use avibe_runtime_host::update_rollback::{cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
+        let (app_clone, store, app_parent) = (
+            app.clone(),
+            UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE)),
+            super::update_install::current_macos_app_parent(),
+        );
+        drop(tokio::task::spawn_blocking(move || {
+            let Ok(_fs_lock) = super::update_install::install_fs_lock().try_lock() else {
+                return;
+            };
+            if !app_clone
+                .try_state::<Updater>()
+                .is_some_and(|u| is_installing_update(&u.state.lock().expect("updater state")))
+            {
+                cleanup_on_ready(&store, &current, app_parent.as_deref());
+            }
+        }));
+    }
+}
+
+pub(crate) fn on_bootstrap_failed(app: &AppHandle) {
+    if !super::is_exiting(app) {
+        settle_restarting_remote(app, Settlement::Failed("startup_failed"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn handle_launch_failure(
+    app: &AppHandle,
+    host: &std::sync::Arc<RuntimeHost>,
+    trigger: BootstrapTrigger,
+    status: &avibe_runtime_host::status::BootstrapStatus,
+) -> avibe_runtime_host::update_rollback::RollbackDecision {
+    use avibe_runtime_host::update_rollback::*;
+    use avibe_runtime_host::{
+        bootstrap::RollbackStopOutcome, check_bundle_database_compatibility_for_rollback, current_avibe_home,
+        migration::DatabaseRevisionCheck, origin::LoopbackOrigin, stop_runtime_with_bundle,
+    };
+    struct MacOps {
+        app: AppHandle,
+        host: std::sync::Arc<RuntimeHost>,
+        origin: Option<LoopbackOrigin>,
+        data_dir: PathBuf,
+    }
+    impl RollbackOps for MacOps {
+        fn is_exiting(&self) -> bool {
+            super::is_exiting(&self.app)
+        }
+        fn has_uncollected_launch(&self) -> bool {
+            (0..10).all(|_| {
+                let pending = self.host.has_uncollected_launch();
+                if pending {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                pending
+            })
+        }
+        fn check_old_bundle_and_db(&self, backup: &Path, version: &str) -> Option<DatabaseRevisionCheck> {
+            super::update_install::verify_macos_rollback_bundle(backup, version).then(|| {
+                current_avibe_home().map_or(DatabaseRevisionCheck::Unavailable, |home| {
+                    check_bundle_database_compatibility_for_rollback(
+                        &backup.join("Contents/Resources/runtime"),
+                        &self.data_dir.join("runtime"),
+                        &self.data_dir.join("backends"),
+                        &home,
+                    )
+                })
+            })
+        }
+        fn stop_new_runtime(&self, allowed: Option<&str>, backup: &Path) -> RollbackStopOutcome {
+            let (old_rt, data) = (backup.join("Contents/Resources/runtime"), self.data_dir.clone());
+            let stop_old =
+                move |id: &str| stop_runtime_with_bundle(&old_rt, &data.join("runtime"), &data.join("backends"), id);
+            tokio::runtime::Handle::current().block_on(self.host.stop_new_runtime_for_rollback(
+                self.origin.as_ref(),
+                allowed,
+                stop_old,
+            ))
+        }
+        fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()> {
+            let path = self
+                .app
+                .try_state::<Updater>()
+                .map_or_else(|| self.data_dir.join("update-skipped.json"), |u| u.skipped_path.clone());
+            persist_skipped_version(&path, bad_version)
+        }
+        fn swap_and_launch_old(&self, backup: &Path, version: &str) -> Result<(), String> {
+            super::update_install::rollback_macos_and_restart(&self.app, backup, version, || {
+                settle_restarting_remote(&self.app, Settlement::Failed("rolled_back"));
+            })
+        }
+        fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
+            let _fs_lock = super::update_install::install_fs_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            f()
+        }
+    }
+    let Ok(data_dir) = app.path().app_local_data_dir() else {
+        return RollbackDecision::NotPending;
+    };
+    let (current, app_parent, status_owned) = (
+        app.package_info().version.to_string(),
+        super::update_install::current_macos_app_parent(),
+        status.clone(),
+    );
+    let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
+    let ops = MacOps {
+        app: app.clone(),
+        host: host.clone(),
+        origin: LoopbackOrigin::parse(&status.origin).ok(),
+        data_dir,
+    };
+    let decision = tokio::task::spawn_blocking(move || {
+        run_rollback_if_eligible(&store, &current, trigger, &status_owned, app_parent.as_deref(), &ops)
+    })
+    .await
+    .unwrap_or(RollbackDecision::NotPending);
+    if !matches!(decision, RollbackDecision::NotPending | RollbackDecision::Exiting) {
+        if let Some(shell) = app.try_state::<super::Shell>() {
+            shell
+                .diagnostics
+                .record("update.rollback", &[("decision", format!("{decision:?}"))]);
+        }
+    }
+    decision
 }
 
 fn reconcile_remote_request_on_startup(app: &AppHandle) {
@@ -956,10 +1142,10 @@ fn skip_version(app: &AppHandle, version: &str) {
 }
 
 fn persist_skipped_version(path: &Path, version: &str) -> std::io::Result<()> {
-    path.parent()
-        .ok_or_else(|| std::io::Error::other("missing config directory"))
-        .and_then(std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(path, serde_json::to_vec(version).expect("version JSON")))
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write_bytes(path, &serde_json::to_vec(version).expect("version JSON"), false, None)
 }
 
 #[derive(Deserialize)]
@@ -2786,7 +2972,8 @@ mod tests {
             (RemoteRequestPhase::AwaitingHost, Some(Settlement::ShellInterrupted)),
             (RemoteRequestPhase::Downloading, Some(Settlement::ShellInterrupted)),
             (RemoteRequestPhase::Installing, Some(Settlement::ShellInterrupted)),
-            (RemoteRequestPhase::Restarting, Some(Settlement::Completed)),
+            // Requirement 4: Restarting matching current version stays Restarting until Ready.
+            (RemoteRequestPhase::Restarting, None),
             (RemoteRequestPhase::Completed, None),
             (RemoteRequestPhase::Failed, None),
             (RemoteRequestPhase::Declined, None),
@@ -2834,6 +3021,89 @@ mod tests {
             startup_remote_request_outcome(&request, "3.2.3"),
             Some(Settlement::RestartVersionMismatch)
         );
+    }
+
+    #[test]
+    fn req4_remote_request_completes_only_after_bootstrap_ready() {
+        let restarting = RemoteRequestStatus::new(
+            "00000000-0000-4000-8000-000000000000",
+            "3.2.4",
+            RemoteRequestPhase::Restarting,
+            None,
+            None,
+            SystemTime::UNIX_EPOCH,
+        );
+        assert_eq!(startup_remote_request_outcome(&restarting, "3.2.4"), None);
+        let mut state = state_with_remote_request(
+            &restarting.request_id,
+            &restarting.target,
+            RemoteRequestPhase::Restarting,
+        );
+        let busy = AtomicBool::new(true);
+        assert!(settle(
+            &mut state,
+            &busy,
+            Some(&RemoteInstallContext {
+                request_id: restarting.request_id.clone(),
+                target: restarting.target.clone(),
+            }),
+            Settlement::Completed,
+            SystemTime::now(),
+        ));
+        assert!(!busy.load(Ordering::SeqCst));
+        assert_eq!(
+            state.remote_request.as_ref().unwrap().phase,
+            RemoteRequestPhase::Completed
+        );
+    }
+
+    #[test]
+    fn finding_b_and_finding6_ready_promotes_startup_failed_to_completed_and_cleanup_skips_active_install() {
+        // Finding B: after a failed start settled startup_failed, a later Ready on the target version becomes Completed.
+        let mut state = state_with_remote_request("req-1", "3.2.4", RemoteRequestPhase::Restarting);
+        let busy = AtomicBool::new(true);
+        assert!(settle(
+            &mut state,
+            &busy,
+            Some(&RemoteInstallContext {
+                request_id: "req-1".into(),
+                target: "3.2.4".into(),
+            }),
+            Settlement::Failed("startup_failed"),
+            SystemTime::now(),
+        ));
+        assert!(!busy.load(Ordering::SeqCst));
+        assert_eq!(state.remote_request.as_ref().unwrap().phase, RemoteRequestPhase::Failed);
+        assert!(promote_startup_failed_remote(&mut state, "3.2.4", SystemTime::now()));
+        let completed = state.remote_request.as_ref().unwrap();
+        assert_eq!(completed.phase, RemoteRequestPhase::Completed);
+        assert_eq!(completed.error_code, None);
+
+        // Other error codes or non-matching targets are NEVER promoted to Completed.
+        for (target, code) in [
+            ("3.2.4", "rolled_back"),
+            ("3.2.4", "install_failed"),
+            ("3.2.5", "startup_failed"),
+        ] {
+            let mut s = state_with_remote_request("req-2", target, RemoteRequestPhase::Failed);
+            s.remote_request.as_mut().unwrap().error_code = Some(code.into());
+            assert!(
+                !promote_startup_failed_remote(&mut s, "3.2.4", SystemTime::now()),
+                "must not promote {target}/{code}"
+            );
+            assert_eq!(s.remote_request.as_ref().unwrap().phase, RemoteRequestPhase::Failed);
+        }
+
+        // Finding 6: active install phases block ready-time cleanup of `.avibe-update-*` / backup.
+        for active_phase in [Phase::Downloading, Phase::Installing, Phase::Installed] {
+            state.phase = active_phase;
+            assert!(is_installing_update(&state), "{active_phase:?}");
+        }
+        state.phase = Phase::Idle;
+        state.install = None;
+        assert!(!is_installing_update(&state));
+        state.install = Some(LocalInstall::start("3.2.5".into(), SystemTime::now()));
+        assert!(is_installing_update(&state));
     }
 
     fn pending_request(id: &str, target: &str, created: u64, ttl: u64) -> DesktopUpdateRequest {

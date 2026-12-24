@@ -721,8 +721,8 @@ def _validate_persisted_window(raw: object) -> Optional[dict[str, Any]]:
     return window
 
 
-def _read_cache_bytes(path: Path) -> Optional[bytes]:
-    """Read at most `_MAX_BODY_BYTES + 1` bytes from a regular non-symlink file; None if absent."""
+def _read_cache_bytes(path: Path, *, limit: int = _MAX_BODY_BYTES) -> Optional[bytes]:
+    """Read at most `limit + 1` bytes from a regular non-symlink file; None if absent."""
 
     try:
         named = path.lstat()
@@ -745,7 +745,7 @@ def _read_cache_bytes(path: Path) -> Optional[bytes]:
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(named, opened):
             raise OSError("quota cache is not the expected regular file")
         chunks: list[bytes] = []
-        remaining = _MAX_BODY_BYTES + 1
+        remaining = limit + 1
         while remaining > 0:
             chunk = os.read(fd, remaining)
             if not chunk:
