@@ -729,12 +729,48 @@ describe('ConnectionPage · binding again', () => {
     fireEvent.click(within(closedDialog).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
-    // Failed mailbox read NEVER blocks opening the unbind dialog.
+    // Failed mailbox read or `reason: "later"` STILL opens the dialog and shows the warning line (unknown is not none).
     listMailboxes.mockRejectedValueOnce(new Error('network down'));
     fireEvent.click(unbindBtn);
     const failedReadDialog = await screen.findByRole('dialog');
     expect(failedReadDialog.textContent).toContain(`解除 ${host} 的绑定？`);
-    expect(failedReadDialog.textContent).not.toContain('邮箱');
+    expect(failedReadDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。信都留在这台电脑上。');
+    fireEvent.click(within(failedReadDialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    listMailboxes.mockResolvedValueOnce({ available: false, reason: 'later', avibe: null, bots: [] });
+    fireEvent.click(unbindBtn);
+    const laterReadDialog = await screen.findByRole('dialog');
+    expect(laterReadDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。信都留在这台电脑上。');
+    fireEvent.click(within(laterReadDialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // While asking, 「解除绑定」 shows busy (disabled) and repeated taps do not abort or restart the check.
+    const unbindPreviewSpy = vi.spyOn(devicesApi, 'unbindPreview').mockResolvedValue('unbind-slow');
+    let resolveMailboxes!: (value: typeof openSnapshot) => void;
+    let aborted = false;
+    listMailboxes.mockImplementationOnce((signal?: AbortSignal) => new Promise((resolve) => {
+      signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
+      resolveMailboxes = resolve;
+    }));
+    const callsBeforeTap = listMailboxes.mock.calls.length;
+    const previewsBeforeTap = unbindPreviewSpy.mock.calls.length;
+    fireEvent.click(unbindBtn);
+    expect((unbindBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(unbindBtn.querySelector('svg')).not.toBeNull();
+    // Repeated clicks while working do nothing (no abort, no second preview/mailbox call).
+    fireEvent.click(unbindBtn);
+    fireEvent.click(unbindBtn);
+    expect(aborted).toBe(false);
+    expect(listMailboxes.mock.calls.length - callsBeforeTap).toBe(1);
+    expect(unbindPreviewSpy.mock.calls.length - previewsBeforeTap).toBe(1);
+    await act(async () => {
+      resolveMailboxes(openSnapshot);
+      await Promise.resolve();
+    });
+    const slowDialog = await screen.findByRole('dialog');
+    expect(slowDialog.textContent).toContain('邮箱会全部关掉，好友要重新加。信都留在这台电脑上。');
+    expect((unbindBtn as HTMLButtonElement).disabled).toBe(false);
     onMount.unmount();
 
     // 3. asNewCloud and asNewLocal both show lostLetters when letters is on and a mailbox is open.

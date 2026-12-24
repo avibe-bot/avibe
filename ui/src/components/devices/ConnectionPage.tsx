@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { cleanDomainName } from '@/components/domainName';
+import { isTransientUnavailable } from '@/components/workbench/letters/lettersWire';
 import { defaultPartnerMailboxClient, hasAnyOpenMailbox } from '@/components/workbench/letters/partnerMailboxApi';
 import type { RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
@@ -105,9 +106,11 @@ export function ConnectionPage() {
         signal,
         (reqSignal) => defaultPartnerMailboxClient.listMailboxes(reqSignal),
       );
+      // Unknown (`later` or missing reason) is not "none": show the warning line rather than hide it.
+      if (isTransientUnavailable(snapshot.available, snapshot.reason)) return true;
       return hasAnyOpenMailbox(snapshot);
     } catch {
-      return false;
+      return true;
     }
   }, [lettersEnabledRef]);
 
@@ -201,6 +204,7 @@ export function ConnectionPage() {
   // report has not been read yet.
   const [unbindReport, setUnbindReport] = useState<UnbindReport | undefined>();
   const [unbindConfirm, setUnbindConfirm] = useState<UnbindConfirmState | undefined>();
+  const [unbindOpening, setUnbindOpening] = useState(false);
   const [unbindPressed, setUnbindPressed] = useState(false);
   const [unbindFailed, setUnbindFailed] = useState(false);
   const unbindConfirmation = useRef<string | null>(null);
@@ -656,12 +660,11 @@ export function ConnectionPage() {
   const resetAction = useRef<ResetAction>('unbind');
   const offerAsNew = useCallback(() => {
     const id = flowRef.current.claimId;
-    if (!id) return;
+    if (!id || asNewAbort.current) return;
     setRebindBusy(true);
     setRebindRefused(undefined);
     const currentReport = unbindReportRef.current;
     const refusedKey = currentReport?.state === 'notUnbound' && currentReport.reason === 'invalidCredential';
-    asNewAbort.current?.abort();
     const controller = new AbortController();
     asNewAbort.current = controller;
     void (async () => {
@@ -687,7 +690,10 @@ export function ConnectionPage() {
         }
         await readRebind();
       } finally {
-        if (alive.current && asNewAbort.current === controller) setRebindBusy(false);
+        if (asNewAbort.current === controller) {
+          asNewAbort.current = null;
+          if (alive.current) setRebindBusy(false);
+        }
       }
     })();
   }, [addressRef, flowRef, readHasOpenMailbox, readRebind, unbindReportRef]);
@@ -817,14 +823,17 @@ export function ConnectionPage() {
       // A key that no longer works is the binding-rejected state the row below already says.
       return unbindReport.reason === 'ineligible' ? { state: 'notChanged' } : { state: 'ineligible' };
     }
-    return unbindFailed ? { state: 'failed' } : { state: 'ready' };
-  }, [host, owner, unbindFailed, unbindReport, unbindRunning]);
+    return unbindFailed
+      ? (unbindOpening ? { state: 'failed', busy: true } : { state: 'failed' })
+      : (unbindOpening ? { state: 'ready', busy: true } : { state: 'ready' });
+  }, [host, owner, unbindFailed, unbindOpening, unbindReport, unbindRunning]);
   const unbindConfirmRef = useLatestRef(unbindConfirm);
   const remoteRef = useLatestRef(remote);
   const openUnbind = useCallback(() => {
+    if (unbindAbort.current) return;
     setUnbindConfirm(undefined);
     setUnbindFailed(false);
-    unbindAbort.current?.abort();
+    setUnbindOpening(true);
     const controller = new AbortController();
     unbindAbort.current = controller;
     void (async () => {
@@ -852,6 +861,11 @@ export function ConnectionPage() {
         // Nothing was asked of avibe.bot. Said, never silent; the report read below says what stands.
         if (alive.current && unbindAbort.current === controller) setUnbindFailed(true);
         await readDevices();
+      } finally {
+        if (unbindAbort.current === controller) {
+          unbindAbort.current = null;
+          if (alive.current) setUnbindOpening(false);
+        }
       }
     })();
   }, [addressRef, devicesRef, readDevices, readHasOpenMailbox, remoteRef, t]);
@@ -905,6 +919,7 @@ export function ConnectionPage() {
   const handleUnbindCancel = useCallback(() => {
     unbindAbort.current?.abort();
     unbindAbort.current = null;
+    setUnbindOpening(false);
     unbindConfirmation.current = null;
     setUnbindConfirm(undefined);
   }, []);
