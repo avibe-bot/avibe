@@ -25,7 +25,7 @@ import {
   monogramInitial,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
-  sanitizeDisplayText,
+  sanitizeStrangerName,
 } from './friendsModel';
 
 // Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「不再是好友」
@@ -92,7 +92,7 @@ export function FriendCardView({
   }
 
   const cleanName = friend.name
-    ? (friend.named ? friend.name : sanitizeDisplayText(friend.name)).trim()
+    ? (friend.named ? friend.name : sanitizeStrangerName(friend.name)).trim()
     : '';
   const displayName = cleanName || friend.address;
   const monoTitle = !cleanName;

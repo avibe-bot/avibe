@@ -69,6 +69,15 @@ function readFriendsDetailFromSearch(search: string): FriendsDetailSelection | n
   return null;
 }
 
+function readContactsListDepth(state: unknown): number {
+  if (!state || typeof state !== 'object') return 0;
+  const raw = state as { contactsListDepth?: unknown; fromContactsList?: unknown };
+  if (typeof raw.contactsListDepth === 'number' && Number.isInteger(raw.contactsListDepth) && raw.contactsListDepth > 0) {
+    return raw.contactsListDepth;
+  }
+  return raw.fromContactsList === true ? 1 : 0;
+}
+
 function friendsDetailPath(selection: FriendsDetailSelection): string {
   if (selection.kind === 'requests') return '/contacts?view=requests';
   return `/contacts?${selection.kind}=${encodeURIComponent(selection.id)}`;
@@ -141,10 +150,18 @@ export function ContactsPage({
   const detailOpen = routeHandle !== null || activeFriendsDetail !== null;
   const effectiveHandle = routeHandle;
 
+  const mountedRef = useRef(true);
   const activeFriendsDetailRef = useRef(activeFriendsDetail);
   useEffect(() => {
     activeFriendsDetailRef.current = activeFriendsDetail;
   }, [activeFriendsDetail]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeFriendsDetailRef.current = null;
+    };
+  }, []);
 
   // Hold the partners list order whenever a mouse pointer hovers or a finger touches it.
   const [pointerHeld, setPointerHeld] = useState(false);
@@ -423,6 +440,20 @@ export function ContactsPage({
     [location, navigate],
   );
 
+  const currentListDepth = readContactsListDepth(location.state);
+  const currentListDepthRef = useRef(currentListDepth);
+  const isDesktopRef = useRef(isDesktop);
+  useEffect(() => {
+    currentListDepthRef.current = currentListDepth;
+    isDesktopRef.current = isDesktop;
+  }, [currentListDepth, isDesktop]);
+
+  const nextCardHistoryState = useCallback((): { contactsListDepth: number } | undefined => {
+    if (!detailOpen) return { contactsListDepth: 1 };
+    if (currentListDepth > 0) return { contactsListDepth: currentListDepth + 1 };
+    return undefined;
+  }, [currentListDepth, detailOpen]);
+
   const handleSelectPartner = useCallback(
     (handle: string) => {
       if (handle === effectiveHandle) {
@@ -433,9 +464,20 @@ export function ContactsPage({
         return;
       }
       if (!isDesktop && !detailOpen) savePhoneScroll();
-      navigate(contactCardPath(handle), { state: { fromContactsList: !detailOpen } });
+      const state = nextCardHistoryState();
+      navigate(contactCardPath(handle), state ? { state } : undefined);
     },
-    [canReadBots, detailOpen, effectiveHandle, fetchPartnerCard, isDesktop, navigate, noteDirectCardRead, savePhoneScroll],
+    [
+      canReadBots,
+      detailOpen,
+      effectiveHandle,
+      fetchPartnerCard,
+      isDesktop,
+      navigate,
+      nextCardHistoryState,
+      noteDirectCardRead,
+      savePhoneScroll,
+    ],
   );
 
   const openFriendsDetail = useCallback(
@@ -444,9 +486,18 @@ export function ContactsPage({
       const currentPath = `${location.pathname}${location.search}`;
       if (targetPath === currentPath) return;
       if (!isDesktop && !detailOpen) savePhoneScroll();
-      navigate(targetPath, { state: { fromContactsList: !detailOpen } });
+      const state = nextCardHistoryState();
+      navigate(targetPath, state ? { state } : undefined);
     },
-    [detailOpen, isDesktop, location.pathname, location.search, navigate, savePhoneScroll],
+    [
+      detailOpen,
+      isDesktop,
+      location.pathname,
+      location.search,
+      navigate,
+      nextCardHistoryState,
+      savePhoneScroll,
+    ],
   );
 
   const handleSelectOutsideFriend = useCallback(
@@ -474,19 +525,13 @@ export function ContactsPage({
     [openFriendsDetail],
   );
 
-  const openedFromList = Boolean(
-    location.state &&
-      typeof location.state === 'object' &&
-      (location.state as { fromContactsList?: unknown }).fromContactsList === true,
-  );
-
   const handleBack = useCallback(() => {
-    if (openedFromList) {
-      navigate(-1);
+    if (currentListDepth > 0) {
+      navigate(-currentListDepth);
       return;
     }
-    navigate('/contacts');
-  }, [navigate, openedFromList]);
+    navigate('/contacts', { replace: true });
+  }, [currentListDepth, navigate]);
 
   const resolveBotName = useCallback(
     (handle: string): string => {
@@ -528,23 +573,32 @@ export function ContactsPage({
 
   // Prefer the full snapshot's count once loaded (so optimistic answer updates reflect immediately),
   // falling back to the lightweight count hook (`useFriendsCount`).
+  // By contract, `not_paired`, `pair_again`, and `not_offered` mean "nothing there" (0), not unknown.
   const waitingRequestsCount: number | null = useMemo(() => {
     if (!lettersEnabled) return null;
-    if (friendsState.loaded && friendsState.available) {
-      return friendsState.requests.length + friendsState.proposals.length;
+    if (friendsState.loaded) {
+      if (friendsState.available) {
+        return friendsState.requests.length + friendsState.proposals.length;
+      }
+      if (friendsState.reason !== null) return 0;
     }
-    if (friendsCountState.loaded && friendsCountState.available) {
-      return friendsCountState.waiting;
+    if (friendsCountState.loaded) {
+      if (friendsCountState.available) {
+        return friendsCountState.waiting;
+      }
+      if (friendsCountState.reason !== null) return 0;
     }
     return null;
   }, [
     lettersEnabled,
     friendsState.loaded,
     friendsState.available,
+    friendsState.reason,
     friendsState.requests.length,
     friendsState.proposals.length,
     friendsCountState.loaded,
     friendsCountState.available,
+    friendsCountState.reason,
     friendsCountState.waiting,
   ]);
 
@@ -648,9 +702,15 @@ export function ContactsPage({
 
   const clearDetailIfMatching = useCallback(
     (id: string) => {
+      if (!mountedRef.current) return;
       const cur = activeFriendsDetailRef.current;
       if (cur && cur.kind !== 'requests' && cur.id === id) {
-        navigate('/contacts', { replace: true });
+        const depth = currentListDepthRef.current;
+        if (!isDesktopRef.current && depth > 0) {
+          navigate(-depth);
+        } else {
+          navigate('/contacts', { replace: true });
+        }
       }
     },
     [navigate],

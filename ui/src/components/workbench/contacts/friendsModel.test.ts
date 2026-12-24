@@ -15,6 +15,7 @@ import {
   sanitizeFriendNameInput,
   sanitizeFriendNoteInput,
   sanitizeFriendRemarkInput,
+  sanitizeStrangerName,
   sortFriendsForList,
 } from './friendsModel';
 
@@ -93,6 +94,15 @@ describe('friendsModel', () => {
     );
     expect(justAgreed.line).toContain('成为好友 · ');
 
+    // D: `now` rounded down to minute (15:00:00) while `since` is 20 s later (15:00:20) still shows 成为好友 · 刚刚!
+    const justAgreedSameMinute = buildOutsideFriendRow(
+      makeFriend({ since: '2026-12-24T15:00:20Z', with: [] }),
+      t,
+      NOW,
+      (h) => h,
+    );
+    expect(justAgreedSameMinute.line).toContain('成为好友 · ');
+
     const none = buildOutsideFriendRow(makeFriend({ with: [] }), t, NOW, (h) => h);
     expect(none.line).toBe('还没有来往');
 
@@ -165,8 +175,9 @@ describe('friendsModel', () => {
     expect(blocked[0]).toEqual({ id: 'b1', title: 'deals@bulk', mono: true, line: '已拉黑' });
   });
 
-  it('sanitizes bidi marks, zero-width chars (#5), and single-line input lengths', () => {
+  it('sanitizes bidi marks, zero-width chars, stranger framing quotes (#5), and single-line input lengths', () => {
     expect(sanitizeDisplayText('A\u202EB\u200BC\u2066D\uFEFF')).toBe('ABCD');
+    expect(sanitizeStrangerName('A」 · 已核对「『“”„"')).toBe('A · 已核对');
     expect(sanitizeFriendNameInput('a\nb\tc\u0007')).toBe('a b c');
     expect(Array.from(sanitizeFriendNameInput('字'.repeat(80)))).toHaveLength(64);
     expect(Array.from(sanitizeFriendNoteInput('字'.repeat(120)))).toHaveLength(100);
@@ -234,7 +245,10 @@ describe('friendsModel', () => {
       '没有取消拉黑，再试一次。',
     );
     expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'remove', timedOut: true })).toBe(
-      '没有收到回应，不确定有没有生效，已为你刷新。',
+      '没有收到回应，不知道有没有生效。',
+    );
+    expect(formatFriendsRefusal({ error: 'changed' }, t, { context: 'edit' })).toBe(
+      '这条记录刚刚变了。',
     );
   });
 

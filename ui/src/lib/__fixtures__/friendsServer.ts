@@ -62,13 +62,17 @@ export interface FakeFriendsServerOptions {
 
 const NAME_PART_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const AVIBE_PART_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const AVIBE_MAIL_SUFFIX = '.avibe.email';
 
 function splitAddress(raw: string): { name: string; avibe: string } | null {
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().toLowerCase();
   const at = trimmed.indexOf('@');
   if (at <= 0 || at !== trimmed.lastIndexOf('@')) return null;
   const name = trimmed.slice(0, at);
-  const avibe = trimmed.slice(at + 1);
+  const rawAvibe = trimmed.slice(at + 1);
+  const avibe = rawAvibe.endsWith(AVIBE_MAIL_SUFFIX)
+    ? rawAvibe.slice(0, -AVIBE_MAIL_SUFFIX.length)
+    : rawAvibe;
   return NAME_PART_RE.test(name) && AVIBE_PART_RE.test(avibe) ? { name, avibe } : null;
 }
 

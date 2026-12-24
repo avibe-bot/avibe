@@ -29,6 +29,7 @@ import {
   formatFriendsRefusal,
   sanitizeFriendNameInput,
   sanitizeFriendNoteInput,
+  sanitizeStrangerName,
 } from './friendsModel';
 
 export const FIND_DEBOUNCE_MS = 500;
@@ -68,15 +69,20 @@ const preventComposingEnter = (event: KeyboardEvent<HTMLInputElement>) => {
   if (event.key === 'Enter' && isComposingKey(event)) event.preventDefault();
 };
 
-function splitAddressHalves(trimmed: string): { local: string; avibe: string } | null {
+const AVIBE_MAIL_SUFFIX = '.avibe.email';
+
+function splitAddressHalves(trimmed: string): { local: string; avibe: string; isEmail: boolean } | null {
   const at = trimmed.indexOf('@');
   if (at <= 0 || at === trimmed.length - 1 || at !== trimmed.lastIndexOf('@')) return null;
-  return { local: trimmed.slice(0, at), avibe: trimmed.slice(at + 1) };
-}
-
-/** An address whose host part contains a dot (e.g. `wang@harbor.dev`) is an email address, not an Avibe name. */
-function looksLikeEmailAddress(halves: { local: string; avibe: string }): boolean {
-  return halves.avibe.includes('.');
+  const local = trimmed.slice(0, at);
+  const rawHost = trimmed.slice(at + 1);
+  const lowerHost = rawHost.toLowerCase();
+  const stripped = lowerHost.endsWith(AVIBE_MAIL_SUFFIX)
+    ? lowerHost.slice(0, -AVIBE_MAIL_SUFFIX.length)
+    : lowerHost;
+  // `qa@harbor.avibe.email` is a full Avibe address (server strips `.avibe.email`); any other dot is mail.
+  const isEmail = stripped.length === 0 || stripped.includes('.');
+  return { local, avibe: stripped || rawHost, isEmail };
 }
 
 export function AddFriendDialog({
@@ -151,7 +157,7 @@ export function AddFriendDialog({
         setFindState({ status: 'incomplete', query: trimmed });
         return;
       }
-      if (looksLikeEmailAddress(halves)) {
+      if (halves.isEmail) {
         setFindState({ status: 'email', query: trimmed });
         return;
       }
@@ -282,9 +288,10 @@ export function AddFriendDialog({
     findLine = { text: t('contacts.mailFriends.add.findSelf'), tone: 'plain' };
   } else if (currentFind?.result === 'known') {
     if (currentFind.kind === 'friend') {
+      const cleanKnownName = currentFind.name ? sanitizeStrangerName(currentFind.name).trim() : '';
       findLine = {
         text: t('contacts.mailFriends.add.findKnownFriend', {
-          name: currentFind.name || trimmedAddress,
+          name: cleanKnownName || trimmedAddress,
         }),
         tone: 'plain',
       };

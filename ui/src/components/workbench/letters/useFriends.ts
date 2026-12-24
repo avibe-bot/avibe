@@ -2,7 +2,7 @@
 // Code-only: returns refusal codes (with optional `timedOut` flag on deadline abort), never user-facing sentences.
 import { useCallback } from 'react';
 
-import { isApiFetchDeadlineAbort } from '@/lib/apiFetch';
+import { LettersApiError } from './lettersWire';
 
 import {
   defaultFriendsClient,
@@ -76,20 +76,21 @@ export function useFriends() {
       task: () => Promise<TData>,
       apply?: (prev: FriendsSnapshot, value: TData) => FriendsSnapshot,
     ): Promise<FriendsActionResult<TData>> => {
-      let timedOut = false;
+      let noServerAnswer = false;
       const res = await act(
         spec,
         async () => {
           try {
             return await task();
           } catch (err) {
-            if (isApiFetchDeadlineAbort(err)) timedOut = true;
+            // Any failure without a server refusal (timeout, network drop, offline) leaves outcome unknown.
+            if (!(err instanceof LettersApiError)) noServerAnswer = true;
             throw err;
           }
         },
         apply,
       );
-      if (!res.ok && timedOut) {
+      if (!res.ok && noServerAnswer) {
         return { ok: false, refusal: res.refusal, timedOut: true };
       }
       return res as FriendsActionResult<TData>;
@@ -106,7 +107,7 @@ export function useFriends() {
       } catch (err) {
         if (signal?.aborted) throw err;
         if (err instanceof FriendsApiError) return { ok: false, refusal: err.refusal };
-        return { ok: false, refusal: { error: 'later' }, ...(isApiFetchDeadlineAbort(err) ? { timedOut: true } : {}) };
+        return { ok: false, refusal: { error: 'later' }, timedOut: true };
       }
     },
     [enabled],

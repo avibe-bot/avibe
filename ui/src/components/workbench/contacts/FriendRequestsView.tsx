@@ -15,13 +15,13 @@ import type {
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 
 import { formatRelativeTimestamp } from './contactsModel';
-import { SplitAddress } from './contactsPrimitives';
 import {
   extractAvibeFromAddress,
   formatFriendsRefusal,
   monogramInitial,
   resolvePartnerDisplayName,
   sanitizeDisplayText,
+  sanitizeStrangerName,
 } from './friendsModel';
 
 export interface FriendRequestsViewProps {
@@ -64,8 +64,19 @@ export function FriendRequestsView({
   const [itemError, setItemError] = useState<Record<string, string | null>>({});
   const [confirmProposal, setConfirmProposal] = useState<Record<string, boolean>>({});
   const [confirmBlockId, setConfirmBlockId] = useState<string | null>(null);
-  // Persists across the re-read when an acted-on request/proposal returns `changed` and disappears.
-  const [staleNotice, setStaleNotice] = useState<string | null>(null);
+  // Tracks which acted-on request/proposal returned `changed`: if the follow-up re-read removed
+  // it we say it is gone; if re-read failed and it still stands on screen, we say it changed.
+  const [staleChangedId, setStaleChangedId] = useState<string | null>(null);
+
+  const staleStillPresent =
+    staleChangedId !== null
+    && (requests.some((r) => r.id === staleChangedId) || proposals.some((p) => p.id === staleChangedId));
+  const staleNotice =
+    staleChangedId === null
+      ? null
+      : staleStillPresent
+        ? t('contacts.mailFriends.refusal.changed')
+        : t('contacts.mailFriends.requests.staleChanged');
 
   const total = requests.length + proposals.length;
   const unreadFailure = !loaded && Boolean(error);
@@ -84,13 +95,13 @@ export function FriendRequestsView({
           : t('contacts.mailFriends.requests.subtitleProposalsOnly', { count: proposals.length });
 
   const handleAgreeRequest = async (id: string) => {
-    setStaleNotice(null);
+    setStaleChangedId(null);
     setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
     if (confirmBlockId === id) setConfirmBlockId(null);
     const res = await onAgreeRequest(id);
     if (!res.ok) {
       if (res.refusal.error === 'changed') {
-        setStaleNotice(t('contacts.mailFriends.requests.staleChanged'));
+        setStaleChangedId(id);
         return;
       }
       setItemError((prev) => ({
@@ -101,7 +112,7 @@ export function FriendRequestsView({
   };
 
   const handleBlockRequest = async (id: string) => {
-    setStaleNotice(null);
+    setStaleChangedId(null);
     setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
     const res = await onBlockRequest(id);
     if (res.ok) {
@@ -110,7 +121,7 @@ export function FriendRequestsView({
     }
     if (res.refusal.error === 'changed') {
       setConfirmBlockId((cur) => (cur === id ? null : cur));
-      setStaleNotice(t('contacts.mailFriends.requests.staleChanged'));
+      setStaleChangedId(id);
       return;
     }
     setItemError((prev) => ({
@@ -124,7 +135,7 @@ export function FriendRequestsView({
     answer: 'agree' | 'decline',
     confirmed = false,
   ) => {
-    setStaleNotice(null);
+    setStaleChangedId(null);
     setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
     const res = await onAnswerProposal({ id, answer, ...(confirmed ? { confirmed: true } : {}) });
     if (res.ok) {
@@ -138,7 +149,7 @@ export function FriendRequestsView({
     }
     if (refusal.error === 'changed') {
       setConfirmProposal((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
-      setStaleNotice(t('contacts.mailFriends.requests.staleChanged'));
+      setStaleChangedId(id);
       return;
     }
     setItemError((prev) => ({
@@ -193,7 +204,7 @@ export function FriendRequestsView({
         const wantsLabel = request.wants
           ? resolvePartnerDisplayName(request.wants, request.wants_name, resolveBotName)
           : null;
-        const cleanClaimedName = request.name ? sanitizeDisplayText(request.name).trim() : '';
+        const cleanClaimedName = request.name ? sanitizeStrangerName(request.name).trim() : '';
         const cleanNote = sanitizeDisplayText(request.note).trim();
         const trustedMetaParts = [
           wantsLabel ? t('contacts.mailFriends.requests.wantsPartner', { partner: wantsLabel }) : null,
@@ -221,10 +232,12 @@ export function FriendRequestsView({
                 {monogramInitial(request.address)}
               </span>
               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <SplitAddress
-                  address={request.address}
-                  className="text-sm font-semibold text-foreground"
-                />
+                <span
+                  data-request-address=""
+                  className="min-w-0 break-all font-mono text-sm font-semibold text-foreground"
+                >
+                  {request.address}
+                </span>
                 {cleanClaimedName || trustedMetaLine ? (
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs text-muted">
                     {cleanClaimedName ? (
@@ -236,7 +249,7 @@ export function FriendRequestsView({
                       </bdi>
                     ) : null}
                     {trustedMetaLine ? (
-                      <span className="shrink-0">{trustedMetaLine}</span>
+                      <span className="min-w-0 break-words">{trustedMetaLine}</span>
                     ) : null}
                   </span>
                 ) : null}

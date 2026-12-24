@@ -64,12 +64,21 @@ export type FriendsRefusalContext =
 
 // Strip Unicode bidi overrides/isolates/marks and zero-width characters from untrusted display strings.
 const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+// Strip quotation marks from stranger-provided names so they cannot close surrounding 「…」 / “…” frames.
+const STRANGER_NAME_QUOTES_RE = /[「」『』“”„"]/g;
 const BARE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const JUST_AGREED_WINDOW_MS = 10 * 60_000;
+// `useMinute()` floors `now` to the current minute, so a just-created timestamp may sit up to 60 s ahead.
+const MINUTE_CLOCK_SLACK_MS = 60_000;
 
 /** Remove direction marks and zero-width characters before rendering stranger-provided text. */
 export function sanitizeDisplayText(raw: string): string {
   return raw.replace(UNSAFE_DISPLAY_CHARS_RE, '');
+}
+
+/** Sanitize a stranger-provided display name: strip bidi/zero-width marks and framing quotes. */
+export function sanitizeStrangerName(raw: string): string {
+  return sanitizeDisplayText(raw).replace(STRANGER_NAME_QUOTES_RE, '');
 }
 
 /** First grapheme uppercase for a friend/request monogram tile. */
@@ -242,7 +251,7 @@ export function buildOutsideFriendRow(
   resolveBotName: (handle: string) => string,
 ): FriendListRowModel {
   const cleanedName = friend.name
-    ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
+    ? normalizeSingleLine(friend.named ? friend.name : sanitizeStrangerName(friend.name))
     : '';
   const title = cleanedName || friend.address;
   const mono = !cleanedName;
@@ -274,8 +283,13 @@ export function buildOutsideFriendRow(
         : t('contacts.mailFriends.row.dealing', { partner: partnerName });
     } else {
       const sinceMs = parseEpochMs(friend.since);
-      const justAgreed = sinceMs !== Number.NEGATIVE_INFINITY && now >= sinceMs && now - sinceMs <= JUST_AGREED_WINDOW_MS;
-      const sinceRel = justAgreed ? formatRelativeTimestamp(friend.since, t, now) : null;
+      const justAgreed =
+        sinceMs !== Number.NEGATIVE_INFINITY
+        && sinceMs - now <= MINUTE_CLOCK_SLACK_MS
+        && now - sinceMs <= JUST_AGREED_WINDOW_MS;
+      const sinceRel = justAgreed
+        ? formatRelativeTimestamp(friend.since, t, Math.max(now, sinceMs))
+        : null;
       line = sinceRel
         ? t('contacts.mailFriends.row.justBecameFriends', { time: sinceRel })
         : t('contacts.mailFriends.row.noDealings');

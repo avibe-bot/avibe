@@ -10668,7 +10668,7 @@
         "dealingLetters_other": "{{count}} letters",
         "addressLabel": "Address",
         "keyLabel": "Mail key",
-        "keySince": "Unchanged since the first letter on {{date}}",
+        "keySince": "Unchanged since {{date}}",
         "keyStoppedShort": "Its key changed; letters have stopped.",
         "sinceLabel": "Friends",
         "addedByOwner": "{{date}}, added by you",
@@ -10731,7 +10731,7 @@
         "subtitleIncomingOnly_other": "{{count}} want to write to your Bots. Letters arrive only after you agree.",
         "subtitleProposalsOnly_one": "1 proposed by your Bots. Requests go out only after you agree.",
         "subtitleProposalsOnly_other": "{{count}} proposed by your Bots. Requests go out only after you agree.",
-        "staleChanged": "This request is no longer waiting; refreshed for you."
+        "staleChanged": "This request is no longer waiting."
       },
       "blocked": {
         "rowLine": "Blocked",
@@ -10779,10 +10779,10 @@
         "noOwnMailbox": "Open a mailbox for one of your Bots first.",
         "limit": "Too many requests sent. Try again later.",
         "limitWithWait": "Too many requests sent. Try again in about {{minutes}} min.",
-        "changed": "This item just changed; refreshed for you.",
+        "changed": "This entry has just changed.",
         "findLimit": "Too many lookups. Try again in a moment.",
         "findLimitWithWait": "Too many lookups. Try again in about {{minutes}} min.",
-        "timedOut": "No response; not sure whether it went through. Refreshed for you.",
+        "timedOut": "No answer came back. It is not known whether it took effect.",
         "failedAdd": "Could not send. Try again.",
         "failedEdit": "Not saved. Try again.",
         "failedRemove": "Could not remove. Try again.",

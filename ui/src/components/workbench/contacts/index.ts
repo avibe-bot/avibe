@@ -35,6 +35,7 @@ export {
   sanitizeFriendNoteInput,
   sanitizeFriendRemarkInput,
   sanitizeSingleLineInput,
+  sanitizeStrangerName,
   sortFriendsForList,
   type BlockedListRowModel,
   type FriendListRowModel,
