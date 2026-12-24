@@ -42,6 +42,7 @@ CONNECTION_PATH = browser_channel_runtime.RELAY_CONNECTION_PATH
 CONNECTION_METHODS = ("GET", "POST", "OPTIONS")
 STREAM_HEADER = "X-Avibe-Stream"
 EXTENSION_ORIGINS_ENV = "AVIBE_BROWSER_EXTENSION_ORIGINS"
+_OFFICIAL_EXTENSION_ORIGIN = "chrome-extension://badbncpidahpfhacoplbflhiagoknoem"
 _EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 _BINARY = "application/octet-stream"
 _DOWNLINK_PREAMBLE = b"AVB2"
@@ -431,11 +432,19 @@ async def _read_packet(request: Request) -> bytes:
     return bytes(packet)
 
 
+def configured_extension_origins() -> str:
+    """Return the explicit override or the release-gated store origin."""
+    override = os.environ.get(EXTENSION_ORIGINS_ENV)
+    if override is not None:
+        return override
+    return _OFFICIAL_EXTENSION_ORIGIN if device_channel_release.SHIPS_BROWSER_EXTENSION_READY else ""
+
+
 def _allowed_origin(request: Request) -> str | None:
     origins = request.headers.getlist("origin")
     if len(origins) != 1 or not _EXTENSION_ORIGIN.fullmatch(origins[0]):
         return None
-    allowed = os.environ.get(EXTENSION_ORIGINS_ENV, "").split(",")
+    allowed = configured_extension_origins().split(",")
     return origins[0] if any(origin.strip() == origins[0] for origin in allowed) else None
 
 

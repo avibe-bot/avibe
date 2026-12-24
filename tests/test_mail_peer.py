@@ -450,8 +450,10 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT peer_instance_id,peer_message_id,claimed_date FROM mail_letters").fetchall() == [(None,) * 3] * 2
+        subsequent = {models.mail_outbox: {"request", "receipt"}, models.mail_decisions: {"head_time", "receipt"}}
         for table in PRIVATE:
-            assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+            original = set(table.c.keys()) - subsequent.get(table, set())
+            assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == original
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
                 run_read_only_query(f"SELECT * FROM {table.name}", db_path=path, page_request=None)
     command.downgrade(config, parent)

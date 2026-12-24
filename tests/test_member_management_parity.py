@@ -202,6 +202,12 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/mail/mailboxes"),
+    ("GET", "/api/mail/mailboxes/suggest"),
+    ("POST", "/api/mail/mailboxes/open"),
+    ("POST", "/api/mail/mailboxes/add"),
+    ("POST", "/api/mail/mailboxes/change"),
+    ("POST", "/api/mail/mailboxes/close"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -509,9 +515,13 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only revise-latest setting methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
     # Combined waits list, counts, and manual fire share the Harness namespace.
-    assert len(endpoints) == 503
+    # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
+    # + 6 direct Owner mailbox methods.
+    assert len(endpoints) == 512
+    assert ("GET", "/api/bots/{handle}/card") in endpoints
     for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
-                         ("POST", "/api/harness/tasks/{task_id}/run")):
+                         ("POST", "/api/harness/tasks/{task_id}/run"),
+                         ("GET", "/api/models/balance"), ("POST", "/api/models/balance/refresh")):
         assert (method, path) in endpoints
         assert http_authorization_policy(method, path).minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
@@ -662,6 +672,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.update({
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
+        "GET /api/bots/example/card": "viewer",
         "GET /api/antigravity/models": "editor",
         # Viewer reaches these handlers, not the operation: link checks the caller's
         # current installation SID, subject and binding; approval also checks the
