@@ -24,7 +24,7 @@ export type Chat = {
 };
 
 type Page = { rows: TopicWireRow[]; next: string | null; unread_rest: number };
-type Request = { what: 'list' | 'page' | 'row' | 'move'; detail: string; release: () => void };
+type Request = { what: 'list' | 'page' | 'row' | 'move'; detail: string; release: () => void; fail?: Error };
 
 /** ``seconds`` after a fixed noon, as the server writes times: whole seconds. */
 export const at = (seconds: number) => new Date(Date.UTC(2026, 0, 5, 12, 0, seconds)).toISOString().replace('.000Z', '+00:00');
@@ -108,9 +108,11 @@ export function topicServer({ projects }: { projects: string[] }) {
       settled = () => Promise.reject(error);
     }
     return new Promise((resolve, reject) => {
-      const release = () => void settled().then(resolve, reject);
-      requests.push({ what, detail, release });
-      if (!server.holding) release();
+      const request: Request = {
+        what, detail, release: () => void (request.fail ? Promise.reject(request.fail) : settled()).then(resolve, reject),
+      };
+      requests.push(request);
+      if (!server.holding) request.release();
     });
   };
 
@@ -151,6 +153,10 @@ export function topicServer({ projects }: { projects: string[] }) {
 
   return {
     api, chats, shared, requests, server, tell,
+    /** Lose the answer of a request that is held. */
+    failNext(request: Request, error: Error) {
+      request.fail = error;
+    },
     /** The requests so far, as `what detail`. */
     asked: () => requests.map(({ what, detail }) => `${what} ${detail}`),
     put(id: string, chat: Partial<Omit<Chat, 'id'>> = {}): Chat {

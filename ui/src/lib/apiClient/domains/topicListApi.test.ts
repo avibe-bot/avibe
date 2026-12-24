@@ -45,6 +45,8 @@ describe('the reads', () => {
     expect(await api.readTopicRow('gone')).toBeNull();
     answers(409, { code: 'topic_list_disabled' });
     await expect(api.readTopicList([])).rejects.toMatchObject({ code: 'topic_list_disabled' });
+    answers(409, { code: 'topic_list_disabled' });
+    await expect(api.readTopicRow('s')).rejects.toMatchObject({ code: 'topic_list_disabled', status: 409 });
     expect(showToast).not.toHaveBeenCalled();
     answers(500, {});
     await expect(api.readTopicList([])).rejects.toThrow();
@@ -71,6 +73,7 @@ describe('a move', () => {
     ['a chat that cannot be moved', 409, 'not_in_list', 'errors.not_in_list'],
     ['a project that is gone', 404, 'not_found', 'errors.move_refused'],
     ['a reader without the right to it', 403, 'forbidden', 'errors.move_refused'],
+    ['a refusal without a line of its own', 409, 'anchor_conflict', 'errors.move_refused'],
     ['a server that cannot answer now', 503, 'unavailable', 'errors.move_failed'],
   ])('is refused in words about a move: %s', async (_what, status, code, told) => {
     const { api, showToast } = client();

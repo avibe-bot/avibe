@@ -15,8 +15,6 @@ export const ROOT = 'root';
 export const keyOf = (place: TopicPlace): string => place ?? ROOT;
 export const placeOfKey = (key: string): TopicPlace => (key === ROOT ? null : key);
 
-type Withdrawn = { message_id: string; revision: number };
-
 type SortKey = { pinned: boolean; sorted_at: string; id: string };
 
 export type TopicGroupState = Omit<ProjectSessionsState, 'sessions'> & {
@@ -38,8 +36,6 @@ export type TopicState = {
   /** New chats whose row is still to be read, with the place they were told in, if any:
    *  no total has them yet, even if an unread message has told where they stand. */
   arriving: Record<string, string | null>;
-  /** The last answers withdrawn from each held chat, with their last revision. */
-  withdrawn: Record<string, Withdrawn[]>;
   /** An answer of the server has landed; false on what the device painted. */
   live: boolean;
 };
@@ -52,13 +48,8 @@ export const EMPTY_TOPIC_STATE: TopicState = {
   readUnread: {},
   elsewhere: {},
   arriving: {},
-  withdrawn: {},
   live: false,
 };
-
-/** Withdrawn answers remembered per chat: enough for a run of them, never a list
- *  that grows with an open page. */
-const WITHDRAWN_KEPT = 8;
 
 const EMPTY_GROUP: TopicGroupState = {
   sessions: null,
@@ -233,9 +224,13 @@ export const putTopic = (row: TopicRowData, { arrived = false }: { arrived?: boo
   }
   // Known in another place without its row held there: it is counted off all the same.
   if (holders.length === 0 && known !== undefined && known !== to) next = counted(next, known, -1);
-  const unread = (row as { unread?: number }).unread ?? heldRow(state, row.id)?.row.unread ?? 0;
-  if (known !== undefined) next = countedUnread(next, known, -(heldRow(state, row.id)?.row.unread ?? unread));
-  if (known !== undefined || isNew) next = countedUnread(next, to, unread);
+  const before = heldRow(state, row.id)?.row;
+  const unread = (row as { unread?: number }).unread ?? before?.unread ?? 0;
+  // A chat that was counted here without its row being held is in the number already.
+  if (before || known !== to) {
+    if (known !== undefined) next = countedUnread(next, known, -(before?.unread ?? unread));
+    if (known !== undefined || isNew) next = countedUnread(next, to, unread);
+  }
   if (known !== to && (isNew || known !== undefined)) next = counted(next, to, 1);
   next = put(next, to, row);
   return row.id in next.unreadPlaces && next.unreadPlaces[row.id] !== row.project_id
@@ -279,8 +274,12 @@ export const moveTopic = (
     return putTopic({ ...row, project_id: to, scope_id: scopeId })(state);
   }
   if (id in state.arriving) {
-    // Its row is being read and says where it stands; only its unread place is known.
-    return id in state.unreadPlaces ? { ...state, unreadPlaces: { ...state.unreadPlaces, [id]: to } } : state;
+    // Its row is still being read, and no total has it: only where it is told changes.
+    return {
+      ...state,
+      arriving: { ...state.arriving, [id]: target },
+      unreadPlaces: id in state.unreadPlaces ? { ...state.unreadPlaces, [id]: to } : state.unreadPlaces,
+    };
   }
   const left = countedAt(state, id) ?? (from !== undefined ? keyOf(from) : null);
   let next = state;
@@ -299,57 +298,32 @@ export const moveTopic = (
 
 const revisionOf = (sentence: TopicSentence): number => sentence.revision ?? 0;
 
-/** What the row says after an event, and what the event withdrew.
+/** What a row says after an event.
  *
- *  Events of one chat can overtake each other: they are computed at the moment of
- *  sending, in more than one process. So a sentence is taken by what it says about
- *  itself, never by arriving last:
- *   - the same message: the higher revision;
- *   - a later message: always, unless it is known to be withdrawn;
- *   - an earlier message, or none: only as a withdrawal of the one shown. That does
- *     not move the row, so its time is the row's; an older time is an old event. */
-function sentenceAfter(
-  row: TopicRowData,
-  incoming: TopicSentence | null,
-  sortedAt: string | undefined,
-  withdrawn: readonly Withdrawn[],
-): { sentence: TopicSentence | null; withdrew?: TopicSentence } {
+ *  The server reads the words and the time of a chat when it DELIVERS an event, one
+ *  after the other on each stream. So a later event never has older words, and the
+ *  last one is right whatever it says: a new answer, a rewrite, or, when an answer was
+ *  withdrawn, the one before it or none. Only an answer of a read can be newer than an
+ *  event applied to it again, and it shows: a chat's time never goes back, and neither
+ *  does the revision of a message. Where neither shows it, the event is taken; if it
+ *  was the older one, the event of the newer words is still to come. */
+const sentenceAfter = (row: TopicRowData, incoming: TopicSentence | null, sortedAt: string | undefined): TopicSentence | null => {
   const shown = row.sentence;
-  const late = sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) < 0;
-  if (incoming && withdrawn.some((gone) => gone.message_id === incoming.message_id && revisionOf(incoming) <= gone.revision)) {
-    return { sentence: shown };
-  }
-  // Nothing is shown, so nothing newer can be lost to it.
-  if (!shown) return { sentence: incoming };
-  if (incoming?.message_id === shown.message_id) {
-    return { sentence: revisionOf(incoming) >= revisionOf(shown) ? incoming : shown };
-  }
-  if (incoming && compareTimes(incoming.at, shown.at) >= 0) return { sentence: incoming };
-  return late ? { sentence: shown } : { sentence: incoming, withdrew: shown };
-}
+  if (sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) < 0) return shown;
+  if (incoming && incoming.message_id === shown?.message_id && revisionOf(incoming) < revisionOf(shown)) return shown;
+  return incoming;
+};
 
 /** An answer, a rewrite or a withdrawal: the row moves to its time and says the
  *  newest words. ``sentence`` undefined: unchanged. */
 export const answerTopic = (
   id: string,
   { sentence, sortedAt }: { sentence?: TopicSentence | null; sortedAt?: string },
-): TopicChange => (state) => {
-  const held = heldRow(state, id);
-  if (!held) return state;
-  const spoken = sentence === undefined
-    ? { sentence: held.row.sentence }
-    : sentenceAfter(held.row, sentence, sortedAt, state.withdrawn[id] ?? []);
-  const next = patchTopic(id, (row) => {
-    const later = sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) > 0;
-    if (!later && spoken.sentence === row.sentence) return row;
-    return { ...row, sentence: spoken.sentence, sorted_at: later ? sortedAt : row.sorted_at };
-  })(state);
-  if (!spoken.withdrew) return next;
-  const { message_id } = spoken.withdrew;
-  const others = (next.withdrawn[id] ?? []).filter((gone) => gone.message_id !== message_id);
-  const withdrawn = [...others, { message_id, revision: revisionOf(spoken.withdrew) }].slice(-WITHDRAWN_KEPT);
-  return { ...next, withdrawn: { ...next.withdrawn, [id]: withdrawn } };
-};
+): TopicChange => patchTopic(id, (row) => {
+  const words = sentence === undefined ? row.sentence : sentenceAfter(row, sentence, sortedAt);
+  const later = sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) > 0;
+  return !later && words === row.sentence ? row : { ...row, sentence: words, sorted_at: later ? sortedAt : row.sorted_at };
+});
 
 /** Where an unread chat of this list stands, learned from its own event. */
 export const noteUnreadPlace = (id: string, place: TopicPlace): TopicChange => (state) => {
@@ -390,8 +364,8 @@ const claimed = (groups: Record<string, TopicGroupState>, rows: Record<string, r
   return next;
 };
 
-/** The whole list. ``keep``: places whose rows were read or paged on after this
- *  read was asked for; only their totals are taken. */
+/** The whole list. ``keep``: places that were read or paged on while this read was
+ *  out; they stay as they are. */
 export const applyTopicList = (answer: TopicListAnswer, keep: ReadonlySet<string> = new Set()): TopicChange => (state) => {
   const groups: Record<string, TopicGroupState> = {};
   const read: Record<string, readonly TopicWireRow[]> = {};
@@ -404,7 +378,7 @@ export const applyTopicList = (answer: TopicListAnswer, keep: ReadonlySet<string
     } else {
       // Rows of a closed Project were not read with the others: shown at once when
       // it opens again, and read again then.
-      groups[key] = { ...EMPTY_GROUP, ...held, total, ...(held?.sessions && !page && !keep.has(key) ? { stale: true } : {}) };
+      groups[key] = { ...EMPTY_GROUP, ...held, total: (keep.has(key) ? held?.total : undefined) ?? total, ...(held?.sessions && !page && !keep.has(key) ? { stale: true } : {}) };
     }
   };
   place(ROOT, answer.root.total, answer.root);
@@ -412,15 +386,12 @@ export const applyTopicList = (answer: TopicListAnswer, keep: ReadonlySet<string
     place(project.id, project.total, answer.open[project.id]);
     readUnread[project.id] = project.unread;
   }
-  const placed = claimed(groups, read);
-  const held = new Set(Object.values(placed).flatMap((group) => group.sessions?.map((row) => row.id) ?? []));
   return {
-    groups: placed,
+    groups: claimed(groups, read),
     unreadPlaces: answer.unread_projects,
     readUnread,
     elsewhere: {},
     arriving: {},
-    withdrawn: Object.fromEntries(Object.entries(state.withdrawn).filter(([id]) => held.has(id))),
     live: true,
   };
 };
@@ -456,6 +427,7 @@ export const paintTopicPage = (key: string, page: StoredTopicPage): TopicChange 
     sessions: rows,
     cursor: page.more ? 'stored' : null,
     painted: true,
+    loading: false,
     edge: rows.length > 0 ? keyOfRow(rows[rows.length - 1]) : null,
     total: group.total ?? page.total,
     error: false,
@@ -465,10 +437,12 @@ export const paintTopicPage = (key: string, page: StoredTopicPage): TopicChange 
 /** Projects that left the list take their rows and their numbers with them. */
 export const keepProjects = (projects: readonly Pick<WorkbenchProject, 'id'>[]): TopicChange => (state) => {
   const listed = new Set<string>([ROOT, ...projects.map((project) => project.id)]);
-  if (Object.keys(state.groups).every((key) => listed.has(key))
+  if ([state.groups, state.readUnread].every((record) => Object.keys(record).every((key) => listed.has(key)))
     && Object.values(state.unreadPlaces).every((place) => listed.has(keyOf(place)))) return state;
   return {
     ...state,
+    readUnread: Object.fromEntries(Object.entries(state.readUnread).filter(([key]) => listed.has(key))),
+    arriving: Object.fromEntries(Object.entries(state.arriving).filter(([, key]) => key === null || listed.has(key))),
     groups: Object.fromEntries(Object.entries(state.groups).filter(([key]) => listed.has(key))),
     unreadPlaces: Object.fromEntries(Object.entries(state.unreadPlaces).filter(([, place]) => listed.has(keyOf(place)))),
     elsewhere: Object.fromEntries(Object.entries(state.elsewhere).filter(([, key]) => listed.has(key))),
@@ -479,6 +453,9 @@ export const keepProjects = (projects: readonly Pick<WorkbenchProject, 'id'>[]):
  *  said, so one that fails is simply gone and nothing has to be put back. */
 export function layMoves(state: TopicState, moves: ReadonlyMap<string, TopicPlace>): TopicState {
   let shown = state;
-  for (const [id, to] of moves) shown = moveTopic(id, { to })(shown);
+  for (const [id, to] of moves) {
+    // One the list does not know, or not any more, has nothing to draw or to count.
+    if (placeOf(shown, id) !== undefined) shown = moveTopic(id, { to })(shown);
+  }
   return shown;
 }
