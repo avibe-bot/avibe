@@ -140,6 +140,34 @@ export const watches: HarnessWatch[] = [
     waiting_since: at(38),
     last_started_at: at(38),
   }),
+  watch('wch_pr6182', 'PR #6182 等评审与 CI', {
+    command: [
+      'uv',
+      'run',
+      '--no-project',
+      'scripts/wait_pr.py',
+      '--repo',
+      'avibe-bot/avibe',
+      '--pr',
+      '6182',
+      '--workflow',
+      'lint',
+      '--coalesce-success',
+      '--actionable-only',
+    ],
+    enabled: false,
+    lifecycle_state: 'finished',
+    lifecycle_detail: 'normal',
+    health: 'healthy',
+    waiting_since: null,
+    last_finished_at: at(18),
+    retired_at: at(18),
+    last_event_at: at(18),
+    last_exit_code: 65,
+    last_error: null,
+    runtime: { running: false, pid: null, started_at: null, updated_at: at(18) },
+    process_alive: false,
+  }),
 ];
 
 const run = (id: string, status: HarnessRun['status'], minutesAgo: number, extra: Partial<HarnessRun> = {}): HarnessRun => ({
@@ -270,15 +298,23 @@ export function harnessApi(tab: 'tasks' | 'watches' | 'runs', rows = { tasks, wa
   // Definition tabs open on their Active filter (running and waiting), as the server filters them.
   const active = <T extends { lifecycle_state: string | null }>(list: T[]) =>
     list.filter((row) => row.lifecycle_state === 'running' || row.lifecycle_state === 'waiting');
+  const finished = <T extends { lifecycle_state: string | null }>(list: T[]) =>
+    list.filter((row) => row.lifecycle_state === 'finished');
   const pages = {
     tasks: { ...page, counts: counts.tasks, total: active(rows.tasks).length, tasks: active(rows.tasks) },
     watches: { ...page, counts: counts.watches, total: active(rows.watches).length, watches: active(rows.watches) },
     runs: { ...page, counts: counts.runs, total: rows.runs.length, runs: rows.runs, run_types: ['scheduled', 'watch', 'agent'] },
   };
+  const finishedWatches = finished(rows.watches);
   // The page reads the default tab before the `?tab=` it was opened on, and the stub answers by path, so
   // the bootstrap page carries every list; only the asked-for tab's counts matter on screen.
   return {
     '/api/harness/bootstrap': { counts, tab, page: { ...pages.tasks, ...pages.watches, ...pages.runs, ...pages[tab] } },
+    '/api/harness/bootstrap?tab=watches&status=finished&page=1&limit=30': {
+      counts,
+      tab: 'watches',
+      page: { ...page, counts: counts.watches, total: finishedWatches.length, watches: finishedWatches },
+    },
     '/api/harness/counts': counts,
     // Unfiltered lists, as the run graph's trigger panel reads them.
     '/api/harness/tasks': { ...pages.tasks, total: rows.tasks.length, tasks: rows.tasks },

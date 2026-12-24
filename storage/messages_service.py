@@ -30,6 +30,7 @@ from storage.agent_session_rows import (
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
     visible_bot_session_ids,
 )
+from core.agent_input import RETRY_HARNESS_SOURCE
 from core.notification_categories import (
     CATEGORY_BOT,
     CATEGORY_SESSION,
@@ -494,7 +495,14 @@ def build_snippet(content_text: str, query: str) -> dict[str, str]:
     prefix with an empty match (so the API contract — three string fields — holds
     regardless of where the DB matched)."""
     text = content_text or ""
-    idx = text.lower().find(query.lower())
+    # SQLite LIKE folds ASCII only. UTF-8 byte lower() leaves every non-ASCII
+    # character intact; decode before finding the offset used to slice text.
+    if text.isascii() and query.isascii():
+        idx = text.lower().find(query.lower())
+    elif not re.search("[A-Za-z]", query):
+        idx = text.find(query)
+    else:
+        idx = text.encode().lower().decode().find(query.encode().lower().decode())
     if idx == -1:
         head = text[:_SNIPPET_FALLBACK_HEAD]
         prefix = _collapse_ws(head)
@@ -757,6 +765,8 @@ def search_messages(
             *context_visibility.visible(_mask, rows),
             rows.c.content_text.is_not(None),
             rows.c.content_text.ilike(like_pattern, escape="\\"),
+            # A Retry press's input draws no row, so it is never a search hit.
+            or_(rows.c.type != HARNESS_TYPE, rows.c.author_name.is_(None), rows.c.author_name != RETRY_HARNESS_SOURCE),
         )
 
     def run_sql_query(rows: Any, *, session_driven: bool = False) -> list[Mapping[str, Any]]:
@@ -997,6 +1007,9 @@ def _is_searchable_transcript_row(
     msg_type = str(row.get("type") or "")
     if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
         return False
+    if msg_type == HARNESS_TYPE and row.get("author_name") == RETRY_HARNESS_SOURCE:
+        # A Retry press's input draws no row; its notice's button says "Retried".
+        return False
     if (
         msg_type == NOTIFY_TYPE
         and row.get("author") == HARNESS_TYPE
@@ -1037,6 +1050,7 @@ def find_in_session(
         select(
             messages.c.id,
             messages.c.author,
+            messages.c.author_name,
             messages.c.source,
             messages.c.type,
             messages.c.content_text,

@@ -1,3 +1,4 @@
+import logging
 import sys
 import tempfile
 import unittest
@@ -62,6 +63,26 @@ class _SuccessfulWechatIMClient(_FailingWechatIMClient):
     async def upload_file_from_path(self, context, file_path, title=None):
         self.file_uploads.append((context.channel_id, file_path, title))
         return "wc-file-1"
+
+
+class _NoUploadIMClient:
+    """Matches BaseIMClient's default when a transport implements no uploads."""
+
+    def __init__(self):
+        self.file_upload_calls = 0
+
+    async def upload_file_from_path(self, context, file_path, title=None):
+        self.file_upload_calls += 1
+        raise NotImplementedError
+
+    async def upload_image_from_path(self, context, file_path, title=None):
+        return await self.upload_file_from_path(context, file_path, title=title)
+
+
+class _FailingImageUploadIMClient(_StubIMClient):
+    async def upload_image_from_path(self, context, file_path, title=None):
+        self.image_uploads.append((context.channel_id, file_path, title))
+        raise RuntimeError("image endpoint timeout")
 
 
 class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
@@ -311,6 +332,56 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
         notice = im_client.sent_messages[0][1]
         self.assertIn("could not deliver report.xlsx as a WeChat file", notice)
         self.assertNotIn("/api/media/", notice)
+
+    async def test_image_upload_not_implemented_logs_single_debug_without_warning(self):
+        dispatcher = ConsolidatedMessageDispatcher(_StubController(platform="avibe"))
+        im_client = _NoUploadIMClient()
+        context = MessageContext(user_id="U1", channel_id="C1", platform="avibe")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            image_path = Path(tmpdir) / "screenshot.png"
+            image_path.write_bytes(b"png")
+
+            with self.assertLogs("core.message_dispatcher", level="DEBUG") as logs:
+                await dispatcher._upload_file_links(
+                    im_client,
+                    context,
+                    [FileLink(label="preview", path=str(image_path), is_image=True)],
+                )
+
+        warnings = [record for record in logs.records if record.levelno >= logging.WARNING]
+        debugs = [
+            record
+            for record in logs.records
+            if record.levelno == logging.DEBUG
+            and "does not implement file uploads" in record.getMessage()
+        ]
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(debugs), 1)
+        self.assertEqual(im_client.file_upload_calls, 1)
+
+    async def test_image_upload_real_error_warns_and_falls_back_to_file_upload(self):
+        dispatcher = ConsolidatedMessageDispatcher(_StubController())
+        im_client = _FailingImageUploadIMClient()
+        context = MessageContext(user_id="U1", channel_id="C1")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            image_path = Path(tmpdir) / "screenshot.png"
+            image_path.write_bytes(b"png")
+            resolved_path = str(image_path.resolve())
+
+            with self.assertLogs("core.message_dispatcher", level="WARNING") as logs:
+                await dispatcher._upload_file_links(
+                    im_client,
+                    context,
+                    [FileLink(label="preview", path=str(image_path), is_image=True)],
+                )
+
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("Image upload failed", logs.records[0].getMessage())
+        self.assertIn("image endpoint timeout", logs.records[0].getMessage())
+        self.assertEqual(im_client.image_uploads, [("C1", resolved_path, "preview.png")])
+        self.assertEqual(im_client.file_uploads, [("C1", resolved_path, "preview.png")])
 
 
 if __name__ == "__main__":

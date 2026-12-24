@@ -85,8 +85,9 @@ def test_stale_assertion_does_not_reserve_credential(evidence):
 
 
 @pytest.mark.parametrize("stored_name", [None, "Browser extension"])
-def test_devices_list_localizes_browser_links_without_editing_rows(evidence, monkeypatch, stored_name):
-    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+@pytest.mark.parametrize("channel_enabled", [False, True])
+def test_devices_list_localizes_browser_links_without_editing_rows(evidence, monkeypatch, stored_name, channel_enabled):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", channel_enabled)
     monkeypatch.setattr(ui_server, "_device_viewer", lambda: (OWNER.binding, evidence.subject, True, None))
     monkeypatch.setattr(ui_server, "_device_read_scope", lambda _: ((OWNER.instance, None), {}, {}, {}))
     monkeypatch.setattr(ui_server, "_device_owner_fields", lambda: {})
@@ -109,7 +110,12 @@ def test_devices_list_localizes_browser_links_without_editing_rows(evidence, mon
             row, = [row for row in response.json()["mine"] if row["id"] == link["device_id"]]
             assert row["kind"] == "browser"
             assert row["display_name"] == label
-            assert all(item["kind"] != "schedule" for item in row["functions"])
+            assert row["functions"] == [{"kind": "notifications", "on": False, "can_change": False}]
+        monkeypatch.setattr(ui_server, "_device_viewer", lambda: (OWNER.binding, evidence.subject, False, None))
+        response = client.get("/api/devices")
+        assert response.status_code == 200, response.text
+        assert all(row["id"] != link["device_id"] for group in ("mine", "others", "unattributed")
+                   for row in response.json()[group])
     with get_cached_sqlite_engine().connect() as conn:
         row, _ = browser_account_links.known(conn, OWNER, evidence.credential_digest, evidence.binding_id, now)
         assert row["display_name"] == stored_name

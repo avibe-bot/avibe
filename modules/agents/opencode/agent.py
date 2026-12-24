@@ -3157,23 +3157,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
     @staticmethod
     def _workbench_session_id_for_poll(poll_info) -> Optional[str]:
-        """Resolve the avibe workbench session id a restored poll belongs to, or
-        ``None`` for an IM poll.
-
-        Mirrors how the inbound chokepoint resolves it
-        (``Controller._session_id_from_context`` reads
-        ``platform_specific["agent_session_id"]``): for an avibe turn the dispatch
-        stamps ``agent_session_id`` = the workbench session PK, which equals the
-        session's anchor and therefore the OpenCode ``base_session_id`` the poll
-        ran under (see ``internal_server._build_session_context`` +
-        ``SessionHandler.get_base_session_id``). The persisted poll snapshot does
-        not carry ``agent_session_id``, so we recover it from ``base_session_id``
-        for avibe polls only — IM polls return ``None`` and get no status dot.
-        """
+        """Restore status by Session id. Only older polls need the anchor fallback."""
         if restored_platform_from_poll_info(poll_info) != "avibe":
             return None
-        base_session_id = poll_info.base_session_id or ""
-        return base_session_id or None
+        return restored_agent_session_id_from_poll_info(poll_info, platform="avibe")
 
     async def restore_active_polls(self, platforms: set[str] | None = None) -> int:
         """Restore active poll loops that were interrupted by vibe-remote restart.

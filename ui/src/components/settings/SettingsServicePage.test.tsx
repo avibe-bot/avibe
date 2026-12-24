@@ -175,6 +175,131 @@ describe('the console server address for someone who is not the owner', () => {
   });
 });
 
+describe('browser extension access', () => {
+  it('shows the saved default and restart instruction, then reflects the owner PUT response', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, activation: 'applied', can_enable: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, activation: 'restart_required' })));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    expect(apiFetch.mock.calls[1][0]).toBe('/api/settings/browser-extension');
+    expect(apiFetch.mock.calls[1][1].method).toBe('PUT');
+    expect(JSON.parse(apiFetch.mock.calls[1][1].body)).toEqual({ enabled: true });
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('keeps the saved choice visible while activation is unknown and reflects a fresh read', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, activation: 'applied' })));
+    const view = renderPage();
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(await screen.findByText(en.settings.browserExtensionStatusUnknown)).toBeTruthy();
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    renderPage();
+    expect(await screen.findByText(en.settings.browserExtensionApplied)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionStatusUnknown)).toBeNull();
+  });
+
+  it.each([
+    ['browser_channel_config_recovery_required', en.settings.browserExtensionRepairConfig],
+    ['browser_channel_save_failed', en.common.saveFailed],
+  ])('handles the saved choice when %s is returned', async (code, message) => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, activation: 'applied', can_enable: true })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code }), { status: 409 }));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(toggle);
+    expect((await screen.findByRole('alert')).textContent).toBe(message);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('can close the known decision despite a config warning and retains its ID on database errors', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    const decision_id = 'a'.repeat(32);
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, blocked: 'config', decision_id })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'browser_channel_settings_unavailable' }), { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, activation: 'off', closure: 'closed' })));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(screen.getByText(en.settings.browserExtensionReadConfigFailed)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionRestart)).toBeNull();
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionSettingUnavailable)).toBeTruthy();
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionClosed)).toBeTruthy();
+    expect(screen.queryByRole('switch', { name: en.settings.browserExtensionTitle })).toBeNull();
+    for (const [, details] of apiFetch.mock.calls.slice(1)) {
+      expect(details.method).toBe('PUT');
+      expect(JSON.parse(details.body)).toEqual({ enabled: false, decision_id });
+    }
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('does not show a first-use row while the database is unavailable', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    renderPage();
+
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledOnce());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+  });
+
+  it('requires a refresh rather than closing a replacement decision automatically', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, decision_id: 'a'.repeat(32) })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'browser_channel_decision_changed' }), { status: 409 }));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionDecisionChanged)).toBeTruthy();
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(en.settings.browserExtensionClosed)).toBeNull();
+  });
+
+  it('hides first enable until release is ready but lets an existing installation close immediately', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true, browser_lan: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, can_enable: false, activation: 'applied' })));
+    const first = renderPage();
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+    first.unmount();
+
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true, can_enable: false, activation: 'applied' })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, can_enable: false, closure: 'closed' })));
+    renderPage();
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(await screen.findByRole('switch', { name: en.settings.browserLanTitle })).toBeTruthy();
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionClosed)).toBeTruthy();
+    expect(apiFetch).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('switch', { name: en.settings.browserLanTitle })).toBeNull();
+    expect(screen.queryByRole('switch', { name: en.settings.browserExtensionTitle })).toBeNull();
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+});
+
 describe('browser LAN consent', () => {
   it('shows the disclosure before saving only the owner’s LAN preference', async () => {
     api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_lan: true } });
