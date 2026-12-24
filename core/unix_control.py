@@ -86,7 +86,12 @@ def read_descriptor(path: str) -> dict | None:
 def credentials(path: str) -> tuple[str, str] | None:
     """Read a whole generation before connecting. Never retry the operation."""
     for _ in range(2):
-        data = read_descriptor(path)
+        try:
+            data = read_descriptor(path)
+        except (OSError, ValueError):
+            # A listener can start without publishing. Never send credentials
+            # from an unusable descriptor; let that listener decide.
+            return None
         if data is None:
             return None
         info = os.lstat(path)

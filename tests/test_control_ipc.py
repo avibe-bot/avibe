@@ -606,29 +606,27 @@ async def test_unix_descriptor_lifetime_and_replacement():
             assert after.descriptor is not None and after.descriptor != before.descriptor
             assert after.descriptor.instance_id == other.instance_id
             file.parent.chmod(0o755)
-            with pytest.raises(internal_client.InternalServerUnavailable):
-                internal_client.resolve_control_endpoint(path)
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
             assert stat.S_IMODE(file.parent.stat().st_mode) == 0o755
             file.parent.chmod(0o700)
             file.chmod(0o644)
-            with pytest.raises(internal_client.InternalServerUnavailable):
-                internal_client.resolve_control_endpoint(path)
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
             file.chmod(0o600)
             file.write_text("not JSON")
-            with pytest.raises(internal_client.InternalServerUnavailable):
-                internal_client.resolve_control_endpoint(path)
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
             file.unlink()
             file.symlink_to(Path(root) / "absent")
-            with pytest.raises(internal_client.InternalServerUnavailable):
-                internal_client.resolve_control_endpoint(path)
+            assert internal_client.resolve_control_endpoint(path).descriptor is None
         finally:
             other.cleanup(bound)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix socket")
-@pytest.mark.parametrize("case", ["setgid", "restored", "readonly", "held", "socket", "full", "lock_error"])
+@pytest.mark.parametrize(
+    "case", ["setgid", "restored", "readonly", "held", "socket", "full", "lock_error", "foreign", "wide"]
+)
 @pytest.mark.asyncio
-async def test_unix_discovery_does_not_prevent_start(case, monkeypatch, caplog):
+async def test_unix_discovery_does_not_prevent_start(case, monkeypatch, caplog, tmp_path):
     import fcntl
 
     with tempfile.TemporaryDirectory() as root:
@@ -650,7 +648,36 @@ async def test_unix_discovery_does_not_prevent_start(case, monkeypatch, caplog):
                 return mkdir(target, *args, **kwargs)
 
             monkeypatch.setattr(Path, "mkdir", restricted)
+        if case in {"foreign", "wide", "full"}:
+            from tests.test_cli_fast_dispatch import _seed_state
+
+            monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+            monkeypatch.delenv("TZ", raising=False)
+            monkeypatch.delenv("AVIBE_CLI_NO_FAST_PATH", raising=False)
+            _seed_state(tmp_path)
+            directory.mkdir(mode=0o700)
+        if case == "foreign":
+            original = os.fstat
+            identity = directory.stat()
+
+            def foreign(fd):
+                info = original(fd)
+                if os.path.samestat(identity, info):
+                    fields = list(info)
+                    fields[stat.ST_UID] = os.getuid() + 1
+                    return os.stat_result(fields)
+                return info
+
+            monkeypatch.setattr(os, "fstat", foreign)
+        if case == "wide":
+            directory.chmod(0o755)
+            fchmod = os.fchmod
+            monkeypatch.setattr(
+                os, "fchmod", lambda fd, mode: None if stat.S_ISDIR(os.fstat(fd).st_mode) else fchmod(fd, mode)
+            )
         if case == "full":
+            (directory / "endpoint.json").write_text("not JSON")
+            (directory / "endpoint.json").chmod(0o600)
             monkeypatch.setattr(
                 control_ipc, "write_atomic", MagicMock(side_effect=OSError(errno.ENOSPC, "private-path"))
             )
@@ -674,7 +701,17 @@ async def test_unix_discovery_does_not_prevent_start(case, monkeypatch, caplog):
             await asyncio.wait_for(controller._internal_server_listening.wait(), 5)
             if task.done():
                 await task
-            degraded = case in {"readonly", "full", "lock_error"}
+            degraded = case in {"readonly", "full", "lock_error", "wide", "foreign"}
+            if case in {"foreign", "wide", "full"}:
+                from vibe import _fast_cli
+
+                assert await asyncio.to_thread(_fast_cli._try_fast_dispatch, ["who", "--json"]) == 0
+                if node := shutil.which("node"):
+                    await _show_caller(node, tmp_path)
+                if case == "wide":
+                    assert stat.S_IMODE(directory.stat().st_mode) == 0o755
+                if case == "full":
+                    assert (directory / "endpoint.json").read_text() == "not JSON"
             if case == "restored":
                 assert stat.S_IMODE(directory.stat().st_mode) == 0o700
             assert (internal_client.resolve_control_endpoint(path).descriptor is None) == degraded
@@ -685,6 +722,29 @@ async def test_unix_discovery_does_not_prevent_start(case, monkeypatch, caplog):
             assert "private-path" not in caplog.text
         finally:
             await _stop_server(task)
+        assert not path.exists()
+
+
+async def _show_caller(node, tmp_path):
+    from core.show_vault import ShowVaultSnapshot
+
+    snapshot = ShowVaultSnapshot(tmp_path)
+    try:
+        snapshot.refresh()
+        # Ask the controller to validate the method, without making an upstream request.
+        script = """
+            const { vaultFetch } = await import(process.env.AVIBE_SHOW_SERVER_MODULE);
+            const { payload } = await vaultFetch({ method: 42, url: 'https://example.invalid' });
+            if (payload.code !== 'invalid_control_request' || payload.error !== 'Invalid Vault fetch arguments') {
+              process.exit(1);
+            }
+        """
+        child = await asyncio.create_subprocess_exec(
+            node, "--input-type=module", "-e", script, env=snapshot.environment()
+        )
+        assert await asyncio.wait_for(child.wait(), 10) == 0
+    finally:
+        snapshot.close()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix socket")

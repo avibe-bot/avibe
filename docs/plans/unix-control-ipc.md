@@ -15,10 +15,10 @@ keeps its named host operation.
 
 ## Callers of earlier versions
 
-- A verified Unix socket without a descriptor supports a controller of an
-  earlier version. A valid descriptor for a different socket generation
-  (for example after a rollback) is stale: never send its bearer. Damaged
-  or foreign descriptors are errors, not absent ones.
+- Only send a bearer from a verified descriptor for the live socket
+  generation. If discovery fails (including stale, damaged, unreadable or
+  foreign files), keep the socket checks and ask without a header. The
+  listener decides. This also supports a controller of an earlier version.
 - The service lease owns the socket. Allow two seconds for an earlier
   writer to finish, yielding between lock attempts. During this transition, a
   directory, lock or publication failure warns once and does not prevent

@@ -255,15 +255,25 @@ class PosixUnixSocketHost(ControlIpcHost):
 
     def cleanup(self, bound: BoundControlIpc) -> None:
         try:
-            with self._writer():
+            with ExitStack() as stack:
                 target = self.socket_path
                 if bound.socket_path != target:
                     return
+                try:
+                    stack.enter_context(self._writer())
+                except BlockingIOError:
+                    return  # Another generation owns the handover.
+                except OSError:
+                    locked = False
+                else:
+                    locked = True
                 try:
                     if unix_control.generation(target.lstat()) == bound.socket_generation:
                         target.unlink()
                 except FileNotFoundError:
                     pass
+                if not locked:
+                    return
                 data = unix_control.read_descriptor(str(target))
                 if (
                     data
