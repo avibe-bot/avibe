@@ -3855,9 +3855,14 @@ class ConsolidatedMessageDispatcher:
                 )
                 if pending and pending.get("quota_staged"):
                     return None
+            send_text = im_notify_text
+            if not persists_without_delivery and isinstance(output_metadata, dict) and output_metadata.get("quota_notice"):
+                from storage import quota_notices
+
+                send_text = quota_notices.send_plain_text(output_metadata["quota_notice"]) or im_notify_text
             try:
                 message_id = await im_client.send_message(
-                    target_context, im_notify_text, parse_mode=parse_mode
+                    target_context, send_text, parse_mode=parse_mode
                 )
             except Exception as err:
                 logger.error("Failed to send notify message: %s", err, exc_info=True)

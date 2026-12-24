@@ -416,11 +416,11 @@ def test_past_or_missing_reset_and_plain_quota_notice_fields_for_page(managers, 
         assert messages_service.get_inbox_session(conn, SID)["preview_text"] == "Fixture 额度已用完。"
         assert messages_service.find_in_session(conn, session_id=SID, query="Fixture 额度已用完。")["total"] == 1
 
-    # Non-wait plain quota failure (metadata from emit_backend_failure, stored relative text for push):
+    # Non-wait plain quota failure (stored timeless, metadata from emit_backend_failure):
     with engine.begin() as conn:
         plain_row = messages_service.append(
             conn, session_id=SID, scope_id=None, platform="avibe", author="agent", source="agent",
-            message_type="notify", text="Team 额度已用完，约 2 小时后恢复。",
+            message_type="notify", text="Team 额度已用完。",
             metadata={
                 "event": "backend_failure",
                 "failure_id": "turn:no-wait",
@@ -432,10 +432,15 @@ def test_past_or_missing_reset_and_plain_quota_notice_fields_for_page(managers, 
     assert "quota_notice" not in plain_row["metadata"]
     with other.connect() as conn:
         stored_text = conn.execute(select(messages.c.content_text).where(messages.c.id == plain_row["id"])).scalar_one()
-        assert stored_text == "Team 额度已用完，约 2 小时后恢复。"
+        assert stored_text == "Team 额度已用完。"
         assert messages_service.get_inbox_session(conn, SID)["preview_text"] == "Team 额度已用完。"
         assert messages_service.find_in_session(conn, session_id=SID, query="2 小时")["total"] == 0
         assert messages_service.find_in_session(conn, session_id=SID, query="Team 额度已用完。")["total"] == 1
+        # Search over all chats days later sees only the timeless stored text, never a stale duration.
+        clock.now.return_value = boundary + timedelta(days=3)
+        assert messages_service.search_messages(conn, query="2 小时", types=("notify",))["total"] == 0
+        found = messages_service.search_messages(conn, query="Team 额度已用完。", types=("notify",))
+        assert found["total"] == 1 and found["sessions"][0]["matches"][0]["id"] == plain_row["id"]
     # Once reset_at passes, page field drops reset_at too.
     clock.now.return_value = boundary
     expired = _read(other, plain_row)
@@ -507,3 +512,105 @@ def test_deferred_room_notice_without_wait_rebuilds_from_cut_not_stale_stored_te
     # Hours later (past reset_at): plain sentence without a time.
     clock.now.return_value = boundary + timedelta(hours=2)
     assert quota_episode.claim_room(engine, SID, effect) == "Fixture 额度已用完。"
+
+
+@pytest.mark.parametrize("language,timeless,timed_20m,stale_query", [
+    ("zh", "Fixture 额度已用完。", "Fixture 额度已用完，约 20 分钟后恢复。", "20 分钟"),
+    ("en", "Fixture quota used up.", "Fixture quota used up. Back in about 20 minutes.", "20 minutes"),
+])
+def test_unreserved_deferred_room_notice_after_restart_computes_duration_and_stores_timeless(
+    managers, updates, monkeypatch, language, timeless, timed_20m, stale_query,
+):
+    """Even without a reserved wait, a stored timeless room notice carries metadata.quota_notice for send-time duration."""
+    from storage import quota_episode, quota_notices
+
+    gate, _, engine, other, _ = managers
+    boundary = datetime(2033, 7, 7, 3, 5, tzinfo=timezone.utc)
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr("storage.quota_notices.datetime", clock)
+    clock.now.return_value = boundary - timedelta(minutes=20)
+    instant = "2033-07-07T03:05:00Z"
+
+    turn, _ = asyncio.run(_activate(gate))
+    gate._terminalize_durable_turn(turn, "failed", settled_by="result", evidence_kind="terminal_result")
+    with engine.begin() as conn:
+        pending_row = messages_service.append(
+            conn, session_id=SID, scope_id=None, platform="slack", author="agent", source="agent",
+            message_type="quota_pending", text=timeless,
+            metadata={
+                "event": "backend_failure",
+                "turn_id": turn,
+                "failure_id": "f-unreserved",
+                "quota_notice": {"source": "Fixture", "language": language, "reset_at": instant},
+            },
+        )
+        effect = {"due": turn, "mid": pending_row["id"], "room": ["slack", "C1", ""], "failure": "f-unreserved"}
+        quota_episode._put_due(conn, turn, {"sid": SID, "mid": pending_row["id"], "effect": effect})
+    monkeypatch.setattr(quota_episode, "matches_room", lambda conn, sid, room: True)
+
+    assert quota_episode.claim_room(engine, SID, effect) == timed_20m
+    # Hours later after restart: past reset -> timeless, never stale duration.
+    clock.now.return_value = boundary + timedelta(hours=3)
+    assert quota_episode.claim_room(engine, SID, effect) == timeless
+    # If send-time formatting fails, falls back to the stored timeless sentence (never empty/None).
+    clock.now.return_value = boundary - timedelta(minutes=20)
+    with monkeypatch.context() as broken:
+        broken.setattr("core.handlers.model_hub.provenance.quota_reset_duration", Mock(side_effect=RuntimeError("boom")))
+        assert quota_notices.send_plain_text({"source": "Fixture", "language": language, "reset_at": instant}) is None
+    # Stored content_text remains timeless across all-chat search days later.
+    with other.connect() as conn:
+        stored = conn.execute(select(messages.c.content_text).where(messages.c.id == pending_row["id"])).scalar_one()
+        assert stored == timeless and stale_query not in stored
+
+
+@pytest.mark.parametrize("language,timeless,timed_2h", [
+    ("zh", "Team 额度已用完。", "Team 额度已用完，约 2 小时后恢复。"),
+    ("en", "Team quota used up.", "Team quota used up. Back in about 2 hours."),
+])
+def test_emit_backend_failure_stores_timeless_and_attaches_quota_notice_for_both_platforms(
+    monkeypatch, language, timeless, timed_2h,
+):
+    """emit_backend_failure always emits/stores timeless quota copy and attaches metadata.quota_notice."""
+    from types import SimpleNamespace
+
+    from core.backend_failure import emit_backend_failure
+    from core.handlers.model_hub.provenance import QuotaNotice, TurnOutcomeProjectionInput
+    from storage import quota_notices
+
+    now = datetime(2026, 12, 25, 2, 0, tzinfo=timezone.utc)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    monkeypatch.setattr("storage.quota_notices.datetime", clock)
+    reset_at = now + timedelta(hours=1, minutes=10)
+    projection = TurnOutcomeProjectionInput(
+        outcome="exhausted",
+        discriminator="final_supply_state",
+        quota_notice=QuotaNotice(source="Team", reset_at=reset_at),
+    )
+
+    for platform in ("avibe", "slack"):
+        emitted = []
+
+        async def emit_agent_message(context, message_type, text, **kwargs):
+            emitted.append((message_type, text, kwargs))
+            return "m1"
+
+        controller = SimpleNamespace(
+            config=SimpleNamespace(language=language),
+            primary_platform=platform,
+            shutdown_requested=False,
+            agent_auth_service=None,
+            model_hub_turn_gateway=SimpleNamespace(
+                correlation=SimpleNamespace(terminal_projection=lambda tid, backend: projection)
+            ),
+            emit_agent_message=emit_agent_message,
+        )
+        ctx = _context()
+        ctx.platform = platform
+        ctx.platform_specific["turn_token"] = "trn_store"
+        asyncio.run(emit_backend_failure(controller, ctx, "codex", "raw error"))
+        notify_type, notify_text, notify_kwargs = emitted[0]
+        assert notify_type == "notify" and notify_text == timeless
+        meta = notify_kwargs["output"].metadata["quota_notice"]
+        assert meta == {"source": "Team", "language": language, "reset_at": reset_at.isoformat()}
+        assert quota_notices.send_plain_text(meta) == timed_2h

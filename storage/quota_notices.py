@@ -100,6 +100,17 @@ def text_by_id(conn: Connection, sid: str) -> dict[str, str]:
     return display_wait(conn, sid) or {}
 
 
+def push_text(conn: Connection, sid: str, mid: str, raw_metadata: Any) -> str | None:
+    """Send-time push body: live wait with duration, else plain quota with duration, else None."""
+    live = text_by_id(conn, sid)
+    if mid in live:
+        return live[mid]
+    meta = deliveries._json_object(raw_metadata)
+    if meta.get("event") != "backend_failure" or meta.get("detached"):
+        return None
+    return send_plain_text(meta.get("quota_notice"))
+
+
 def display_wait(conn: Connection, sid: str, *, timed: bool = True) -> dict[str, str] | None:
     """One live lookup per Session. On failure show stored text, not a guessed ending."""
     try:
@@ -166,18 +177,25 @@ def waiting_text(cut: Row, reset: datetime | None) -> str:
     return t("modelHub.recovery.quota_continue", language, source=cut["source_label"])
 
 
-def plain_room_text(cut: Row, reset: datetime | None) -> str:
-    """Room-only fallback for a deferred quota notice whose wait already ended."""
-    from core.handlers.model_hub.provenance import quota_reset_duration
+def send_plain_text(cut: Any) -> str | None:
+    """Send-time plain quota sentence from a cut or metadata.quota_notice, else None."""
+    try:
+        if not isinstance(cut, dict):
+            return None
+        source = cut.get("source_label") or cut.get("source")
+        if not isinstance(source, str) or not source:
+            return None
+        from core.handlers.model_hub.provenance import quota_reset_duration
 
-    language = cut.get("notice_language", "en")
-    duration = (
-        quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language)
-        if reset and reset.tzinfo is not None else None
-    )
-    if duration:
-        return t("modelHub.recovery.quota_reset", language, source=cut["source_label"], duration=duration)
-    return t("modelHub.recovery.quota", language, source=cut["source_label"])
+        language = cut.get("notice_language") or cut.get("language") or "en"
+        reset = future_reset(cut)
+        duration = quota_reset_duration((reset - datetime.now(timezone.utc)).total_seconds(), language) if reset else None
+        if duration:
+            return t("modelHub.recovery.quota_reset", language, source=source, duration=duration)
+        return t("modelHub.recovery.quota", language, source=source)
+    except Exception:
+        logger.warning("Could not format send-time quota notice")
+        return None
 
 
 def refresh_new(engine: Engine, row: Row) -> Row:
