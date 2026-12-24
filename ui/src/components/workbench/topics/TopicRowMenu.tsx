@@ -412,6 +412,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
             align="start"
             side="right"
             sideOffset={8}
+            collisionPadding={8}
             data-settings-interaction-owner="true"
             className="max-h-[45vh] w-44 overflow-y-auto p-1"
             onCloseAutoFocus={(event) => {
