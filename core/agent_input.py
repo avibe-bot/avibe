@@ -206,7 +206,8 @@ _TOPIC_FIELDS = 'topic="{title}" audience=owner-only'
 def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
     # Native IDs are validated at admission. Never shorten a usable room address.
     fields = ["IM", im["platform"], f"room={im['room']}"]
-    if im["platform"] == "avibe" and im["room"].startswith("avibe::channel::top_"):
+    from storage.agent_session_rows import is_partner_topic
+    if im["platform"] == "avibe" and (im["room"].startswith("avibe::channel::top_") or is_partner_topic(im.get('channel_id'))):
         if topic := im_name(im.get("topic")):
             fields.append(_TOPIC_FIELDS.format(title=topic))
     if channel := im_name(im.get("channel_name")):

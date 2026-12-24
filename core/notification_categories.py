@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Iterable, Mapping
 
-from sqlalchemy import and_, case, func, literal, select
+from sqlalchemy import and_, case, func, literal, or_, select
+from storage.agent_session_rows import is_partner_topic
 from sqlalchemy.engine import Connection
 
 CATEGORY_BOT = "bot"
@@ -63,7 +64,7 @@ def current_bot_session_predicate(session_id_column):
     )
     return and_(
         session_id_column.is_not(None),
-        session_id_column.in_(bot_session_ids),
+        or_(session_id_column.in_(bot_session_ids), session_id_column.like("top__________")),
     )
 
 
@@ -84,7 +85,7 @@ def category_for_session_id(
     """Classify one Inbox destination from the Bot registry snapshot."""
 
     bot_ids = bot_session_ids if isinstance(bot_session_ids, (set, frozenset)) else set(bot_session_ids)
-    return CATEGORY_BOT if session_id is not None and str(session_id) in bot_ids else CATEGORY_SESSION
+    return CATEGORY_BOT if is_partner_topic(session_id) or str(session_id) in bot_ids else CATEGORY_SESSION
 
 
 def split_unread_counts(
@@ -97,6 +98,6 @@ def split_unread_counts(
     bot_ids = set(bot_session_ids)
     counts = {CATEGORY_BOT: 0, CATEGORY_SESSION: 0}
     for session_id, count in unread_by_session.items():
-        category = CATEGORY_BOT if session_id in bot_ids else CATEGORY_SESSION
+        category = CATEGORY_BOT if is_partner_topic(session_id) or session_id in bot_ids else CATEGORY_SESSION
         counts[category] += int(count)
     return counts

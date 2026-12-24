@@ -192,6 +192,13 @@ def _row_to_payload(
                 else "retired"
             ),
         }
+    only_topics = False
+    if row.get('author') == 'harness' and isinstance(metadata, dict):
+        from storage.agent_session_rows import is_partner_topic
+        sources = [(metadata.get('scheduled_provenance') or {}).get('platform_specific'),
+                   *(metadata.get('merged_harness_sources') or [])]
+        only_topics = all(isinstance(source, dict) and is_partner_topic((source.get('im_origin') or {}).get('channel_id'))
+                          and source['im_origin'].get('platform') == 'avibe' for source in sources)
     if not isinstance(metadata, dict):
         metadata = {}
     elif not include_private_metadata:
@@ -211,6 +218,7 @@ def _row_to_payload(
         "source": row.get("source"),
         "native_message_id": row.get("native_message_id"),
         "parent_native_message_id": row.get("parent_native_message_id"),
+        **({'owner_topic': True} if only_topics else {}),
         **({"edited": True} if metadata.get("context_edited") is True else {}),
         "text": text,
         "content": content,
@@ -1928,14 +1936,18 @@ def _unread_platform_filter(platform: str | None):
     """))
 
 
-def _session_not_excluded():
+def _visibilities(topics):
+    return (*INBOX_SESSION_VISIBILITIES, 'topic') if topics else INBOX_SESSION_VISIBILITIES
+
+
+def _session_not_excluded(topics=False):
     # Keep unplaced and legacy orphan messages. Probe the Session of an unread
     # row by primary key rather than rebuilding every excluded Session id.
     return ~select(agent_sessions.c.id).where(
         agent_sessions.c.id == messages.c.session_id,
         or_(
             agent_sessions.c.status == "archived",
-            agent_sessions.c.visibility.not_in(INBOX_SESSION_VISIBILITIES),
+            agent_sessions.c.visibility.not_in(_visibilities(topics)),
         ),
     ).exists()
 
@@ -1991,6 +2003,7 @@ def unread_counts(
 def unread_counts_by_session(
     conn: Connection,
     *,
+    topics=False,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
@@ -2018,7 +2031,7 @@ def unread_counts_by_session(
                 select(agent_sessions.c.id).where(
                     readable_sessions,
                     agent_sessions.c.status != "archived",
-                    agent_sessions.c.visibility.in_(INBOX_SESSION_VISIBILITIES),
+                    agent_sessions.c.visibility.in_(_visibilities(topics)),
                 )
             )
         )
@@ -2026,7 +2039,7 @@ def unread_counts_by_session(
         # Filter excluded (archived / background) Sessions once per grouped
         # session_id rather than once per unread message row; keeps legacy
         # orphan messages that have no agent_sessions row.
-        query = query.having(_session_not_excluded())
+        query = query.having(_session_not_excluded(topics))
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
@@ -2298,6 +2311,7 @@ def _staged_cte(stmt: Any, name: str, *, materialized: bool) -> Any:
 def list_inbox_sessions(
     conn: Connection,
     *,
+    topics=False,
     platform: Optional[str] = "avibe",
     unread_only: bool = False,
     limit: int = 30,
@@ -2423,7 +2437,7 @@ def list_inbox_sessions(
 
     candidates_stmt = select(*candidate_columns).where(
         agent_sessions.c.status != "archived",
-        agent_sessions.c.visibility.in_(INBOX_SESSION_VISIBILITIES),
+        agent_sessions.c.visibility.in_(_visibilities(topics)),
     )
     if only_session:
         candidates_stmt = candidates_stmt.where(agent_sessions.c.id == only_session)
@@ -2720,7 +2734,10 @@ def get_inbox_session(
     """Return one session's inbox row (or None if it has no agent ``result`` /
     terminal ``notify`` yet). Used to build realtime ``inbox.session.updated``
     payloads."""
-    rows = list_inbox_sessions(conn, platform=platform, only_session=session_id, limit=1)["sessions"]
+    from storage.agent_session_rows import is_partner_topic
+    from storage import topic_list_setting
+    topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
+    rows = list_inbox_sessions(conn, platform=platform, topics=topics, only_session=session_id, limit=1)["sessions"]
     return rows[0] if rows else None
 
 

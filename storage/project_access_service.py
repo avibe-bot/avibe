@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from config.json_time import utc_now_iso_z
-from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id, visible_bot_session_ids
+from storage.agent_session_rows import is_partner_topic, is_bot_session, is_bot_session_id, visible_bot_session_agent_id, visible_bot_session_ids
 from storage.models import (
     agent_sessions,
     project_access_bindings,
@@ -390,6 +390,22 @@ def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids:
     return {sid: context.instance_role for sid in ids if sid in visible}
 
 
+def partner_topic_owner(context: AuthorizationContext) -> bool:
+    from vibe.authorization import InstanceAuthorizationError, require_room_owner
+
+    try:
+        require_room_owner(context)
+    except InstanceAuthorizationError:
+        return False
+    return True
+
+
+def can_read_partner_topic(conn: Connection, context: AuthorizationContext) -> bool:
+    from storage import topic_list_setting
+
+    return partner_topic_owner(context) and topic_list_setting.enabled(conn)
+
+
 def get_effective_session_role(
     conn: Connection,
     context: AuthorizationContext,
@@ -397,6 +413,8 @@ def get_effective_session_role(
     *,
     bot_conversation: bool = False,
 ) -> str | None:
+    if is_partner_topic(session_id):
+        return "viewer" if can_read_partner_topic(conn, context) and session_exists(conn, session_id) else None
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
         return bot_conversation_roles(conn, context, [session_id]).get(session_id)
     project_id = get_session_project_id(conn, session_id)
@@ -417,6 +435,8 @@ def can_chat_session(
     if not context.can_chat:
         return False
     role = get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation)
+    if is_partner_topic(session_id):
+        return role is not None
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
         return role is not None
     return role_allows(role, "editor")

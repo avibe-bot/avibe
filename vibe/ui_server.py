@@ -158,6 +158,7 @@ from vibe import (
     ui_asset_archive,
     ui_static_compression,
 )
+from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 
 if TYPE_CHECKING:
@@ -3506,6 +3507,19 @@ def enforce_project_role_capabilities():
     from storage import project_access_service
     from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
+    if resource and resource[0] == "session" and is_partner_topic(resource[1]):
+        with _projects_engine().connect() as conn:
+            if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
+                return jsonify({"ok": False, "error": "not_found"}), 404
+        # Only the partner receives the input; the topic itself never runs.
+        suffix = request.path.split("/", 4)
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
+            return None
+        if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
+            "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
+        })) or (len(suffix) == 4 and request.method in {"PATCH", "DELETE"}):
+            return None
+        return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
         session_id = resource[1]
         suffix = request.path.split("/", 4)
@@ -12619,7 +12633,21 @@ def sessions_create():
     agent_backend = (payload.get("agent_backend") or "").strip()
     agent_id = payload.get("agent_id")
     agent_name = payload.get("agent_name")
-    if not project_id:
+    if 'partner' in payload:
+        from core import partner_topics
+        from storage.topic_list import ListError
+        from core.im_reply import Refused
+        try:
+            with _projects_engine().begin() as conn:
+                session = partner_topics.create(conn, _request_authorization_context(), payload['partner'], project_id or None)
+        except ListError as exc:
+            return jsonify({'code': exc.code}), exc.status
+        except (Refused, LookupError) as exc:
+            return jsonify({'code': str(exc)}), 409
+        broker.publish('session.activity', {'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'created'})
+        return jsonify(session), 201
+    root = "project_id" in payload and payload["project_id"] is None
+    if not project_id and not root:
         return jsonify({"error": "project_id is required"}), 400
     # When the caller doesn't pin a backend/agent (a plain "new chat"), leave
     # agent_backend empty rather than stamping a concrete backend onto the
@@ -12629,7 +12657,7 @@ def sessions_create():
     # be ignored. Leaving it empty lets the shared resolver pick the default
     # Vibe Agent — including default_agent_name — at dispatch time.
 
-    scope_id = _project_to_scope_id(project_id)
+    scope_id = None if root else _project_to_scope_id(project_id)
     metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
     engine = _projects_engine()
     try:
@@ -12637,8 +12665,22 @@ def sessions_create():
             from storage.agent_session_rows import reserve_write_lock
 
             reserve_write_lock(conn)
+            workdir = None
+            if root:
+                from core.vibe_agents import ensure_default_agent_access
+                from storage import sessions_service, topic_list_setting
+
+                if not topic_list_setting.enabled(conn):
+                    return jsonify({"error": "project_id is required"}), 400
+                context = getattr(g, "authorization_context", None)
+                if not _has_runtime_management_access(context):
+                    raise workbench_sessions_service.ProjectAccessDeniedError
+                if not agent_id and not agent_name:
+                    default = ensure_default_agent_access(conn, user_context=context, missing_is_error=True)
+                    agent_id = default.id
+                workdir = sessions_service.root_chat_workdir()
             if agent_id or agent_name:
-                identity = _workbench_selected_identity(conn, project_id, agent_id, agent_name)
+                identity = _workbench_selected_identity(conn, None if root else project_id, agent_id, agent_name)
                 agent_id = identity["id"]
                 agent_name = identity["name"]
                 agent_backend = identity["backend"]
@@ -12652,6 +12694,7 @@ def sessions_create():
                 model=payload.get("model"),
                 reasoning_effort=payload.get("reasoning_effort"),
                 title=payload.get("title"),
+                workdir=workdir,
                 metadata=metadata,
                 speed=payload.get("speed"),
                 authorization_context=getattr(g, "authorization_context", None),
@@ -13588,6 +13631,11 @@ async def sessions_update(session_id: str):
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    if is_partner_topic(session_id):
+        if payload == {"status": "active"}:
+            return await _partner_topic_archive(session_id, False)
+        if not isinstance(payload, dict) or set(payload) - {"title", "pinned", "project_id", "confirm_shared"}:
+            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if isinstance(payload, dict) and "project_id" in payload:
         context = _request_authorization_context()
 
@@ -13937,6 +13985,25 @@ async def _archive_publish_run_updates(
         )
 
 
+async def _partner_topic_archive(session_id: str, archived: bool):
+    from storage.workbench_sessions_service import set_partner_topic_archived
+    from vibe.sse_broker import broker
+
+    context = _request_authorization_context()
+
+    def commit():
+        with _projects_engine().begin() as conn:
+            return set_partner_topic_archived(conn, session_id, archived, authorization_context=context)
+
+    try:
+        session = await asyncio.to_thread(commit)
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    broker.publish("session.activity", {"session_id": session_id, "scope_id": session["scope_id"],
+                                        "event": "archived" if archived else "created"})
+    return jsonify(session)
+
+
 @app.route("/api/sessions/<session_id>", methods=["DELETE"])
 async def sessions_archive(session_id: str):
     """Permanently archive a session and reclaim its bound resources.
@@ -13957,6 +14024,8 @@ async def sessions_archive(session_id: str):
     from storage.models import show_pages
     from vibe.sse_broker import broker
 
+    if is_partner_topic(session_id):
+        return await _partner_topic_archive(session_id, True)
     engine = await asyncio.to_thread(_projects_engine)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID:
         return _reserved_session_response(
@@ -14528,7 +14597,7 @@ def _request_can_read_media_row(conn, token: str, row: dict[str, Any]) -> bool:
         from vibe.authorization import instance_owner_context
 
         return any(
-            (privileged and not is_bot_session(conn, session_id))
+            (privileged and not is_partner_topic(session_id) and not is_bot_session(conn, session_id))
             or project_access_service.role_allows(
                 project_access_service.get_effective_session_role(
                     conn, context or instance_owner_context(), session_id, bot_conversation=True,
@@ -15057,6 +15126,30 @@ async def sessions_messages_create(session_id: str):
     from core import message_answers
 
     payload = request.json or {}
+    if is_partner_topic(session_id):
+        from core import partner_topics
+        from storage.topic_list import ListError
+        from core.im_reply import Refused
+        from vibe.sse_broker import broker
+
+        def commit_topic():
+            return partner_topics.send(_projects_engine(), session_id, _request_authorization_context(), payload,
+                                       _web_push_user_key(), _workbench_author_id(), _request_ui_language())
+        try:
+            row, delivery = await asyncio.to_thread(commit_topic)
+        except ListError as exc:
+            return jsonify({'code': exc.code}), exc.status
+        except (Refused, LookupError) as exc:
+            return jsonify({'code': str(exc)}), 409
+        if not row.get('duplicate'):
+            broker.publish('message.new', row)
+            broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
+            broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            try:
+                await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
+            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+                return jsonify({**row, 'dispatch_error': 'dispatch_pending'}), 503
+        return jsonify({**row, 'delivery_id': delivery['id'], 'delivery_state': 'accepted'}), 200
     retry_for = payload.get("retry_for")
     # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
@@ -16293,6 +16386,9 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
+    if is_partner_topic(session_id):
+        return event_type in {'session.activity', 'session.status', 'message.new', 'inbox.session.updated',
+                              'inbox.unread.changed'} and _partner_topic_event_allowed(context)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 
@@ -16587,6 +16683,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 
 
 @track_read_op("ui_sse_enrichment")
+def _partner_topic_event_allowed(context):
+    from storage import project_access_service
+
+    with _projects_engine().connect() as conn:
+        return project_access_service.can_read_partner_topic(conn, context)
+
+
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
@@ -16605,6 +16708,8 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             from storage import project_access_service
 
             if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
+                return None
+            if is_partner_topic(data["session_id"]) and not _partner_topic_event_allowed(context):
                 return None
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
@@ -16912,13 +17017,15 @@ def inbox_list():
         context = getattr(g, "authorization_context", None)
         hidden_session_ids = _hidden_bot_session_ids(conn, context)
         include_visible_bots = context is None or context.can_read_instance
+        from storage.project_access_service import can_read_partner_topic
+        topics = can_read_partner_topic(conn, context)
         per_session = messages_service.unread_counts_by_session(
-            conn, platform=scope_filter, scope_ids=accessible_scope_ids,
+            conn, topics=topics, platform=scope_filter, scope_ids=accessible_scope_ids,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
         result = messages_service.list_inbox_sessions(
             conn,
-            unread_by_session=per_session,
+            unread_by_session=per_session, topics=topics,
             platform=scope_filter,
             unread_only=unread_only,
             limit=limit,

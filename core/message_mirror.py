@@ -230,6 +230,18 @@ def _publish_event(topic: str, payload: dict) -> None:
         logger.exception("message_mirror: %s publish failed after commit", topic)
 
 
+def publish_inbox_answer(appended_row, inbox_row, presentation=None):
+    if inbox_row is not None:
+        _publish_event("inbox.session.updated", inbox_row)
+        try:
+            from core.web_push_notifications import maybe_notify_inbox_message
+
+            if presentation is None or presentation.web_push:
+                maybe_notify_inbox_message(appended_row, inbox_row)
+        except Exception:
+            logger.debug("web push notification scheduling failed", exc_info=True)
+
+
 def _publish_session_message(row: Optional[dict]) -> None:
     """Publish a session-scoped ``message.new`` for a freshly persisted row.
 
@@ -1089,15 +1101,9 @@ def _persist_agent_message_attempt(
 
                     live = quota_notices.refresh_new(engine, live)
                 _publish_session_message(live)
-            if inbox_row is not None:
-                _publish_event("inbox.session.updated", inbox_row)
-                try:
-                    from core.web_push_notifications import maybe_notify_inbox_message
+            publish_inbox_answer(appended_row, inbox_row, presentation)
 
-                    if presentation is None or presentation.web_push:
-                        maybe_notify_inbox_message(appended_row, inbox_row)
-                except Exception:
-                    logger.debug("web push notification scheduling failed", exc_info=True)
+
 
         return _MirrorCommit(appended_row, publish)
     except Exception as err:
