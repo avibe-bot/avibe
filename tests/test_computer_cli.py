@@ -556,7 +556,6 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     macos_codes = {
         "desktop_mode_disabled",
         "desktop_scene_unavailable",
-        "desktop_drag_unsupported",
         "desktop_target_changed",
         "desktop_target_unverified",
         "desktop_audit_unavailable",
@@ -572,22 +571,68 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     for code in macos_codes:
         assert code in macos_driver or code in service_sources
         assert code in _COMPUTER_ERROR_I18N_KEYS
+    # Keep the backward-compatibility CLI mapping for older packaged macOS drivers.
+    assert "desktop_drag_unsupported" in _COMPUTER_ERROR_I18N_KEYS
     for code in windows_codes:
         assert f"`{code}`" in skill
         assert code in windows_driver
         assert code in _COMPUTER_ERROR_I18N_KEYS
 
-    for code in ("desktop_mode_disabled", "desktop_scene_unavailable", "desktop_drag_unsupported"):
+    for code in ("desktop_mode_disabled", "desktop_scene_unavailable"):
         assert f"`{code}`" in skill
+    assert "desktop_drag_unsupported" not in skill
     assert macos_codes.isdisjoint(windows_codes)
     assert "desktop_unavailable" not in macos_driver
     assert "desktop_scene_unavailable" not in windows_driver
     patches = (repo_root / "desktop/cua-driver/PATCHES.md").read_text()
     assert "desktop_scene_unavailable" in patches
     assert "desktop_unavailable" in patches
-    assert "desktop_drag_unsupported" in patches
+    assert "desktop_drag_unsupported" not in patches
     assert "desktop_unavailable" not in _COMPUTER_REASON_I18N_KEYS
     assert "`desktop_state_unavailable`" not in skill
+
+
+def test_cmd_computer_desktop_input_forwards_drag_action(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses-cli")
+    drag_payload = {
+        "frame_id": "frame-drag",
+        "action": {
+            "kind": "drag",
+            "from": {"display_id": 1, "x": 100, "y": 200},
+            "to": {"display_id": 2, "x": 300, "y": 400},
+        },
+    }
+    with patch(
+        "vibe.internal_client.computer_use_sync",
+        return_value={
+            "status_code": 200,
+            "body": {
+                "ok": True,
+                "tool": "avibe_desktop_input",
+                "result": _structured({"effect": "unverifiable"}),
+            },
+        },
+    ) as call:
+        args = cli.build_parser().parse_args(
+            [
+                "computer",
+                "desktop-input",
+                "--args-json",
+                json.dumps(drag_payload),
+                "--json",
+            ]
+        )
+        cli.cmd_computer(args)
+
+    call.assert_called_once()
+    assert call.call_args.kwargs["tool"] == "avibe_desktop_input"
+    assert call.call_args.kwargs["arguments"] == drag_payload
+    emitted = json.loads(capsys.readouterr().out)
+    assert emitted["ok"] is True
+    assert emitted["result"]["structuredContent"]["effect"] == "unverifiable"
 
 
 def test_cmd_computer_reports_missing_screenshot_error(

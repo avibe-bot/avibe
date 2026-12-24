@@ -2824,6 +2824,8 @@ async def reject_disabled_model_hub_api():
 
     from config.v2_config import is_model_hub_enabled
 
+    if request.method == "GET" and request.path == "/api/models/bots":
+        return None  # The roster still reports why there is no supply. Normal authorization follows.
     if request.path.startswith("/api/models/") and not is_model_hub_enabled():
         # The lazy service import can be cold on the first disabled request.
         return await asyncio.to_thread(_disabled_model_hub_response)

@@ -1199,7 +1199,8 @@
   "message": {
     "ack": "{agent} received, processing...",
     "quickReplyNote": "Reply: {text}",
-    "citationUnresolved": "(source unavailable)"
+    "citationUnresolved": "(source unavailable)",
+    "removedBotNotice": "{name} no longer answers here."
   },
   "reasoning": {
     "none": "None",
@@ -1306,7 +1307,7 @@
         "targetBusy": "The requested Computer Use target is busy. Try again after the operation finishes.",
         "appDialogUnresolved": "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.",
         "desktopAuditUnavailable": "Avibe cannot record desktop input locally. Stop and tell the user.",
-        "desktopDragUnsupported": "Full desktop control does not support dragging. Drag manually, or use window-scoped Computer Use when both ends are in one authorized window.",
+        "desktopDragUnsupported": "This version of Avibe Desktop does not support dragging in full desktop control. Update Avibe Desktop, or drag manually. If both ends are in one authorized window, you can also use window-scoped Computer Use.",
         "desktopInputFailed": "Desktop input may have been interrupted after it started. Observe what changed before deciding what to do.",
         "desktopModeDisabled": "The instance owner can enable full desktop control in Settings → Computer Use.",
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",

@@ -1199,7 +1199,8 @@
   "message": {
     "ack": "{agent} 已收到，正在处理...",
     "quickReplyNote": "回复：{text}",
-    "citationUnresolved": "（来源不可用）"
+    "citationUnresolved": "（来源不可用）",
+    "removedBotNotice": "{name}已经不在这里回答了。"
   },
   "reasoning": {
     "none": "无",
@@ -1306,7 +1307,7 @@
         "targetBusy": "请求的 Computer Use 目标正忙，请在当前操作完成后重试。",
         "appDialogUnresolved": "电脑操作暂时无法确认窗口不可用的原因，也无法确认输入会作用于该窗口。请手动检查窗口，再重新观察。",
         "desktopAuditUnavailable": "Avibe 无法在本机记录桌面操作。请停止操作并告知用户。",
-        "desktopDragUnsupported": "整个桌面操作不支持拖拽。请手动拖拽；如果起点和终点都在同一个已授权窗口内，也可以使用针对该窗口的电脑操作。",
+        "desktopDragUnsupported": "当前版本的 Avibe Desktop 不支持在整个桌面操作中拖拽。请更新 Avibe Desktop，或手动拖拽；如果起点和终点都在同一个已授权窗口内，也可以使用针对该窗口的电脑操作。",
         "desktopInputFailed": "桌面操作可能在开始后中断。请先查看发生了什么，再决定下一步。",
         "desktopModeDisabled": "实例所有者可以在「设置 → 电脑操作」中允许操作整个桌面。",
         "desktopTargetChanged": "桌面目标已变化。请查看最新观察，再决定如何操作。",
