@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import random
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -33,7 +32,8 @@ from storage.state_switches import _enabled
 from vibe import mail_custody as custody, mail_identity as identity, runtime
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
-from vibe.remote_access import device_binding
+from vibe.connection_settings import suspend_elapsed
+from vibe.remote_access import connector_requested, device_binding
 
 
 class State(str, Enum):
@@ -460,7 +460,10 @@ class _Round:
             identity.attest_snapshot(self.snapshot, target="current", config=self.config)
         self.attested = True
         answer = self.relay.pull(key)
-        service.next_pull = _now() + min(3600, answer.poll_after_seconds * random.uniform(0.95, 1.05))
+        # A successful pull's polling suggestion is not a Retry-After. The
+        # connector can be switched off without changing this pairing.
+        service.polled_at = _now()
+        service.next_pull = service.polled_at + (300 if connector_requested() else 30)
         if answer.letters:
             if service.in_hand is None:
                 service.in_hand = _InHand(self.snapshot.revision, key)
@@ -499,8 +502,7 @@ class _Round:
         last = self.store.last_note_source()
         if last is None:
             return False
-        age = mail._now() - last
-        return age < timedelta(days=21) and (age < timedelta(minutes=10) or not _future(self.exchange.notes_at))
+        return mail._now() - last < timedelta(days=21)
 
     def notes(self) -> None:
         kept = []
@@ -513,7 +515,6 @@ class _Round:
                 self.marker.collecting = bool(notes)
                 self.commit(self.marker.save, self.engine)
             if not notes:
-                self.exchange.notes_at = _now() + 900
                 return
             kept = []
             for note in notes:
@@ -761,9 +762,16 @@ class _Round:
         self.work("holds", self.release_holds)
         if service.submitting.is_set():
             return None
-        if not _future(service.next_pull):
-            self.work("notes", self.collect)
-            self.work("pull", self.pull)
+        if service.next_pull > service.polled_at + 30 and not connector_requested():
+            service.next_pull = min(service.next_pull, service.polled_at + 30)
+        if not _future(service.next_pull) and suspend_elapsed() >= service.quiet_until:
+            try:
+                self.work("notes", self.collect)
+                self.work("pull", self.pull)
+            finally:
+                # Count from completion, including a slow or ambiguous answer.
+                # A wake during this window stays due for the trailing edge.
+                service.quiet_until = suspend_elapsed() + 5
         self.work("outbox", self.outbox)
         return None
 
@@ -788,7 +796,8 @@ class MailExchange:
         self.delays: dict[tuple, tuple[float, int]] = {}
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
-        self.cleanup_at = self.notes_at = 0.0
+        self.cleanup_at = self.polled_at = self.quiet_until = 0.0
+        self.lane_busy = False
         self._scope = None
 
     def _pause(self, state: State, retry: float = 0) -> None:
@@ -804,20 +813,24 @@ class MailExchange:
         if self._scope != scope:
             self._scope = scope
             self.active = self.label = None
-            self.next_pull = self.retry_at = self.address_until = self.notes_at = self.cleanup_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = 0
             self.failures = 0
             self.delays.clear()
             self.limits.clear()
             self.misses.clear()
-        if round_.enabled and not submit:
-            # The outbox clock runs even when the directory or helper is down.
-            round_.work("expiry", round_.expire)
+        if wake:
+            self.next_pull = 0  # Only the ordinary poll. Leave every failure and rate deadline intact.
         if _future(self.retry_at):
             return None
-        if wake:
-            self.next_pull = 0
         try:
-            result = round_.run(submit)
+            try:
+                result = round_.run(submit)
+            finally:
+                # Reconcile our address and collect waiting mail before local
+                # expiry, including on a cold start. An outage does not extend
+                # the dispatch window of letters already in the outbox.
+                if round_.enabled and not submit and not self.stop.is_set():
+                    round_.work("expiry", round_.expire)
         except RelayError as exc:
             if submit and self.active and not round_.submission and round_.label == self.label:
                 if exc.code == Failure.NO_MAILBOX:
@@ -867,10 +880,12 @@ class MailExchange:
 
     def tick(self, *, wake: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
+        self.lane_busy = False
         try:
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
                 self._cycle(wake=wake)
         except MigrationLockTimeout:
+            self.lane_busy = True
             return 2
         except _Pause as exc:
             self._pause(exc.state)
@@ -883,7 +898,7 @@ class MailExchange:
         if self.resume:
             self.resume = False
             return 1
-        return max(1, min(30, due - _now()))
+        return max(1, min(30, max(due - _now(), self.quiet_until - suspend_elapsed())))
 
     def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""

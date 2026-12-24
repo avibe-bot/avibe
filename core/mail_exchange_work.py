@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import time
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -11,6 +13,20 @@ from config.v2_config import V2Config
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane, RuntimeWorkSupervisor
 from storage.models import state_meta
 from storage.state_switches import _enabled
+
+_SAMPLE = 3.0
+
+
+def _links() -> frozenset | None:
+    """Local link/address changes only. No connectivity probe or DNS lookup."""
+    import psutil
+
+    try:
+        up = {name for name, stats in psutil.net_if_stats().items() if stats.isup}
+        return frozenset((name, addr.address) for name, addresses in psutil.net_if_addrs().items()
+                         if name in up for addr in addresses if addr.family in (socket.AF_INET, socket.AF_INET6))
+    except (OSError, RuntimeError, psutil.Error):
+        return None
 
 if TYPE_CHECKING:
     from core.mail_exchange import MailExchange
@@ -37,6 +53,34 @@ class ExchangeWork:
         self.supervisor = supervisor
         self.service: MailExchange | None = None
         self.stopped = False
+        self._hint = self._handled = None
+        self._due = 0.0
+        self._resume_pending = False
+        self._sample: tuple[float, float] | None = None
+        self._links: frozenset | None = None
+
+    def wake(self) -> None:
+        # Loop-owned publication. A worker consumes exactly its snapshot, so
+        # notification during a scan or a pull cannot clear a subsequent wake.
+        if not self.stopped:
+            self._hint = object()
+            self.supervisor.notify(RuntimeWorkLane.MAIL_EXCHANGE)
+
+    def _resumed(self, elapsed: float) -> bool:
+        # On macOS monotonic pauses in sleep; compare against a clock that
+        # includes it. Also handle systems where both clocks keep advancing.
+        previous = self._sample
+        now = time.monotonic()
+        self._sample = elapsed, now
+        resumed = False
+        if previous:
+            gap = elapsed - previous[0]
+            resumed = gap - (now - previous[1]) > .5 or gap > _SAMPLE + 1
+        links = _links()
+        if links is not None:
+            resumed |= self._links is not None and bool(links - self._links)
+            self._links = links
+        return resumed
 
     def scan(self, *, limit, occupied, cursor):
         if self.stopped or occupied:
@@ -57,21 +101,40 @@ class ExchangeWork:
         return [RuntimeWorkItem("exchange", None, rearm_after_process=False)], False
 
     def _tick(self) -> float | None:
-        from core.mail_exchange import MailExchange, State
+        if self.stopped:
+            return None
+        from core.mail_exchange import MailExchange, State, suspend_elapsed
 
         if self.service is None:
             self.service = MailExchange(self.engine)
+        elapsed = suspend_elapsed()
+        self._resume_pending |= self._resumed(elapsed)
+        hint = self._hint
+        wake = self._resume_pending or hint is not self._handled
         if self.stopped:
             return None
-        delay = self.service.tick()
+        if not wake and elapsed < self._due:
+            return min(_SAMPLE, self._due - elapsed)
+        delay = self.service.tick(wake=wake)
+        # Time spent doing work is not a missed sample.
+        self._sample = suspend_elapsed(), time.monotonic()
+        if self.service.lane_busy:
+            self._due = 0
+            return delay
+        self._resume_pending = False
+        self._handled = hint
         if self.service.state == State.OFF:
-            self.service = None
+            self.service = self._sample = self._links = None
+            self._due = 0
             return None
-        return delay
+        self._due = suspend_elapsed() + min(30, delay)
+        return min(_SAMPLE, delay)
 
     async def process(self, item: RuntimeWorkItem) -> None:
         delay = await self.supervisor.run_sync(self._tick)
         if not self.stopped and delay is not None:
+            if self._hint is not self._handled:
+                delay = min(1, delay)
             self.supervisor.notify_lane_after(RuntimeWorkLane.MAIL_EXCHANGE, delay)
 
     def stop(self) -> None:
