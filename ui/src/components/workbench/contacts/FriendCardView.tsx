@@ -60,8 +60,8 @@ export function FriendCardView({
   const { t, i18n } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLSpanElement | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [editOpen, setEditOpen] = useState(false);
+  const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
+  const [editOpenForId, setEditOpenForId] = useState<string | null>(null);
 
   if (!friend) {
     return (
@@ -120,13 +120,16 @@ export function FriendCardView({
 
   const canRemoveFriend = !isOwnOtherAvibe || SHOW_REMOVE_ON_OWN_AVIBE;
   const isCopied = copyFeedback.copiedKey === friend.id;
+  const actionError = actionErrorState?.id === friend.id ? actionErrorState.message : null;
+  const editOpen = editOpenForId === friend.id;
 
   const handleRemove = async () => {
     if (!onRemoveFriend || pending) return;
-    setActionError(null);
-    const res = await onRemoveFriend(friend.id);
+    const targetId = friend.id;
+    setActionErrorState(null);
+    const res = await onRemoveFriend(targetId);
     if (!res.ok) {
-      setActionError(formatFriendsRefusal(res.refusal, t, i18n.language));
+      setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
     }
   };
 
@@ -293,7 +296,7 @@ export function FriendCardView({
               variant="secondary"
               size="sm"
               disabled={pending}
-              onClick={() => setEditOpen(true)}
+              onClick={() => setEditOpenForId(friend.id)}
             >
               {t('contacts.mailFriends.card.edit')}
             </Button>
@@ -321,11 +324,11 @@ export function FriendCardView({
       {onEditFriend ? (
         <EditFriendDialog
           open={editOpen}
-          onOpenChange={setEditOpen}
+          onOpenChange={(next) => setEditOpenForId(next ? friend.id : null)}
           friend={friend}
           saving={pending}
           onSave={onEditFriend}
-          onChanged={() => setEditOpen(false)}
+          onChanged={() => setEditOpenForId(null)}
         />
       ) : null}
     </div>

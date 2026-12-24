@@ -26,7 +26,7 @@ export function BlockedCardView({
   onBack,
 }: BlockedCardViewProps) {
   const { t, i18n } = useTranslation();
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
 
   if (!entry) {
     return (
@@ -46,12 +46,15 @@ export function BlockedCardView({
     ? t('contacts.mailFriends.blocked.subtitle', { date })
     : t('contacts.mailFriends.blocked.subtitlePlain');
 
+  const actionError = actionErrorState?.id === entry.id ? actionErrorState.message : null;
+
   const handleUnblock = async () => {
     if (!onUnblock || pending) return;
-    setActionError(null);
-    const res = await onUnblock(entry.id);
+    const targetId = entry.id;
+    setActionErrorState(null);
+    const res = await onUnblock(targetId);
     if (!res.ok) {
-      setActionError(formatFriendsRefusal(res.refusal, t, i18n.language));
+      setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
     }
   };
 

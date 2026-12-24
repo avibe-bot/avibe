@@ -556,4 +556,110 @@ describe('ContactsPage Friends slice', () => {
     expect(within(dialog).getByText('先给一位伙伴开通邮箱。')).toBeTruthy();
     expect((within(dialog).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it('scopes changed-key confirmation per sent request and keeps another open card intact when a pending removal completes', async () => {
+    const server = createFakeFriendsServer({
+      keyChangedByTarget: { 'hello@meadow': '2026-12-22T00:00:00Z' },
+      initial: {
+        friends: [
+          {
+            id: 'fr_a',
+            avibe: 'harbor',
+            address: 'qa@harbor',
+            name: 'Friend A',
+            named: true,
+            remark: null,
+            since: '2026-12-10T09:00:00Z',
+            key_since: '2026-12-10T09:00:00Z',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: false,
+            same_owner_claim: false,
+            with: [],
+            last: null,
+          },
+          {
+            id: 'fr_b',
+            avibe: 'nimbus',
+            address: 'books@nimbus',
+            name: 'Friend B',
+            named: true,
+            remark: null,
+            since: '2026-12-11T09:00:00Z',
+            key_since: '2026-12-11T09:00:00Z',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: false,
+            same_owner_claim: false,
+            with: [],
+            last: null,
+          },
+        ],
+        sent: [
+          {
+            id: 'sent_a',
+            avibe: 'meadow',
+            address: 'hello@meadow',
+            name: 'Meadow',
+            named: true,
+            note: '',
+            at: '2026-11-10T10:00:00Z',
+            by: { kind: 'owner', bot: null },
+            state: 'no_answer',
+          },
+          {
+            id: 'sent_b',
+            avibe: 'cedar',
+            address: 'team@cedar',
+            name: 'Cedar',
+            named: true,
+            note: '',
+            at: '2026-12-24T14:00:00Z',
+            by: { kind: 'owner', bot: null },
+            state: 'waiting',
+          },
+        ],
+      },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderContacts({ letters: true, isDesktop: true });
+    await waitFor(() => expect(screen.getByText('Meadow')).toBeTruthy());
+
+    // 1. Trigger changed-key confirmation on sent_a, then switch to sent_b: confirm banner must NOT carry over.
+    fireEvent.click(screen.getByRole('button', { name: /Meadow/ }));
+    fireEvent.click(screen.getByRole('button', { name: '再发一次' }));
+    expect(await screen.findByRole('button', { name: '确认发送' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Cedar/ }));
+    expect(screen.queryByRole('button', { name: '确认发送' })).toBeNull();
+    expect(screen.getByText('对方同意以后，两边才能写信。')).toBeTruthy();
+
+    // 2. Start removing Friend A (paused), switch to Friend B and open B's edit dialog;
+    // releasing A's removal must NOT close B's card or unmount B's edit dialog.
+    const heldRemove = server.pauseNext('remove');
+    fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
+    fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
+    await heldRemove.entered;
+
+    fireEvent.click(screen.getByRole('button', { name: /Friend B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '改名字和备注' }));
+    const editDialog = screen.getByRole('dialog');
+    fireEvent.change(within(editDialog).getByLabelText('备注（可以不写）'), {
+      target: { value: 'Unsaved draft' },
+    });
+
+    await act(async () => {
+      heldRemove.release();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(server.getState().friends.map((f) => f.id)).toEqual(['fr_b']));
+    const stillOpenDialog = screen.getByRole('dialog');
+    expect((within(stillOpenDialog).getByLabelText('名字') as HTMLInputElement).value).toBe('Friend B');
+    expect((within(stillOpenDialog).getByLabelText('备注（可以不写）') as HTMLInputElement).value).toBe('Unsaved draft');
+  });
 });

@@ -37,8 +37,8 @@ export function SentRequestCardView({
   const { t, i18n } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLSpanElement | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [confirmKeyChanged, setConfirmKeyChanged] = useState(false);
+  const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
+  const [confirmKeyChangedId, setConfirmKeyChangedId] = useState<string | null>(null);
 
   if (!sent) {
     return (
@@ -72,29 +72,34 @@ export function SentRequestCardView({
 
   const isCopied = copyFeedback.copiedKey === sent.id;
 
+  const actionError = actionErrorState?.id === sent.id ? actionErrorState.message : null;
+  const confirmKeyChanged = confirmKeyChangedId === sent.id && sent.state === 'no_answer';
+
   const handleWithdraw = async () => {
     if (!onWithdraw || pending) return;
-    setActionError(null);
-    setConfirmKeyChanged(false);
-    const res = await onWithdraw(sent.id);
+    const targetId = sent.id;
+    setActionErrorState(null);
+    setConfirmKeyChangedId(null);
+    const res = await onWithdraw(targetId);
     if (!res.ok) {
-      setActionError(formatFriendsRefusal(res.refusal, t, i18n.language));
+      setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
     }
   };
 
   const handleSendAgain = async (confirmed = false) => {
     if (!onSendAgain || pending) return;
-    setActionError(null);
-    const res = await onSendAgain({ id: sent.id, ...(confirmed ? { confirmed: true } : {}) });
+    const targetId = sent.id;
+    setActionErrorState(null);
+    const res = await onSendAgain({ id: targetId, ...(confirmed ? { confirmed: true } : {}) });
     if (res.ok) {
-      setConfirmKeyChanged(false);
+      setConfirmKeyChangedId((cur) => (cur === targetId ? null : cur));
       return;
     }
     if (res.refusal.error === 'confirm') {
-      setConfirmKeyChanged(true);
+      setConfirmKeyChangedId(targetId);
       return;
     }
-    setActionError(formatFriendsRefusal(res.refusal, t, i18n.language));
+    setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
   };
 
   return (
@@ -195,7 +200,7 @@ export function SentRequestCardView({
               variant="secondary"
               size="xs"
               disabled={pending}
-              onClick={() => setConfirmKeyChanged(false)}
+              onClick={() => setConfirmKeyChangedId(null)}
             >
               {t('common.cancel')}
             </Button>

@@ -614,31 +614,35 @@ export function ContactsPage({
     [lettersEnabled, friendsState.available, activePartner, friendsState.friends, t, now],
   );
 
+  const clearDetailIfMatching = useCallback((id: string) => {
+    setFriendsDetail((cur) => (cur && cur.kind !== 'requests' && cur.id === id ? null : cur));
+  }, []);
+
   const handleRemoveFriend = useCallback(
     async (id: string) => {
       const res = await friendsState.removeFriend(id);
-      if (res.ok) setFriendsDetail(null);
+      if (res.ok) clearDetailIfMatching(id);
       return res;
     },
-    [friendsState],
+    [clearDetailIfMatching, friendsState],
   );
 
   const handleWithdrawSent = useCallback(
     async (id: string) => {
       const res = await friendsState.withdrawSent(id);
-      if (res.ok) setFriendsDetail(null);
+      if (res.ok) clearDetailIfMatching(id);
       return res;
     },
-    [friendsState],
+    [clearDetailIfMatching, friendsState],
   );
 
   const handleUnblockFriend = useCallback(
     async (id: string) => {
       const res = await friendsState.unblockFriend(id);
-      if (res.ok) setFriendsDetail(null);
+      if (res.ok) clearDetailIfMatching(id);
       return res;
     },
-    [friendsState],
+    [clearDetailIfMatching, friendsState],
   );
 
   // An entry keeps ONE id across its whole friendship (`sent` <-> `friends`), so an open
@@ -693,6 +697,7 @@ export function ContactsPage({
       resolvedOutsideKind = 'friend';
       detail = (
         <FriendCardView
+          key={activeFriendsDetail.id}
           friend={friendMatch}
           pending={friendsState.isPending(activeFriendsDetail.id)}
           now={now}
@@ -708,6 +713,7 @@ export function ContactsPage({
       resolvedOutsideKind = 'sent';
       detail = (
         <SentRequestCardView
+          key={activeFriendsDetail.id}
           sent={sentMatch}
           pending={friendsState.isPending(activeFriendsDetail.id)}
           resolveBotName={resolveBotName}
@@ -722,6 +728,7 @@ export function ContactsPage({
     const found = friendsState.blocked.find((item) => item.id === activeFriendsDetail.id) ?? null;
     detail = (
       <BlockedCardView
+        key={activeFriendsDetail.id}
         entry={found}
         pending={friendsState.isPending(activeFriendsDetail.id)}
         onUnblock={handleUnblockFriend}
