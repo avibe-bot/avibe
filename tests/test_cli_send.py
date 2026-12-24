@@ -166,7 +166,7 @@ def test_timeout_reports_uncertainty_without_retry(invoke, address):
     submit.side_effect = internal_client.InternalServerTimeout
     assert run(address) == (
         1,
-        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
+        "Not certain: no clear answer came from the service, so this may have been sent.\n",
     )
     submit.assert_called_once()
 
@@ -183,7 +183,7 @@ def test_unclear_service_answers_report_uncertainty_once(invoke, response):
     submit.return_value = response
     assert run("product") == (
         1,
-        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
+        "Not certain: no clear answer came from the service, so this may have been sent.\n",
     )
     submit.assert_called_once()
 
@@ -357,12 +357,13 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     _, err = run("prodcut")
     captured.append(("unknown_no_bots", err.rstrip("\n")))
 
-    for label, addr, code in [
-        ("archived", "sesr3l8q5w2n7", "archived"),
-        ("wrong_answer", "product/50414", "wrong_answer"),
-        ("old_service", "product", "unsupported_operation"),
+    for label, addr, code, msg in [
+        ("archived", "sesr3l8q5w2n7", "archived", "fallback"),
+        ("wrong_answer", "product/50414", "wrong_answer", "fallback"),
+        ("old_service", "product", "unsupported_operation", "fallback"),
+        ("fallback_refusal", "product", "role_required", "Owner only."),
     ]:
-        submit.return_value = failure(code, "fallback")
+        submit.return_value = failure(code, msg)
         _, err = run(addr)
         captured.append((label, err.rstrip("\n")))
 
@@ -395,6 +396,16 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
         ).splitlines()[0]
         captured.append((label, line))
 
+    merged_sources = [
+        {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "product", "message_number": 50414},
+        {"task_trigger_kind": "agent_run", "source_kind": "agent", "message_sender": "sesr3l8q5w2n7", "message_number": 50415, "answers": 50412},
+        {"task_trigger_kind": "agent_run", "source_kind": "cli", "message_number": 50416},
+    ]
+    merged_line = AgentInputMetadata(
+        harness_source=harness_label({"harness_sources": [harness_source(s) for s in merged_sources]}),
+    ).render("x", SimpleNamespace(include_time_info=False, include_user_info=False)).splitlines()[0]
+    captured.append(("header_merged", merged_line))
+
     parser = cli.VibeArgumentParser(prog="vibe")
     add_send_parser(parser.add_subparsers(dest="command"))
     with pytest.raises(SystemExit):
@@ -409,17 +420,23 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     assert expected["archived"] == "Not sent: sesr3l8q5w2n7 is archived."
     assert expected["wrong_answer"] == "Not sent: 50414 is not a message from product to you. The header of a message shows the address to answer."
     assert expected["old_service"] == "Not sent: the running Avibe service does not know `vibe send` yet. Until Avibe has restarted, use `vibe agent run`."
+    assert expected["fallback_refusal"] == "Not sent: Owner only."
     assert expected["foreign"] == 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.'
     assert expected["extra"] == "Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file."
     assert expected["empty"] == "Not sent: there is no text. Give it on standard input or with --text-file."
     assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
     assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
     assert expected["service_away"] == "Not sent: the Avibe service is not running."
-    assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
+    assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent."
     assert expected["header_bot"] == "[Harness: message from product/50414]"
     assert expected["header_session"] == "[Harness: message from sesr3l8q5w2n7/50414]"
     assert expected["header_answer"] == "[Harness: message from product/50414, answers your 50412]"
     assert expected["header_cli"] == "[Harness: message 50414 from the CLI]"
+    assert expected["header_merged"] == (
+        "[Harness: message from product/50414; "
+        "message from sesr3l8q5w2n7/50415, answers your 50412; "
+        "message 50416 from the CLI]"
+    )
     assert expected["help"].startswith("usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")

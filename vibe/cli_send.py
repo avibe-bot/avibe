@@ -67,7 +67,7 @@ def _refusal(code: str, name: str, number: str | int | None, error: str = "", bo
 
 
 def _uncertain() -> int:
-    return _error("Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.")
+    return _error("Not certain: no clear answer came from the service, so this may have been sent.")
 
 
 def _read_text(text_file: str | None) -> str | int:
