@@ -2,6 +2,7 @@
 from argparse import Namespace
 from dataclasses import replace
 from datetime import datetime
+from math import nextafter
 from time import monotonic
 import json
 
@@ -314,7 +315,8 @@ def test_owner_preview_budget_cannot_spend_a_letter_bucket_and_rejects_non_boole
     from vibe import mail_friends
 
     _two(homes)
-    now = monotonic()
+    # Adding 60 crosses a precision boundary and rounds up before subtraction.
+    now = nextafter(2**32 - 30, 0)
     monkeypatch.setattr(mail_friends, "monotonic", lambda: now)
     server = homes.relay
     server.override["lookup"] = 200, dict(**vars(server.keys["Two"]), same_owner=1)

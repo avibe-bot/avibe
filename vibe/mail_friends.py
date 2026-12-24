@@ -35,8 +35,8 @@ _dials = BoundedSemaphore(2)
 
 
 def _directory(engine, identity, action, target, credentials, fence):
-    now = monotonic()
     with _preview_lock:
+        now = monotonic()
         epoch, calls, entries = _previews.get(engine, (None, None, None))
         if epoch != identity:
             calls, entries = deque(), {}
@@ -50,7 +50,7 @@ def _directory(engine, identity, action, target, credentials, fence):
             return entries[target.label][1]
         if action == "find":
             if len(calls) >= 20:
-                raise MailError("limit", retry_after=ceil(calls[0] + 60 - now))
+                raise MailError("limit", retry_after=ceil(60 - (now - calls[0])))
             calls.append(now)
     if not _lookups.acquire(blocking=False):
         raise MailError("later")
