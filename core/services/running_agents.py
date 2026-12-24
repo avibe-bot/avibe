@@ -875,6 +875,7 @@ async def _settle_workbench_turn(
     *,
     backend: Optional[str] = None,
     base_session_id: Optional[str] = None,
+    pressed=None,
 ) -> Optional[dict[str, Any]]:
     """If a Workbench/chat turn still owns this End/Stop row, stop it through
     ``SessionTurnManager.cancel`` so the turn FSM settles: it interrupts the
@@ -895,7 +896,7 @@ async def _settle_workbench_turn(
     if not _workbench_turn_matches_row(controller, session_id, backend, base_session_id):
         return None
     try:
-        result = await manager.cancel(session_id, person_stop=True)
+        result = await manager.cancel(session_id, person_stop=True, **({"_pinned": pressed} if pressed else {}))
         if isinstance(result, dict) and result.get("ok"):
             return {
                 "ok": True,
@@ -1117,12 +1118,14 @@ async def _stop_active_agent(
     session_id: Optional[str],
     composite_key: Optional[str],
     base_session_id: Optional[str],
+    pressed=None,
 ) -> dict[str, Any]:
     settled = await _settle_workbench_turn(
         controller,
         session_id,
         backend=backend,
         base_session_id=base_session_id,
+        pressed=pressed,
     )
     if settled is not None:
         if settled.get("backend") is None and backend:
@@ -1145,7 +1148,7 @@ async def _stop_active_agent(
         try:
             await asyncio.to_thread(
                 quota_continuations.cancel_queued, manager._sqlite_engine(), session_id,
-                stopped_by=PERSON,
+                stopped_by=PERSON, matches=pressed.matches_wait if pressed else None,
             )
         except Exception:
             # The final check must rule out continuation before reporting success.
@@ -1418,10 +1421,10 @@ def _resolve_live_state(
     return None
 
 
-async def _continuation_cleared(manager: Any, session_id: str) -> bool:
+async def _continuation_cleared(manager: Any, session_id: str, pressed=None, require_stop=False) -> bool:
     """A wait can be accepted while the adapter is tearing down its runtime."""
     try:
-        return await manager.can_continue_after_stop(session_id) is False
+        return await manager.can_continue_after_stop(session_id, pressed, require_stop) is False
     except Exception:
         logger.warning("end: continuation could not be verified after Stop")
         return False
@@ -1501,11 +1504,18 @@ async def end_running_agent(
             end_session = _end_antigravity
 
         manager = getattr(controller, "session_turns", None)
+        pressed = None
+        target = getattr(manager, "graph_stop_target", None)
+        try:
+            pressed = target(session_id) if session_id and target and not owner_unknown else None
+            owner_unknown |= bool(pressed and pressed.episodes is None)
+        except Exception:
+            owner_unknown = True
         if not owner_unknown:
             try:
                 stop_result = await _stop_active_agent(
                     controller, backend=backend, session_id=session_id, composite_key=composite_key,
-                    base_session_id=base,
+                    base_session_id=base, pressed=pressed,
                 )
             except _OwnerReadFailed:
                 owner_unknown = True
@@ -1515,12 +1525,35 @@ async def end_running_agent(
             stop_result = await _stop_runtime_agent(
                 controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base,
             )
+            if not pressed:
+                return {"ok": False, "error": "stop_failed", "backend": backend}
+            stop_result["detail"] = {"reason": "quota_wait_not_canceled"}
+        # Check again after stopping an intervening claim, without yielding before teardown.
+        successor = False
+        if pressed:
+            try:
+                current = target(session_id, pressed)
+                if current and current is not pressed:
+                    if not (await manager.cancel(session_id, person_stop=True, _pinned=current))["ok"]:
+                        return {"ok": False, "error": "stop_failed", "backend": backend}
+                    stop_result = {"ok": True, "action": "stopped", "backend": backend, "turn_settled": True}
+                    current = target(session_id, current)
+                successor = current is None
+            except Exception:
+                return {"ok": False, "error": "stop_failed", "backend": backend}
         stop_ok = bool(stop_result.get("ok"))
         # The canonical stop interrupts the turn (and releases its runtime gate via
         # the turn's own context — verified in Incus) but does NOT free the rest of
         # the runtime. Finish the teardown so the row clears instead of forcing a
         # second Disconnect.
-        if end_session is not None:
+        # Antigravity can admit a Task on a later key while closing an earlier one.
+        sessions = getattr(_get_agent(controller, backend), "_sessions", {}) if backend == "antigravity" else {}
+        multiple = sum(s.base_session_id == base for _, s in _safe_items(sessions)) > 1
+        if multiple and not stop_ok and not successor:
+            return {"ok": False, "error": "stop_failed", "backend": backend}
+        if successor or multiple:
+            stop_result = {"ok": True, "action": "ended", "backend": backend}
+        elif end_session is not None:
             # A stale active row must still be clearable when its runtime died.
             # Freeing that runtime does not retire a durable continuation.
             teardown = await end_session(controller, base_session_id)
@@ -1553,7 +1586,7 @@ async def end_running_agent(
         # Neither a successful interrupt nor a freed process proves that a
         # Session's queued work is gone. Check after the last teardown await.
         if session_id and manager is not None:
-            cleared = await _continuation_cleared(manager, session_id)
+            cleared = await _continuation_cleared(manager, session_id, pressed, require_stop=multiple)
             if clicked_session_id and clicked_session_id != session_id:
                 # A stale row never grants permission to cancel its old wait.
                 clicked_cleared = await _continuation_cleared(manager, clicked_session_id)

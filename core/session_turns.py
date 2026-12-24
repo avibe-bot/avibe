@@ -578,8 +578,11 @@ class _EarlyStop:
     wait_cut: str | None = None
     unknown_reason: str | None = None
     task: asyncio.Task[None] | None = None
+    episodes: frozenset[str] | None = None
 
     def matches_wait(self, row: dict[str, Any]) -> bool:
+        if self.episodes is not None:
+            return quota.cuts(row)[0]["episode_turn_id"] in self.episodes
         cut = quota.latest_cut_turn_id(row)
         return cut == self.turn_id or (row["id"] == self.wait_id and cut == self.wait_cut)
 
@@ -14977,17 +14980,44 @@ class SessionTurnManager:
 
         return await self._run_off_loop(check)
 
-    async def can_continue_after_stop(self, session_id: str) -> bool:
+    def graph_stop_target(self, session_id: str, pressed: _EarlyStop | None = None) -> _EarlyStop | None:
+        """Capture before yielding. On recheck, None means a different request owns the runtime."""
+        with self._sqlite_engine().connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            turn = delivery_store.active_turn(conn, session_id) or {}
+            if pressed and (not turn or pressed.matches(turn)):
+                return pressed
+            tid, attempt = turn.get("id", ""), turn.get("start_attempt_id")
+            initial = turn.get("initial_delivery_id", "")
+            episode = (quota.cuts(delivery_store.get_delivery(conn, initial))[0]["episode_turn_id"]
+                       if initial.startswith("~quota_") else None)
+            if pressed:
+                return _EarlyStop(tid, attempt, None, episodes=pressed.episodes) if episode in pressed.episodes else None
+            try:
+                wait = quota.pending(conn, session_id)
+            except Exception:
+                return _EarlyStop(tid, attempt, None)  # Can guard teardown, but cannot verify Stop.
+            episodes = {episode or tid, quota.cuts(wait)[0]["episode_turn_id"] if wait else tid}
+            return _EarlyStop(tid, attempt, wait and wait["id"], quota.latest_cut_turn_id(wait) if wait else None,
+                              episodes=frozenset(episodes))
+
+    async def can_continue_after_stop(self, session_id: str, pressed: _EarlyStop | None = None, require_stop=False) -> bool:
         """Include accepted Stops that SQLite cannot yet see. Let the caller handle read failures."""
         from core.restart_resume import stop_requested
 
         def check() -> bool:
             with self._sqlite_engine().connect() as conn:
                 wait = quota.pending(conn, session_id)
-                if wait and wait["state"] == "queued" and not self._stop_fences_wait(wait):
+                if (wait and wait["state"] == "queued" and not self._stop_fences_wait(wait)
+                        and (not pressed or pressed.matches_wait(wait))):
                     return True
                 turn = delivery_store.active_turn(conn, session_id)
-                if not turn or not turn["initial_delivery_id"].startswith("~quota_") or stop_requested(conn, turn):
+                if not turn or stop_requested(conn, turn):
+                    return False
+                if not turn["initial_delivery_id"].startswith("~quota_"):
+                    if not (require_stop and pressed and pressed.matches(turn)):
+                        return False
+                elif pressed and not pressed.matches_wait(delivery_store.get_delivery(conn, turn["initial_delivery_id"])):
                     return False
                 note = self._early_stops.get(turn["id"])
                 return not (note and note.matches(turn))
@@ -15054,10 +15084,10 @@ class SessionTurnManager:
                 if not active:
                     self._forget_early_stop(note.turn_id)
 
-    async def _early_person_stop(self, session_id: str) -> _EarlyStop | Literal["stale_released"] | None:
+    async def _early_person_stop(self, session_id: str, pressed: _EarlyStop | None = None) -> _EarlyStop | Literal["stale_released"] | None:
         with self._sqlite_engine().connect() as conn:
             original = delivery_store.active_turn(conn, session_id)
-        if not original:
+        if not original or (pressed and not pressed.matches(original)):
             return None
         tid = original["id"]
         # Serialize only the probe and signal, never the wait for persistence.
@@ -15093,7 +15123,7 @@ class SessionTurnManager:
                 # Only a cut of the original Turn belongs to this press. A
                 # successor may already have created a different wait.
                 return _EarlyStop(tid, original["start_attempt_id"], None) if wait_id else "stale_released"
-            target = _EarlyStop(tid, original["start_attempt_id"], wait_id, cut)
+            target = pressed or _EarlyStop(tid, original["start_attempt_id"], wait_id, cut)
             turn, context, _ = self._interrupt_target(session_id, tid)
             if context is None or (turn and (turn.finishing or backend_dispatch_attempted(context) is not True)):
                 return None
@@ -15163,12 +15193,13 @@ class SessionTurnManager:
         A Run whose input may have reached the live Turn stops that whole Turn,
         exactly like Session Stop; a Run still outside it is canceled alone.
         """
-        if (_pinned is None and person_stop and agent_run_id is None and reset_turn_id is None
+        if ((_pinned is None or (_pinned.episodes is not None and not _pinned.task))
+                and person_stop and agent_run_id is None and reset_turn_id is None
                 and not self._shutting_down and self._durable_schema_available()):
-            target = await self._early_person_stop(session_id)
+            target = await self._early_person_stop(session_id, **({"pressed": _pinned} if _pinned else {}))
             if target == "stale_released":
                 return {"ok": True, "session_id": session_id, "status": target}
-            _pinned = target
+            _pinned = _pinned or target
             note = self._early_stops.get(target.turn_id) if target else None
             if note and note.task and not note.task.done():
                 return {"ok": True, "session_id": session_id, "status": "cancel_requested", "interrupt_accepted": True}
