@@ -6740,11 +6740,12 @@ class SessionTurnManager:
         return runtime_turn, stop_context, unavailable_reason
 
     async def _signal_interrupt(
-        self, session_id: str, runtime_turn: Turn | None, stop_context: MessageContext,
+        self, session_id: str, runtime_turn: Turn | None, stop_context: MessageContext, *, caller_answers: bool = True,
     ) -> tuple[bool, bool]:
         if stop_context.platform_specific is None:
             stop_context.platform_specific = {}
         stop_context.platform_specific["suppress_stop_no_active_notice"] = True
+        stop_context.platform_specific["report_interrupt_failure"] = not caller_answers
         stop_context.platform_specific.pop("stop_failure_reason", None)
         if runtime_turn is not None:
             self._close_turn_computer_use_admission(runtime_turn)
@@ -6755,6 +6756,8 @@ class SessionTurnManager:
         except Exception:
             logger.exception("durable P0 interrupt failed for Session=%s", session_id)
             stopped, stop_error = False, True
+        finally:
+            stop_context.platform_specific.pop("report_interrupt_failure", None)
         if not stopped and runtime_turn is not None:
             runtime_turn.cancel_settled_by = None
         return stopped, stop_error
@@ -6799,7 +6802,9 @@ class SessionTurnManager:
         elif unknown:
             stopped, stop_error = False, True
         else:
-            stopped, stop_error = await self._signal_interrupt(session_id, runtime_turn, stop_context)
+            stopped, stop_error = await self._signal_interrupt(
+                session_id, runtime_turn, stop_context, caller_answers=person_stop or conversation_reset,
+            )
         if stopped and logical_turn_id:
             self._unknown_interrupts.discard(logical_turn_id)
         if stopped and conversation_reset and logical_turn_id and not early:

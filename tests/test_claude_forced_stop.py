@@ -1,0 +1,203 @@
+"""A graph Stop that has to reap Claude is still a person's Stop, not a crash."""
+
+import asyncio
+import signal
+import sys
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from core.backend_failure_retry import notice_retryable
+from core.controller import Controller
+from core.handlers.session_handler import SessionHandler
+from core.message_context import resolve_turn_sink_key
+from core.services.agent_steering import SteerOutcome, result as steer_result
+from core.session_turns import DeliveryRequest
+from modules.agents.base import AgentRequest
+from storage import message_deliveries as store, messages_service
+from storage.models import agent_runs, messages
+from tests.test_claude_receiver_result_settle import _build_agent
+from tests.test_harness_failure_visibility import _workbench_session
+from tests.test_quota_episode import _manager, episode  # noqa: F401
+from tests.test_session_delivery_fsm import _context
+from tests.test_turn_input_handoff import _run
+from tests.test_workbench_stop_wait import SID, _active, _press, _row
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX subprocess exit codes')
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'term', 'caught', 'kill', 'chat', 'late', 'missed', 'survived', 'cancel', 'crash', 'refresh',
+])
+async def test_claude_exit_settles_only_the_forced_stop_as_stopped(episode, monkeypatch, tmp_path, case):
+    engine, pushes = episode
+    _workbench_session(SID, project='proj_stop')
+    gate = _manager(engine)
+    controller = gate.controller
+    controller.command_handler = SimpleNamespace(handle_stop=AsyncMock())
+    context = _context()
+    await _active(gate, 'claude', context=context)
+    tid = context.platform_specific['turn_token']
+    # The durable writer takes its settlement from the live dispatcher's Turn sink.
+    controller.get_turn_sink = gate.get_turn_sink
+    controller.mark_turn_complete = Controller.mark_turn_complete.__get__(controller)
+    dispatcher = controller.emit_agent_message.__self__
+    del dispatcher._signal_turn_complete
+    gate.register_turn_sink(resolve_turn_sink_key(controller, context), on_chunk=None,
+                            done_event=asyncio.Event(), turn_token=tid, context=context)
+    base = f'avibe_proj_stop:{SID}'
+    row = _row(gate, 'claude', base, monkeypatch)
+    key = row['composite_key']
+    gate._run.reset_mock()
+    if case == 'caught':
+        gate._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+        report = await gate.deliver(DeliveryRequest(SID, 'p1', 'report', author='harness', source='harness',
+                                                    message_type='harness'), context=_context())
+        assert report.state == 'accepted'
+        _run(engine, 'joined', report.delivery_id)
+
+    agent = _build_agent([])
+    del agent._handle_receiver_eof  # Use the real EOF path as well as the receiver exception path.
+    agent.controller.emit_agent_message = controller.emit_agent_message
+    agent.record_model_hub_native_failure = AsyncMock()
+    handler = object.__new__(SessionHandler)
+    handler.controller = controller
+    handler.config = controller.config
+    handler.claude_sessions = controller.claude_sessions = agent.claude_sessions
+    handler.claude_intentional_teardowns = {}
+    handler.active_sessions = controller.claude_active_sessions
+    handler.mark_session_idle = handler.active_sessions.discard
+    handler.claude_error_diagnostic = lambda *a, **kw: 'process ended'
+    send = AsyncMock()
+    handler._get_im_client = lambda ctx: SimpleNamespace(send_message=send)
+    handler._get_formatter = lambda ctx: SimpleNamespace(format_error=str)
+
+    async def cleanup(key, *, expected_client, **kwargs):
+        assert handler.claude_sessions.pop(key) is expected_client
+        handler._mark_claude_teardown_intentional(key, expected_client)
+
+    handler.cleanup_session = cleanup
+    controller.session_handler = agent.session_handler = handler
+    request = AgentRequest(context=context, message='work', user_message='work', working_path=str(tmp_path),
+                           base_session_id=base, composite_session_id=key, session_key=SID)
+    agent._pending_requests[key] = [request]
+    entered, release = asyncio.Event(), asyncio.Event()
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, '-I', '-S', '-c',
+        'import signal, sys, time\n'
+        'if sys.argv[1] == "kill": signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+        'elif sys.argv[1] != "term": signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n'
+        'print("ready", flush=True)\ntime.sleep(20)', case,
+        cwd=tmp_path, env={'HOME': str(tmp_path)}, stdout=asyncio.subprocess.PIPE,
+    )
+
+    async def interrupt():
+        entered.set()
+        if case == 'chat':
+            await child.wait()
+        raise TimeoutError('no interrupt receipt')
+
+    async def receive():
+        code = await child.wait()
+        if case == 'late':
+            await release.wait()
+        if case != 'term':
+            raise RuntimeError(f'Command failed with exit code {code}')
+        for message in ():  # Clean EOF with no result.
+            yield message
+
+    async def stop(ctx):
+        stop_request = replace(request, context=ctx)
+        ok = await agent.handle_stop(stop_request)
+        ctx.platform_specific['stop_failure_reason'] = stop_request.stop_failure_reason
+        return ok
+
+    client = SimpleNamespace(_transport=SimpleNamespace(_process=child), interrupt=AsyncMock(side_effect=interrupt),
+                             receive_messages=receive, disconnect=AsyncMock(), _vibe_agent_session_id=SID)
+    agent.claude_sessions[key] = client
+    controller.command_handler.handle_stop.side_effect = stop
+    receiver = agent.receiver_tasks[key] = asyncio.create_task(
+        agent._receive_messages(client, base, str(tmp_path), context, composite_key=key))
+    tasks = [receiver]
+    try:
+        assert await asyncio.wait_for(child.stdout.readline(), 5) == b'ready\n'
+        if case in ('crash', 'refresh'):
+            if case == 'refresh':
+                handler._mark_claude_teardown_intentional(key, client)
+            child.terminate()
+        else:
+            if case == 'chat':
+                tasks.append(asyncio.create_task(gate.cancel(SID, person_stop=True)))
+                await asyncio.wait_for(entered.wait(), 2)
+            if case in ('missed', 'survived', 'cancel'):
+                def signal_stub(pid, sig, logger):
+                    assert pid == child.pid
+                    if case == 'cancel':
+                        asyncio.current_task().cancel()  # Cancel the reaper at its first await after TERM.
+                    return case != 'missed'
+
+                monkeypatch.setattr('modules.agents.claude_process_reaper._signal_pid', signal_stub)
+                if case == 'cancel':
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(_press(gate, row), 7)
+                else:
+                    result = await asyncio.wait_for(_press(gate, row), 7)
+                    assert not result['ok']
+                assert child.returncode is None
+                assert not getattr(client, '_vibe_intentional_teardown', False)
+                assert key not in handler.claude_intentional_teardowns
+                child.terminate()
+            else:
+                result = await asyncio.wait_for(_press(gate, row), 7)
+                if case == 'late':
+                    assert result['process_killed'] and not result['ok']
+                    release.set()
+                else:
+                    assert result['ok'] and result['process_killed'], result
+        await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        assert child.returncode == {'term': -signal.SIGTERM, 'kill': -signal.SIGKILL}.get(case, 143)
+        with engine.connect() as conn:
+            turn = store.get_turn(conn, tid)
+            notices = [messages_service.get_message(conn, mid) for mid in conn.scalars(select(messages.c.id).where(
+                messages.c.session_id == SID, messages.c.type == 'notify'))]
+            if case in ('crash', 'missed', 'survived', 'cancel'):
+                assert turn['terminal_outcome'] == 'failed'
+                failures = [notice for notice in notices if notice['metadata'].get('event') == 'backend_failure']
+                assert len(failures) == 1
+                assert [p['message_id'] for p in pushes if p['message_id'] == failures[0]['id']] == [failures[0]['id']]
+                send.assert_awaited_once()
+                agent.record_model_hub_native_failure.assert_awaited_once()
+                assert not notice_retryable(failures[0])
+                return
+            assert (turn['terminal_outcome'], turn['settled_by']) == (
+                'canceled', 'backend_refresh' if case == 'refresh' else 'stopped')
+            assert not notices and not pushes, ([notice['text'] for notice in notices], len(pushes))
+            send.assert_not_awaited()
+            agent.record_model_hub_native_failure.assert_not_awaited()
+            if case == 'caught':
+                carry = conn.scalar(select(agent_runs.c.delivery_id).where(agent_runs.c.id == 'joined'))
+                assert carry == report.delivery_id + '~carry'
+                assert store.get_delivery(conn, carry)['turn_id'] != tid
+        if case != 'caught':
+            await gate.deliver(DeliveryRequest(SID, 'p3', 'next'), context=_context())
+        assert [c.args[2] for c in gate._run.await_args_list] == ['report' if case == 'caught' else 'next']
+    finally:
+        release.set()
+        if child.returncode is None:
+            child.kill()
+        await child.wait()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize('code', [None, 143])
+def test_caught_term_requires_the_marked_client_even_with_key_fallback(code):
+    handler = object.__new__(SessionHandler)
+    handler.claude_intentional_teardowns = {}
+    client = SimpleNamespace()
+    handler._mark_claude_teardown_intentional('key', client)
+    error = RuntimeError('Cannot write to terminated process (exit code: 143)')
+    assert handler._is_intentional_teardown_signal('key', error, code, client)
+    assert not handler._is_intentional_teardown_signal('key', error, code, SimpleNamespace())

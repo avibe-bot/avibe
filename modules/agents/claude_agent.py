@@ -852,6 +852,7 @@ class ClaudeAgent(BaseAgent):
                         request,
                         diagnostic,
                         contained=contained is True,
+                        client=client,
                     )
             finally:
                 # Stop owns a prewrite rejection's terminal settlement. Keep the
@@ -925,6 +926,7 @@ class ClaudeAgent(BaseAgent):
         diagnostic: Optional[str],
         *,
         contained: bool,
+        client: Any,
     ) -> None:
         """Settle a turn whose backend produced no terminal result.
 
@@ -962,11 +964,13 @@ class ClaudeAgent(BaseAgent):
         machine-readable cause; the footer only has to stop claiming success.
         """
 
+        # A forced Stop must carry joined inputs just like an accepted interrupt.
+        stopped = contained and getattr(client, "_vibe_intentional_teardown", None) == "stopped"
         await emit_output(
             self.controller,
             context,
             TurnEnd(
-                outcome=TurnOutcome.TEARDOWN if contained else TurnOutcome.FAILED,
+                outcome=TurnOutcome.STOPPED if stopped else TurnOutcome.TEARDOWN if contained else TurnOutcome.FAILED,
                 silent=True,
                 terminal_error=None if contained else diagnostic,
                 output=terminal_output_for(request),
@@ -1981,8 +1985,12 @@ class ClaudeAgent(BaseAgent):
             return False
 
         client = self.claude_sessions[composite_key]
+        payload = getattr(request.context, "platform_specific", None) or {}
+        caller_answers = payload.get("suppress_stop_no_active_notice") and not payload.get("report_interrupt_failure")
         if not hasattr(client, "interrupt"):
             request.stop_failure_reason = "unsupported"
+            if caller_answers:
+                return False
             await emit_output(
                 self.controller, request.context, Notice("⚠️ This Claude session cannot be interrupted; consider /new.")
             )
@@ -2019,6 +2027,8 @@ class ClaudeAgent(BaseAgent):
         except Exception as err:
             request.stop_failure_reason = "interrupt_failed"
             logger.error(f"Failed to interrupt Claude session {composite_key}: {err}")
+            if caller_answers:
+                return False
             await emit_output(
                 self.controller, request.context, Notice("⚠️ Failed to interrupt Claude session. Please try /new.")
             )
@@ -3449,6 +3459,7 @@ class ClaudeAgent(BaseAgent):
                 pending_request,
                 diagnostic,
                 contained=contained,
+                client=client,
             )
         finally:
             self._release_service_runtime_turn(context)
@@ -3705,6 +3716,7 @@ class ClaudeAgent(BaseAgent):
                     pending_request,
                     diagnostic,
                     contained=contained is True,
+                    client=errored_client,
                 )
         finally:
             if not retain_runtime_turn:
