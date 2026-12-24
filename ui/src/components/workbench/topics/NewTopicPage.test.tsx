@@ -237,10 +237,10 @@ function makeAgent(
   } as VibeAgentBrief;
 }
 
-function makeSession(id: string, projectId: string): WorkbenchSession {
+function makeSession(id: string, projectId: string | null): WorkbenchSession {
   return {
     id,
-    scope_id: `avibe::project::${projectId}`,
+    scope_id: projectId ? `avibe::project::${projectId}` : null,
     project_id: projectId,
     title: null,
     agent_id: 'agent_vibey',
@@ -307,7 +307,7 @@ describe('NewTopicPage', () => {
       }),
     ];
     mocks.defaultAgentName = 'vibey';
-    mocks.createSessionForProject.mockImplementation(async (projectId: string) =>
+    mocks.createSessionForProject.mockImplementation(async (projectId: string | null) =>
       makeSession('ses_created_1', projectId),
     );
     mocks.apiFetch.mockResolvedValue({
@@ -356,7 +356,9 @@ describe('NewTopicPage', () => {
 
     expect(mocks.createSessionForProject).not.toHaveBeenCalled();
     expect(screen.getByTestId('mock-route-picker').getAttribute('data-agent-locked')).toBe('true');
-    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio');
+    // Nothing about a Project: neither one chosen for him nor a way to choose.
+    expect(document.querySelector('[data-new-topic-page]')!.textContent).not.toContain('Studio');
+    expect(document.querySelector('[data-new-topic-project]')).toBeNull();
 
     fireEvent.click(document.querySelector('[data-new-topic-agent-chip]')!);
     expect(document.querySelector('[data-new-topic-agent-option="vibey"]')).toBeTruthy();
@@ -364,16 +366,37 @@ describe('NewTopicPage', () => {
     expect(document.querySelector('[data-new-topic-agent-option="bot_helper"]')).toBeNull();
   });
 
-  it('honors ?project= pre-selection, creates chat ONLY on send under final Project, and clears draft', async () => {
+  it('asks for no Project: the topic is created in none, without pinning the default Agent', async () => {
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Just a thought' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
+    expect(mocks.createSessionForProject.mock.calls).toEqual([[null, {}]]);
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('works without any Project', async () => {
+    mocks.projects = [];
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'First words ever' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
+    expect(mocks.createSessionForProject).toHaveBeenCalledWith(null, {});
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('puts the topic into the Project whose plus opened the page', async () => {
     renderNewTopic(['/projects', '/topics/new?project=proj_older']);
-
     await waitFor(() =>
-      expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Older Studio'),
+      expect(document.querySelector('[data-new-topic-project]')?.textContent).toContain('Older Studio'),
     );
-
-    fireEvent.click(document.querySelector('[data-new-topic-project-chip]')!);
-    fireEvent.click(document.querySelector('[data-new-topic-project-option="proj_recent"]')!);
-    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio');
     expect(mocks.createSessionForProject).not.toHaveBeenCalled();
 
     fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Kick off review' } });
@@ -381,10 +404,21 @@ describe('NewTopicPage', () => {
 
     await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
     expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
-    expect(mocks.createSessionForProject).toHaveBeenCalledWith('proj_recent', expect.any(Object));
-    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId('chat-route').getAttribute('data-session-id')).toBe('ses_created_1');
-    expect(readNewTopicDraft()).toBe('');
+    expect(mocks.createSessionForProject).toHaveBeenCalledWith('proj_older', expect.any(Object));
+  });
+
+  it('takes the mark off: the topic then stands in no Project, and the words stay', async () => {
+    renderNewTopic(['/projects', '/topics/new?project=proj_older']);
+    await waitFor(() => expect(document.querySelector('[data-new-topic-project]')).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Not for the project' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Keep it out of Older Studio' }));
+    expect(document.querySelector('[data-new-topic-project]')).toBeNull();
+    expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Not for the project');
+
+    fireEvent.click(screen.getByTestId('send-btn'));
+    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
+    expect(mocks.createSessionForProject.mock.calls).toEqual([[null, {}]]);
   });
 
   it('finishes an already-begun send after leaving the page (clearing draft on success, keeping words on failure)', async () => {
@@ -593,37 +627,37 @@ describe('NewTopicPage', () => {
     }
   });
 
-  it('pins the initial Project against activity elsewhere and holds Send if the pinned Project disappears', async () => {
-    const view = renderNewTopic();
+  it('keeps the marked Project against activity elsewhere; one that is gone leaves the topic in none, never in another', async () => {
+    const entries = ['/projects', '/topics/new?project=proj_recent'];
+    const tree = () => (
+      <MemoryRouter initialEntries={entries} initialIndex={1}>
+        <Routes>
+          <Route path="/topics/new" element={<NewTopicPage />} />
+          <Route path="/chat/:id" element={<div data-testid="chat-gone" />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    const view = render(tree());
     await waitFor(() =>
-      expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio'),
+      expect(document.querySelector('[data-new-topic-project]')?.textContent).toContain('Recent Studio'),
     );
 
-    // Activity in Older Studio makes it the most recent Project -> pinned chip stays on Recent Studio.
     mocks.projects = [
       makeProject('proj_older', 'Older Studio', '2026-12-23T20:00:00Z'),
       makeProject('proj_recent', 'Recent Studio', '2026-12-23T12:00:00Z'),
     ];
-    view.rerender(
-      <MemoryRouter initialEntries={['/projects', '/topics/new']} initialIndex={1}>
-        <Routes>
-          <Route path="/topics/new" element={<NewTopicPage />} />
-        </Routes>
-      </MemoryRouter>,
-    );
-    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio');
+    view.rerender(tree());
+    expect(document.querySelector('[data-new-topic-project]')?.textContent).toContain('Recent Studio');
 
-    // Pinned Project disappears (archived) -> chip prompts "Choose project" and Send is held.
     mocks.projects = [makeProject('proj_older', 'Older Studio', '2026-12-23T20:00:00Z')];
-    view.rerender(
-      <MemoryRouter initialEntries={['/projects', '/topics/new']} initialIndex={1}>
-        <Routes>
-          <Route path="/topics/new" element={<NewTopicPage />} />
-        </Routes>
-      </MemoryRouter>,
-    );
-    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Choose project');
-    expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(true);
+    view.rerender(tree());
+    await waitFor(() => expect(document.querySelector('[data-new-topic-project]')).toBeNull());
+    expect(document.querySelector('[data-new-topic-page]')!.textContent).not.toContain('Older Studio');
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Where does it go' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+    await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1));
+    expect(mocks.createSessionForProject.mock.calls[0][0]).toBeNull();
   });
 
   it('keeps chip and create payload aligned when a Project default is a Bot Agent or global default is unset', async () => {
@@ -639,7 +673,7 @@ describe('NewTopicPage', () => {
       }),
     ];
 
-    renderNewTopic();
+    renderNewTopic(['/projects', '/topics/new?project=proj_bot_def']);
     await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
     expect(document.querySelector('[data-new-topic-agent-chip]')?.textContent).toContain('vibey');
 

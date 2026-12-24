@@ -10465,7 +10465,7 @@
     "new": {
       "title": "新话题",
       "whoLabel": "选择回答的 Agent",
-      "projectLabel": "选择项目"
+      "removeProject": "不放进「{{name}}」"
     }
   },
   "letters": {

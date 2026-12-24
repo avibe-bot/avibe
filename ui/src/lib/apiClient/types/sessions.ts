@@ -95,7 +95,8 @@ export type WorkbenchSessionReadResult = {
 
 
 export type WorkbenchSessionCreate = {
-  project_id: string;
+  /** `null`: a chat in no Project, which works in the instance's default folder. */
+  project_id: string | null;
   // Optional: when omitted the server resolves the current default Agent.
   agent_backend?: string;
   agent_id?: string;

@@ -10465,7 +10465,7 @@
     "new": {
       "title": "New topic",
       "whoLabel": "Choose agent",
-      "projectLabel": "Choose project"
+      "removeProject": "Keep it out of {{name}}"
     }
   },
   "letters": {
