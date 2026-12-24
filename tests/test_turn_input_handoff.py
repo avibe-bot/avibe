@@ -22,7 +22,7 @@ STOP_LINE = (
     "The user stopped the previous Turn. The messages below arrived during it. "
     "Do not resume the stopped work unless one of them asks for it."
 )
-FAILED_LINE = "The previous Turn failed before handling the messages below."
+FAILED_LINE = "An earlier Turn failed before handling the messages below."
 
 
 def _merge(manager, text, *, harness=True):
@@ -448,7 +448,7 @@ def test_a_failure_that_will_repeat_carries_the_reports_and_not_its_request(mana
         assert "automatic_retry_delivery_id" not in _end(conn, turn_id, kind=kind)
         assert _texts(conn) == ["collateral report"]
         assert store.turn_carry_line(store.list_queued(conn, "ses_fsm")) == (
-            "The previous Turn failed before answering the user's last message and before handling "
+            "An earlier Turn failed before answering the user's last message and before handling "
             "the messages below."
         )
         successor = _start_next(conn)

@@ -889,10 +889,10 @@ def _delivery_payload_from_snapshot(
 
 
 def delivery_payload(row: dict[str, Any]) -> dict[str, Any]:
-    return _delivery_payload_from_snapshot(
-        row,
-        _json_object(row.get("snapshot_json")),
-    )
+    snapshot = _json_object(row.get("snapshot_json"))
+    if continues_context(row):
+        snapshot = _continuation_snapshot(snapshot)
+    return _delivery_payload_from_snapshot(row, snapshot)
 
 
 def execution_delivery_payload(conn: Connection, delivery: dict[str, Any]) -> dict[str, Any]:
@@ -1519,6 +1519,8 @@ def claim_start_batch(
                 "turn_id": turn_id,
                 "position": position,
                 "outcome": "claimed",
+                **({"continue_context": True} if delivery.get("continue_context") else {}),
+                **({"continued_person_input": True} if delivery.get("continued_person_input") else {}),
             },
         )
         if row is None:
@@ -1999,6 +2001,8 @@ def _insert_message(
 
 def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]:
     snapshots = [_verified_snapshot(delivery) for delivery in deliveries]
+    if continues_context(deliveries[0]):
+        return _continuation_snapshot(snapshots[0])
     expected_identity = message_merge_identity(snapshots[0])
     if any(message_merge_identity(snapshot) != expected_identity for snapshot in snapshots[1:]):
         raise RuntimeError("Delivery batch contains incompatible Message identities")
@@ -2677,8 +2681,10 @@ TURN_CARRY_LINES = {
         "The user stopped the previous Turn. The messages below arrived during it. "
         "Do not resume the stopped work unless one of them asks for it."
     ),
-    "failed": "The previous Turn failed before handling the messages below.",
-    "failed_user": "The previous Turn failed before answering the user's last message and before handling the messages below.",
+    "failed": "An earlier Turn failed before handling the messages below.",
+    "failed_user": "An earlier Turn failed before answering the user's last message and before handling the messages below.",
+    "worked": "An earlier Turn ended with a failure. The messages below had reached it and may already have been handled.",
+    "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
 }
 _STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled"})
 #: ``Connection.info`` key: notices a late acceptance owes, by Turn, for the Turn owner.
@@ -3266,6 +3272,103 @@ def _vibey_empty_reply_consumed_input(
     )
 
 
+def continues_context(row: Mapping[str, Any]) -> bool:
+    if row.get('state') not in ('claimed', 'accepted') or not str(row.get('id')).endswith('~carry'):
+        return False
+    return any(
+        event.get('turn_id') == row['turn_id'] and event.get('continue_context')
+        for event in _history(row.get('delivery_history_json'))['events']
+    )
+
+
+def _continuation_snapshot(snapshot):
+    # Keep the claimed envelopes intact for rollback, cancellation and a later failure.
+    meta = _json_object(snapshot['metadata_json'])
+    kept = {k: meta[k] for k in ('resource_user_context', 'delegated_memory_owner') if k in meta}
+    kept['scheduled_provenance'] = {'platform_specific': {}}
+    return message_snapshot(session_id=snapshot['session_id'], scope_id=snapshot.get('scope_id'), platform='avibe',
+                            source='harness', author='harness', author_name='failure_continuation', message_type='harness',
+                            text=TURN_CARRY_LINES['continue'], metadata=kept)
+
+
+def continuation_batch(conn: Connection, head: dict[str, Any]) -> list[dict[str, Any]]:
+    """Only the actual FIFO head may collect the same failed Turn's still waiting letters."""
+    origin = turn_carry(head) or {}
+    if not origin.get('context_input') or head['state'] != 'queued':
+        return []
+    sid = head['session_id']
+    prefix = claimable_fifo_prefix(conn, sid)
+    if not prefix or prefix[0]['id'] != head['id']:
+        return []
+    group = []
+    authority = _delegated_authority_merge_identity(prefix[0]['metadata'])
+    # A rewind or compaction after the input may have replaced it. Don't read
+    # the checkpoint body or assume the summary kept this particular request.
+    floor = 0
+    for kind in ('context_return', 'context_compaction'):
+        floor = max(floor, conn.scalar(select(agent_events.c.context_seq).where(
+            agent_events.c.session_id == sid, agent_events.c.event_type == kind, agent_events.c.context_seq.is_not(None),
+        ).order_by(agent_events.c.context_seq.desc()).limit(1)) or 0)
+    for payload in prefix:
+        if not payload['id'].endswith('~carry') or payload['requires_explicit_retry']:
+            continue
+        row = get_delivery(conn, payload['id'])
+        carry = turn_carry(row) or {}
+        if carry.get('source_turn_id') != origin['source_turn_id'] or not carry.get('context_input'):
+            continue
+        if (payload['scope_id'] != prefix[0]['scope_id']
+                or _delegated_authority_merge_identity(payload['metadata']) != authority):
+            continue
+        if not _carriable_run_ids(conn, row):
+            return []
+        mid, seq = carry['context_input']
+        if seq <= floor or not conn.scalar(select(messages.c.id).where(
+            messages.c.id == mid, messages.c.session_id == sid, messages.c.context_seq == seq,
+        )):
+            return []
+        group.append(dict(row, continue_context=True))
+    if not group or group[0]['id'] != head['id']:
+        return []
+    from storage.session_delegations import turn_took_person_input
+
+    source = origin['source_turn_id']
+    if turn_took_person_input(conn, source) or turn_has_unresolved_steer(conn, source):
+        group[0]['continued_person_input'] = True
+    return group
+
+
+def _carry_context(conn, turn, row, prior, snapshot, metadata):
+    if continues_context(row):
+        return prior.get('context_input')
+    spec = _json_object(metadata.get('scheduled_provenance')).get('platform_specific') or {}
+    if (turn['backend'] != 'vibey' or snapshot.get('platform') != 'avibe' or not row.get('message_id')
+            or not isinstance(spec, dict) or spec.get('im_origin') or spec.get('source_kind') == 'harness_failure_report'
+            or metadata.get('im_origin') or metadata.get('delegated_memory_owner')
+            or spec.get('task_trigger_kind') not in ('agent_run', 'scheduled', 'watch')
+            or row['id'].startswith(TOPIC_INPUT) or admitted_authority(snapshot) is not None):
+        return None
+    mid = row['message_id']
+    c = messages.c
+    proof = [c.id == mid, c.session_id == turn['session_id']]
+    if '"carry_member":' in row['delivery_history_json']:
+        proof.append(func.json_type(c.metadata_json, '$.carry_render') == 'object')
+    seq = conn.scalar(select(c.context_seq).where(*proof))
+    return [mid, seq] if seq else None
+
+
+def _last_carry_work(conn, tid):
+    # One bounded read of the failed Turn, not one scan per steer. A materialized
+    # input after the last reply or tool action has no evidence of handling.
+    activity = select(session_turn_replies.c.updated_at).where(session_turn_replies.c.turn_id == tid).union_all(
+        select(agent_events.c.created_at).where(
+            agent_events.c.turn_id == tid, agent_events.c.event_type.in_(('tool_call', 'tool_result')),
+        ), select(messages.c.created_at).where(
+            literal_column(MESSAGE_TURN_ID_SQL) == tid, messages.c.context_seq.is_not(None), messages.c.author == 'agent',
+        ),
+    )
+    return max(map(_utc_instant, conn.scalars(activity)), default=None)
+
+
 def carry_accepted_inputs(
     conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
@@ -3327,6 +3430,11 @@ def carry_accepted_inputs(
             user_started = conn.execute(select(messages.c.author).where(messages.c.id == initial["message_id"])).scalar() == "user"
             if user_started:
                 reason = "failed_user"
+    ordinary = (provider_failed and not owns_outage_failure and not quota_owned
+                and not str(turn.get('initial_delivery_id')).startswith('~quota_')
+                and _json_object(ending).get('cause') != 'quota_cut')
+    last_work = None
+    checked_work = False
     for row in sorted(rows, key=lambda item: (item.get("turn_position") or 0, str(item["id"]))):
         if row["state"] != "accepted" or row.get("turn_id") != turn_id:
             continue
@@ -3394,7 +3502,15 @@ def carry_accepted_inputs(
             depth = int(prior.get("depth", 0)) + 1 if provider_failed and prior.get("provider") else 1
             snapshot = _json_object(envelope[0])
             metadata = _json_object(snapshot.get("metadata_json"))
-            metadata[TURN_CARRY_METADATA_KEY] = reason
+            if ordinary and not checked_work:
+                last_work = _last_carry_work(conn, turn_id)
+                checked_work = True
+            retained = (_carry_context(conn, turn, row, prior, snapshot, metadata)
+                        if ordinary and run_ids and depth <= 3 else None)
+            worked = ordinary and (prior.get('worked') or (last_work and (
+                row['turn_role'] == 'initial' or last_work >= _utc_instant(row['materialized_at'])
+            )))
+            metadata[TURN_CARRY_METADATA_KEY] = 'worked' if worked else reason
             # Its Message is new, and a native identity (``agent_run:<id>``, an IM
             # message id) belongs to one Message: the carry has none. The original is
             # kept for provenance only, never read as a Run id or a reaction target.
@@ -3424,6 +3540,8 @@ def carry_accepted_inputs(
                     "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": turn_id,
                     "original_id": prior.get("original_id", row["id"]), "reason": reason,
                     "depth": depth, "provider": provider_failed,
+                    **({'context_input': retained} if retained else {}),
+                    **({'worked': True} if worked else {}),
                     "outage_route": outage_route_fact, "outage_episode": episode,
                     "wait_for_input": outage or (provider_failed and depth > 3),
                 },

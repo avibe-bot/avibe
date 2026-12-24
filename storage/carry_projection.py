@@ -144,6 +144,14 @@ _CARRY_SQL = """
     AND json_extract(e.value,'$.kind')='turn_carry'
     AND json_extract(e.value,'$.reason') IN ('failed','failed_user')
     AND json_extract(e.value,'$.source_turn_id')=d.turn_id
+    -- Retain a confirmed original until its child actually replays it. An
+    -- accepted fact owns the Run but never supersedes the original message.
+    AND (json_extract(e.value,'$.context_input[0]') IS NOT d.message_id OR (
+        c.state IN ('claimed','accepted') AND NOT EXISTS (
+            SELECT 1 FROM json_each(c.delivery_history_json,'$.events') AS a
+            WHERE json_extract(a.value,'$.turn_id')=c.turn_id AND json_extract(a.value,'$.continue_context')=1
+        )
+    ))
 """
 # A quota continuation has no carry child: the next admission renders new
 # facts instead of replaying its prompt. Drop the spent facts (not their

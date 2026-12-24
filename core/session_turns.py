@@ -3228,6 +3228,11 @@ class SessionTurnManager:
                     conn, session_id, str(delivery["id"]), reason=reason
                 )
             return None
+        if backend == 'vibey' and not (outage_trial or explicit_retry or replaying_start) and deliveries[0]['id'].endswith('~carry'):
+            continuation = delivery_store.continuation_batch(conn, deliveries[0])
+            if continuation:
+                deliveries[:] = continuation
+                dispatch_text = delivery_store.TURN_CARRY_LINES['continue']
         if not outage_trial and not delivery_store.can_start_carried_batch(conn, session_id, deliveries):
             return None
         if not explicit_retry and any(
@@ -3980,7 +3985,9 @@ class SessionTurnManager:
         )
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
-        harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
+        harness_sources = [] if delivery_store.continues_context(deliveries[0]) else _batch_harness_sources(
+            first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads,
+        )
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
