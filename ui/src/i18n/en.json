@@ -7015,8 +7015,8 @@
         "public": "Fully public"
       },
       "sharingHelp": {
-        "private": "Only you can access this page",
-        "limited": "Only people in the list can access",
+        "private": "Only people with access to this Avibe can open it",
+        "limited": "People on the list and anyone with access to this Avibe can open it",
         "public": "Anyone can access without signing in"
       },
       "shareAudience": "People with access",
@@ -8850,8 +8850,8 @@
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
       "reads": {
-        "viewer": "They can read your main chat with every Bot and every Project you haven't restricted, including earlier content.",
-        "member": "They can read your main chat with every Bot, every Project, and chats outside Projects, including earlier content."
+        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
+        "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
       },
       "narrowTitle": "Confirm access reduction",
       "narrowBody": "Changing the principal or reducing its role removes existing access. Confirm this policy change before saving.",
@@ -8881,7 +8881,7 @@
       },
       "modeHelp": {
         "inherit": "Everyone who can use this Avibe can use the Project.",
-        "restricted": "Only the selected users, domains, and groups, plus the owner and Members, can use the Project.",
+        "restricted": "Only the selected users, domains, and groups, plus the owner and Members, can use the Project. Its Show Pages are not covered by this rule.",
         "owner_only": "Only the owner and Members can use the Project."
       },
       "audience": {
