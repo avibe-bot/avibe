@@ -28,8 +28,9 @@ This module owns three zero-feature-loss storage reclamation passes:
 
 Online passes (``compact=False``) run in small transactions (``BATCH_ROWS``),
 hold no SQLite write lock during candidate scans, check ``cancel_event`` and
-the ``state_meta`` lease between batches, and finish with a bounded
-``PRAGMA incremental_vacuum`` when ``auto_vacuum`` is already ``INCREMENTAL``.
+the ``state_meta`` lease between batches. Only explicit online runs finish with a
+bounded ``PRAGMA incremental_vacuum`` on ``INCREMENTAL`` databases. Scheduled
+slices leave the freed pages available for reuse and yield to live writers.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -59,6 +61,8 @@ from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import valid_record
 from storage import compatibility, session_cache, vault_snapshots
 from storage.agent_session_rows import reserve_write_lock
+from storage.db import _is_sqlite_busy
+from storage.message_search_index import _capped_busy_timeout
 from storage.models import (
     agent_events,
     agent_sessions,
@@ -85,9 +89,15 @@ LEASE_TTL_SECONDS = 3600
 LEASE_HEARTBEAT_SECONDS = 60
 
 MIN_RUN_INTERVAL_SECONDS = 24 * 3600
-SCHEDULED_MAX_BATCHES = 10
-SCHEDULED_MAX_SCAN_CHUNKS = 32
-SCHEDULED_MAX_SECONDS = 5.0
+# A minute between unfinished slices, not a day between individual batches.
+# Keep writer turns small even when a full slice can drain thousands of rows.
+SCHEDULED_RETRY_SECONDS = 60
+SCHEDULED_BATCH_ROWS = 16
+SCHEDULED_MAX_BATCHES = 128
+SCHEDULED_MAX_SCAN_CHUNKS = 192
+SCHEDULED_MAX_SECONDS = 3.0
+_SCHEDULED_WRITE_TARGET_SECONDS = 0.050
+_SCHEDULED_YIELD_SECONDS = 0.001
 SESSION_DISCOVERY_PAGE = 50
 
 SLIM_LEASE_KEY = "sqlite_slimming.lease"
@@ -483,10 +493,12 @@ def should_run(
     now: Optional[datetime] = None,
     min_interval_seconds: int = MIN_RUN_INTERVAL_SECONDS,
 ) -> bool:
-    """Return True when the daily online slimming cadence is due."""
+    """Throttle completed sweeps daily, but resume a persisted backlog promptly."""
     last = get_last_run(conn)
     if not last:
         return True
+    if last.get("truncated") is True:
+        min_interval_seconds = min(min_interval_seconds, SCHEDULED_RETRY_SECONDS)
     finished = _parse_iso(last.get("finished_at"))
     if finished is None:
         return True
@@ -496,7 +508,9 @@ def should_run(
     return moment.astimezone(timezone.utc) - finished >= timedelta(seconds=min_interval_seconds)
 
 
-def try_acquire_lease(conn: Connection, *, now: Optional[datetime] = None) -> Optional[str]:
+def try_acquire_lease(
+    conn: Connection, *, now: Optional[datetime] = None, ttl_seconds: int = LEASE_TTL_SECONDS,
+) -> Optional[str]:
     """Cross-process lease serialized by an immediate SQLite writer reservation."""
     moment = now or _utc_now()
     token = uuid.uuid4().hex
@@ -512,7 +526,7 @@ def try_acquire_lease(conn: Connection, *, now: Optional[datetime] = None) -> Op
             state_meta.insert().values(
                 key=SLIM_LEASE_KEY,
                 value_json=json.dumps(
-                    {"token": token, "expires_at": _iso(moment + timedelta(seconds=LEASE_TTL_SECONDS))},
+                    {"token": token, "expires_at": _iso(moment + timedelta(seconds=ttl_seconds))},
                     sort_keys=True,
                 ),
                 updated_at=_iso(moment),
@@ -523,7 +537,9 @@ def try_acquire_lease(conn: Connection, *, now: Optional[datetime] = None) -> Op
     return token
 
 
-def renew_lease(conn: Connection, token: str, *, now: Optional[datetime] = None) -> bool:
+def renew_lease(
+    conn: Connection, token: str, *, now: Optional[datetime] = None, ttl_seconds: int = LEASE_TTL_SECONDS,
+) -> bool:
     """Extend this runner's lease with one token-conditional UPDATE."""
     moment = now or _utc_now()
     result = conn.execute(
@@ -534,7 +550,7 @@ def renew_lease(conn: Connection, token: str, *, now: Optional[datetime] = None)
         )
         .values(
             value_json=json.dumps(
-                {"token": token, "expires_at": _iso(moment + timedelta(seconds=LEASE_TTL_SECONDS))},
+                {"token": token, "expires_at": _iso(moment + timedelta(seconds=ttl_seconds))},
                 sort_keys=True,
             ),
             updated_at=_iso(moment),
@@ -1839,6 +1855,10 @@ def _iter_vault_audit_candidates(conn: Connection, *, deadline: Optional[float] 
 # --- Write execution helpers --------------------------------------------------
 
 
+class _SlimDeferred(Exception):
+    """Yield the scheduled slice, rolling back any in-progress transaction."""
+
+
 @dataclass
 class _RunState:
     batch_rows: int
@@ -1856,6 +1876,77 @@ class _RunState:
     cancelled: bool = False
     lease_lost: bool = False
     budget_reached: bool = False
+    scheduled: bool = False
+    is_idle: Optional[Callable[[], bool]] = None
+    tables: Optional[set[str]] = None
+    indexes: Optional[set[str]] = None
+
+    @property
+    def rowid_window(self) -> int:
+        return min(ROWID_WINDOW, 512) if self.scheduled else ROWID_WINDOW
+
+    @property
+    def lease_seconds(self) -> int:
+        # A competing writer can also prevent the no-wait lease DELETE. Never
+        # strand the normal hour-long lease when that happens on a short slice.
+        return SCHEDULED_RETRY_SECONDS if self.scheduled else LEASE_TTL_SECONDS
+
+    def interrupted(self) -> bool:
+        if (self.cancel_event is not None and self.cancel_event.is_set()) or (
+            self.is_idle is not None and not self.is_idle()
+        ):
+            self.cancelled = True
+        return self.cancelled
+
+    def check_idle(self) -> None:
+        if self.scheduled and self.interrupted():
+            raise _SlimDeferred("cancelled")
+
+    @contextmanager
+    def connection(self, engine: Engine, *, cleanup: bool = False):
+        """Never inherit the foreground busy wait, or leak this policy to the pool."""
+        if not cleanup:
+            self.check_idle()
+        with engine.connect() as conn:
+            if not self.scheduled:
+                yield conn
+                return
+            with _capped_busy_timeout(conn, 0):
+                if cleanup:
+                    yield conn
+                    return
+                raw = conn.connection.driver_connection
+                raw.set_progress_handler(self.interrupted, _PROGRESS_HANDLER_VM_STEPS)
+                try:
+                    self.check_idle()
+                    yield conn
+                finally:
+                    raw.set_progress_handler(None, 0)
+
+    @contextmanager
+    def transaction(self, engine: Engine, *, batch: bool = False, cleanup: bool = False):
+        if self.scheduled and batch and self.batches:
+            time.sleep(_SCHEDULED_YIELD_SECONDS)  # worker only, no connection held
+        with self.connection(engine, cleanup=cleanup) as conn, conn.begin():
+            if batch or (self.scheduled and not cleanup):
+                reserve_write_lock(conn)
+            if self.scheduled and not cleanup:
+                started = time.monotonic()
+                # Restored runtimes can own a durable Turn without a local task.
+                # Check under the reservation so no new admission can race us.
+                if count_running_agents(conn, tables=self.tables, indexes=self.indexes):
+                    raise _SlimDeferred("busy")
+                if batch and (_read_meta(conn, SLIM_LEASE_KEY) or {}).get("token") != self.token:
+                    raise _SlimDeferred("lease_lost")
+                self.check_idle()
+            yield conn
+            if self.scheduled and not cleanup:
+                self.check_idle()
+                if batch and time.monotonic() - started >= _SCHEDULED_WRITE_TARGET_SECONDS:
+                    self.batch_rows = max(1, self.batch_rows // 2)
+
+    def renew(self, conn: Connection) -> bool:
+        return renew_lease(conn, self.token, ttl_seconds=self.lease_seconds)
 
     def emit_progress(
         self,
@@ -1899,8 +1990,7 @@ class _RunState:
     def stop_requested(self) -> bool:
         if self.lease_lost or self.cancelled or self.budget_reached:
             return True
-        if self.cancel_event is not None and self.cancel_event.is_set():
-            self.cancelled = True
+        if self.interrupted():
             return True
         if self.max_batches is not None and self.batches >= self.max_batches:
             self.budget_reached = True
@@ -1922,8 +2012,7 @@ class _RunState:
         """
         if self.lease_lost or self.cancelled:
             return True
-        if self.cancel_event is not None and self.cancel_event.is_set():
-            self.cancelled = True
+        if self.interrupted():
             return True
         if self.max_batches is not None and self.batches >= self.max_batches:
             self.budget_reached = True
@@ -1942,8 +2031,8 @@ def _maybe_renew_lease_during_scan(engine: Engine, state: _RunState) -> bool:
     """
     if time.monotonic() - state.last_lease_renew < LEASE_HEARTBEAT_SECONDS:
         return True
-    with engine.begin() as conn:
-        ownership = renew_lease(conn, state.token)
+    with state.transaction(engine) as conn:
+        ownership = state.renew(conn)
     state.last_lease_renew = time.monotonic()
     if not ownership:
         state.lease_lost = True
@@ -1984,8 +2073,7 @@ def _flush_thinking_batch(
     saved_bytes = 0
     ownership = True
     witness_invalidated = False
-    with engine.begin() as conn:
-        reserve_write_lock(conn)
+    with state.transaction(engine, batch=True) as conn:
         # 0. Verify the highest-rowid sentinel row is intact (O(1) PK seek).
         # If it was deleted or replaced, rowid reuse is possible: bail out with
         # zero mutations and refresh the witness outside the write lock.
@@ -2001,7 +2089,7 @@ def _flush_thinking_batch(
             ):
                 witness_invalidated = True
         if witness_invalidated:
-            if not renew_lease(conn, state.token):
+            if not state.renew(conn):
                 ownership = False
         else:
             # 1. Re-check open turns strictly for batch sessions via partial indexes.
@@ -2122,6 +2210,7 @@ def _flush_thinking_batch(
                     "SELECT 1 FROM context_roots WHERE session_id=? OR source_id=? LIMIT 1", (sid, sid),
                 ).first()}
             for row_id, sid, ctx_seq, content_json in rows:
+                state.check_idle()
                 expected_sid, strip_all, strip_before = rules_by_id[str(row_id)]
                 if str(sid or "") != expected_sid or expected_sid in running_sessions or expected_sid in rooted:
                     continue
@@ -2150,7 +2239,7 @@ def _flush_thinking_batch(
                 )
                 modified += 1
                 saved_bytes += delta
-            if not renew_lease(conn, state.token):
+            if not state.renew(conn):
                 ownership = False
             state.last_lease_renew = time.monotonic()
     if not witness_invalidated:
@@ -2169,6 +2258,7 @@ def _fetch_thinking_chunk(
     last_created: str,
     last_id: str,
     last_seq: int,
+    limit: int = SCAN_ROWS,
 ) -> tuple[list[tuple[str, str]], str, str, int, bool]:
     """Fetch one bounded chunk of thinking-signature candidates for ``rule``."""
     if rule.strip_all:
@@ -2178,14 +2268,14 @@ def _fetch_thinking_chunk(
                 "sid": rule.session_id,
                 "last_created": last_created,
                 "last_id": last_id,
-                "limit": SCAN_ROWS,
+                "limit": limit,
             },
         ).all()
         if not rows:
             return [], last_created, last_id, last_seq, True
         next_id, next_created = str(rows[-1][0]), str(rows[-1][1])
         items = [(str(row_id), str(content_json)) for row_id, _created, content_json in rows]
-        return items, next_created, next_id, last_seq, len(rows) < SCAN_ROWS
+        return items, next_created, next_id, last_seq, len(rows) < limit
 
     assert rule.strip_before_seq is not None
     rows = conn.execute(
@@ -2194,14 +2284,14 @@ def _fetch_thinking_chunk(
             "sid": rule.session_id,
             "before_seq": rule.strip_before_seq,
             "last_seq": last_seq,
-            "limit": SCAN_ROWS,
+            "limit": limit,
         },
     ).all()
     if not rows:
         return [], last_created, last_id, last_seq, True
     next_seq = int(rows[-1][1])
     items = [(str(row_id), str(content_json)) for row_id, _seq, content_json in rows]
-    return items, last_created, last_id, next_seq, len(rows) < SCAN_ROWS
+    return items, last_created, last_id, next_seq, len(rows) < limit
 
 
 def _run_pass_a_thinking(
@@ -2303,8 +2393,7 @@ def _flush_cache_baseline_batch(
     modified = 0
     saved_bytes = 0
     ownership = True
-    with engine.begin() as conn:
-        reserve_write_lock(conn)
+    with state.transaction(engine, batch=True) as conn:
         if compatibility.permits_compact_writes(conn):
             rows = conn.execute(
                 select(
@@ -2315,6 +2404,7 @@ def _flush_cache_baseline_batch(
                 ).where(messages.c.id.in_(ids))
             ).all()
             for row_id, session_id, created_at, content_json in rows:
+                state.check_idle()
                 if not _is_older_than_cutoff(created_at, backfill_cutoff):
                     continue
                 stripped = _strip_cache_baselines_from_json(str(content_json))
@@ -2328,7 +2418,7 @@ def _flush_cache_baseline_batch(
                 )
                 modified += 1
                 saved_bytes += delta
-        if not renew_lease(conn, state.token):
+        if not state.renew(conn):
             ownership = False
         state.last_lease_renew = time.monotonic()
     state.batches += 1
@@ -2349,7 +2439,7 @@ def _run_pass_b1_cache_baselines(
 ) -> dict[str, Any]:
     modified_rows = 0
     saved_bytes = 0
-    with engine.connect() as read_conn:
+    with state.connection(engine) as read_conn:
         min_rid, max_rid = _rowid_bounds(read_conn, "messages")
     if max_rid <= 0:
         return {"modified_rows": 0, "saved_bytes": 0, "last_rowid": 0, "completed": True}
@@ -2362,8 +2452,8 @@ def _run_pass_b1_cache_baselines(
     while lo < max_rid and not state.stop_requested():
         if not _maybe_renew_lease_during_scan(engine, state):
             break
-        hi = min(lo + ROWID_WINDOW, max_rid)
-        with engine.connect() as read_conn:
+        hi = min(lo + state.rowid_window, max_rid)
+        with state.connection(engine) as read_conn:
             rows = read_conn.execute(text(_PASS_B1_CACHE_ROWID_SQL), {"lo": lo, "hi": hi}).all()
         state.scan_chunks += 1
         window_finished = True
@@ -2404,6 +2494,8 @@ def _run_pass_b1_cache_baselines(
                 modified_rows += m
                 saved_bytes += s
                 pending = []
+                if resumable:
+                    completed_rowid = int(row_rowid)
                 if state.write_stop_requested():
                     window_finished = False
                     break
@@ -2457,8 +2549,7 @@ def _flush_skill_catalog_batch(
     modified = 0
     saved_bytes = 0
     ownership = True
-    with engine.begin() as conn:
-        reserve_write_lock(conn)
+    with state.transaction(engine, batch=True) as conn:
         if compatibility.permits_compact_writes(conn):
             rows = conn.execute(
                 select(
@@ -2470,6 +2561,7 @@ def _flush_skill_catalog_batch(
                 ).where(agent_events.c.id.in_(ids))
             ).all()
             for row_id, event_type, visibility, created_at, content_json in rows:
+                state.check_idle()
                 if event_type != "skill.catalog_result" or visibility != "trace":
                     continue
                 if not _is_older_than_cutoff(created_at, backfill_cutoff):
@@ -2495,7 +2587,7 @@ def _flush_skill_catalog_batch(
                 )
                 modified += 1
                 saved_bytes += delta
-        if not renew_lease(conn, state.token):
+        if not state.renew(conn):
             ownership = False
         state.last_lease_renew = time.monotonic()
     state.batches += 1
@@ -2537,11 +2629,11 @@ def _run_pass_b2_skill_catalogs(
         params: dict[str, Any] = {
             "last_created": last_created,
             "last_id": last_id,
-            "limit": SCAN_ROWS,
+            "limit": state.batch_rows if resumable else SCAN_ROWS,
         }
         if cutoff_iso is not None:
             params["cutoff"] = cutoff_iso
-        with engine.connect() as read_conn:
+        with state.connection(engine) as read_conn:
             rows = read_conn.execute(text(sql), params).all()
         state.scan_chunks += 1
         if not rows:
@@ -2599,6 +2691,8 @@ def _run_pass_b2_skill_catalogs(
                 modified_rows += m
                 saved_bytes += s
                 pending = []
+                if resumable:
+                    last_created, last_id = created_str, row_id_str
                 if state.write_stop_requested():
                     page_finished = False
                     break
@@ -2622,7 +2716,7 @@ def _run_pass_b2_skill_catalogs(
         if page_finished:
             last_created = page_last_created
             last_id = page_last_id
-            if len(rows) < SCAN_ROWS:
+            if len(rows) < params["limit"]:
                 if resumable and cutoff_iso is not None and cutoff_iso > last_created:
                     last_created = cutoff_iso
                     last_id = ""
@@ -2658,8 +2752,7 @@ def _flush_vault_audit_batch(
     modified = 0
     saved_bytes = 0
     ownership = True
-    with engine.begin() as conn:
-        reserve_write_lock(conn)
+    with state.transaction(engine, batch=True) as conn:
         if compatibility.permits_compact_writes(conn):
             rows = conn.execute(
                 select(
@@ -2670,6 +2763,7 @@ def _flush_vault_audit_batch(
                 ).where(vault_audit.c.id.in_(ids))
             ).all()
             for row_id, event_name, ts_raw, delivery_raw in rows:
+                state.check_idle()
                 if event_name != "proxied" or not delivery_raw:
                     continue
                 if not _is_older_than_cutoff(ts_raw, backfill_cutoff):
@@ -2689,7 +2783,7 @@ def _flush_vault_audit_batch(
                 )
                 modified += 1
                 saved_bytes += max(_utf8_len(str(delivery_raw)) - _utf8_len(new_delivery), 0)
-        if not renew_lease(conn, state.token):
+        if not state.renew(conn):
             ownership = False
         state.last_lease_renew = time.monotonic()
     state.batches += 1
@@ -2710,7 +2804,7 @@ def _run_pass_b3_vault_audit(
 ) -> dict[str, Any]:
     modified_rows = 0
     saved_bytes = 0
-    with engine.connect() as read_conn:
+    with state.connection(engine) as read_conn:
         min_rid, max_rid = _rowid_bounds(read_conn, "vault_audit")
     if max_rid <= 0:
         return {"modified_rows": 0, "saved_bytes": 0, "last_rowid": 0, "completed": True}
@@ -2723,8 +2817,8 @@ def _run_pass_b3_vault_audit(
     while lo < max_rid and not state.stop_requested():
         if not _maybe_renew_lease_during_scan(engine, state):
             break
-        hi = min(lo + ROWID_WINDOW, max_rid)
-        with engine.connect() as read_conn:
+        hi = min(lo + state.rowid_window, max_rid)
+        with state.connection(engine) as read_conn:
             rows = read_conn.execute(text(_PASS_B3_VAULT_ROWID_SQL), {"lo": lo, "hi": hi}).all()
         state.scan_chunks += 1
         window_finished = True
@@ -2765,6 +2859,8 @@ def _run_pass_b3_vault_audit(
                 modified_rows += m
                 saved_bytes += s
                 pending = []
+                if resumable:
+                    completed_rowid = int(row_rowid)
                 if state.write_stop_requested():
                     window_finished = False
                     break
@@ -3103,7 +3199,7 @@ def _advance_resumable_fork_watch(
     so Pass A stops fail-closed and resumes from ``pa['fork_scan_rowid']`` on the next run.
     """
     prev_fork_child_ids = set(pa["fork_child_ids"])
-    with engine.connect() as read_conn:
+    with state.connection(engine) as read_conn:
         sentinel_row = read_conn.exec_driver_sql(
             "SELECT rowid, id, created_at FROM agent_sessions NOT INDEXED ORDER BY rowid DESC LIMIT 1"
         ).first()
@@ -3151,7 +3247,7 @@ def _advance_resumable_fork_watch(
         if not _maybe_renew_lease_during_scan(engine, state):
             break
         hi = min(lo + ROWID_WINDOW, snapshot_max_rowid)
-        with engine.connect() as read_conn:
+        with state.connection(engine) as read_conn:
             rows = read_conn.execute(text(_FORK_SESSIONS_ROWID_SQL), {"lo": lo, "hi": hi}).mappings().all()
         state.scan_chunks += 1
         for row in rows:
@@ -3170,7 +3266,7 @@ def _advance_resumable_fork_watch(
     if lo < snapshot_max_rowid:
         return None, [], set(), False
 
-    with engine.connect() as read_conn:
+    with state.connection(engine) as read_conn:
         open_turns = _open_turn_session_ids(read_conn, tables, indexes=indexes)
         watched_children_by_ancestor: dict[str, set[str]] = {}
         live_fork_children: list[tuple[str, str]] = []
@@ -3180,6 +3276,7 @@ def _advance_resumable_fork_watch(
 
             fork_rows: list[Any] = []
             for start in range(0, len(fork_child_ids), 500):
+                state.check_idle()
                 chunk_ids = fork_child_ids[start : start + 500]
                 fork_rows.extend(
                     read_conn.execute(
@@ -3196,6 +3293,7 @@ def _advance_resumable_fork_watch(
                 )
             existing_fork_ids = [str(row["id"]) for row in fork_rows]
             for row in fork_rows:
+                state.check_idle()
                 fid = str(row["id"])
                 meta_raw = str(row["metadata_json"] or "")
                 raw_source_id = _extract_raw_fork_source_id(meta_raw)
@@ -3380,7 +3478,7 @@ def _run_pass_a_resumable(
         return {"modified_rows": 0, "saved_bytes": 0, "completed": True}
 
     if not pa["last_session_id"] and not pa["msg_session_id"] and not pa.get("sweep_started_at"):
-        with engine.connect() as read_conn:
+        with state.connection(engine) as read_conn:
             _, max_sess_rowid = _rowid_bounds(read_conn, "agent_sessions")
             _, max_msg_rowid = _rowid_bounds(read_conn, "messages")
         pa["sweep_started_at"] = _iso(moment)
@@ -3429,7 +3527,7 @@ def _run_pass_a_resumable(
         while not state.stop_requested() and not witness_invalidated:
             if not _maybe_renew_lease_during_scan(engine, state):
                 break
-            with engine.connect() as read_conn:
+            with state.connection(engine) as read_conn:
                 page_rows = read_conn.execute(
                     text(_PASS_A_SESSION_PAGE_SQL),
                     {"last_id": pa["last_session_id"], "limit": SESSION_DISCOVERY_PAGE},
@@ -3449,7 +3547,7 @@ def _run_pass_a_resumable(
                     page_finished = False
                     break
 
-                with engine.connect() as read_conn:
+                with state.connection(engine) as read_conn:
                     rule, compaction_created_at, skipped_open = _compute_single_session_rule(
                         read_conn,
                         row,
@@ -3506,13 +3604,14 @@ def _run_pass_a_resumable(
                         break
                     if not _maybe_renew_lease_during_scan(engine, state):
                         break
-                    with engine.connect() as read_conn:
+                    with state.connection(engine) as read_conn:
                         chunk, next_created, next_id, next_seq, done = _fetch_thinking_chunk(
                             read_conn,
                             rule,
                             last_created=last_created,
                             last_id=last_id,
                             last_seq=last_seq,
+                            limit=state.batch_rows,
                         )
                     state.scan_chunks += 1
                     chunk_finished = True
@@ -3524,23 +3623,9 @@ def _run_pass_a_resumable(
                         if _strip_thinking_signatures_from_json(content_json) is None:
                             continue
                         pending.append((row_id, rule.session_id, rule.strip_all, rule.strip_before_seq))
-                        if len(pending) >= state.batch_rows:
-                            m, s, witness_invalidated = _flush_thinking_batch(
-                                engine,
-                                pending,
-                                state,
-                                cutoff=cutoff,
-                                tables=tables,
-                                indexes=indexes,
-                                fork_watch=watch,
-                                skipped_open_sids=current_skipped_open,
-                            )
-                            modified_rows += m
-                            saved_bytes += s
-                            pending = []
-                            if witness_invalidated or state.write_stop_requested():
-                                chunk_finished = False
-                                break
+                    # One page fits one write. Advance its key even on the last
+                    # batch: a redacted block can keep a rewritten row matching
+                    # the LIKE filter, so restarting a page can starve the tail.
                     if chunk_finished and pending:
                         if state.write_stop_requested() or witness_invalidated:
                             chunk_finished = False
@@ -3623,6 +3708,7 @@ def run_slim(
     max_seconds: Optional[float] = None,
     resumable: bool = False,
     backfill_older_than_days: Optional[int] = None,
+    is_idle: Optional[Callable[[], bool]] = None,
     on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Run bounded, idempotent SQLite slimming passes serialized via ``state_meta``."""
@@ -3653,38 +3739,41 @@ def run_slim(
     cutoff = _cutoff_moment(days, now=moment)
     backfill_cutoff = _backfill_cutoff_moment(backfill_older_than_days, now=moment)
 
+    state = _RunState(
+        batch_rows=batch_rows,
+        max_batches=max_batches,
+        token="",
+        cancel_event=cancel_event,
+        max_scan_chunks=max_scan_chunks,
+        on_progress=on_progress,
+        scheduled=resumable,
+        is_idle=is_idle,
+    )
     if min_run_interval_seconds is not None:
-        with engine.connect() as conn:
-            last_run = get_last_run(conn)
+        with state.connection(engine) as conn:
             if not should_run(conn, now=moment, min_interval_seconds=min_run_interval_seconds):
-                return {"status": "throttled", "last_run": last_run}
+                return {"status": "throttled", "last_run": get_last_run(conn)}
+            if resumable and count_running_agents(conn):
+                return {"status": "busy"}
 
-    with engine.begin() as conn:
-        token = try_acquire_lease(conn, now=moment)
+    with state.transaction(engine) as conn:
+        token = try_acquire_lease(conn, now=moment, ttl_seconds=state.lease_seconds)
     if token is None:
-        with engine.connect() as conn:
+        with state.connection(engine) as conn:
             last_run = get_last_run(conn)
         return {"status": "busy", "last_run": last_run}
 
     started = time.monotonic()
-    deadline = started + float(max_seconds) if max_seconds is not None else None
-    state = _RunState(
-        batch_rows=batch_rows,
-        max_batches=max_batches,
-        token=token,
-        cancel_event=cancel_event,
-        max_scan_chunks=max_scan_chunks,
-        deadline_monotonic=deadline,
-        on_progress=on_progress,
-    )
+    state.token = token
+    state.deadline_monotonic = started + float(max_seconds) if max_seconds is not None else None
     try:
         if min_run_interval_seconds is not None:
-            with engine.connect() as read_conn:
+            with state.connection(engine) as read_conn:
                 if not should_run(read_conn, now=moment, min_interval_seconds=min_run_interval_seconds):
                     return {"status": "throttled", "last_run": get_last_run(read_conn)}
-        with engine.connect() as read_conn:
-            tables = _existing_tables(read_conn)
-            indexes = _existing_indexes(read_conn)
+        with state.connection(engine) as read_conn:
+            tables = state.tables = _existing_tables(read_conn)
+            indexes = state.indexes = _existing_indexes(read_conn)
             backfill = _compact_backfill_status(read_conn, tables, indexes)
             cursor = _load_cursor(read_conn) if resumable else None
             if not resumable:
@@ -3723,6 +3812,9 @@ def run_slim(
                 }
                 if res_a["completed"]:
                     cursor["phase"] = "pass_b1"
+                else:
+                    # A changing fork witness can also end a slice early.
+                    state.budget_reached = True
 
             if cursor["phase"] == "pass_b1" and not state.stop_requested():
                 if backfill["eligible"] and "messages" in tables:
@@ -3783,6 +3875,9 @@ def run_slim(
                     cursor["pass_b3_rowid"] = int(res_b3["last_rowid"])
                     if res_b3["completed"]:
                         cursor["phase"] = "pass_a"
+                        # The last write may exactly hit max_batches but still
+                        # finish the sweep at the vault high-water mark.
+                        state.budget_reached = False
                 else:
                     cursor["phase"] = "pass_a"
         else:
@@ -3882,8 +3977,8 @@ def run_slim(
         duration_seconds = round(time.monotonic() - started, 3)
         finished = moment + timedelta(seconds=duration_seconds)
         result_marker: Optional[dict[str, Any]] = None
-        with engine.begin() as conn:
-            if not renew_lease(conn, token):
+        with state.transaction(engine) as conn:
+            if not state.renew(conn):
                 state.lease_lost = True
             else:
                 state.last_lease_renew = time.monotonic()
@@ -3994,7 +4089,7 @@ def run_slim(
                     "compaction": compaction,
                     "incremental_reclaimed_pages": 0,
                 }
-        else:
+        elif not resumable:
             if cancel_event is None or not cancel_event.is_set():
                 state.emit_progress(stage="incremental_vacuum")
                 inc = run_incremental_vacuum(engine, max_pages=INCREMENTAL_VACUUM_PAGES)
@@ -4026,7 +4121,7 @@ def run_slim(
             "incremental_reclaimed_pages": incremental_reclaimed_pages,
         }
     finally:
-        with engine.begin() as conn:
+        with state.transaction(engine, cleanup=True) as conn:
             release_lease(conn, token)
 
 
@@ -4036,12 +4131,13 @@ def run_scheduled_online_slim(
     policy: Any,
     now: Optional[datetime] = None,
     cancel_event: Optional[threading.Event] = None,
+    is_idle: Optional[Callable[[], bool]] = None,
     max_batches: int = SCHEDULED_MAX_BATCHES,
     max_scan_chunks: int = SCHEDULED_MAX_SCAN_CHUNKS,
     max_seconds: Optional[float] = SCHEDULED_MAX_SECONDS,
     backfill_older_than_days: int = SCHEDULED_BACKFILL_MIN_AGE_DAYS,
 ) -> dict[str, Any]:
-    """Run one bounded, resumable, daily-throttled online slimming pass.
+    """Run one idle-only slice. Resume backlog after a minute, completed sweeps daily.
 
     Fails closed when ``policy`` is missing, recovered, disabled, or carries an
     invalid retention window. Bounds both write batches and read-scan chunks /
@@ -4076,16 +4172,27 @@ def run_scheduled_online_slim(
         or not 1 <= days <= MAX_INACTIVE_BACKGROUND_DAYS
     ):
         return {"status": "disabled", "reason": "invalid_policy_days"}
-    return run_slim(
-        engine,
-        inactive_background_days=max(DEFAULT_INACTIVE_BACKGROUND_DAYS, days),
-        max_batches=max_batches,
-        compact=False,
-        now=now,
-        cancel_event=cancel_event,
-        min_run_interval_seconds=MIN_RUN_INTERVAL_SECONDS,
-        max_scan_chunks=max_scan_chunks,
-        max_seconds=max_seconds,
-        resumable=True,
-        backfill_older_than_days=backfill_older_than_days,
-    )
+    try:
+        return run_slim(
+            engine,
+            inactive_background_days=max(DEFAULT_INACTIVE_BACKGROUND_DAYS, days),
+            batch_rows=SCHEDULED_BATCH_ROWS,
+            max_batches=max_batches,
+            compact=False,
+            now=now,
+            cancel_event=cancel_event,
+            is_idle=is_idle,
+            min_run_interval_seconds=MIN_RUN_INTERVAL_SECONDS,
+            max_scan_chunks=max_scan_chunks,
+            max_seconds=max_seconds,
+            resumable=True,
+            backfill_older_than_days=backfill_older_than_days,
+        )
+    except _SlimDeferred as exc:
+        return {"status": str(exc)}
+    except (OperationalError, sqlite3.OperationalError) as exc:
+        if _is_sqlite_busy(exc):
+            return {"status": "busy"}
+        if _is_sqlite_interrupted(exc):
+            return {"status": "cancelled"}
+        raise

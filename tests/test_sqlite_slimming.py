@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 from config import paths
 from core.agent_core.harness.cache_detail import BASELINE_FIELDS
@@ -386,6 +386,15 @@ def test_pass_a_strips_dead_thinking_signatures_and_preserves_live_and_redacted(
             content_json=_response_content_json(thinking_sig="SIG_RUNNING_PRE_" + "j" * 400),
         )
         _insert_compaction(conn, "ev_cmp_run", "ses_compacted_running", context_seq=6, first_kept_seq=5)
+
+    # A durable owner with no local task vetoes even unrelated scheduled work.
+    scheduled = sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False), now=_NOW,
+    )
+    assert scheduled["status"] == "busy"
+    with engine.connect() as conn:
+        assert sqlite_slimming.get_last_run(conn) is None
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_LEASE_KEY) is None
 
     plan = sqlite_slimming.plan_slim(engine, inactive_background_days=30, now=_NOW)
     assert plan["categories"]["thinking_signatures"]["eligible_rows"] == 3
@@ -1667,14 +1676,14 @@ def test_run_scheduled_online_slim_fail_closed_throttle_and_bounded_budget(slim_
     day_four = day_three + timedelta(hours=24, minutes=5)
     real_acquire = sqlite_slimming.try_acquire_lease
 
-    def _acquire_after_peer_finished(conn, *, now=None):
+    def _acquire_after_peer_finished(conn, *, now=None, **kwargs):
         sqlite_slimming._write_meta(
             conn,
             sqlite_slimming.SLIM_MARKER_KEY,
             {"finished_at": _iso(day_four - timedelta(minutes=1))},
             now=day_four - timedelta(minutes=1),
         )
-        return real_acquire(conn, now=now)
+        return real_acquire(conn, now=now, **kwargs)
 
     monkeypatch.setattr(sqlite_slimming, "try_acquire_lease", _acquire_after_peer_finished)
     raced = sqlite_slimming.run_scheduled_online_slim(
@@ -1685,6 +1694,177 @@ def test_run_scheduled_online_slim_fail_closed_throttle_and_bounded_budget(slim_
     assert raced["status"] == "throttled"
     with engine.connect() as conn:
         assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_LEASE_KEY) is None
+
+
+def test_idle_slices_advance_inside_a_session_and_preserve_context(slim_db, monkeypatch) -> None:
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=7, recovered=False)
+    body = _response_content_json(thinking_sig="strip", redacted_sig="keep", tool_sig="keep tool")
+    expected = json.loads(body)
+    del expected["model"]["message"]["content"][0]["signature"]
+    with engine.begin() as conn:
+        _insert_session(conn, "a", status="archived")
+        for i in range(35):
+            _insert_message(conn, f"m{i:02}", "a", context_seq=i + 1, content_json=body, content_text="original")
+        for sid in ("returned", "source"):
+            _insert_session(conn, sid, status="archived")
+            _insert_message(conn, sid, sid, context_seq=1, content_json=body)
+        conn.exec_driver_sql("INSERT INTO context_roots(session_id,source_id,version_id,event_id) "
+                             "VALUES ('returned','source','v','e')")
+
+    def forbid_vacuum(*args, **kwargs):
+        pytest.fail("the idle worker must not run vacuum work")
+
+    monkeypatch.setattr(sqlite_slimming, "run_incremental_vacuum", forbid_vacuum)
+    now = _NOW
+    for end in ("m15", "m31"):
+        result = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=now, max_batches=1)
+        assert result["status"] == "ok" and result["truncated"]
+        assert result["modified_rows"] == 16
+        with engine.connect() as conn:
+            # Still matches the SQL LIKE filter because of the redacted signature.
+            assert sqlite_slimming._load_cursor(conn)["pass_a"]["msg_last_id"] == end
+        assert sqlite_slimming.run_scheduled_online_slim(
+            engine, policy=policy, now=now + timedelta(seconds=30)
+        )["status"] == "throttled"
+        now += timedelta(seconds=61)
+    result = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=now)
+    assert not result["truncated"] and result["modified_rows"] == 3
+    assert sqlite_slimming.run_scheduled_online_slim(
+        engine, policy=policy, now=now + timedelta(hours=23)
+    )["status"] == "throttled"
+    with engine.connect() as conn:
+        for sid, raw, plain in conn.execute(select(messages.c.session_id, messages.c.content_json, messages.c.content_text)):
+            if sid == "a":
+                assert json.loads(raw) == expected and plain == "original"
+            else:
+                assert raw == body
+
+
+def test_slow_scheduled_transaction_reduces_next_batch_and_keeps_cursor(slim_db, monkeypatch) -> None:
+    """A slow write should shrink subsequent transactions, not lose a page."""
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    with engine.begin() as conn:
+        _insert_session(conn, "a", status="active")
+        for seq in range(1, 28):
+            _insert_message(conn, f"m{seq}", "a", context_seq=seq, content_json=_response_content_json())
+        _insert_compaction(conn, "cmp", "a", context_seq=28, first_kept_seq=27)
+
+    elapsed = 0.0
+    sizes = []
+    current = 0
+
+    def count_updates(conn, cursor, statement, parameters, context, executemany):
+        nonlocal elapsed, current
+        if statement.startswith("UPDATE messages SET"):
+            current += 1
+            if not sizes:
+                elapsed += 0.0035  # 56ms for the first transaction, without a real sleep
+
+    def record_size(conn):
+        nonlocal current
+        if current:
+            sizes.append(current)
+            current = 0
+
+    monkeypatch.setattr(sqlite_slimming, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=lambda _: None))
+    event.listen(engine, "after_cursor_execute", count_updates)
+    event.listen(engine, "commit", record_size)
+    try:
+        result = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW, max_batches=2)
+        assert result["truncated"] and sizes == [16, 8]
+        with engine.connect() as conn:
+            assert sqlite_slimming._load_cursor(conn)["pass_a"]["msg_last_seq"] == 24
+        resumed = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW + timedelta(minutes=2))
+        assert not resumed["truncated"] and sizes == [16, 8, 2]
+        with engine.connect() as conn:
+            assert "signature" in conn.execute(select(messages.c.content_json).where(messages.c.id == "m27")).scalar_one()
+    finally:
+        event.remove(engine, "after_cursor_execute", count_updates)
+        event.remove(engine, "commit", record_size)
+
+
+@pytest.mark.parametrize("interrupt", ["admission", "cancel", "between_batches"])
+def test_idle_slim_yields_to_work_without_a_completion_marker(slim_db, interrupt) -> None:
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    with engine.begin() as conn:
+        _insert_session(conn, "archived", status="archived")
+        for i in range(20):
+            _insert_message(conn, f"m{i:02}", "archived", context_seq=i + 1, content_json=_response_content_json())
+
+    active = threading.Event()
+    cancel = threading.Event()
+
+    def run():
+        return sqlite_slimming.run_scheduled_online_slim(
+            engine, policy=policy, now=_NOW, is_idle=lambda: not active.is_set(), cancel_event=cancel,
+        )
+
+    writes = []
+
+    def on_write(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE messages SET"):
+            writes.append(statement)
+            if interrupt == "cancel":
+                cancel.set()
+            elif interrupt == "admission":
+                active.set()
+
+    def on_commit(conn):
+        if interrupt == "between_batches" and writes:
+            active.set()
+
+    event.listen(engine, "after_cursor_execute", on_write)
+    event.listen(engine, "commit", on_commit)
+    try:
+        active.set()
+        assert run()["status"] == "cancelled"
+        assert not writes
+        active.clear()
+        assert run()["status"] == "cancelled"
+    finally:
+        event.remove(engine, "after_cursor_execute", on_write)
+        event.remove(engine, "commit", on_commit)
+    assert len(writes) == (16 if interrupt == "between_batches" else 1)
+    with engine.connect() as conn:
+        assert sqlite_slimming.get_last_run(conn) is None
+        assert sqlite_slimming._read_meta(conn, sqlite_slimming.SLIM_LEASE_KEY) is None
+    # A partial transaction rolls back; a completed one stays done. Neither
+    # case leaves a lock, a progress handler or a daily throttle behind.
+    cancel.clear()
+    active.clear()
+    assert run()["modified_rows"] == (4 if interrupt == "between_batches" else 20)
+
+
+def test_idle_slim_busy_writer_yields_once_and_restores_pool_timeout(slim_db) -> None:
+    engine, _ = slim_db
+    policy = agent_events_retention.RetentionPolicy(enabled=True, days=30, recovered=False)
+    waits = []
+    returned = []
+
+    def on_begin(conn, cursor, statement, parameters, context, executemany):
+        if statement == "BEGIN IMMEDIATE":
+            waits.append(cursor.connection.execute("PRAGMA busy_timeout").fetchone()[0])
+
+    def on_return(raw, record):
+        returned.append(raw.execute("PRAGMA busy_timeout").fetchone()[0])
+
+    with engine.begin() as writer:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        event.listen(engine, "before_cursor_execute", on_begin)
+        event.listen(engine, "checkin", on_return)
+        try:
+            result = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
+        finally:
+            event.remove(engine, "before_cursor_execute", on_begin)
+            event.remove(engine, "checkin", on_return)
+        assert result["status"] == "busy"
+        assert waits == [0]
+        assert returned and set(returned) == {db.SQLITE_BUSY_TIMEOUT_MS}
+        assert sqlite_slimming.get_last_run(writer) is None
+    assert sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)["status"] == "ok"
 
 
 def test_scheduled_online_slim_bounds_read_scans_and_resumes_across_days(slim_db, monkeypatch) -> None:
@@ -1939,7 +2119,7 @@ def test_lease_heartbeat_during_zero_hit_scans_and_marker_commit_lease_loss(slim
     renew_calls = 0
     real_renew = sqlite_slimming.renew_lease
 
-    def _steal_on_second_renew(conn, token, *, now=None):
+    def _steal_on_second_renew(conn, token, **kwargs):
         nonlocal renew_calls
         renew_calls += 1
         if renew_calls == 2:
@@ -1950,7 +2130,7 @@ def test_lease_heartbeat_during_zero_hit_scans_and_marker_commit_lease_loss(slim
                 {"token": "other-owner", "expires_at": _iso(_NOW + timedelta(hours=1))},
                 now=_NOW,
             )
-        return real_renew(conn, token, now=now)
+        return real_renew(conn, token, **kwargs)
 
     def _forbid_inc(*args, **kwargs):
         pytest.fail("must not run incremental_vacuum after lease loss")
@@ -1973,7 +2153,7 @@ def test_lease_heartbeat_during_zero_hit_scans_and_marker_commit_lease_loss(slim
         sqlite_slimming.release_lease(conn)
     monkeypatch.setattr(sqlite_slimming, "LEASE_HEARTBEAT_SECONDS", 60)
 
-    def _always_lost(conn, token, *, now=None):
+    def _always_lost(conn, token, **kwargs):
         return False
 
     monkeypatch.setattr(sqlite_slimming, "renew_lease", _always_lost)
@@ -2097,7 +2277,7 @@ def test_scheduled_pass_a_records_concurrent_open_turn_detected_under_write_lock
         assert "RACE_SIG_" not in conn.execute(select(messages.c.content_json).where(messages.c.id == "m_race")).scalar_one()
 
 
-def test_scheduled_online_slim_preserves_recent_backfill_rows_and_catches_up_after_aging(slim_db) -> None:
+def test_scheduled_online_slim_preserves_recent_backfill_rows_and_catches_up_after_aging(slim_db, monkeypatch) -> None:
     """Scheduled online slimming must never rewrite recent (< 7 days) Pass B1/B2/B3 rows
     on boot (protecting predecessor-rehearsal/rollback cohorts), must still backfill > 7 day
     rows, must not advance resumable cursors past skipped recent rows, must compact those rows
@@ -2115,6 +2295,8 @@ def test_scheduled_online_slim_preserves_recent_backfill_rows_and_catches_up_aft
 
     with engine.begin() as conn:
         _insert_session(conn, "ses_age_guard", status="active", last_active_at=_NOW)
+        _insert_session(conn, "a_archived", status="archived")
+        _insert_message(conn, "m_archived", "a_archived", context_seq=1, content_json=_response_content_json())
 
         # Pass B1: one old (> 7d) and one recent (< 7d) non-compact cache baseline row.
         old_b1_json = _response_content_json(
@@ -2220,12 +2402,30 @@ def test_scheduled_online_slim_preserves_recent_backfill_rows_and_catches_up_aft
     # 2. Day 0 scheduled sweep: compacts all 3 old (> 7d) rows, leaves all 3 recent (< 7d) rows
     # byte-for-byte untouched, completes full phase rotation back to pass_a, and pins cursors
     # strictly before the recent rows.
-    res_day0 = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW)
-    assert res_day0["status"] == "ok"
-    assert res_day0["modified_rows"] == 3
-    assert res_day0["categories"]["cache_baselines"]["modified_rows"] == 1
-    assert res_day0["categories"]["skill_catalogs"]["modified_rows"] == 1
-    assert res_day0["categories"]["vault_audit_snapshots"]["modified_rows"] == 1
+    # End slices in the middle of each read window. Every next minute must
+    # resume after the committed key, not rescan the prefix or skip a phase.
+    with monkeypatch.context() as tiny:
+        tiny.setattr(sqlite_slimming, "SCHEDULED_BATCH_ROWS", 1)
+        for step, category in enumerate(("thinking_signatures", "cache_baselines", "skill_catalogs", "vault_audit_snapshots")):
+            result = sqlite_slimming.run_scheduled_online_slim(
+                engine, policy=policy, now=_NOW + timedelta(minutes=2 * step), max_batches=1,
+            )
+            assert result["status"] == "ok" and result["truncated"]
+            assert result["modified_rows"] == result["categories"][category]["modified_rows"] == 1
+            with engine.connect() as conn:
+                cursor = sqlite_slimming._load_cursor(conn)
+                if step == 1:
+                    assert cursor["pass_b1_rowid"] == conn.exec_driver_sql(
+                        "SELECT rowid FROM messages WHERE id='m_b1_old'"
+                    ).scalar_one()
+                elif step == 2:
+                    assert cursor["pass_b2_id"] == "ev_b2_old"
+                elif step == 3:
+                    assert cursor["pass_b3_rowid"] == conn.exec_driver_sql(
+                        "SELECT rowid FROM vault_audit WHERE id='vau_b3_old'"
+                    ).scalar_one()
+    done = sqlite_slimming.run_scheduled_online_slim(engine, policy=policy, now=_NOW + timedelta(minutes=8))
+    assert done["status"] == "ok" and not done["truncated"] and done["modified_rows"] == 0
 
     with engine.connect() as conn:
         # Old rows compacted.
@@ -2254,7 +2454,7 @@ def test_scheduled_online_slim_preserves_recent_backfill_rows_and_catches_up_aft
         cursor_day0 = sqlite_slimming._load_cursor(conn)
         assert cursor_day0["phase"] == "pass_a"
         assert cursor_day0["pass_b1_rowid"] == recent_msg_rowid - 1
-        assert cursor_day0["pass_b2_created"] == _iso(_NOW - timedelta(days=7))
+        assert cursor_day0["pass_b2_created"] == _iso(_NOW + timedelta(minutes=6) - timedelta(days=7))
         assert cursor_day0["pass_b2_id"] == ""
         assert cursor_day0["pass_b3_rowid"] == recent_vau_rowid - 1
 

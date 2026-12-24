@@ -1222,6 +1222,16 @@ class Controller:
         if recovery_complete is not None:
             await recovery_complete.wait()
 
+    async def _invoke_inbound(self, callback, *args, **kwargs):
+        # IM messages and commands (notably Stop) can precede Turn admission.
+        # Both dispatch wrappers invoke this on the controller loop.
+        self._inbound_in_flight = getattr(self, "_inbound_in_flight", 0) + 1
+        try:
+            await self._await_runtime_owner_recovery()
+            return await callback(*args, **kwargs)
+        finally:
+            self._inbound_in_flight -= 1
+
     def _dispatch_to_controller_loop(
         self,
         callback,
@@ -1231,7 +1241,7 @@ class Controller:
         async def _wrapped(*args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    await self._await_runtime_owner_recovery()
+                    return await self._invoke_inbound(callback, *args, **kwargs)
                 return await callback(*args, **kwargs)
 
             loop = self._loop
@@ -1262,7 +1272,7 @@ class Controller:
         async def _wrapped(context, *args, **kwargs):
             async def _invoke():
                 if wait_for_owner_recovery:
-                    await self._await_runtime_owner_recovery()
+                    return await self._invoke_inbound(callback, context, *args, **kwargs)
                 return await callback(context, *args, **kwargs)
 
             platform = self._platform_for_im_callback_context(context)
@@ -3152,47 +3162,69 @@ class Controller:
         config = self._agent_events_retention_config()
         if config is None:
             return {"status": "disabled"}
-        retention_result = agent_events_retention.run_once(
+        return agent_events_retention.run_once(
             engine,
             retention_days=int(config["days"]),
             compact=False,
             cancel_event=cancel_event,
         )
-        if cancel_event is None or not cancel_event.is_set():
-            try:
-                from storage import sqlite_slimming
-                from storage.agent_events_retention import RetentionPolicy
 
-                slim_policy = RetentionPolicy(
-                    enabled=True,
-                    days=config["days"],
-                    recovered=False,
-                )
-                slim_result = sqlite_slimming.run_scheduled_online_slim(
-                    engine,
-                    policy=slim_policy,
-                    cancel_event=cancel_event,
-                    max_batches=sqlite_slimming.SCHEDULED_MAX_BATCHES,
-                )
-                if slim_result.get("status") == "ok" and (
-                    slim_result.get("modified_rows") or slim_result.get("incremental_reclaimed_pages")
-                ):
+    _SLIM_IDLE_SECONDS = 30
+
+    def _sqlite_slim_idle(self) -> bool:
+        """Cheap, synchronous recheck usable from SQLite's worker/progress handler.
+
+        The full backend ownership probe runs on the loop before dispatch. Only
+        sample scalar activity and registry presence here; never wait for the
+        loop, take a runtime lock or issue SQL while holding the SQLite writer.
+        """
+        turns = self.session_turns
+        return not (
+            self.shutdown_requested or getattr(self, "_inbound_in_flight", 0)
+            or turns.in_flight or turns.active_turn_sinks or turns._inflight_admissions
+            or turns._dispatching_starts or turns._dispatching_steers or turns._pending_native_starts
+            or turns._inflight_terminals or turns._pending_terminals
+            or time.monotonic() - self.update_checker._desktop_activity._last_activity < self._SLIM_IDLE_SECONDS
+        )
+
+    def _run_idle_sqlite_slim(self, cancel_event: threading.Event) -> int:
+        """Run one slice off-loop and return the delay before another idle check."""
+        from storage import sqlite_slimming
+        from storage.agent_events_retention import RetentionPolicy
+        from storage.db import get_cached_sqlite_engine
+
+        retry = sqlite_slimming.SCHEDULED_RETRY_SECONDS
+        if cancel_event.is_set() or not self._sqlite_slim_idle():
+            return retry
+        try:
+            config = self._agent_events_retention_config()
+            if config is None:
+                return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            result = sqlite_slimming.run_scheduled_online_slim(
+                get_cached_sqlite_engine(),
+                policy=RetentionPolicy(enabled=True, days=config["days"], recovered=False),
+                cancel_event=cancel_event,
+                is_idle=self._sqlite_slim_idle,
+            )
+            if result["status"] == "ok":
+                if result["modified_rows"]:
                     logger.info(
-                        "SQLite online slimming ok: modified=%s saved_bytes=%s reclaimed_pages=%s truncated=%s",
-                        slim_result.get("modified_rows"),
-                        slim_result.get("saved_bytes"),
-                        slim_result.get("incremental_reclaimed_pages"),
-                        slim_result.get("truncated"),
+                        "SQLite online slimming ok: modified=%s saved_bytes=%s truncated=%s",
+                        result["modified_rows"], result["saved_bytes"], result["truncated"],
                     )
-            except Exception as exc:
-                original = getattr(exc, "orig", exc)
-                code = getattr(original, "sqlite_errorcode", None)
-                logger.warning(
-                    "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
-                    type(original).__name__,
-                    code if type(code) is int else None,
-                )
-        return retention_result
+                if not result["truncated"]:
+                    return sqlite_slimming.MIN_RUN_INTERVAL_SECONDS
+            elif result["status"] == "throttled" and not (result.get("last_run") or {}).get("truncated"):
+                return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
+            return retry
+        except Exception as exc:
+            original = getattr(exc, "orig", exc)
+            code = getattr(original, "sqlite_errorcode", None)
+            logger.warning(
+                "SQLite online slimming maintenance deferred (%s, sqlite_code=%s)",
+                type(original).__name__, code if type(code) is int else None,
+            )
+            return self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS
 
     def _run_sqlite_backup_expiry_pass(self, cancel_event=None, *, at_start: bool = False) -> dict:
         import os
@@ -3361,6 +3393,21 @@ class Controller:
             self._AGENT_EVENTS_RETENTION_CHECK_INTERVAL_SECONDS,
         )
         loop = asyncio.get_running_loop()
+
+        async def on_worker(job):
+            # Both jobs use the same shielded, joined future. Cancellation of
+            # either wakes its worker before we wait for shutdown.
+            future = loop.run_in_executor(executor, job, cancel_event)
+            self._trace_retention_future = future
+            try:
+                return await asyncio.shield(future)
+            finally:
+                if self._trace_retention_future is future and future.done():
+                    self._trace_retention_future = None
+
+        # No startup probe, import, or SQLite work for slimming. Index and
+        # backup wakeups cannot accelerate its cadence.
+        next_slim = None
         try:
             while True:
                 if wake is not None and wake.is_set():
@@ -3368,17 +3415,7 @@ class Controller:
                     self._sqlite_backup_start_checked = False
                     self._next_sqlite_backup_check = 0
                 try:
-                    future = loop.run_in_executor(
-                        executor,
-                        self._run_background_storage_pass,
-                        cancel_event,
-                    )
-                    self._trace_retention_future = future
-                    try:
-                        summary = await asyncio.shield(future)
-                    finally:
-                        if self._trace_retention_future is future and future.done():
-                            self._trace_retention_future = None
+                    summary = await on_worker(self._run_background_storage_pass)
                     status = str((summary or {}).get("status") or "unknown")
                     if status not in {"not_due", "disabled"}:
                         logger.info(
@@ -3387,6 +3424,16 @@ class Controller:
                             (summary or {}).get("deleted_rows"),
                             ((summary or {}).get("compaction") or {}).get("status"),
                         )
+                    if next_slim is None or time.monotonic() >= next_slim:
+                        first_pass = next_slim is None
+                        next_slim = time.monotonic() + 60
+                        if (
+                            not first_pass and not cancel_event.is_set()
+                            and self._sqlite_slim_idle()
+                            and await self.update_checker.desktop_idle_seconds() >= self._SLIM_IDLE_SECONDS
+                        ):
+                            delay = await on_worker(self._run_idle_sqlite_slim)
+                            next_slim = time.monotonic() + delay
                 except asyncio.CancelledError:
                     cancel_event.set()
                     await self._join_trace_retention_future()
