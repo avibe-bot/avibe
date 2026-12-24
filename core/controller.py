@@ -1741,6 +1741,43 @@ class Controller:
         except Exception as e:
             logger.error("Failed to start MCP Hub discovery: %s", e, exc_info=True)
 
+    async def _settle_archived_poll_orphans(self) -> None:
+        """At startup only, before admission, close an archive interrupted before Stop.
+
+        Process-bound backends have their own restart settlement. OpenCode
+        persists its poll before writing the prompt. Without a poll or live
+        owner there is no adapter left to settle its durable Turn.
+        """
+        from sqlalchemy import or_, select
+        from storage import message_deliveries, project_access_service
+        from storage.models import agent_sessions, runtime_records, session_turns
+
+        manager = self.session_turns
+        settle = getattr(manager, "fail_restored_backend_turn_async", None)
+        if not callable(settle):
+            return
+
+        def orphans():
+            with manager._sqlite_engine().connect() as conn:
+                return conn.execute(
+                    select(session_turns.c.id, session_turns.c.session_id)
+                    .join(agent_sessions, agent_sessions.c.id == session_turns.c.session_id)
+                    .where(
+                        message_deliveries.live_turn_predicate(), session_turns.c.backend == "opencode",
+                        agent_sessions.c.status == "archived", agent_sessions.c.visibility == "foreground",
+                        or_(agent_sessions.c.scope_id.is_(None),
+                            agent_sessions.c.scope_id.startswith(project_access_service.PROJECT_SCOPE_PREFIX)),
+                        ~select(runtime_records.c.id).where(
+                            runtime_records.c.record_type == "active_poll",
+                            runtime_records.c.record_key == agent_sessions.c.native_session_id,
+                        ).exists(),
+                    )
+                ).all()
+
+        for turn_id, sid in await asyncio.to_thread(orphans):
+            if sid not in manager.in_flight and manager._active_identity("opencode", sid, turn_id) is None:
+                await settle(turn_id, backend="opencode", reason="archive_without_poll")
+
     async def _recover_runtime_owners(self) -> None:
         """Restore durable execution owners before any producer can admit work."""
 
@@ -1798,6 +1835,7 @@ class Controller:
             deliveries_started_at = time.monotonic()
             try:
                 recovered = await recover_deliveries(service_restart=True)
+                await self._settle_archived_poll_orphans()
                 if recovered:
                     logger.info(
                         "Recovered durable Session delivery owners for %s",

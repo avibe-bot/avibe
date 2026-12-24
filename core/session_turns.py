@@ -14743,7 +14743,6 @@ class SessionTurnManager:
         agent_run_id: str | None = None,
         suppress_callback: bool = False,
         reset_turn_id: str | None = None,
-        archive_turn_id: str | None = None,
         person_stop: bool = False,
         stopped_by: str | None = None,
     ) -> dict:
@@ -14767,8 +14766,6 @@ class SessionTurnManager:
             }
         turn = self.in_flight.get(session_id)
         if not self._durable_schema_available():
-            if archive_turn_id is not None:
-                return {"ok": False, "code": "not_in_flight", "session_id": session_id}
             if normalized_agent_run_id:
                 return {
                     "ok": False,
@@ -14779,7 +14776,7 @@ class SessionTurnManager:
             return await self._cancel_legacy_turn(session_id, turn)
         canceled_wait = False
         wait_failure = None
-        if not agent_run_id and reset_turn_id is None and archive_turn_id is None:
+        if not agent_run_id and reset_turn_id is None:
             try:
                 from storage.quota_callers import PERSON
 
@@ -14796,7 +14793,7 @@ class SessionTurnManager:
             result = await self._cancel_durable_owner(
                 session_id, turn, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
                 normalized_agent_run_id=normalized_agent_run_id, suppress_callback=suppress_callback,
-                reset_turn_id=reset_turn_id, archive_turn_id=archive_turn_id, person_stop=person_stop, stopped_by=stopped_by,
+                reset_turn_id=reset_turn_id, person_stop=person_stop, stopped_by=stopped_by,
             )
         except _AcceptedInterruptError:
             # Never replay a confirmed interrupt against a possible successor.
@@ -14814,7 +14811,7 @@ class SessionTurnManager:
     async def _cancel_durable_owner(
         self, session_id: str, turn: Turn | None, *, canceled_wait: bool, wait_failed: bool,
         normalized_agent_run_id: str | None, suppress_callback: bool,
-        reset_turn_id: str | None, archive_turn_id: str | None, person_stop: bool, stopped_by: str | None,
+        reset_turn_id: str | None, person_stop: bool, stopped_by: str | None,
     ) -> dict:
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
@@ -14839,8 +14836,7 @@ class SessionTurnManager:
         if canceled_wait and owner is None:
             quota.try_wake(self.controller, self._sqlite_engine())
             return {"ok": True, "session_id": session_id, "status": "canceled"}
-        target = archive_turn_id if archive_turn_id is not None else reset_turn_id
-        if target is not None and (owner is None or owner["id"] != target):
+        if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):
             return {"ok": False, "code": "not_in_flight", "session_id": session_id}
         if owner is None and not normalized_agent_run_id:
             return {

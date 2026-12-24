@@ -3407,7 +3407,11 @@ def test_cancel_releases_stale_turn_when_backend_not_active(tmp_path, monkeypatc
 
         controller.command_handler.handle_stop = AsyncMock(side_effect=_not_active)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            resp = await client.post(f"/internal/cancel/{session_id}")
+            path = f"/internal/cancel/{session_id}"
+            stale = await client.post(path, params={"archive_turn_id": "previous"})
+            assert stale.status_code == 404 and stale.json()["code"] == "not_in_flight"
+            controller.command_handler.handle_stop.assert_not_awaited()
+            resp = await client.post(path, params={"archive_turn_id": turn_id})
         for _ in range(200):
             if session_id not in app.state.in_flight_dispatches:
                 break
