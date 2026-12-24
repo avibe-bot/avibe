@@ -1,0 +1,118 @@
+// Shared wire primitives, refusal table/parser, and JSON request helpers
+// for both `/api/mail/mailboxes*` and `/api/mail/friends*`.
+import { apiFetch } from '@/lib/apiFetch';
+
+export type LettersUnavailableReason = 'not_paired' | 'pair_again' | 'not_offered' | 'later';
+
+const UNAVAILABLE_SET: ReadonlySet<string> = new Set<LettersUnavailableReason>([
+  'not_paired',
+  'pair_again',
+  'not_offered',
+  'later',
+]);
+
+export const COMMON_REFUSAL_CODES = [
+  'changed',
+  'not_paired',
+  'not_offered',
+  'pair_again',
+  'later',
+] as const;
+
+export type CommonLettersRefusalCode = (typeof COMMON_REFUSAL_CODES)[number];
+
+/** Distributes a union of code literals into a discriminated `{ error: C1 } | { error: C2 }` union. */
+export type SimpleRefusal<TCode extends string> = TCode extends string ? { error: TCode } : never;
+
+export class LettersApiError<TRefusal extends { error: string }> extends Error {
+  readonly status: number;
+  readonly refusal: TRefusal;
+
+  constructor(status: number, refusal: TRefusal, message?: string, errorName = 'LettersApiError') {
+    super(message ?? `Letters request refused: ${refusal.error} (${status})`);
+    this.name = errorName;
+    this.status = status;
+    this.refusal = refusal;
+  }
+}
+
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+export const nonEmptyStr = (v: unknown): string | null =>
+  typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
+
+export const nullableStr = (v: unknown): string | null =>
+  typeof v === 'string' && v.length > 0 ? v : null;
+
+export const strOrEmpty = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+export const wholeNonNegInt = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null;
+
+export const optNonNegInt = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined;
+
+export const parseUnavailableReason = (v: unknown): LettersUnavailableReason | undefined =>
+  typeof v === 'string' && UNAVAILABLE_SET.has(v) ? (v as LettersUnavailableReason) : undefined;
+
+export const isTransientUnavailable = (
+  available: boolean,
+  reason: LettersUnavailableReason | undefined,
+): boolean => !available && (reason === 'later' || reason === undefined);
+
+/** Filters an array through `parse`, keeping malformed / unknown-state items out. */
+export function parseItems<T>(raw: unknown, parse: (item: unknown) => T | null): T[] {
+  if (!Array.isArray(raw)) return [];
+  const out: T[] = [];
+  for (const item of raw) {
+    const parsed = parse(item);
+    if (parsed !== null) out.push(parsed);
+  }
+  return out;
+}
+
+/** One refusal parser driven by a table of simple codes plus optional payload extractors. */
+export function parseLettersRefusal<TRefusal extends { error: string }>(
+  status: number,
+  body: unknown,
+  simpleCodes: ReadonlySet<string>,
+  parameterized?: Record<string, (data: Record<string, unknown>) => TRefusal>,
+): TRefusal {
+  if (status === 403) return { error: 'forbidden' } as TRefusal;
+  if (!isRecord(body) || typeof body.error !== 'string') {
+    return (status === 503 ? { error: 'later' } : { error: 'unknown' }) as TRefusal;
+  }
+  const builder = parameterized?.[body.error];
+  if (builder) return builder(body);
+  return (simpleCodes.has(body.error) ? { error: body.error } : { error: 'unknown' }) as TRefusal;
+}
+
+export async function fetchLettersJson<TRefusal extends { error: string }>(
+  path: string,
+  init: RequestInit | undefined,
+  makeError: (status: number, refusal: TRefusal, message?: string) => LettersApiError<TRefusal>,
+  parseRefusal: (status: number, body: unknown) => TRefusal,
+): Promise<{ status: number; body: unknown }> {
+  const res = await apiFetch(path, init);
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw makeError(res.status, parseRefusal(res.status, body));
+  return { status: res.status, body };
+}
+
+export const postLettersJson = <TRefusal extends { error: string }>(
+  path: string,
+  payload: Record<string, unknown>,
+  makeError: (status: number, refusal: TRefusal, message?: string) => LettersApiError<TRefusal>,
+  parseRefusal: (status: number, body: unknown) => TRefusal,
+) =>
+  fetchLettersJson(
+    path,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    makeError,
+    parseRefusal,
+  );

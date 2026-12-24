@@ -1,14 +1,22 @@
 // Friends-of-letters API client, wire types, and strict response parsing
-// matching `pages-api.md` ("Friends") to the letter.
-// Code-only layer: zero user-facing sentences — every failure returns a closed refusal code.
-import { apiFetch } from '@/lib/apiFetch';
-
+// matching `pages-api.md` ("Friends") to the letter. Code-only: zero copy.
 import {
+  COMMON_REFUSAL_CODES,
+  fetchLettersJson,
   isRecord,
+  LettersApiError,
+  nonEmptyStr,
+  nullableStr,
+  parseItems,
+  parseLettersRefusal,
   parseUnavailableReason,
-  readJsonOrNull,
+  postLettersJson,
+  strOrEmpty,
+  wholeNonNegInt,
+  type CommonLettersRefusalCode,
   type LettersUnavailableReason,
-} from './lettersRefresh';
+  type SimpleRefusal,
+} from './lettersWire';
 
 export type FriendState = 'friend' | 'stopped' | 'paused';
 export type SentFriendRequestState = 'waiting' | 'no_answer' | 'held_back';
@@ -31,7 +39,6 @@ export interface LetterFriend {
   id: string;
   avibe: string;
   address: string;
-  /** Always null in slice A; string when supplied later. */
   name: string | null;
   since: string;
   added_by: FriendActor;
@@ -49,9 +56,7 @@ export interface LetterIncomingRequest {
   id: string;
   avibe: string;
   address: string;
-  /** Self-claimed display name from the sender (unverified), or null. */
   name: string | null;
-  /** Partner handle on this Avibe that the sender asked for, or null. */
   wants: string | null;
   note: string;
   at: string;
@@ -100,200 +105,128 @@ export type FriendsAnswerOutcome =
   | { kind: 'sent'; entry: LetterSentRequest }
   | { kind: 'empty' };
 
+const FRIENDS_SIMPLE_REFUSAL_CODES = [
+  ...COMMON_REFUSAL_CODES,
+  'invalid_address',
+  'unknown_avibe',
+  'self',
+  'already_friend',
+  'already_asked',
+  'no_own_mailbox',
+] as const;
+
+type FriendsSimpleRefusalCode = (typeof FRIENDS_SIMPLE_REFUSAL_CODES)[number] | CommonLettersRefusalCode;
+const FRIENDS_SIMPLE_SET: ReadonlySet<string> = new Set(FRIENDS_SIMPLE_REFUSAL_CODES);
+
 export type FriendsRefusal =
-  | { error: 'invalid_address' }
-  | { error: 'unknown_avibe' }
-  | { error: 'self' }
-  | { error: 'already_friend' }
-  | { error: 'already_asked' }
+  | SimpleRefusal<FriendsSimpleRefusalCode | 'forbidden' | 'unknown'>
   | { error: 'limit'; retry_after: number }
-  | { error: 'no_own_mailbox' }
-  | { error: 'confirm'; key_changed_on: string }
-  | { error: 'changed' }
-  | { error: 'not_paired' }
-  | { error: 'not_offered' }
-  | { error: 'pair_again' }
-  | { error: 'later' }
-  | { error: 'forbidden' }
-  | { error: 'unknown' };
+  | { error: 'confirm'; key_changed_on: string };
 
-export class FriendsApiError extends Error {
-  readonly status: number;
-  readonly refusal: FriendsRefusal;
-
+export class FriendsApiError extends LettersApiError<FriendsRefusal> {
   constructor(status: number, refusal: FriendsRefusal, message?: string) {
-    super(message ?? `Friends request refused: ${refusal.error} (${status})`);
-    this.name = 'FriendsApiError';
-    this.status = status;
-    this.refusal = refusal;
+    super(status, refusal, message ?? `Friends request refused: ${refusal.error} (${status})`, 'FriendsApiError');
   }
 }
 
-export interface FriendsClient {
-  getCount: (signal?: AbortSignal) => Promise<FriendsCountSnapshot>;
-  getFriends: (signal?: AbortSignal) => Promise<FriendsSnapshot>;
-  addFriend: (input: {
-    address: string;
-    note?: string;
-    confirmed?: boolean;
-  }) => Promise<LetterSentRequest>;
-  answerRequest: (input: {
-    id: string;
-    answer: FriendRequestAnswer;
-  }) => Promise<FriendsAnswerOutcome>;
-  answerProposal: (input: {
-    id: string;
-    answer: FriendProposalAnswer;
-    confirmed?: boolean;
-  }) => Promise<FriendsAnswerOutcome>;
-  withdrawSent: (id: string) => Promise<void>;
-  againSent: (input: { id: string; confirmed?: boolean }) => Promise<LetterSentRequest>;
-  removeFriend: (id: string) => Promise<void>;
-}
+export type FriendsClient = ReturnType<typeof createFriendsClient>;
 
-function nonEmptyString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
+const FRIEND_STATES: ReadonlySet<string> = new Set<FriendState>(['friend', 'stopped', 'paused']);
+const SENT_STATES: ReadonlySet<string> = new Set<SentFriendRequestState>(['waiting', 'no_answer', 'held_back']);
 
-function nullableString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  return value.length > 0 ? value : null;
-}
+const makeError = (status: number, refusal: FriendsRefusal, message?: string) =>
+  new FriendsApiError(status, refusal, message);
 
-function wholeNonNegativeInt(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return null;
-  return value;
-}
+const parseActor = (raw: unknown): FriendActor | null =>
+  isRecord(raw) && (raw.kind === 'owner' || raw.kind === 'bot')
+    ? { kind: raw.kind, bot: nullableStr(raw.bot) }
+    : null;
 
-function parseRetryAfterSeconds(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0;
-  return Math.ceil(value);
-}
-
-function parseActor(raw: unknown): FriendActor | null {
-  if (!isRecord(raw)) return null;
-  if (raw.kind !== 'owner' && raw.kind !== 'bot') return null;
-  const bot = nullableString(raw.bot);
-  return { kind: raw.kind, bot };
-}
-
-function parseFriendState(value: unknown): FriendState | null {
-  if (value === 'friend' || value === 'stopped' || value === 'paused') return value;
-  return null;
-}
-
-function parseSentState(value: unknown): SentFriendRequestState | null {
-  if (value === 'waiting' || value === 'no_answer' || value === 'held_back') return value;
-  return null;
-}
-
-function parseKeyChanged(raw: unknown): FriendKeyChanged | null {
-  if (raw === null || raw === undefined) return null;
-  if (!isRecord(raw)) return null;
-  const on = nonEmptyString(raw.on);
-  if (!on) return null;
-  return {
-    on,
-    ask_at: nullableString(raw.ask_at),
-  };
-}
-
-function parseWarning(raw: unknown): IncomingRequestWarning | null {
-  if (raw === null || raw === undefined) return null;
-  if (!isRecord(raw)) return null;
-  // Unknown warning kinds are ignored cleanly (drawn as nothing).
-  if (raw.kind !== 'other_avibe') return null;
-  const friend = nonEmptyString(raw.friend);
-  if (!friend) return null;
-  return { kind: 'other_avibe', friend };
-}
-
-/** Parses one `friends[]` entry; returns `null` if required fields are missing or `state` is unknown. */
 export function parseLetterFriend(raw: unknown): LetterFriend | null {
   if (!isRecord(raw)) return null;
-  const id = nonEmptyString(raw.id);
-  const avibe = nonEmptyString(raw.avibe);
-  const address = nonEmptyString(raw.address);
-  const state = parseFriendState(raw.state);
+  const id = nonEmptyStr(raw.id);
+  const avibe = nonEmptyStr(raw.avibe);
+  const address = nonEmptyStr(raw.address);
   const addedBy = parseActor(raw.added_by);
-  if (!id || !avibe || !address || !state || !addedBy) return null;
+  if (!id || !avibe || !address || !addedBy || typeof raw.state !== 'string' || !FRIEND_STATES.has(raw.state)) {
+    return null;
+  }
+  const kc = isRecord(raw.key_changed) && nonEmptyStr(raw.key_changed.on)
+    ? { on: nonEmptyStr(raw.key_changed.on)!, ask_at: nullableStr(raw.key_changed.ask_at) }
+    : null;
   return {
     id,
     avibe,
     address,
-    name: nullableString(raw.name),
-    since: typeof raw.since === 'string' ? raw.since : '',
+    name: nullableStr(raw.name),
+    since: strOrEmpty(raw.since),
     added_by: addedBy,
-    state,
-    key_changed: parseKeyChanged(raw.key_changed),
+    state: raw.state as FriendState,
+    key_changed: kc,
     same_owner_claim: raw.same_owner_claim === true,
   };
 }
 
-/** Parses one `requests[]` entry; returns `null` if required fields are missing. */
 export function parseLetterIncomingRequest(raw: unknown): LetterIncomingRequest | null {
   if (!isRecord(raw)) return null;
-  const id = nonEmptyString(raw.id);
-  const avibe = nonEmptyString(raw.avibe);
-  const address = nonEmptyString(raw.address);
+  const id = nonEmptyStr(raw.id);
+  const avibe = nonEmptyStr(raw.avibe);
+  const address = nonEmptyStr(raw.address);
   if (!id || !avibe || !address) return null;
+  const warning =
+    isRecord(raw.warning) && raw.warning.kind === 'other_avibe' && nonEmptyStr(raw.warning.friend)
+      ? ({ kind: 'other_avibe', friend: nonEmptyStr(raw.warning.friend)! } as const)
+      : null;
   return {
     id,
     avibe,
     address,
-    name: nullableString(raw.name),
-    wants: nullableString(raw.wants),
-    note: typeof raw.note === 'string' ? raw.note : '',
-    at: typeof raw.at === 'string' ? raw.at : '',
+    name: nullableStr(raw.name),
+    wants: nullableStr(raw.wants),
+    note: strOrEmpty(raw.note),
+    at: strOrEmpty(raw.at),
     same_owner_claim: raw.same_owner_claim === true,
-    warning: parseWarning(raw.warning),
-    key_changed_on: nullableString(raw.key_changed_on),
+    warning,
+    key_changed_on: nullableStr(raw.key_changed_on),
   };
 }
 
-/** Parses one `proposals[]` entry; returns `null` if required fields are missing. */
 export function parseLetterFriendProposal(raw: unknown): LetterFriendProposal | null {
   if (!isRecord(raw)) return null;
-  const id = nonEmptyString(raw.id);
-  const bot = nonEmptyString(raw.bot);
-  const address = nonEmptyString(raw.address);
+  const id = nonEmptyStr(raw.id);
+  const bot = nonEmptyStr(raw.bot);
+  const address = nonEmptyStr(raw.address);
   if (!id || !bot || !address) return null;
   return {
     id,
     bot,
     address,
-    reason: typeof raw.reason === 'string' ? raw.reason : '',
-    at: typeof raw.at === 'string' ? raw.at : '',
-    session: nullableString(raw.session),
+    reason: strOrEmpty(raw.reason),
+    at: strOrEmpty(raw.at),
+    session: nullableStr(raw.session),
   };
 }
 
-/** Parses one `sent[]` entry; returns `null` if required fields are missing or `state` is unknown. */
 export function parseLetterSentRequest(raw: unknown): LetterSentRequest | null {
   if (!isRecord(raw)) return null;
-  const id = nonEmptyString(raw.id);
-  const avibe = nonEmptyString(raw.avibe);
-  const address = nonEmptyString(raw.address);
+  const id = nonEmptyStr(raw.id);
+  const avibe = nonEmptyStr(raw.avibe);
+  const address = nonEmptyStr(raw.address);
   const by = parseActor(raw.by);
-  const state = parseSentState(raw.state);
-  if (!id || !avibe || !address || !by || !state) return null;
+  if (!id || !avibe || !address || !by || typeof raw.state !== 'string' || !SENT_STATES.has(raw.state)) {
+    return null;
+  }
   return {
     id,
     avibe,
     address,
-    note: typeof raw.note === 'string' ? raw.note : '',
-    at: typeof raw.at === 'string' ? raw.at : '',
+    note: strOrEmpty(raw.note),
+    at: strOrEmpty(raw.at),
     by,
-    state,
+    state: raw.state as SentFriendRequestState,
   };
 }
 
-/**
- * Parses `GET /api/mail/friends`. Returns `null` for malformed/broken 200 bodies so callers
- * treat them as failed reads rather than emptying loaded state.
- */
 export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
   if (!isRecord(raw)) return null;
   if (raw.available === false) {
@@ -308,8 +241,6 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
       sent: [],
     };
   }
-
-  // A valid available snapshot must carry `cannot_check` and all four arrays.
   if (
     typeof raw.cannot_check !== 'boolean'
     || !Array.isArray(raw.friends)
@@ -319,230 +250,100 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
   ) {
     return null;
   }
-
-  const friends: LetterFriend[] = [];
-  for (const item of raw.friends) {
-    const parsed = parseLetterFriend(item);
-    if (parsed) friends.push(parsed);
-  }
-  const requests: LetterIncomingRequest[] = [];
-  for (const item of raw.requests) {
-    const parsed = parseLetterIncomingRequest(item);
-    if (parsed) requests.push(parsed);
-  }
-  const proposals: LetterFriendProposal[] = [];
-  for (const item of raw.proposals) {
-    const parsed = parseLetterFriendProposal(item);
-    if (parsed) proposals.push(parsed);
-  }
-  const sent: LetterSentRequest[] = [];
-  for (const item of raw.sent) {
-    const parsed = parseLetterSentRequest(item);
-    if (parsed) sent.push(parsed);
-  }
-
   return {
     available: true,
-    cannot_check: raw.cannot_check === true,
-    friends,
-    requests,
-    proposals,
-    sent,
+    cannot_check: raw.cannot_check,
+    friends: parseItems(raw.friends, parseLetterFriend),
+    requests: parseItems(raw.requests, parseLetterIncomingRequest),
+    proposals: parseItems(raw.proposals, parseLetterFriendProposal),
+    sent: parseItems(raw.sent, parseLetterSentRequest),
   };
 }
 
-/**
- * Parses `GET /api/mail/friends/count`. Returns `null` for malformed/broken 200 bodies.
- */
 export function parseFriendsCountSnapshot(raw: unknown): FriendsCountSnapshot | null {
   if (!isRecord(raw)) return null;
   if (raw.available === false) {
     const reason = parseUnavailableReason(raw.reason);
-    return {
-      available: false,
-      ...(reason !== undefined ? { reason } : {}),
-      waiting: 0,
-    };
+    return { available: false, ...(reason !== undefined ? { reason } : {}), waiting: 0 };
   }
-  const waiting = wholeNonNegativeInt(raw.waiting);
-  if (waiting === null) return null;
-  return {
-    available: true,
-    waiting,
-  };
+  const waiting = wholeNonNegInt(raw.waiting);
+  return waiting === null ? null : { available: true, waiting };
 }
 
 export function parseFriendsRefusal(status: number, body: unknown): FriendsRefusal {
-  if (status === 403) return { error: 'forbidden' };
-  if (!isRecord(body) || typeof body.error !== 'string') {
-    return status === 503 ? { error: 'later' } : { error: 'unknown' };
-  }
-
-  switch (body.error) {
-    case 'invalid_address':
-      return { error: 'invalid_address' };
-    case 'unknown_avibe':
-      return { error: 'unknown_avibe' };
-    case 'self':
-      return { error: 'self' };
-    case 'already_friend':
-      return { error: 'already_friend' };
-    case 'already_asked':
-      return { error: 'already_asked' };
-    case 'limit': {
-      return { error: 'limit', retry_after: parseRetryAfterSeconds(body.retry_after) };
-    }
-    case 'no_own_mailbox':
-      return { error: 'no_own_mailbox' };
-    case 'confirm':
-      return {
-        error: 'confirm',
-        key_changed_on: typeof body.key_changed_on === 'string' ? body.key_changed_on : '',
-      };
-    case 'changed':
-      return { error: 'changed' };
-    case 'not_paired':
-      return { error: 'not_paired' };
-    case 'not_offered':
-      return { error: 'not_offered' };
-    case 'pair_again':
-      return { error: 'pair_again' };
-    case 'later':
-      return { error: 'later' };
-    default:
-      return { error: 'unknown' };
-  }
+  return parseLettersRefusal<FriendsRefusal>(status, body, FRIENDS_SIMPLE_SET, {
+    limit: (data) => ({
+      error: 'limit',
+      retry_after:
+        typeof data.retry_after === 'number' && Number.isFinite(data.retry_after) && data.retry_after >= 0
+          ? Math.ceil(data.retry_after)
+          : 0,
+    }),
+    confirm: (data) => ({ error: 'confirm', key_changed_on: strOrEmpty(data.key_changed_on) }),
+  });
 }
 
 export function parseFriendsAnswerOutcome(raw: unknown): FriendsAnswerOutcome | null {
   if (!isRecord(raw)) return null;
-  // Empty `{}` (or an object carrying only ignored unknown fields) has no `id`.
-  if (raw.id === undefined) {
-    return { kind: 'empty' };
-  }
+  if (raw.id === undefined) return { kind: 'empty' };
   const friend = parseLetterFriend(raw);
   if (friend) return { kind: 'friend', entry: friend };
   const sent = parseLetterSentRequest(raw);
   if (sent) return { kind: 'sent', entry: sent };
-  // Entry with an unrecognized future state is kept out (drawn as nothing).
   if (
-    nonEmptyString(raw.id) !== null
+    nonEmptyStr(raw.id) !== null
     && typeof raw.state === 'string'
-    && parseFriendState(raw.state) === null
-    && parseSentState(raw.state) === null
+    && !FRIEND_STATES.has(raw.state)
+    && !SENT_STATES.has(raw.state)
   ) {
     return { kind: 'empty' };
   }
   return null;
 }
 
-async function postFriendsRaw(
-  path: string,
-  payload: Record<string, unknown>,
-): Promise<{ status: number; body: unknown }> {
-  const res = await apiFetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const body = await readJsonOrNull(res);
-  if (!res.ok) {
-    throw new FriendsApiError(res.status, parseFriendsRefusal(res.status, body));
-  }
-  return { status: res.status, body };
+async function getParsed<T>(path: string, parse: (raw: unknown) => T | null, signal?: AbortSignal): Promise<T> {
+  const { status, body } = await fetchLettersJson(path, signal ? { signal } : undefined, makeError, parseFriendsRefusal);
+  const parsed = parse(body);
+  if (!parsed) throw makeError(status, { error: 'later' }, `Invalid response from ${path}`);
+  return parsed;
 }
 
-export function createFriendsClient(): FriendsClient {
+async function postParsed<T>(
+  path: string,
+  payload: Record<string, unknown>,
+  parse: (raw: unknown) => T | null,
+): Promise<T> {
+  const { status, body } = await postLettersJson(path, payload, makeError, parseFriendsRefusal);
+  const parsed = parse(body);
+  if (!parsed) throw makeError(status, { error: 'unknown' }, `Invalid response from ${path}`);
+  return parsed;
+}
+
+export function createFriendsClient() {
   return {
-    getCount: async (signal?: AbortSignal): Promise<FriendsCountSnapshot> => {
-      const res = await apiFetch('/api/mail/friends/count', signal ? { signal } : undefined);
-      const body = await readJsonOrNull(res);
-      if (!res.ok) {
-        throw new FriendsApiError(res.status, parseFriendsRefusal(res.status, body));
-      }
-      const parsed = parseFriendsCountSnapshot(body);
-      if (!parsed) {
-        throw new FriendsApiError(
-          res.status,
-          { error: 'later' },
-          'Invalid response from /api/mail/friends/count',
-        );
-      }
-      return parsed;
-    },
-
-    getFriends: async (signal?: AbortSignal): Promise<FriendsSnapshot> => {
-      const res = await apiFetch('/api/mail/friends', signal ? { signal } : undefined);
-      const body = await readJsonOrNull(res);
-      if (!res.ok) {
-        throw new FriendsApiError(res.status, parseFriendsRefusal(res.status, body));
-      }
-      const parsed = parseFriendsSnapshot(body);
-      if (!parsed) {
-        throw new FriendsApiError(
-          res.status,
-          { error: 'later' },
-          'Invalid response from /api/mail/friends',
-        );
-      }
-      return parsed;
-    },
-
-    addFriend: async ({ address, note, confirmed }) => {
-      const payload: Record<string, unknown> = { address };
-      if (note !== undefined && note.length > 0) payload.note = note;
-      if (confirmed === true) payload.confirmed = true;
-      const { status, body } = await postFriendsRaw('/api/mail/friends/add', payload);
-      const parsed = parseLetterSentRequest(body);
-      if (!parsed) {
-        throw new FriendsApiError(status, { error: 'unknown' }, 'Invalid response from /api/mail/friends/add');
-      }
-      return parsed;
-    },
-
-    answerRequest: async ({ id, answer }) => {
-      const { status, body } = await postFriendsRaw('/api/mail/friends/answer', { id, answer });
-      const parsed = parseFriendsAnswerOutcome(body);
-      if (!parsed) {
-        throw new FriendsApiError(status, { error: 'unknown' }, 'Invalid response from /api/mail/friends/answer');
-      }
-      return parsed;
-    },
-
-    answerProposal: async ({ id, answer, confirmed }) => {
-      const payload: Record<string, unknown> = { id, answer };
-      if (confirmed === true) payload.confirmed = true;
-      const { status, body } = await postFriendsRaw('/api/mail/friends/answer', payload);
-      const parsed = parseFriendsAnswerOutcome(body);
-      if (!parsed) {
-        throw new FriendsApiError(status, { error: 'unknown' }, 'Invalid response from /api/mail/friends/answer');
-      }
-      return parsed;
-    },
-
+    getCount: (signal?: AbortSignal) => getParsed('/api/mail/friends/count', parseFriendsCountSnapshot, signal),
+    getFriends: (signal?: AbortSignal) => getParsed('/api/mail/friends', parseFriendsSnapshot, signal),
+    addFriend: ({ address, note, confirmed }: { address: string; note?: string; confirmed?: boolean }) =>
+      postParsed(
+        '/api/mail/friends/add',
+        { address, ...(note ? { note } : {}), ...(confirmed ? { confirmed: true } : {}) },
+        parseLetterSentRequest,
+      ),
+    answerRequest: ({ id, answer }: { id: string; answer: FriendRequestAnswer }) =>
+      postParsed('/api/mail/friends/answer', { id, answer }, parseFriendsAnswerOutcome),
+    answerProposal: ({ id, answer, confirmed }: { id: string; answer: FriendProposalAnswer; confirmed?: boolean }) =>
+      postParsed(
+        '/api/mail/friends/answer',
+        { id, answer, ...(confirmed ? { confirmed: true } : {}) },
+        parseFriendsAnswerOutcome,
+      ),
     withdrawSent: async (id: string) => {
-      const { status, body } = await postFriendsRaw('/api/mail/friends/withdraw', { id });
-      if (!isRecord(body)) {
-        throw new FriendsApiError(status, { error: 'unknown' }, 'Invalid response from /api/mail/friends/withdraw');
-      }
+      await postParsed('/api/mail/friends/withdraw', { id }, (raw) => (isRecord(raw) ? true : null));
     },
-
-    againSent: async ({ id, confirmed }) => {
-      const payload: Record<string, unknown> = { id };
-      if (confirmed === true) payload.confirmed = true;
-      const { status, body } = await postFriendsRaw('/api/mail/friends/again', payload);
-      const parsed = parseLetterSentRequest(body);
-      if (!parsed) {
-        throw new FriendsApiError(status, { error: 'unknown' }, 'Invalid response from /api/mail/friends/again');
-      }
-      return parsed;
-    },
-
+    againSent: ({ id, confirmed }: { id: string; confirmed?: boolean }) =>
+      postParsed('/api/mail/friends/again', { id, ...(confirmed ? { confirmed: true } : {}) }, parseLetterSentRequest),
     removeFriend: async (id: string) => {
-      const { status, body } = await postFriendsRaw('/api/mail/friends/remove', { id });
-      if (!isRecord(body)) {
-        throw new FriendsApiError(status, { error: 'unknown' }, 'Invalid response from /api/mail/friends/remove');
-      }
+      await postParsed('/api/mail/friends/remove', { id }, (raw) => (isRecord(raw) ? true : null));
     },
   };
 }

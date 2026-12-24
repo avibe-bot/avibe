@@ -1,404 +1,147 @@
-// Data hook for a partner's mailbox on its card (owner-only).
-// Strictly gated on `/api/session`'s `letters: true` flag and owner role: when
-// absent or false, makes zero requests and opens zero event subscriptions.
-// Re-reads `GET /api/mail/mailboxes` on `mail.mailboxes.updated`, on stream
-// reconnect (`onConnected`), and on return from an overlay route (`useRouteSurfaceActive`),
-// guarding against stale out-of-order responses and transient `reason: "later"` blips.
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+// Partner mailbox hook + shared copy-with-selection-fallback hook.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { ApiContext } from '@/context/apiContextInstance';
-import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
-import { useLatestRef } from '@/lib/useLatestRef';
+import { copyTextToClipboard } from '@/lib/utils';
 
-import {
-  createLettersGatheredRefresh,
-  isDocumentHidden,
-  isTransientUnavailable as isLettersTransientUnavailable,
-  type LettersGatheredRefresh,
-} from './lettersRefresh';
 import {
   defaultPartnerMailboxClient,
   hasAnyOpenMailbox,
   isLastOpenMailbox,
-  PartnerMailboxApiError,
+  selectElementText,
   type MailboxRefusal,
   type PartnerMailboxBot,
   type PartnerMailboxesSnapshot,
 } from './partnerMailboxApi';
+import { useLettersResource, useMountedRef } from './useLettersResource';
 
 export type MailboxActionResult =
   | { ok: true; entry: PartnerMailboxBot }
   | { ok: false; refusal: MailboxRefusal };
 
-export interface PartnerMailboxState {
-  /** True only when `/api/session` reported `letters: true` for the owner and GET has not returned 403. */
-  enabled: boolean;
-  /** Full snapshot from `GET /api/mail/mailboxes`, or null before the first response. */
-  snapshot: PartnerMailboxesSnapshot | null;
-  /** This partner's mailbox entry, or null when it has never had one. */
-  entry: PartnerMailboxBot | null;
-  /** True while the first `GET /api/mail/mailboxes` has not yet answered. */
-  loading: boolean;
-  /** True when the initial read failed (or answered `reason: "later"`) and no snapshot is available yet. */
-  loadError: boolean;
-  /** True while no partner on this Avibe currently has an open mailbox. */
-  isFirstMailbox: boolean;
-  /** True when this partner is the only open mailbox on this Avibe. */
-  isLastMailbox: boolean;
-  /** True when the first mailbox is open locally but not yet registered at avibe.bot. */
-  registering: boolean;
-  refresh: () => Promise<void>;
-  suggestName: (signal?: AbortSignal) => Promise<string | null>;
-  openMailbox: (name: string) => Promise<MailboxActionResult>;
-  reopenMailbox: () => Promise<MailboxActionResult>;
-  addName: (name: string, note: string) => Promise<MailboxActionResult>;
-  restoreName: (name: string) => Promise<MailboxActionResult>;
-  changeName: (input: { name: string; note?: string; writes_from?: boolean }) => Promise<MailboxActionResult>;
-  closeName: (name: string) => Promise<MailboxActionResult>;
-  closeMailbox: () => Promise<MailboxActionResult>;
-}
+const COPY_FEEDBACK_MS = 2000;
+const EMPTY_MAILBOXES: PartnerMailboxesSnapshot = { available: true, avibe: null, bots: [] };
+const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
+  'name_taken', 'name_kept', 'last_name', 'writes_from', 'changed',
+  'not_paired', 'pair_again', 'not_offered', 'forbidden', 'unknown',
+]);
 
-interface ReadTicket {
-  controller: AbortController;
-  gen: number;
-  lifecycle: number;
-}
+/** Shared address-copy state (2 s checkmark + text-selection fallback when clipboard denies). */
+export function useCopyAddressFeedback() {
+  const mountedRef = useMountedRef();
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [selectFallback, setSelectFallback] = useState(false);
+  const timerRef = useRef<number | null>(null);
 
-function mergeBotEntry(
-  prev: PartnerMailboxesSnapshot | null,
-  entry: PartnerMailboxBot,
-): PartnerMailboxesSnapshot {
-  const base: PartnerMailboxesSnapshot = prev ?? { available: true, avibe: null, bots: [] };
-  const idx = base.bots.findIndex((item) => item.bot === entry.bot);
-  const nextBots = idx === -1
-    ? [...base.bots, entry]
-    : base.bots.map((item, i) => (i === idx ? entry : item));
-  return { ...base, bots: nextBots };
-}
-
-function shouldRefetchAfterRefusal(refusal: MailboxRefusal): boolean {
-  return (
-    refusal.error === 'name_taken'
-    || refusal.error === 'name_kept'
-    || refusal.error === 'last_name'
-    || refusal.error === 'writes_from'
-    || refusal.error === 'changed'
-    || refusal.error === 'not_paired'
-    || refusal.error === 'pair_again'
-    || refusal.error === 'not_offered'
-    || refusal.error === 'forbidden'
-    || refusal.error === 'unknown'
-  );
-}
-
-/** True when `GET /api/mail/mailboxes` reports a transient backend refusal rather than an actionable pairing state. */
-function isTransientUnavailable(next: PartnerMailboxesSnapshot): boolean {
-  return isLettersTransientUnavailable(next.available, next.reason);
-}
-
-export function usePartnerMailbox(bot: string): PartnerMailboxState {
-  const api = useContext(ApiContext);
-  const { letters, capabilities } = useInstanceAuthorization();
-  const routeSurfaceActive = useRouteSurfaceActive();
-  const lettersEnabled = letters === true && capabilities.is_instance_owner === true;
-
-  const [rawSnapshot, setRawSnapshot] = useState<PartnerMailboxesSnapshot | null>(null);
-  const [rawLoadError, setRawLoadError] = useState(false);
-  const [rawForbidden, setRawForbidden] = useState(false);
-
-  const snapshotRef = useRef<PartnerMailboxesSnapshot | null>(null);
-  const lettersEnabledRef = useLatestRef(lettersEnabled);
-  const routeSurfaceActiveRef = useLatestRef(routeSurfaceActive);
-  const lifecycleRef = useRef(0);
-  const generationRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const gatherRef = useRef<LettersGatheredRefresh | null>(null);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      abortRef.current?.abort();
-      abortRef.current = null;
-    };
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
   }, []);
 
-  const snapshot = lettersEnabled ? rawSnapshot : null;
-  const loadError = lettersEnabled ? rawLoadError : false;
-  const forbidden = lettersEnabled ? rawForbidden : false;
-  const loading = lettersEnabled && snapshot === null && !loadError && !forbidden;
-
-  useEffect(() => {
-    snapshotRef.current = snapshot;
-  }, [snapshot]);
-
-  const isTicketCurrent = useCallback(
-    (ticket: ReadTicket): boolean =>
-      mountedRef.current
-      && lettersEnabledRef.current
-      && ticket.lifecycle === lifecycleRef.current
-      && ticket.gen === generationRef.current,
-    [lettersEnabledRef],
+  const copy = useCallback(
+    async (address: string, key: string, fallbackNode: HTMLElement | null): Promise<boolean> => {
+      const ok = await copyTextToClipboard(address);
+      if (!mountedRef.current) return ok;
+      if (ok) {
+        setSelectFallback(false);
+        setCopiedKey(key);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => {
+          if (!mountedRef.current) return;
+          setCopiedKey(null);
+          timerRef.current = null;
+        }, COPY_FEEDBACK_MS);
+        return true;
+      }
+      selectElementText(fallbackNode);
+      setCopiedKey(null);
+      setSelectFallback(true);
+      return false;
+    },
+    [mountedRef],
   );
 
-  const prepareRead = useCallback((): ReadTicket | null => {
-    if (!lettersEnabledRef.current) return null;
-    if (isDocumentHidden() || !routeSurfaceActiveRef.current) {
-      return null;
-    }
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    return {
-      controller,
-      gen: ++generationRef.current,
-      lifecycle: lifecycleRef.current,
-    };
-  }, [lettersEnabledRef, routeSurfaceActiveRef]);
+  return { copiedKey, selectFallback, copy };
+}
 
-  const handleListSuccess = useCallback(
-    (ticket: ReadTicket, next: PartnerMailboxesSnapshot) => {
-      if (!isTicketCurrent(ticket)) return;
-      if (isTransientUnavailable(next)) {
-        // Transient `reason: "later"` counts as a failed read: retain any last good
-        // snapshot instead of replacing an open mailbox with "no mailbox yet".
-        if (snapshotRef.current === null) {
-          setRawLoadError(true);
-        }
-        return;
-      }
-      setRawSnapshot(next);
-      setRawLoadError(false);
-      setRawForbidden(false);
+function mergeBotEntry(prev: PartnerMailboxesSnapshot, entry: PartnerMailboxBot): PartnerMailboxesSnapshot {
+  const idx = prev.bots.findIndex((item) => item.bot === entry.bot);
+  const bots = idx === -1 ? [...prev.bots, entry] : prev.bots.map((item, i) => (i === idx ? entry : item));
+  return { ...prev, bots };
+}
+
+export function usePartnerMailbox(bot: string) {
+  const resource = useLettersResource<PartnerMailboxesSnapshot, MailboxRefusal>({
+    read: defaultPartnerMailboxClient.listMailboxes,
+    event: 'mailboxes',
+    empty: EMPTY_MAILBOXES,
+    shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
+  });
+  const { act, enabled, snapshot } = resource;
+
+  const runBotMutation = useCallback(
+    async (key: string, task: () => Promise<PartnerMailboxBot>): Promise<MailboxActionResult> => {
+      const res = await act(key, task, mergeBotEntry);
+      return res.ok ? { ok: true, entry: res.data } : res;
     },
-    [isTicketCurrent],
-  );
-
-  const handleListError = useCallback(
-    (ticket: ReadTicket, err: unknown) => {
-      if (!isTicketCurrent(ticket)) return;
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      if (err instanceof PartnerMailboxApiError && err.refusal.error === 'forbidden') {
-        setRawForbidden(true);
-        setRawSnapshot(null);
-        setRawLoadError(false);
-        return;
-      }
-      if (snapshotRef.current === null) {
-        setRawLoadError(true);
-      }
-    },
-    [isTicketCurrent],
-  );
-
-  const runListRead = useCallback((): Promise<void> => {
-    const ticket = prepareRead();
-    if (!ticket) return Promise.resolve();
-    return defaultPartnerMailboxClient
-      .listMailboxes(ticket.controller.signal)
-      .then(
-        (next) => handleListSuccess(ticket, next),
-        (err) => handleListError(ticket, err),
-      );
-  }, [handleListError, handleListSuccess, prepareRead]);
-
-  const refresh = useCallback((): Promise<void> => {
-    if (!lettersEnabledRef.current) return Promise.resolve();
-    if (isDocumentHidden() || !routeSurfaceActiveRef.current) {
-      gatherRef.current?.request();
-      return Promise.resolve();
-    }
-    gatherRef.current?.noteDirectRun();
-    return runListRead();
-  }, [lettersEnabledRef, routeSurfaceActiveRef, runListRead]);
-
-  // Shared gathered refresh scheduler (at most 1 read / 5s for events/reconnects,
-  // trailing event never lost, silent while hidden, 1 read on visibility return).
-  useEffect(() => {
-    if (!lettersEnabled) {
-      gatherRef.current = null;
-      return;
-    }
-    const gather = createLettersGatheredRefresh(
-      () => {
-        void runListRead();
-      },
-      {
-        isHidden: () => isDocumentHidden() || !routeSurfaceActiveRef.current,
-      },
-    );
-    gatherRef.current = gather;
-    return () => {
-      gather.dispose();
-      gatherRef.current = null;
-    };
-  }, [lettersEnabled, routeSurfaceActiveRef, runListRead]);
-
-  // Initial read, flag-off abort, and re-read whenever returning from an overlay route (e.g. Settings).
-  useEffect(() => {
-    if (!lettersEnabled) {
-      lifecycleRef.current += 1;
-      generationRef.current += 1;
-      abortRef.current?.abort();
-      abortRef.current = null;
-      return;
-    }
-    if (!routeSurfaceActive) {
-      gatherRef.current?.request();
-      return;
-    }
-    gatherRef.current?.noteDirectRun();
-    const ticket = prepareRead();
-    if (!ticket) return;
-    void defaultPartnerMailboxClient
-      .listMailboxes(ticket.controller.signal)
-      .then(
-        (next) => handleListSuccess(ticket, next),
-        (err) => handleListError(ticket, err),
-      );
-  }, [handleListError, handleListSuccess, lettersEnabled, prepareRead, routeSurfaceActive]);
-
-  // Live SSE (`mail.mailboxes.updated`) + reconnect catch-up (`onConnected`) + visibility return.
-  useEffect(() => {
-    if (!lettersEnabled) return;
-
-    const disconnect = api
-      ? api.connectWorkbenchEvents({
-          onConnected: () => {
-            gatherRef.current?.request();
-          },
-          onMailboxesUpdated: () => {
-            gatherRef.current?.request();
-          },
-        })
-      : undefined;
-
-    const onVisibilityChange = () => {
-      if (!isDocumentHidden()) {
-        gatherRef.current?.onVisible(true);
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
-    return () => {
-      disconnect?.();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [api, lettersEnabled]);
-
-  const runMutation = useCallback(
-    async (task: () => Promise<PartnerMailboxBot>): Promise<MailboxActionResult> => {
-      if (!lettersEnabledRef.current) {
-        return { ok: false, refusal: { error: 'later' } };
-      }
-      const startLifecycle = lifecycleRef.current;
-      try {
-        const entry = await task();
-        if (
-          mountedRef.current
-          && lettersEnabledRef.current
-          && startLifecycle === lifecycleRef.current
-        ) {
-          // Advance generation so any older in-flight GET cannot clobber this result.
-          generationRef.current += 1;
-          abortRef.current?.abort();
-          abortRef.current = null;
-          setRawSnapshot((prev) => mergeBotEntry(prev, entry));
-          setRawLoadError(false);
-          // Re-read in background to converge `avibe`, `registering`, and sibling Bots.
-          void refresh();
-        }
-        return { ok: true, entry };
-      } catch (err) {
-        const refusal: MailboxRefusal =
-          err instanceof PartnerMailboxApiError ? err.refusal : { error: 'later' };
-        if (
-          mountedRef.current
-          && lettersEnabledRef.current
-          && startLifecycle === lifecycleRef.current
-          && shouldRefetchAfterRefusal(refusal)
-        ) {
-          // A 403 on POST (e.g. stale CSRF) does not hide the section directly:
-          // surface the ordinary failure and re-read GET to confirm authority.
-          void refresh();
-        }
-        return { ok: false, refusal };
-      }
-    },
-    [lettersEnabledRef, refresh],
+    [act],
   );
 
   const suggestName = useCallback(
     async (signal?: AbortSignal): Promise<string | null> => {
-      if (!lettersEnabledRef.current) return null;
+      if (!enabled) return null;
       try {
-        const suggested = await defaultPartnerMailboxClient.suggestName(bot, signal);
-        return suggested || null;
+        return (await defaultPartnerMailboxClient.suggestName(bot, signal)) || null;
       } catch {
         return null;
       }
     },
-    [bot, lettersEnabledRef],
+    [bot, enabled],
   );
 
   const openMailbox = useCallback(
-    (name: string) => runMutation(() => defaultPartnerMailboxClient.openMailbox({ bot, name })),
-    [bot, runMutation],
+    (name: string) => runBotMutation(`open:${bot}`, () => defaultPartnerMailboxClient.openMailbox({ bot, name })),
+    [bot, runBotMutation],
   );
-
   const reopenMailbox = useCallback(
-    () => runMutation(() => defaultPartnerMailboxClient.openMailbox({ bot })),
-    [bot, runMutation],
+    () => runBotMutation(`reopen:${bot}`, () => defaultPartnerMailboxClient.openMailbox({ bot })),
+    [bot, runBotMutation],
   );
-
   const addName = useCallback(
     (name: string, note: string) =>
-      runMutation(() => defaultPartnerMailboxClient.addName({ bot, name, note })),
-    [bot, runMutation],
+      runBotMutation(`add:${bot}:${name}`, () => defaultPartnerMailboxClient.addName({ bot, name, note })),
+    [bot, runBotMutation],
   );
-
   const restoreName = useCallback(
-    (name: string) => runMutation(() => defaultPartnerMailboxClient.addName({ bot, name })),
-    [bot, runMutation],
+    (name: string) => runBotMutation(`restore:${bot}:${name}`, () => defaultPartnerMailboxClient.addName({ bot, name })),
+    [bot, runBotMutation],
   );
-
   const changeName = useCallback(
     (input: { name: string; note?: string; writes_from?: boolean }) =>
-      runMutation(() => defaultPartnerMailboxClient.changeName({ bot, ...input })),
-    [bot, runMutation],
+      runBotMutation(`change:${bot}:${input.name}`, () => defaultPartnerMailboxClient.changeName({ bot, ...input })),
+    [bot, runBotMutation],
   );
-
   const closeName = useCallback(
-    (name: string) => runMutation(() => defaultPartnerMailboxClient.closeMailbox({ bot, name })),
-    [bot, runMutation],
+    (name: string) => runBotMutation(`close:${bot}:${name}`, () => defaultPartnerMailboxClient.closeMailbox({ bot, name })),
+    [bot, runBotMutation],
   );
-
   const closeMailbox = useCallback(
-    () => runMutation(() => defaultPartnerMailboxClient.closeMailbox({ bot })),
-    [bot, runMutation],
+    () => runBotMutation(`close:${bot}`, () => defaultPartnerMailboxClient.closeMailbox({ bot })),
+    [bot, runBotMutation],
   );
 
-  const entry = useMemo(
-    () => snapshot?.bots.find((item) => item.bot === bot) ?? null,
-    [snapshot, bot],
-  );
-
+  const entry = useMemo(() => snapshot?.bots.find((item) => item.bot === bot) ?? null, [snapshot, bot]);
   const isFirstMailbox = useMemo(() => !hasAnyOpenMailbox(snapshot), [snapshot]);
   const isLastMailbox = useMemo(() => isLastOpenMailbox(snapshot, bot), [snapshot, bot]);
-  const registering = snapshot?.registering === true || entry?.registering === true;
 
   return {
-    enabled: lettersEnabled && !forbidden,
+    enabled,
     snapshot,
     entry,
-    loading,
-    loadError,
+    loading: resource.loading,
+    loadError: resource.loadError,
     isFirstMailbox,
     isLastMailbox,
-    registering,
-    refresh,
+    registering: snapshot?.registering === true || entry?.registering === true,
+    refresh: resource.refresh,
     suggestName,
     openMailbox,
     reopenMailbox,
@@ -409,3 +152,5 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
     closeMailbox,
   };
 }
+
+export type PartnerMailboxState = ReturnType<typeof usePartnerMailbox>;
