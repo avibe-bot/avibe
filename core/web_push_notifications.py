@@ -1170,6 +1170,10 @@ def _owners_hidden_from_session(
 ) -> list[str]:
     """Subscription owners who cannot read this Bot conversation."""
     from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
+    from storage.agent_session_rows import is_partner_topic
+
+    if is_partner_topic(session_id):
+        return list(user_keys)
 
     if not session_id or not is_bot_session_id(session_id) or not is_bot_session(conn, session_id):
         return []

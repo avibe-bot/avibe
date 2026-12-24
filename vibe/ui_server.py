@@ -3462,6 +3462,9 @@ async def current_instance_permissions_resource_access_put(
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
+
+
 _PROJECT_RESOURCE_PATHS = (
     ("project", re.compile(r"^/api/projects/([^/]+)(?:/agents-md)?$")),
     ("session", re.compile(r"^/api/sessions/([^/]+)(?:/.*)?$")),
@@ -3506,6 +3509,17 @@ def enforce_project_role_capabilities():
     from storage import project_access_service
     from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
+    if resource and resource[0] == "session" and is_partner_topic(resource[1]):
+        with _projects_engine().connect() as conn:
+            if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
+                return jsonify({"ok": False, "error": "not_found"}), 404
+        # No controller, Agent, upload or draft writes on this history surface.
+        suffix = request.path.split("/", 4)
+        if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
+            "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
+        })) or (len(suffix) == 4 and request.method in {"PATCH", "DELETE"}):
+            return None
+        return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
         session_id = resource[1]
         suffix = request.path.split("/", 4)
@@ -13588,6 +13602,11 @@ async def sessions_update(session_id: str):
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    if is_partner_topic(session_id):
+        if payload == {"status": "active"}:
+            return await _partner_topic_archive(session_id, False)
+        if not isinstance(payload, dict) or set(payload) - {"title", "pinned", "project_id", "confirm_shared"}:
+            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if isinstance(payload, dict) and "project_id" in payload:
         context = _request_authorization_context()
 
@@ -13937,6 +13956,25 @@ async def _archive_publish_run_updates(
         )
 
 
+async def _partner_topic_archive(session_id: str, archived: bool):
+    from storage.workbench_sessions_service import set_partner_topic_archived
+    from vibe.sse_broker import broker
+
+    context = _request_authorization_context()
+
+    def commit():
+        with _projects_engine().begin() as conn:
+            return set_partner_topic_archived(conn, session_id, archived, authorization_context=context)
+
+    try:
+        session = await asyncio.to_thread(commit)
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    broker.publish("session.activity", {"session_id": session_id, "scope_id": session["scope_id"],
+                                        "event": "archived" if archived else "created"})
+    return jsonify(session)
+
+
 @app.route("/api/sessions/<session_id>", methods=["DELETE"])
 async def sessions_archive(session_id: str):
     """Permanently archive a session and reclaim its bound resources.
@@ -13957,6 +13995,8 @@ async def sessions_archive(session_id: str):
     from storage.models import show_pages
     from vibe.sse_broker import broker
 
+    if is_partner_topic(session_id):
+        return await _partner_topic_archive(session_id, True)
     engine = await asyncio.to_thread(_projects_engine)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID:
         return _reserved_session_response(
@@ -14528,7 +14568,7 @@ def _request_can_read_media_row(conn, token: str, row: dict[str, Any]) -> bool:
         from vibe.authorization import instance_owner_context
 
         return any(
-            (privileged and not is_bot_session(conn, session_id))
+            (privileged and not is_partner_topic(session_id) and not is_bot_session(conn, session_id))
             or project_access_service.role_allows(
                 project_access_service.get_effective_session_role(
                     conn, context or instance_owner_context(), session_id, bot_conversation=True,
@@ -16293,6 +16333,8 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
+    if is_partner_topic(session_id):
+        return event_type == "session.activity" and _partner_topic_event_allowed(context)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 
@@ -16587,6 +16629,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 
 
 @track_read_op("ui_sse_enrichment")
+def _partner_topic_event_allowed(context):
+    from storage import project_access_service
+
+    with _projects_engine().connect() as conn:
+        return project_access_service.can_read_partner_topic(conn, context)
+
+
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
@@ -16605,6 +16654,8 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             from storage import project_access_service
 
             if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
+                return None
+            if is_partner_topic(data["session_id"]) and not _partner_topic_event_allowed(context):
                 return None
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:

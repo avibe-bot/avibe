@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Optional, Sequence
 
 from sqlalchemy import Integer, and_, cast, func, insert, or_, select, update
 
+from storage.agent_session_rows import require_runnable_session
 from storage.models import agent_runs, agent_sessions, agents, run_definitions, runtime_records
 
 if TYPE_CHECKING:
@@ -853,6 +854,8 @@ def upsert_definition_in_connection(
     refused and the caller's transaction must not persist anything that depended on
     it.
     """
+    require_runnable_session(values.get("session_id"))
+    require_runnable_session(values.get("callback_session_id"))
     bg = _background()
 
     existing = conn.execute(
@@ -932,6 +935,8 @@ def enqueue_run_in_connection(conn: Any, values: dict[str, Any]) -> None:
     The event snapshot is deferred to the transaction, so subscribers are told about
     a run only once the row they would read is committed.
     """
+    require_runnable_session(values.get("session_id"))
+    require_runnable_session(values.get("callback_session_id"))
     bg = _background()
 
     existing = conn.execute(

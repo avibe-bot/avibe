@@ -124,6 +124,10 @@ class Digests:
             return None, previous
 
     async def refresh(self, sid, caller, wait, *, authority: AuthorizationContext):
+        from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
+
+        if is_partner_topic(sid):
+            return dict(ok=False, code=TOPIC_NOT_RUNNABLE, session_id=sid)
         refusal, previous = await asyncio.to_thread(self._read, caller, sid, authority)
         if refusal and refusal['code'] not in ('cooling', 'cooling_none'):
             return refusal

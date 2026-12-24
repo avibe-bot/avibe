@@ -78,7 +78,7 @@ from storage import quota_continuations as quota
 from storage import quota_notices
 from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
-from storage.agent_session_rows import accept_backend_handoff, decode_session_value, reserve_write_lock
+from storage.agent_session_rows import accept_backend_handoff, TOPIC_NOT_RUNNABLE, is_partner_topic, decode_session_value, require_runnable_session, reserve_write_lock
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
 from storage.background import (
@@ -2300,6 +2300,7 @@ class SessionTurnManager:
         binding: dict[str, Any] | None,
     ) -> tuple[_RuntimeStartOwner, RuntimeActivationRegistry | None]:
         """Resolve an off-loop start owner purely in memory from a pre-read Session binding."""
+        require_runnable_session(session_id)
         durable_backend = str((binding or {}).get("agent_backend") or "").strip()
         requested_backend = str(backend or "").strip()
         session_anchor = str((binding or {}).get("session_anchor") or "").strip()
@@ -4339,6 +4340,8 @@ class SessionTurnManager:
     ) -> DeliveryResult:
         """Execute the private durable P0/P1/P3 ownership state machine."""
 
+        if is_partner_topic(request.session_id):
+            return DeliveryResult(None, None, "refused", reason=TOPIC_NOT_RUNNABLE)
         if not request.session_id:
             raise ValueError("Session delivery requires a Session id")
         if request.priority not in {"p0", "p1", "p3"}:
@@ -13370,6 +13373,7 @@ class SessionTurnManager:
         delivery_intent: Literal["queue", "replace", "steer"] = "queue",
     ) -> TurnSubmissionResult:
         """Admit one caller through the durable Delivery owner."""
+        require_runnable_session(session_id)
         from core.message_priority import priority_for_delivery_intent
 
         priority = priority_for_delivery_intent(delivery_intent)
@@ -15177,6 +15181,7 @@ class SessionTurnManager:
         expected_delivery_id: str | None = None,
     ) -> dict:
         """Promote the exact Delivery ordering head through empty P1."""
+        require_runnable_session(session_id)
         await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
         with self._sqlite_engine().connect() as conn:

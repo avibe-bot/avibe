@@ -41,6 +41,8 @@ from storage.agent_session_rows import (
     get_or_create_agent_session_row,
     insert_superseded_native_snapshot,
     is_bot_session_id,
+    is_partner_topic,
+    require_runnable_session,
     is_reserved_bot_session,
     new_session_id,
     normalize_workdir,
@@ -1097,6 +1099,7 @@ class SQLiteSessionsService:
         workdir: str | None = None,
     ) -> str | None:
         """Bind a backend-native session id to the stable Vibe session row."""
+        require_runnable_session(session_anchor)
         now = _utc_now_iso()
         persisted_agent_name = (
             _catalog_agent_name_value(vibe_agent_id, vibe_agent_name)
@@ -1265,6 +1268,7 @@ class SQLiteSessionsService:
         preserved ``create_once`` rebind pins "no model" on purpose, D3). Filling
         it here would turn the first turn into the thing the rebind was preventing
         -- the Agent's current default becoming the session's pinned model."""
+        require_runnable_session(session_id)
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
             pinned = explicit_override_names(
@@ -1337,6 +1341,7 @@ class SQLiteSessionsService:
         that still holds that route and every value this moves changes, so a Session the user
         switched meanwhile keeps the choice. Returns True when the row changed.
         """
+        require_runnable_session(session_id)
         values: dict[str, Any] = {}
         statement = agent_sessions.update().where(agent_sessions.c.id == str(session_id))
         for column in ("model", "agent_id", "agent_name", "agent_backend"):
@@ -1371,6 +1376,7 @@ class SQLiteSessionsService:
         vibe_agent_backend: str | None = None,
     ) -> str | None:
         """Bind a backend-native session id to an already-reserved Vibe session row."""
+        require_runnable_session(session_id)
         now = _utc_now_iso()
         encoded_session_id = encode_session_value(native_session_id)
         values = {
@@ -2577,6 +2583,7 @@ class SQLiteSessionsService:
                 scopes.c.scope_type,
                 scopes.c.native_id,
             ).join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+            .where(agent_sessions.c.visibility != "topic")
         ).mappings()
         result: dict[str, dict[str, dict[str, Any]]] = {}
         for row in rows:
@@ -2892,6 +2899,7 @@ def _delete_agent_session_rows(
         return 0
     # A damaged Bot may match a scoped clear. Leave it and its dependents alone,
     # without blocking cleanup of ordinary rows selected by the same sweep.
+    session_ids = [sid for sid in session_ids if not is_partner_topic(sid)]
     if any(is_bot_session_id(sid) for sid in session_ids):
         reserve_write_lock(conn)
         session_ids = [sid for sid in session_ids if not _skip_reserved_bot_teardown(conn, sid)]

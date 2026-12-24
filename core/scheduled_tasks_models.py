@@ -32,7 +32,7 @@ from core.message_context import (
 from core.runtime_activation import RuntimeActivationIdentity
 from core.runtime_work import OUTAGE_RECHECK_SECONDS
 from modules.im import MessageContext
-from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
+from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic, reserve_write_lock, session_is_runtime_owned
 from storage.background import (
     COMMAND_SNAPSHOT_METADATA_KEY,
     SQLiteBackgroundTaskStore,
@@ -875,6 +875,8 @@ def resolve_session_id_target(
     # send the reader looking for a session that is sitting right there in their inbox.
     # The run still settles ``failed`` naming the reserved session, which is the
     # visible outcome that matters.
+    if is_partner_topic(raw):
+        raise UnresolvableSessionTarget(TOPIC_NOT_RUNNABLE, session_id=raw, reason=TOPIC_NOT_RUNNABLE)
     if session_is_runtime_owned(session_id=raw, visibility=row["visibility"]):
         raise UnresolvableSessionTarget(
             f"agent session is reserved for the runtime and accepts no turn: {raw}",
