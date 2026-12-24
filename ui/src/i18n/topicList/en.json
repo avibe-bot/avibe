@@ -76,10 +76,6 @@
     "sessionFork": "Fork topic",
     "sessionForkUnavailable": "This topic has no agent history to fork yet.",
     "sessionArchive": "Archive topic",
-    "archiveSession": {
-      "title": "Archive this topic permanently?",
-      "noReclaim": "No scheduled tasks or watches are linked to this topic."
-    },
     "sessionsLoading": "Loading topics…",
     "sessionsEmpty": "No topics in this project.",
     "untitledSession": "Untitled topic",
@@ -164,7 +160,7 @@
     "untitled": "Untitled topic",
     "archived": {
       "sendBlocked": "This topic is archived and read-only.",
-      "editBlocked": "This topic is archived and can no longer be changed."
+      "editBlocked": "This topic is archived and can't be changed while archived."
     },
     "selection": {
       "askInNew": "Ask in a new topic",
@@ -319,5 +315,8 @@
     "topicRouteChangedElsewhere": "This Telegram topic was changed elsewhere. Reloaded; choose again.",
     "placeTopic": "this Telegram topic",
     "showMessageTypesSublineTopic": "Progress shown in this Telegram topic"
+  },
+  "archived": {
+    "empty": "No archived topics."
   }
 }

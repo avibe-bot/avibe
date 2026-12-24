@@ -29,6 +29,7 @@ import type { TopicRowData } from '@/lib/topicList/types';
 import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { BotStrip } from '../bots/BotStrip';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
@@ -403,6 +404,8 @@ export function TopicsHome({
             {t('projects.loadFailed')}
           </button>
         )}
+
+        <ArchivedChatsRow variant="phone" onOpen={captureListForReturn} />
 
         <TopicRowMenu
           topic={menuState?.topic ?? null}

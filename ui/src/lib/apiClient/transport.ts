@@ -398,6 +398,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
       path.startsWith(`${sessionPrefix}/`) ||
       path.startsWith('/api/sessions?') ||
       path === '/api/sessions' ||
+      path.startsWith('/api/archived-chats') ||
       path.startsWith('/api/workbench/projects-bootstrap') ||
       path.startsWith('/api/inbox?') ||
       path === '/api/inbox',

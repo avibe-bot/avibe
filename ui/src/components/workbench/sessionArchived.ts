@@ -79,6 +79,46 @@ export const isSessionArchivedConflict = (status: number, body: unknown): boolea
 export const isSessionArchivedError = (err: unknown): boolean =>
   (err as { code?: unknown } | null | undefined)?.code === 'session_archived';
 
+/** The scope_id prefix for Avibe project-bound sessions (mirrors
+ *  ``storage/project_access_service.py`` ``PROJECT_SCOPE_PREFIX``). */
+export const PROJECT_SCOPE_PREFIX = 'avibe::project::';
+
+/** Whether an archived session is structurally eligible for restore on the Web
+ *  UI (mirrors ``storage/workbench_sessions_service.py`` ``restore_session``):
+ *  chat-app sessions (non-project scope_id), Bot main chats, background/system
+ *  rows, and rows marked ``restorable: false`` never offer the Bring back button. */
+export const isSessionRestorableShape = (session: WorkbenchSession | null): boolean => {
+  if (!session || session.status !== 'archived') return false;
+  if (session.restorable === false) return false;
+  if (session.id === WORKSPACE_NOTICE_SESSION_ID || isBotSessionId(session.id)) return false;
+  if (session.visibility === 'background' || session.visibility === 'system') return false;
+  if (session.scope_id !== null && !session.scope_id.startsWith(PROJECT_SCOPE_PREFIX)) return false;
+  return true;
+};
+
+/** Apply a server-confirmed restore to the loaded row.
+ *
+ *  Identity-stable when the row already says active or belongs to another
+ *  session, so a duplicate SSE after a local restore does not churn state. */
+export const markSessionRestored = (
+  prev: WorkbenchSession | null,
+  sessionId: string,
+  patch?: {
+    scope_id?: string | null;
+    project_id?: string | null;
+    visibility?: 'foreground' | 'background' | 'system';
+  },
+): WorkbenchSession | null => {
+  if (!prev || prev.id !== sessionId || prev.status !== 'archived') return prev;
+  return {
+    ...prev,
+    status: 'active',
+    ...(patch && 'scope_id' in patch ? { scope_id: patch.scope_id ?? null } : {}),
+    ...(patch && 'project_id' in patch ? { project_id: patch.project_id ?? null } : {}),
+    ...(patch?.visibility ? { visibility: patch.visibility } : {}),
+  };
+};
+
 /** Apply that server truth to the loaded row.
  *
  *  Identity-stable when the row already says archived (so it cannot spin a

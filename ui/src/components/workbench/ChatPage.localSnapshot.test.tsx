@@ -37,10 +37,12 @@ const mocks = vi.hoisted(() => ({
     getSessionActivity: vi.fn(),
     getSessionActivityGroup: vi.fn(),
     getSessionBootstrap: vi.fn(),
+    getSessionDraft: vi.fn(),
     getTurnState: vi.fn(),
     getWorkbenchPrefs: vi.fn(),
     listSessionMessages: vi.fn(),
     listSessionQueue: vi.fn(),
+    restoreSession: vi.fn(),
     waitForAgentActivityConfigMutations: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
@@ -414,10 +416,12 @@ beforeEach(() => {
   mocks.api.getSessionActivity.mockResolvedValue({ groups: [] });
   mocks.api.getSessionActivityGroup.mockResolvedValue({});
   mocks.api.getSessionBootstrap.mockReturnValue(live.promise);
+  mocks.api.getSessionDraft.mockResolvedValue({ text: '' });
   mocks.api.getTurnState.mockResolvedValue(idleTurnState);
   mocks.api.getWorkbenchPrefs.mockResolvedValue({});
   mocks.api.listSessionMessages.mockReturnValue(new Promise(() => {}));
   mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+  mocks.api.restoreSession.mockResolvedValue({ session: bootstrap([]).session });
   mocks.api.waitForAgentActivityConfigMutations.mockResolvedValue(undefined);
   mocks.api.onSessionArchived.mockReturnValue(() => {});
   mocks.api.probeShowPageAccess.mockReturnValue(new Promise(() => {}));
@@ -657,7 +661,8 @@ describe('ChatPage conversation snapshot', () => {
       [message('m1', 'Pick one', { content: { quick_replies: ['Yes', 'No'] } })],
       { session: { status: 'archived', archived_at: '2026-11-04T00:00:00Z' } },
     )));
-    await waitFor(() => expect(composerState()).toBe('true'));
+    await waitFor(() => expect(composerState()).toBe('absent'));
+    expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull();
     expect((screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByTestId('route-picker')).toBeNull();
   });
@@ -1715,5 +1720,68 @@ describe('Show Page entry stages the build request', () => {
     expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
     expect(mocks.stageLine).not.toHaveBeenCalled();
     expect(mocks.focusInput).not.toHaveBeenCalled();
+  });
+});
+
+describe('ChatPage live archive and restore transitions', () => {
+  const RESTORABLE_SESSION = 'seschat0001';
+
+  it('stays on the chat when SSE archived arrives, shows Bring back, and restores silently without reload', async () => {
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'original message', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+        draft: { text: 'pre-archive draft', updated_at: '2026-11-04T00:00:00Z' },
+      }),
+    );
+    mocks.api.restoreSession.mockResolvedValue({
+      session: bootstrap([], {
+        session: { id: RESTORABLE_SESSION, status: 'active', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }).session,
+    });
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('original message');
+    await waitFor(() => expect(composerState()).toBe('false'));
+
+    // Another tab archives this chat -> ChatPage stays mounted (does not navigate away) and swaps composer for ArchivedChatBar.
+    await act(async () => {
+      mocks.events?.onSessionActivity?.({ session_id: RESTORABLE_SESSION, scope_id: null, event: 'archived' });
+    });
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+    expect(composerState()).toBe('absent');
+    expect(screen.getByText('original message')).toBeTruthy();
+
+    // Clicking Bring back calls POST /restore and brings the live composer back without resurrecting pre-archive draft.
+    fireEvent.click(screen.getByRole('button', { name: 'chat.archived.restore' }));
+    await waitFor(() => expect(mocks.api.restoreSession).toHaveBeenCalledWith(RESTORABLE_SESSION));
+    await waitFor(() => expect(composerState()).toBe('false'));
+    expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
+    expect(screen.getByTestId('composer').getAttribute('data-draft')).toBe('');
+  });
+
+  it('switches an archived chat back to live composer in another open window when SSE restored arrives', async () => {
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'archived history', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'archived', scope_id: 'avibe::project::proj_a', project_id: 'proj_a' },
+      }),
+    );
+    mocks.api.getSessionDraft.mockResolvedValue({ text: '' });
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('archived history');
+    await waitFor(() => expect(document.querySelector('[data-archived-chat-bar]')).not.toBeNull());
+    expect(composerState()).toBe('absent');
+
+    // Another window restores this chat -> SSE restored brings back the live composer in place without reload.
+    await act(async () => {
+      mocks.events?.onSessionActivity?.({
+        session_id: RESTORABLE_SESSION,
+        scope_id: 'avibe::project::proj_a',
+        project_id: 'proj_a',
+        event: 'restored',
+        visibility: 'foreground',
+      });
+    });
+    await waitFor(() => expect(composerState()).toBe('false'));
+    expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
+    expect(screen.getByText('archived history')).toBeTruthy();
   });
 });

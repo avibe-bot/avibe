@@ -141,6 +141,9 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
       if (envelope.data.event === 'archived') {
         clearSessionDraftCaches(envelope.data.session_id);
       }
+      if (envelope.data.event === 'archived' || envelope.data.event === 'restored') {
+        transport.clearReadCacheMatching((path) => path.startsWith('/api/archived-chats'));
+      }
       applyLocalStoreSessionActivity(envelope.data);
     } else {
       transport.clearReadCacheMatching((path) => path.startsWith('/api/inbox') || path.startsWith('/api/sessions'));

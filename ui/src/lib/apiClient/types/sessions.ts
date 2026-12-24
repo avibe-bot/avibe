@@ -84,6 +84,32 @@ export type WorkbenchSession = {
   updated_at: string;
   last_active_at: string | null;
   metadata: Record<string, unknown>;
+  /** Optional server-provided restore hint on an archived session. */
+  restorable?: boolean;
+};
+
+export type ArchivePreview = {
+  tasks: number;
+  watches: number;
+  runs: number;
+  queued: number;
+  show_page_online?: boolean;
+};
+
+export type ArchivedChatRow = {
+  id: string;
+  title: string | null;
+  project_id: string | null;
+  project_name: string | null;
+  archived_at: string;
+  restorable: boolean;
+  code: string | null;
+};
+
+export type ArchivedChatsPage = {
+  total: number;
+  rows: ArchivedChatRow[];
+  next: string | null;
 };
 
 export type WorkbenchSessionReadResult = {

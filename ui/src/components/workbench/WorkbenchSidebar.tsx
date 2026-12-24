@@ -55,6 +55,7 @@ import { LazyNewProjectDialog } from './LazyNewProjectDialog';
 
 /** Start fetching the new-project dialog ahead of the press that opens it. */
 const preloadNewProjectDialog = () => { void LazyNewProjectDialog.preload().catch(() => {}); };
+import { ArchivedChatsRow } from './ArchivedChatsRow';
 import { ProjectAgentsMdDialog } from './ProjectAgentsMdDialog';
 import { ProjectSettingsDialog } from './ProjectSettingsDialog';
 import { SortableProjectList, type ProjectDragHandle } from './SortableProjectList';
@@ -1458,6 +1459,7 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = ({ onOp
               {t('workbench.sessionsLoadMore')}
             </button>
           )}
+          {projectsOpen && <ArchivedChatsRow variant="sidebar" />}
         </div>
       </div>
       )}
