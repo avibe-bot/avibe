@@ -353,5 +353,8 @@
     "topicRouteChangedElsewhere": "这个 Telegram 话题的设置已在别处变更，已重新加载，请再选一次。",
     "placeTopic": "这个 Telegram 话题",
     "showMessageTypesSublineTopic": "Telegram 话题里能看到的过程"
+  },
+  "waits": {
+    "subtitle": "伙伴和话题约好的事：到点叫醒，或等一件事发生。"
   }
 }

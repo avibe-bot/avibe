@@ -8,7 +8,10 @@ import type {
   HarnessRunsParams,
   HarnessRunsResult,
   HarnessTask,
+  HarnessTaskRunNowResult,
   HarnessTasksResult,
+  HarnessWaitsParams,
+  HarnessWaitsResult,
   HarnessWaitsCountsResult,
   HarnessWatch,
   HarnessWatchesResult,
@@ -21,6 +24,7 @@ export function createHarnessApi(transport: ApiTransport) {
     getCachedJson,
     deleteJson,
     patchJson,
+    postJson,
   } = transport;
 
   const parseFiniteCount = (value: unknown): number | null =>
@@ -148,15 +152,39 @@ export function createHarnessApi(transport: ApiTransport) {
       if (params?.page) search.set('page', String(params.page));
       if (params?.limit) search.set('limit', String(params.limit));
       const qs = search.toString();
-      return getCachedJson<HarnessRunsResult>(
-        qs ? `/api/harness/runs?${qs}` : '/api/harness/runs',
-        undefined,
-        opts,
-      );
+      const path = qs ? `/api/harness/runs?${qs}` : '/api/harness/runs';
+      if (opts?.handleError === false) {
+        return readHarnessDefinitionJson<HarnessRunsResult>(path, { handleError: false });
+      }
+      return getCachedJson<HarnessRunsResult>(path, undefined, opts);
     },
     getHarnessRun: (runId: string): Promise<{ ok: boolean; run: HarnessRun }> =>
       getCachedJson<{ ok: boolean; run: HarnessRun }>(
         `/api/harness/runs/${encodeURIComponent(runId)}`,
+      ),
+    listHarnessWaits: (
+      params?: HarnessWaitsParams,
+      opts?: { handleError?: boolean; cache?: boolean },
+    ): Promise<HarnessWaitsResult> => {
+      const search = new URLSearchParams();
+      if (params?.group) search.set('group', params.group);
+      if (params?.owner) search.set('owner', params.owner);
+      if (params?.q) search.set('q', params.q);
+      if (params?.page) search.set('page', String(params.page));
+      if (params?.limit) search.set('limit', String(params.limit));
+      const qs = search.toString();
+      const path = qs ? `/api/harness/waits?${qs}` : '/api/harness/waits';
+      // When handleError is false, still reject non-2xx silently (instead of
+      // resolving an error payload as an empty list) so callers retain prior rows.
+      if (opts?.handleError === false) {
+        return readHarnessDefinitionJson<HarnessWaitsResult>(path, { handleError: false });
+      }
+      return getCachedJson<HarnessWaitsResult>(path, undefined, opts);
+    },
+    runHarnessTaskNow: (taskId: string): Promise<HarnessTaskRunNowResult> =>
+      postJson<HarnessTaskRunNowResult>(
+        `/api/harness/tasks/${encodeURIComponent(taskId)}/run`,
+        {},
       ),
   };
 }
