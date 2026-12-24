@@ -867,8 +867,15 @@ class BotService:
                 raise BotError("bot_main_not_removable", "The main Bot cannot be removed", status=409)
             VibeAgentStore._require_manageable_agent(conn, bot.agent, user_context=context)
             record = dict(agent_bot_record(bot.agent) or {})
-            record["removed_at"] = _now()
+            from core import mail_names
+
+            now = datetime.now(timezone.utc)
+            record["removed_at"] = now.isoformat()
             self._write_record(conn, bot.agent, record)
+            closed = mail_names.close_mailbox(conn, handle, now)
+        if closed:
+            from vibe.sse_broker import broker
+            broker.publish(mail_names.UPDATED, {})
         publish_bots_changed(handle)
         return bot
 
