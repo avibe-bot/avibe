@@ -150,6 +150,9 @@ def test_schema_value_exception_is_limited_to_the_declared_file_and_property_pat
     registry["schema_absence_checks"] = [{
         "id": "A3", "source_file": "normative.md", "start_marker": "Forbidden:",
         "scope_globs": ["**/*.schema.json"],
+        "allowed_fields": [{
+            "file": "source.schema.json", "property_path": ["properties", "selection", "properties", "retired_value"],
+        }],
         "allowed_property_values": [{
             "file": "source.schema.json",
             "property_path": ["allOf", 0, "then", "properties", "vendor"],
@@ -158,11 +161,17 @@ def test_schema_value_exception_is_limited_to_the_declared_file_and_property_pat
     }]
     _write(root, "docs/plans/model-hub-contracts/mirror-registry.json", json.dumps(registry))
     _write(root, "normative.md", "Forbidden: `follow | custom`, `retired_value`\n")
-    baseline = {"allOf": [{"then": {"properties": {"vendor": {"const": "custom"}}}}]}
+    baseline = {
+        "allOf": [{"then": {"properties": {"vendor": {"const": "custom"}}}}],
+        "properties": {"selection": {"properties": {"retired_value": {}}, "required": ["retired_value"]}},
+    }
     _write(root, "source.schema.json", json.dumps(baseline))
     assert check(root)["ok"]
 
     for mutation, expected in [
+        ({"properties": {"model": {"properties": {"retired_value": {}}}}}, "retired_value"),
+        ({"properties": {"selection": {"properties": {"retired_value": {"enum": ["retired_value"]}}}}}, "retired_value"),
+        ({"required": ["retired_value"]}, "retired_value"),
         ({"properties": {"custom": {"type": "string"}}}, "custom"),
         ({"properties": {"policy": {"enum": ["custom"]}}}, "custom"),
         ({"properties": {"policy": {"const": "custom"}}}, "custom"),
@@ -183,8 +192,8 @@ def test_schema_value_exception_is_limited_to_the_declared_file_and_property_pat
     _write(root, "source.schema.json", json.dumps(baseline))
     _write(root, "other.schema.json", json.dumps(baseline))
     assert check(root)["findings"] == [{
-        "kind": "retired_schema_token", "domain": "A3", "file": "other.schema.json", "value": "custom",
-    }]
+        "kind": "retired_schema_token", "domain": "A3", "file": "other.schema.json", "value": value,
+    } for value in ("custom", "retired_value")]
 
 
 def test_reuses_first_read_and_consumer_tree_only_within_one_input(source_repo, monkeypatch):

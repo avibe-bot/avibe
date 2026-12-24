@@ -254,6 +254,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
         return
     body = {key: value for key, value in display.items()
             if key not in ('revision', 'revised_at', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
+    text = body.pop('text', '') or ''
     body['kind'] = 'output'
     body['revision_successor'] = True
     if body.get('withdrawn') and display.get('revised_at'):
@@ -263,7 +264,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     _one(conn.exec_driver_sql('''
         INSERT INTO messages(id,session_id,platform,author,type,source,content_text,content_json,metadata_json,
             created_at,updated_at,delivered_at,read_at) VALUES(?,?,'avibe','agent','output','agent',?,?,'{}',?,?,?,?)
-    ''', (successor_id, sid, body.get('text') or '', json.dumps(body), at, at, at, at)))
+    ''', (successor_id, sid, text, json.dumps(body), at, at, at, at)))
     stamp_message(conn, sid, successor_id)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
@@ -271,6 +272,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
 
 
 def _owns_unanswered_head(conn, split):
+    from storage.message_deliveries import TOPIC_INPUT
     from storage.messages_service import TRANSCRIPT_TYPES
 
     # Accepted input from any route protects the display. A queued owner
@@ -288,9 +290,9 @@ def _owns_unanswered_head(conn, split):
               SELECT 1 FROM messages later WHERE later.session_id=h.session_id
                 AND coalesce(later.delivered_at,later.created_at) >= coalesce(m.delivered_at,m.created_at)
                 AND (coalesce(later.delivered_at,later.created_at),later.id) > (coalesce(m.delivered_at,m.created_at),m.id)
-                AND later.type IN ({','.join('?' for _ in TRANSCRIPT_TYPES)})
+                AND later.id NOT GLOB ? AND later.type IN ({','.join('?' for _ in TRANSCRIPT_TYPES)})
           )
-    ''', (split['session_id'], split['message_id'], split['delivery_id'], *TRANSCRIPT_TYPES)).first() is not None
+    ''', (split['session_id'], split['message_id'], split['delivery_id'], TOPIC_INPUT + '*', *TRANSCRIPT_TYPES)).first() is not None
 
 
 def _resume(conn, split):

@@ -288,7 +288,7 @@ def test_message_without_envelope_keeps_content_shape(ctx, engine):
     with engine.connect() as conn:
         row = conn.execute(select(messages)).one()
     assert row.content_text == "plain"
-    assert json.loads(row.content_json) == {"kind": "result", "text": "plain"}
+    assert json.loads(row.content_json) == {"kind": "result"}
 
 
 def test_hard_deleted_session_drops_index_rows_without_waiting_for_maintenance(ctx, engine):

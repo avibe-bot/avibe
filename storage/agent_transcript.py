@@ -240,6 +240,7 @@ class _TurnOrigin:
     turn_id: Optional[str]
     agent_name: Optional[str]
     backend: Optional[str]
+    topic_start: bool = False
 
 
 class SQLiteTranscriptStore:
@@ -518,6 +519,12 @@ class SQLiteTranscriptStore:
             if hosted_media:
                 row_metadata_for_write["hosted_media"] = hosted_media
             stored_model = session_cache.compact_payload(conn, session_id, model)
+            # Keep the model's response for recall and crash recovery, never
+            # commit a visible (even briefly unread) copy in the shared chat.
+            private = origin.topic_start and delivery_store.topic_only(conn, origin.turn_id, read=True)
+            kind = 'assistant' if private else resolved_type
+            if private and superseded and kind != resolved_type:
+                row_metadata_for_write['topic_answer'] = True  # The owner's answer, should the partner forget `reply`.
             row = messages_service.append(
                 conn,
                 scope_id=origin.scope_id,
@@ -526,15 +533,16 @@ class SQLiteTranscriptStore:
                 author="agent",
                 source="agent",
                 author_name=origin.agent_name,
-                message_type=resolved_type,
+                message_type=kind,
+                private_topic=private,
                 context_seq=seq,
                 # Internal steps never need a later Session-wide mark-read write.
-                read_on_insert=resolved_type == "assistant",
+                read_on_insert=kind == "assistant",
                 text=display_text,
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
-            if resolved_type in ('result', 'error'):
+            if kind in ('result', 'error'):
                 from storage.message_revisions import pending
 
                 pending(conn, row)
@@ -697,10 +705,16 @@ class SQLiteTranscriptStore:
                     return {"ok": True, "changed": False, "message": existing}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
-            from storage import message_revisions, person_stop
+            from storage import message_revisions, person_stop, quota_continuations, quota_episode
 
-            # Cleanup follows the reset, not the switch: a previously recorded
-            # pointer must not leak across this cut if the switch is re-enabled.
+            # A reset must not admit a prompt about the discarded conversation.
+            wait = quota_continuations.pending(conn, session_id)
+            if wait and (wait["state"] != "queued" or not delivery_store.retire_not_written(
+                conn, session_id, wait["id"], reason="conversation_reset",
+            )):
+                return {"ok": False, "code": "session_reset_busy"}
+            quota_episode.clear(conn, session_id)
+            # A pending Stop pointer must not leak across a reset.
             person_stop.clear(conn, session_id)
             message_revisions.clear_head(conn, session_id)
             payload = compaction_payload(
@@ -730,7 +744,12 @@ class SQLiteTranscriptStore:
         """A non-context audit row (C-9 ``ModelAttempt`` or C-10 ``ForkTurn``); its id. Never loaded as context."""
         if kind not in _AUDIT_EVENT_TYPE:
             raise ValueError(f"not an audit kind: {kind!r}")
-        data = _canonical(dict(payload), f"{kind} audit")
+        audit = dict(payload)
+        if kind == "fork_turn":
+            # The loop keeps the side conversation in memory. Recovery and
+            # diagnostics need only the outcome, cache and checkpoint facts.
+            audit.pop("messages", None)
+        data = _canonical(audit, f"{kind} audit")
 
         def work(conn: Connection) -> str:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
@@ -951,7 +970,7 @@ def _turn_origin(
         raise TranscriptError(f"Session {session_id} does not exist")
     if turn_id is not None:
         initial = conn.execute(
-            select(messages.c.platform, messages.c.scope_id)
+            select(messages.c.id, messages.c.platform, messages.c.scope_id)
             .select_from(
                 session_turns.join(message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id)
                 .join(messages, messages.c.id == message_deliveries.c.message_id)
@@ -960,7 +979,8 @@ def _turn_origin(
         ).first()
         if initial is None:
             raise TranscriptError(f"Turn {turn_id} has no accepted input in Session {session_id}")
-        return _TurnOrigin(initial.platform, initial.scope_id, turn_id, agent_name or session.agent_name, CONTEXT_WRITER)
+        return _TurnOrigin(initial.platform, initial.scope_id, turn_id, agent_name or session.agent_name, CONTEXT_WRITER,
+                           initial.id.startswith(delivery_store.TOPIC_INPUT))
     latest = conn.execute(
         select(messages.c.id, messages.c.platform, messages.c.scope_id)
         .where(

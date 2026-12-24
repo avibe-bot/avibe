@@ -7330,6 +7330,9 @@ _MARKER_RECONCILERS = ("reconcile_explicit_overrides", "explicit_override_names"
 #: unless it is listed here. Keep this small -- every entry is a function that
 #: provably does not need to reconcile, not a function that has not got round to it.
 _MARKER_EXEMPT_ROUTE_WRITE_SITES = {
+    "storage/workbench_sessions_service.py": {
+        "create_partner_topic": "INSERT only: non-executable history has no prior marker or model overrides",
+    },
     "storage/agent_session_rows.py": {
         # INSERT path: the row does not exist yet, so there is no prior marker to
         # reconcile against. ``metadata`` (marker included) is supplied by the

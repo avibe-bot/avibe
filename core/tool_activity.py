@@ -45,6 +45,14 @@ _TEXT_SIMPLE_KEYS = frozenset({"type", "text"})
 _THINKING_SIMPLE_KEYS = frozenset({"type", "text", "signature"})
 
 
+def private_topic_reply(name, arguments):
+    if name != 'reply':
+        return False
+    from storage.agent_session_rows import is_partner_topic
+    room = str(arguments.get('room') or '').strip()
+    return room.startswith('avibe::channel::') and is_partner_topic(room.split('::')[2])
+
+
 def _reject_nonfinite_json(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
 
@@ -116,7 +124,8 @@ def _fast_summary_calls(model_msg: dict[str, Any]) -> list[tuple[int, str, bool]
                 return None
             if "signature" in block and (type(block["signature"]) is not str or not block["signature"]):
                 return None
-            calls.append((index, call_id, False))
+            if not private_topic_reply(name, arguments):
+                calls.append((index, call_id, False))
         elif kind == "thinking":
             if not (block.keys() <= _THINKING_SIMPLE_KEYS) or type(block.get("text")) is not str:
                 return None
@@ -175,7 +184,8 @@ def project_response_summary(
         deferred: dict[str, HostedToolBlock] | None = None
         for index, block in enumerate(message.content):
             if isinstance(block, ToolCallBlock):
-                calls.append((index, block.id, False))
+                if not private_topic_reply(block.name, block.arguments):
+                    calls.append((index, block.id, False))
             elif isinstance(block, HostedToolBlock):
                 if deferred is None:
                     deferred = pending_hosted(message)
@@ -354,6 +364,8 @@ def project_response(
         if not isinstance(block, (ToolCallBlock, HostedToolBlock)):
             continue
         is_native = isinstance(block, HostedToolBlock)
+        if not is_native and private_topic_reply(block.name, block.arguments):
+            continue
         call_id = block.id
         state = object_value(states.get(call_id))
         activity = native.get(call_id) if is_native else None

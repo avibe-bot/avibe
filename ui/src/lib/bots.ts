@@ -48,6 +48,10 @@ export type Bot = {
   /** Optional initial Session `agent_status` included on non-owner roster rows; live events
    *  remain authoritative after load. */
   agent_status?: 'idle' | 'running' | 'failed';
+  /** When it was added (ISO); owner rows only. */
+  created_at?: string | null;
+  /** When the user last wrote to it (ISO); owner rows only. */
+  last_user_message_at?: string;
   /** The partner's own status line (`vibe who set`). Absent means not known (never "none"). */
   line?: string | null;
   /** ISO timestamp when `line` was set. Absent means not known. */
@@ -317,6 +321,8 @@ export function parseBot(value: unknown): Bot | null {
     // A server from before the switch sends none: details stay hidden, as there.
     hide_details: raw.hide_details !== false,
     ...(status ? { agent_status: status } : {}),
+    ...(typeof raw.created_at === 'string' ? { created_at: raw.created_at } : {}),
+    ...(typeof raw.last_user_message_at === 'string' ? { last_user_message_at: raw.last_user_message_at } : {}),
     ...(line !== undefined ? { line } : {}),
     ...(lineSetAt !== undefined ? { line_set_at: lineSetAt } : {}),
     ...(lastTurnFailed !== undefined ? { last_turn_failed: lastTurnFailed } : {}),
@@ -334,4 +340,11 @@ function parseBotAvatar(value: unknown): BotAvatar | null {
   }
   if (raw.kind === 'image' && typeof raw.url === 'string') return { kind: 'image', url: raw.url };
   return null;
+}
+
+/** The Bots at places that never move, for a pick the hand learns: the main one first, then as
+ *  they were added. Lists that show who is talking keep the server's order (`BotsState.bots`). */
+export function botsInFixedOrder(bots: readonly Bot[]): Bot[] {
+  const place = (bot: Bot) => `${bot.builtin ? 0 : 1} ${bot.created_at ?? ''} ${bot.handle}`;
+  return [...bots].sort((a, b) => (place(a) < place(b) ? -1 : place(a) > place(b) ? 1 : 0));
 }

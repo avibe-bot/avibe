@@ -28,6 +28,10 @@ def set_enabled(conn: Connection, value: bool) -> None:
 
 
 def head(conn: Connection, sid: str) -> Head:
+    from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
+
+    if is_partner_topic(sid):
+        raise PointError(TOPIC_NOT_RUNNABLE)
     if not enabled(conn):
         raise PointError("feature_off")
     target = conn.exec_driver_sql("SELECT agent_backend,status FROM agent_sessions WHERE id=?", (sid,)).first()

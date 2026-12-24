@@ -560,13 +560,21 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       const qs = search.toString();
       return getJson(qs ? `/api/agents-graph?${qs}` : '/api/agents-graph');
     },
-    getRunningAgents: async (): Promise<RunningAgentsResult> => {
+    getRunningAgents: async (
+      options?: { handleError?: boolean },
+    ): Promise<RunningAgentsResult> => {
       const res = await apiFetch('/api/running-agents');
       // 503/504 means controller is down; surface as unreachable instead of throwing.
       if (res.status === 503 || res.status === 504) {
         return { ok: false as const, unreachable: true as const, agents: [], counts: {} };
       }
       if (!res.ok) {
+        if (options?.handleError === false) {
+          const fallback = `Request failed: /api/running-agents (${res.status})`;
+          const body = await res.json().catch(() => null);
+          const parsed = selectApiErrorFields(body, fallback);
+          throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
+        }
         await handleApiError(res, '/api/running-agents');
       }
       return res.json();
@@ -578,7 +586,13 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       composite_key?: string | null;
       base_session_id?: string | null;
       pid?: number | null;
-    }): Promise<{ ok: boolean; unreachable?: boolean; error?: string; action?: string }> => {
+    }): Promise<{
+      ok: boolean;
+      unreachable?: boolean;
+      error?: string;
+      action?: string;
+      quota_wait_remains?: boolean;
+    }> => {
       const res = await apiFetch('/api/running-agents/end', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

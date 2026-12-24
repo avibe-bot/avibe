@@ -227,10 +227,17 @@ function OpenMailboxSheetBody({
     setSubmitting(true);
     setRefusalRec(null);
     const result = await onSubmit(name);
+    if (result.ok) {
+      onCompleted?.();
+      if (mountedRef.current) {
+        setSubmitting(false);
+        onOpenChange(false);
+      }
+      return;
+    }
     if (!mountedRef.current) return;
     setSubmitting(false);
-    if (result.ok) { onOpenChange(false); onCompleted?.(); }
-    else setRefusalRec({ refusal: result.refusal, snap: snapshot });
+    setRefusalRec({ refusal: result.refusal, snap: snapshot });
   };
 
   return (

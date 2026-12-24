@@ -266,11 +266,11 @@ async def test_projection_query_budget_and_preview_index(display):
     with engine.begin() as conn:
         event.listen(conn, 'before_cursor_execute', capture)
         messages.list_session_messages(conn, session_id=SID, around_id=mid)
-        assert sum('experimental.revise-latest' in args for _, args in trace) == 1
+        assert sum('experimental.topic-list' in args for _, args in trace) == 1
         conn.exec_driver_sql("UPDATE messages SET content_json=json_remove(content_json, '$.revision') WHERE session_id=?", (SID,))
         trace.clear()
         messages.list_session_messages(conn, session_id=SID, around_id=mid)
-        assert not any('experimental.revise-latest' in args or 'message_revisions' in sql for sql, args in trace)
+        assert not any('experimental.topic-list' in args or 'message_revisions' in sql for sql, args in trace)
         _change(conn, mid, text='')
         trace.clear()
         messages.get_inbox_session(conn, SID)

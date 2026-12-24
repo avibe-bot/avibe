@@ -8,7 +8,7 @@ import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
 import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
-import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
+import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isRetryDoneFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { isRetryInput } from '../../lib/chatTrigger';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
@@ -228,7 +228,7 @@ interface TranscriptProps {
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
   onQuoteSelection: (text: string) => void;
-  onAskInNewSession: (text: string) => void;
+  onAskInNewSession?: (text: string) => void;
   // Archived session: the transcript stays fully readable, but every control
   // that would write to THIS session is withdrawn — an old quick reply would
   // POST a message (409), and Quote would insert into a composer that can never
@@ -378,7 +378,7 @@ export const Transcript = memo(function Transcript({
   const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
-  const { botForSession, displayName: botDisplayName } = useBots();
+  const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
   const conversationBot = botForSession(session.id);
   const navigate = useNavigate();
   const launchApp = useAppLaunch('chat-attachment');
@@ -426,8 +426,10 @@ export const Transcript = memo(function Transcript({
     [messages],
   );
   const latestResetFailureIndex = useMemo(() => latestResettableFailureIndex(messages), [messages]);
-  const replyBotName = conversationBot ? botDisplayName(conversationBot) : null;
-  const replyBotAvatar = conversationBot?.avatar ?? null;
+  // Who answers here: the Bot whose conversation this is, or the partner a topic is with.
+  const replyBot = conversationBot ?? (session.visibility === 'topic' ? botForHandle(session.partner) : undefined);
+  const replyBotName = replyBot ? botDisplayName(replyBot) : null;
+  const replyBotAvatar = replyBot?.avatar ?? null;
   const forkSourceSessionId =
     typeof session.metadata?.fork_source_session_id === 'string'
       ? session.metadata.fork_source_session_id
@@ -992,7 +994,10 @@ export const Transcript = memo(function Transcript({
           onResetConversation={
             onResetConversation && index === latestResetFailureIndex ? onResetConversation : undefined
           }
-          retryDisabled={isNotifyMessageType(message.type) && (working || index < latestRetryBoundary)}
+          retryDisabled={
+            isNotifyMessageType(message.type)
+            && (working || index < latestRetryBoundary || isRetryDoneFailureNotice(message))
+          }
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
           onOpenLocalFile={openLocalFile}
