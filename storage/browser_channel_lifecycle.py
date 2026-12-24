@@ -1,6 +1,6 @@
 """The durable fence for account-browser access across process restarts."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 import re
 import secrets
@@ -15,6 +15,7 @@ from storage.models import browser_account_links, state_meta
 
 _KEY = "browser_account_channel.transition.v1"
 _CONTROLLER_KEY = "browser_account_channel.controller.v1"
+_PUBLICATION_EDGE = "browser_account_channel.publication_edge.v1"
 _ID = re.compile(r"[0-9a-f]{32}")
 _MAX_SEQUENCE = (1 << 53) - 1
 
@@ -49,14 +50,7 @@ def valid_id(value: object) -> bool:
     return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
-def read(db=None) -> Transition | None:
-    if db is None:
-        with get_cached_sqlite_engine(read_only=True, binding_read=True).connect() as conn:
-            return read(conn)
-    row = db.execute(select(state_meta.c.value_json).where(state_meta.c.key == _KEY)).first()
-    if row is None:
-        return None
-    value = json.loads(row[0])
+def parse_transition(value) -> Transition:
     if (not isinstance(value, dict) or value.keys() != {"id", "phase", "scope"}
             or not valid_id(value["id"]) or value["phase"] not in ("on", "off")):
         raise ValueError("Invalid browser channel decision")
@@ -64,6 +58,63 @@ def read(db=None) -> Transition | None:
     if not isinstance(scope, list) or len(scope) != 3 or not all(isinstance(part, str) and part for part in scope):
         raise ValueError("Invalid browser channel decision scope")
     return Transition(value["id"], value["phase"], tuple(scope))
+
+
+def _read_meta(db, key):
+    row = db.execute(select(state_meta.c.value_json).where(state_meta.c.key == key)).first()
+    if row is None:
+        return None
+    value = json.loads(row[0])
+    if value is None:
+        raise ValueError("Invalid empty browser lifecycle record")
+    return value
+
+
+def read(db=None) -> Transition | None:
+    if db is None:
+        with get_cached_sqlite_engine(read_only=True, binding_read=True).connect() as conn:
+            return read(conn)
+    value = _read_meta(db, _KEY)
+    return parse_transition(value) if value is not None else None
+
+
+@dataclass(frozen=True)
+class PublicationEdge:
+    source: Transition
+    target: Transition
+
+
+def publication_edge(db) -> PublicationEdge | None:
+    value = _read_meta(db, _PUBLICATION_EDGE)
+    if value is None:
+        return None
+    if not isinstance(value, dict) or value.keys() != {"source", "target"}:
+        raise ValueError("Invalid browser publication edge")
+    source, target = parse_transition(value["source"]), parse_transition(value["target"])
+    if source.id == target.id or source.phase != "on" or source.scope[::2] != target.scope[::2]:
+        raise ValueError("Invalid browser publication edge")
+    return PublicationEdge(source, target)
+
+
+def consume_publication_edge(db):
+    db.execute(state_meta.delete().where(state_meta.c.key == _PUBLICATION_EDGE))
+
+
+def _owner_publication_edge(db, previous, transition):
+    try:
+        edge = publication_edge(db)
+    except ValueError:
+        # Broken publication history must never prevent an owner from revoking access.
+        return
+    if transition.phase == "off":
+        source = edge.source if edge is not None and edge.target == previous else previous
+    elif (edge is not None and edge.target == previous and transition.scope[::2] == previous.scope[::2]
+          and not any(is_retired(db, step.scope) for step in (edge.source, previous, transition))):
+        source = edge.source
+    else:
+        consume_publication_edge(db)
+        return
+    _write_meta(db, _PUBLICATION_EDGE, asdict(PublicationEdge(source, transition)))
 
 
 def _write(db, transition):
@@ -82,10 +133,9 @@ def _write_meta(db, key, document):
 
 
 def controller_record(db):
-    row = db.execute(select(state_meta.c.value_json).where(state_meta.c.key == _CONTROLLER_KEY)).first()
-    if row is None:
+    value = _read_meta(db, _CONTROLLER_KEY)
+    if value is None:
         return None
-    value = json.loads(row[0])
     if (not isinstance(value, dict) or value.keys() != {"decision", "number", "incarnation", "active"}
             or not valid_id(value["decision"]) or not valid_id(value["incarnation"]) or type(value["number"]) is not int
             or not 1 <= value["number"] <= _MAX_SEQUENCE or type(value["active"]) is not bool):
@@ -93,20 +143,30 @@ def controller_record(db):
     return value
 
 
-def start_controller(db, decision: Transition) -> ControllerLifetime:
+def start_controller(db, decision: Transition):
     if decision.phase != "on" or read(db) != decision:
         raise ValueError("Browser access decision changed before Controller startup")
     from config.paths import get_state_dir
     from storage import browser_publication
 
     prior = controller_record(db)
-    number = (prior["number"] if prior else 0) + 1
-    if number > _MAX_SEQUENCE:
-        raise ValueError("Browser Controller sequence exhausted")
-    lifetime = ControllerLifetime(decision, number, secrets.token_hex(16))
-    browser_publication.start(db, prior, lifetime, existing_key=(get_state_dir() / "browser-channel-key.json").exists())
+    reservation = browser_publication.reserve(
+        db, prior, decision, existing_key=(get_state_dir() / "browser-channel-key.json").exists(),
+    )
+    if reservation is None:
+        # Admission still needs its own fresh fence. With no finalized witness
+        # this lifetime can never send a publication request.
+        number = (prior["number"] if prior else 0) + 1
+        if number > _MAX_SEQUENCE:
+            raise ValueError("Browser Controller sequence exhausted")
+        lifetime = ControllerLifetime(decision, number, secrets.token_hex(16))
+        _write_controller(db, lifetime, active=True)
+        return lifetime, None
+    proposed = reservation.proposed
+    lifetime = ControllerLifetime(decision, proposed.number, proposed.incarnation)
     _write_controller(db, lifetime, active=True)
-    return lifetime
+    consume_publication_edge(db)
+    return lifetime, reservation
 
 
 def _write_controller(db, lifetime, *, active):
@@ -152,6 +212,7 @@ def retire_binding_grants(db, binding: str, epoch: str | None, now: int):
     # epoch tombstone is additional evidence, not a substitute for the binding.
     if (previous and previous.scope[1] == binding and previous.phase == "on"
             and (epoch is None or previous.scope[2] == epoch)):
+        consume_publication_edge(db)
         _write(db, Transition(secrets.token_hex(16), "off", previous.scope))
 
 
@@ -170,5 +231,6 @@ def save(db, previous, scope, *, enabled):
         if previous is None or previous.phase != "on" or previous.scope != scope:
             raise ValueError("No live browser access decision to close")
         end_instance_grants(db, scope, int(time.time()), reason="access_disabled")
+    _owner_publication_edge(db, previous, transition)
     _write(db, transition)
     return transition
