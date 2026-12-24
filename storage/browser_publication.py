@@ -37,8 +37,8 @@ class Checkpoint:
     account_binding: str | None
 
 
-def _path():
-    return get_sqlite_state_path().with_name("browser-publication.json")
+def _path(database: Path | None = None) -> Path:
+    return (get_sqlite_state_path() if database is None else database).with_name("browser-publication.json")
 
 
 def registration_lock(*, timeout_seconds: float = 10) -> MigrationFileLock:
@@ -86,9 +86,15 @@ def _restore_path(database):
     return database.with_name(f"{database.name}.browser-restore")
 
 
-def note_restore(database):
-    """Record a verified restore before the offline swap can expose its image."""
-    write_atomic(_restore_path(database), secrets.token_hex(16))
+def note_restore(database: Path) -> None:
+    """Invalidate existing publication continuity before replacing its SQLite image."""
+    for evidence in (_path(database), database.with_name("browser-channel-key.json")):
+        try:
+            evidence.lstat()
+        except FileNotFoundError:
+            continue
+        write_atomic(_restore_path(database), secrets.token_hex(16))
+        return
 
 
 def _restore_stamp():

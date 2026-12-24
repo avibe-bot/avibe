@@ -42,16 +42,16 @@ def cancel_pending_devices(conn, device_ids):
 
 def prune_expired(engine, now: int, *, cursor: str = "", limit: int = 128) -> str:
     """Check a bounded primary-key page, even without an expiry index."""
-    from storage.agent_session_rows import reserve_write_lock
-
-    with engine.begin() as conn:
-        reserve_write_lock(conn)
+    with engine.connect() as conn:
         with conn.execute(
             select(requests.c.id, requests.c.expires_at)
             .where(requests.c.id > cursor).order_by(requests.c.id).limit(limit),
         ) as result:
             page = result.all()
-        expired = [request_id for request_id, deadline in page if deadline <= now]
-        if expired:
+    expired = [request_id for request_id, deadline in page if deadline <= now]
+    if expired:
+        # Start a fresh writer only when needed. Recheck expiry in case the
+        # read page changed before this write acquired SQLite's lock.
+        with engine.begin() as conn:
             conn.execute(delete(requests).where(requests.c.id.in_(expired), requests.c.expires_at <= now))
     return page[-1][0] if len(page) == limit else ""

@@ -298,7 +298,8 @@ def test_symlink_backup_root_is_not_traversed(tmp_path):
     assert (actual_root / backup.name).exists()
 
 
-def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore_state_dir):
+@pytest.mark.parametrize("publication_evidence", [None, "browser-publication.json", "browser-channel-key.json"])
+def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore_state_dir, publication_evidence):
     from storage import browser_publication
 
     db_path = _database(restore_state_dir, directory=".")
@@ -306,11 +307,13 @@ def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore
     latest = _attempt(db_path, now=START + timedelta(days=1))
     with sqlite3.connect(db_path) as connection:
         connection.execute("insert into notes values ('after backup')")
+    if publication_evidence:
+        db_path.with_name(publication_evidence).write_text("prior browser registration", encoding="utf-8")
 
     displaced = backups.restore_sqlite_backup(old, db_path)
 
     assert displaced is not None
-    assert browser_publication._restore_path(db_path).is_file()
+    assert browser_publication._restore_path(db_path).is_file() == (publication_evidence is not None)
     with sqlite3.connect(displaced) as connection:
         assert connection.execute("select body from notes where body = 'after backup'").fetchone()
     assert _manifest(old)["expiry_lifecycle"]["phase"] == "restored"
@@ -319,6 +322,60 @@ def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore
     assert not backups.confirm_sqlite_backup_readiness(
         db_path, attempt_id=_manifest(old)["expiry_lifecycle"]["attempt_id"], expected_revisions={OLD_REVISION}
     )
+
+
+@pytest.mark.no_sqlite_template
+def test_restore_without_prior_browser_publication_allows_first_enable(restore_state_dir, monkeypatch):
+    import main as service
+
+    from core import device_channel_release
+    from storage import browser_publication
+    from tests.ui_server_test_helpers import _save_config, csrf_headers
+    from vibe import browser_channel_setting as setting, runtime, ui_server
+
+    db_path = restore_state_dir / "vibe.sqlite"
+    run_migrations(db_path, revision=OLD_REVISION)
+    backup = _attempt(db_path)
+    assert backups.restore_sqlite_backup(backup, db_path) is not None
+    assert not browser_publication._restore_path(db_path).exists()
+
+    runtime.acquire_service_instance_lock()
+    try:
+        service.prepare_sqlite_state(SimpleNamespace(platform="avibe"))
+    finally:
+        runtime.release_service_instance_lock()
+    _save_config(restore_state_dir.parent, paired=True)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    device_channel_release.configure_browser_channel_at_startup()
+    client = ui_server.app.test_client()
+    saved = client.put("/api/settings/browser-extension", json={"enabled": True}, headers=csrf_headers(client))
+    assert saved.status_code == 200 and saved.get_json()["activation"] == "restart_required"
+    assert "blocked" not in saved.get_json()
+    device_channel_release.configure_browser_channel_at_startup()
+    assert device_channel_release.start_browser_controller() is not None
+    assert setting.read_settings().blocked is None
+
+
+def test_browser_restore_marker_failure_cleans_staging_without_replacing_database(restore_state_dir, monkeypatch):
+    from storage import browser_publication
+
+    db_path = _database(restore_state_dir, directory=".")
+    backup = _attempt(db_path)
+    db_path.with_name("browser-channel-key.json").write_text("prior browser registration", encoding="utf-8")
+    source = backup / "vibe.sqlite"
+    before = db_path.read_bytes(), source.read_bytes()
+
+    def refuse_marker(path, _data):
+        assert path == browser_publication._restore_path(db_path)
+        raise OSError("browser restore marker disk full")
+
+    monkeypatch.setattr(browser_publication, "write_atomic", refuse_marker)
+    with pytest.raises(OSError, match="browser restore marker disk full"):
+        backups.restore_sqlite_backup(backup, db_path)
+    assert (db_path.read_bytes(), source.read_bytes()) == before
+    assert not list(db_path.parent.glob(f"{db_path.name}.restoring*"))
+    assert not (backup / backups.REPLACED_DATABASE_NAME).exists()
 
 
 @pytest.mark.parametrize(('side', 'reason'), [

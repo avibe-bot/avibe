@@ -224,5 +224,18 @@ def test_expired_request_pruning_limits_both_search_and_deletion(monkeypatch, tm
         assert requests.read(db, "page-3") is None and requests.read(db, "page-4") is not None
 
 
+def test_empty_browser_request_cleanup_can_run_while_a_writer_holds_the_lock(monkeypatch, tmp_path):
+    from storage import browser_handover
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.db import get_cached_sqlite_engine
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as writer:
+        reserve_write_lock(writer)
+        assert browser_handover.prune_expired(engine, 20) == ""
+
+
 if __name__ == "__main__":
     _serve(sys.argv[1])
