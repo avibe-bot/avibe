@@ -13279,6 +13279,14 @@ def cmd_start(
         }
         startup_deadline = None
         if desktop_receipt:
+            # Load the readiness-wait and receipt modules only on the desktop
+            # receipt path, before starting the budget clock, so cold imports
+            # neither overrun --desktop-ready-timeout nor starve a short
+            # override, while leaving ordinary `vibe start` untouched.
+            import asyncio  # noqa: F401
+            import httpx  # noqa: F401
+            import vibe.desktop_startup  # noqa: F401
+
             service_kwargs["initial_ready_timeout"] = 0
             startup_deadline = time.monotonic() + (
                 runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
