@@ -1764,7 +1764,7 @@ a 5xx or a lost connection ends the round for that host.
 
 On new-api the key's own quota comes from `GET /api/usage/token/`, with the user's wallet when
 the key may see it. That address shares its rate limit with sign-ins (20 in 20 minutes), so a round reads at most
-ten keys, the ones read longest ago first, and is followed by a rest of two minutes per read and ten at
+ten keys, the ones asked longest ago first, and is followed by a rest of two minutes per read and ten at
 least. No forced read, new key or restart shortens the rest; until it is over, a new key reads as not
 available. one-api and older
 new-api answer the billing pair `/v1/dashboard/billing/subscription` and `/usage` instead. It

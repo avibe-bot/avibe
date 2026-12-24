@@ -83,7 +83,15 @@ const capped: BalanceAccount = {
   })],
 };
 
-const summary: BalanceSummary = { refresh_interval_seconds: 300, accounts: [wallet, direct, plan, capped], unsupported: ['src_xai'] };
+const planStale: BalanceAccount = {
+  ...plan, id: 'bal_0000000000000005', state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-180),
+  sources: plan.sources.map((source) => ({
+    ...source, source_id: 'src_zhipu_old', state: 'stale' as const, error_key: 'models.balance.error.refused', fetched_at: at(-180),
+    limits: [{ ...source.limits[0], used_pct: 100 }, { ...source.limits[1], resets_at: at(-20) }],
+  })),
+};
+
+const summary: BalanceSummary = { refresh_interval_seconds: 300, accounts: [wallet, direct, plan, capped, planStale], unsupported: ['src_xai'] };
 const balance: BalanceRead = { read: readyRegion(summary), summary, refreshing: false, failed: false, answered: null, refresh: async () => undefined };
 const models = (ids: string[]) => ids.map((id) => ({ id })) as Source['models'];
 const sources = [
@@ -131,6 +139,7 @@ const designFrames = frames([
   ...both('relay-mixed', '一把密钥被拒', 640, relay(mixed)),
   ...both('direct', '直连的供应商', 420, sourceBlocks(['src_deepseek', 'src_xai']), usageFixture),
   ...both('direct-limits', '直连的供应商只报限额', 720, sourceBlocks(['src_zhipu', 'src_openrouter']), usageFixture),
+  ...both('direct-limits-stale', '直连的供应商只报限额 · 没查到', 420, sourceBlocks(['src_zhipu_old']), usageFixture),
   detail('detail', 1280, 860),
   detail('detail-phone', 390, 844),
   detail('detail-phone-short', 375, 667),

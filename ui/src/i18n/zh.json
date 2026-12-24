@@ -4510,10 +4510,10 @@
     "balance": {
       "error": {
         "refused": "供应商拒绝了这把密钥",
-        "rate_limited": "供应商暂时限制了余额查询",
-        "unsupported": "供应商没有提供这把密钥的余额",
-        "unavailable": "暂时读不到余额",
-        "malformed": "供应商返回的余额数据读不懂"
+        "rate_limited": "查询次数有限，稍后会再查",
+        "unsupported": "供应商没有说这把密钥还剩多少",
+        "unavailable": "暂时查不到还剩多少",
+        "malformed": "供应商返回的数据读不懂"
       }
     }
   },

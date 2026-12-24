@@ -695,6 +695,8 @@ class _Account:
     # The keys the last round was about.
     asked: dict[str, tuple[str, Optional[str]]] = field(default_factory=dict)
     attempted_at: Optional[datetime] = None
+    # When each key was last asked about, whatever came of it.
+    tried: dict[str, datetime] = field(default_factory=dict)
     cooldown_until: Optional[datetime] = None
     task: Optional[asyncio.Task[None]] = None
 
@@ -952,20 +954,23 @@ class BalanceBook:
         may_ask_twice = True
         rest = timedelta(0)
         if site == "new-api":
-            # The keys read longest ago first; what is over waits for the next round.
-            read_at = {sid: reading.fetched_at for sid, reading in account.readings.items()}
+            # The keys asked longest ago first, or refused ones would keep the others from their turn.
+            tried_at = {**{sid: reading.fetched_at for sid, reading in account.readings.items()}, **account.tried}
             never = datetime.min.replace(tzinfo=timezone.utc)
-            refs = tuple(sorted(refs, key=lambda ref: read_at.get(ref.source_id, never)))
+            refs = tuple(sorted(refs, key=lambda ref: tried_at.get(ref.source_id, never)))
             failures = {ref.source_id: "rate_limited" for ref in refs[_NEW_API_ROUND:]}
             refs = refs[:_NEW_API_ROUND]
             may_ask_twice = len(refs) < _NEW_API_ROUND
             rest = max(_NEW_API_REST, _NEW_API_REST_PER_READ * (len(refs) + may_ask_twice))
             self._rests[group.key] = self._now() + rest
+            # Written before the first request, because a restart can end the round at any point.
+            await self._persist()
         # One key after another: a relay sums each key's log to answer.
         for ref in refs:
             if host_wide is not None:
                 failures[ref.source_id] = host_wide.reason
                 continue
+            account.tried[ref.source_id] = self._now()
             try:
                 fresh[ref.source_id] = await self._figures(ref, site, group.target.root)
             except BalanceError as exc:
@@ -982,6 +987,11 @@ class BalanceBook:
             self._rests[group.key] = self._now() + rest
         account.readings.update(fresh)
         self._served.difference_update(fresh)
+        for source_id, reason in failures.items():
+            reading = account.readings.get(source_id)
+            if group.target.kind == "direct" and reason == "unsupported" and reading and reading.figures["basis"] == "plan":
+                # The plan has ended. Its last shares would read as full once their reset passes, for good.
+                del account.readings[source_id]
         account.failures = failures
         account.cooldown_until = None
         if host_wide is not None:

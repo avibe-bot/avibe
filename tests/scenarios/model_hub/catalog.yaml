@@ -2409,6 +2409,8 @@ scenarios:
       - tests/test_model_hub_balance.py::test_one_api_reports_a_cap_in_the_currency_it_shows
       - tests/test_model_hub_balance.py::test_new_api_is_read_no_oftener_than_its_sign_in_limit_allows
       - tests/test_model_hub_balance.py::test_nothing_shortens_the_rest_of_a_relay_that_counts_reads_with_sign_ins
+      - tests/test_model_hub_balance.py::test_refused_keys_do_not_keep_the_others_from_their_turn
+      - tests/test_model_hub_balance.py::test_a_restart_in_the_middle_of_a_round_keeps_the_rest
       - tests/test_model_hub_balance.py::test_a_relays_odd_numbers_are_malformed_never_a_figure
       - tests/test_model_hub_balance.py::test_a_finite_cap_never_reads_as_unlimited
   - id: MH-BALANCE-011

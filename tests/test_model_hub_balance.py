@@ -821,8 +821,12 @@ async def test_a_plan_without_amounts_is_kept_reported_and_known_as_spent(tmp_pa
     account = _checked(await again.summary([ref]))["accounts"][0]
     assert (account["state"], account["balances"]) == ("ok", [])
     assert list(again.exhausted_sources()) == ["src_a"]
-    # Another key of the same vendor without a plan is told nothing: listed, not shown as a fault.
+    # A plan that ended leaves nothing behind that would read as full after its reset.
     used = None
+    host.now += BALANCE_REFRESH_INTERVAL
+    summary = _checked(await again.summary([ref]))
+    assert (summary["accounts"], summary["unsupported"], again.exhausted_sources()) == ([], ["src_a"], {})
+    # Another key of the same vendor without a plan is told nothing: listed, not shown as a fault.
     summary = _checked(await host.book().summary([ref]))
     assert (summary["accounts"], summary["unsupported"]) == ([], ["src_a"])
 
@@ -892,6 +896,47 @@ async def test_nothing_shortens_the_rest_of_a_relay_that_counts_reads_with_sign_
     host.now += timedelta(minutes=5)
     await host.book(path).summary(refs, force=True)
     assert len(reads) == 30
+
+
+@pytest.mark.asyncio
+async def test_refused_keys_do_not_keep_the_others_from_their_turn():
+    """MH-BALANCE-010"""
+    host, reads = _Host(site="new-api"), []
+
+    async def fetch(ref, site, _root):
+        reads.append(ref.source_id)
+        if ref.source_id != "src_10":
+            raise BalanceError("refused")
+        return (await _read(site, _new_api(TOKEN)))[0]
+
+    host.fetch = fetch
+    refs, book = [_ref(f"src_{index}") for index in range(11)], host.book()
+    await book.summary(refs)
+    assert "src_10" not in reads
+    host.now += timedelta(minutes=20)
+    summary = _checked(await book.summary(refs))
+    assert reads[10] == "src_10" and summary["accounts"][0]["sources"][10]["state"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_restart_in_the_middle_of_a_round_keeps_the_rest(tmp_path):
+    """MH-BALANCE-010"""
+    path, host, reads = tmp_path / "balances.json", _Host(site="new-api"), []
+    asked = asyncio.Event()
+
+    async def fetch(ref, _site, _root):
+        reads.append(ref.source_id)
+        asked.set()
+        await asyncio.Event().wait()
+
+    host.fetch = fetch
+    book = host.book(path)
+    reading = asyncio.create_task(book.summary([_ref("src_0")]))
+    await asked.wait()
+    await book.close()
+    await reading
+    await host.book(path).summary([_ref("src_0")], force=True)
+    assert reads == ["src_0"]
 
 
 @pytest.mark.parametrize(("token", "unit"), [

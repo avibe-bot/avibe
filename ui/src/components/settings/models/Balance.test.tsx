@@ -120,7 +120,7 @@ describe('RelayBalance', () => {
     expect(read.refresh).toHaveBeenCalledTimes(1);
   });
 
-  it('one key that answers does not make the wallet of a refused one new', () => {
+  it('one key that answers does not make the wallet of a refused one new', async () => {
     const { read } = showRelay(relay({
       balances: [wallet({ state: 'stale', fetched_at: at(-3 * 24 * 60) })],
       sources: [
@@ -133,6 +133,9 @@ describe('RelayBalance', () => {
         ] }),
       ],
     }));
+    // Said aloud, it carries no age: that would be read out again every minute.
+    await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
+    expect(screen.getByRole('status').textContent).toBe('暂时查不到还剩多少');
     // Nor do its limits: each key kept from before says how old it is.
     expect(screen.getAllByText(/^没查到，还是/).map((line) => line.textContent)).toEqual(['没查到，还是 2 小时前的数字']);
     expect(screen.getByText('没查到余额，下面是 3 天前的数字。')).toBeTruthy();
@@ -144,7 +147,7 @@ describe('RelayBalance', () => {
     // A limit whose reset has passed says that, not the amount it had before.
     expect(screen.getByText('已重置，等待刷新')).toBeTruthy();
     expect(screen.queryByText('已用 $10.00，共 $10.00')).toBeNull();
-    expect(read.refresh).not.toHaveBeenCalled();
+    expect(read.refresh).toHaveBeenCalledTimes(1);
   });
 
   it('a relay whose only key is refused says so beside its old figures', () => {
@@ -215,6 +218,29 @@ describe('SourceBalance', () => {
     expect(container.textContent).not.toMatch(/余额|共 |不限/);
   });
 
+  it('what a plan says after a failed read or a new one speaks of no relay and no balance', async () => {
+    const plan = (over: Partial<BalanceAccount>, source: Partial<BalanceSource> = {}) => relay({
+      kind: 'direct', host: 'open.bigmodel.cn', display_name: 'Zhipu', balances: [],
+      sources: [key({ basis: 'plan', currency: null, limits: [
+        { period: '5h', limit: null, used: null, remaining: null, used_pct: 38, resets_at: null },
+        { period: '7d', limit: null, used: null, remaining: null, used_pct: 100, resets_at: null },
+      ], ...source })], ...over,
+    });
+    const show = (account: BalanceAccount) => wrap(<SourceBalance sourceId="src_a" balance={balanceRead(summaryOf(account))} now={NOW} readMonth={month([])} />);
+    const fresh = show(plan({}));
+    await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
+    expect(screen.getByRole('status').textContent).toBe('5 小时限额 62% 剩余、每周限额 已用完');
+    expect(screen.getByRole('region', { name: '这把密钥' })).toBeTruthy();
+    fresh.unmount();
+    const refused = { state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-180) } as const;
+    const { container } = show(plan(refused, refused));
+    await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
+    expect(screen.getByRole('status').textContent).toBe('供应商拒绝了这把密钥');
+    expect(screen.getAllByText('没查到，还是 3 小时前的数字')).toHaveLength(1);
+    await screen.findByText(/近 30 天用了约/);
+    expect(container.textContent).not.toMatch(/余额|中转站/);
+  });
+
   it('an empty second currency is left out, and does not make a full balance look low', async () => {
     const account = relay({
       kind: 'direct', host: 'api.deepseek.com', display_name: 'DeepSeek',
@@ -236,7 +262,7 @@ describe('SourceBalance', () => {
     view.unmount();
     const read = { ...balanceRead(summaryOf(account)), summary: null, failed: true };
     wrap(<SourceBalance sourceId="src_a" balance={read} readMonth={month([])} />);
-    expect(screen.getByText('暂时读不到余额')).toBeTruthy();
+    expect(screen.getByText('暂时查不到还剩多少')).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: '重新查询' }));
     expect(read.refresh).toHaveBeenCalledTimes(1);
   });
