@@ -2103,7 +2103,11 @@ class ModelHubTurnGateway:
             terminalizer.commit_exit()
         language = self._language_provider() or "en"
         copy = project_turn_outcome_copy(turn_outcome) if turn_outcome is not None else None
-        message = render_turn_outcome_copy(turn_outcome, language) if turn_outcome is not None else None
+        message = (
+            render_turn_outcome_copy(turn_outcome, language, include_reset_time=False)
+            if turn_outcome is not None
+            else None
+        )
         key = copy.key if copy is not None else None
         if fallback_code == "request_too_large":
             # Refine the local admission error without changing its turn outcome.

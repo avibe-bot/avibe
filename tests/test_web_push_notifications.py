@@ -4087,40 +4087,54 @@ def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monk
     from tests.test_quota_continuation import _evidence
     from vibe.i18n import t
 
-    boundary = datetime(2033, 7, 7, 3, 5, tzinfo=timezone.utc)
-    clock = Mock(wraps=datetime)
-    monkeypatch.setattr("storage.quota_notices.datetime", clock)
-    clock.now.return_value = boundary - timedelta(seconds=1)
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    V2Config.default().save()
-    ensure_sqlite_state()
-    engine = create_sqlite_engine()
-    sid = "ses_quota_push"
-    now = message_deliveries.turn_now_iso()
-    with engine.begin() as conn:
-        scope = _push_session_fixture(conn, scope_native_id="proj_push", session_id=sid, title="Local", now=now)
-        facts = _evidence(reset_at="2033-07-07T11:05:00+08:00", notice_language=language,
-                          stream_started=True, model_output_possible=True)
-        notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=facts)
-        web_push_service.upsert_subscription(conn, user_key="local", payload={
-            "endpoint": "https://push.example.test/local", "keys": {"p256dh": "local-key", "auth": "local-auth"},
-        })
-    sends = []
-    monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(web_push_notifications, "_remote_access_enabled", lambda: False)
-    monkeypatch.setattr("core.web_push.send_web_push", lambda *, subscription, payload: sends.append(payload["body"]))
-    payload = {"title": "Local", "session_id": sid, "message_id": notice["id"]}
-    web_push_notifications._send_to_enabled_subscriptions({**payload, "body": "before settlement"})
-    clock.now.return_value = boundary
-    untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
-    assert untimed != notice["text"]
-    web_push_notifications._send_to_enabled_subscriptions({**payload, "body": notice["text"]})
-    assert quota.cancel_queued(engine, sid)
-    with engine.connect() as conn:
-        restored = messages_service.get_message(conn, notice["id"])
-    web_push_notifications._send_to_enabled_subscriptions({**payload, "body": notice["text"]})
-    assert restored["text"] == t("modelHub.recovery.quota", language, source="Fixture")
-    assert sends == [notice["text"], untimed, "Backend interrupted"]
+    monkeypatch.setenv("TZ", "UTC")
+    if hasattr(web_push_notifications.time, "tzset"):
+        web_push_notifications.time.tzset()
+    try:
+        boundary = datetime(2033, 7, 7, 3, 5, tzinfo=timezone.utc)
+        clock = Mock(wraps=datetime)
+        monkeypatch.setattr("storage.quota_notices.datetime", clock)
+        clock.now.return_value = boundary - timedelta(hours=1, minutes=10)
+        monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+        V2Config.default().save()
+        ensure_sqlite_state()
+        engine = create_sqlite_engine()
+        sid = "ses_quota_push"
+        now = message_deliveries.turn_now_iso()
+        with engine.begin() as conn:
+            scope = _push_session_fixture(conn, scope_native_id="proj_push", session_id=sid, title="Local", now=now)
+            facts = _evidence(reset_at="2033-07-07T11:05:00+08:00", notice_language=language,
+                              stream_started=True, model_output_possible=True)
+            notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=facts)
+            web_push_service.upsert_subscription(conn, user_key="local", payload={
+                "endpoint": "https://push.example.test/local", "keys": {"p256dh": "local-key", "auth": "local-auth"},
+            })
+        sends = []
+        monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
+        monkeypatch.setattr(web_push_notifications, "_remote_access_enabled", lambda: False)
+        monkeypatch.setattr("core.web_push.send_web_push", lambda *, subscription, payload: sends.append(payload["body"]))
+        payload = {"title": "Local", "session_id": sid, "message_id": notice["id"]}
+        web_push_notifications._send_to_enabled_subscriptions({**payload, "body": "before settlement"})
+        clock.now.return_value = boundary
+        untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
+        assert notice["text"] == untimed
+        web_push_notifications._send_to_enabled_subscriptions({**payload, "body": notice["text"]})
+        assert quota.cancel_queued(engine, sid)
+        with engine.connect() as conn:
+            restored = messages_service.get_message(conn, notice["id"])
+        web_push_notifications._send_to_enabled_subscriptions({**payload, "body": notice["text"]})
+        assert restored["text"] == t("modelHub.recovery.quota", language, source="Fixture")
+        expected_timed = (
+            "Fixture 额度已用完，约 2 小时后恢复，届时自动继续。"
+            if language == "zh"
+            else "Fixture quota used up. Back in about 2 hours; this Session continues by itself then."
+        )
+        assert sends == [expected_timed, untimed, "Backend interrupted"]
+        assert ":" not in sends[0]
+    finally:
+        monkeypatch.undo()
+        if hasattr(web_push_notifications.time, "tzset"):
+            web_push_notifications.time.tzset()
 
 
 def test_send_to_enabled_subscriptions_falls_back_to_local_owner(monkeypatch, tmp_path):
