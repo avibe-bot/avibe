@@ -458,14 +458,29 @@ class ClaudeAgent(BaseAgent):
         return str(error)
 
     def _translate_error(self, key: str, **kwargs) -> str:
-        translator = getattr(self.session_handler, "_t", None) or getattr(self.controller, "_t", None)
-        if callable(translator):
+        for owner in (getattr(self, "session_handler", None), getattr(self, "controller", None)):
             try:
-                return str(translator(key, **kwargs))
+                translator = getattr(owner, "_t", None)
+                if callable(translator):
+                    translated = translator(key, **kwargs)
+                    if isinstance(translated, str) and translated:
+                        return translated
             except Exception:
                 logger.debug("claude: failed to translate error notify", exc_info=True)
-        lang = getattr(getattr(self.controller, "config", None), "language", "en")
+        try:
+            config = getattr(getattr(self, "controller", None), "config", None)
+            raw_lang = getattr(config, "language", "en")
+            lang = raw_lang if isinstance(raw_lang, str) and raw_lang else "en"
+        except Exception:
+            logger.debug("claude: failed to look up language for error notify", exc_info=True)
+            lang = "en"
         return str(i18n_t(key, lang, **kwargs))
+
+    def _interrupt_failed_notice(self, context: MessageContext) -> str:
+        payload = getattr(context, "platform_specific", None)
+        waiting = isinstance(payload, dict) and payload.get("interrupt_message_waiting") is True
+        key = "error.claudeInterruptFailedMessageWaiting" if waiting else "error.claudeInterruptFailed"
+        return self._translate_error(key)
 
     def _format_error_notify(
         self,
@@ -1992,7 +2007,7 @@ class ClaudeAgent(BaseAgent):
             if caller_answers:
                 return False
             await emit_output(
-                self.controller, request.context, Notice("⚠️ This Claude session cannot be interrupted; consider /new.")
+                self.controller, request.context, Notice(self._interrupt_failed_notice(request.context))
             )
             return False
 
@@ -2030,7 +2045,7 @@ class ClaudeAgent(BaseAgent):
             if caller_answers:
                 return False
             await emit_output(
-                self.controller, request.context, Notice("⚠️ Failed to interrupt Claude session. Please try /new.")
+                self.controller, request.context, Notice(self._interrupt_failed_notice(request.context))
             )
             return False
 

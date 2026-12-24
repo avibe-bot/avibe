@@ -92,6 +92,12 @@ ALLOWED: dict[str, str] = {
     "ui/src/i18n/en.json:desktopTakeover.dialog.bodySecond": (
         "refers to user work interrupted by service restart, not unfinished product state (Product 2026-12-21)"
     ),
+    "vibe/i18n/zh.json:error.claudeInterruptFailed": (
+        "refers to Claude continuing earlier user work after interrupt failed, not unfinished product state"
+    ),
+    "vibe/i18n/zh.json:error.claudeInterruptFailedMessageWaiting": (
+        "refers to Claude continuing earlier user work after interrupt failed, not unfinished product state"
+    ),
 }
 
 
