@@ -368,6 +368,8 @@ def test_hidden_initial_dispatch_seek_is_bounded_by_owner(engine, without_index)
 @pytest.mark.parametrize("hint,valid", [
     ("[Written 2026-12-24 19:38:55 UTC+08:00, before 1 newer message from this sender that you already have.]", True),
     ("[Written 2026-12-24 19:38:55 UTC+08:00; delivered 61 minutes late: check that it still applies before acting.]", True),
+    ("[Written 2026-12-24 19:38:55 UTC+08:00, before 2 newer messages from #<sesabc1234567> that you already have.]", True),
+    ("[Written 2026-12-24 19:38:55 UTC+08:00, before 1 newer message from @<bot:news> that you already have.]", True),
     ("[Written 2026-12-24 19:38:55 UTC+08:00, instead do something else.]", False),
 ])
 def test_legacy_carried_batch_only_splits_with_known_timing_headers(engine, hint, valid):
