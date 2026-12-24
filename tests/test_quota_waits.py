@@ -140,6 +140,25 @@ def test_failed_owner_lookup_cannot_reserve_a_second_wait(managers, monkeypatch,
     assert "unknown wait" not in caplog.text
 
 
+def test_archive_ends_the_quota_wait_before_a_late_stop(managers):
+    from storage.workbench_sessions_service import archive_session, restore_session
+
+    manager, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        _enable(conn)
+    turn, _ = asyncio.run(_activate(manager))
+    _cut(manager, turn)
+    with engine.begin() as conn:
+        assert SID in quota_waits.pending_heads(conn, [SID])
+        waiting = quota.pending(conn, SID)['id']
+        archived = archive_session(conn, SID)
+        assert 'archive_turn_id' not in archived
+        assert deliveries.get_delivery(conn, waiting)['state'] == 'retired'
+    with engine.begin() as conn:
+        assert restore_session(conn, SID)['status'] == 'active'
+        assert SID not in quota_waits.pending_heads(conn, [SID])
+
+
 def test_wait_resets_idle_until_stop(managers, monkeypatch):
     gate, _, engine, other, _ = managers
     with engine.begin() as conn:

@@ -10314,8 +10314,8 @@ def test_send_now_does_not_partially_steer_unavailable_attachments(managers, tmp
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
-@pytest.mark.parametrize('poll', [True, False])
-async def test_restart_settles_archived_opencode_start_only_without_poll(managers, poll):
+@pytest.mark.parametrize('poll,settle_error', [(True, False), (False, False), (False, True)])
+async def test_restart_settles_archived_opencode_start_only_without_poll(managers, poll, settle_error, caplog):
     """A crash between archive commit and Stop must not strand a lost start."""
     from core.controller import Controller
     from storage.models import runtime_records
@@ -10340,9 +10340,14 @@ async def test_restart_settles_archived_opencode_start_only_without_poll(manager
     controller.scheduled_task_service = SimpleNamespace(recover_processing_requests=lambda: None)
     controller.runtime_work_supervisor = SimpleNamespace(activate=AsyncMock())
     controller._delivery_recovery_complete = asyncio.Event()
+    if settle_error:
+        restarted.fail_restored_backend_turn_async = AsyncMock(side_effect=RuntimeError('settle failed'))
     await controller._recover_runtime_owners()
+    assert controller._delivery_recovery_complete.is_set()
+    if settle_error:
+        assert 'settle failed' in caplog.text
     with engine.begin() as conn:
-        if poll:
+        if poll or settle_error:
             with pytest.raises(workbench_sessions_service.RestoreError, match='archive_unfinished'):
                 workbench_sessions_service.restore_session(conn, 'ses_fsm')
         else:

@@ -2511,16 +2511,14 @@ def create_app(
         409. ``session_id`` is the dispatch key the turn registered under, so the UI
         Stop button works with just the URL it already has."""
         if archive_turn_id is not None:
-            from storage import message_deliveries
-
-            with manager._sqlite_engine().connect() as conn:
-                owner = message_deliveries.active_turn(conn, session_id)
-            if owner is None or owner["id"] != archive_turn_id:
-                return JSONResponse(status_code=404, content={
-                    "ok": False, "code": "not_in_flight", "session_id": session_id,
-                })
-            # Use normal Stop, including its handling of a vanished runtime.
-            result = await manager.cancel(session_id)
+            # Recheck the exact target inside Stop, after joining outstanding
+            # writes. Archive already retired the quota queue. Unlike a Bot
+            # reset, this Stop must never grant replay of the stopped Turn.
+            try:
+                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
+            finally:
+                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
+                    manager._reset_stopped_turns.pop(session_id, None)
         else:
             result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)

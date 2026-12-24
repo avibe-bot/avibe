@@ -1775,8 +1775,11 @@ class Controller:
                 ).all()
 
         for turn_id, sid in await asyncio.to_thread(orphans):
-            if sid not in manager.in_flight and manager._active_identity("opencode", sid, turn_id) is None:
-                await settle(turn_id, backend="opencode", reason="archive_without_poll")
+            try:
+                if sid not in manager.in_flight and manager._active_identity("opencode", sid, turn_id) is None:
+                    await settle(turn_id, backend="opencode", reason="archive_without_poll")
+            except Exception:
+                logger.exception("Could not settle archived Turn %s; retry on next startup", turn_id)
 
     async def _recover_runtime_owners(self) -> None:
         """Restore durable execution owners before any producer can admit work."""
@@ -1835,7 +1838,6 @@ class Controller:
             deliveries_started_at = time.monotonic()
             try:
                 recovered = await recover_deliveries(service_restart=True)
-                await self._settle_archived_poll_orphans()
                 if recovered:
                     logger.info(
                         "Recovered durable Session delivery owners for %s",
@@ -1846,6 +1848,11 @@ class Controller:
                 raise
             finally:
                 self._log_startup_phase("recover_durable_delivery", deliveries_started_at)
+
+        try:
+            await self._settle_archived_poll_orphans()
+        except Exception:
+            logger.exception("Could not inspect archived OpenCode Turns; retry on next startup")
 
         recover_queue = getattr(
             self.session_turns,
