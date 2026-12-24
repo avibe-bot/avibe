@@ -332,7 +332,7 @@ class _FakeExchange:
 def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
     to_addr, stamp = "bob@other.avibe.email", "2026-12-23T00:00:00+00:00"
     unsent = "Not sent yet. Avibe keeps trying by itself for up to 14 days."
-    unconfirmed = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
+    unconfirmed = "Not confirmed yet: the letter may have left. Avibe keeps asking for up to 24 hours."
     for attempted_at, want in ((None, unsent), (stamp, unconfirmed)):
         sent = {"ok": True, "outcome": "waiting", "to_addr": to_addr, "attempted_at": attempted_at}
         assert mail_cli.render_response(SimpleNamespace(mail_command="send", json=True), sent) is False
@@ -350,7 +350,7 @@ def test_waiting_letter_that_may_have_arrived_is_not_called_unsent():
 
 def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, run, in_process_cli_control):
     expected = {
-        Outcome.ACCEPTED: "Left at avibe.bot for bob@other. `vibe mail list --sent` shows when its Avibe has taken it.",
+        Outcome.ACCEPTED: "Left at avibe.bot for bob@other. Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.",
         Outcome.TAKEN: "The Avibe of bob@other has taken the letter. Whether it was read is never told.",
         Outcome.NO_SUCH_BOT: (
             "Not delivered: bob@other does not take it. "
@@ -495,13 +495,13 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     replied_human = run("ses_alice", "reply", incoming_id, "--body", "answer", human=True)
     assert replied_human == (
         "Left at avibe.bot for bob@renamed. "
-        "`vibe mail list --sent` shows when its Avibe has taken it.\nid: 01JREPLY000000000000000000\n"
+        "Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.\nid: 01JREPLY000000000000000000\n"
     )
     replied = run("ses_alice", "reply", incoming_id, "--body", "answer")
     assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@renamed.avibe.email"
     assert replied["message"] == (
         "Left at avibe.bot for bob@renamed. "
-        "`vibe mail list --sent` shows when its Avibe has taken it."
+        "Once it is known that its Avibe has taken it, `vibe mail list --sent` says so."
     )
     assert renamed_exchange.calls == [
         ("ses_alice", None, "Re: topic", "answer", incoming_id),
@@ -730,7 +730,7 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     reply_human = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "still you", human=True)
     want_renamed = (
         "Left at avibe.bot for alice@one-renamed. "
-        "`vibe mail list --sent` shows when its Avibe has taken it."
+        "Once it is known that its Avibe has taken it, `vibe mail list --sent` says so."
     )
     assert reply_human.startswith(want_renamed + "\nid: ")
     assert [row.to for row in homes.relay.rows.values()] == ["One"]

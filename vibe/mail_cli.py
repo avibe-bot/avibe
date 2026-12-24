@@ -58,7 +58,7 @@ _KEY_CHANGED = (
 _UNKNOWN = "It is not known whether the letter to {to_addr} was sent."
 # ``{avibe}`` is the part of the address after the @.
 OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Left at avibe.bot for {to_addr}. `vibe mail list --sent` shows when its Avibe has taken it.",
+    "accepted": "Left at avibe.bot for {to_addr}. Once it is known that its Avibe has taken it, `vibe mail list --sent` says so.",
     "taken": "The Avibe of {to_addr} has taken the letter. Whether it was read is never told.",
     "refused": _REFUSED,
     "no_such_bot": _REFUSED,
@@ -102,7 +102,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
     # A state or reason of a version this one does not know.
     "unknown": _UNKNOWN,
 }
-WAITING_UNCONFIRMED = "Not confirmed yet: the letter may have left. Avibe keeps asking for 24 hours."
+WAITING_UNCONFIRMED = "Not confirmed yet: the letter may have left. Avibe keeps asking for up to 24 hours."
 _NO_OWN_MAILBOX = "You have no mailbox. Your user can open one on your card."
 _ERRORS = {
     "mailbox_disabled": "Mailboxes aren't available on this Avibe.",
