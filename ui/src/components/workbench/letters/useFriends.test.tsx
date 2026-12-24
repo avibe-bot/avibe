@@ -199,14 +199,25 @@ describe('useFriendsCount', () => {
 });
 
 describe('useFriends', () => {
-  it('loads big read, retains state on failure/later/broken 200, and drops older out-of-order GETs', async () => {
+  it('loads big read, retains state on failure/later/broken 200, and drops older out-of-order GETs carrying stale data', async () => {
     vi.useFakeTimers();
     const server = createFakeFriendsServer({
       initial: FRIENDS_SCENE_FIXTURES.waitingRequestsAndProposal,
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    const deliveredBodies: Array<{ friends: unknown[]; requests: unknown[] }> = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = (await server.handleRequest(path, init))!;
+      if (path === '/api/mail/friends' && res.status === 200) {
+        const clone = res.clone();
+        const parsed = await clone.json().catch(() => null);
+        if (parsed && Array.isArray(parsed.friends) && Array.isArray(parsed.requests)) {
+          deliveredBodies.push({ friends: parsed.friends, requests: parsed.requests });
+        }
+      }
+      return res;
+    });
 
-    // Hold initial GET #1 so a newer refresh finishes first.
+    // Hold initial GET #1 AFTER it captures the older 1-friend / 2-request snapshot.
     const slowFirst = server.pauseNext('list');
     const { result } = renderHook(() => useFriends(), {
       wrapper: createWrapper(),
@@ -214,7 +225,7 @@ describe('useFriends', () => {
     await slowFirst.entered;
     expect(result.current.loading).toBe(true);
 
-    // Server updates while GET #1 is held; refresh #2 resolves first with new state.
+    // Server updates while GET #1 is held; refresh #2 resolves first with the 3-friend / 0-request state.
     server.setState(FRIENDS_SCENE_FIXTURES.friendStates);
     await act(async () => {
       await result.current.refresh();
@@ -223,11 +234,16 @@ describe('useFriends', () => {
     expect(result.current.friends).toHaveLength(3);
     expect(result.current.requests).toHaveLength(0);
 
-    // Now release stale GET #1: it must NOT overwrite the newer 3-friend snapshot.
+    // Release stale GET #1: confirm it actually delivered the older 1-friend / 2-request payload
+    // and that the hook dropped it instead of overwriting the newer 3-friend state.
     await act(async () => {
       slowFirst.release();
       await flushMicrotasks();
     });
+    expect(deliveredBodies).toHaveLength(2);
+    expect(deliveredBodies[0].friends).toHaveLength(3);
+    expect(deliveredBodies[1].friends).toHaveLength(1);
+    expect(deliveredBodies[1].requests).toHaveLength(2);
     expect(result.current.friends).toHaveLength(3);
     expect(result.current.requests).toHaveLength(0);
 
