@@ -43,9 +43,13 @@ const Balance: React.FC<{ id: string }> = ({ id }) => {
     refresh: async () => { await Promise.all([refresh(), sources === null ? readSources() : undefined]); },
   }), [read, readSources, refresh, sources]);
 
-  const account = balance.summary?.accounts.find((item) => item.id === id) ?? null;
-  // A plan that ends takes its account with it; the Source it was of then stands here without a balance.
+  // A plan that ends takes its account with it, and one that begins brings a new one. The Source
+  // stays the same, so this page follows it, whichever of the two its address names.
   const [lastSourceId, setLastSourceId] = React.useState(id);
+  const accounts = balance.summary?.accounts ?? [];
+  const account = accounts.find((item) => item.id === id)
+    ?? accounts.find((item) => item.kind === 'direct' && item.sources.some((source) => source.source_id === lastSourceId))
+    ?? null;
   const shownSourceId = account?.kind === 'direct' ? account.sources[0].source_id : lastSourceId;
   if (shownSourceId !== lastSourceId) setLastSourceId(shownSourceId);
   const silent = account === null && balance.summary?.unsupported.includes(lastSourceId)

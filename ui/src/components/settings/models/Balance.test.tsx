@@ -344,6 +344,15 @@ describe('a balance on its own page', () => {
     expect(await screen.findByText('Avibe 查不到这个供应商的余额。')).toBeTruthy();
   });
 
+  it('a plan that begins is shown at the address of its source', async () => {
+    const plan = direct({ balances: [], sources: [key({ source_id: 'src_x', basis: 'plan', limits: [{ period: '5h', limit: null, used: null, remaining: null, used_pct: 38, resets_at: null }] })] });
+    vi.spyOn(modelsApi, 'getBalance').mockResolvedValue(summaryOf(plan));
+    vi.spyOn(modelsApi, 'getUsageSummary').mockResolvedValue({ sources: [] } as unknown as UsageReport);
+    vi.spyOn(modelsApi, 'listSources').mockResolvedValue([]);
+    openPage('src_x');
+    expect(await screen.findByText('62% 剩余')).toBeTruthy();
+  });
+
   it('an address that names nothing says so only after a read of its own, and offers another', async () => {
     let land: (summary: BalanceSummary) => void = () => undefined;
     vi.spyOn(modelsApi, 'getBalance').mockReturnValue(new Promise((resolve) => { land = resolve; }));
