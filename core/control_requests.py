@@ -25,6 +25,7 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "room.rewrite": ("room", "rewrite"),
     "room.withdraw": ("room", "withdraw"),
     **{f"topic.{verb}": ("topic", verb) for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
+    "mail.addresses": ("mail", "addresses"),
     "mail.send": ("mail", "send"),
     "mail.list": ("mail", "list"),
     "mail.read": ("mail", "read"),

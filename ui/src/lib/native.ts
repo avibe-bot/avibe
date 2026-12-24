@@ -932,10 +932,14 @@ export function hasNativeVoiceHoldStart(): boolean {
   return hasNativeCapability('voiceHold', 3) && hasNativeVoiceHold();
 }
 
+/** Holds back the new hold-card look (starting-microphone state and pre-audio App-end note)
+ *  until the owner approves its design. Flipping this one line to `true` turns it back on. */
+export const VOICE_HOLD_STARTING_CARD = false;
+
 /** From `voiceHold` 4: the App vibrates and sends `live` only when the first real audio has
  *  arrived, instead of at `recognised`. */
 export function hasNativeVoiceHoldLive(): boolean {
-  return hasNativeCapability('voiceHold', 4) && hasNativeVoiceHold();
+  return VOICE_HOLD_STARTING_CARD && hasNativeCapability('voiceHold', 4) && hasNativeVoiceHold();
 }
 
 /** A place where a hold may record now, in the WebView's own points. */

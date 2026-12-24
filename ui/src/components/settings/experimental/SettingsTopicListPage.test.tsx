@@ -70,7 +70,6 @@ function createTopicSettingServer(initial = false) {
       if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
       if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
-      if (path === '/api/settings/experimental/revise-latest') return answer({ enabled: false });
       if (path === '/api/settings/experimental/voicebox') {
         return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
       }
@@ -155,7 +154,7 @@ describe.each([
     lng: 'zh' as const,
     title: '话题',
     use: '启用话题',
-    summary: '实验中：会话和项目合成一个列表。',
+    summary: '实验中：会话和项目合成一个列表。你还没回复时，伙伴可以改写它的上一条消息，不再另发一条。',
     description: '关掉后回到原来的界面，内容都保留。',
     badgeOn: '已开启',
     badgeOff: '关闭',
@@ -167,7 +166,7 @@ describe.each([
     lng: 'en' as const,
     title: 'Topics',
     use: 'Use Topics',
-    summary: 'Experimental: sessions and projects in one list.',
+    summary: 'Experimental: sessions and projects in one list. Until you reply, a Bot can rewrite its last message instead of sending another.',
     description: 'Turning it off brings back the previous interface. Everything is kept.',
     badgeOn: 'On',
     badgeOff: 'Off',

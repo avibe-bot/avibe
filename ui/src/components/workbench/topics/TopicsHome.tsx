@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { RotateCw } from 'lucide-react';
@@ -28,11 +28,13 @@ import {
 import type { TopicRowData } from '@/lib/topicList/types';
 import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
+import { useLatestRef } from '@/lib/useLatestRef';
 
 import { BotStrip } from '../bots/BotStrip';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
 import { MobileProjectCardsSkeleton } from '../listSkeletons';
+import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicAllRow } from './TopicAllRow';
 import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
 import { TopicPlusMenu } from './TopicPlusMenu';
@@ -251,7 +253,7 @@ export function TopicsHome({
     },
   );
 
-  const defaultPlus = <TopicPlusMenu variant="phone" />;
+  const defaultPlus = <TopicPlusMenu variant="phone" onLeave={captureListForReturn} />;
 
   const handleOpenSession = useCallback(
     (sessionId: string) => {
@@ -260,16 +262,18 @@ export function TopicsHome({
     },
     [captureListForReturn, navigate],
   );
+  const pickerRef = useRef<NewTopicPickerHandle>(null);
+  const projectsRef = useLatestRef(topicList.projects);
   const effectiveOnNewTopicInProject = useCallback(
     (projectId: string) => {
       if (onNewTopicInProject) {
         onNewTopicInProject(projectId);
         return;
       }
-      captureListForReturn();
-      navigate(`/topics/new?project=${encodeURIComponent(projectId)}`);
+      const project = projectsRef.current?.find((entry) => entry.id === projectId);
+      if (project) pickerRef.current?.open({ project });
     },
-    [captureListForReturn, navigate, onNewTopicInProject],
+    [onNewTopicInProject, projectsRef],
   );
 
   const showEmpty =
@@ -403,6 +407,8 @@ export function TopicsHome({
             {t('projects.loadFailed')}
           </button>
         )}
+
+        <NewTopicPicker ref={pickerRef} presentation="sheet" onLeave={captureListForReturn} />
 
         <TopicRowMenu
           topic={menuState?.topic ?? null}

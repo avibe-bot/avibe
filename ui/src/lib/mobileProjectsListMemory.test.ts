@@ -61,6 +61,13 @@ describe('mobile projects list memory', () => {
     expect(readMobileProjectsListSnapshot()).toEqual({ visibleCounts: {}, scrollTop: 0 });
   });
 
+  it('holds a snapshot on the way through a topic not yet begun, to its chat and back', () => {
+    holdMobileProjectsListForChatReturn({ visibleCounts: { proj_a: 24 }, scrollTop: 320 });
+    forgetMobileProjectsListUnlessPreserved('/topics/new');
+    forgetMobileProjectsListUnlessPreserved('/chat/ses_12');
+    expect(readMobileProjectsListSnapshot().scrollTop).toBe(320);
+  });
+
   it('forgets a held snapshot once the user leaves chat for a non-projects page', () => {
     holdMobileProjectsListForChatReturn({ visibleCounts: { proj_a: 16 }, scrollTop: 80 });
     forgetMobileProjectsListUnlessPreserved('/inbox');

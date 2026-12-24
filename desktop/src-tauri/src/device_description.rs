@@ -362,6 +362,7 @@ mod tests {
             routes.prefixes,
             [
                 "/apps/show/",
+                "/balance/",
                 "/chat/",
                 "/mobile/health/",
                 "/settings/experimental/source-filter/log/",

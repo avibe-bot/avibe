@@ -34,54 +34,66 @@ def _head(engine):
 
 
 def _put(engine, enabled):
-    from storage import message_revisions
-    with engine.begin() as conn:
-        conn.exec_driver_sql('BEGIN IMMEDIATE')
-        message_revisions.update_settings(conn, {'enabled': enabled})
+    from storage import topic_list_setting
+    topic_list_setting.apply(engine, {'enabled': enabled})
 
 
-def test_only_owner_can_enable_and_unknown_setting_keys_survive(management_http, monkeypatch):
-    path = '/api/settings/experimental/revise-latest'
+def test_one_topic_switch_for_existing_homes_and_new_activations(management_http):
+    from storage import message_revisions, topic_list_setting
+
     owner = management_http('owner')
-    assert owner('GET', path).get_json() == {'enabled': False}
-    from core.handlers.revise_latest import settings_request
-    from vibe import internal_client
-
-    monkeypatch.setattr(internal_client, 'revise_latest_settings', settings_request)
-    for role in ('member', 'viewer'):
-        client = management_http(role)
-        assert client('GET', path).status_code == 403
-        assert client('PUT', path, payload={'enabled': True}).status_code == 403
-    for invalid in ({'enabled': 1}, {'enabled': 'yes'}, {'other': True}, [], {'enabled': False, 'other': 1}):
-        assert owner('PUT', path, payload=invalid).status_code == 400
+    path = '/api/settings/experimental/topic-list'
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
-        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.revise-latest', '{"enabled":1,"future":4}', 'now'))
-    assert owner('GET', path).get_json() == {'enabled': False}
-    assert owner('PUT', path, payload={'enabled': True}).get_json() == {'enabled': True}
-    for role in ('owner', 'member', 'viewer'):
-        assert management_http(role)('GET', '/api/session').get_json()['revise_latest'] is (role != 'viewer')
-    with engine.connect() as conn:
-        value = conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.revise-latest'").scalar_one()
-        assert json.loads(value)['future'] == 4
+        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', (topic_list_setting.KEY, '{"enabled":true,"future":4}', 'now'))
+        assert message_revisions.writer_generation(conn) == 'initial'
+    assert owner('GET', '/api/session').get_json()['revise_latest']
+    with engine.begin() as conn:
+        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.revise-latest', '{"enabled":true}', 'now'))
+    previous = None
+    for enabled in (False, True, True):
+        assert owner('PUT', path, payload={'enabled': enabled}).get_json() == {'enabled': enabled}
+        for role in ('owner', 'member', 'viewer'):
+            flags = management_http(role)('GET', '/api/session').get_json()
+            assert flags.get('topic_list', False) is enabled
+            assert flags['revise_latest'] is (enabled and role != 'viewer')
+        with engine.connect() as conn:
+            assert message_revisions.enabled(conn) is enabled
+            assert conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.revise-latest'").scalar() == '{"enabled":true}'
+            assert topic_list_setting.settings(conn)['future'] == 4
+            if enabled:
+                generation = message_revisions.writer_generation(conn)
+                assert generation and generation != 'initial'
+                if previous:
+                    assert previous == generation
+                previous = generation
 
 
-async def test_off_costs_one_cold_lookup_then_no_revision_sql_in_either_writer(bot):
+async def test_off_costs_one_keyed_read_per_bot_writer_and_none_for_ordinary(bot, tmp_path):
+    from tests.test_ui_session_stream import _make_session
+
     engine = get_cached_sqlite_engine()
     store = SQLiteTranscriptStore(engine)
     trace = []
 
+    _, sid = _make_session(tmp_path)
+    ordinary = MessageContext(user_id='owner', channel_id=sid, platform='avibe', platform_specific={'agent_session_id': sid})
+
     def record(conn, cursor, sql, params, *_):
-        if 'message_revision' in sql or 'experimental.revise-latest' in params:
-            trace.append(sql)
+        if 'message_revision' in sql or 'experimental.topic-list' in params or 'experimental.revise-latest' in params:
+            trace.append((sql, params))
 
     event.listen(engine, 'before_cursor_execute', record)
     try:
+        await persist_agent_message_async(ordinary, 'result', 'ordinary', final_reply=True)
+        assert not trace
         for text in ('cold', 'warm'):
             item = await store.append_response('ses_main', _assistant(text), final=True)
+            assert len(trace) == 1
             row = await persist_agent_message_async(bot, 'result', text, existing_row_id=item.row_id)
             assert row['content']['text'] == text
-            assert len(trace) == 1 and 'state_meta' in trace[0]
+            assert len(trace) == 2 and all('state_meta' in sql and args == ('experimental.topic-list',) for sql, args in trace)
+            trace.clear()
     finally:
         event.remove(engine, 'before_cursor_execute', record)
     assert not _head(engine)
@@ -94,19 +106,10 @@ async def test_off_costs_one_cold_lookup_then_no_revision_sql_in_either_writer(b
     assert _head(engine)['message_id'] == item.row_id
 
 
-async def test_settings_ipc_refuses_missing_or_malformed_authority():
-    from core.handlers.revise_latest import settings_request
-
-    for caller in (None, {}, {'kind': 'remote'}, {'kind': 'local', 'extra': 1}):
-        assert await settings_request({'authority': caller, 'settings': {'enabled': True}}) == {
-            'ok': False, 'code': 'not_owner',
-        }
-
-
 async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promotion(bot, monkeypatch):
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
-        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.revise-latest', '{"enabled":true}', 'now'))
+        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.topic-list', '{"enabled":true}', 'now'))
     item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('model words'), final=True)
     pending = _head(engine)
     assert pending and pending['state'] == 'pending' and pending['revision'] is None
@@ -212,7 +215,7 @@ async def test_mirror_never_announces_a_lost_write_at_any_later_statement(bot, m
         # target past the last statement must really commit, publish and push.
         for target in count(1):
             writer, position, hit, errors = None, 0, None, []
-            _put(engine, enabled)  # reset the disabled cache between attempts
+            _put(engine, enabled)
             row = await persist_agent_message_async(bot, 'result', text, final_reply=True, quick_replies=['Yes'],
                 metadata={'turn_id': 'turn-x'}, error_sink=errors, **options)
             with engine.connect() as conn:
@@ -388,7 +391,7 @@ async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
 
     def capture(conn, cursor, sql, params, *_):
         if (('message_revision_heads h JOIN' in sql or 'session_envelopes WHERE message_id' in sql
-             or 'experimental.revise-latest' in params or 'main.agent_events INDEXED BY' in sql
+             or 'experimental.topic-list' in params or 'main.agent_events INDEXED BY' in sql
              or 'FROM message_deliveries d' in sql or 'AS bot_agent_id' in sql
              or 'UPDATE messages SET content_json=json_set' in sql)):
             statements.append((sql, params))
