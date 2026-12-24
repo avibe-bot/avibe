@@ -414,6 +414,7 @@ class TelegramBot(BaseIMClient):
     async def _drain_background_tasks(self) -> None:
         await self._drain_task_set(self._update_tasks)
         await self._drain_task_set(self._message_callback_tasks)
+        await self._drain_task_set(self._stop_tasks)
 
     def _extract_update_scope_key(self, update: dict[str, Any]) -> Optional[str]:
         callback_query = update.get("callback_query") or {}
@@ -510,8 +511,14 @@ class TelegramBot(BaseIMClient):
             is_dm=bool(context.platform_specific.get("is_dm")),
             settings_manager=self.settings_manager,
         )
+        scope_key = self._interaction_scope_key(context)
+        parsed = self.parse_text_command(text, allow_plain_bind=allow_plain_bind)
+        if parsed and parsed[0] == "stop" and (handler := self.on_command_callbacks.get("stop")):
+            self._spawn_scoped_stop(scope_key, context, handler, parsed[1], notice=self._t("error.stopFailedShort"))
+            return
         if await self.dispatch_text_command(context, text, allow_plain_bind=allow_plain_bind):
             return
+        await self._wait_scoped_stops(scope_key)
 
         original_thread_id = resolve_context_thread_id(context)
         context = await self._maybe_route_to_forum_topic(context, message, text)
