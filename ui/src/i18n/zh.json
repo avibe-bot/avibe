@@ -2413,19 +2413,20 @@
       "balance": {
         "title": "余额",
         "relay": "中转站",
-        "describe": "这个中转站还剩多少、哪些供应商在用",
         "thisKey": "这把密钥",
-        "relaySources": "用这个中转站的供应商",
+        "relaySources": "用这个中转站的来源",
         "models_one": "{{model}}",
         "models_other": "{{model}} 等 {{count}} 个",
         "today": "今天 {{amount}}",
         "month": "近 30 天 {{amount}}",
         "unsupported": "Avibe 查不到这个供应商的余额。",
+        "untold": "这个供应商不提供余额查询。",
         "dailyFall": "最近平均每天掉 {{amount}}。",
-        "monthAtList": "近 30 天用了约 {{amount}}（按标价估，不是账单）",
-        "monthAtLeast": "近 30 天至少用了 {{amount}}（按标价估，不是账单）",
-        "monthNoPrice": "近 30 天的用量暂无价格。",
-        "partlyUnpriced": "部分用量暂无价格。",
+        "dailyFallWeek": "近 7 天平均每天掉 {{amount}}。",
+        "monthUsed": "近 30 天用了",
+        "monthValue": "约 {{amount}}（按标价估）",
+        "monthAtLeast": "至少 {{amount}}（按标价估）",
+        "partlyUnpriced": "部分用量暂无价格",
         "state": {
           "amount": "余额 {{amount}}。",
           "amountDays_one": "余额 {{amount}}，约够 {{count}} 天。",
@@ -2439,19 +2440,21 @@
         "part": {
           "total": "总余额",
           "toppedUp": "充值的",
-          "granted": "赠送的"
+          "granted": "赠送的",
+          "other": "另一个币种的余额"
         },
         "limit": {
-          "5h": "5 小时限额",
-          "1d": "每天限额",
-          "7d": "每周限额",
-          "30d": "每月限额",
+          "5h": "5 小时",
+          "1d": "每天",
+          "7d": "每周",
+          "30d": "每月",
           "total": "总限额",
           "left": "{{pct}}% 剩余",
           "spent": "已用完",
-          "of": "已用 {{used}}，共 {{limit}}",
           "unlimited": "不限，已用 {{used}}",
-          "back": "{{duration}}后恢复"
+          "back": "{{time}} 恢复",
+          "resets": "{{time}} 重置",
+          "tomorrow": "明天 {{time}}"
         },
         "expiry": {
           "label": "到期",
@@ -3860,7 +3863,7 @@
       },
       "topicList": {
         "title": "话题",
-        "summary": "实验中：会话和项目合成一个列表。",
+        "summary": "实验中：会话和项目合成一个列表。你还没回复时，伙伴可以改写它的上一条消息，不再另发一条。",
         "use": "启用话题",
         "description": "关掉后回到原来的界面，内容都保留。",
         "badgeOn": "已开启",
@@ -6552,6 +6555,8 @@
       "working": "{{name}}正在忙，有话可以接着说…",
       "delivering": "送达中 · {{count}}",
       "notDelivered": "还没送达 · {{count}}",
+      "undelivered": "还没送达",
+      "busy": "{{name}}正在忙…",
       "notDeliveredHint": "{{name}}正忙着手上的事，忙完就会看到你发的消息。",
       "sendDeferred": "{{name}}还没忙完手上的事，忙完就会看到你发的消息。",
       "cancelSend": "不发了",
@@ -10470,13 +10475,14 @@
     },
     "plus": {
       "label": "新建",
-      "newTopic": "新话题",
       "newProject": "新项目"
     },
     "new": {
       "title": "新话题",
-      "whoLabel": "选择回答的 Agent",
-      "projectLabel": "选择项目"
+      "withWhom": "和谁聊",
+      "inProject": "在 {{name}} 里新开",
+      "temporary": "临时 Agent",
+      "partnerGone": "这位伙伴已经不在了。返回，重新选一位。"
     }
   },
   "letters": {

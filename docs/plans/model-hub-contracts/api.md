@@ -1779,7 +1779,8 @@ balance. Two wallets that hold the same sum are therefore shown once; amounts ar
 
 The controller reads every account once an hour while Model Hub is enabled and keeps seven
 days of amounts in `model_hub_balances.json` beside the other Model Hub state.
-`daily_fall` adds up the falls between them and leaves out rises (top-ups).
+`daily_fall` adds up the falls between them and leaves out rises (top-ups); `pace_days` says how
+many days of readings that rests on.
 
 ## Subscription quota
 

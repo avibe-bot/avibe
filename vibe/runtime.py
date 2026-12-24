@@ -3994,6 +3994,22 @@ def ui_server_argv(python: str, host: str, port: int) -> list[str]:
 
 
 _UI_BIND_RESULT_ENV = "AVIBE_UI_BIND_RESULT_PATH"
+_UI_STARTER_ENV = "AVIBE_UI_STARTER_PID"
+
+
+def _ui_start_remaining(pid: int) -> float:
+    """A failed listener probe alone cannot distinguish an unbound child from a stale UI."""
+    age = process_age_seconds(pid)
+    if age is None or age >= SERVICE_SLOW_START_TIMEOUT_SECONDS:
+        return 0.0
+    try:
+        child = psutil.Process(pid)
+        parent = child.parent()
+        if parent and child.environ().get(_UI_STARTER_ENV) == str(parent.pid) and pid_alive(parent.pid):
+            return SERVICE_SLOW_START_TIMEOUT_SECONDS - age
+    except (psutil.Error, OSError):
+        pass
+    return 0.0
 
 
 class UIPortInUseError(RuntimeError):
@@ -4051,7 +4067,8 @@ def start_ui(
 
     port = normalize_desktop_port(port)
     pid_path = paths.get_runtime_ui_pid_path()
-    if pid_path.exists():
+    deadline = time.monotonic() + SERVICE_SLOW_START_TIMEOUT_SECONDS
+    while pid_path.exists():
         record = _RuntimePidRecord.read(pid_path)
         existing_pid = record.pid if record else None
         if record and record.start_token is not None and pid_alive(existing_pid):
@@ -4068,6 +4085,14 @@ def start_ui(
                     start_info.capture(existing_pid, reused=True)
                 return existing_pid
             if is_ui_server:
+                # Let the original launcher finish binding. Take no admission lock
+                # here: the child needs it. Re-read and reclaim after every wait.
+                remaining = _ui_start_remaining(existing_pid) if record.start_token is not None else 0.0
+                now = time.monotonic()
+                deadline = min(deadline, now + remaining)
+                if now < deadline:
+                    time.sleep(min(0.1, deadline - now))
+                    continue
                 logger.warning(
                     "Stopping stale UI process pid=%s because required listener or identity checks failed for %s",
                     existing_pid,
@@ -4091,6 +4116,7 @@ def start_ui(
                 )
         if record:
             record.forget()
+        break
 
     spawn_kwargs = {}
     # `start_info` is captured inside the spawn, not after it returns: in between,
@@ -4100,6 +4126,7 @@ def start_ui(
         spawn_kwargs["start_info"] = start_info
     argv = ui_server_argv((launcher or current_service_launcher()).python, host, port)
     env = runtime_environment()
+    env[_UI_STARTER_ENV] = str(os.getpid())
     with ExitStack() as launch:
         if require_bind:
             # One private result per launch. HTTP replies only identify the

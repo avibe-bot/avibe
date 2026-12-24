@@ -165,7 +165,7 @@ async def invoke_im_stop(gate, sid: str, *, inline: bool) -> None:
 
 @pytest.mark.parametrize(
     "failure_mode",
-    ["exception", "stop_failed", "stop_failed_refused", "stop_unknown"],
+    ["exception", "stop_failed", "stop_failed_refused"],
 )
 @pytest.mark.parametrize("fallback_outcome", ["succeeds", "returns_false", "raises"])
 async def test_slash_stop_falls_back_on_recoverable_cancel_failure(
@@ -176,10 +176,8 @@ async def test_slash_stop_falls_back_on_recoverable_cancel_failure(
         cancel_kwargs["cancel_side_effect"] = RuntimeError("private fault")
     elif failure_mode == "stop_failed":
         cancel_kwargs["cancel_result"] = {"ok": False, "code": "stop_failed"}
-    elif failure_mode == "stop_failed_refused":
-        cancel_kwargs["cancel_result"] = {"ok": False, "code": "stop_failed", "reason": "refused"}
     else:
-        cancel_kwargs["cancel_result"] = {"ok": False, "code": "stop_unknown", "reason": "stop_unknown"}
+        cancel_kwargs["cancel_result"] = {"ok": False, "code": "stop_failed", "reason": "refused"}
 
     if fallback_outcome == "succeeds":
         fallback = AsyncMock(return_value=True)
@@ -220,9 +218,10 @@ async def test_slash_stop_falls_back_on_recoverable_cancel_failure(
             "reason": "quota_wait_not_canceled",
             "interrupt_accepted": True,
         },
+        {"ok": False, "code": "stop_unknown", "reason": "stop_unknown"},
         {"ok": False, "code": "stop_unknown", "reason": "receipt_failed", "interrupt_accepted": True},
     ],
-    ids=["wait_only", "wait_and_stopped_turn", "accepted_interrupt_non_ok"],
+    ids=["wait_only", "wait_and_stopped_turn", "stop_unknown", "accepted_interrupt_non_ok"],
 )
 async def test_slash_stop_never_falls_back_on_unretired_wait_or_accepted_interrupt(
     result,
@@ -552,7 +551,10 @@ async def test_slash_stop_unretired_wait_risk_never_hides_behind_fallback_succes
     ok = await handler.handle_im_stop(ctx)
 
     gate.cancel.assert_awaited_once_with("ses_1", person_stop=True, wait_for_interrupt=True)
-    fallback.assert_awaited_once_with(ctx, "")
+    if gate_failure == "stop_unknown":
+        fallback.assert_not_awaited()
+    else:
+        fallback.assert_awaited_once_with(ctx, "")
     assert "suppress_stop_no_active_notice" not in ctx.platform_specific
     assert ok is False
     assert send.await_count == 1
@@ -2060,7 +2062,7 @@ async def test_failed_and_joined_room_stop_sends_one_localized_sentence_and_logs
             return False
 
         handler, _, send = _slash_handler(
-            cancel_result={"ok": False, "code": "stop_unknown", "reason": "stop_unknown", **backend_field},
+            cancel_result={"ok": False, "code": "stop_failed", "reason": "refused", **backend_field},
             agent_stop=AsyncMock(side_effect=claude_not_active),
         )
         handler.controller.resolve_agent_for_context = lambda _c: "claude" if backend == "codex" else "codex"

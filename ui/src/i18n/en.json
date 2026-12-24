@@ -2413,24 +2413,25 @@
       "balance": {
         "title": "Balance",
         "relay": "Relay",
-        "describe": "What is left on this relay, and which providers use it",
         "thisKey": "This key",
-        "relaySources": "Providers on this relay",
+        "relaySources": "Sources on this relay",
         "models_one": "{{model}}",
         "models_other": "{{model}} and others, {{count}} in all",
         "today": "today {{amount}}",
         "month": "30 days {{amount}}",
         "unsupported": "Avibe can't check this provider's balance.",
+        "untold": "This provider does not report a balance.",
         "dailyFall": "It has been falling {{amount}} a day on average.",
-        "monthAtList": "Used in 30 days: about {{amount}} (at list price, not a bill)",
-        "monthAtLeast": "Used in 30 days: at least {{amount}} (at list price, not a bill)",
-        "monthNoPrice": "Usage in the last 30 days has no price yet.",
-        "partlyUnpriced": "Some usage has no price yet.",
+        "dailyFallWeek": "It fell {{amount}} a day on average over the last 7 days.",
+        "monthUsed": "Used in 30 days",
+        "monthValue": "about {{amount}} (at list price)",
+        "monthAtLeast": "at least {{amount}} (at list price)",
+        "partlyUnpriced": "Some usage has no price yet",
         "state": {
           "amount": "{{amount}} left.",
-          "amountDays_one": "{{amount}} left, enough for about {{count}} day.",
-          "amountDays_other": "{{amount}} left, enough for about {{count}} days.",
-          "amountUnderADay": "{{amount}} left, enough for less than a day.",
+          "amountDays_one": "{{amount}} left, about {{count}} day.",
+          "amountDays_other": "{{amount}} left, about {{count}} days.",
+          "amountUnderADay": "{{amount}} left, less than a day.",
           "stale": "The balance could not be read. These figures are from {{ago}}.",
           "limitsOnly": "The relay reports the limits of these keys, not a balance.",
           "limitsOnlyOne": "The relay reports the limits of this key, not a balance.",
@@ -2439,19 +2440,21 @@
         "part": {
           "total": "Total",
           "toppedUp": "Topped up",
-          "granted": "Granted"
+          "granted": "Granted",
+          "other": "Balance in another currency"
         },
         "limit": {
-          "5h": "5-hour limit",
-          "1d": "Daily limit",
-          "7d": "Weekly limit",
-          "30d": "Monthly limit",
+          "5h": "5-hour",
+          "1d": "Daily",
+          "7d": "Weekly",
+          "30d": "Monthly",
           "total": "Total limit",
           "left": "{{pct}}% left",
           "spent": "Used up",
-          "of": "{{used}} of {{limit}} used",
           "unlimited": "Unlimited, {{used}} used",
-          "back": "back in {{duration}}"
+          "back": "back {{time}}",
+          "resets": "resets {{time}}",
+          "tomorrow": "tomorrow {{time}}"
         },
         "expiry": {
           "label": "Expires",
@@ -2463,7 +2466,7 @@
         "asked": {
           "at": "Read {{ago}}",
           "missed": "Could not be read; still the figures from {{ago}}",
-          "again": "Check again"
+          "again": "Ask again"
         }
       },
       "quota": {
@@ -3860,7 +3863,7 @@
       },
       "topicList": {
         "title": "Topics",
-        "summary": "Experimental: sessions and projects in one list.",
+        "summary": "Experimental: sessions and projects in one list. Until you reply, a Bot can rewrite its last message instead of sending another.",
         "use": "Use Topics",
         "description": "Turning it off brings back the previous interface. Everything is kept.",
         "badgeOn": "On",
@@ -6552,6 +6555,8 @@
       "working": "{{name}} is on it — you can keep talking…",
       "delivering": "Delivering · {{count}}",
       "notDelivered": "Not delivered yet · {{count}}",
+      "undelivered": "Not delivered yet",
+      "busy": "{{name}} is busy…",
       "notDeliveredHint": "{{name}} is in the middle of something and will see what you sent as soon as it's done.",
       "sendDeferred": "{{name}} is still in the middle of something and will see what you sent as soon as it's done.",
       "cancelSend": "Don't send",
@@ -10470,13 +10475,14 @@
     },
     "plus": {
       "label": "New",
-      "newTopic": "New topic",
       "newProject": "New project"
     },
     "new": {
       "title": "New topic",
-      "whoLabel": "Choose agent",
-      "projectLabel": "Choose project"
+      "withWhom": "Who with?",
+      "inProject": "New in {{name}}",
+      "temporary": "Temporary Agent",
+      "partnerGone": "This Bot is no longer here. Go back and choose again."
     }
   },
   "letters": {

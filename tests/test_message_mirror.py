@@ -414,9 +414,15 @@ def test_suppressed_replay_resets_read_only_for_a_new_reply(isolated_state, prev
         )
         promoted = messages_service.promote_suppressed_native_message(
             conn, **target, message_type="result", text="visible",
+            content={"text": "visible", "kind": "result"},
         )
         assert promoted["id"] == local["id"]
         assert promoted["read_at"] == (None if previous_type == "assistant" else local["read_at"])
+        plain, raw = conn.execute(select(messages.c.content_text, messages.c.content_json).where(
+            messages.c.id == local["id"]
+        )).one()
+        assert plain == promoted["text"] == promoted["content"]["text"] == "visible"
+        assert json.loads(raw) == {"kind": "result"}
 
 
 def test_persist_agent_reuses_cached_sqlite_engine(isolated_state, monkeypatch):

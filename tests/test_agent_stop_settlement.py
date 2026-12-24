@@ -132,6 +132,7 @@ def _claude_stop_case():
     composite_key = "session-1:/tmp"
     agent = object.__new__(ClaudeAgent)
     agent.claude_sessions = {composite_key: SimpleNamespace(interrupt=AsyncMock())}
+    agent._stop_interrupts = {}
     agent._pending_requests = {}
     agent._synthetic_pending_owners = {}
     agent._suppress_receiver_runtime_release = set()

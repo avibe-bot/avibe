@@ -377,6 +377,7 @@ async def test_a_week_of_hourly_readings_survives_a_restart_and_tells_the_pace(t
     balance = account["balances"][0]
     assert balance["amount"] == 46.0 and balance["daily_fall"] == pytest.approx(6.0)
     assert balance["days_left"] == 7.7
+    assert 6.9 <= balance["pace_days"] <= 7
     # The relay is not asked again what it is.
     assert host.recognized == [RELAY]
 
