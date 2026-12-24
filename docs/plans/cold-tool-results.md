@@ -1,0 +1,13 @@
+# Cold tool result storage
+
+## Change contract
+
+Large inline context tool results compete for space with current work. Keep appends inline. On the existing joined maintenance worker, only while idle and never at startup, intern strictly smaller results before the latest clean compaction line or in Sessions silent for more than seven days. Do not change trace retention, schema, settings, notices, or vacuum policy.
+
+- [x] Use the existing blob format, hashing and compressing the exact UTF-8 input, not a reserialization. Preserve the SQL lookup fields and leave unsafe inputs alone. Fork ancestry is hydrated by the transcript readers; restore capture uses the hydrated runtime view and saved versions own their immutable bodies. No descendant or saved-point invalidation is needed. As with Skill catalogs, direct physical SQL exposes storage; the supported tool projection is `tool_calls`.
+- [x] Pin eligibility (including Turn state, carry and return boundaries), blob insertion, event replacement and cursor progress to the same SQLite snapshot. Prepare before taking the writer; yield between bounded batches, defer on contention and roll back on Stop. Revisit skipped rows on later sweeps.
+- [x] Test the actual idle path: the reader-first fixtures alone cannot catch a stale selection, a stranded cursor, a split commit or loss of JSON spelling. Compare inline and compressed bytes and projections, including a fork, a restore capture and a separate read with the released 3.2.14 code.
+
+## Validation
+
+`tests/test_tool_result_compaction.py` exercises boundaries, rollback, contention, cursor resumption and query plans. `tests/test_payload_blobs.py` compares results across the production reader paths. For downgrade validation, write a fresh database with the new writer and open it read-only from a separate process importing the unmodified `v3.2.14` tag. Compare the original UTF-8 bytes, Session events, transcript and runtime tool messages, Watch ID, Activity and `tool_calls` against the inline baseline. No schema rollback or data conversion is involved.

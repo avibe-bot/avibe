@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 import types
 import zlib
 
@@ -32,10 +33,12 @@ from modules.agents.vibey.agent import VibeyAgent
 from storage import (
     agent_events_service,
     agent_runtime_transcript,
+    context_versions,
     messages_service,
     migrations,
     payload_blobs as pb,
     tool_activity_service,
+    tool_result_compaction,
 )
 from storage.agent_transcript import (
     SQLiteTranscriptStore,
@@ -114,7 +117,7 @@ def _seed_session(engine, *, session_id: str = "ses_pb", scope_id: str = "scp_pb
 
 
 def _compact_event_row(conn, event_id: str) -> tuple[str, str, int]:
-    """Test helper that simulates the future PR-2 cold compaction writer."""
+    """Intern one event directly for tests of individual reader paths."""
     raw = conn.execute(select(agent_events.c.content_json).where(agent_events.c.id == event_id)).scalar_one()
     compacted = compact_tool_result(conn, raw, created_at=NOW)
     assert compacted is not None, "expected test payload to shrink under zlib"
@@ -312,7 +315,7 @@ def test_compact_and_hydrate_round_trip_exact_json(tmp_path: Path, case_name: st
 
             # Single and batch hydration return exact JSON equality.
             hydrated = hydrate_tool_result(conn, skeleton)
-            assert json.loads(hydrated) == payload
+            assert hydrated.encode() == raw_json.encode()
             assert hydrate_tool_result_batch(conn, [skeleton]) == [hydrated]
 
             # Compacting an already-compacted skeleton is a no-op.
@@ -477,7 +480,9 @@ def test_sql_skeleton_preserves_all_queried_json_extract_paths(tmp_path: Path) -
 
 
 async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) -> None:
-    db_path, engine = _make_engine(tmp_path, "e2e_readers.sqlite")
+    db_path = tmp_path / "e2e_readers.sqlite"
+    migrations.run_migrations(db_path)
+    engine = create_sqlite_engine(db_path)
     try:
         _seed_session(engine)
         store = SQLiteTranscriptStore(engine)
@@ -572,11 +577,25 @@ async def test_end_to_end_reader_hydration_across_all_readers(tmp_path: Path) ->
         assert committed_before is not None and committed_before.hosted is not None
         assert committed_before.hosted.route_switch == "native_interrupted"
 
-        # Compact both tool_result rows into payload_blobs.
+        # Use the actual idle pass, with both a live fork and an immutable
+        # restore capture. Neither is allowed to lose the ancestor's results.
+        _seed_session(engine, session_id="fork", scope_id="fork_scope")
         with engine.begin() as conn:
-            _compact_event_row(conn, ev_bash.row_id)
-            _compact_event_row(conn, ev_fetch.row_id)
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "fork").values(
+                metadata_json=json.dumps({"fork_source_session_id": "ses_pb",
+                                          "fork_source_context_seq": ev_fetch.context_seq}),
+            ))
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_pb").values(
+                last_active_at="2000-01-01T00:00:00Z",
+            ))
+            point = context_versions.capture(conn, "ses_pb")
+        inherited = await store.load("fork")
+        assert {ev_bash.row_id, ev_fetch.row_id} <= {row.row_id for row in inherited}
+        tool_result_compaction.run_pass(engine, idle=lambda: True, cancel_event=threading.Event())
+        with engine.begin() as conn:
             assert len(conn.execute(select(payload_blobs)).all()) == 2
+            assert context_versions.capture(conn, "ses_pb").body == point.body
+        assert await store.load("fork") == inherited
 
         # Verify EVERY reader returns byte-for-byte / structurally identical results!
         assert await store.load("ses_pb") == entries_before
