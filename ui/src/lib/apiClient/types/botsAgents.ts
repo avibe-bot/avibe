@@ -285,22 +285,12 @@ export type BotCardWait = {
   runtime: BotCardWaitRuntime | null;
 };
 
-/** Partner's self-authored interruption sentence (`when` on `GET /api/bots/<handle>/card`). */
-export type BotCardInterrupt =
-  | string
-  | {
-      text?: string | null;
-      line?: string | null;
-      set_at?: string | null;
-      at?: string | null;
-    };
-
 /** Partner card returned by `GET /api/bots/<handle>/card`.
  *  Fields omitted by the server (e.g. due to viewer permissions or older server versions)
  *  stay `undefined` ("not known"), never fabricated as empty or zero. */
 export type BotCard = Bot & {
-  /** Interruption sentence (`null` while the server does not carry one yet). */
-  when?: BotCardInterrupt | null;
+  /** Interruption sentence (`null` under the current server contract). */
+  when?: null;
   /** Up to 3 upcoming waits for this partner. Absent when not known or not permitted. */
   waits?: BotCardWait[];
   /** Total active waits for this partner. Absent when not known or not permitted. */

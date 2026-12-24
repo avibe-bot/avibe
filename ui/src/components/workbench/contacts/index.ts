@@ -2,10 +2,13 @@ export { ContactsPage } from './ContactsPage';
 export { ContactsPageView, type ContactsPageViewProps } from './ContactsPageView';
 export { PartnerCardView, type PartnerCardViewProps } from './PartnerCardView';
 export {
+  CONTACTS_GATHER_INTERVAL_MS,
+  CONTACTS_GATHER_SETTLE_MS,
   ONE_DAY_MS,
   allWaitsPath,
   buildPartnerListRows,
   contactCardPath,
+  createGatheredRefresh,
   formatRelativeTimestamp,
   isOlderThanOneDay,
   normalizeMultilinePlainText,
@@ -18,6 +21,7 @@ export {
   resolvePartnerCardModel,
   resolvePartnerRowLine,
   resolveWaitsRowSummary,
+  type GatheredRefresh,
   type PartnerCardFailedTurn,
   type PartnerCardInterruptModel,
   type PartnerCardModel,

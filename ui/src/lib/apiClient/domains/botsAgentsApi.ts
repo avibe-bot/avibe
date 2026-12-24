@@ -13,7 +13,6 @@ import { ApiError, type ApiTransport } from '../transport';
 import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
   BotCard,
-  BotCardInterrupt,
   BotCardWait,
   BotCardWaitOwner,
   BotCardWaitRuntime,
@@ -131,29 +130,11 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     };
   };
 
-  const parseBotCardInterrupt = (value: unknown): BotCardInterrupt | null | undefined => {
-    if (value === null) return null;
-    if (typeof value === 'string') return value;
-    if (!value || typeof value !== 'object') return undefined;
-    const raw = value as Record<string, unknown>;
-    const text = typeof raw.text === 'string' ? raw.text : raw.text === null ? null : undefined;
-    const line = typeof raw.line === 'string' ? raw.line : raw.line === null ? null : undefined;
-    const setAt = typeof raw.set_at === 'string' ? raw.set_at : raw.set_at === null ? null : undefined;
-    const at = typeof raw.at === 'string' ? raw.at : raw.at === null ? null : undefined;
-    if (text === undefined && line === undefined) return undefined;
-    return {
-      ...(text !== undefined ? { text } : {}),
-      ...(line !== undefined ? { line } : {}),
-      ...(setAt !== undefined ? { set_at: setAt } : {}),
-      ...(at !== undefined ? { at } : {}),
-    };
-  };
-
   const parseBotCard = (value: unknown): BotCard => {
     const base = parseBot(value);
     if (!base) throw new ApiError('The server returned no Bot card', 0, null);
     const raw = value as Record<string, unknown>;
-    const when = 'when' in raw ? parseBotCardInterrupt(raw.when) : undefined;
+    const when = raw.when === null ? null : undefined;
     const waits = Array.isArray(raw.waits)
       ? raw.waits.map(parseBotCardWait).filter((item): item is BotCardWait => item !== null)
       : undefined;
@@ -166,7 +147,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       : undefined;
     return {
       ...base,
-      ...(when !== undefined ? { when } : {}),
+      ...(when === null ? { when } : {}),
       ...(waits !== undefined ? { waits } : {}),
       ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
       ...(runningCount !== undefined ? { running_count: runningCount } : {}),

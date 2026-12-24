@@ -1,12 +1,15 @@
-// Pure view-model helpers for 通讯录 (Contacts): the partner list and a partner's card.
+// Pure view-model and gathering helpers for 通讯录 (Contacts): the partner list and a partner's card.
 // ui/design: abilities/contacts/*
 import type { TFunction } from 'i18next';
 
-import type { BotCard, BotCardInterrupt, BotCardWait, HarnessWaitsCounts } from '@/lib/apiClient/types';
+import type { TranslationKey } from '@/i18n/types';
+import type { BotCard, BotCardWait, HarnessWaitsCounts } from '@/lib/apiClient/types';
 import { botDisplayName, botRole, botSessionPath, type Bot, type BotAvatar } from '@/lib/bots';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
 export const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+export const CONTACTS_GATHER_INTERVAL_MS = 5_000;
+export const CONTACTS_GATHER_SETTLE_MS = 250;
 
 export type PartnerRowLine = {
   text: string;
@@ -66,6 +69,135 @@ export type PartnerCardModel = {
   waits: PartnerCardWaitsModel | null;
   running: PartnerCardRunningModel | null;
 };
+
+/** Known chat failure codes mapped to the localized copy the chat already carries. */
+const TURN_ERROR_CODE_KEYS: Readonly<Record<string, TranslationKey>> = {
+  quota_exhausted: 'chat.failureDetails.reason.quota_exhausted',
+  cooldown: 'chat.failureDetails.reason.cooldown',
+  rate_limited: 'chat.failureDetails.reason.rate_limited',
+  server_error: 'chat.failureDetails.reason.server_error',
+  network: 'chat.failureDetails.reason.network',
+  recovery: 'chat.failureDetails.reason.recovery',
+  manual: 'chat.failureDetails.reason.manual',
+  credential_expired: 'chat.failureDetails.reason.credential_expired',
+  request_refused: 'chat.failureDetails.reason.request_refused',
+  model_unavailable: 'chat.failureDetails.reason.model_unavailable',
+  credential_revoked: 'chat.failureDetails.reason.credential_revoked',
+  balance_exhausted: 'chat.failureDetails.reason.balance_exhausted',
+  account_banned: 'chat.failureDetails.reason.account_banned',
+  plan_excludes_product: 'chat.failureDetails.reason.plan_excludes_product',
+  spend_limit_reached: 'chat.failureDetails.reason.spend_limit_reached',
+  permission_denied: 'chat.failureDetails.reason.permission_denied',
+  unclassified_error: 'chat.failureDetails.reason.unclassified_error',
+  no_enabled_source: 'chat.failureDetails.reason.no_enabled_source',
+  no_eligible_source: 'chat.failureDetails.reason.no_eligible_source',
+  route_unconfigured: 'chat.failureDetails.reason.route_unconfigured',
+  source_missing: 'chat.failureDetails.reason.source_missing',
+  model_unsupported: 'chat.failureDetails.reason.model_unsupported',
+  invalid_parameter: 'settings.models.routing.errorReason.invalid_parameter',
+  protocol_error: 'settings.models.routing.errorReason.protocol_error',
+  tool_incompatible: 'settings.models.routing.errorReason.tool_incompatible',
+  stream_interrupted: 'settings.models.routing.errorReason.stream_interrupted',
+  engine_down: 'settings.models.routing.errorReason.engine_down',
+  backend_error: 'settings.models.routing.errorReason.backend_error',
+  stalled: 'settings.models.routing.errorKind.stalled',
+};
+
+// ----- Gathered refresh scheduler -----
+
+export interface GatheredRefresh {
+  /** Request a gathered read (at most once every `intervalMs`, trailing edge guaranteed, hidden-suppressed). */
+  request: () => void;
+  /** Record that a direct read just ran (e.g. on open or handle change). */
+  noteDirectRun: () => void;
+  /** Called when the document returns to visible; runs one read if dirty or `force` is true. */
+  onVisible: (force?: boolean) => void;
+  /** Cancel pending timers. */
+  dispose: () => void;
+}
+
+/**
+ * Coalesces bursty workbench events so a resource is read at most once every `intervalMs` (5 s),
+ * never while the page is hidden, and always runs a trailing read after the last event.
+ */
+export function createGatheredRefresh(
+  run: () => void,
+  options?: {
+    intervalMs?: number;
+    settleMs?: number;
+    isHidden?: () => boolean;
+    now?: () => number;
+  },
+): GatheredRefresh {
+  const intervalMs = options?.intervalMs ?? CONTACTS_GATHER_INTERVAL_MS;
+  const settleMs = options?.settleMs ?? CONTACTS_GATHER_SETTLE_MS;
+  const isHidden = options?.isHidden ?? (() => typeof document !== 'undefined' && document.visibilityState === 'hidden');
+  const now = options?.now ?? (() => Date.now());
+
+  let lastRunAt = Number.NEGATIVE_INFINITY;
+  let dirty = false;
+  let dirtySince: number | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const execute = () => {
+    clearTimer();
+    if (disposed) return;
+    if (isHidden()) {
+      dirty = true;
+      if (dirtySince === null) dirtySince = now();
+      return;
+    }
+    dirty = false;
+    dirtySince = null;
+    lastRunAt = now();
+    run();
+  };
+
+  return {
+    request() {
+      if (disposed) return;
+      const current = now();
+      dirty = true;
+      if (dirtySince === null) dirtySince = current;
+      if (isHidden()) {
+        clearTimer();
+        return;
+      }
+      const minWait = Math.max(0, lastRunAt + intervalMs - current);
+      const maxWait = Math.max(minWait, dirtySince + intervalMs - current);
+      const delay = Math.min(maxWait, Math.max(minWait, settleMs));
+      clearTimer();
+      timer = setTimeout(execute, delay);
+    },
+    noteDirectRun() {
+      if (disposed) return;
+      clearTimer();
+      dirty = false;
+      dirtySince = null;
+      lastRunAt = now();
+    },
+    onVisible(force = false) {
+      if (disposed || isHidden()) return;
+      if (force || dirty) {
+        execute();
+      }
+    },
+    dispose() {
+      disposed = true;
+      dirty = false;
+      dirtySince = null;
+      clearTimer();
+    },
+  };
+}
 
 // ----- Routes (Addresses in CONTRACT.md) -----
 
@@ -139,10 +271,8 @@ export function resolvePartnerRowLine(
   partner: Pick<Bot, 'role' | 'builtin' | 'line' | 'line_set_at' | 'last_turn_failed'>,
   t: TFunction,
   now: number,
-  options?: { lastTurnFailed?: boolean },
 ): PartnerRowLine | null {
-  const failed = options?.lastTurnFailed ?? partner.last_turn_failed === true;
-  if (failed) {
+  if (partner.last_turn_failed === true) {
     return {
       text: t('contacts.partner.lastTurnFailed'),
       tone: 'failed',
@@ -173,16 +303,13 @@ export function buildPartnerListRows(
   partners: readonly Bot[],
   t: TFunction,
   now: number,
-  lastTurnFailedByHandle?: Readonly<Record<string, boolean>>,
 ): PartnerListRowModel[] {
   const mainDefault = t('bots.mainDefaultName');
   return partners.map((partner) => ({
     handle: partner.handle,
     displayName: botDisplayName(partner, mainDefault),
     avatar: partner.avatar,
-    line: resolvePartnerRowLine(partner, t, now, {
-      lastTurnFailed: lastTurnFailedByHandle?.[partner.handle],
-    }),
+    line: resolvePartnerRowLine(partner, t, now),
     href: contactCardPath(partner.handle),
   }));
 }
@@ -237,38 +364,24 @@ export function resolveWaitsRowSummary(
 
 // ----- Partner card model -----
 
-function resolveInterruptModel(
-  when: BotCardInterrupt | null | undefined,
-  allowEmptyInterrupt: boolean,
+function resolveTurnErrorMessage(
+  err: Bot['last_turn_error'],
   t: TFunction,
-  now: number,
-): PartnerCardInterruptModel | null {
-  if (typeof when === 'string') {
-    const text = normalizeMultilinePlainText(when);
-    if (text) return { kind: 'written', text, when: null };
-  } else if (when && typeof when === 'object') {
-    const raw = typeof when.text === 'string' ? when.text : typeof when.line === 'string' ? when.line : '';
-    const text = normalizeMultilinePlainText(raw);
-    if (text) {
-      return {
-        kind: 'written',
-        text,
-        when: formatRelativeTimestamp(when.set_at ?? when.at, t, now),
-      };
-    }
-  }
-  return allowEmptyInterrupt ? { kind: 'empty' } : null;
+): string {
+  const errText = typeof err?.text === 'string' ? normalizeMultilinePlainText(err.text) : '';
+  if (errText) return errText;
+  const errCode = typeof err?.code === 'string' ? err.code.trim() : '';
+  const codeKey = errCode ? TURN_ERROR_CODE_KEYS[errCode] : undefined;
+  if (codeKey) return t(codeKey);
+  return t('contacts.partner.lastTurnFailed');
 }
 
 export interface PartnerCardModelInput {
   partner: Bot;
   card?: BotCard | null;
-  lastTurnFailedOverride?: boolean;
   canEditSettings: boolean;
   canReadWaits: boolean;
   canReadRunning: boolean;
-  /** Keep false while the server cannot accept an interruption sentence (`when: null`). */
-  allowEmptyInterrupt?: boolean;
   t: TFunction;
   now: number;
 }
@@ -276,11 +389,9 @@ export interface PartnerCardModelInput {
 export function resolvePartnerCardModel({
   partner,
   card,
-  lastTurnFailedOverride,
   canEditSettings,
   canReadWaits,
   canReadRunning,
-  allowEmptyInterrupt = false,
   t,
   now,
 }: PartnerCardModelInput): PartnerCardModel {
@@ -291,22 +402,13 @@ export function resolvePartnerCardModel({
   const role = roleText || null;
 
   const failed =
-    lastTurnFailedOverride !== undefined
-      ? lastTurnFailedOverride
-      : (card?.last_turn_failed !== undefined ? card.last_turn_failed : partner.last_turn_failed) === true;
+    (card?.last_turn_failed !== undefined ? card.last_turn_failed : partner.last_turn_failed) === true;
 
   let failedTurn: PartnerCardFailedTurn | null = null;
   if (failed) {
     const err = card?.last_turn_error !== undefined ? card.last_turn_error : partner.last_turn_error;
-    const errText = typeof err?.text === 'string' ? normalizeMultilinePlainText(err.text) : '';
-    const errCode = typeof err?.code === 'string' ? err.code.trim() : '';
-    const message =
-      errText ||
-      (errCode
-        ? t('contacts.partner.lastTurnFailedWithCode', { code: errCode })
-        : t('contacts.partner.lastTurnFailed'));
     failedTurn = {
-      message,
+      message: resolveTurnErrorMessage(err, t),
       when: formatRelativeTimestamp(err?.at, t, now),
     };
   }
@@ -320,8 +422,6 @@ export function resolvePartnerCardModel({
         when: formatRelativeTimestamp(rawLineSetAt, t, now),
       }
     : null;
-
-  const interrupt = resolveInterruptModel(card?.when, allowEmptyInterrupt, t, now);
 
   let waits: PartnerCardWaitsModel | null = null;
   if (canReadWaits && card?.waits && card.waits.length > 0) {
@@ -361,7 +461,8 @@ export function resolvePartnerCardModel({
     settingsHref,
     failedTurn,
     doing,
-    interrupt,
+    // Server contract sends `when: null`; section stays hidden until the server supports writing one.
+    interrupt: null,
     waits,
     running,
   };

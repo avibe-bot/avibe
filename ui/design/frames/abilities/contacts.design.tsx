@@ -192,7 +192,7 @@ function PartnerCardScene({ failed = false }: { failed?: boolean }) {
   );
 }
 
-function DesktopContactsScene() {
+function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
   const { t, main, release, security, pm } = useCast();
   const partners = [main, release, security, pm];
   const counts: HarnessWaitsCounts = { waiting: 274, problem: 2 };
@@ -221,9 +221,9 @@ function DesktopContactsScene() {
           headerState={resolveContactsHeaderState(counts, true, t)}
           partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
           waitsRow={resolveWaitsRowSummary(counts, true, t)}
-          selectedHandle={release.handle}
-          detailOpen={false}
-          detail={<PartnerCardView model={model} />}
+          selectedHandle={opened ? release.handle : null}
+          detailOpen={opened}
+          detail={opened ? <PartnerCardView model={model} /> : null}
         />
       }
     />
@@ -270,13 +270,23 @@ const designFrames = frames([
   phoneFrame('partner-card-failed', '通讯录 · 上一轮出错的名片', <PartnerCardScene failed />),
   {
     name: 'desktop',
-    title: '通讯录 · 桌面双栏',
+    title: '通讯录 · 桌面双栏（已打开一位）',
     width: 1440,
     height: 900,
     status: 'shipped',
     route: ROUTE,
     fixtures,
-    render: () => <DesktopContactsScene />,
+    render: () => <DesktopContactsScene opened />,
+  },
+  {
+    name: 'desktop-empty',
+    title: '通讯录 · 桌面双栏（未打开，右侧留空）',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route: ROUTE,
+    fixtures,
+    render: () => <DesktopContactsScene opened={false} />,
   },
 ]);
 

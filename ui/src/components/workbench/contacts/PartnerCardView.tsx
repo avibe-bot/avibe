@@ -24,7 +24,7 @@ export interface PartnerCardViewProps {
   model: PartnerCardModel | null;
   /** True while the first card read for this partner is in flight. */
   loading?: boolean;
-  /** Non-null when the card read failed (last known values remain visible). */
+  /** Non-null when a re-read failed; displayed small under the existing card content. */
   error?: string | null;
   /** Phone back control ("< 通讯录"). Omitted on desktop split view. */
   onBack?: () => void;
@@ -135,15 +135,6 @@ export function PartnerCardView({
         ) : null}
       </div>
 
-      {error ? (
-        <div
-          role="status"
-          className="rounded-xl border border-pink/40 bg-surface px-4 py-3 text-xs leading-relaxed text-destructive-ink shadow-elevation-0"
-        >
-          {error}
-        </div>
-      ) : null}
-
       {loading ? <PartnerCardBodySkeleton label={t('common.loading')} /> : null}
 
       {model.doing ? (
@@ -190,17 +181,20 @@ export function PartnerCardView({
       ) : null}
 
       {model.running ? (
-        <section className="flex flex-col gap-1.5">
-          <PageSectionTitle title={t('contacts.card.deals')} />
-          <ContactsGroup>
-            <ContactsValueRow
-              label={t('contacts.card.runningSessions')}
-              value={String(model.running.count)}
-              href={model.running.href}
-              onNavigate={onNavigate}
-            />
-          </ContactsGroup>
-        </section>
+        <ContactsGroup>
+          <ContactsValueRow
+            label={t('contacts.card.runningSessions')}
+            value={String(model.running.count)}
+            href={model.running.href}
+            onNavigate={onNavigate}
+          />
+        </ContactsGroup>
+      ) : null}
+
+      {error ? (
+        <p role="status" className="px-1 text-xs leading-relaxed text-muted">
+          {error}
+        </p>
       ) : null}
     </div>
   );

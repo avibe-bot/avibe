@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18next from 'i18next';
 
 import en from '@/i18n/en.json';
@@ -10,6 +10,7 @@ import {
   ONE_DAY_MS,
   allWaitsPath,
   contactCardPath,
+  createGatheredRefresh,
   partnerChatPath,
   partnerRunningPath,
   partnerSettingsPath,
@@ -42,6 +43,10 @@ const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
   builtin: false,
   hide_details: true,
   ...overrides,
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe('contactsModel: partner row secondary line (book-rows)', () => {
@@ -151,6 +156,7 @@ describe('contactsModel: header sentence and waits row (book & book-first-day)',
 
 describe('contactsModel: partner card (partner-card)', () => {
   const tZh = createT('zh');
+  const tEn = createT('en');
 
   it('builds links, doing text, hides interrupt when null, and respects owner/waits/running rights', () => {
     const partner = makeBot();
@@ -224,87 +230,91 @@ describe('contactsModel: partner card (partner-card)', () => {
     expect(viewerModel.running).toBeNull();
   });
 
-  it('surfaces failed last turn error text or code fallback and clears once next turn succeeds', () => {
+  it('maps failed last turn text, known chat error codes, and generic fallback without raw code brackets', () => {
     const partner = makeBot({
       last_turn_failed: true,
       last_turn_error: { text: '模型网关返回 429，请求超限。', at: new Date(NOW - 5 * 60_000).toISOString() },
     });
 
-    const failedWithText = resolvePartnerCardModel({
-      partner,
-      canEditSettings: true,
-      canReadWaits: true,
-      canReadRunning: true,
-      t: tZh,
-      now: NOW,
-    });
-    expect(failedWithText.failedTurn).toEqual({
+    expect(
+      resolvePartnerCardModel({
+        partner,
+        canEditSettings: true,
+        canReadWaits: true,
+        canReadRunning: true,
+        t: tZh,
+        now: NOW,
+      }).failedTurn,
+    ).toEqual({
       message: '模型网关返回 429，请求超限。',
       when: '5 分钟前',
     });
 
-    const failedWithCode = resolvePartnerCardModel({
-      partner: makeBot({
-        last_turn_failed: true,
-        last_turn_error: { code: 'provider_timeout', at: null },
-      }),
-      canEditSettings: true,
-      canReadWaits: true,
-      canReadRunning: true,
-      t: tZh,
-      now: NOW,
-    });
-    expect(failedWithCode.failedTurn).toEqual({
-      message: '上一轮出错了（provider_timeout）',
+    // Known chat error code -> localized chat copy
+    expect(
+      resolvePartnerCardModel({
+        partner: makeBot({
+          last_turn_failed: true,
+          last_turn_error: { code: 'credential_expired', at: null },
+        }),
+        canEditSettings: true,
+        canReadWaits: true,
+        canReadRunning: true,
+        t: tZh,
+        now: NOW,
+      }).failedTurn,
+    ).toEqual({
+      message: '凭据已过期',
       when: null,
     });
 
-    const recovered = resolvePartnerCardModel({
-      partner,
-      card: { ...partner, last_turn_failed: false, last_turn_error: null },
-      canEditSettings: true,
-      canReadWaits: true,
-      canReadRunning: true,
-      t: tZh,
-      now: NOW,
-    });
-    expect(recovered.failedTurn).toBeNull();
-  });
-
-  it('supports both written and empty interrupt forms when enabled', () => {
-    const partner = makeBot();
-    const written = resolvePartnerCardModel({
-      partner,
-      card: {
-        ...partner,
-        when: {
-          text: '卡住了或者出了故障，马上找我；别的晚点再说。',
-          set_at: new Date(NOW - 2 * ONE_DAY_MS).toISOString(),
-        },
-      },
-      canEditSettings: true,
-      canReadWaits: true,
-      canReadRunning: true,
-      t: tZh,
-      now: NOW,
-    });
-    expect(written.interrupt).toEqual({
-      kind: 'written',
-      text: '卡住了或者出了故障，马上找我；别的晚点再说。',
-      when: '2 天前',
+    expect(
+      resolvePartnerCardModel({
+        partner: makeBot({
+          last_turn_failed: true,
+          last_turn_error: { code: 'engine_down', at: null },
+        }),
+        canEditSettings: true,
+        canReadWaits: true,
+        canReadRunning: true,
+        t: tEn,
+        now: NOW,
+      }).failedTurn,
+    ).toEqual({
+      message: en.settings.models.routing.errorReason.engine_down,
+      when: null,
     });
 
-    const empty = resolvePartnerCardModel({
-      partner,
-      card: { ...partner, when: null },
-      canEditSettings: true,
-      canReadWaits: true,
-      canReadRunning: true,
-      allowEmptyInterrupt: true,
-      t: tZh,
-      now: NOW,
+    // Unknown code -> generic fallback, never raw code in brackets
+    expect(
+      resolvePartnerCardModel({
+        partner: makeBot({
+          last_turn_failed: true,
+          last_turn_error: { code: 'unmapped_future_code', at: null },
+        }),
+        canEditSettings: true,
+        canReadWaits: true,
+        canReadRunning: true,
+        t: tZh,
+        now: NOW,
+      }).failedTurn,
+    ).toEqual({
+      message: '上一轮出错了',
+      when: null,
     });
-    expect(empty.interrupt).toEqual({ kind: 'empty' });
+
+    // Recovers when server reports last_turn_failed: false
+    expect(
+      resolvePartnerCardModel({
+        partner,
+        card: { ...partner, last_turn_failed: false, last_turn_error: null },
+        canEditSettings: true,
+        canReadWaits: true,
+        canReadRunning: true,
+        t: tZh,
+        now: NOW,
+      }).failedTurn,
+    ).toBeNull();
   });
 
   it('encodes all target routes cleanly', () => {
@@ -314,5 +324,49 @@ describe('contactsModel: partner card (partner-card)', () => {
     expect(allWaitsPath()).toBe('/harness');
     expect(partnerWaitsPath('ses_release')).toBe('/harness?owner=ses_release');
     expect(partnerRunningPath('release')).toBe('/agents?tab=running&from=release');
+  });
+});
+
+describe('createGatheredRefresh', () => {
+  it('coalesces 50 events in 1 second into a single read and caps continuous storms to at most once per 5 seconds', () => {
+    vi.useFakeTimers();
+    let hidden = false;
+    const run = vi.fn();
+    const gather = createGatheredRefresh(run, {
+      intervalMs: 5_000,
+      settleMs: 250,
+      isHidden: () => hidden,
+      now: () => Date.now(),
+    });
+
+    // 50 events over 1 second (20 ms apart) -> 1 trailing read
+    for (let i = 0; i < 50; i += 1) {
+      gather.request();
+      vi.advanceTimersByTime(20);
+    }
+    expect(run).toHaveBeenCalledTimes(0);
+    vi.advanceTimersByTime(250);
+    expect(run).toHaveBeenCalledTimes(1);
+
+    // Events arriving during the 5s cooldown wait until 5s have elapsed, then fire once after the last event
+    vi.advanceTimersByTime(500);
+    gather.request();
+    vi.advanceTimersByTime(4_000);
+    expect(run).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(500);
+    expect(run).toHaveBeenCalledTimes(2);
+
+    // While hidden, no reads run; returning visible fires one read
+    hidden = true;
+    for (let i = 0; i < 10; i += 1) {
+      gather.request();
+      vi.advanceTimersByTime(1_000);
+    }
+    expect(run).toHaveBeenCalledTimes(2);
+    hidden = false;
+    gather.onVisible(false);
+    expect(run).toHaveBeenCalledTimes(3);
+
+    gather.dispose();
   });
 });

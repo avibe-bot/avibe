@@ -10412,8 +10412,7 @@
       "problemWaits_other": "{{count}} timers failing"
     },
     "partner": {
-      "lastTurnFailed": "Last turn failed",
-      "lastTurnFailedWithCode": "Last turn failed ({{code}})"
+      "lastTurnFailed": "Last turn failed"
     },
     "waitsRow": {
       "label": "Timers and waits",
@@ -10430,7 +10429,6 @@
       "interruptHint": "Other Bots see this when they message it. Your messages always arrive at once. To change it, just tell it.",
       "waits": "Waiting on",
       "allWaits": "All {{count}}",
-      "deals": "Who it deals with",
       "runningSessions": "Running Sessions",
       "loadFailed": "Could not load this card. Try again in a moment.",
       "notFound": "This Bot is not in your contacts."

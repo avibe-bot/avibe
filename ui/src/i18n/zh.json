@@ -10412,8 +10412,7 @@
       "problemWaits_other": "{{count}} 个定时出了问题"
     },
     "partner": {
-      "lastTurnFailed": "上一轮出错了",
-      "lastTurnFailedWithCode": "上一轮出错了（{{code}}）"
+      "lastTurnFailed": "上一轮出错了"
     },
     "waitsRow": {
       "label": "定时和等待",
@@ -10430,7 +10429,6 @@
       "interruptHint": "别的伙伴给它发消息时，会看到这句话。你的话总是马上到。想改，直接告诉它。",
       "waits": "在等什么",
       "allWaits": "全部 {{count}} 件",
-      "deals": "在和谁来往",
       "runningSessions": "正在跑的会话",
       "loadFailed": "暂时读不到名片，稍后再试。",
       "notFound": "通讯录里没有这位伙伴。"
