@@ -980,10 +980,17 @@ export const ChatPage: React.FC = () => {
   // until the next reconcile poll (Codex P2).
   const graceResyncRef = useRef<number | null>(null);
   const syncTurnStateRef = useRef<(() => void) | null>(null);
+  const clearGraceResync = useCallback(() => {
+    if (graceResyncRef.current !== null) {
+      window.clearTimeout(graceResyncRef.current);
+      graceResyncRef.current = null;
+    }
+  }, []);
   // Mark a turn as live: bump the epoch + stamp the time, then show Stop. Used by
   // every "a turn is starting now" path so clear-on-idle stays race-safe. Also sets
   // ``workingRef`` synchronously so a settle refresh in the same tick reads it.
   const markWorking = useCallback(() => {
+    clearGraceResync();
     if (!workingRef.current) {
       setRuntimeState((current) => ({ ...current, model_recovery: [] }));
     }
@@ -999,7 +1006,7 @@ export const ChatPage: React.FC = () => {
     turnKnownRef.current = true;
     workingRef.current = true;
     setWorking(true);
-  }, [dispatchLive]);
+  }, [clearGraceResync, dispatchLive]);
 
   // ----- Agent Activity: the live buffer feeds ONLY the in-flight running card, as
   // a pure generation state machine (see liveActivityReducer). Settled groups come
@@ -2314,7 +2321,8 @@ export const ChatPage: React.FC = () => {
       // Idle cannot carry live recovery, even inside the optimistic send grace.
       backgroundActivitySigRef.current = backgroundActivitySignature(res);
       setRuntimeState({ ...res, model_recovery: [] });
-      if (sinceSet > WORKING_SETTLE_GRACE_MS) {
+      if (!workingRef.current || sinceSet > WORKING_SETTLE_GRACE_MS) {
+        clearGraceResync();
         const previousForeground = activityForegroundRef.current;
         const recoveredDroppedTurnEnd = workingRef.current;
         if (recoveredDroppedTurnEnd) turnEpochRef.current += 1;
@@ -2352,10 +2360,11 @@ export const ChatPage: React.FC = () => {
         }
         if (recoveredDroppedTurnEnd) void refreshSessionRow();
       } else if (graceResyncRef.current === null) {
-        // Idle INSIDE the grace: either the registration gap (don't clear) or a
-        // quick turn that already finished and whose turn.end we missed (a
-        // backgrounded tab). Re-check once the grace expires so the latter clears
-        // instead of waiting out the next reconcile poll. One pending retry at a time.
+        // Idle INSIDE the grace while working is still true: either the
+        // registration gap (don't clear) or a quick turn that already finished
+        // and whose turn.end we missed (a backgrounded tab). Re-check once the
+        // grace expires so the latter clears instead of waiting out the next
+        // reconcile poll. One pending retry at a time.
         graceResyncRef.current = window.setTimeout(() => {
           graceResyncRef.current = null;
           syncTurnStateRef.current?.();
@@ -2364,7 +2373,7 @@ export const ChatPage: React.FC = () => {
     } catch {
       /* controller unreachable — leave the indicator as-is */
     }
-  }, [api, sessionId, markWorking, dispatchLive, scheduleActivityRefresh, refreshSessionRow]);
+  }, [api, sessionId, markWorking, clearGraceResync, dispatchLive, scheduleActivityRefresh, refreshSessionRow]);
 
   // Keep a ref to the latest syncTurnState so the grace-resync timer can call the
   // current closure without baking it into a dependency cycle.
@@ -2715,12 +2724,11 @@ export const ChatPage: React.FC = () => {
       activityRetryTimerRef.current = null;
     }
     // Drop any pending grace-resync so it can't fire against the new session.
-    if (graceResyncRef.current !== null) {
-      window.clearTimeout(graceResyncRef.current);
-      graceResyncRef.current = null;
-    }
+    clearGraceResync();
     paintKnownChatSnapshot();
-  }, [api, sessionId, applyLocalSession, dispatchLive, paintKnownChatSnapshot]);
+  }, [api, sessionId, applyLocalSession, clearGraceResync, dispatchLive, paintKnownChatSnapshot]);
+
+  useEffect(() => clearGraceResync, [clearGraceResync]);
 
   // Persistent per-session subscription: append every transcript-visible
   // ``message.new`` for THIS session for as long as the page is open. An agent
@@ -2736,6 +2744,7 @@ export const ChatPage: React.FC = () => {
     syncTurnState,
     refreshSessionRow,
     markWorking,
+    clearGraceResync,
     goBack,
     ingestActivityRow,
     scheduleActivityRefresh,
@@ -2886,6 +2895,7 @@ export const ChatPage: React.FC = () => {
         // no turn-duration timeout, so this only fires on a REAL terminal signal.
         if (data.session_id === sessionIdRef.current) {
           const cb = workbenchEventsCallbacksRef.current;
+          cb.clearGraceResync();
           turnEpochRef.current += 1;
           activityForegroundRef.current = 'idle';
           setRuntimeState((current) => ({ ...current, in_flight: false, foreground: 'idle', model_recovery: [] }));
