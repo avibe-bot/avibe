@@ -5,6 +5,7 @@ import logging
 from sqlalchemy import func, literal_column, select
 
 from core import topics, message_answers
+from core.agent_input import is_voice_input
 from core.im_reply import Refused
 from storage import message_deliveries as deliveries, messages_service, project_access_service as access
 from storage import topic_list, workbench_sessions_service as sessions
@@ -34,17 +35,27 @@ def send(engine, sid, context, payload, reader, author, language):
     if payload.get('retry_for') or payload.get('continue_on_backend'):
         raise topic_list.ListError(409, 'topic_not_runnable')
     if (not isinstance(content, dict) or not isinstance(metadata, dict) or payload.get('attachments')
-            or content.get('attachments') or content.get('references') or payload.get('in_reply_to')):
+            or content.get('references') or payload.get('in_reply_to')):
         raise topic_list.ListError(400, 'unsupported_content')
-    text = payload.get('text') or content.get('text')
-    topics._validate_text(text)
+    attachments = content.get('attachments', [])
+    if not isinstance(attachments, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get('token'), str) for item in attachments
+    ):
+        raise topic_list.ListError(400, 'unsupported_content')
+    text = payload.get('text') or content.get('text') or ''
+    if attachments and isinstance(text, str) and not text.strip():
+        text = ''
+    else:
+        topics._validate_text(text)
+    voice = is_voice_input(metadata)
+    media = {'attachments': attachments} if attachments else None
     try:
         answer = message_answers.parse(payload)
     except (ValueError, TypeError, AttributeError):
         raise topic_list.ListError(400, 'invalid_answer') from None
     client_id = answer.operation_id if answer and not answer.legacy else metadata.get('client_message_id')
-    key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=None,
-        answer_to=answer.request_id if answer else None, message_kind='quick_reply' if answer else 'original', voice=False)
+    key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=media,
+        answer_to=answer.request_id if answer else None, message_kind='quick_reply' if answer else 'original', voice=voice)
     with engine.begin() as conn:
         reserve_write_lock(conn)
         topic_list.require_enabled(conn)
@@ -62,6 +73,12 @@ def send(engine, sid, context, payload, reader, author, language):
             if not row or row['session_id'] != sid:
                 raise Refused('message_unavailable')
             return dict(row, duplicate=True, _draft=deliveries.get_draft_state(conn, sid)), old
+        if attachments:
+            from core.workbench_media import resolve_attachment_specs
+
+            specs = resolve_attachment_specs(conn, session_id=sid, attachments=attachments)
+            if len(specs) != len(attachments):
+                raise topic_list.ListError(400, 'unsupported_content')
         if answer:
             target_row = messages_service.get_message(conn, answer.request_id, session_id=sid)
             options = (target_row or {}).get('content', {}).get('quick_replies') or []
@@ -70,12 +87,15 @@ def send(engine, sid, context, payload, reader, author, language):
                 raise Refused('invalid_answer')
         title = session['title'] or topics.auto_title(text)
         facts = {'_web_push_user_key': reader, 'client_message_id': metadata.get('client_message_id')}
+        if voice:
+            facts['input'] = 'voice'
         if record := web_push_authorization_context_record(reader, context):
             facts[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [record]
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user',
-                                      text=text, author_id=author, metadata=facts, native_message_id=mid)
+                                      text=text, content=media, author_id=author, metadata=facts, native_message_id=mid)
         invite = not session['title'] and not session['metadata'].get('title_source')
-        delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite)
+        delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite,
+                                            attachments=attachments, voice=voice)
         now = deliveries.turn_now_iso()
         if answer:
             row['_answered'] = messages_service.get_message(conn, answer.request_id, session_id=sid)
@@ -177,9 +197,13 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
     if not silent:
-        parsed = process_reply(text, include_quick_replies=True)
+        parsed = process_reply(text, keep_file_links=True)
         error = failed or not parsed.text.strip()
         body = error_text(None if failed else 'empty_response', lang) if error else parsed.text
+        if parsed.files and not error:
+            from core.workbench_media import rewrite_agent_media
+
+            body = rewrite_agent_media(conn, scope_id=None, session_id=sid, text=body)
         options = buttons or [item.text for item in parsed.buttons]
         buttons = {'quick_replies': options} if options and not error else {}
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
@@ -236,7 +260,7 @@ def settle(conn, turn, rows):
         return
     facts = json.loads(turn['terminal_evidence_json'])
     failed = turn['terminal_outcome'] != 'completed'
-    text = facts.get('result_text') or ''
+    text = facts.get('topic_media_text') or facts.get('result_text') or ''
     silent = not failed and not text and facts.get('intentional_silence')
     if silent:
         # An answer in another topic makes an omitted topic a missed answer,

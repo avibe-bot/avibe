@@ -317,13 +317,18 @@ def test_only_owner_keeps_a_topic_draft_and_replay_does_not_clear_the_next(talk,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('final', ['PrivateAnswer', '<silent>thanks</silent>'])
+@pytest.mark.parametrize('final', ['PrivateAnswer', '<silent>thanks</silent>', 'media'])
 async def test_topic_only_turn_is_memory_not_shared_chat(talk, partner, management_http, tmp_path, final, published):
     engine, owner, wakes = talk
     bot, bots = partner
     sid = create(owner)
     send(owner, sid, 'PrivateQuestion')
     tid = start(engine, wakes)
+    with_file = final == 'media'
+    if with_file:
+        doc = tmp_path / 'PrivateAnswer.txt'
+        doc.write_text('private')
+        final = f'PrivateAnswer [download]({doc.as_uri()})'
     h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))]], session_id=bot.session_id)
     h.controller.vibe_agent_store = bots.store
     delivery, = wakes
@@ -351,7 +356,14 @@ async def test_topic_only_turn_is_memory_not_shared_chat(talk, partner, manageme
         assert 'PrivateQuestion' not in read('GET', '/api/inbox').text or role == 'owner'
     assert not [r for e, r in published if e == 'message.new' and r.get('session_id') == bot.session_id]
     assert status(owner, sid) == 'idle'
-    assert history(engine, sid)[1:] == ([] if final.startswith('<silent>') else [('result', final)])
+    if with_file:
+        (kind, text), = history(engine, sid)[1:]
+        assert kind == 'result' and text.startswith('PrivateAnswer [download](/api/media/') and text.endswith(')')
+        url = text.split('](')[1][:-1]
+        assert owner('GET', url).status_code == 200
+        assert management_http('member')('GET', url).status_code == 404
+    else:
+        assert history(engine, sid)[1:] == ([] if final.startswith('<silent>') else [('result', final)])
 
 
 def main_delivery(engine):

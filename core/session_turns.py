@@ -3882,16 +3882,12 @@ class SessionTurnManager:
         )
         from core.workbench_media import (
             file_attachments_from_specs,
-            resolve_attachment_specs,
+            resolve_delivery_attachments,
         )
 
         attachments = (payload.get("content") or {}).get("attachments") or []
         with self._sqlite_engine().connect() as conn:
-            specs = resolve_attachment_specs(
-                conn,
-                session_id=str(delivery["session_id"]),
-                attachments=attachments,
-            )
+            specs = resolve_delivery_attachments(conn, delivery, attachments)
         context.files = file_attachments_from_specs(specs)
         context.is_original_human_attachment = bool(
             context.message_kind == "original" and context.files
@@ -3934,12 +3930,12 @@ class SessionTurnManager:
             return quota.executable(delivery, payload)
         if delivery_store.is_vibey_resume_payload(payload):
             return True
-        from core.workbench_media import resolve_attachment_specs
+        from core.workbench_media import resolve_delivery_attachments
 
-        specs = resolve_attachment_specs(
+        specs = resolve_delivery_attachments(
             conn,
-            session_id=str(delivery["session_id"]),
-            attachments=(payload.get("content") or {}).get("attachments") or [],
+            delivery,
+            (payload.get("content") or {}).get("attachments"),
         )
         return delivery_store.has_substantive_content(
             delivery,
@@ -3976,7 +3972,7 @@ class SessionTurnManager:
         ]
         from core.workbench_media import (
             file_attachments_from_specs,
-            resolve_attachment_specs,
+            resolve_delivery_attachments,
         )
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
@@ -3991,11 +3987,8 @@ class SessionTurnManager:
                 context.room_ref = message_revisions.offer(
                     conn, leader['session_id'], leader.get('turn_id') or leader.get('current_target_turn_id'),
                 )
-            specs = resolve_attachment_specs(
-                conn,
-                session_id=str(deliveries[0]["session_id"]),
-                attachments=attachments,
-            )
+            specs = [file for row, payload in zip(deliveries, payloads)
+                     for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(
                 dict.fromkeys(
                     run_id
@@ -4218,21 +4211,17 @@ class SessionTurnManager:
         self._publish_queue_update(str(deliveries[0]["session_id"]))
         denied_ids: set[str] = set()
         try:
-            from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
+            from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
 
-            attachments = [
-                attachment
-                for row in deliveries
-                for attachment in ((delivery_store.delivery_payload(row).get("content") or {}).get("attachments") or [])
-            ]
+            refs = [(delivery_store.delivery_payload(row).get("content") or {}).get("attachments") or []
+                    for row in deliveries]
             with self._sqlite_engine().connect() as conn:
-                specs = resolve_attachment_specs(
-                    conn, session_id=str(deliveries[0]["session_id"]), attachments=attachments
-                )
+                specs = [file for row, items in zip(deliveries, refs)
+                         for file in resolve_delivery_attachments(conn, row, items)]
             files = tuple(file_attachments_from_specs(specs) or ())
             # Never accept the text while silently losing one of its attachments.
             # Resolve only session-bound tokens, never caller-supplied local paths.
-            if len(files) != len(attachments) or any(not Path(file.local_path).is_file() for file in files):
+            if len(files) != sum(map(len, refs)) or any(not Path(file.local_path).is_file() for file in files):
                 return await self._finish_steer(
                     delivery_id,
                     steer_result(SteerOutcome.REFUSED, reason="attachments_unavailable"),

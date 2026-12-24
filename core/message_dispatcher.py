@@ -3331,6 +3331,9 @@ class ConsolidatedMessageDispatcher:
                 raw_text.strip() and not strip_silent_blocks(raw_text).strip()
             ):
                 quota_evidence['intentional_silence'] = True
+            if enhanced and enhanced.files and context.platform == "avibe":
+                # Preserve Web links without changing the text-only Run result.
+                quota_evidence['topic_media_text'] = materialize_citations(enhanced.visible_text, citations)
             if enhanced and enhanced.buttons:
                 quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)

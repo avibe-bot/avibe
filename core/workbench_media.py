@@ -424,6 +424,14 @@ def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: s
         except Exception:
             logger.warning("workbench_media: could not resolve file link: %s", url)
             return source_url
+        # Repeating a topic upload path in a mixed or later main-chat answer
+        # must not mint a second, shared capability for that private file.
+        from storage.agent_session_rows import is_partner_topic
+
+        parent = Path(safe_path).parent
+        if (is_partner_topic(parent.name) and parent.name != session_id
+                and parent.parent == (paths.get_attachments_dir() / 'avibe').resolve()):
+            return ''
         try:
             token = register_agent_reply_media(
                 conn,
@@ -467,6 +475,30 @@ def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) 
     the send path (→ dispatch payload) and the queue-flush path (→ rebuilt turn)
     so both carry the same uploaded files into the agent turn.
     """
+    return _resolve_attachment_specs(conn, {session_id}, attachments)
+
+
+def resolve_delivery_attachments(conn: Connection, delivery, attachments) -> list[dict]:
+    """The executor reads the files; only their originating history owns them."""
+    if not attachments:
+        return []
+    from storage import message_deliveries as store
+
+    if not delivery['id'].startswith(store.TOPIC_INPUT):
+        return resolve_attachment_specs(conn, session_id=delivery['session_id'], attachments=attachments)
+    from core.partner_topics import origin
+
+    # Accepted inputs may have one merged content array and no snapshots.
+    # Authorize only the origins bound to this exact accepted Message.
+    owners = {origin(delivery)}
+    if delivery.get('message_id') and delivery.get('turn_id'):
+        owners = {origin(row) for row in store.deliveries_for_turn(conn, delivery['turn_id'])
+                  if row['message_id'] == delivery['message_id'] and row['state'] == 'accepted'}
+    owners.discard(None)
+    return _resolve_attachment_specs(conn, owners, attachments, topic=True)
+
+
+def _resolve_attachment_specs(conn, owners, attachments, *, topic=False):
     specs: list[dict] = []
     for attachment in attachments or []:
         if not isinstance(attachment, dict):
@@ -475,12 +507,13 @@ def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) 
         if not token:
             continue
         row = media_service.get_by_token(conn, token)
-        if not row or row.get("session_id") != session_id or row.get("revoked_at"):
+        if not row or row.get("session_id") not in owners or row.get("revoked_at"):
             continue
         specs.append(
             {
                 "name": row.get("file_name"),
                 "token": token,
+                **({"topic_id": row["session_id"]} if topic else {}),
                 "mimetype": row.get("content_type"),
                 "path": row.get("local_path"),
                 "size": row.get("size_bytes"),
@@ -511,6 +544,7 @@ def file_attachments_from_specs(specs) -> list | None:
                 local_path=path,
                 size=spec.get("size"),
                 media_token=spec.get("token"),
+                media_topic_id=spec.get("topic_id"),
             )
         )
     return files or None
