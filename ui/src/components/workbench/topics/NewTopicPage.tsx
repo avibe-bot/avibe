@@ -49,7 +49,7 @@ interface PendingNavigation {
 }
 
 /**
- * A topic not yet begun (ui/design: topics/one-list/phone-new-topic). With whom, and in which
+ * A topic not yet begun (ui/design: topics/plus/phone-new-partner). With whom, and in which
  * Project, was said by the ＋ that led here and stands in the address (`newTopicPath`): this
  * page asks for nothing but the words.
  *

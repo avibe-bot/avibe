@@ -162,7 +162,7 @@
   },
   "permissions": {
     "projects": {
-      "reads": "Anyone who can open this Project can read every topic in it, including earlier ones."
+      "reads": "Anyone who can open this Project can read every topic in it, including earlier ones and yours with Bots."
     }
   },
   "chat": {

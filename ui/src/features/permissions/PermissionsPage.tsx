@@ -807,6 +807,8 @@ function ProjectAccessDialog({
                 value={mode}
                 onChange={setMode}
                 ariaLabel={t('permissions.projects.accessRule')}
+                // Three rules in one row: on a phone a long name takes a second line, not the next column.
+                className="max-sm:h-auto max-sm:min-h-9 max-sm:[&>button]:whitespace-normal max-sm:[&>button]:px-2 max-sm:[&>button]:py-1.5 max-sm:[&>button]:leading-tight"
                 options={[
                   { id: 'inherit', label: t('permissions.projects.modes.inherit') },
                   { id: 'restricted', label: t('permissions.projects.modes.restricted') },
