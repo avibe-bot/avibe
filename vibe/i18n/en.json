@@ -2374,5 +2374,22 @@
     "compactRestartFailed": "Offline compaction restart failed.",
     "compactDeferred": "Offline compaction did not complete ({reason}).",
     "compactFailed": "Offline compaction failed: {detail}"
+  },
+  "topicList": {
+    "error": {
+      "projectAccessDenied": "You do not have permission to create a topic in this project.",
+      "projectArchived": "This project was archived, so no new topic can start in it.",
+      "sessionArchived": "This topic is archived and can no longer be changed.",
+      "sessionArchiveUnavailable": "This topic cannot be archived while the Avibe controller is unavailable. Please try again shortly.",
+      "sessionFork": {
+        "agentUnavailable": {
+          "message": "The source topic's Agent is no longer available for a new fork."
+        }
+      }
+    },
+    "errors": {
+      "sessionBackendBusy": "This conversation still has background work running on its current backend. Switch after it finishes.",
+      "sessionContinueAgentUnavailable": "{backend} isn't available right now, so this conversation can't switch to it."
+    }
   }
 }

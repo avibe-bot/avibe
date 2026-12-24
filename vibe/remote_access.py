@@ -87,9 +87,10 @@ _STATUS_HEARTBEAT_LOCK = threading.Lock()
 _STATUS_HEARTBEAT_STARTED = False
 _STATUS_REPORT_LOCK = threading.Lock()
 _STATUS_REPORT_THREADS: set[threading.Thread] = set()
-_STATUS_REPORT_PENDING: tuple[V2Config | None, str, str | None] | None = None
+_StatusReport = tuple[V2Config | None, str, str | None]
+_STATUS_REPORT_PENDING: _StatusReport | None = None
 # Opt-in changes must not be coalesced away by a heartbeat or an ABA toggle.
-_DIRECT_STATUS_REPORT_PENDING: deque[tuple[V2Config | None, str, str | None]] = deque()
+_DIRECT_STATUS_REPORT_PENDING: deque[_StatusReport] = deque()
 _STATUS_REPORT_ATEXIT_REGISTERED = False
 _ACTIVE_HOSTNAMES_LOCK = threading.Lock()
 _ACTIVE_HOSTNAMES_CACHE: tuple[Path, str, frozenset[str], float | None] | None = None
@@ -3317,18 +3318,6 @@ def _report_runtime_status_async(config: V2Config | None = None, event: str = "h
                 report_runtime_status(pending_config, event=pending_event, last_error=pending_error)
             except Exception:
                 logger.debug("Tunnel runtime status report failed", exc_info=True)
-            if pending_event in {"heartbeat", "pair", "start"}:
-                from core.device_channel_release import SHIPS_BROWSER_ACCOUNT_CHANNEL
-
-                if SHIPS_BROWSER_ACCOUNT_CHANNEL:
-                    from core.mobile_health_contract import MobileError
-                    from vibe.browser_channel_identity import register_browser_identity
-
-                    try:
-                        register_browser_identity()
-                    except MobileError:
-                        logger.debug("Browser channel registration unavailable")
-
     with _STATUS_REPORT_LOCK:
         if event in {"direct_paths_enabled", "direct_paths_disabled"}:
             _DIRECT_STATUS_REPORT_PENDING.append((config, event, last_error))

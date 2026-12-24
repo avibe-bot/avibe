@@ -75,7 +75,7 @@ from storage.agent_session_rows import (
     visible_bot_session_agent_id,
 )
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, sqlite_engine_scope
-from core.scheduled_restart import scheduled_restart_pending
+from core.scheduled_restart import scheduled_clock_hold
 from core import failure_notices
 from core.backend_failure import emit_replayed_backend_failure
 from core.caller_context import background_command_env
@@ -743,7 +743,9 @@ class ScheduledTaskService:
         # The store and mirror generation ``reconcile_jobs`` last applied.
         self._job_reconcile_applied: tuple[Any, int] = (None, 0)
         self._one_shot_job_identities: Dict[str, tuple[str, str, str, str]] = {}
-        self._running = False
+        # None permits standalone scheduler use before start(). Only False
+        # means shutdown or lease loss has closed this generation to firings.
+        self._running: bool | None = None
         self._watch_store_restart_count = 0
         # Claimed requests currently executing, keyed by request id, so a
         # single slow/hung turn can't stall delivery of every other request.
@@ -2669,6 +2671,9 @@ class ScheduledTaskService:
         before an edit cannot terminalize the replacement definition.
         """
 
+        # A callback refused during shutdown is not a failed or missed Task.
+        if self._running is False:
+            return
         job_id = str(event.job_id)
         identity = self._one_shot_job_identities.get(job_id)
         if identity is None:
@@ -2796,7 +2801,7 @@ class ScheduledTaskService:
         expected_updated_at: Optional[str] = None,
         expected_job_id: Optional[str] = None,
     ) -> None:
-        if not self._owns_service_instance():
+        if self._running is False or not self._owns_service_instance():
             return
         due = self._cron_due.pop(task_id, None) if expected_job_id == task_id else None
         if expected_job_id is not None and self._job_ids.get(task_id) != expected_job_id:
@@ -2805,6 +2810,8 @@ class ScheduledTaskService:
             return
         with track_read_op("scheduler_tick"):
             task = await self._run_runtime_sync(self.store.refresh_task, task_id)
+        if self._running is False:
+            return
         if not task or not task.enabled:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
@@ -2849,6 +2856,8 @@ class ScheduledTaskService:
                 **({"cron_due_at": due.isoformat()} if due else {}),
             )
         except Exception as exc:
+            if self._running is False:
+                return
             if expected_run_at is None or expected_job_id is None:
                 raise
             error = self._t(
@@ -2867,6 +2876,8 @@ class ScheduledTaskService:
                 _publish_task_definitions_updated()
                 return
             raise
+        if self._running is False:
+            return  # A committed Run is already durable for the next service.
         if queued is not None:
             if expected_run_at is not None:
                 # The SQLite enqueue atomically retired the definition with this
@@ -2960,8 +2971,9 @@ class ScheduledTaskService:
     def _hold_clock_fires(self, page: list[TaskExecutionRequest]) -> bool:
         from storage.harness_delivery import mark_restart_holds
 
-        if not any(map(_clock_fire, page)) or not scheduled_restart_pending():
-            return False
+        hold = scheduled_clock_hold() if any(map(_clock_fire, page)) else None
+        if hold != "restart":
+            return hold is not None
         # Include a previously queued successor or a plan published during
         # enqueue. Don't open a writer for rows already carrying the warning.
         ids = [r.id for r in page if _clock_fire(r) and not r.metadata.get("held_for_restart")]
@@ -5854,8 +5866,9 @@ class ScheduledTaskService:
         def commit_start() -> bool:
             # The restart may have been confirmed after scan or claim. A bare
             # claim still belongs to the queue; never retract a committed start.
-            if _clock_fire(request) and scheduled_restart_pending():
-                self.request_store.requeue(request.id, metadata={"held_for_restart": True})
+            if _clock_fire(request) and (hold := scheduled_clock_hold()):
+                metadata = {"held_for_restart": True} if hold == "restart" else None
+                self.request_store.requeue(request.id, metadata=metadata)
                 self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _RESTART_RECHECK_SECONDS)
                 return False
             return self.request_store.mark_execution_started(request.id)

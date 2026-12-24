@@ -3757,6 +3757,9 @@ pub fn run() {
                 .collect();
             receive_startup_arguments(app.handle(), arguments);
             updater::init(app.handle())?;
+            if let Ok(data_dir) = app.path().app_local_data_dir() {
+                instance_store::sweep_stale_stores_on_startup(data_dir.join(instance_store::INSTANCE_STORES_DIR));
+            }
             let bundled_origin = if cfg!(windows) {
                 "http://tauri.localhost/"
             } else {

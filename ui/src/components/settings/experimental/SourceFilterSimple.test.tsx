@@ -138,7 +138,7 @@ describe('SettingsSourceFilterPage simple mode', () => {
 
     const { readCatalog } = await renderSimplePage('zh');
     await screen.findByText('DeepSeek V4 Flash');
-    expect(readCatalog).toHaveBeenCalledWith('vibey');
+    await waitFor(() => expect(readCatalog).toHaveBeenCalledWith('vibey'));
 
     // Open model picker, switch to Gemini 4 Flash, and clear effort to 默认 (null).
     fireEvent.click(screen.getByTestId('source-filter-model-trigger'));

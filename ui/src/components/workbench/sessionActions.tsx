@@ -16,7 +16,7 @@ import { SESSION_ROW_ACTION_BUTTON_CLASS } from './sessionRowLayout';
 // useSessionActions.tsx; surfaces opt into only the capabilities they can render.
 
 export type SessionActionId =
-  | 'find' | 'pin' | 'reference' | 'fork' | 'restorePoints' | 'contextRewrite' | 'pet' | 'rename' | 'visibility' | 'archive'
+  | 'find' | 'move' | 'pin' | 'reference' | 'fork' | 'restorePoints' | 'contextRewrite' | 'pet' | 'rename' | 'visibility' | 'archive'
   // A Bot's conversation (docs/plans/bots.md D5): its profile, "Hide details" switch, and reset.
   | 'profile' | 'details' | 'reset';
 

@@ -3651,15 +3651,18 @@ def wait_for_desktop_startup_ready(
     copy again and stop at the same point. The phase never counts as readiness.
     """
 
+    # Start the budget before lazy imports so module loading cannot silently
+    # extend the caller's --desktop-ready-timeout on a slow machine.
+    started = time.monotonic()
+    deadline = started + max(0.0, timeout)
+    hard_deadline = started + max(max(0.0, timeout), SERVICE_MIGRATION_TIMEOUT_SECONDS)
+
     import asyncio
 
     import httpx
 
     from vibe.desktop_runtime import desktop_origin
 
-    started = time.monotonic()
-    deadline = started + max(0.0, timeout)
-    hard_deadline = started + max(max(0.0, timeout), SERVICE_MIGRATION_TIMEOUT_SECONDS)
     origin = desktop_origin(host, port)
 
     async def observe(client):

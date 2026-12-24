@@ -5808,6 +5808,7 @@ def test_managed_watch_service_names_the_watch_in_the_cycle_environment(tmp_path
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
     echoed = tmp_path / "watch-id.txt"
+    echoed_tmp = tmp_path / "watch-id.txt.tmp"
     watch = store.add_watch(
         name="Identity echo waiter",
         session_key="slack::channel::C123",
@@ -5816,7 +5817,8 @@ def test_managed_watch_service_names_the_watch_in_the_cycle_environment(tmp_path
             "-c",
             (
                 "import os, pathlib; "
-                f"pathlib.Path({str(echoed)!r}).write_text(os.environ.get('AVIBE_WATCH_ID', ''))"
+                f"pathlib.Path({str(echoed_tmp)!r}).write_text(os.environ.get('AVIBE_WATCH_ID', ''), encoding='utf-8'); "
+                f"os.replace({str(echoed_tmp)!r}, {str(echoed)!r})"
             ),
         ],
         shell_command=None,

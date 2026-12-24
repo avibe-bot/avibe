@@ -308,6 +308,8 @@ def _advance(record, *, open_source=None):
         from vibe.mail_identity import mail_key_path
 
         with config_file_lock():
+            cfg = local._config()
+            _verify_stage(record, cfg)
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
                          binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
                 path.unlink(missing_ok=True)

@@ -777,6 +777,222 @@ const STATIC_COMPONENTS: Components = {
 // via `useLayoutEffect` without triggering a full ReactMarkdown AST re-parse.
 const MemoReactMarkdown = React.memo(ReactMarkdown);
 
+/**
+ * Assign stable React keys to top-level Markdown blocks across content rewrites
+ * so unchanged blocks at the START and at the END keep their exact keys and DOM
+ * nodes (preserving e.g. a typed SecretRequestCard inside an unchanged end
+ * paragraph), while changed middle blocks receive fresh keys.
+ */
+function reconcileBlockKeys(
+  prevKeys: readonly string[],
+  prevSigs: readonly string[],
+  nextSigs: readonly string[],
+  nextIdStart: number,
+): { keys: string[]; nextId: number } {
+  let prefix = 0;
+  while (prefix < prevSigs.length && prefix < nextSigs.length && prevSigs[prefix] === nextSigs[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    prevSigs.length - 1 - suffix >= prefix &&
+    nextSigs.length - 1 - suffix >= prefix &&
+    prevSigs[prevSigs.length - 1 - suffix] === nextSigs[nextSigs.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  let nextId = nextIdStart;
+  const keys: string[] = new Array(nextSigs.length);
+  for (let i = 0; i < prefix; i += 1) {
+    keys[i] = prevKeys[i];
+  }
+  for (let i = prefix; i < nextSigs.length - suffix; i += 1) {
+    keys[i] = `rb-${nextId}`;
+    nextId += 1;
+  }
+  for (let j = 0; j < suffix; j += 1) {
+    keys[nextSigs.length - 1 - j] = prevKeys[prevKeys.length - 1 - j];
+  }
+  return { keys, nextId };
+}
+
+function signatureOfReactNode(node: React.ReactNode): string {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return JSON.stringify(String(node));
+  if (Array.isArray(node)) {
+    const parts: string[] = [];
+    let text: string | null = null;
+    const flush = () => {
+      if (text !== null) parts.push(JSON.stringify(text));
+      text = null;
+    };
+    const visit = (child: React.ReactNode): void => {
+      if (child == null || typeof child === 'boolean') return;
+      if (typeof child === 'string' || typeof child === 'number') {
+        text = (text ?? '') + String(child);
+        return;
+      }
+      if (Array.isArray(child)) {
+        child.forEach(visit);
+        return;
+      }
+      if (
+        React.isValidElement(child) &&
+        child.type === 'mark' &&
+        (child.props as Record<string, unknown>)['data-chat-find-mark'] !== undefined
+      ) {
+        visit((child.props as { children?: React.ReactNode }).children);
+        return;
+      }
+      flush();
+      parts.push(signatureOfReactNode(child));
+    };
+    node.forEach(visit);
+    flush();
+    return parts.join(',');
+  }
+  if (React.isValidElement(node)) {
+    const props = node.props as Record<string, unknown>;
+    // Unwrap find-in-chat `<mark>` wrappers transparently so a rewrite during
+    // an active find query still matches unchanged start/end blocks identically.
+    if (node.type === 'mark' && props['data-chat-find-mark'] !== undefined) {
+      return signatureOfReactNode(props.children as React.ReactNode);
+    }
+    const typeName =
+      typeof node.type === 'string'
+        ? node.type
+        : (node.type as { displayName?: string; name?: string }).displayName ||
+          (node.type as { name?: string }).name ||
+          'Component';
+    const propParts: string[] = [];
+    for (const k of Object.keys(props).sort()) {
+      if (
+        k === 'children' ||
+        k === 'node' ||
+        k === 'data-md-start' ||
+        k === 'data-md-end' ||
+        k === 'data-md-def-start' ||
+        k === 'data-md-def-end' ||
+        k === 'dataCitationStart' ||
+        k === 'dataCitationEnd' ||
+        k === 'data-citation-start' ||
+        k === 'data-citation-end' ||
+        k === 'dataFindRanges' ||
+        k === 'data-find-ranges'
+      ) {
+        continue;
+      }
+      const v = props[k];
+      if (v === undefined || typeof v === 'function') continue;
+      propParts.push(`${k}=${typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)}`);
+    }
+    return `<${typeName}${propParts.length ? ` ${propParts.join(' ')}` : ''}>${signatureOfReactNode(props.children as React.ReactNode)}</${typeName}>`;
+  }
+  return '';
+}
+
+function extractTopLevelNodes(rendered: React.ReactNode): React.ReactNode[] {
+  if (rendered == null || typeof rendered === 'boolean') return [];
+  if (!React.isValidElement(rendered)) return [rendered];
+  if (rendered.type === React.Fragment) {
+    const out: React.ReactNode[] = [];
+    const children = (rendered.props as { children?: React.ReactNode }).children;
+    React.Children.forEach(children, (child) => {
+      if (child != null && typeof child !== 'boolean') out.push(child);
+    });
+    return out;
+  }
+  return [rendered];
+}
+
+const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
+  text,
+  remarkPlugins,
+  rehypePlugins: plugins,
+  components,
+  urlTransform,
+  keysRef,
+}: {
+  text: string;
+  remarkPlugins: React.ComponentProps<typeof ReactMarkdown>['remarkPlugins'];
+  rehypePlugins: React.ComponentProps<typeof ReactMarkdown>['rehypePlugins'];
+  components: Components;
+  urlTransform: NonNullable<React.ComponentProps<typeof ReactMarkdown>['urlTransform']>;
+  keysRef: React.MutableRefObject<readonly string[] | null>;
+}) {
+  const nodes = React.useMemo(() => {
+    const rendered = ReactMarkdown({
+      remarkPlugins,
+      rehypePlugins: plugins,
+      components,
+      urlTransform,
+      children: text,
+    });
+    return extractTopLevelNodes(rendered);
+  }, [remarkPlugins, plugins, components, urlTransform, text]);
+
+  const elements = React.useMemo(
+    () => nodes.filter((node): node is React.ReactElement => React.isValidElement(node)),
+    [nodes],
+  );
+
+  // First render assigns positional keys with ZERO tree-signature work (most
+  // Bot messages are never rewritten). Signatures are computed lazily ONLY when
+  // `text` itself changes — never when find-in-chat highlights toggle `<mark>`
+  // nodes inside the same content.
+  const [blockState, setBlockState] = React.useState<{
+    text: string;
+    elements: readonly React.ReactElement[];
+    sigs: readonly string[] | null;
+    keys: readonly string[];
+    nextId: number;
+  }>(() => ({
+    text,
+    elements,
+    sigs: null,
+    keys: elements.map((_, i) => `rb-${i}`),
+    nextId: elements.length,
+  }));
+
+  let activeKeys = blockState.keys;
+  if (blockState.text !== text) {
+    const prevSigs = blockState.sigs ?? blockState.elements.map(signatureOfReactNode);
+    const nextSigs = elements.map(signatureOfReactNode);
+    const next = reconcileBlockKeys(blockState.keys, prevSigs, nextSigs, blockState.nextId);
+    setBlockState({
+      text,
+      elements,
+      sigs: nextSigs,
+      keys: next.keys,
+      nextId: next.nextId,
+    });
+    activeKeys = next.keys;
+  }
+
+  // Publish active block keys to parent Markdown before its layout effect stamps
+  // `data-rev-block-key` on each direct child of `.vr-markdown` (after `sourceRef`
+  // attaches `rootElRef` and before `ChatTranscript`'s `afterCommit` runs).
+  React.useLayoutEffect(() => {
+    keysRef.current = activeKeys;
+  }, [activeKeys, keysRef]);
+
+  const keyedNodes: React.ReactNode[] = [];
+  let elementIndex = 0;
+  for (const node of nodes) {
+    if (React.isValidElement(node)) {
+      keyedNodes.push(
+        React.cloneElement(node, {
+          key: activeKeys[elementIndex] ?? `rb-fallback-${elementIndex}`,
+        }),
+      );
+      elementIndex += 1;
+    } else {
+      keyedNodes.push(node);
+    }
+  }
+  return <>{keyedNodes}</>;
+});
+
 export type MarkdownProps = {
   content: string;
   className?: string;
@@ -816,6 +1032,9 @@ export type MarkdownProps = {
   findQuery?: string;
   /** Zero-based match index inside this message to emphasize as the current match. */
   findActiveOccurrence?: number | null;
+  /** Opt-in for revise-latest Bot rows: preserve stable keys and DOM nodes for unchanged
+   *  start/end top-level blocks across rewrites and tag each with `data-rev-block-key`. */
+  stableBlocks?: boolean;
 };
 
 export const Markdown = React.memo(function Markdown({
@@ -832,6 +1051,7 @@ export const Markdown = React.memo(function Markdown({
   readOnly = false,
   findQuery,
   findActiveOccurrence = null,
+  stableBlocks = false,
 }: MarkdownProps) {
   const sessionRefMap = React.useMemo(() => {
     if (!references?.length) return EMPTY_SESSION_REF_MAP;
@@ -879,6 +1099,7 @@ export const Markdown = React.memo(function Markdown({
     return { text, binding, passes };
   }, [content, references, agentMentions, secretRequests, citations]);
   const rootElRef = React.useRef<HTMLDivElement | null>(null);
+  const stableBlockKeysRef = React.useRef<readonly string[] | null>(null);
   const activeMarksRef = React.useRef<HTMLElement[]>([]);
   const sourceRef = React.useCallback(
     (root: HTMLDivElement | null) => {
@@ -958,17 +1179,42 @@ export const Markdown = React.memo(function Markdown({
     activeMarksRef.current = nextActive;
   }, [findActiveOccurrence, trimmedFindQuery, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
 
+  React.useLayoutEffect(() => {
+    if (!stableBlocks) return;
+    const root = rootElRef.current;
+    const keys = stableBlockKeysRef.current;
+    if (!root || !keys) return;
+    const children = root.children;
+    for (let i = 0; i < children.length && i < keys.length; i += 1) {
+      const child = children[i];
+      if (child instanceof HTMLElement) {
+        child.dataset.revBlockKey = keys[i];
+      }
+    }
+  }, [stableBlocks, prepared.text, effectiveRehypePlugins]);
+
   return (
     <div ref={sourceRef} className={cn('vr-markdown', className)}>
       <MarkdownRenderContext.Provider value={renderContextValue}>
-        <MemoReactMarkdown
-          remarkPlugins={remarkPlugins}
-          rehypePlugins={effectiveRehypePlugins}
-          components={components}
-          urlTransform={urlTransform}
-        >
-          {prepared.text}
-        </MemoReactMarkdown>
+        {stableBlocks ? (
+          <StableBlocksMarkdown
+            text={prepared.text}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={effectiveRehypePlugins}
+            components={components}
+            urlTransform={urlTransform}
+            keysRef={stableBlockKeysRef}
+          />
+        ) : (
+          <MemoReactMarkdown
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={effectiveRehypePlugins}
+            components={components}
+            urlTransform={urlTransform}
+          >
+            {prepared.text}
+          </MemoReactMarkdown>
+        )}
       </MarkdownRenderContext.Provider>
     </div>
   );

@@ -22,6 +22,7 @@ from config.v2_config import (
     DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
     DEFAULT_AGENT_PROGRESS_STYLE,
     MODEL_HUB_NATIVE_BACKENDS,
+    enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
 from modules.im.multi import MultiIMClient
@@ -620,15 +621,8 @@ class Controller:
         return platforms
 
     def _enabled_agent_backends(self) -> list[str]:
-        result: list[str] = []
-        agent_config = getattr(self.config, "agents", None)
-        if agent_config is None:
-            return [key for key in getattr(self.agent_service, "agents", {}) if not configured_id(key)] or [DEFAULT_AGENT_BACKEND]
-        for backend in AGENT_BACKENDS:
-            cfg = getattr(agent_config, backend, None)
-            if bool(getattr(cfg, "enabled", False)):
-                result.append(backend)
-        return result
+        # Claude stays registered even when its saved switch is off.
+        return enabled_agent_backends(self.config)
 
     def _builtin_agent_models(self) -> list[tuple[str, str]]:
         """The models the built-in native Agents run, by backend name: claude, codex, opencode."""
@@ -2665,6 +2659,8 @@ class Controller:
         if getattr(self, "_shutdown_requested", False):
             return
         self._shutdown_requested = True
+        if (stop := getattr(self, "stop_browser_listener", None)) is not None:
+            stop()
         if (cancel := getattr(self, "_install_sweep_cancel", None)) is not None:
             cancel.set()
         self._service_lock_safe_to_release = False
@@ -2690,6 +2686,17 @@ class Controller:
         """Join passive recovery owners before allowing the loop to stop."""
 
         logger.info("Controller shutdown started: %s", reason)
+        if (stop := getattr(self, "stop_browser_listener", None)) is not None:
+            stop()
+        if (browser_controller := getattr(self, "browser_controller", None)) is not None:
+            from core import device_channel_release
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(device_channel_release.stop_browser_controller, browser_controller), timeout=2,
+                )
+            except Exception:
+                logger.warning("Browser Controller stop deferred; successor must replace the lifetime", exc_info=True)
         try:
             stop_task = self._begin_runtime_work_stack_shutdown()
             grace = max(
@@ -3048,6 +3055,14 @@ class Controller:
                 self._revision_cursor = revision_replies.maintain(engine, getattr(self, '_revision_cursor', ''))
             except Exception as exc:
                 logger.warning('Reply maintenance deferred: %s', type(exc).__name__)
+            try:
+                from storage import browser_handover
+
+                self._browser_request_cursor = browser_handover.prune_expired(
+                    engine, int(time.time()), cursor=getattr(self, "_browser_request_cursor", ""),
+                )
+            except Exception:
+                logger.warning("Expired browser request cleanup deferred", exc_info=True)
         for cleanup in (device_activity.prune, device_health_registry.maintain):
             try:
                 cleanup(engine, int(time.time()), cancel_event)

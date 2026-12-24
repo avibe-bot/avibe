@@ -2374,5 +2374,22 @@
     "compactRestartFailed": "离线压缩重启失败。",
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
+  },
+  "topicList": {
+    "error": {
+      "projectAccessDenied": "你没有权限在这个项目中创建话题。",
+      "projectArchived": "这个项目已归档，无法在其中新建话题。",
+      "sessionArchived": "该话题已归档，无法再修改。",
+      "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该话题。请稍后重试。",
+      "sessionFork": {
+        "agentUnavailable": {
+          "message": "源话题的 Agent 已无法用于创建新的复刻话题。"
+        }
+      }
+    },
+    "errors": {
+      "sessionBackendBusy": "这个对话在当前后端上还有后台任务在运行，等它结束后再切换。",
+      "sessionContinueAgentUnavailable": "{backend} 现在用不了，这个对话暂时没法切换过去。"
+    }
   }
 }

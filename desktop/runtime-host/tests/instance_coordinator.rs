@@ -163,6 +163,8 @@ impl Credentials for Private {
 #[derive(Default)]
 struct View {
     settlement_failure: AtomicBool,
+    settlement_calls: std::sync::atomic::AtomicUsize,
+    abort_uses_settle: AtomicBool,
     settlement: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
     signout_reached_view: Notify,
     states: Mutex<Vec<ClientState>>,
@@ -185,6 +187,7 @@ type ChangeHandler = Box<dyn FnMut(&ClientState) -> bool + Send>;
 #[async_trait]
 impl ClientView for View {
     async fn settle_retired(&self) -> Result<(), ClientError> {
+        self.settlement_calls.fetch_add(1, Ordering::SeqCst);
         let held = self.settlement.lock().unwrap().take();
         if let Some((entered, release)) = held {
             entered.notify_one();
@@ -228,6 +231,14 @@ impl ClientView for View {
     }
     fn terminal_commit(&self, _: &Epoch) -> bool {
         self.open_failure.load(Ordering::SeqCst)
+    }
+    async fn abort_commit(&self, _: Epoch) -> Result<(), ClientError> {
+        if self.abort_uses_settle.load(Ordering::SeqCst) {
+            self.settle_retired()
+                .await
+                .map_err(|_| ClientError::new("window_unavailable"))?;
+        }
+        Ok(())
     }
     async fn commit(
         &self,
@@ -4269,5 +4280,183 @@ async fn show_intent_joins_complete_remote_startup_instead_of_competing_after_si
     assert!(
         f.http.replies.lock().unwrap().is_empty(),
         "startup made exactly one selection"
+    );
+}
+
+#[tokio::test]
+async fn sign_out_failed_retirement_then_retry_settles_and_allows_next_sign_in() {
+    let session = catalog("account-a", &["one"]);
+    let f = quit_on_instance_one(&session).await;
+    f.view.retirement_failure.store(true, Ordering::SeqCst);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+
+    let first = action(&f.client, ClientAction::SignOut { intent_id: None }).await;
+    assert!(!first.ok);
+    assert_eq!(first.error.as_ref().unwrap().code, "window_unavailable");
+    assert_eq!(
+        action(&f.client, ClientAction::GetState).await.error.unwrap().code,
+        "window_unavailable"
+    );
+    let blocked = action(
+        &f.client,
+        ClientAction::RequestOtp {
+            email: "next@example.test".into(),
+        },
+    )
+    .await;
+    assert!(!blocked.ok);
+    assert_eq!(blocked.error.unwrap().code, "window_unavailable");
+
+    // Once the retired view and directory are gone, retrying SignOut settles
+    // both `cleanup_error` and Show retirement state and unlocks sign-in.
+    f.view.retirement_failure.store(false, Ordering::SeqCst);
+    f.view.settlement_failure.store(false, Ordering::SeqCst);
+    let second = action(&f.client, ClientAction::SignOut { intent_id: None }).await;
+    assert!(second.ok, "{:?}", second.error);
+    assert!(action(&f.client, ClientAction::GetState).await.ok);
+
+    f.http.replies.lock().unwrap().extend([
+        (
+            "/api/config/auth",
+            ok(json!({"supabase_url":"https://provider.test","supabase_anon_key":"fixture"})),
+        ),
+        ("/auth/v1/otp", ok(json!({}))),
+    ]);
+    let next_signin = action(
+        &f.client,
+        ClientAction::RequestOtp {
+            email: "next@example.test".into(),
+        },
+    )
+    .await;
+    assert!(next_signin.ok, "{:?}", next_signin.error);
+    assert_eq!(next_signin.state.account.status, AccountStatus::Verifying);
+}
+
+#[tokio::test]
+async fn switch_commit_failure_recovers_via_abort_commit_retry_and_accepts_next_choice() {
+    let session = catalog("account-a", &["one", "two"]);
+    let f = quit_on_instance_one(&session).await;
+    f.view.abort_uses_settle.store(true, Ordering::SeqCst);
+
+    // 1. Slow switch fails past terminal retirement, and `abort_commit`'s
+    // retry settles cleanly: `recover_commit` does not wedge `cleanup_error`,
+    // so the user's next choice is accepted.
+    f.view.open_failure.store(true, Ordering::SeqCst);
+    f.view.settlement_failure.store(false, Ordering::SeqCst);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "two", Reply::Ready(ready("account-a", "two"))));
+    let failed_switch = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "two".into(),
+        },
+    )
+    .await;
+    assert!(!failed_switch.ok);
+    assert_eq!(failed_switch.error.unwrap().code, "window_unavailable");
+    assert!(action(&f.client, ClientAction::GetState).await.ok);
+
+    f.view.open_failure.store(false, Ordering::SeqCst);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "two", Reply::Ready(ready("account-a", "two"))));
+    let next_choice = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "two".into(),
+        },
+    )
+    .await;
+    assert!(next_choice.ok, "{:?}", next_choice.error);
+    assert!(on_instance(&f.client, "two"));
+
+    // 2. If `abort_commit`'s retry STILL fails, `recover_commit` keeps failing
+    // closed and blocks new choices until a clean SignOut settles.
+    f.view.open_failure.store(true, Ordering::SeqCst);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+    f.http.replies.lock().unwrap().extend([
+        ("/api/mobile/session", ok(session.clone())),
+        ("/api/session", Reply::Ready(ready("account-a", "one"))),
+    ]);
+    let stuck_switch = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "one".into(),
+        },
+    )
+    .await;
+    assert!(!stuck_switch.ok);
+    f.view.open_failure.store(false, Ordering::SeqCst);
+    let refused = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "one".into(),
+        },
+    )
+    .await;
+    assert!(!refused.ok);
+    assert_eq!(refused.error.unwrap().code, "window_unavailable");
+}
+
+#[tokio::test]
+async fn show_intent_prepare_show_retries_retirement_and_clean_settle_clears_retirement_error() {
+    use avibe_runtime_host::instance_client::coordinator::ShowReady;
+
+    let f = fixture(vec![]);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+    f.client.restore_account().await.unwrap();
+    f.client.receive_show(show_intent_entry("a")).unwrap();
+
+    // While retirement still fails, `prepare_show` tries one settle and keeps
+    // failing closed with `entry_retirement_failed`.
+    let before = f.view.settlement_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        f.client.prepare_show().await.err().unwrap().code,
+        "entry_retirement_failed"
+    );
+    assert_eq!(f.view.settlement_calls.load(Ordering::SeqCst), before + 1);
+    assert_eq!(f.client.accept_show().err().unwrap().code, "entry_retirement_failed");
+
+    // Once retirement settles, `prepare_show` retries once, clears
+    // `entry_retirement_failed`, and delivers the waiting Show entry.
+    f.view.settlement_failure.store(false, Ordering::SeqCst);
+    let ShowReady::Runtime(delivery) = f.client.prepare_show().await.unwrap() else {
+        panic!("expected ShowReady::Runtime after retry settled")
+    };
+    assert_eq!(delivery.entry.session_id, "a");
+    f.client.finish_show(delivery.receipt);
+
+    // A later clean settle via an ordinary operation also clears
+    // `entry_retirement_failed`.
+    f.client.show_retirement_failed();
+    assert_eq!(f.client.accept_show().err().unwrap().code, "entry_retirement_failed");
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    f.client.receive_show(show_intent_entry("b")).unwrap();
+    assert_eq!(f.client.accept_show().unwrap().unwrap().entry.session_id, "b");
+
+    // A non-retirement settlement error (`entry_operation_interrupted`) is NOT
+    // cleared by a later clean settle.
+    let settled = Arc::new(Notify::new());
+    let (_never, cleanup) = oneshot::channel();
+    *f.view.settlement.lock().unwrap() = Some((settled.clone(), cleanup));
+    let client = f.client.clone();
+    let aborted = tokio::spawn(async move { action(&client, ClientAction::ReturnLocal).await });
+    settled.notified().await;
+    aborted.abort();
+    assert!(aborted.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        f.client.accept_show().err().unwrap().code,
+        "entry_operation_interrupted"
+    );
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    assert_eq!(
+        f.client.prepare_show().await.err().unwrap().code,
+        "entry_operation_interrupted"
     );
 }
