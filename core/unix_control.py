@@ -17,11 +17,21 @@ def generation(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def open_directory(path: str) -> int:
+def open_directory(path: str, *, repair: bool = False) -> int:
     fd = os.open(path + ".ipc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise PermissionError("invalid control IPC directory")
+        # setgid inherited from a shared parent grants no access by itself.
+        if repair and stat.S_IMODE(info.st_mode) != 0o700:
+            try:
+                os.fchmod(fd, 0o700)
+            except OSError:
+                if info.st_mode & 0o077:
+                    raise
+            info = os.fstat(fd)
+        if info.st_mode & 0o077:
             raise PermissionError("invalid control IPC directory")
         return fd
     except BaseException:
@@ -88,4 +98,6 @@ def credentials(path: str) -> tuple[str, str] | None:
             raise PermissionError("invalid control IPC socket")
         if data["socket"] == list(generation(info)):
             return data["instance_id"], data["bearer_token"]
-    raise ValueError("stale control IPC descriptor")
+    # A previous generation may have exited without cleanup before a rollback.
+    # Never send its bearer to the replacement socket.
+    return None

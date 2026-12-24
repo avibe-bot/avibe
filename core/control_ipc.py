@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import hmac
 import json
+import logging
 import os
 import secrets
 import socket
@@ -12,8 +14,9 @@ import stat
 import struct
 import sys
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
@@ -143,7 +146,9 @@ class ControlIpcHost(ABC):
 
 class PosixUnixSocketHost(ControlIpcHost):
     def __init__(self, socket_path: Optional[Path] = None):
-        self.socket_path = _absolute_path(socket_path or default_unix_socket_path())
+        path = (socket_path or default_unix_socket_path()).expanduser()
+        # Resolve linked homes, not the directory entry we are about to replace.
+        self.socket_path = path.parent.resolve() / path.name
         self.descriptor_path = Path(f"{self.socket_path}.ipc") / "endpoint.json"
         self.instance_id = secrets.token_hex(16)
         self.bearer_token = secrets.token_urlsafe(32)
@@ -152,20 +157,50 @@ class PosixUnixSocketHost(ControlIpcHost):
     def _writer(self) -> Iterator[None]:
         import fcntl
 
-        fd = unix_control.open_directory(str(self.socket_path))
+        self.descriptor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = unix_control.open_directory(str(self.socket_path), repair=True)
         try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open("endpoint.lock", flags, 0o600, dir_fd=directory)
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise PermissionError("invalid control IPC lock")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
         finally:
             os.close(fd)
 
-    def bind(self) -> BoundControlIpc:
-        self.descriptor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with self._writer():
-            return self._bind()
+    async def start(self) -> BoundControlIpc:
+        """The service lease owns the socket. Wait only for a short handover."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2
+        with ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(self._writer())
+                except BlockingIOError:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(0.05, remaining))
+                    continue
+                except OSError:
+                    break
+                bound = self.bind()
+                try:
+                    self.publish(bound)
+                except OSError:
+                    _warn_discovery_unavailable()
+                return bound
+        _warn_discovery_unavailable()
+        return self.bind()
 
-    def _bind(self) -> BoundControlIpc:
+    def bind(self) -> BoundControlIpc:
         target = self.socket_path
+        target.parent.mkdir(parents=True, exist_ok=True)
         _remove_stale_owned_socket(target)
 
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -201,25 +236,38 @@ class PosixUnixSocketHost(ControlIpcHost):
     def publish(self, bound: BoundControlIpc) -> None:
         if bound.transport != "unix" or bound.socket_path != self.socket_path:
             raise ValueError("bound endpoint does not belong to this Unix socket host")
-        with self._writer():
-            if unix_control.generation(self.socket_path.lstat()) != bound.socket_generation:
-                raise OSError("control IPC socket changed before publication")
-            write_atomic(self.descriptor_path, json.dumps({
-                "schema_version": CONTROL_IPC_SCHEMA_VERSION, "transport": "unix",
-                "socket": bound.socket_generation, "instance_id": self.instance_id,
-                "bearer_token": self.bearer_token,
-            }))
+        if unix_control.generation(self.socket_path.lstat()) != bound.socket_generation:
+            raise OSError("control IPC socket changed before publication")
+        self.descriptor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.close(unix_control.open_directory(str(self.socket_path), repair=True))
+        write_atomic(
+            self.descriptor_path,
+            json.dumps(
+                {
+                    "schema_version": CONTROL_IPC_SCHEMA_VERSION,
+                    "transport": "unix",
+                    "socket": bound.socket_generation,
+                    "instance_id": self.instance_id,
+                    "bearer_token": self.bearer_token,
+                }
+            ),
+        )
 
     def cleanup(self, bound: BoundControlIpc) -> None:
         try:
             with self._writer():
                 target = self.socket_path
-                if bound.socket_path != target or unix_control.generation(target.lstat()) != bound.socket_generation:
+                if bound.socket_path != target:
                     return
-                target.unlink()
+                try:
+                    if unix_control.generation(target.lstat()) == bound.socket_generation:
+                        target.unlink()
+                except FileNotFoundError:
+                    pass
                 data = unix_control.read_descriptor(str(target))
                 if (
-                    data and data["instance_id"] == self.instance_id
+                    data
+                    and data["instance_id"] == self.instance_id
                     and hmac.compare_digest(data["bearer_token"], self.bearer_token)
                 ):
                     self.descriptor_path.unlink()
@@ -229,19 +277,17 @@ class PosixUnixSocketHost(ControlIpcHost):
             bound.listener.close()
 
 
+def _warn_discovery_unavailable() -> None:
+    logging.getLogger(__name__).warning("Controller IPC discovery unavailable; accepting callers of earlier versions")
+
+
 def _remove_stale_owned_socket(target: Path) -> None:
     try:
         metadata = target.lstat()
     except FileNotFoundError:
         return
-    if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid():
+    if metadata.st_uid != os.getuid() or not (stat.S_ISSOCK(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
         raise OSError("control IPC socket owner mismatch")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-        probe.setblocking(False)
-        if probe.connect_ex(str(target)) != errno.ECONNREFUSED:
-            raise OSError(errno.EADDRINUSE, "control IPC socket in use")
-    if unix_control.generation(target.lstat()) != unix_control.generation(metadata):
-        raise OSError("control IPC socket changed during bind")
     target.unlink()
 
 
@@ -271,6 +317,16 @@ def _verify_owned_socket(target: Path, *, allow_umask_mode: bool = False) -> Non
         raise OSError("control IPC socket mode mismatch")
 
 
+@cache
+def _proc_pidpath():
+    import ctypes
+
+    lookup = ctypes.CDLL(None).proc_pidpath
+    lookup.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lookup.restype = ctypes.c_int
+    return lookup
+
+
 def earlier_unix_caller(sock: socket.socket | None) -> bool:
     """Classify callers of earlier versions once per Unix connection."""
     if sock is None or sock.family != socket.AF_UNIX:
@@ -287,7 +343,7 @@ def earlier_unix_caller(sock: socket.socket | None) -> bool:
             return False
     except (OSError, struct.error):
         return False
-    if uid != os.getuid():
+    if uid != os.geteuid():
         return False
     try:
         if sys.platform == "darwin":
@@ -295,14 +351,14 @@ def earlier_unix_caller(sock: socket.socket | None) -> bool:
 
             pid, = struct.unpack("i", sock.getsockopt(0, 2, 4))  # LOCAL_PEERPID
             path = ctypes.create_string_buffer(4096)
-            if pid <= 0 or ctypes.CDLL(None).proc_pidpath(pid, path, len(path)) <= 0:
+            if pid <= 0 or _proc_pidpath()(pid, path, len(path)) <= 0:
                 return True
             executable = os.fsdecode(path.value)
         else:
             executable = os.readlink(f"/proc/{pid}/exe")
-    except (OSError, struct.error):
+    except (OSError, AttributeError, struct.error):
         return True
-    return os.path.basename(executable).lower().startswith(("python", "node"))
+    return os.path.basename(executable).removeprefix(".").lower().startswith(("python", "node"))
 
 
 class WindowsLoopbackHost(ControlIpcHost):

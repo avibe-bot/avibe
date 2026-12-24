@@ -16,18 +16,27 @@ keeps its named host operation.
 ## Callers of earlier versions
 
 - A verified Unix socket without a descriptor supports a controller of an
-  earlier version. Invalid descriptors are not absent ones.
+  earlier version. A valid descriptor for a different socket generation
+  (for example after a rollback) is stale: never send its bearer. Damaged
+  or foreign descriptors are errors, not absent ones.
+- The service lease owns the socket. Allow two seconds for an earlier
+  writer to finish, yielding between lock attempts. During this transition, a
+  directory, lock or publication failure warns once and does not prevent
+  the listener starting. The same HTTP checks still apply.
 - Only an absent Authorization header on a Unix connection can use the
   bridge. Require the owner's peer uid. Match the resolved executable's
-  filename against `python*` or `node*`; an unavailable executable identity
-  with a verified owner uid also qualifies. This identifies a runtime, not
+  filename against `python*` or `node*`, ignoring case and one leading dot.
+  An unavailable executable identity with a verified owner uid also qualifies.
+  This identifies a runtime, not
   the script or version it runs. Windows does not use this bridge.
 - Consider removal no earlier than the second stable release after this
   ships, only with evidence that no earlier callers survive or launch on
   supported upgrade paths, including skipped releases. Prove a cold cut
   and the installed client versions, not just elapsed time or a restart.
   Replace the pinned earlier Python workload in the RC performance harness
-  through its own baseline change before retiring the bridge.
+  through its own baseline change before retiring the bridge. First ensure
+  discovery works without the bridge on all supported filesystems and
+  revisit startup when publication is unavailable.
 
 ## Verification
 

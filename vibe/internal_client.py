@@ -110,7 +110,7 @@ def _validate_response(
 ) -> None:
     descriptor = endpoint.descriptor
     if response.status_code == 401:
-        raise InternalServerUnavailable("control IPC authentication was rejected")
+        raise InternalServerUnavailable("The controller is unreachable.")
     if descriptor is None:
         return
     response_instance = response.headers.get(control_ipc.CONTROL_IPC_INSTANCE_HEADER)

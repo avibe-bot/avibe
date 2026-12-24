@@ -209,7 +209,7 @@ def _seed_state(home: Path) -> dict[str, str]:
 class _LiveUdsServer:
     """Real local uvicorn internal_server on an owner-only POSIX Unix domain socket."""
 
-    def __init__(self, socket_path: Path, *, earlier: bool = False):
+    def __init__(self, socket_path: Path, *, earlier: bool = False, bridge: bool = False):
         self.socket_path = socket_path
         self.controller = MagicMock()
         self.controller.config = SimpleNamespace()
@@ -224,11 +224,18 @@ class _LiveUdsServer:
         if earlier:
             self.app = internal_server.create_app(self.controller)
         else:
-            self.app = internal_server.create_app(self.controller, instance_id=self._host.instance_id,
-                                                  bearer_token=self._host.bearer_token)
+            self.app = internal_server.create_app(
+                self.controller, instance_id=self._host.instance_id, bearer_token=self._host.bearer_token
+            )
             self._host.publish(self._bound)
         self._server = uvicorn.Server(
-            uvicorn.Config(self.app, log_level="critical", lifespan="off", access_log=False)
+            uvicorn.Config(
+                self.app,
+                log_level="critical",
+                lifespan="off",
+                access_log=False,
+                http=internal_server._unix_http_protocol() if bridge else "auto",
+            )
         )
         self._thread: threading.Thread | None = None
 
@@ -707,7 +714,8 @@ def test_install_sh_recognizes_fast_cli_and_legacy_launchers(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix socket")
 @pytest.mark.asyncio
-async def test_turn_calls_cli_across_listener_renewal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("earlier_client", [False, True])
+async def test_turn_calls_cli_across_listener_renewal(tmp_path, monkeypatch, earlier_client):
     from tests.test_internal_server import MessageContext, _build_controller_double, dispatch_turn
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -728,14 +736,17 @@ async def test_turn_calls_cli_across_listener_renewal(tmp_path, monkeypatch):
                 sys.executable,
                 "-u",
                 "-c",
-                "import contextlib, io, json\n"
+                "import contextlib, io, json, sys\n"
+                "from core import unix_control\n"
                 "from vibe._fast_cli import _try_fast_dispatch as run\n"
+                "if sys.argv[1] == 'earlier': unix_control.credentials = lambda path: None\n"
                 "for _ in range(2):\n"
                 "    with contextlib.redirect_stdout(io.StringIO()) as out:\n"
                 "        code = run(['watch', 'list'])\n"
                 "    assert code == 0\n"
                 "    print(json.loads(out.getvalue())['definitions'][0]['id'])\n"
                 "    input()\n",
+                "earlier" if earlier_client else "current",
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
             )
@@ -745,9 +756,10 @@ async def test_turn_calls_cli_across_listener_renewal(tmp_path, monkeypatch):
                     seen.append(response.decode().strip())
                     if index == 0:
                         await asyncio.to_thread(server.stop)
-                        server = _LiveUdsServer(path)
+                        server = _LiveUdsServer(path, bridge=earlier_client)
                         await asyncio.to_thread(server.start)
                     child.stdin.write(b"\n")
+                    await child.stdin.drain()
                 assert await asyncio.wait_for(child.wait(), 5) == 0
             finally:
                 if child.returncode is None:

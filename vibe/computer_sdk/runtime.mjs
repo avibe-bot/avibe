@@ -446,6 +446,16 @@ async function postJson(requestPath, requestPayload, requestOptions = {}) {
     let request;
     try {
       request = http.request(transportOptions, (response) => {
+        if (response.statusCode === 401) {
+          response.resume();
+          settle(
+            reject,
+            controllerFault("controller_unavailable", "The controller is unreachable.", {}, {
+              controllerPayload: { dispatched: false },
+            }),
+          );
+          return;
+        }
         if (endpoint.instance_header) {
           const actual = response.headers[endpoint.instance_header.toLowerCase()];
           if (actual !== endpoint.instance_id) {

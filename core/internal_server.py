@@ -39,6 +39,7 @@ from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
 from core import control_ipc
@@ -98,9 +99,17 @@ def _unix_http_protocol():
     class UnixHTTPProtocol(AutoHTTPProtocol):
         def connection_made(self, transport):
             super().connection_made(transport)
-            # Uvicorn copies this connection's state into each request scope.
-            earlier = control_ipc.earlier_unix_caller(transport.get_extra_info("socket"))
-            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier}
+            # Uvicorn copies state into each request. Share one lazy lookup
+            # across this connection, never across different connections.
+            from functools import cache
+
+            sock = transport.get_extra_info("socket")
+
+            @cache
+            def earlier_caller():
+                return control_ipc.earlier_unix_caller(sock)
+
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller}
 
     return UnixHTTPProtocol
 
@@ -142,6 +151,41 @@ def default_socket_path() -> Path:
     return control_ipc.default_unix_socket_path()
 
 
+def _control_auth(instance_id: str, bearer_token: str):
+    """Wrap all HTTP routes, including refusals, without buffering streams."""
+
+    def middleware(app):
+        async def authenticate(scope, receive, send):
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            values = Headers(scope=scope).getlist("authorization")
+            earlier = scope.get("state", {}).get("avibe_earlier_caller")
+            if not values and earlier is not None and earlier():
+                return await app(scope, receive, send)
+            scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
+            if not (
+                separator
+                and scheme.lower() == "bearer"
+                and credential.isascii()
+                and hmac.compare_digest(credential, bearer_token)
+            ):
+                refusal = JSONResponse(
+                    status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
+                )
+                return await refusal(scope, receive, send)
+
+            async def stamped(message):
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
+                await send(message)
+
+            return await app(scope, receive, stamped)
+
+        return authenticate
+
+    return middleware
+
+
 def create_app(
     controller: "Controller",
     *,
@@ -178,27 +222,6 @@ def create_app(
                 headers={control_ipc.CONTROL_IPC_INSTANCE_HEADER: instance_id},
             )
 
-        @app.middleware("http")
-        async def _authenticate_control_ipc(request: Request, call_next):
-            values = request.headers.getlist("authorization")
-            if not values and request.scope.get("state", {}).get("avibe_earlier_caller") is True:
-                return await call_next(request)
-            scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
-            authorized = (
-                separator == " "
-                and scheme.lower() == "bearer"
-                and credential.isascii()
-                and hmac.compare_digest(credential, bearer_token)
-            )
-            if not authorized:
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "unauthorized"},
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            response = await call_next(request)
-            response.headers[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
-            return response
     from core.skill_observability import SkillObservationRecorder
 
     skill_recorder = SkillObservationRecorder()
@@ -2555,6 +2578,9 @@ def create_app(
         in_flight=in_flight,
     )
 
+    # Last registered is outermost, including the browser channel's AccountOutput.
+    if instance_id is not None and bearer_token is not None:
+        app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
 
@@ -2629,17 +2655,11 @@ async def serve(
         )
         server = _create_controller_loop_server(config)
         server.listening = getattr(controller, "_internal_server_listening", None)
-        bound = host.bind()
+        unix = isinstance(host, control_ipc.PosixUnixSocketHost)
+        bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
         try:
-            if isinstance(host, control_ipc.PosixUnixSocketHost):
-                from core.runtime_work import answer_caught_cancellation, land_step
-
-                published, cancelled = await land_step(asyncio.to_thread(host.publish, bound))
-                if cancelled:
-                    answer_caught_cancellation(published)
-                published.result()
-            else:
+            if not unix:
                 host.publish(bound)
             _write_internal_server_status("ready")
             # Freeze the warmed controller heap once, by default. Armed only once this
