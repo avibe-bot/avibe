@@ -1455,8 +1455,7 @@
     "projects.title",
     "projects.empty",
     "projects.newSessionIn",
-    "projects.noSessions",
-    "workbench.sessionPinned"
+    "projects.noSessions"
   ],
   "sidebar": [
     "workbench.projectsLabel",
@@ -1976,6 +1975,7 @@
     "workbench.projectArchiveConfirm",
     "workbench.projectRenamePlaceholder",
     "workbench.sessionRenamePlaceholder",
+    "workbench.sessionPinned",
     "workbench.sessionStatus",
     "bots.slotLabelUnread",
     "bots.shortcutTooltip",

@@ -59,7 +59,7 @@ const SIDEBAR_ROOT_PREVIEW_LIMIT = 5;
 const SIDEBAR_PROJECT_PREVIEW_LIMIT = 8;
 
 const SIDEBAR_ALL_ROW_CLASS =
-  'flex items-center gap-1 rounded-md py-1.5 pr-2.5 text-scope-meta font-medium text-muted transition-colors hover:bg-wash hover:text-foreground';
+  'flex items-center gap-1 rounded-md py-1.5 pr-2 text-scope-meta font-medium text-muted transition-colors hover:bg-wash hover:text-foreground';
 
 const SidebarTopicGroup = memo(function SidebarTopicGroup({
   project,

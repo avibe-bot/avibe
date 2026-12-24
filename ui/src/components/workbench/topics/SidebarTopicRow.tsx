@@ -6,18 +6,14 @@ import { Input } from '@/components/ui/input';
 import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
-import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
+import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicRowData } from '@/lib/topicList/types';
 import { useLatestRef } from '@/lib/useLatestRef';
 
 import { TextLine } from '../mobileProjectCardsSkeleton';
-import { isSessionReadOnly } from '../sessionArchived';
 import { SessionActionsTrigger } from '../sessionActions';
-import { SessionPinAction } from '../SessionPinAction';
-import {
-  SESSION_ROW_INDENT_CLASS,
-  SESSION_ROW_MENU_POSITION_CLASS,
-} from '../sessionRowLayout';
+import { SessionPinIndicator } from '../SessionPinIndicator';
+import { SESSION_ROW_INDENT_CLASS } from '../sessionRowLayout';
 import { TopicCount } from './TopicCount';
 import { TopicFace } from './TopicFace';
 import { swallowClickAfterLongPress } from './longPressGuard';
@@ -26,6 +22,14 @@ import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 
 const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
+
+function isCoarseTouchDevice(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return Boolean(
+    window.matchMedia('(pointer: coarse)')?.matches ||
+    window.matchMedia('(hover: none)')?.matches,
+  );
+}
 
 function SidebarTopicRenameEditor({
   topic,
@@ -72,7 +76,7 @@ function SidebarTopicRenameEditor({
       data-flip-id={topic.id}
       data-topic={topic.id}
       className={clsx(
-        'flex items-center gap-2 border-transparent py-1.5 pr-2.5',
+        'flex items-center gap-2 border-transparent py-1.5 pr-2',
         inGroup ? SESSION_ROW_INDENT_CLASS : 'pl-2.5',
       )}
     >
@@ -95,9 +99,12 @@ function SidebarTopicRenameEditor({
 
 /**
  * A topic row in the desktop sidebar (ui/design: topics/one-list/desktop-main):
- * one line (18px face with running dot, title, unread count — no time, no sentence);
- * hover ⋯ and pin under pointer, right-click for popover menu, long press on touch/no-hover
- * devices (iPad) for bottom sheet; selected row wears `session-row-selected`.
+ * one line (18px face with running/failed dot, title, passive pin mark, unread count —
+ * no time, no sentence). All numbers share one 8px right column (`pr-2`) with closed
+ * Projects and 「全部 N 个 ›」. On fine-pointer hover, keyboard focus, or open menu,
+ * `⋯` (20×20, 6px from right edge) replaces the right-edge marks in place without
+ * shifting layout or hiding the count from screen readers; coarse-pointer/no-hover
+ * devices (iPad) omit `⋯` and open the sheet via long press.
  */
 export const SidebarTopicRow = memo(function SidebarTopicRow({
   topic,
@@ -123,9 +130,6 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   onRenameDone?: () => void;
 }) {
   const { t } = useTranslation();
-  const { setSessionPinned } = useWorkbenchProjectsActions();
-  const commitOwnAction = useCommitOwnTopicAction();
-  const [pinning, setPinning] = useState(false);
 
   const rowRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -154,27 +158,14 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     [cancelLongPress],
   );
 
-  const handleTogglePin = useCallback(async () => {
-    if (pinning) return;
-    setPinning(true);
-    try {
-      await setSessionPinned(topic.project_id, topic.id, !topic.pinned);
-      commitOwnAction({ topic: topic.id });
-    } catch {
-      // apiFetch already surfaced the error toast.
-    } finally {
-      setPinning(false);
-    }
-  }, [commitOwnAction, pinning, setSessionPinned, topic.id, topic.pinned, topic.project_id]);
-
   if (renaming) {
     return <SidebarTopicRenameEditor topic={topic} inGroup={inGroup} onDone={onRenameDone} />;
   }
 
   const displayName = topic.title?.trim() || t('workbench.untitledSession');
-  const editable = canManageMetadata && topic.capabilities.can_edit;
-  const showPinAction = editable && !isSessionReadOnly(topic);
   const showMenuControls = canManageMetadata && Boolean(onMenu) && hasTopicRowMenuActions(topic);
+  const coarseDevice = isCoarseTouchDevice();
+  const showEllipsis = showMenuControls && !coarseDevice;
   const statusLabel =
     topic.agent_status === 'running' || topic.agent_status === 'failed'
       ? t(`workbench.sessionStatus.${topic.agent_status}`)
@@ -187,7 +178,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     if (!onMenu || !canManageMetadata) return;
     const isTouch =
       event.pointerType === 'touch' ||
-      (event.pointerType !== 'mouse' && typeof window !== 'undefined' && window.matchMedia?.('(hover: none)').matches);
+      (event.pointerType !== 'mouse' && coarseDevice);
     if (!isTouch) return;
     cancelLongPress();
     startRef.current = { x: event.clientX, y: event.clientY };
@@ -233,6 +224,8 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     onNavigate(`/chat/${encodeURIComponent(topic.id)}`);
   };
 
+  const hasRestMarks = topic.pinned || unread > 0;
+
   return (
     <div
       ref={rowRef}
@@ -248,9 +241,8 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
         onMenu(topic, triggerRef.current ?? rowRef.current, 'popover');
       }}
       className={clsx(
-        'group/sess relative flex items-center gap-2 rounded-md py-1.5 text-left transition-colors duration-150 ease-out motion-reduce:transition-none has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-ring',
+        'group/sess relative flex items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors duration-150 ease-out motion-reduce:transition-none has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-ring',
         inGroup ? SESSION_ROW_INDENT_CLASS : 'pl-2.5',
-        showMenuControls ? 'pr-11' : showPinAction ? 'pr-7' : 'pr-2.5',
         active ? 'session-row-selected font-semibold text-foreground' : 'hover:bg-wash',
       )}
     >
@@ -282,25 +274,36 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
             {t('chat.contextEditedShortBadge')}
           </span>
         )}
-        <TopicCount count={unread} />
+        {hasRestMarks && (
+          <span
+            data-topic-rest-end=""
+            className={clsx(
+              'flex shrink-0 items-center gap-1.5 transition-opacity duration-150',
+              // Keep layout width fixed and keep text in the accessibility tree while ⋯ overlays
+              // the same slot on fine-pointer hover, keyboard focus, or an open menu.
+              showEllipsis && 'group-hover/sess:opacity-0 group-focus-within/sess:opacity-0 pointer-coarse:group-hover/sess:opacity-100 pointer-coarse:group-focus-within/sess:opacity-100',
+              showEllipsis && menuOpen && 'opacity-0 pointer-coarse:opacity-100',
+            )}
+          >
+            <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
+            <TopicCount count={unread} />
+          </span>
+        )}
       </button>
 
-      {showPinAction && (
-        <SessionPinAction
-          pinned={topic.pinned}
-          pending={pinning}
-          pinLabel={t('workbench.sessionPin')}
-          unpinLabel={t('workbench.sessionUnpin')}
-          onToggle={() => void handleTogglePin()}
-        />
-      )}
-
-      {showMenuControls && onMenu && (
-        <span className={clsx('absolute inset-y-0 flex items-center', SESSION_ROW_MENU_POSITION_CLASS)}>
+      {showEllipsis && onMenu && (
+        <span
+          data-topic-ellipsis-slot=""
+          className={clsx(
+            'pointer-coarse:hidden absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center',
+            !menuOpen && 'pointer-events-none group-hover/sess:pointer-events-auto group-focus-within/sess:pointer-events-auto',
+          )}
+        >
           <SessionActionsTrigger
             ref={triggerRef}
             label={t('workbench.sessionActions')}
             open={menuOpen}
+            className="pointer-coarse:opacity-0 bg-sidebar/80 backdrop-blur-[2px]"
             onClick={(event) => {
               event.stopPropagation();
               onMenu(topic, triggerRef.current ?? rowRef.current, 'popover');
@@ -321,7 +324,7 @@ export function SidebarTopicRowsSkeleton({ rows, inGroup = true }: { rows: numbe
         <div
           key={index}
           className={clsx(
-            'flex items-center gap-2 border-transparent py-1.5 pr-2.5',
+            'flex items-center gap-2 border-transparent py-1.5 pr-2',
             inGroup ? SESSION_ROW_INDENT_CLASS : 'pl-2.5',
           )}
         >

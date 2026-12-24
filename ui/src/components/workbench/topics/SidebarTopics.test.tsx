@@ -390,14 +390,11 @@ describe('SidebarTopics (desktop sidebar)', () => {
     fireEvent.contextMenu(row);
     expect(onTopicMenu).toHaveBeenLastCalledWith(topic, expect.any(HTMLElement), 'popover');
 
-    // Clicking ⋯ opens popover menu.
+    // Clicking ⋯ opens popover menu (direct pin button is gone; pin lives in the menu).
     fireEvent.click(within(row).getByRole('button', { name: 'workbench.sessionActions' }));
     expect(onTopicMenu).toHaveBeenCalledTimes(2);
     expect(onTopicMenu).toHaveBeenLastCalledWith(topic, expect.any(HTMLElement), 'popover');
-
-    // Pin button calls setSessionPinned directly.
-    fireEvent.click(within(row).getByRole('button', { name: 'workbench.sessionPin' }));
-    expect(actions.setSessionPinned).toHaveBeenCalledWith(null, 'root_1', true);
+    expect(within(row).queryByRole('button', { name: 'workbench.sessionPin' })).toBeNull();
 
     // Touch long-press (iPad / no-hover) opens sheet menu; a trailing contextmenu must NOT open a second popover.
     const rowButton = row.querySelector('button') as HTMLButtonElement;
@@ -416,6 +413,99 @@ describe('SidebarTopics (desktop sidebar)', () => {
     fireEvent.contextMenu(row);
     expect(onTopicMenu).toHaveBeenCalledTimes(4);
     expect(onTopicMenu).toHaveBeenLastCalledWith(topic, expect.any(HTMLElement), 'popover');
+  });
+
+  it('keeps number and ⋯ mutually exclusive, draws pinned as a passive mark (not a button), and hides ⋯ on coarse pointers', () => {
+    const actions = makeActions();
+    const onTopicMenu = vi.fn();
+    const pinnedTopic = makeTopic('pin_1', null, 0, { pinned: true });
+    const topicStore: TopicListStore = {
+      projects: [],
+      projectsLoaded: true,
+      projectsError: null,
+      group: (place) =>
+        place === null
+          ? { rows: [pinnedTopic], total: 1, hasMore: false, loading: false, loadingMore: false, error: false }
+          : { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+    };
+    const unread = makeUnread({ byId: { pin_1: 3 } });
+
+    const renderSidebar = (activeMenuSessionId: string | null) => (
+      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider value={topicStore}>
+              <TopicUnreadContext.Provider value={unread}>
+                <MemoryRouter initialEntries={['/']}>
+                  <SidebarTopics onTopicMenu={onTopicMenu} activeMenuSessionId={activeMenuSessionId} />
+                </MemoryRouter>
+              </TopicUnreadContext.Provider>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </UnsavedChangesContext.Provider>
+    );
+
+    // 1. Fine pointer at rest: passive pin mark (role="img", NOT a button), unread visible, ⋯ hidden at rest.
+    const view = render(renderSidebar(null));
+    const row = document.querySelector('[data-topic="pin_1"]') as HTMLElement;
+    expect(row.className).toContain('pr-2');
+    expect(within(row).getByRole('img', { name: 'workbench.sessionPinned' })).toBeTruthy();
+    expect(within(row).queryByRole('button', { name: 'workbench.sessionPin' })).toBeNull();
+    expect(within(row).queryByRole('button', { name: 'workbench.sessionUnpin' })).toBeNull();
+
+    const restEnd = row.querySelector('[data-topic-rest-end]') as HTMLElement;
+    const ellipsisBtn = within(row).getByRole('button', { name: 'workbench.sessionActions' });
+    expect(restEnd.className).toContain('group-hover/sess:opacity-0');
+    expect(restEnd.className).not.toContain(' opacity-0');
+    expect(ellipsisBtn.className).toContain('opacity-0');
+    expect(ellipsisBtn.className).toContain('group-hover/sess:opacity-100');
+
+    // 2. Menu open: ⋯ is visible (opacity-100) while rest marks (number + pin) are visually hidden (opacity-0)
+    //    yet the unread count stays in the DOM for screen readers.
+    view.rerender(renderSidebar('pin_1'));
+    const restEndOpen = row.querySelector('[data-topic-rest-end]') as HTMLElement;
+    const ellipsisOpen = within(row).getByRole('button', { name: 'workbench.sessionActions' });
+    expect(restEndOpen.className.split(/\s+/)).toContain('opacity-0');
+    expect(ellipsisOpen.className.split(/\s+/)).toContain('opacity-100');
+    expect(restEndOpen.querySelector('[data-unread-count]')?.textContent).toBe('3');
+    view.unmount();
+
+    // 3. Coarse pointer (iPad / touch): no ⋯ button at all; unread count stays visible.
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(pointer: coarse)' || query === '(hover: none)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      render(renderSidebar(null));
+      const coarseRow = document.querySelector('[data-topic="pin_1"]') as HTMLElement;
+      expect(within(coarseRow).queryByRole('button', { name: 'workbench.sessionActions' })).toBeNull();
+      const coarseRestEnd = coarseRow.querySelector('[data-topic-rest-end]') as HTMLElement;
+      expect(coarseRestEnd.querySelector('[data-unread-count]')?.textContent).toBe('3');
+      expect(coarseRestEnd.className).not.toContain('group-hover/sess:opacity-0');
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 
   it('wires TopicRowMenu, TopicPlusMenu, and per-Project + -> /topics/new inside WorkbenchSidebar, and places error below loaded list', () => {
