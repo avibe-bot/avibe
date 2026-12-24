@@ -82,7 +82,15 @@ export function isProjectsRoutePath(pathname: string): boolean {
 }
 
 export function isTopicsPlaceRoutePath(pathname: string): boolean {
-  return pathname.startsWith('/topics/');
+  return pathname.startsWith('/topics/') && pathname !== '/topics/new';
+}
+
+/** Whether the phone's Workbench bottom tab is active for `pathname`.
+ *  With the topic-list switch off, only `/projects` matches (unchanged from master);
+ *  with it on, `/topics/:place` stays under Workbench while `/topics/new` is full-screen. */
+export function isWorkbenchTabPath(pathname: string, topicListEnabled: boolean): boolean {
+  if (isProjectsRoutePath(pathname)) return true;
+  return topicListEnabled && isTopicsPlaceRoutePath(pathname);
 }
 
 export function visibleSessionCountFor(
