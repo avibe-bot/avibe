@@ -155,6 +155,25 @@ def _history_order():
                          d.retired_at)
 
 
+def next_owned_waits(store, conn, session_id: str, limit: int) -> tuple[list[dict], int]:
+    """A card needs only this owner's active definitions, in its roster snapshot."""
+    records = []
+    for kind in ("scheduled", "watch"):
+        flying = bg._live_in_flight_definitions(conn, kind)
+        stmt = store._definitions_query(
+            kind, session_id=session_id, status="active",
+            in_flight_ids=None if flying is None else [row[0] for row in flying],
+        )
+        records.extend(conn.execute(stmt).mappings())
+    rows = sorted(_enrich(store, conn, records), key=_next)
+    if not rows:
+        return [], 0
+    page = rows[:limit]
+    owners = _owners(conn, [r["id"] for r in page], _bots(conn))
+    failed = {r["id"] for r in page if r["health"] == "failing"}
+    return [_present(r, owners[r["id"]], failed) for r in page], len(rows)
+
+
 def read_waits(store, *, group: str = "waiting", page: PageRequest | None = None,
                owner: str = "", query: str = "") -> dict:
     with store.engine.connect() as conn, bg._sqlite_read_snapshot(conn):
