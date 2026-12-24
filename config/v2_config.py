@@ -2183,6 +2183,15 @@ class AgentsConfig:
     avault: AVaultConfig = field(default_factory=AVaultConfig)
 
 
+def enabled_agent_backends(config: object) -> list[str]:
+    """Read backend switches from V2 or its flat AppCompatConfig projection, not runtime registration."""
+    agents = getattr(config, "agents", config)
+    return [
+        name for name in AGENT_BACKENDS
+        if (backend := getattr(agents, name, None)) is not None and getattr(backend, "enabled", True)
+    ]
+
+
 def _recovery_agents() -> AgentsConfig:
     """The backend switches for an installation whose ``agents`` could not be read.
 
@@ -4563,11 +4572,7 @@ class V2Config:
     def read_builtin_agent_inputs(cls) -> tuple[object, tuple[str, ...]]:
         """Opaque config revision and enabled backend names, never the shared AgentsConfig."""
         revision = cls._read_revision(None)
-        agents = revision.template.agents
-        return revision.token, tuple(
-            name for name in AGENT_BACKENDS
-            if (backend := getattr(agents, name, None)) is not None and getattr(backend, "enabled", True)
-        )
+        return revision.token, tuple(enabled_agent_backends(revision.template))
 
     @classmethod
     def _read_revision(
