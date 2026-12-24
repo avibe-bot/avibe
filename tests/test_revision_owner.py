@@ -505,7 +505,8 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
     assert lines[0].startswith('[Reply 2 of 2 sent ') and recovered.replies[0].slots['split']
 
 
-async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch):
+@pytest.mark.parametrize('topic_between', [False, True])
+async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch, topic_between):
     """Suspension is not a definitive removal. A lost 502 cannot create two successors."""
     from vibe import internal_client
 
@@ -520,6 +521,14 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'suspended'
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
     assert _head(engine)['revision'] == 5
+    if topic_between:
+        from core.topics import admit_owner_input
+        with engine.begin() as conn:
+            did_topic = admit_owner_input(conn, SID, 'top23456789ab', 'avibe::channel::top23456789ab',
+                                           'private', 'external', 'words')['id']
+            turn = _accept(conn, [did_topic])
+            assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
+                                               evidence_kind='terminal_result')['changed']
     assert (await asyncio.to_thread(_post, mid, held=3)).status_code == 202
     assert queue == [did] and _head(engine)['revision'] == 6
     assert _head(engine)['reason'] is None  # Nor is reclaiming the original Delivery.
