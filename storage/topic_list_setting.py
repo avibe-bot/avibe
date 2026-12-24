@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import uuid
 from threading import Lock
 from weakref import WeakKeyDictionary
 
@@ -36,8 +37,11 @@ def subscribe(engine: Engine) -> None:
         _event_flags.setdefault(engine, enabled(conn))
 
 
-def _settings(conn: Connection) -> dict:
-    raw = conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key=?", (KEY,)).scalar()
+def settings(conn: Connection) -> dict:
+    return decode(conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key=?", (KEY,)).scalar())
+
+
+def decode(raw: str | None) -> dict:
     try:
         data = json.loads(raw) if raw else {}
     except (ValueError, TypeError, RecursionError):
@@ -46,7 +50,7 @@ def _settings(conn: Connection) -> dict:
 
 
 def enabled(conn: Connection) -> bool:
-    return _settings(conn).get("enabled") is True
+    return settings(conn).get("enabled") is True
 
 
 def record_move(conn: Connection, sid: str, old: str | None, new: str | None,
@@ -125,9 +129,11 @@ def apply(engine: Engine, patch: dict) -> dict:
 def update_settings(conn: Connection, patch: dict, *, binding=None) -> dict:
     if not isinstance(patch, dict) or set(patch) != {"enabled"} or type(patch["enabled"]) is not bool:
         raise InvalidSetting("invalid_payload")
-    data = _settings(conn)
+    data = settings(conn)
     now = datetime.now(timezone.utc).isoformat()
     if (data.get("enabled") is True) != patch["enabled"]:
+        if patch["enabled"]:
+            data["generation"] = uuid.uuid4().hex  # Never revive a Bot reply head across a disabled interval.
         returned = data.pop("returned", [])
         moved = _relocate(conn, turning_on=patch["enabled"], returned=returned, binding=binding, now=now)
         if moved:

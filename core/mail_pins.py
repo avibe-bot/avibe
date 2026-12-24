@@ -99,7 +99,7 @@ def snapshot(conn: Connection, binding: Binding, peer: Peer) -> PinChange:
                      former_local=owner == binding.local_instance_id, retired_key=reused)
 
 
-def _install(conn: Connection, change: PinChange) -> None:
+def _install(conn: Connection, change: PinChange, *, local_label: str | None = None) -> None:
     """Caller is either first/unchanged contact or the authenticated owner's decision transaction."""
     scope = asdict(change.binding)
     peer, old = change.current, change.previous
@@ -112,26 +112,9 @@ def _install(conn: Connection, change: PinChange) -> None:
             ))
     if old != peer:
         conn.execute(insert(pins).values(**scope, **asdict(peer)).on_conflict_do_update(set_=asdict(peer)))
-    if old != peer or change.moved:
+    if peer.label not in ("local", local_label) and (old != peer or change.moved):
         conn.execute(insert(addresses).values(**scope, label=peer.label, instance_id=peer.instance_id)
                      .on_conflict_do_update(set_={"instance_id": peer.instance_id}))
-
-
-def check_pin(conn: Connection, binding: Binding, local_label: str, peer: Peer) -> PinChange | None:
-    """After validation only. A block never pins or raises another question."""
-    remember_local(conn, binding, local_label)
-    change = snapshot(conn, binding, peer)
-    state = conn.scalar(select(changes.c.state).filter_by(**asdict(binding), instance_id=peer.instance_id))
-    if state == "blocked":
-        return change
-    # A first contact under a reassigned address must not bypass the open
-    # question by renaming itself to a previously unseen address.
-    changed = change.previous.keys() != peer.keys() if change.previous else state == "pending"
-    if change.moved or changed:
-        ask(conn, change)
-        return change
-    _install(conn, change)
-    return None
 
 
 def ask(conn: Connection, change: PinChange) -> None:
