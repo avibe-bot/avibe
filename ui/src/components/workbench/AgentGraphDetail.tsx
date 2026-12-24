@@ -37,6 +37,7 @@ import {
   runElapsedSeconds,
   statusMeta,
 } from '../../lib/agentGraph';
+import { endRunningAgentFailureToastKey, endRunningAgentSuccessToastKey } from './agentGraphEndToast';
 
 interface AgentGraphDetailProps {
   node: AgentGraphNode;
@@ -119,11 +120,12 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
     const next = node.visibility === 'foreground' ? 'background' : 'foreground';
     setBusy(true);
     try {
-      await api.setSessionVisibility(node.session_id, next);
+      await api.setSessionVisibility(node.session_id, next, { handleError: false });
       showToast(t(next === 'foreground' ? 'agents.graph.detail.movedForeground' : 'agents.graph.detail.movedBackground'), 'success');
       onRefresh();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error');
+      console.warn('[AgentGraph] setSessionVisibility failed:', err);
+      showToast(t('agents.graph.detail.visibilityChangeFailed'), 'error');
     } finally {
       setBusy(false);
     }
@@ -138,8 +140,20 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
       // base_session_id, orphan → pid); session_id alone can't resolve the
       // teardown. Resolve the live row for this session at click time so the
       // graph node stays free of transient process identifiers.
-      const snap = await api.getRunningAgents();
-      const rows = (snap.ok ? snap.agents : []).filter((a) => a.session_id === node.session_id);
+      let snap;
+      try {
+        snap = await api.getRunningAgents({ handleError: false });
+      } catch (err) {
+        console.warn('[AgentGraph] endRunningAgent snapshot request failed:', err);
+        showToast(t(endRunningAgentFailureToastKey(false)), 'error');
+        return;
+      }
+      if (!snap.ok) {
+        console.warn('[AgentGraph] endRunningAgent snapshot failed:', snap.unreachable ? 'unreachable' : 'failed');
+        showToast(t(endRunningAgentFailureToastKey(false)), 'error');
+        return;
+      }
+      const rows = snap.agents.filter((a) => a.session_id === node.session_id);
       // A session can have multiple backend rows; the liveness merge picked one
       // state for the node. End the row whose state made the node live (else the
       // idle/persisted row could be targeted instead of the active one), then
@@ -163,16 +177,16 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
         pid: row.pid,
       });
       if (result.ok) {
-        showToast(
-          t(result.quota_wait_remains ? 'agents.running.endedQuotaWaitToast' : 'agents.running.endedToast'),
-          'success',
-        );
+        showToast(t(endRunningAgentSuccessToastKey(result)), 'success');
         onRefresh();
       } else {
-        showToast(t('agents.running.endFailedToast', { error: result.error || 'failed' }), 'error');
+        const code = result.error || (result.unreachable ? 'unreachable' : 'failed');
+        console.warn('[AgentGraph] endRunningAgent failed:', code);
+        showToast(t(endRunningAgentFailureToastKey(true)), 'error');
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'error');
+      console.warn('[AgentGraph] endRunningAgent request failed:', err);
+      showToast(t(endRunningAgentFailureToastKey(true)), 'error');
     } finally {
       setBusy(false);
     }
