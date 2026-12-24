@@ -186,14 +186,17 @@ pub fn run_rollback_if_eligible(
     let Some(backup) = app_parent.map(|p| p.join(MACOS_ROLLBACK_BACKUP_NAME)) else {
         return D::RefusedBackupInvalid;
     };
-    match ops.check_old_bundle_and_db(&backup, &rec.from_version) {
-        None => return D::RefusedBackupInvalid,
-        Some(Db::Compatible) => {}
+    let verify_old_bundle_and_db = || match ops.check_old_bundle_and_db(&backup, &rec.from_version) {
+        None => Some(D::RefusedBackupInvalid),
+        Some(Db::Compatible) => None,
         Some(Db::Ahead) => {
             let _ = store.write(&rec.transition(S::RefusedDatabaseIncompatible));
-            return D::RefusedDatabaseIncompatible;
+            Some(D::RefusedDatabaseIncompatible)
         }
-        Some(Db::Unavailable) => return D::RefusedDatabaseUnverifiable,
+        Some(Db::Unavailable) => Some(D::RefusedDatabaseUnverifiable),
+    };
+    if let Some(refused) = verify_old_bundle_and_db() {
+        return refused;
     }
     match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), &backup) {
         Stop::Clear => {}
@@ -210,6 +213,9 @@ pub fn run_rollback_if_eligible(
         });
         if !still_current {
             return D::NotPending;
+        }
+        if let Some(refused) = verify_old_bundle_and_db() {
+            return refused;
         }
         if ops.persist_skipped_version(&rec.to_version).is_err() {
             return D::FailedSkipPersist;
@@ -332,6 +338,7 @@ mod tests {
         uncollected_launch: bool,
         stop_outcome: RollbackStopOutcome,
         bundle_check: Option<DatabaseRevisionCheck>,
+        bundle_check_after_stop: Option<Option<DatabaseRevisionCheck>>,
         skip_result: Result<(), io::ErrorKind>,
         swap_result: Result<(), String>,
         concurrent_overwrite: Option<(UpdateRollbackStore, UpdateRollbackRecord)>,
@@ -345,6 +352,7 @@ mod tests {
                 uncollected_launch: false,
                 stop_outcome: RollbackStopOutcome::Clear,
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
+                bundle_check_after_stop: None,
                 skip_result: Ok(()),
                 swap_result: Ok(()),
                 concurrent_overwrite: None,
@@ -367,8 +375,13 @@ mod tests {
             _backup_path: &Path,
             expected_version: &str,
         ) -> Option<DatabaseRevisionCheck> {
+            let checks_so_far = self.events.borrow().iter().filter(|e| e.starts_with("check:")).count();
             self.events.borrow_mut().push(format!("check:{expected_version}"));
-            self.bundle_check
+            if checks_so_far > 0 {
+                self.bundle_check_after_stop.unwrap_or(self.bundle_check)
+            } else {
+                self.bundle_check
+            }
         }
 
         fn stop_new_runtime(&self, allowed: Option<&str>, _backup_path: &Path) -> RollbackStopOutcome {
@@ -546,7 +559,13 @@ mod tests {
         );
         assert_eq!(
             *ops.events.borrow(),
-            vec!["check:3.2.15", "stop:rt-old", "skip:3.2.16", "swap:3.2.15"]
+            vec![
+                "check:3.2.15",
+                "stop:rt-old",
+                "check:3.2.15",
+                "skip:3.2.16",
+                "swap:3.2.15"
+            ]
         );
         assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
 
@@ -597,6 +616,50 @@ mod tests {
             store.read().unwrap().unwrap().state,
             UpdateRollbackState::RefusedDatabaseIncompatible
         );
+    }
+
+    #[test]
+    fn req2_migration_finishing_before_stop_refuses_rollback_after_recheck() {
+        for (after_stop, expected_decision, expected_state) in [
+            (
+                DatabaseRevisionCheck::Ahead,
+                RollbackDecision::RefusedDatabaseIncompatible,
+                UpdateRollbackState::RefusedDatabaseIncompatible,
+            ),
+            (
+                DatabaseRevisionCheck::Unavailable,
+                RollbackDecision::RefusedDatabaseUnverifiable,
+                UpdateRollbackState::PendingVerification,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let app_parent = root.path().join("Applications");
+            fs::create_dir_all(&app_parent).unwrap();
+            let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+            seed_pending(&store, 1);
+
+            let ops = FakeRollbackOps {
+                bundle_check: Some(DatabaseRevisionCheck::Compatible),
+                bundle_check_after_stop: Some(Some(after_stop)),
+                ..Default::default()
+            };
+            assert_eq!(
+                run_rollback_if_eligible(
+                    &store,
+                    "3.2.16",
+                    BootstrapTrigger::Launch,
+                    &failed_status(BootstrapNoticeCode::RuntimeDiscoveryFailed),
+                    Some(&app_parent),
+                    &ops,
+                ),
+                expected_decision
+            );
+            assert_eq!(
+                *ops.events.borrow(),
+                vec!["check:3.2.15", "stop:rt-old", "check:3.2.15"]
+            );
+            assert_eq!(store.read().unwrap().unwrap().state, expected_state);
+        }
     }
 
     #[test]
