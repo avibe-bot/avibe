@@ -1679,7 +1679,6 @@ async def end_running_agent(
         result = await end()
     if (
         state != "active"
-        and backend in ("claude", "codex", "opencode", "antigravity")
         and isinstance(result, dict)
         and result.get("ok")
         and result.get("action") == "ended"
