@@ -382,6 +382,7 @@ describe('ContactsPage', () => {
 
     await act(async () => {
       await Promise.resolve();
+      await Promise.resolve();
     });
     expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(1);
     expect(getBotCardMock).toHaveBeenCalledTimes(1);
@@ -441,6 +442,7 @@ describe('ContactsPage', () => {
 
     await act(async () => {
       await Promise.resolve();
+      await Promise.resolve();
     });
     expect(getBotCardMock).toHaveBeenCalledTimes(1);
     expect(getHarnessWaitsCountsMock).toHaveBeenCalledTimes(1);
@@ -495,6 +497,10 @@ describe('ContactsPage', () => {
       getBotCard: () => (++cardCall === 1 ? card1.promise : card2.promise),
     });
 
+    // Let initial queued reads start before triggering the second reads
+    await act(async () => {
+      await Promise.resolve();
+    });
     // Trigger second reads before the first ones resolve
     await act(async () => {
       handlers?.onDefinitionsUpdated?.({});
@@ -519,7 +525,7 @@ describe('ContactsPage', () => {
       await Promise.resolve();
     });
     expect(screen.getByText('20')).toBeTruthy();
-    expect(screen.getByText('最新状态')).toBeTruthy();
+    expect(screen.getAllByText('最新状态').length).toBe(2);
 
     // Older stale responses arrive later and must be ignored
     await act(async () => {
@@ -538,7 +544,7 @@ describe('ContactsPage', () => {
     });
     expect(screen.getByText('20')).toBeTruthy();
     expect(screen.queryByText('999')).toBeNull();
-    expect(screen.getByText('最新状态')).toBeTruthy();
+    expect(screen.getAllByText('最新状态').length).toBe(2);
     expect(screen.queryByText('过期的旧状态')).toBeNull();
   });
 
@@ -567,6 +573,7 @@ describe('ContactsPage', () => {
 
     await act(async () => {
       await Promise.resolve();
+      await Promise.resolve();
     });
     const alert = screen.getByRole('alert');
     expect(alert.textContent).toBe('依赖扫描超时，未完成检查。');
@@ -592,6 +599,42 @@ describe('ContactsPage', () => {
     expect(refreshBotsMock).toHaveBeenCalledTimes(1);
     expect(getBotCardMock).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('preserves a pending gathered roster refresh when the user opens another partner card before the timer fires', async () => {
+    vi.useFakeTimers();
+    let handlers: WorkbenchEventHandlers | null = null;
+    const { refreshBotsMock, getBotCardMock } = renderContacts({
+      initialEntries: ['/contacts/main'],
+      onConnectEvents: (h) => {
+        handlers = h;
+      },
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getBotCardMock).toHaveBeenCalledTimes(1);
+
+    // `release` fails -> schedules a gathered roster refresh
+    await act(async () => {
+      handlers?.onSessionStatus?.({ session_id: 'ses_release', agent_status: 'failed' });
+    });
+
+    // User immediately opens `cso` before the 5s gather timer fires
+    await act(async () => {
+      fireEvent.click(screen.getByRole('link', { name: /首席安全官/ }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getBotCardMock).toHaveBeenCalledTimes(2);
+
+    // The pending roster refresh MUST still fire rather than being cancelled by opening `cso`
+    await act(async () => {
+      vi.advanceTimersByTime(5_500);
+    });
+    expect(refreshBotsMock).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the previous card content on re-read failure, shows error small underneath, and retries when clicking the same row', async () => {
@@ -621,6 +664,7 @@ describe('ContactsPage', () => {
     });
 
     await act(async () => {
+      await Promise.resolve();
       await Promise.resolve();
     });
     expect(screen.getByRole('link', { name: /正在跑的会话/ })).toBeTruthy();
@@ -736,6 +780,7 @@ describe('ContactsPage', () => {
 
     await act(async () => {
       await Promise.resolve();
+      await Promise.resolve();
     });
     const waitsLink = screen.getByRole('link', { name: /定时和等待/ });
     expect(within(waitsLink).queryByText('没有')).toBeNull();
@@ -767,6 +812,7 @@ describe('ContactsPage', () => {
       botsOverrides: { loaded: false, listed: false },
     });
     await act(async () => {
+      await Promise.resolve();
       await Promise.resolve();
     });
     const cardAside = screen.getByRole('complementary');

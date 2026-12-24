@@ -205,6 +205,13 @@ export function ContactsPage({
     partnerGatherRef.current?.request();
   }, []);
 
+  const noteDirectCardRead = useCallback(() => {
+    pendingPartnerRef.current.card = false;
+    if (!pendingPartnerRef.current.roster) {
+      partnerGatherRef.current?.noteDirectRun();
+    }
+  }, []);
+
   useEffect(() => {
     const waitsGather = createGatheredRefresh(() => {
       void fetchWaitsCounts();
@@ -240,8 +247,15 @@ export function ContactsPage({
       waitsGatherRef.current?.request();
       return;
     }
-    waitsGatherRef.current?.noteDirectRun();
-    void fetchWaitsCounts();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      waitsGatherRef.current?.noteDirectRun();
+      void fetchWaitsCounts();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [canReadWaits, fetchWaitsCounts]);
 
   // Initial read of active partner card when opened or switched.
@@ -254,9 +268,16 @@ export function ContactsPage({
       schedulePartnerRead({ card: true });
       return;
     }
-    partnerGatherRef.current?.noteDirectRun();
-    void fetchPartnerCard(effectiveHandle);
-  }, [effectiveHandle, canReadBots, fetchPartnerCard, schedulePartnerRead]);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      noteDirectCardRead();
+      void fetchPartnerCard(effectiveHandle);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveHandle, canReadBots, fetchPartnerCard, noteDirectCardRead, schedulePartnerRead]);
 
   // Retry an unreadable roster once a minute while visible.
   useEffect(() => {
@@ -336,14 +357,14 @@ export function ContactsPage({
   const handleSelectPartner = useCallback((handle: string) => {
     if (handle === effectiveHandle) {
       if (canReadBots && !isPageHidden()) {
-        partnerGatherRef.current?.noteDirectRun();
+        noteDirectCardRead();
         void fetchPartnerCard(handle);
       }
       return;
     }
     if (!isDesktop) savePhoneScroll();
     navigate(contactCardPath(handle), { state: { fromContactsList: true } });
-  }, [canReadBots, effectiveHandle, fetchPartnerCard, isDesktop, navigate, savePhoneScroll]);
+  }, [canReadBots, effectiveHandle, fetchPartnerCard, isDesktop, navigate, noteDirectCardRead, savePhoneScroll]);
 
   const openedFromList = Boolean(
     location.state &&
