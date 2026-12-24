@@ -100,6 +100,7 @@ const instanceAuth = vi.hoisted(() => ({
   remote: true,
   provisional: false,
   instanceKind: null as 'personal' | 'organization' | null,
+  topicList: false,
   capabilities: {
     can_manage_instance: true,
     can_manage_access_members: true,
@@ -263,6 +264,7 @@ beforeEach(() => {
   instanceAuth.remote = true;
   instanceAuth.provisional = false;
   instanceAuth.instanceKind = null;
+  instanceAuth.topicList = false;
   instanceAuth.capabilities.can_manage_instance = true;
   instanceAuth.capabilities.can_chat = true;
   instanceAuth.capabilities.can_use_show_pages = true;
@@ -2160,4 +2162,48 @@ it('resets LazyMobileDockDrawer after a transient load failure so reopening Apps
     resetSpy.mockRestore();
     consoleError.mockRestore();
   }
+});
+
+it('transitions from /setup to /projects without hook-order errors and marks Workbench active on /topics/:place when topic_list is on', async () => {
+  viewport.isDesktop = false;
+  instanceAuth.topicList = true;
+
+  const SetupStep = () => {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate('/projects')}>
+        finish-setup
+      </button>
+    );
+  };
+
+  const ProjectsStep = () => {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate('/topics/proj_harbor')}>
+        open-all-topics
+      </button>
+    );
+  };
+
+  render(
+    <ToastProvider>
+      <MemoryRouter initialEntries={['/setup']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/setup" element={<SetupStep />} />
+            <Route path="/projects" element={<ProjectsStep />} />
+            <Route path="/topics/:place" element={<div data-testid="topics-place">All topics</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </ToastProvider>,
+  );
+
+  await userEvent.click(screen.getByRole('button', { name: 'finish-setup' }));
+  expect(await screen.findByRole('button', { name: 'open-all-topics' })).toBeTruthy();
+
+  await userEvent.click(screen.getByRole('button', { name: 'open-all-topics' }));
+  expect(await screen.findByTestId('topics-place')).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'nav.workbench' }).className).toContain('text-mint-ink');
 });
