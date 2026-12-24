@@ -36,6 +36,71 @@ def _merge(manager, text, *, harness=True):
     return str(accepted.delivery_id)
 
 
+@pytest.mark.parametrize("backend", ["claude", "codex", "vibey", "opencode"])
+def test_archive_retires_a_joined_report_returned_to_the_queue_at_restart(managers, backend):
+    """A crash before Stop must neither replay a joined report nor block restore forever."""
+    from core.controller import Controller
+    from storage import workbench_sessions_service as sessions
+    from storage.models import agent_sessions, session_turns
+    from tests.test_session_delivery_fsm import _seed_session
+
+    first, restarted, engine, _, starts = managers
+    tid, _ = asyncio.run(_activate(first, text="long work"))
+    _merge(first, "a report")
+    with engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == tid).values(backend=backend))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_fsm").values(agent_backend=backend))
+        sessions.archive_session(conn, "ses_fsm")
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    restarted._active_identity = lambda *_args, **_kwargs: None
+
+    async def restart():
+        await restarted.recover_durable_delivery_state(service_restart=True)
+        _seed_session(engine, "ses_control")
+        with engine.begin() as conn:
+            store.enqueue_queued(conn, scope_id=None, session_id="ses_control", text="still wanted")
+        await controller._settle_archived_orphans()
+        with engine.begin() as conn:
+            assert [item["dispatch_text"] for item in store.list_queued(conn, "ses_control")] == ["still wanted"]
+            assert sessions.restore_session(conn, "ses_fsm")["status"] == "active"
+        await restarted._resume_post_terminal("ses_fsm")
+
+    asyncio.run(restart())
+    assert [text for _, text in starts] == ["long work"]
+
+
+def test_archived_queue_recovery_rolls_back_only_the_failing_chat(managers, monkeypatch, caplog):
+    from core.controller import Controller
+    from storage import session_reclaim, workbench_sessions_service as sessions
+    from tests.test_session_delivery_fsm import _seed_session
+
+    _, restarted, engine, _, _ = managers
+    _seed_session(engine, "ses_other")
+    with engine.begin() as conn:
+        for sid in ("ses_fsm", "ses_other"):
+            sessions.archive_session(conn, sid)
+            store.enqueue_queued(conn, scope_id=None, session_id=sid, text="returned report")
+    retire = session_reclaim.retire_session_delivery_owners
+    attempted = []
+
+    def fail_first(conn, sid):
+        attempted.append(sid)
+        retire(conn, sid)
+        if len(attempted) == 1:
+            raise RuntimeError("queue cleanup failed")
+
+    monkeypatch.setattr(session_reclaim, "retire_session_delivery_owners", fail_first)
+    controller = Controller.__new__(Controller)
+    controller.session_turns = restarted
+    asyncio.run(controller._settle_archived_orphans())
+    assert "queue cleanup failed" in caplog.text
+    failed, recovered = attempted
+    with engine.connect() as conn:
+        assert store.list_queued(conn, failed)
+        assert not store.list_queued(conn, recovered)
+
+
 def _run(engine, run_id, delivery_id, **values):
     now = store.utc_now_iso()
     with engine.begin() as conn:

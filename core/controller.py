@@ -1789,6 +1789,32 @@ class Controller:
             except Exception:
                 logger.exception("Could not settle archived Turn %s; retry on next startup", turn_id)
 
+        def retire_leftovers():
+            # A Turn settled during recovery can return a joined report to the
+            # queue. Only active Sessions will drain their queues on startup.
+            from storage.agent_session_rows import reserve_write_lock
+            from storage.models import message_deliveries as queue
+            from storage.session_reclaim import retire_session_delivery_owners
+
+            engine = manager._sqlite_engine()
+            archived = select(agent_sessions.c.id).where(
+                agent_sessions.c.status == "archived",
+                select(queue.c.id).where(queue.c.session_id == agent_sessions.c.id, queue.c.state == "queued").exists(),
+            )
+            with engine.connect() as conn:
+                candidates = list(conn.scalars(archived))
+            for sid in candidates:
+                try:
+                    with engine.begin() as conn:
+                        reserve_write_lock(conn)
+                        # A restore or drain can invalidate the scan. Never retire new input.
+                        if conn.scalar(archived.where(agent_sessions.c.id == sid)) is not None:
+                            retire_session_delivery_owners(conn, sid)
+                except Exception:
+                    logger.exception("Could not retire archived queue for %s; retry on next startup", sid)
+
+        await asyncio.to_thread(retire_leftovers)
+
     async def _recover_runtime_owners(self) -> None:
         """Restore durable execution owners before any producer can admit work."""
 
