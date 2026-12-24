@@ -75,6 +75,7 @@ const native = vi.hoisted(() => ({
    *  takes the page refused, and what listens to its word about a press. */
   hold: vi.fn(() => false),
   holdLive: vi.fn(() => false),
+  startingCard: false,
   surfaces: vi.fn(async (_surfaces: { id: string }[], _holdMs: number) => 'ok'),
   reject: vi.fn(async (_take: string) => undefined),
   holdListeners: [] as ((event: { phase: string; take: string; surface?: string; step?: string }) => void)[],
@@ -162,7 +163,8 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   nativeVoiceCapturePrepare: native.prepare,
   nativeVoiceCaptureKeepAwake: native.keepAwake,
   hasNativeVoiceHold: native.hold,
-  hasNativeVoiceHoldLive: native.holdLive,
+  get VOICE_HOLD_STARTING_CARD() { return native.startingCard; },
+  hasNativeVoiceHoldLive: () => native.startingCard && native.holdLive(),
   nativeVoiceHoldSurfaces: native.surfaces,
   nativeVoiceHoldReject: native.reject,
   onNativeVoiceHold: (handler: (typeof native.holdListeners)[number]) => {
@@ -259,6 +261,7 @@ beforeEach(() => {
   native.prepare.mockReset().mockResolvedValue(true);
   native.hold.mockReset().mockReturnValue(false);
   native.holdLive.mockReset().mockReturnValue(false);
+  native.startingCard = false;
   native.surfaces.mockReset().mockResolvedValue('ok');
   native.reject.mockReset().mockResolvedValue(undefined);
   native.holdListeners = [];
@@ -2441,7 +2444,11 @@ describe('a hold the iOS App recognises', () => {
   // Contract (`voiceHold` 4+): vibration and `live` arrive when first real audio arrives.
   // The card appears at `recognised`, says "Starting the microphone…" only if `live` has not
   // arrived after 300 ms, and switches to listening at `live`.
+  // Runs with VOICE_HOLD_STARTING_CARD on so the gated code stays fully tested.
   describe('voiceHold 4+ starting state and pre-audio interruption', () => {
+    beforeEach(() => {
+      native.startingCard = true;
+    });
     const holdLogs = () => telemetry.emit.mock.calls
       .map(([event]) => event)
       .filter((event) => event.event === 'dictation_finalized' && event.entry === 'hold');
@@ -3345,6 +3352,293 @@ describe('a hold the iOS App recognises', () => {
       await act(async () => pipeline.takes[0].resolve('嗯'));
       await flush();
       expect(send).toHaveBeenCalledWith('嗯', { input: 'voice' });
+    });
+  });
+
+  // Off-switch (`VOICE_HOLD_STARTING_CARD = false`): shows rc16's card on every surface and
+  // version (including App 97.1 `voiceHold` 4), keeps `mic-interrupted` telemetry, keeps words
+  // on the card from ever being dropped, gives no second vibration, and preserves Ruling 7.
+  describe('hold card off-switch (VOICE_HOLD_STARTING_CARD = false) matches rc16', () => {
+    const holdLogs = () => telemetry.emit.mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.event === 'dictation_finalized' && event.entry === 'hold');
+
+    it('gives a voiceHold 4 followed hold rc16 card, no starting state, no 10s end, no second vibration, and never drops words on card', async () => {
+      // Simulate App 97.1 (`voiceHold` 4) with the off-switch at its shipped `false` default.
+      native.holdLive.mockReturnValue(true);
+      expect(native.startingCard).toBe(false);
+      const el = await mountFollowed();
+      native.impact.mockClear();
+      native.notify.mockClear();
+
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+      expect(hold.awaitingLive).toBe(false);
+      expect(native.impact).not.toHaveBeenCalled();
+
+      // Past 300 ms and past 10 s without `live`: stays in rc16 listening (no starting words, no 10 s timeout).
+      await elapse(400);
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+      await elapse(10_500);
+      expect(hold.phase).toBe('listening');
+      expect(hold.outcome).toBeNull();
+      expect(pipeline.takes[0].abort).not.toHaveBeenCalled();
+
+      // When App 97.1 vibrates and sends `live`, the page gives NO second vibration.
+      await say({ phase: 'live', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(native.impact).not.toHaveBeenCalled();
+      expect(native.notify).not.toHaveBeenCalled();
+
+      await speak('直接发');
+      up(el);
+      await act(async () => pipeline.takes[0].resolve('直接发'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('直接发', { input: 'voice' });
+
+      // Release under 500 ms WITH words on the card is sent, never dropped or turned into a tap.
+      send.mockClear();
+      onTap.mockClear();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n2', surface: surfaceId() });
+      await elapse(150);
+      await speak('好的');
+      up(el);
+      expect(onTap).not.toHaveBeenCalled();
+      expect(hold.phase).toBe('settling');
+      await act(async () => pipeline.takes[1].resolve('好的'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('好的', { input: 'voice' });
+    });
+
+    it('keeps locked hold, page-started holds, startLocked, and gone fallback matching rc16 on voiceHold 4', async () => {
+      native.holdLive.mockReturnValue(true);
+      const el = await mountFollowed();
+      native.impact.mockClear();
+      native.notify.mockClear();
+
+      // 1) Locked before `live` on voiceHold 4: rc16 success haptic on lock, no second buzz on `live`, no starting or 10 s timeout.
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n-lock', surface: surfaceId() });
+      const lockTarget = hold.geo!.t.lock;
+      const lockY = hold.geo!.rootBottom - lockTarget.b;
+      const lockX = hold.geo!.rootLeft + lockTarget.x;
+      move(el, lockY, lockX);
+      up(el, lockY, lockX);
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(false);
+      expect(hold.awaitingLive).toBe(false);
+      expect(native.notify).toHaveBeenCalledWith('success');
+      native.impact.mockClear();
+      native.notify.mockClear();
+      await elapse(10_500);
+      expect(hold.phase).toBe('locked');
+      await say({ phase: 'live', take: 'n-lock', surface: surfaceId() });
+      expect(native.impact).not.toHaveBeenCalled();
+      expect(native.notify).not.toHaveBeenCalled();
+      act(() => hold.cancelLocked());
+      act(() => hold.dismiss());
+
+      // 2) Page-started take on unfollowed surface: card and `medium` vibration on start(), no `onAudio`, no starting.
+      native.impact.mockClear();
+      pipeline.startMs = 400;
+      down(el, 100);
+      await elapse(200);
+      await flush();
+      // Still pressing while captureStart is in flight (rc16 behavior).
+      expect(hold.phase).toBe('pressing');
+      expect(pipeline.takes.at(-1)!.input.onAudio).toBeUndefined();
+      await elapse(400);
+      await flush();
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+      expect(native.impact).toHaveBeenCalledWith('medium');
+      up(el, 100);
+      act(() => hold.dismiss());
+
+      // 3) startLocked on voiceHold 4: success vibration at start, no `onAudio`.
+      pipeline.startMs = 0;
+      native.notify.mockClear();
+      await act(async () => { await hold.startLocked(); });
+      await elapse(0);
+      await flush();
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(false);
+      expect(hold.awaitingLive).toBe(false);
+      expect(pipeline.takes.at(-1)!.input.onAudio).toBeUndefined();
+      expect(native.notify).toHaveBeenCalledWith('success');
+      act(() => hold.cancelLocked());
+      act(() => hold.dismiss());
+
+      // 4) NATIVE_HOLD_GONE fallback: vibrates `medium` when replacement start() resolves (exact rc16).
+      native.impact.mockClear();
+      pipeline.startError = Object.assign(new Error('gone'), { name: NATIVE_HOLD_GONE });
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n-gone', surface: surfaceId() });
+      pipeline.startError = null;
+      await elapse(0);
+      await flush();
+      await elapse(0);
+      await flush();
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+      expect(pipeline.takes.at(-1)!.input.onAudio).toBeUndefined();
+      expect(native.impact).toHaveBeenCalledWith('medium');
+      up(el);
+    });
+
+    it('shows rc16 interrupted/dropped card on pre-audio App end while keeping mic-interrupted telemetry across voiceHold 4, voiceHold 3, and Desktop', async () => {
+      // 1) voiceHold 4 & voiceHold 3
+      for (const live4 of [true, false]) {
+        cleanup();
+        await elapse(20);
+        pipeline.takes = [];
+        telemetry.emit.mockClear();
+        native.holdLive.mockReturnValue(live4);
+        const el = await mountFollowed();
+        down(el);
+        await elapse(200);
+        await say({ phase: 'recognised', take: 'n-end', surface: surfaceId() });
+        await elapse(100);
+        pipeline.takes[0].captureClass.mockReturnValue('no_frames');
+        await act(async () => pipeline.takes[0].reject(nativeCaptureEndedError('interrupted')));
+        await flush();
+
+        expect(hold.phase, `live4=${live4}`).toBe('interrupted');
+        expect(hold.interruptReason, `live4=${live4}`).toBe('dropped');
+        expect(hold.outcome, `live4=${live4}`).toBeNull();
+        expect(holdLogs()).toEqual([
+          expect.objectContaining({ outcome: 'interrupted', interruptReason: 'mic-interrupted', dictationId: 'take-1' }),
+        ]);
+      }
+
+      // 2) Desktop native capture ended by App before audio -> rc16 dropped card + mic-interrupted telemetry.
+      cleanup();
+      await elapse(20);
+      pipeline.takes = [];
+      telemetry.emit.mockClear();
+      const win = window as unknown as Record<string, unknown>;
+      Object.assign(win, { __AVIBE_DESKTOP_SHELL__: true, __AVIBE_DESKTOP_VOICE__: 1 });
+      try {
+        native.capture.mockReturnValue(true);
+        native.hold.mockReturnValue(false);
+        const el = await mount({ gesture: MOUSE_HOLD_GESTURE });
+        down(el, 500, 'mouse');
+        await elapse(350);
+        await flush();
+        await elapse(0);
+        await flush();
+        pipeline.takes[0].captureClass.mockReturnValue('no_frames');
+        await act(async () => pipeline.takes[0].reject(nativeCaptureEndedError('route')));
+        await flush();
+
+        expect(hold.phase).toBe('interrupted');
+        expect(hold.interruptReason).toBe('dropped');
+        expect(hold.outcome).toBeNull();
+        expect(holdLogs()).toEqual([
+          expect.objectContaining({ outcome: 'interrupted', interruptReason: 'mic-interrupted', dictationId: 'take-1' }),
+        ]);
+      } finally {
+        delete win.__AVIBE_DESKTOP_SHELL__;
+        delete win.__AVIBE_DESKTOP_VOICE__;
+      }
+    });
+
+    it('keeps Ruling 7 active with the off-switch: failed prior recordings are detached on non-cancel endings and deleted on own Cancel or App Lock', async () => {
+      const setupFailedPrior = async (live4: boolean, startMs = 0) => {
+        cleanup();
+        await elapse(20);
+        pipeline.takes = [];
+        pipeline.startMs = 0;
+        native.holdLive.mockReturnValue(live4);
+        const el = await mountFollowed({ onSystemInterrupt: 'interrupt' });
+        down(el);
+        await elapse(200);
+        await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+        const l = hold.geo!.t.lock;
+        move(el, hold.geo!.rootBottom - l.b, hold.geo!.rootLeft + l.x);
+        up(el, hold.geo!.rootBottom - l.b, hold.geo!.rootLeft + l.x);
+        await elapse(4_000);
+        act(() => hold.cancelLocked());
+        await elapse(300);
+        pipeline.startMs = startMs;
+        act(() => hold.undoCancel());
+        await elapse(50);
+        await flush();
+        await act(async () => pipeline.takes[0].reject(new VoiceTranscriptionError('connection')));
+        await flush();
+        pipeline.takes[1].canRetry.mockReturnValue(false);
+        pipeline.takes[1].captureClass.mockReturnValue('no_frames');
+        return pipeline.takes[1];
+      };
+
+      for (const live4 of [true, false]) {
+        const tag = live4 ? 'v4' : 'v3';
+        // Send before start answered -> detached, not aborted.
+        await setupFailedPrior(live4, 2_000);
+        act(() => hold.sendLocked());
+        await flush();
+        expect(pipeline.takes[0].detach, `${tag} before-start`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} before-start`).not.toHaveBeenCalled();
+
+        // Mic busy -> detached, not aborted.
+        let resumed = await setupFailedPrior(live4, 2_000);
+        await act(async () => resumed.reject(Object.assign(new Error('busy'), { name: 'NotReadableError' })));
+        await flush();
+        expect(pipeline.takes[0].detach, `${tag} mic-busy`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} mic-busy`).not.toHaveBeenCalled();
+
+        // Started resumed take ended by App before audio -> rc16 dropped card, mic-interrupted telemetry, AND failed prior detached.
+        telemetry.emit.mockClear();
+        resumed = await setupFailedPrior(live4, 0);
+        await act(async () => resumed.reject(nativeCaptureEndedError('interrupted')));
+        await flush();
+        expect(hold.phase, `${tag} app-end`).toBe('interrupted');
+        expect(hold.interruptReason, `${tag} app-end`).toBe('dropped');
+        expect(pipeline.takes[0].detach, `${tag} app-end`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} app-end`).not.toHaveBeenCalled();
+        expect(holdLogs()).toContainEqual(
+          expect.objectContaining({ outcome: 'interrupted', interruptReason: 'mic-interrupted' }),
+        );
+
+        // Silent Send -> detached, not aborted.
+        resumed = await setupFailedPrior(live4, 0);
+        resumed.captureClass.mockReturnValue('silence');
+        act(() => hold.sendLocked());
+        await act(async () => resumed.reject(new VoiceTranscriptionError('empty')));
+        await flush();
+        expect(pipeline.takes[0].detach, `${tag} silent`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].abort, `${tag} silent`).not.toHaveBeenCalled();
+
+        // Own Cancel (+5 s) still deletes (aborts) the failed prior.
+        await setupFailedPrior(live4, 0);
+        act(() => hold.cancelLocked());
+        await elapse(5_100);
+        expect(pipeline.takes[0].abort, `${tag} own-cancel`).toHaveBeenCalledTimes(1);
+        expect(pipeline.takes[0].detach, `${tag} own-cancel`).not.toHaveBeenCalled();
+      }
+
+      // App Lock still deletes (aborts) the failed prior.
+      await setupFailedPrior(true, 0);
+      act(() => {
+        Object.assign(window, { __AVIBE_VOICE_LOCK__: { revision: 30, locked: true } });
+        window.dispatchEvent(new Event('avibe:voice-lock'));
+      });
+      await flush();
+      expect(pipeline.takes[0].abort).toHaveBeenCalledTimes(1);
+      expect(pipeline.takes[0].detach).not.toHaveBeenCalled();
+      act(() => {
+        Object.assign(window, { __AVIBE_VOICE_LOCK__: { revision: 31, locked: false } });
+        window.dispatchEvent(new Event('avibe:voice-lock'));
+      });
+      pipeline.startMs = 0;
     });
   });
 });

@@ -40,6 +40,7 @@ type FakeTake = {
 
 const state = vi.hoisted(() => ({
   takes: [] as FakeTake[],
+  startingCard: true,
   impact: vi.fn(async () => true),
   notify: vi.fn(async () => true),
   sendSessionMessage: vi.fn(async () => ({ id: 'msg_1' })),
@@ -96,9 +97,10 @@ vi.mock('../../../context/ApiContext', () => ({
 
 vi.mock('@/lib/native', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/native')>()),
+  get VOICE_HOLD_STARTING_CARD() { return state.startingCard; },
   hasNativeVoiceCapture: () => true,
   hasNativeVoiceHold: () => true,
-  hasNativeVoiceHoldLive: () => true,
+  hasNativeVoiceHoldLive: () => state.startingCard,
   nativeVoicePermission: async () => 'granted',
   nativeVoiceCapturePrepare: async () => true,
   nativeVoiceCaptureKeepAwake: async () => true,
@@ -152,6 +154,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.useFakeTimers();
   state.takes = [];
+  state.startingCard = true;
   state.impact.mockClear();
   state.notify.mockClear();
   state.sendSessionMessage.mockClear();
@@ -235,5 +238,55 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
       text: 'Hey PM',
       metadata: { input: 'voice' },
     });
+  });
+
+  it('matches rc16 when VOICE_HOLD_STARTING_CARD is off: vibrates at start(), never shows Starting the microphone, no 10s end', async () => {
+    state.startingCard = false;
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <InstanceAuthorizationContext.Provider value={{
+            loaded: true,
+            capabilities: { can_chat: true, can_admin: true, can_manage_bots: true, can_view: true },
+          } as never}>
+            <BotsContext.Provider value={{
+              enabled: true,
+              bots: [pm],
+              botForHandle: (handle) => (handle === 'pm' ? pm : undefined),
+              displayName: (bot) => bot.display_name,
+              holdOrder: () => () => {},
+            } as never}>
+              <BotHoldProvider>
+                <StripAvatar />
+              </BotHoldProvider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    await act(async () => undefined);
+
+    const button = screen.getByRole('button', { name: 'PM' });
+    fireEvent.pointerDown(button, { button: 0, pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 120 });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(state.takes).toHaveLength(1);
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(state.impact).toHaveBeenCalledTimes(1);
+    expect(state.impact).toHaveBeenCalledWith('medium');
+
+    // Past 300 ms and past 10 s: never shows "Starting the microphone…", never times out.
+    await act(async () => {
+      vi.advanceTimersByTime(11_000);
+    });
+    expect(screen.queryByText('Starting the microphone…')).toBeNull();
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(document.querySelector('[data-voice-meter="live"]')).toBeTruthy();
+    expect(screen.getByText(en.voice.hintHome)).toBeTruthy();
+    expect(state.takes[0].abort).not.toHaveBeenCalled();
   });
 });

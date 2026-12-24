@@ -21,6 +21,7 @@ import {
   nativeVoiceCapturePrepare,
   nativeVoiceHoldReject,
   nativeVoicePermission,
+  VOICE_HOLD_STARTING_CARD,
   type NativeImpactStyle,
 } from '../../lib/native';
 import { nativeCaptureEndReason } from '../../lib/nativeVoiceCapture';
@@ -395,9 +396,10 @@ const failureReason = (take: Take, error: unknown): HoldInterruptReason | 'mic-i
   if (take.ending === 'system') return 'system';
   if (nativeCaptureEndReason(error) !== null) {
     const delivered = take.dictation.captureClass();
-    return take.awaitingLive || (!take.dictation.voiced() && (delivered === 'no_frames' || delivered === 'no_microphone'))
-      ? 'mic-interrupted'
-      : 'system';
+    if (take.awaitingLive || (!take.dictation.voiced() && (delivered === 'no_frames' || delivered === 'no_microphone'))) {
+      return 'mic-interrupted';
+    }
+    return VOICE_HOLD_STARTING_CARD ? 'system' : 'dropped';
   }
   const failed = error instanceof VoiceTranscriptionError && (error.code === 'failed' || error.code === 'too_large' || error.code === 'empty');
   return failed ? 'failed' : 'dropped';
@@ -863,8 +865,12 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }), [updateStash, updateText]);
 
   /** The take ended without a send: keep what was heard until the user decides. */
-  const interrupt = useCallback((reason: HoldInterruptReason, heard: string) => {
-    const telemetryReason = reason === 'cap' ? 'system' : reason;
+  const interrupt = useCallback((
+    reason: HoldInterruptReason,
+    heard: string,
+    telemetryOverride?: VoiceTelemetryEvent['interruptReason'],
+  ) => {
+    const telemetryReason = telemetryOverride ?? (reason === 'cap' ? 'system' : reason);
     reportHold('interrupted', take.current, { interruptReason: telemetryReason });
     stopClock();
     clearLiveTimers();
@@ -1048,10 +1054,25 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       const reason = failureReason(current, error);
       if (reason === 'mic-interrupted') {
         if (trimmed) {
-          interrupt('system', trimmed);
+          if (VOICE_HOLD_STARTING_CARD) interrupt('system', trimmed);
+          else interrupt('dropped', trimmed, 'mic-interrupted');
           return;
         }
-        end('no-sound', { outcome: 'interrupted', interruptReason: 'mic-interrupted' });
+        if (VOICE_HOLD_STARTING_CARD) {
+          end('no-sound', { outcome: 'interrupted', interruptReason: 'mic-interrupted' });
+        } else {
+          // Ruling 7 stays on even with the new look off: detach any failed prior take so it goes
+          // to pending voice items rather than being stranded on an empty interrupted card.
+          if (current.priorTakes?.length) {
+            const remaining: Take[] = [];
+            for (const prior of current.priorTakes) {
+              if (prior.priorFailed) prior.dictation.detach();
+              else remaining.push(prior);
+            }
+            current.priorTakes = remaining.length ? remaining : undefined;
+          }
+          interrupt('dropped', '', 'mic-interrupted');
+        }
         return;
       }
       interrupt(reason, trimmed);
