@@ -16,6 +16,7 @@ from core.message_context import (
 )
 from modules.agents.native_sessions.types import NativeResumeSession
 from modules.agents.base import AgentRequest
+from modules.agents.service import STALE_STOP_REASONS
 from modules.im import MessageContext, InlineKeyboard, InlineButton
 
 from .base import BaseHandler, _ROOM_STOP_STATE, agent_room_command
@@ -1148,6 +1149,8 @@ class CommandHandlers(BaseHandler):
                     except Exception:
                         logger.warning("Turn lookup failed during IM Stop")
                         owned = True
+        if self._room_stop_closed():
+            return False
         if owned or lookup_failed:
             result = None
             cancel_error = lookup_failed
@@ -1179,7 +1182,7 @@ class CommandHandlers(BaseHandler):
                 code = result.get("code") if isinstance(result, dict) else None
                 reason = result.get("reason") if isinstance(result, dict) else None
                 if code == "not_in_flight":
-                    return bool(await self.handle_stop(context, args))
+                    return False if self._room_stop_closed() else bool(await self.handle_stop(context, args))
                 if (
                     reason == "quota_wait_not_canceled"
                     or (isinstance(result, dict) and result.get("interrupt_accepted"))
@@ -1200,6 +1203,8 @@ class CommandHandlers(BaseHandler):
             # an accepted interrupt or an unretired quota wait. Suppress
             # handle_stop's own notices so we never report noActiveSession or
             # send two answers.
+            if self._room_stop_closed():
+                return False
             had_payload = context.platform_specific is not None
             had_suppress = had_payload and "suppress_stop_no_active_notice" in context.platform_specific
             prev_suppress = context.platform_specific.get("suppress_stop_no_active_notice") if had_suppress else None
@@ -1287,7 +1292,7 @@ class CommandHandlers(BaseHandler):
                 else None
             )
             agent_name = session_agent_backend or self.controller.resolve_agent_for_context(context)
-            req_context = replace(context, platform_specific={**payload, "suppress_stop_no_active_notice": True}) if in_room_stop else context
+            req_context = replace(context, platform_specific={**payload, "suppress_stop_no_active_notice": True}) if in_room_stop and not suppress_notice else context
             request = AgentRequest(
                 context=req_context,
                 message="stop",
@@ -1304,7 +1309,7 @@ class CommandHandlers(BaseHandler):
                     context.platform_specific = {}
                 context.platform_specific["stop_failure_reason"] = request.stop_failure_reason
             if not handled and not suppress_notice:
-                if in_room_stop and request.stop_failure_reason and request.stop_failure_reason != "not_active":
+                if in_room_stop and request.stop_failure_reason and request.stop_failure_reason not in STALE_STOP_REASONS:
                     await self._say_stop_failed(context, agent_name)
                 else:
                     await self._say_stop(self._get_channel_context(context), f"ℹ️ {self._t('command.stop.noActiveSession')}")

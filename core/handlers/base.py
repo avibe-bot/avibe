@@ -84,21 +84,31 @@ class BaseHandler:
             state.backend = backend
 
     async def _say_stop(self, context: MessageContext, text: str) -> None:
-        if (state := _ROOM_STOP_STATE.get()) is not None:
+        state = _ROOM_STOP_STATE.get()
+        if state is not None:
             if state.closed:
                 return
             state.closed = True
-        await self._get_im_client(context).send_message(context, text)
+        try:
+            await self._get_im_client(context).send_message(context, text)
+        except Exception:
+            if state is not None:
+                state.closed = False
+            raise
 
     async def _say_stop_failed(self, context: MessageContext, backend: object = None) -> None:
         await self._say_stop(context, self._t("error.stopFailed" if stop_failed_suggests_new(backend) else "error.stopFailedShort"))
+
+    def _room_stop_closed(self) -> bool:
+        state = _ROOM_STOP_STATE.get()
+        return bool(state and state.closed)
 
     async def _run_bounded_room_stop(self, context: MessageContext, coro, *, timeout_result: bool = False) -> bool:
         target = (context.platform_specific or {}).get("agent_session_target")
         state = _RoomStopState(backend=str(target["agent_backend"]) if isinstance(target, dict) and target.get("agent_backend") else None)
         ctx = contextvars.copy_context()
         ctx.run(_ROOM_STOP_STATE.set, state)
-        task = asyncio.create_task(coro, context=ctx)
+        task = ctx.run(asyncio.create_task, coro)
         _DETACHED_STOP_TASKS.add(task)
         task.add_done_callback(_finish_detached_stop_task)
         try:

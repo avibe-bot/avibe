@@ -759,6 +759,8 @@ class TelegramBot(BaseIMClient):
                     show_alert=bool(denial_text),
                 )
                 return
+            if callback_data.startswith("quick_reply:"):
+                await self._wait_scoped_stops(self._interaction_scope_key(context))
             await self.on_callback_query_callback(context, callback_data)
         await self.answer_callback(callback_id)
 

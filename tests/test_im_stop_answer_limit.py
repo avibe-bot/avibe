@@ -577,10 +577,11 @@ async def test_telegram_stop_then_new_on_real_claude_agent_answers_new_with_no_s
 
 @pytest.mark.asyncio
 async def test_slow_lookup_counts_into_single_room_stop_limit():
-    handler, send = _make_command_handler(cancel_fn=AsyncMock(return_value={"ok": True}), timeout=0.05)
+    cancel = AsyncMock(return_value={"ok": True})
+    handler, send = _make_command_handler(cancel_fn=cancel, timeout=0.05)
 
     async def slow_lookup(*_a, **_k):
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.15)
         return True
 
     gate = handler.controller.session_turns
@@ -591,8 +592,10 @@ async def test_slow_lookup_counts_into_single_room_stop_limit():
     assert ok is False
     assert send.await_count == 1
     assert send.await_args.args[1] == _STOP_FAILED_SHORT
-    await asyncio.sleep(0.35)
+    await asyncio.sleep(0.2)
     assert send.await_count == 1
+    # A preliminary lookup that timed out must never start a fresh cancel against a later Turn.
+    cancel.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -647,3 +650,116 @@ async def test_late_claude_failure_on_direct_path_emits_no_second_line():
     await asyncio.sleep(0.08)
     assert send.await_count == 1
     assert stub_controller.emit_agent_message.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_stored_turn_keeps_original_context_object_for_adapter():
+    turn_ctx = MessageContext("U", "C", platform="telegram", platform_specific={"turn_token": "T"})
+    seen: list[MessageContext] = []
+
+    async def agent_stop(_agent, req):
+        seen.append(req.context)
+        req.context.platform_specific["_close_after_runtime_pending"] = True
+        return True
+
+    box: dict[str, CommandHandlers] = {}
+
+    async def cancel(_sid, **_kwargs):
+        turn_ctx.platform_specific["suppress_stop_no_active_notice"] = True
+        return {"ok": await box["h"].handle_stop(turn_ctx), "status": "cancel_requested", "interrupt_accepted": True}
+
+    handler, send = _make_command_handler(cancel_fn=cancel, owned_turn=True, agent_stop=agent_stop, backend="codex", timeout=1.0)
+    box["h"] = handler
+
+    assert await handler.handle_im_stop(_slash_ctx()) is True
+    assert seen == [turn_ctx]
+    assert seen[0] is turn_ctx
+    assert turn_ctx.platform_specific.get("_close_after_runtime_pending") is True
+    assert send.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("not_active", f"ℹ️ {_T('command.stop.noActiveSession')}"),
+        ("runtime_unavailable", f"ℹ️ {_T('command.stop.noActiveSession')}"),
+        ("interrupt_failed", _STOP_FAILED),
+    ],
+)
+async def test_direct_stop_maps_stale_reasons_to_no_active_and_real_failure_to_stop_failed(reason, expected):
+    async def agent_stop(_agent, req):
+        req.stop_failure_reason = reason
+        return False
+
+    handler, send = _make_command_handler(cancel_fn=AsyncMock(), owned_turn=False, agent_stop=agent_stop, backend="claude", timeout=1.0)
+    handler.controller.session_turns = None
+    handler._room_stop_timeout = lambda: 1.0
+
+    assert await handler.handle_im_stop(_slash_ctx()) is False
+    assert [c.args[1] for c in send.await_args_list] == [expected]
+
+
+@pytest.mark.asyncio
+async def test_say_stop_reopens_mouth_when_first_send_raises():
+    attempts: list[str] = []
+
+    async def flaky_send(_ctx, text):
+        attempts.append(text)
+        if len(attempts) == 1:
+            raise RuntimeError("transient send error")
+
+    handler, _ = _make_command_handler(
+        cancel_fn=AsyncMock(),
+        owned_turn=False,
+        agent_stop=AsyncMock(return_value=False),
+        backend="claude",
+        timeout=1.0,
+    )
+    handler.controller.session_turns = None
+    handler._room_stop_timeout = lambda: 1.0
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=AsyncMock(side_effect=flaky_send))
+
+    assert await handler.handle_im_stop(_slash_ctx()) is False
+    assert attempts == [f"ℹ️ {_T('command.stop.noActiveSession')}", _STOP_FAILED_SHORT]
+
+
+@pytest.mark.asyncio
+async def test_telegram_quick_reply_waits_for_active_stop(monkeypatch):
+    monkeypatch.setattr("modules.im.telegram.chat_discovery.remember_chat", lambda *a, **k: None)
+    monkeypatch.setattr("modules.im.telegram.chat_discovery.remember_thread", lambda *a, **k: None)
+    bot = _telegram_bot_for_test()
+    bot.answer_callback = AsyncMock()
+    stop_started = asyncio.Event()
+    stop_release = asyncio.Event()
+    events: list[str] = []
+
+    async def on_stop(_ctx, _args):
+        stop_started.set()
+        await stop_release.wait()
+        events.append("stop_done")
+
+    async def on_callback(_ctx, data):
+        events.append(f"cb:{data}")
+
+    bot.register_callbacks(on_message=AsyncMock(), on_command={"stop": on_stop}, on_callback_query=on_callback)
+    bot._spawn_update_task(_tg_msg_update(30, "/stop"))
+    await asyncio.wait_for(stop_started.wait(), timeout=2.0)
+
+    bot._spawn_update_task(
+        {
+            "update_id": 31,
+            "callback_query": {
+                "id": "cb1",
+                "from": {"id": 42, "first_name": "Pat"},
+                "data": "quick_reply:0",
+                "message": {"message_id": 29, "chat": {"id": 555, "type": "private"}},
+            },
+        }
+    )
+    await asyncio.sleep(0.03)
+    assert events == []
+
+    stop_release.set()
+    await asyncio.wait_for(bot._drain_background_tasks(), timeout=2.0)
+    assert events == ["stop_done", "cb:quick_reply:0"]

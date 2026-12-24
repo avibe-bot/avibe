@@ -37,6 +37,7 @@ from core.native_dispatch_phase import (
     set_dispatch_phase,
 )
 from modules.agents.base import AgentRequest
+from modules.agents.service import STALE_STOP_REASONS
 from modules.agents.catalog import AGENT_BACKENDS, NATIVE_CLI_BACKENDS, display_name_for_backend, is_agent_backend
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
@@ -2016,6 +2017,8 @@ class MessageHandler(BaseHandler):
                     )
                     session_id = str((existing or {}).get("id") or "").strip()
                     self._note_stop_backend(existing.get("agent_backend") if isinstance(existing, dict) else None)
+            if self._room_stop_closed():
+                return True
             if session_id and callable(cancel):
                 result = await cancel(session_id, person_stop=True, wait_for_interrupt=True)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
@@ -2083,6 +2086,8 @@ class MessageHandler(BaseHandler):
                 composite_session_id=composite_key,
                 session_key=session_key,
             )
+            if self._room_stop_closed():
+                return True
             try:
                 handled = await self.controller.agent_service.handle_stop(agent_name, request)
             except KeyError:
@@ -2092,7 +2097,7 @@ class MessageHandler(BaseHandler):
                     await self._handle_missing_agent(context, agent_name)
                 return False
             if not handled:
-                if request.stop_failure_reason and request.stop_failure_reason != "not_active":
+                if request.stop_failure_reason and request.stop_failure_reason not in STALE_STOP_REASONS:
                     await self._say_stop_failed(context, agent_name)
                 else:
                     await self._say_stop(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
