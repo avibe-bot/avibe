@@ -201,13 +201,15 @@ const MonthUse: React.FC<{ sourceId: string; readMonth: () => Promise<UsageRepor
   const cost = useMonthCost(sourceId, readMonth);
   if (cost === null) return null;
   const unpriced = cost.usd === 0 && cost.excluded;
+  // Use without a price is named below the label; any other gap is said by the amount itself.
+  const value = cost.lowerBound && !cost.excluded ? 'settings.models.balance.monthAtLeast' : 'settings.models.balance.monthValue';
   const row = <>
     <span className="flex min-w-0 flex-1 flex-col">
       <span className="text-sm text-foreground">{t('settings.models.balance.monthUsed')}</span>
       {cost.excluded && !unpriced && <span className="text-xs text-muted">{t('settings.models.balance.partlyUnpriced')}</span>}
     </span>
     <span className="shrink-0 text-sm tabular-nums text-muted">
-      {unpriced ? t('settings.models.quota.value.noPrice') : t('settings.models.balance.monthValue', { amount: money(cost.usd, 'USD') })}
+      {unpriced ? t('settings.models.quota.value.noPrice') : t(value, { amount: money(cost.usd, 'USD') })}
     </span>
   </>;
   const shape = 'flex min-h-12 w-full items-center gap-3 px-3.5 py-2.5 text-left';

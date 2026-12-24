@@ -266,6 +266,7 @@ describe('a balance on its own page', () => {
 
   it.each([
     [{ api_cost_usd: 42.75, api_cost_lower_bound: true, excluded_tokens: 9 }, '近 30 天用了部分用量暂无价格约 $42.75（按标价估）'],
+    [{ api_cost_usd: 42.75, api_cost_lower_bound: true, excluded_tokens: 0 }, '近 30 天用了至少 $42.75（按标价估）'],
     [{ api_cost_usd: 0, api_cost_lower_bound: true, excluded_tokens: 9 }, '近 30 天用了暂无价格'],
   ])('use without a price: %j', async (use, text) => {
     showDirect(direct(), [{ source_id: 'src_a', ...use }]);

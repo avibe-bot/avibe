@@ -2425,6 +2425,7 @@
         "dailyFallWeek": "近 7 天平均每天掉 {{amount}}。",
         "monthUsed": "近 30 天用了",
         "monthValue": "约 {{amount}}（按标价估）",
+        "monthAtLeast": "至少 {{amount}}（按标价估）",
         "partlyUnpriced": "部分用量暂无价格",
         "state": {
           "amount": "余额 {{amount}}。",

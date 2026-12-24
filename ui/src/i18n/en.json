@@ -2425,6 +2425,7 @@
         "dailyFallWeek": "It fell {{amount}} a day on average over the last 7 days.",
         "monthUsed": "Used in 30 days",
         "monthValue": "about {{amount}} (at list price)",
+        "monthAtLeast": "at least {{amount}} (at list price)",
         "partlyUnpriced": "Some usage has no price yet",
         "state": {
           "amount": "{{amount}} left.",
