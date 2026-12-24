@@ -49,6 +49,7 @@ from storage.background import (
     snapshot_task_failure_owner,
 )
 from storage.pagination import PageRequest, PageResult, page_sequence
+from storage.task_recovery import CronFire, run_id as cron_run_id
 from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
@@ -480,6 +481,9 @@ class TaskExecutionStore:
         source_kind: str = "cli",
         task: Optional[ScheduledTask] = None,
         cron_due_at: Optional[str] = None,
+        cron_fire: CronFire | None = None,
+        paced: bool = False,
+        command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -518,6 +522,8 @@ class TaskExecutionStore:
             # Record the hold in the enqueue transaction, including one-shot
             # consumption. The old controller may never scan this Run again.
             if scheduled_restart_pending():
+                if paced:
+                    return None
                 metadata["held_for_restart"] = True
         snapshot = command_snapshot(task)
         if snapshot is not None:
@@ -539,6 +545,9 @@ class TaskExecutionStore:
             metadata=metadata,
             drop_definition_resource_context=True,
             cron_due_at=cron_due_at,
+            cron_fire=cron_fire,
+            paced=paced,
+            command_miss=command_miss,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,
@@ -570,6 +579,9 @@ class TaskExecutionStore:
         metadata: Optional[dict[str, Any]] = None,
         drop_definition_resource_context: bool = False,
         cron_due_at: Optional[str] = None,
+        cron_fire: CronFire | None = None,
+        paced: bool = False,
+        command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -579,7 +591,10 @@ class TaskExecutionStore:
         schedule_missed: bool = False,
     ) -> Optional[TaskExecutionRequest]:
         run_metadata = dict(metadata or {})
-        request_id = uuid4().hex[:12]
+        if (cron_due_at and suppress_scheduler_successor and source_kind == 'scheduler' and run_type == 'scheduled'):
+            request_id = cron_run_id(definition_id, cron_due_at)
+        else:
+            request_id = uuid4().hex[:12]
         if drop_definition_resource_context:
             from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
@@ -615,6 +630,9 @@ class TaskExecutionStore:
         snapshot = self._sqlite.enqueue_definition_run(
             self.queued_run_payload(request),
             cron_due_at=cron_due_at,
+            cron_fire=cron_fire,
+            paced=paced,
+            command_miss=command_miss,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,

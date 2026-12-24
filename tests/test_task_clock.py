@@ -86,15 +86,25 @@ async def test_service_seeds_once_then_stamps_real_callback_without_history_look
         await service.prepare_cron_clocks()
         seeded = _clock(backend, task.id)
         assert seeded.through_utc == BASE
-        service._remember_cron_due(SimpleNamespace(job_id=task.id, scheduled_run_times=[datetime.fromisoformat(at(4))]))
+        from core import scheduled_tasks
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromisoformat(at(0)).astimezone(tz)
+
+        monkeypatch.setattr(scheduled_tasks, 'datetime', Clock)
+        service._remember_cron_due(SimpleNamespace(job_id=task.id, scheduled_run_times=[datetime.fromisoformat(at(0))]))
         await service._run_task(task.id, expected_job_id=task.id)
         monkeypatch.setattr(clock, "utc_now_iso", lambda: at(6))
         await service.prepare_cron_clocks()
     finally:
         event.remove(backend.engine, "before_cursor_execute", capture)
-    assert _clock(backend, task.id).through_utc == at(4)
+    assert _clock(backend, task.id).through_utc == at(0)
     row, = backend.list_runs()
-    assert row["metadata"]["cron_fire"] == dict(generation=seeded.generation, live_due=at(4), through_utc=at(4))
+    assert row['metadata']['cron_fire'] == dict(generation=seeded.generation, live_due=at(0), through_utc=at(0),
+                                                after=BASE, cron='* * * * *', timezone='UTC', due=at(0),
+                                                admitted=row['created_at'])
     assert sum(sql.startswith("INSERT OR REPLACE INTO task_clock") for sql, _ in statements) == 1
     assert not any("ORDER BY agent_runs" in sql for sql, _ in statements)
     with backend.engine.connect() as conn:
@@ -182,7 +192,7 @@ def test_edit_after_callback_does_not_spend_new_generation(armed, monkeypatch):
     assert edited.generation != before.generation
     assert _fire(armed, 0)
     assert _clock(armed) == edited
-    assert "cron_fire" not in armed.get_run("job-0")["metadata"]
+    assert 'after' not in armed.get_run('job-0')['metadata']['cron_fire']
 
 
 def _fault(store, operation="UPDATE", action="ABORT"):
@@ -204,7 +214,8 @@ def test_same_generation_skip_extends_only_the_blocker(armed, fault):
     row = _clock(armed)
     assert row.through_utc == at(0 if fault else 2)
     metadata = armed.get_run("job-0")["metadata"]
-    assert metadata["cron_fire"] == dict(generation=row.generation, live_due=at(0), through_utc=at(2))
+    assert metadata['cron_fire'] == dict(generation=row.generation, live_due=at(0), through_utc=at(2),
+                                         after=BASE, admitted=at(0), due=at(0), cron='* * * * *', timezone='UTC')
     assert metadata["quota_skipped_ticks"]["count"] == 1
 
 
@@ -233,11 +244,12 @@ def test_refused_insert_does_not_advance_coverage(armed):
     assert _clock(armed).through_utc == BASE and not armed.get_run("job-2")
 
 
-def test_failed_clock_write_keeps_the_actual_due_without_claiming_generation(armed):
+def test_failed_clock_write_keeps_the_observed_debt_on_the_live_run(armed):
     _fault(armed)
     assert _fire(armed, 2)
     assert _clock(armed).through_utc == BASE
-    assert armed.get_run("job-2")["metadata"]["cron_fire"] == dict(live_due=at(2), through_utc=at(2))
+    facts = armed.get_run('job-2')['metadata']['cron_fire']
+    assert facts['through_utc'] == facts['live_due'] == at(2) and facts['after'] == BASE
 
 
 @pytest.mark.parametrize("operation", ["UPDATE", "DELETE"])
