@@ -1,25 +1,23 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
-import type { VibeAgentBrief, WorkbenchEventHandlers } from '../../../context/ApiContext';
+import type { VibeAgentBrief } from '../../../context/ApiContext';
 import type { Bot } from '../../../lib/bots';
 import { BotProfileDialog } from './BotProfileDialog';
 
 const mocks = vi.hoisted(() => ({
   api: {
     listVibeAgents: vi.fn(),
-    connectWorkbenchEvents: vi.fn(),
     createBot: vi.fn(),
     setBot: vi.fn(),
     updateBot: vi.fn(),
     uploadBotAvatar: vi.fn(),
     suggestBotHandle: vi.fn(),
   },
-  handlers: null as WorkbenchEventHandlers | null,
 }));
 
 vi.mock('../../../context/ApiContext', async () => {
@@ -46,28 +44,28 @@ const mainBot: Bot = {
   hide_details: false,
 };
 
-const botsState: BotsState = {
+const makeBotsState = (bots: Bot[]): BotsState => ({
   enabled: true,
   canManage: true,
-  bots: [mainBot],
+  bots,
   loaded: true,
   listed: true,
   limit: null,
   atLimit: false,
   mainBotUnavailable: null,
-  mainBot,
+  mainBot: bots[0] ?? null,
   statusBySession: {},
   profileRequest: null,
   openProfile: vi.fn(),
   closeProfile: vi.fn(),
   refresh: vi.fn(),
   afterWrite: vi.fn(),
-  botForHandle: (h) => (h === 'main' ? mainBot : undefined),
-  botForAgent: (name) => (name === 'main' ? mainBot : undefined),
-  botForSession: (sid) => (sid === 'ses_main' ? mainBot : undefined),
+  botForHandle: (h) => bots.find((b) => b.handle === h),
+  botForAgent: (name) => bots.find((b) => b.agent_name === name),
+  botForSession: (sid) => bots.find((b) => b.session_id === sid),
   displayName: (b) => b.display_name || 'Vibey',
   holdOrder: () => () => {},
-};
+});
 
 const makeMainAgent = (model: string, reasoning_effort: string): VibeAgentBrief => ({
   id: 'agent-main',
@@ -87,19 +85,12 @@ const makeMainAgent = (model: string, reasoning_effort: string): VibeAgentBrief 
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.handlers = null;
-  mocks.api.connectWorkbenchEvents.mockImplementation((h: WorkbenchEventHandlers) => {
-    mocks.handlers = h;
-    return () => {
-      if (mocks.handlers === h) mocks.handlers = null;
-    };
-  });
 });
 
 afterEach(() => cleanup());
 
 describe('BotProfileDialog main partner model refresh', () => {
-  it('updates the main partner model line on bots.changed while the create new-partner tab is open', async () => {
+  it('updates the main partner model line when BotsProvider refreshes bots (on bots.changed / onConnected) while create new-partner tab is open', async () => {
     let current = makeMainAgent('claude-opus-5-5', 'medium');
     mocks.api.listVibeAgents.mockImplementation(async () => ({
       ok: true,
@@ -107,8 +98,8 @@ describe('BotProfileDialog main partner model refresh', () => {
       default_agent_name: 'vibey',
     }));
 
-    render(
-      <BotsContext.Provider value={botsState}>
+    const { rerender } = render(
+      <BotsContext.Provider value={makeBotsState([mainBot])}>
         <MemoryRouter>
           <BotProfileDialog request={{ kind: 'create', tab: 'new' }} onClose={vi.fn()} />
         </MemoryRouter>
@@ -119,23 +110,22 @@ describe('BotProfileDialog main partner model refresh', () => {
       expect(screen.getByText(/claude-opus-5-5 · medium/)).toBeTruthy(),
     );
 
+    // BotsProvider publishes a fresh `bots` array after bots.changed / onConnected.
     current = makeMainAgent('gpt-6-astra', 'high');
-    act(() => mocks.handlers?.onBotsChanged?.({ handle: 'main' }));
+    rerender(
+      <BotsContext.Provider value={makeBotsState([{ ...mainBot }])}>
+        <MemoryRouter>
+          <BotProfileDialog request={{ kind: 'create', tab: 'new' }} onClose={vi.fn()} />
+        </MemoryRouter>
+      </BotsContext.Provider>,
+    );
 
     await waitFor(() =>
       expect(screen.getByText(/gpt-6-astra · high/)).toBeTruthy(),
     );
-
-    // Reconnect gap -> onConnected refreshes the main partner model line too.
-    current = makeMainAgent('claude-sonnet-5-6', 'low');
-    act(() => mocks.handlers?.onConnected?.());
-
-    await waitFor(() =>
-      expect(screen.getByText(/claude-sonnet-5-6 · low/)).toBeTruthy(),
-    );
   });
 
-  it('does not subscribe to workbench events in edit mode or on the existing-agent tab', async () => {
+  it('does not re-read agents on bots refresh in edit mode or on the existing-agent tab', async () => {
     mocks.api.listVibeAgents.mockResolvedValue({
       ok: true,
       agents: [makeMainAgent('claude-opus-5-5', 'medium')],
@@ -143,7 +133,7 @@ describe('BotProfileDialog main partner model refresh', () => {
     });
 
     const { rerender } = render(
-      <BotsContext.Provider value={botsState}>
+      <BotsContext.Provider value={makeBotsState([mainBot])}>
         <MemoryRouter>
           <BotProfileDialog request={{ kind: 'edit', handle: 'main' }} onClose={vi.fn()} />
         </MemoryRouter>
@@ -151,16 +141,34 @@ describe('BotProfileDialog main partner model refresh', () => {
     );
 
     await waitFor(() => expect(mocks.api.listVibeAgents).toHaveBeenCalledTimes(1));
-    expect(mocks.api.connectWorkbenchEvents).not.toHaveBeenCalled();
 
     rerender(
-      <BotsContext.Provider value={botsState}>
+      <BotsContext.Provider value={makeBotsState([{ ...mainBot }])}>
+        <MemoryRouter>
+          <BotProfileDialog request={{ kind: 'edit', handle: 'main' }} onClose={vi.fn()} />
+        </MemoryRouter>
+      </BotsContext.Provider>,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.api.listVibeAgents).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <BotsContext.Provider value={makeBotsState([mainBot])}>
         <MemoryRouter>
           <BotProfileDialog request={{ kind: 'create', tab: 'agent' }} onClose={vi.fn()} />
         </MemoryRouter>
       </BotsContext.Provider>,
     );
     await waitFor(() => expect(mocks.api.listVibeAgents).toHaveBeenCalledTimes(2));
-    expect(mocks.api.connectWorkbenchEvents).not.toHaveBeenCalled();
+
+    rerender(
+      <BotsContext.Provider value={makeBotsState([{ ...mainBot }])}>
+        <MemoryRouter>
+          <BotProfileDialog request={{ kind: 'create', tab: 'agent' }} onClose={vi.fn()} />
+        </MemoryRouter>
+      </BotsContext.Provider>,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mocks.api.listVibeAgents).toHaveBeenCalledTimes(2);
   });
 });

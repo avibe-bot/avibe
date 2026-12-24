@@ -38,6 +38,7 @@ vi.stubGlobal('ResizeObserver', class {
   unobserve() {}
   disconnect() {}
 });
+Element.prototype.scrollIntoView = vi.fn();
 
 vi.mock('../../context/ApiContext', async () => {
   const actual = await vi.importActual<typeof import('../../context/ApiContext')>('../../context/ApiContext');

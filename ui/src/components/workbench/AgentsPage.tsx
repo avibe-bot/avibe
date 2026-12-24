@@ -104,11 +104,15 @@ type PartnerRouteWaiter = {
   reject: (error: unknown) => void;
 };
 
+type PartnerRoutePending = { patch: VibeAgentUpdatePayload; waiters: PartnerRouteWaiter[] };
+
 type PartnerRouteQueue = {
   inFlight: boolean;
   reconcileAfter: boolean;
-  pending?: { patch: VibeAgentUpdatePayload; waiters: PartnerRouteWaiter[] };
+  pending?: PartnerRoutePending;
 };
+
+const readPartnerPending = (queue: PartnerRouteQueue): PartnerRoutePending | undefined => queue.pending;
 
 const isPartnerRoutePatch = (agent: VibeAgentFull, botAgents: ReadonlySet<string> | null, patch: VibeAgentUpdatePayload): boolean =>
   (botAgents ? botAgents.has(agent.name) : Boolean(agent.bot))
@@ -1461,8 +1465,9 @@ export const AgentsPage: React.FC = () => {
             for (const waiter of waiters) waiter.reject(err);
             // A refused model drops any effort/speed chosen against it; a replacement that
             // overwrites the refused fields still runs so the newer choice wins.
-            if (queue.pending && !overwritesRefusedFields(queue.pending.patch, currentPatch)) {
-              const dropped = queue.pending.waiters;
+            const nextPending = readPartnerPending(queue);
+            if (nextPending && !overwritesRefusedFields(nextPending.patch, currentPatch)) {
+              const dropped = nextPending.waiters;
               queue.pending = undefined;
               for (const waiter of dropped) waiter.reject(err);
             }
