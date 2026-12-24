@@ -18,6 +18,11 @@ export interface ProjectSessionsState {
   cursor: string | null;
   /** The last first-page fetch failed — any rows are kept so the user can retry. */
   error: boolean;
+  /** With the topic list on: open topics in this place, held here or not. */
+  total?: number;
+  /** With the topic list on: these rows were not read with the list's last answer
+   *  (their project was closed), so opening the project reads them again. */
+  stale?: boolean;
 }
 
 /** The WRITE half of the tree, split out so that reading it and writing it are
@@ -64,7 +69,7 @@ export interface WorkbenchProjectsActions {
   isSavingDefaultAgent: (projectId: string) => boolean;
   archiveProject: (projectId: string) => Promise<void>;
   /** Throws on failure so the row's inline editor can fall back; patches title on success. */
-  renameSession: (projectId: string, sessionId: string, title: string) => Promise<void>;
+  renameSession: (projectId: string | null, sessionId: string, title: string) => Promise<void>;
   /** Persist pin state and keep the session in the project's pinned-first order.
    *  `null` project = standalone session: the write still happens, only the
    *  project-scoped re-ordering is skipped. */

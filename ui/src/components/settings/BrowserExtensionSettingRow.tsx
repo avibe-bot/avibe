@@ -63,9 +63,10 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<keyof typeof errorText | null>(null);
   const readRevision = useRef<string | undefined>(undefined);
+  const hidden = setting !== null && !setting.enabled && !setting.canEnable && !setting.closed && !setting.blocked && !error;
 
   useEffect(() => {
-    if (saving || readRevision.current === runtimeRevision) return;
+    if (saving || hidden || readRevision.current === runtimeRevision) return;
     const controller = new AbortController();
     const revalidating = readRevision.current !== undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -98,7 +99,7 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
       controller.abort();
       clearTimeout(timer);
     };
-  }, [runtimeRevision, saving]);
+  }, [hidden, runtimeRevision, saving]);
 
   useEffect(() => {
     onAvailability?.(setting?.enabled === true && !setting.blocked);
@@ -139,7 +140,7 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
   }
 
   // No known saved choice is shown while the database is unavailable.
-  if (!setting || (!setting.enabled && !setting.canEnable && !setting.closed && !setting.blocked && !error)) return null;
+  if (!setting || hidden) return null;
   const status = setting.closed ? 'settings.browserExtensionClosed'
     : setting.blocked ? blockedText[setting.blocked]
     : setting.enabled && !error ? activationText[setting.activation] : null;

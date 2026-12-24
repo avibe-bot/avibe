@@ -75,7 +75,7 @@ from storage.agent_session_rows import (
     visible_bot_session_agent_id,
 )
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, sqlite_engine_scope
-from core.scheduled_restart import scheduled_restart_pending
+from core.scheduled_restart import scheduled_clock_hold
 from core import failure_notices
 from core.backend_failure import emit_replayed_backend_failure
 from core.caller_context import background_command_env
@@ -2971,8 +2971,9 @@ class ScheduledTaskService:
     def _hold_clock_fires(self, page: list[TaskExecutionRequest]) -> bool:
         from storage.harness_delivery import mark_restart_holds
 
-        if not any(map(_clock_fire, page)) or not scheduled_restart_pending():
-            return False
+        hold = scheduled_clock_hold() if any(map(_clock_fire, page)) else None
+        if hold != "restart":
+            return hold is not None
         # Include a previously queued successor or a plan published during
         # enqueue. Don't open a writer for rows already carrying the warning.
         ids = [r.id for r in page if _clock_fire(r) and not r.metadata.get("held_for_restart")]
@@ -5865,8 +5866,9 @@ class ScheduledTaskService:
         def commit_start() -> bool:
             # The restart may have been confirmed after scan or claim. A bare
             # claim still belongs to the queue; never retract a committed start.
-            if _clock_fire(request) and scheduled_restart_pending():
-                self.request_store.requeue(request.id, metadata={"held_for_restart": True})
+            if _clock_fire(request) and (hold := scheduled_clock_hold()):
+                metadata = {"held_for_restart": True} if hold == "restart" else None
+                self.request_store.requeue(request.id, metadata=metadata)
                 self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _RESTART_RECHECK_SECONDS)
                 return False
             return self.request_store.mark_execution_started(request.id)

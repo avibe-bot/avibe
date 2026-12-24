@@ -368,6 +368,28 @@ describe('browser extension access', () => {
     expect(screen.queryByRole('switch', { name: en.settings.browserExtensionTitle })).toBeNull();
     expect(statusContext.control).not.toHaveBeenCalled();
   });
+
+  it('stays hidden without re-reading across runtime changes after a hidden answer', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch
+      .mockResolvedValueOnce(Response.json({ enabled: false, can_enable: false, activation: 'applied' }))
+      .mockRejectedValue(new Error('offline'));
+    const page = renderPage();
+
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+
+    statusContext.status = { state: 'restarting', service_pid: 4321, ui_pid: 4320 };
+    page.updateStatus();
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4323 };
+    page.updateStatus();
+    await act(async () => { await Promise.resolve(); });
+
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionTitle)).toBeNull();
+    expect(screen.queryByText(en.settings.browserExtensionSettingUnavailable)).toBeNull();
+  });
 });
 
 describe('browser LAN consent', () => {

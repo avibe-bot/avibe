@@ -8,6 +8,7 @@ describe('isAuthorizationSensitiveReadPath', () => {
     '/api/skills?scope=global',
     '/api/vault/secrets',
     '/api/show-pages',
+    '/api/topic-list?open=root%3A5',
   ])('invalidates the %s resource cache after authorization changes', (path) => {
     expect(isAuthorizationSensitiveReadPath(path)).toBe(true);
   });
