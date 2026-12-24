@@ -72,7 +72,7 @@ def _configured_interfaces() -> list[IPv4Interface]:
     return []
 
 
-async def _serve(stopped: asyncio.Event):
+async def _serve(stopped: asyncio.Event, generation):
     bindings: dict[tuple[str, int], IPv4Network | None] = {}
     config = uvicorn.Config(
         create_local_browser_app(bindings), lifespan="off", proxy_headers=False, ws="none",
@@ -100,7 +100,7 @@ async def _serve(stopped: asyncio.Event):
             leased = leased or bool(candidates)
             try:
                 fields = {"lan_candidates": candidates} if candidates is not None else {}
-                await asyncio.to_thread(register_browser_identity, loopback_port=port, **fields)
+                await asyncio.to_thread(register_browser_identity, generation=generation, loopback_port=port, **fields)
                 leased = bool(candidates)
             except MobileError:
                 logger.debug("Browser channel local registration unavailable")
@@ -148,7 +148,7 @@ async def _serve(stopped: asyncio.Event):
 def local_browser_channel_enabled() -> bool:
     return bool(
         device_channel_release.SHIPS_V1
-        and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+        and device_channel_release.browser_account_channel_enabled()
         and os.environ.get(EXTENSION_ORIGINS_ENV, "").strip()
     )
 
@@ -159,12 +159,13 @@ def serving_browser_loopback():
         yield
         return
 
+    generation = device_channel_release.browser_account_loaded_generation()
     loop = asyncio.new_event_loop()
     stopped = asyncio.Event()
 
     def run():
         try:
-            loop.run_until_complete(_serve(stopped))
+            loop.run_until_complete(_serve(stopped, generation))
         finally:
             loop.run_until_complete(loop.shutdown_default_executor())
             loop.close()

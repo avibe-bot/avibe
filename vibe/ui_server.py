@@ -99,7 +99,7 @@ from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_assistant_routes import register_assistant_routes
 from vibe.ui_connection_routes import register_connection_routes
@@ -354,12 +354,29 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
-    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+
+
+def _register_browser_routes(ui_app):
+    if not device_channel_release.SHIPS_V1:
+        return
+    routes = ui_app.router.routes
+    start = len(routes)
+    if device_channel_release.browser_account_channel_enabled():
         from vibe.ui_browser_account_channel import register_browser_account_channel
-        register_browser_account_channel(app)
+
+        register_browser_account_channel(ui_app)
     elif device_channel_release.SHIPS_BROWSER_CONNECTION:
         from vibe.ui_browser_channel_routes import register_browser_channel_routes
-        register_browser_channel_routes(app)
+
+        register_browser_channel_routes(ui_app)
+    # These routes are selected at process start, after module import and the
+    # SPA fallback registration. Put them ahead of that catch-all.
+    fallback = next((i for i, route in enumerate(routes[:start]) if getattr(route, "path", None) == "/{path:path}"), start)
+    browser_routes = routes[start:]
+    del routes[start:]
+    routes[fallback:fallback] = browser_routes
+
+
 register_mobile_routes(app)
 register_connection_routes(app)
 register_assistant_routes(app)
@@ -2864,13 +2881,13 @@ def enforce_remote_access_cookie():
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
         from vibe.ui_browser_channel_routes import TICKET_ROUTE
         route = (request.method, request.path)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if device_channel_release.browser_account_channel_enabled():
             from vibe.ui_browser_account_channel import CONNECTION_METHODS, CONNECTION_PATH
 
             browser_account_route = request.path == CONNECTION_PATH and request.method in CONNECTION_METHODS
         channel_route = browser_account_route or route in CHANNEL_NATIVE_ROUTES or (
             device_channel_release.SHIPS_BROWSER_CONNECTION
-            and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+            and not device_channel_release.browser_account_channel_enabled()
             and route == TICKET_ROUTE
         )
     if channel_route or is_device_route(request.method, request.path):
@@ -2960,7 +2977,7 @@ def enforce_remote_access_cookie():
                 return None
             if markdown_show_request:
                 return _show_page_markdown_error_response("forbidden", 403)
-            return jsonify({"ok": False, "error": "remote_access_revoked"}), 403
+            return _browser_compatible_guard_refusal("error", "remote_access_revoked")
         if resolution.state == "unavailable":
             if _is_ui_static_request():
                 g.remote_session_identity = identity
@@ -3558,6 +3575,21 @@ async def resolve_public_show_server_api():
     return None
 
 
+_BROWSER_SAFE_GUARD_REFUSALS = {
+    ("error", "remote_access_revoked"),
+    ("message", "Forbidden: missing origin header"),
+    ("message", "Forbidden: invalid origin"),
+    ("message", "Forbidden: invalid csrf token"),
+}
+
+
+def _browser_compatible_guard_refusal(field: str, code: str):
+    projection = request._request.scope.get(browser_channel_runtime.ACCOUNT_PROJECTION)
+    if projection is not None and (field, code) in _BROWSER_SAFE_GUARD_REFUSALS:
+        return projection.reject(code, 403, field=field)
+    return jsonify({"ok": False, field: code}), 403
+
+
 @app.before_request
 def protect_mutating_ui_requests():
     if request.method not in MUTATING_METHODS:
@@ -3567,10 +3599,10 @@ def protect_mutating_ui_requests():
 
     source = _request_origin(request.headers.get("Origin")) or _request_origin(request.headers.get("Referer"))
     if not source:
-        return jsonify({"ok": False, "message": "Forbidden: missing origin header"}), 403
+        return _browser_compatible_guard_refusal("message", "Forbidden: missing origin header")
 
     if not _same_origin(source, _current_origin()):
-        return jsonify({"ok": False, "message": "Forbidden: invalid origin"}), 403
+        return _browser_compatible_guard_refusal("message", "Forbidden: invalid origin")
 
     if _is_show_api_mutation():
         return None
@@ -3578,7 +3610,7 @@ def protect_mutating_ui_requests():
     csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
     csrf_header = request.headers.get(CSRF_HEADER_NAME, "")
     if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
-        return jsonify({"ok": False, "message": "Forbidden: invalid csrf token"}), 403
+        return _browser_compatible_guard_refusal("message", "Forbidden: invalid csrf token")
 
     return None
 
@@ -5944,7 +5976,14 @@ def _config_api_payload_for_context(config: Any, authorization_context: Any) -> 
     payload = _config_payload_for_context(config, authorization_context)
     payload["capabilities"] = {
         "model_hub": {"enabled": is_model_hub_enabled()},
-        "browser_lan": bool(config.remote_access.vibe_cloud.instance_id and local_browser_channel_enabled()),
+        "browser_channel_settings": bool(
+            device_channel_release.SHIPS_V1 and authorization_context
+            and authorization_context.can_change_owner_machine_settings
+        ),
+        "browser_lan": bool(config.remote_access.vibe_cloud.instance_id and local_browser_channel_enabled()
+                            and device_channel_release.browser_account_channel_available(
+                                generation=device_channel_release.browser_account_loaded_generation(),
+                            )),
     }
     # Read-only, like ``capabilities``: why the Model Hub leaves a backend no model to run on.
     payload["agent_supply_blocks"] = {
@@ -5965,6 +6004,7 @@ _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 _DESKTOP_CONTROL_SETTING = "/api/settings/computer-use/full-desktop"
+_BROWSER_EXTENSION_SETTING = "/api/settings/browser-extension"
 
 
 @app.get(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
@@ -6010,6 +6050,98 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
             **availability,
             "enabled": config.runtime.computer_use_desktop_enabled,
         })
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+def _browser_extension_repair_response():
+    response = jsonify({"ok": False, "code": "browser_channel_config_recovery_required"})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 409
+
+
+async def _browser_extension_setting_response(choice):
+    from vibe import internal_client
+
+    enabled = choice.enabled
+    transition = choice.transition
+    activation = "off" if not enabled else "unknown"
+    if enabled and choice.blocked is None:
+        from storage.browser_channel_lifecycle import valid_id
+
+        controller = await internal_client.health_identity() or {}
+        expected = transition.id
+        controller_loaded = controller.get("browser_account_loaded_generation")
+        ui_loaded = device_channel_release.browser_account_loaded_generation()
+        known = tuple(value if value is False or valid_id(value) else None
+                      for value in (ui_loaded, controller_loaded))
+        if any(state is not None and state != expected for state in known):
+            activation = "restart_required"
+        elif known == (expected, expected):
+            activation = "applied"
+    response = jsonify({
+        "enabled": enabled, "activation": activation,
+        "can_enable": choice.can_enable,
+        **({"decision_id": transition.id} if enabled else {}),
+        **({"blocked": choice.blocked} if choice.blocked else {}),
+        **({"closure": "closed"} if choice.closed else {}),
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
+@app.put(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
+async def browser_extension_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import browser_channel_setting as setting
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.can_change_owner_machine_settings:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        if request.method == "GET":
+            try:
+                choice = await asyncio.to_thread(setting.read_settings)
+            except setting.STORAGE_ERRORS:
+                response = jsonify({"code": "browser_channel_settings_unavailable"})
+                response.headers["Cache-Control"] = "no-store"
+                return response, 503
+            return await _browser_extension_setting_response(choice)
+        body = request.json
+        if (not isinstance(body, dict) or type(body.get("enabled")) is not bool
+                or not body.keys() <= ({"enabled"} if body["enabled"] else {"enabled", "decision_id"})):
+            return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        expected = body.get("decision_id")
+        if expected is not None and not isinstance(expected, str):
+            return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        identity = getattr(g, "remote_session_identity", None) or {}
+        try:
+            choice = await asyncio.to_thread(
+                setting.save_choice, body["enabled"], authority, expected_binding=identity.get("_device_binding"),
+                expected_decision=expected,
+            )
+        except setting.ConfigRepairRequired:
+            return _browser_extension_repair_response()
+        except setting.PairingUnavailable:
+            return jsonify({"ok": False, "code": "browser_channel_pairing_unavailable"}), 409
+        except setting.DecisionChanged:
+            return jsonify({"ok": False, "code": "browser_channel_decision_changed"}), 409
+        except setting.ReleaseNotReady:
+            return jsonify({"ok": False, "code": "browser_channel_release_not_ready"}), 409
+        except setting.OwnerRequired:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        except setting.STORAGE_ERRORS:
+            return jsonify({"ok": False, "code": "browser_channel_settings_unavailable"}), 503
+        if not choice.enabled and setting.release_ready():
+            from dataclasses import replace
+
+            try:
+                display = await asyncio.to_thread(setting.read_settings)
+                choice = replace(display, closed=choice.closed and display.transition == choice.transition)
+            except setting.STORAGE_ERRORS:
+                # A failed presentation read cannot undo a successful Off.
+                pass
+        return await _browser_extension_setting_response(choice)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -10694,7 +10826,7 @@ async def device_list():
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and row['kind'] == 'browser_extension':
+        if row['kind'] == 'browser_extension':
             name = row['display_name']
             if name in {None, '', 'Browser extension'}:
                 name = t('remote_access.browser_extension_device_name', _request_ui_language())
@@ -15474,43 +15606,73 @@ async def sessions_messages_create(session_id: str):
     ), 502
 
 
+def _is_browser_handover_response(path):
+    return re.fullmatch(r"/api/sessions/[^/]+/browser-handovers(?:/[^/]+/take-back)?", path) is not None
+
+
+async def _browser_handover_refusal_code(scope):
+    from core import browser_channel_runtime
+    from vibe.browser_channel_setting import chat_access_refusal
+
+    projection = scope.get(browser_channel_runtime.ACCOUNT_PROJECTION)
+    if projection is None or projection.audience is None:
+        return None
+    return await asyncio.to_thread(chat_access_refusal, *projection.audience)
+
+
+app.add_middleware(browser_channel_runtime.AccountOutput, path="/api/sessions/",
+                   path_filter=_is_browser_handover_response, refusal_code=_browser_handover_refusal_code)
+
+
 @app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])
 @app.route("/api/sessions/<session_id>/browser-handovers/<hold_id>/take-back", methods=["POST"])
 async def sessions_browser_handovers(session_id: str, hold_id: str | None = None):
     import httpx
 
-    from core import device_channel_release
+    from core import browser_channel_runtime, device_channel_release
     from core.mobile_health_contract import MobileError
     from vibe import internal_client
 
+    scope = request._request.scope
+    projection = scope[browser_channel_runtime.ACCOUNT_PROJECTION]
     authority = _request_authorization_context()
-    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
-        return jsonify({"code": "not_found"}), 404
     if authority is None or not authority.can_chat:
-        return jsonify({"code": "forbidden"}), 403
+        return projection.reject("forbidden", 403)
     payload = {"session_id": session_id}
     if authority.is_remote:
         if not authority.subject or not authority.instance_id:
-            return jsonify({"code": "forbidden"}), 403
+            return projection.reject("forbidden", 403)
         payload.update(subject=authority.subject, instance_id=authority.instance_id)
     elif (not authority.is_instance_owner or authority.subject is not None or authority.instance_id is not None
           or not _is_direct_loopback_connection()):
-        return jsonify({"code": "forbidden"}), 403
+        return projection.reject("forbidden", 403)
     else:
         # Only the gateway can assert a direct local owner. The controller
         # resolves the paired Personal owner from the grant and local registry.
         payload["local_owner"] = True
     allowed = await _session_db(_projects_engine().connect, _session_can_chat, authority, session_id)
     if not allowed:
-        return jsonify({"code": "not_found"}), 404
+        return projection.reject("not_found", 404)
+    # The outer output fence uses this only to distinguish a proven Off from
+    # a temporary unavailable response for this authorized projection.
+    identity = getattr(g, "remote_session_identity", None) or {}
+    projection.audience = authority.instance_id, identity.get("_device_binding")
     if hold_id is not None:
         payload["hold_id"] = hold_id
     try:
-        result = await internal_client.browser_channel_request("chat", payload)
+        await asyncio.to_thread(
+            device_channel_release.require_browser_account_channel, generation=projection.generation,
+        )
+        result = await internal_client.browser_channel_request("chat", payload, generation=projection.generation)
     except MobileError as exc:
-        return jsonify({"code": exc.code}), exc.status
+        code = await _browser_handover_refusal_code(scope) if exc.status == 503 else None
+        if code == "not_found":
+            return projection.reject(code, 404)
+        if code == "browser_access_disabled":
+            return projection.reject(code, 503)
+        return projection.reject(exc.code, exc.status)
     except (internal_client.InternalServerUnavailable, httpx.TransportError):
-        return jsonify({"code": "internal_unavailable"}), 503
+        return projection.reject("internal_unavailable", 503)
     response = jsonify(result)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -21169,6 +21331,8 @@ def run_ui_server(host: str, port: int) -> None:
     except Exception as exc:
         config_load_error = exc
 
+    device_channel_release.configure_browser_channel_at_startup()
+    _register_browser_routes(app)
     _configure_ui_logging(getattr(getattr(config, "runtime", None), "log_level", "INFO"))
     monitors_started = time.monotonic()
     try:

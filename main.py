@@ -37,6 +37,7 @@ from vibe.runtime import (
     consume_shutdown_intent,
     record_service_start_failure,
     release_service_instance_lock,
+    service_instance_lock_attached_to_process,
     service_start_failure,
     shutdown_intent_required,
 )
@@ -323,6 +324,11 @@ def _load_controller(config: Any, logger: logging.Logger):
 
 def main():
     """Main entry point"""
+    # A previous embedded invocation may have retained this process's service
+    # lock after an unsafe shutdown. A second invocation cannot borrow it.
+    if service_instance_lock_attached_to_process():
+        logging.error("Failed to start: this process still owns a prior service lifetime")
+        sys.exit(2)
     process_started_at = time.monotonic()
     observe_service_startup()
     configure_service_gc()
@@ -380,6 +386,7 @@ def main():
             except Exception as exc:
                 _record_database_disk_full(exc, logger)
                 raise
+            device_channel_release.configure_browser_channel_at_startup()
             _relocate_home_stores(config)
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",

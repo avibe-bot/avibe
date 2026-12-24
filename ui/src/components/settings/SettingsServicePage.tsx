@@ -9,6 +9,7 @@ import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { apiFetch } from '@/lib/apiFetch';
 import { SettingsPageShell } from './SettingsPageShell';
+import { BrowserExtensionSettingRow } from './BrowserExtensionSettingRow';
 import { CompactField, SettingsPanel, SettingsRow } from './SettingsPrimitives';
 import { ServiceStartButton } from '@/components/ServiceStartButton';
 import { Button } from '@/components/ui/button';
@@ -45,6 +46,7 @@ export const SettingsServicePage: React.FC = () => {
   const [controlMessage, setControlMessage] = useState<string | null>(null);
   const [browserLanSaving, setBrowserLanSaving] = useState(false);
   const [browserLanError, setBrowserLanError] = useState(false);
+  const [browserAccessAvailable, setBrowserAccessAvailable] = useState(false);
 
   // The console server's host and port as the configuration has them, apart from what is typed.
   const [savedUi, setSavedUi] = useState({ setup_host: '127.0.0.1', setup_port: 5123 });
@@ -324,8 +326,9 @@ export const SettingsServicePage: React.FC = () => {
               </span>
             </div>
           ) : (
-            <div className="grid grid-cols-[120px_96px_auto] items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 md:flex-nowrap">
               <CompactField
+                className="w-[104px] sm:w-[120px]"
                 aria-label={t('dashboard.host')}
                 value={config?.ui?.setup_host || '127.0.0.1'}
                 onChange={(event) => {
@@ -338,6 +341,7 @@ export const SettingsServicePage: React.FC = () => {
                 }}
               />
               <CompactField
+                className="w-20 sm:w-24"
                 aria-label={t('dashboard.port')}
                 type="number"
                 min={1024}
@@ -366,8 +370,13 @@ export const SettingsServicePage: React.FC = () => {
             </div>
           )}
         />
+        {/* ui/design: settings/service/browser-extension */}
+        {config?.capabilities?.browser_channel_settings === true && (
+          <BrowserExtensionSettingRow onAvailability={setBrowserAccessAvailable} />
+        )}
         {/* ui/design: settings/service/browser-lan */}
-        {canChangeListener && config?.capabilities?.browser_lan === true && (
+        {canChangeListener && config?.capabilities?.browser_lan === true
+          && (config?.capabilities?.browser_channel_settings !== true || browserAccessAvailable) && (
           <SettingsRow
             title={t('settings.browserLanTitle')}
             description={
