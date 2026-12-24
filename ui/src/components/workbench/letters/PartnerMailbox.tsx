@@ -19,7 +19,6 @@ import {
   primaryMailboxName,
   recoverableMailboxNames,
   selectElementText,
-  type PartnerMailboxBot,
 } from './partnerMailboxApi';
 import {
   AddNameSheet,
@@ -89,11 +88,12 @@ function PartnerMailboxBody({
   const recoverableNames = useMemo(() => recoverableMailboxNames(mailbox.entry), [mailbox.entry]);
   const isOpen = mailbox.entry?.open === true && activeNames.length > 0;
 
-  // Clear stale sheet state and transient card errors whenever their ground changes
-  // elsewhere (e.g. another device closed the mailbox or removed a name).
-  const [prevEntry, setPrevEntry] = useState<PartnerMailboxBot | null>(mailbox.entry);
-  if (prevEntry !== mailbox.entry) {
-    setPrevEntry(mailbox.entry);
+  // Clear transient card errors only when this partner's entry actually differs in
+  // content (not merely because a re-read allocated a new object for the same entry).
+  const entrySignature = useMemo(() => JSON.stringify(mailbox.entry), [mailbox.entry]);
+  const [prevEntrySignature, setPrevEntrySignature] = useState<string>(entrySignature);
+  if (prevEntrySignature !== entrySignature) {
+    setPrevEntrySignature(entrySignature);
     if (reopenError !== null) setReopenError(null);
     if (restoreError !== null) setRestoreError(null);
   }

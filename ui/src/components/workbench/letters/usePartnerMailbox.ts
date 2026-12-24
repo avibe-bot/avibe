@@ -12,6 +12,12 @@ import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useLatestRef } from '@/lib/useLatestRef';
 
 import {
+  createLettersGatheredRefresh,
+  isDocumentHidden,
+  isTransientUnavailable as isLettersTransientUnavailable,
+  type LettersGatheredRefresh,
+} from './lettersRefresh';
+import {
   defaultPartnerMailboxClient,
   hasAnyOpenMailbox,
   isLastOpenMailbox,
@@ -59,10 +65,6 @@ interface ReadTicket {
   lifecycle: number;
 }
 
-function isPageHidden(): boolean {
-  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
-}
-
 function mergeBotEntry(
   prev: PartnerMailboxesSnapshot | null,
   entry: PartnerMailboxBot,
@@ -92,7 +94,7 @@ function shouldRefetchAfterRefusal(refusal: MailboxRefusal): boolean {
 
 /** True when `GET /api/mail/mailboxes` reports a transient backend refusal rather than an actionable pairing state. */
 function isTransientUnavailable(next: PartnerMailboxesSnapshot): boolean {
-  return !next.available && (next.reason === 'later' || next.reason === undefined);
+  return isLettersTransientUnavailable(next.available, next.reason);
 }
 
 export function usePartnerMailbox(bot: string): PartnerMailboxState {
@@ -111,7 +113,7 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
   const lifecycleRef = useRef(0);
   const generationRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const deferredRefreshRef = useRef(false);
+  const gatherRef = useRef<LettersGatheredRefresh | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -143,11 +145,9 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
 
   const prepareRead = useCallback((): ReadTicket | null => {
     if (!lettersEnabledRef.current) return null;
-    if (isPageHidden() || !routeSurfaceActiveRef.current) {
-      deferredRefreshRef.current = true;
+    if (isDocumentHidden() || !routeSurfaceActiveRef.current) {
       return null;
     }
-    deferredRefreshRef.current = false;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -193,7 +193,7 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
     [isTicketCurrent],
   );
 
-  const refresh = useCallback((): Promise<void> => {
+  const runListRead = useCallback((): Promise<void> => {
     const ticket = prepareRead();
     if (!ticket) return Promise.resolve();
     return defaultPartnerMailboxClient
@@ -204,6 +204,38 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
       );
   }, [handleListError, handleListSuccess, prepareRead]);
 
+  const refresh = useCallback((): Promise<void> => {
+    if (!lettersEnabledRef.current) return Promise.resolve();
+    if (isDocumentHidden() || !routeSurfaceActiveRef.current) {
+      gatherRef.current?.request();
+      return Promise.resolve();
+    }
+    gatherRef.current?.noteDirectRun();
+    return runListRead();
+  }, [lettersEnabledRef, routeSurfaceActiveRef, runListRead]);
+
+  // Shared gathered refresh scheduler (at most 1 read / 5s for events/reconnects,
+  // trailing event never lost, silent while hidden, 1 read on visibility return).
+  useEffect(() => {
+    if (!lettersEnabled) {
+      gatherRef.current = null;
+      return;
+    }
+    const gather = createLettersGatheredRefresh(
+      () => {
+        void runListRead();
+      },
+      {
+        isHidden: () => isDocumentHidden() || !routeSurfaceActiveRef.current,
+      },
+    );
+    gatherRef.current = gather;
+    return () => {
+      gather.dispose();
+      gatherRef.current = null;
+    };
+  }, [lettersEnabled, routeSurfaceActiveRef, runListRead]);
+
   // Initial read, flag-off abort, and re-read whenever returning from an overlay route (e.g. Settings).
   useEffect(() => {
     if (!lettersEnabled) {
@@ -211,13 +243,13 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
       generationRef.current += 1;
       abortRef.current?.abort();
       abortRef.current = null;
-      deferredRefreshRef.current = false;
       return;
     }
     if (!routeSurfaceActive) {
-      deferredRefreshRef.current = true;
+      gatherRef.current?.request();
       return;
     }
+    gatherRef.current?.noteDirectRun();
     const ticket = prepareRead();
     if (!ticket) return;
     void defaultPartnerMailboxClient
@@ -235,17 +267,17 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
     const disconnect = api
       ? api.connectWorkbenchEvents({
           onConnected: () => {
-            void refresh();
+            gatherRef.current?.request();
           },
           onMailboxesUpdated: () => {
-            void refresh();
+            gatherRef.current?.request();
           },
         })
       : undefined;
 
     const onVisibilityChange = () => {
-      if (!isPageHidden() && deferredRefreshRef.current) {
-        void refresh();
+      if (!isDocumentHidden()) {
+        gatherRef.current?.onVisible(true);
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -254,7 +286,7 @@ export function usePartnerMailbox(bot: string): PartnerMailboxState {
       disconnect?.();
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [api, lettersEnabled, refresh]);
+  }, [api, lettersEnabled]);
 
   const runMutation = useCallback(
     async (task: () => Promise<PartnerMailboxBot>): Promise<MailboxActionResult> => {

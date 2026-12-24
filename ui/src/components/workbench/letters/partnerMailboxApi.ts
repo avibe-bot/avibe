@@ -2,6 +2,13 @@
 // name validation matching `pages-api.md` ("Mailboxes of partners") to the letter.
 import { apiFetch } from '@/lib/apiFetch';
 
+import {
+  isRecord,
+  parseUnavailableReason,
+  readJsonOrNull,
+  type LettersUnavailableReason,
+} from './lettersRefresh';
+
 export const MAILBOX_NAME_MIN_LENGTH = 2;
 export const MAILBOX_NAME_MAX_LENGTH = 32;
 export const MAILBOX_NOTE_MAX_LENGTH = 40;
@@ -18,7 +25,7 @@ export const RESERVED_MAILBOX_NAMES: ReadonlySet<string> = new Set([
 
 export type MailboxNameInvalidRule = 'chars' | 'length' | 'hyphen';
 
-export type MailboxUnavailableReason = 'not_paired' | 'pair_again' | 'not_offered' | 'later';
+export type MailboxUnavailableReason = LettersUnavailableReason;
 
 export interface PartnerMailboxName {
   name: string;
@@ -96,9 +103,6 @@ export interface PartnerMailboxClient {
   closeMailbox: (input: { bot: string; name?: string }) => Promise<PartnerMailboxBot>;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
 const optionalNonNegativeInt = (value: unknown): number | undefined => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
   return Math.floor(value);
@@ -139,18 +143,6 @@ export function parsePartnerMailboxBot(raw: unknown): PartnerMailboxBot | null {
     ...(sentOpen !== undefined ? { sent_open: sentOpen } : {}),
     ...(raw.registering === true ? { registering: true } : {}),
   };
-}
-
-function parseUnavailableReason(value: unknown): MailboxUnavailableReason | undefined {
-  if (
-    value === 'not_paired'
-    || value === 'pair_again'
-    || value === 'not_offered'
-    || value === 'later'
-  ) {
-    return value;
-  }
-  return undefined;
 }
 
 export function parsePartnerMailboxesSnapshot(raw: unknown): PartnerMailboxesSnapshot {
@@ -215,14 +207,6 @@ export function parseMailboxRefusal(status: number, body: unknown): MailboxRefus
       return { error: 'later' };
     default:
       return { error: 'unknown' };
-  }
-}
-
-async function readJsonOrNull(res: Response): Promise<unknown> {
-  try {
-    return await res.json();
-  } catch {
-    return null;
   }
 }
 
