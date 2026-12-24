@@ -219,6 +219,8 @@ async def dispatch_model_hub_rpc(
         )
     if operation == "quota_summary":
         return await service.quota_summary(force=payload.get("force") is True)
+    if operation == "balance_summary":
+        return await service.balance_summary(force=payload.get("force") is True)
     if operation == "generate_image":
         return await service.generate_image(payload)
     if operation == "hosted_tools_status":

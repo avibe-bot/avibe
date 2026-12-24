@@ -11,6 +11,7 @@ from typing import Any, Iterator, Mapping
 from core import device_channel_release
 from core.inbox_events import (
     BOTS_CHANGED_EVENT,
+    MAILBOXES_UPDATED_EVENT,
     DEFINITIONS_UPDATED_EVENT,
     DEVICE_REQUESTS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
@@ -464,7 +465,7 @@ def required_workbench_event_role(event_type: str) -> str:
     not exposed to remote Members or Viewers before their policy is defined.
     """
 
-    if event_type in {"room.message", "topic.updated"}:
+    if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
         return "owner"
     if event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
@@ -480,7 +481,7 @@ def can_receive_workbench_event(
     """Return whether an SSE subscriber may receive a workbench event."""
 
     try:
-        if event_type in {"room.message", "topic.updated"}:
+        if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
             require_room_owner(context)
         else:
             require_instance_role(context, required_workbench_event_role(event_type))
@@ -505,7 +506,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/workbench/prefs$",
         r"^/api/workbench/projects-bootstrap$",
         r"^/api/topic-list(?:/page|/row/[^/]+)?$",
-        r"^/api/bots(?:/[^/]+/avatar)?$",
+        r"^/api/bots(?:/[^/]+/(?:avatar|card))?$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",
         r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find)?|activity|turn-state)$",
@@ -638,6 +639,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("GET", r"^/api/models/(?:events|usage)$"),
         ("GET", r"^/api/models/quota$"),
         ("POST", r"^/api/models/quota/refresh$"),
+        ("GET", r"^/api/models/balance$"),
+        ("POST", r"^/api/models/balance/refresh$"),
         ("GET", r"^/api/models/hosted-tools$"),
         ("PUT", r"^/api/models/hosted-tools/[^/]+$"),
         ("POST", r"^/api/models/hosted-tools/[^/]+/clear$"),

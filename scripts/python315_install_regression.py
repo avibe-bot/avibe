@@ -24,6 +24,33 @@ import time
 import zipfile
 
 SOURCE_EXCEPTIONS = {"pyyaml", "http-ece"}
+# Immutable public avibe-os 3.2.5 pins curl-cffi==0.17.0 directly in its wheel
+# metadata, so candidate constraints for curl-cffi cannot apply when
+# bootstrapping 3.2.5 (pycryptodome>=4.3.0 is a lower bound only and resolves
+# cleanly with newer candidate pins).
+LEGACY_BOOTSTRAP_EXCLUDED = frozenset({"curl-cffi"})
+
+
+def legacy_bootstrap_constraints(
+    text: str,
+    excluded: set[str] | frozenset[str] = LEGACY_BOOTSTRAP_EXCLUDED,
+) -> str:
+    """Drop logical constraint entries (with continuation lines) for packages pinned by 3.2.5."""
+    excluded_norm = {re.sub(r"[-_.]+", "-", name).lower() for name in excluded}
+    kept: list[str] = []
+    skipping = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if skipping:
+            if not stripped.endswith("\\"):
+                skipping = False
+            continue
+        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\[[^\]]+\])?\s*==", stripped)
+        if match and re.sub(r"[-_.]+", "-", match.group(1)).lower() in excluded_norm:
+            skipping = stripped.endswith("\\")
+            continue
+        kept.append(line)
+    return "".join(kept)
 
 
 def run(args, env, cwd, *, timeout=600):
@@ -171,9 +198,15 @@ def acceptance(wheel: Path, root: Path) -> None:
     legacy = root / "legacy"
     env = isolated_env(legacy, uv)
     # Exact public release, unchanged code. Bootstrap with the candidate's
-    # dependencies so Windows does not resolve an SDK release with no wheel.
+    # dependencies (omitting packages pinned directly by 3.2.5 itself) so
+    # Windows does not resolve an SDK release with no wheel.
     print("Bootstrapping public avibe-os 3.2.5 on CPython 3.15", flush=True)
-    run([uv, "tool", "install", "--python", sys.executable, "--constraints", str(constraints), *guards, "avibe-os==3.2.5"], env, legacy)
+    legacy_constraints = root / "legacy-bootstrap-constraints.txt"
+    legacy_constraints.write_text(
+        legacy_bootstrap_constraints(constraints.read_text(encoding="utf-8")),
+        encoding="utf-8",
+    )
+    run([uv, "tool", "install", "--python", sys.executable, "--constraints", str(legacy_constraints), *guards, "avibe-os==3.2.5"], env, legacy)
     old_python = active_python(legacy)
     print(run([str(old_python), "-I", "-c", "import sys,importlib.metadata as m; assert sys.version_info[:2]==(3,15); assert m.version('avibe-os')=='3.2.5'; print(sys.version)"], env, legacy), flush=True)
     assert Path(shutil.which("vibe", path=env["PATH"])).resolve() == launcher(legacy).resolve()

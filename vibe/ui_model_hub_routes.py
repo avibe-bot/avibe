@@ -486,6 +486,27 @@ async def model_hub_quota_refresh(starlette_request: FastAPIRequest):
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
 
+async def _model_hub_balance(starlette_request: FastAPIRequest, *, force: bool):
+    async def handler():
+        from core.handlers.model_hub import ModelHubError
+
+        try:
+            balance = await _ui_server()._model_hub_service().balance_summary(force=force)
+            return _model_hub_success(balance=balance)
+        except ModelHubError as exc:
+            return _model_hub_error(exc)
+
+    return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
+
+
+async def model_hub_balance_get(starlette_request: FastAPIRequest):
+    return await _model_hub_balance(starlette_request, force=False)
+
+
+async def model_hub_balance_refresh(starlette_request: FastAPIRequest):
+    return await _model_hub_balance(starlette_request, force=True)
+
+
 async def model_hub_use_reset_card(source_id: str, starlette_request: FastAPIRequest):
     # Spends a consumable that cannot be given back. Admitted like every other
     # Owner-level change (`http_authorization_policy`): a signed-in Owner, or a
@@ -982,6 +1003,8 @@ def register_model_hub_routes(app) -> None:
     app.get("/api/models/usage", include_in_schema=False)(model_hub_usage_get)
     app.get("/api/models/quota", include_in_schema=False)(model_hub_quota_get)
     app.post("/api/models/quota/refresh", include_in_schema=False)(model_hub_quota_refresh)
+    app.get("/api/models/balance", include_in_schema=False)(model_hub_balance_get)
+    app.post("/api/models/balance/refresh", include_in_schema=False)(model_hub_balance_refresh)
     app.post("/api/models/sources/{source_id}/reset-cards/use", include_in_schema=False)(model_hub_use_reset_card)
     app.get("/api/models/hosted-tools", include_in_schema=False)(model_hub_hosted_tools_get)
     app.get("/api/settings/experimental/source-filter", include_in_schema=False)(model_hub_source_filter_get)

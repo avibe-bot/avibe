@@ -403,6 +403,9 @@ class ModelHubRemoteService:
     async def quota_summary(self, *, force: bool = False) -> dict:
         return await _rpc("quota_summary", {"force": force})
 
+    async def balance_summary(self, *, force: bool = False) -> dict:
+        return await _rpc("balance_summary", {"force": force})
+
     async def generate_image(self, arguments: dict[str, Any]) -> dict:
         return await _rpc("generate_image", {"arguments": arguments})
 
