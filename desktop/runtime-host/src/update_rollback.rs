@@ -19,9 +19,7 @@ pub const UPDATE_ROLLBACK_SCHEMA_VERSION: u32 = 1;
 pub const MACOS_ROLLBACK_BACKUP_NAME: &str = ".avibe-rollback-previous.app";
 pub const WINDOWS_ROLLBACK_BACKUP_NAME: &str = ".avibe-rollback-previous";
 pub const WINDOWS_ROLLBACK_BACKUP_STAGING_NAME: &str = ".avibe-rollback-previous.staging";
-pub const WINDOWS_ROLLBACK_STAGE_NAME: &str = ".avibe-rollback-stage";
 pub const WINDOWS_ROLLBACK_DISPLACED_NAME: &str = ".avibe-rollback-displaced";
-pub const WINDOWS_FALLBACK_BACKUP_DIR_NAME: &str = "update-rollback";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +42,13 @@ pub struct UpdateRollbackRecord {
     pub failed_starts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_runtime_id: Option<String>,
+    /// Bundled Runtime manifest identity (`archive_sha256`) read from the
+    /// installation's own `runtime-manifest.json` before copying the backup.
+    /// Separate from `from_runtime_id` (which is the Runtime this process
+    /// started itself, used by `stop_new_runtime`, and may be `None` when an
+    /// already-running Runtime was adopted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_bundle_runtime_id: Option<String>,
     pub updated_at: String,
 }
 
@@ -56,8 +61,14 @@ impl UpdateRollbackRecord {
             to_version: to.into(),
             failed_starts: 0,
             from_runtime_id,
+            from_bundle_runtime_id: None,
             updated_at: DateTime::<Utc>::from(SystemTime::now()).to_rfc3339(),
         }
+    }
+
+    pub fn with_bundle_runtime_id(mut self, from_bundle_runtime_id: Option<String>) -> Self {
+        self.from_bundle_runtime_id = from_bundle_runtime_id;
+        self
     }
 
     pub fn transition(&self, state: UpdateRollbackState) -> Self {
@@ -131,10 +142,20 @@ pub enum SwapOutcome {
 pub trait RollbackOps {
     fn is_exiting(&self) -> bool;
     fn has_uncollected_launch(&self) -> bool;
-    fn check_old_bundle_and_db(&self, backup_path: &Path, expected_version: &str) -> Option<DatabaseRevisionCheck>;
+    fn check_old_bundle_and_db(
+        &self,
+        backup_path: &Path,
+        expected_version: &str,
+        expected_bundle_runtime_id: Option<&str>,
+    ) -> Option<DatabaseRevisionCheck>;
     fn stop_new_runtime(&self, allowed_from_runtime_id: Option<&str>, backup_path: &Path) -> RollbackStopOutcome;
     fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()>;
-    fn swap_and_launch_old(&self, backup_path: &Path, expected_version: &str) -> Result<SwapOutcome, String>;
+    fn swap_and_launch_old(
+        &self,
+        backup_path: &Path,
+        expected_version: &str,
+        expected_bundle_runtime_id: Option<&str>,
+    ) -> Result<SwapOutcome, String>;
     fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
         f()
     }
@@ -201,15 +222,16 @@ pub fn run_rollback_if_eligible(
     let Some(backup) = backup_path else {
         return D::RefusedBackupInvalid;
     };
-    let verify_old_bundle_and_db = || match ops.check_old_bundle_and_db(backup, &rec.from_version) {
-        None => Some(D::RefusedBackupInvalid),
-        Some(Db::Compatible) => None,
-        Some(Db::Ahead) => {
-            let _ = store.write(&rec.transition(S::RefusedDatabaseIncompatible));
-            Some(D::RefusedDatabaseIncompatible)
-        }
-        Some(Db::Unavailable) => Some(D::RefusedDatabaseUnverifiable),
-    };
+    let verify_old_bundle_and_db =
+        || match ops.check_old_bundle_and_db(backup, &rec.from_version, rec.from_bundle_runtime_id.as_deref()) {
+            None => Some(D::RefusedBackupInvalid),
+            Some(Db::Compatible) => None,
+            Some(Db::Ahead) => {
+                let _ = store.write(&rec.transition(S::RefusedDatabaseIncompatible));
+                Some(D::RefusedDatabaseIncompatible)
+            }
+            Some(Db::Unavailable) => Some(D::RefusedDatabaseUnverifiable),
+        };
     if let Some(refused) = verify_old_bundle_and_db() {
         return refused;
     }
@@ -242,7 +264,7 @@ pub fn run_rollback_if_eligible(
         if store.write(&swapping).is_err() {
             return D::FailedSwap;
         }
-        match ops.swap_and_launch_old(backup, &rec.from_version) {
+        match ops.swap_and_launch_old(backup, &rec.from_version, rec.from_bundle_runtime_id.as_deref()) {
             Ok(SwapOutcome::Swapped) => {
                 let _ = store.write(&swapping.transition(S::RolledBack));
                 D::RolledBack
@@ -256,12 +278,7 @@ pub fn run_rollback_if_eligible(
     })
 }
 
-pub fn cleanup_on_ready(
-    store: &UpdateRollbackStore,
-    current_version: &str,
-    app_parent_dir: Option<&Path>,
-    fallback_backup_dir: Option<&Path>,
-) {
+pub fn cleanup_on_ready(store: &UpdateRollbackStore, current_version: &str, app_parent_dir: Option<&Path>) {
     use UpdateRollbackState as S;
     match store.read() {
         Ok(Some(rec)) if rec.state == S::Swapping && rec.from_version == current_version => {
@@ -285,15 +302,11 @@ pub fn cleanup_on_ready(
                 MACOS_ROLLBACK_BACKUP_NAME
                     | WINDOWS_ROLLBACK_BACKUP_NAME
                     | WINDOWS_ROLLBACK_BACKUP_STAGING_NAME
-                    | WINDOWS_ROLLBACK_STAGE_NAME
                     | WINDOWS_ROLLBACK_DISPLACED_NAME
             ) || n.starts_with(".avibe-update-")
         }) {
             let _ = remove_path_no_follow(&entry.path());
         }
-    }
-    if let Some(dir) = fallback_backup_dir {
-        let _ = remove_path_no_follow(dir);
     }
 }
 
@@ -413,6 +426,7 @@ mod tests {
             &self,
             _backup_path: &Path,
             expected_version: &str,
+            _expected_bundle_runtime_id: Option<&str>,
         ) -> Option<DatabaseRevisionCheck> {
             let checks_so_far = self.events.borrow().iter().filter(|e| e.starts_with("check:")).count();
             self.events.borrow_mut().push(format!("check:{expected_version}"));
@@ -435,7 +449,12 @@ mod tests {
             self.skip_result.map_err(io::Error::from)
         }
 
-        fn swap_and_launch_old(&self, _backup_path: &Path, expected_version: &str) -> Result<SwapOutcome, String> {
+        fn swap_and_launch_old(
+            &self,
+            _backup_path: &Path,
+            expected_version: &str,
+            _expected_bundle_runtime_id: Option<&str>,
+        ) -> Result<SwapOutcome, String> {
             self.events.borrow_mut().push(format!("swap:{expected_version}"));
             self.swap_result.clone()
         }
@@ -457,9 +476,7 @@ mod tests {
         let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
         let win_backup = app_parent.join(WINDOWS_ROLLBACK_BACKUP_NAME);
         let win_staging = app_parent.join(WINDOWS_ROLLBACK_BACKUP_STAGING_NAME);
-        let win_stage = app_parent.join(WINDOWS_ROLLBACK_STAGE_NAME);
         let win_displaced = app_parent.join(WINDOWS_ROLLBACK_DISPLACED_NAME);
-        let fallback_dir = root.path().join("data").join(WINDOWS_FALLBACK_BACKUP_DIR_NAME);
         let stale_staging = app_parent.join(".avibe-update-aborted");
         let foreign_backup = app_parent.join("OtherApp.rollback-replaced");
         let live_app = app_parent.join("Avibe.app");
@@ -467,9 +484,7 @@ mod tests {
             &backup,
             &win_backup,
             &win_staging,
-            &win_stage,
             &win_displaced,
-            &fallback_dir,
             &stale_staging,
             &foreign_backup,
             &live_app,
@@ -481,17 +496,9 @@ mod tests {
         let store = UpdateRollbackStore::new(root.path().join("data").join(UPDATE_ROLLBACK_FILE));
         seed_pending(&store, 0);
 
-        cleanup_on_ready(&store, "3.2.16", Some(&app_parent), Some(&fallback_dir));
+        cleanup_on_ready(&store, "3.2.16", Some(&app_parent));
 
-        for owned in [
-            &backup,
-            &win_backup,
-            &win_staging,
-            &win_stage,
-            &win_displaced,
-            &fallback_dir,
-            &stale_staging,
-        ] {
+        for owned in [&backup, &win_backup, &win_staging, &win_displaced, &stale_staging] {
             assert!(
                 !owned.exists(),
                 "owned artifact {} must be deleted once Ready",
@@ -549,7 +556,7 @@ mod tests {
         }
         assert!(retry_ops.events.borrow().is_empty());
         // Once restored A reaches Ready, cleanup promotes swapping -> rolled_back and deletes leftovers.
-        cleanup_on_ready(&store, "3.2.15", Some(&app_parent), None);
+        cleanup_on_ready(&store, "3.2.15", Some(&app_parent));
         assert!(!backup.exists());
         assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
     }
@@ -1139,7 +1146,7 @@ mod tests {
             ),
             RollbackDecision::NotPending
         );
-        cleanup_on_ready(&store, "3.2.15", Some(&app_parent), None);
+        cleanup_on_ready(&store, "3.2.15", Some(&app_parent));
         assert!(!backup.exists());
         assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
     }

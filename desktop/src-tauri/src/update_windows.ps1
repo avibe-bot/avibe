@@ -19,17 +19,66 @@ function Test-AvibeRealDirectory([string]$Path) {
     return (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) -eq 0)
 }
 
+function Test-AvibeRealFile([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path) -or -not [IO.File]::Exists($Path)) { return $false }
+    return (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) -eq 0)
+}
+
 function Remove-AvibePathNoFollow([string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return }
     $isDir = [IO.Directory]::Exists($Path)
     $isFile = [IO.File]::Exists($Path)
     if (-not $isDir -and -not $isFile) { return }
-    if (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        if ($isDir) { [IO.Directory]::Delete($Path) } else { [IO.File]::Delete($Path) }
-    } elseif ($isDir) {
-        Remove-Item -LiteralPath $Path -Recurse -Force
+    $attrs = [IO.File]::GetAttributes($Path)
+    if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        if ($isDir) { [IO.Directory]::Delete($Path, $false) } else { [IO.File]::Delete($Path) }
+        return
+    }
+    if ($isDir) {
+        foreach ($entry in [IO.Directory]::GetFileSystemEntries($Path)) {
+            Remove-AvibePathNoFollow $entry
+        }
+        if (($attrs -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+            [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        }
+        [IO.Directory]::Delete($Path, $false)
     } else {
+        if (($attrs -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+            [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        }
         [IO.File]::Delete($Path)
+    }
+}
+
+function Clear-AvibeDirectoryContentsNoFollow([string]$Directory) {
+    if (-not (Test-AvibeRealDirectory $Directory)) {
+        throw "Refusing to clear non-real directory: $Directory"
+    }
+    foreach ($entry in [IO.Directory]::GetFileSystemEntries($Directory)) {
+        Remove-AvibePathNoFollow $entry
+    }
+}
+
+function Copy-AvibeDirectoryContentsNoFollow([string]$Source, [string]$Destination) {
+    if (-not (Test-AvibeRealDirectory $Source)) {
+        throw "Copy source is not a real directory: $Source"
+    }
+    if (-not [IO.Directory]::Exists($Destination)) {
+        [IO.Directory]::CreateDirectory($Destination) | Out-Null
+    } elseif (-not (Test-AvibeRealDirectory $Destination)) {
+        throw "Copy destination is not a real directory: $Destination"
+    }
+    foreach ($entry in [IO.Directory]::GetFileSystemEntries($Source)) {
+        $attrs = [IO.File]::GetAttributes($entry)
+        if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to follow reparse point during copy: $entry"
+        }
+        $target = Join-Path $Destination ([IO.Path]::GetFileName($entry))
+        if (($attrs -band [IO.FileAttributes]::Directory) -ne 0) {
+            Copy-AvibeDirectoryContentsNoFollow $entry $target
+        } else {
+            [IO.File]::Copy($entry, $target, $true)
+        }
     }
 }
 
@@ -64,17 +113,18 @@ function Invoke-AvibeSwapDirectory([string]$InstallDir, [string]$SourceDir, [str
     Remove-AvibePathNoFollow $DisplacedDir
     $displaced = $false
     if ([IO.Directory]::Exists($InstallDir)) {
+        if (-not (Test-AvibeRealDirectory $InstallDir)) { throw 'Install directory is not a real directory' }
         # R4: retry ONLY before $InstallDir moves.
         Move-AvibeDirRetry $InstallDir $DisplacedDir
         $displaced = $true
     }
-    # R5: single immediate move with zero retry/delay; restore $DisplacedDir at once on any error.
+    # R5: single immediate move with zero retry/delay; restore $DisplacedDir with retries on error.
     try {
         [IO.Directory]::Move($SourceDir, $InstallDir)
     } catch {
         $swapFailure = $_
         if ($displaced) {
-            try { [IO.Directory]::Move($DisplacedDir, $InstallDir) } catch { }
+            Move-AvibeDirRetry $DisplacedDir $InstallDir
         }
         throw $swapFailure
     }
@@ -82,14 +132,68 @@ function Invoke-AvibeSwapDirectory([string]$InstallDir, [string]$SourceDir, [str
     try { Remove-AvibePathNoFollow $DisplacedDir } catch { }
 }
 
-function Test-AvibeAuthenticodeMatch([string]$BackupExe, [string]$CurrentExe) {
-    $cur = Get-AuthenticodeSignature -LiteralPath $CurrentExe
-    if ($cur.Status -eq 'Valid' -and $cur.SignerCertificate) {
-        $bak = Get-AuthenticodeSignature -LiteralPath $BackupExe
-        if ($bak.Status -ne 'Valid' -or -not $bak.SignerCertificate -or
-            $bak.SignerCertificate.Thumbprint -ine $cur.SignerCertificate.Thumbprint) {
-            throw 'Rollback signature mismatch'
-        }
+function Test-AvibeAuthenticode([string]$FilePath) {
+    if (-not (Test-AvibeRealFile $FilePath)) {
+        throw "Missing or non-real executable: $FilePath"
+    }
+    $sig = Get-AuthenticodeSignature -LiteralPath $FilePath
+    if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or $null -eq $sig.SignerCertificate) {
+        throw "Authenticode signature invalid: $FilePath ($($sig.Status))"
+    }
+    $cert = $sig.SignerCertificate
+    if ($cert.GetNameInfo('SimpleName', $false) -cne 'YUHAO CHEN') {
+        throw 'Unexpected Authenticode publisher'
+    }
+    $eku = @($cert.Extensions |
+        Where-Object { $_.Oid.Value -eq '2.5.29.37' } |
+        ForEach-Object { $_.EnhancedKeyUsages } |
+        Where-Object { $_.Value -eq '1.3.6.1.5.5.7.3.3' })
+    if ($eku.Count -eq 0) {
+        throw 'Missing code-signing EKU'
+    }
+}
+
+function Test-AvibeRollbackTree(
+    [string]$TreeDir,
+    [string]$ExeName,
+    [string]$ExpectedVersion,
+    [string]$ExpectedRuntimeId,
+    [bool]$RequireDriver
+) {
+    if (-not (Test-AvibeRealDirectory $TreeDir)) { throw 'Rollback tree is not a real directory' }
+    if ($ExpectedRuntimeId -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid expected runtime identity' }
+    $exePath = Join-Path $TreeDir $ExeName
+    if (-not (Test-AvibeRealFile $exePath)) { throw 'Rollback executable missing or non-real' }
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
+    if ($info.ProductName -cne 'Avibe' -or $info.ProductVersion -cne $ExpectedVersion) {
+        throw 'Rollback version mismatch'
+    }
+    Test-AvibeAuthenticode $exePath
+    $cuDir = Join-Path $TreeDir 'computer-use'
+    $cuDriver = Join-Path $cuDir 'cua-driver.exe'
+    if ([IO.Directory]::Exists($cuDir) -or [IO.File]::Exists($cuDir)) {
+        if (-not (Test-AvibeRealDirectory $cuDir)) { throw 'Rollback computer-use directory is not real' }
+    }
+    if ($RequireDriver -or [IO.File]::Exists($cuDriver) -or [IO.Directory]::Exists($cuDriver)) {
+        Test-AvibeAuthenticode $cuDriver
+    }
+    $rtDir = Join-Path $TreeDir 'runtime'
+    if (-not (Test-AvibeRealDirectory $rtDir)) { throw 'Rollback runtime directory is not real' }
+    $manifestPath = Join-Path $rtDir 'runtime-manifest.json'
+    if (-not (Test-AvibeRealFile $manifestPath)) { throw 'Rollback runtime manifest missing or non-real' }
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$manifest.archive_sha256 -cne $ExpectedRuntimeId) {
+        throw 'Rollback runtime manifest identity mismatch'
+    }
+    $archiveName = [string]$manifest.archive
+    if ([string]::IsNullOrEmpty($archiveName) -or $archiveName.Contains('\') -or $archiveName.Contains('/') -or $archiveName -in @('.', '..')) {
+        throw 'Rollback runtime archive name invalid'
+    }
+    $archivePath = Join-Path $rtDir $archiveName
+    if (-not (Test-AvibeRealFile $archivePath)) { throw 'Rollback runtime archive missing or non-real' }
+    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+    if ($actualHash -ine $ExpectedRuntimeId) {
+        throw 'Rollback runtime archive hash mismatch'
     }
 }
 
@@ -113,15 +217,31 @@ function Invoke-AvibeReplacement($requestData) {
             throw 'requires_host'
         }
         if ($hasRollbackBackup) {
-            $backupParent = [IO.Path]::GetDirectoryName($backup)
-            [IO.Directory]::CreateDirectory($backupParent) | Out-Null
+            if (-not (Test-AvibeRealDirectory $requestData.directory)) { throw 'Install directory is not a real directory' }
+            $parent = [IO.Path]::GetDirectoryName($requestData.directory)
+            if (-not (Test-AvibeRealDirectory $parent)) { throw 'Install parent directory is not real' }
+            if ([IO.Path]::GetDirectoryName($backup).TrimEnd('\') -ine $parent.TrimEnd('\')) {
+                throw 'Rollback backup must reside beside the installation directory'
+            }
             $backupStaging = "$backup.staging"
             Remove-AvibePathNoFollow $backupStaging
-            Copy-Item -LiteralPath $requestData.directory -Destination $backupStaging -Recurse
+            try {
+                Copy-AvibeDirectoryContentsNoFollow $requestData.directory $backupStaging
+            } catch {
+                # Disk full / IO error: delete partial copy before touching installation or ready.
+                try { Remove-AvibePathNoFollow $backupStaging } catch { }
+                throw
+            }
             Remove-AvibePathNoFollow $backup
             Move-AvibeDirRetry $backupStaging $backup
         } else {
-            Copy-Item -LiteralPath $requestData.directory -Destination $backup -Recurse
+            Remove-AvibePathNoFollow $backup
+            try {
+                Copy-AvibeDirectoryContentsNoFollow $requestData.directory $backup
+            } catch {
+                try { Remove-AvibePathNoFollow $backup } catch { }
+                throw
+            }
         }
         [IO.File]::WriteAllText($ready, 'ready')
         Wait-Process -Id $requestData.pid -ErrorAction SilentlyContinue
@@ -138,30 +258,20 @@ function Invoke-AvibeReplacement($requestData) {
         $failure = $_
         if ($started) {
             try {
-                # Copy the kept backup to a same-volume stage and restore rename-first
-                # so the backup stays intact and no partial files from the failed installer mix in.
-                $parent = [IO.Path]::GetDirectoryName($requestData.directory)
-                $stageDir = Join-Path $parent '.avibe-rollback-stage'
-                $displacedDir = Join-Path $parent '.avibe-rollback-displaced'
-                $staged = $false
-                try {
-                    Remove-AvibePathNoFollow $stageDir
-                    Copy-Item -LiteralPath $backup -Destination $stageDir -Recurse
-                    $staged = $true
-                } catch {
-                    $staged = $false
-                }
-                if ($staged) {
-                    try {
-                        Invoke-AvibeSwapDirectory $requestData.directory $stageDir $displacedDir
-                    } finally {
-                        try { Remove-AvibePathNoFollow $stageDir } catch { }
-                    }
+                if (-not (Test-AvibeRealDirectory $backup)) { throw 'Complete backup missing; leaving installation untouched' }
+                if ($hasRollbackBackup) {
+                    # B2: sibling backup goes straight into $INSTDIR by rename (zero copy, zero disk-full risk).
+                    $parent = [IO.Path]::GetDirectoryName($requestData.directory)
+                    $displacedDir = Join-Path $parent '.avibe-rollback-displaced'
+                    Invoke-AvibeSwapDirectory $requestData.directory $backup $displacedDir
                 } else {
-                    if (Test-Path -LiteralPath $requestData.directory) {
-                        Remove-Item -LiteralPath $requestData.directory -Recurse -Force
+                    # B3: parent may not be writable; empty $INSTDIR in place without deleting $INSTDIR itself.
+                    if ([IO.Directory]::Exists($requestData.directory)) {
+                        Clear-AvibeDirectoryContentsNoFollow $requestData.directory
+                    } else {
+                        [IO.Directory]::CreateDirectory($requestData.directory) | Out-Null
                     }
-                    Copy-Item -LiteralPath $backup -Destination $requestData.directory -Recurse -Force
+                    Copy-AvibeDirectoryContentsNoFollow $backup $requestData.directory
                 }
                 Start-Process -FilePath $requestData.executable
             } catch {
@@ -175,47 +285,45 @@ function Invoke-AvibeReplacement($requestData) {
 function Invoke-AvibeRollback($requestData) {
     $ready = Join-Path $requestData.staging 'ready'
     $backup = [string]$requestData.backup
+    $expectedRuntimeId = if ($requestData.PSObject.Properties['expectedRuntimeId']) { [string]$requestData.expectedRuntimeId } else { '' }
     $parent = [IO.Path]::GetDirectoryName($requestData.directory)
+    $exeName = [IO.Path]::GetFileName($requestData.executable)
     $started = $false
-    $crossVolumeStage = $null
+    $swapped = $false
     try {
         if (-not (Test-AvibeRealDirectory $requestData.directory)) { throw 'Install directory is not a real directory' }
-        if (-not (Test-AvibeRealDirectory $backup)) { throw 'Rollback backup is not a real directory' }
-        $backupExe = Join-Path $backup ([IO.Path]::GetFileName($requestData.executable))
-        if (-not [IO.File]::Exists($backupExe)) { throw 'Rollback executable missing' }
-        if (([IO.File]::GetAttributes($backupExe) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw 'Rollback executable is a reparse point'
+        if (-not (Test-AvibeRealDirectory $parent)) { throw 'Install parent directory is not real' }
+        if ([IO.Path]::GetDirectoryName($backup).TrimEnd('\') -ine $parent.TrimEnd('\')) {
+            throw 'Rollback backup must reside beside the installation directory'
         }
-        $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($backupExe)
-        if ($info.ProductName -cne 'Avibe' -or $info.ProductVersion -cne $requestData.version) {
-            throw 'Rollback version mismatch'
-        }
-        Test-AvibeAuthenticodeMatch $backupExe $requestData.executable
+        $requireDriver = [IO.File]::Exists((Join-Path $requestData.directory 'computer-use\cua-driver.exe'))
+        # Check 1 (before ready): verify running binary + backup tree fail-closed.
+        Test-AvibeAuthenticode $requestData.executable
+        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId $requireDriver
         $probe = Join-Path $parent ('.avibe-rb-' + [Guid]::NewGuid().ToString() + '.probe')
         [IO.File]::WriteAllText($probe, '')
         Remove-Item -LiteralPath $probe
-        if ([IO.Path]::GetPathRoot($backup) -ine [IO.Path]::GetPathRoot($requestData.directory)) {
-            $crossVolumeStage = Join-Path $parent '.avibe-rollback-stage'
-            Remove-AvibePathNoFollow $crossVolumeStage
-            Copy-Item -LiteralPath $backup -Destination $crossVolumeStage -Recurse
-        }
-        $swapSource = if ($crossVolumeStage) { $crossVolumeStage } else { $backup }
         [IO.File]::WriteAllText($ready, 'ready')
         Wait-Process -Id $requestData.pid -ErrorAction SilentlyContinue
         $started = $true
+        # Check 2 (after wait, immediately before swap): re-verify install dir, parent, running exe, and backup.
+        if (-not (Test-AvibeRealDirectory $requestData.directory)) { throw 'Install directory changed before swap' }
+        if (-not (Test-AvibeRealDirectory $parent)) { throw 'Install parent directory changed before swap' }
+        Test-AvibeAuthenticode $requestData.executable
+        Test-AvibeRollbackTree $backup $exeName $requestData.version $expectedRuntimeId $requireDriver
         $displacedDir = Join-Path $parent '.avibe-rollback-displaced'
-        Invoke-AvibeSwapDirectory $requestData.directory $swapSource $displacedDir
-        if ($crossVolumeStage) {
-            try { Remove-AvibePathNoFollow $backup } catch { }
-        }
+        Invoke-AvibeSwapDirectory $requestData.directory $backup $displacedDir
+        $swapped = $true
+        # Check 3 (after swap, immediately before start): verify the installed restored tree before launching it.
+        Test-AvibeRollbackTree $requestData.directory $exeName $requestData.version $expectedRuntimeId $requireDriver
         Start-Process -FilePath $requestData.executable
     } catch {
         $failure = $_
-        if (-not $started -and $crossVolumeStage) {
-            try { Remove-AvibePathNoFollow $crossVolumeStage } catch { }
-        }
-        if ($started -and [IO.File]::Exists($requestData.executable)) {
-            try { Start-Process -FilePath $requestData.executable } catch { }
+        if ($started -and (-not $swapped) -and (Test-AvibeRealFile $requestData.executable)) {
+            try {
+                Test-AvibeAuthenticode $requestData.executable
+                Start-Process -FilePath $requestData.executable
+            } catch { }
         }
         throw $failure
     }
@@ -238,7 +346,7 @@ try {
     } else {
         Invoke-AvibeReplacement $requestData
     }
-    Remove-Item -LiteralPath $requestData.staging -Recurse -Force
+    Remove-AvibePathNoFollow $requestData.staging
 } catch {
     $_ | Out-String | Set-Content -LiteralPath (Join-Path $requestData.staging 'error.txt')
     if ($action -ne 'rollback' -and (Test-Path -LiteralPath (Join-Path $requestData.staging 'ready'))) {

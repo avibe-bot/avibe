@@ -571,17 +571,50 @@ fn startup_remote_request_outcome(request: &RemoteRequestStatus, current: &str) 
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn rollback_matches_restored_version(
+    rec: &avibe_runtime_host::update_rollback::UpdateRollbackRecord,
+    current: &str,
+    target: &str,
+) -> bool {
+    use avibe_runtime_host::update_rollback::UpdateRollbackState as S;
+    matches!(rec.state, S::Swapping | S::RolledBack) && rec.from_version == current && rec.to_version == target
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn startup_remote_request_outcome_with_rollback(
+    request: &RemoteRequestStatus,
+    current: &str,
+    rollback: Option<&avibe_runtime_host::update_rollback::UpdateRollbackRecord>,
+) -> Option<Settlement> {
+    if request.phase == RemoteRequestPhase::Restarting
+        && rollback.is_some_and(|rec| rollback_matches_restored_version(rec, current, &request.target))
+    {
+        // Defer settling "rolled_back" until the restored old version proves Ready.
+        return None;
+    }
+    startup_remote_request_outcome(request, current)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_rollback_record(app: &AppHandle) -> Option<avibe_runtime_host::update_rollback::UpdateRollbackRecord> {
+    use avibe_runtime_host::update_rollback::{UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
+    let dir = app.path().app_local_data_dir().ok()?;
+    UpdateRollbackStore::new(dir.join(UPDATE_ROLLBACK_FILE))
+        .read()
+        .ok()
+        .flatten()
+}
+
 fn promote_startup_failed_remote(
     state: &mut State,
-    current: &str,
+    target: &str,
     phase: RemoteRequestPhase,
     error_code: Option<&str>,
     now: SystemTime,
 ) -> bool {
     let Some(req) = state.remote_request.as_ref().filter(|r| {
-        r.phase == RemoteRequestPhase::Failed
-            && r.error_code.as_deref() == Some("startup_failed")
-            && r.target == current
+        r.phase == RemoteRequestPhase::Failed && r.error_code.as_deref() == Some("startup_failed") && r.target == target
     }) else {
         return false;
     };
@@ -596,12 +629,16 @@ fn promote_startup_failed_remote(
     true
 }
 
-fn promote_startup_failed_remote_app(app: &AppHandle, phase: RemoteRequestPhase, error_code: Option<&str>) {
-    let current = app.package_info().version.to_string();
+fn promote_startup_failed_remote_for_target(
+    app: &AppHandle,
+    target: &str,
+    phase: RemoteRequestPhase,
+    error_code: Option<&str>,
+) {
     if app.try_state::<Updater>().is_some_and(|u| {
         promote_startup_failed_remote(
             &mut u.state.lock().expect("updater state"),
-            &current,
+            target,
             phase,
             error_code,
             SystemTime::now(),
@@ -612,12 +649,11 @@ fn promote_startup_failed_remote_app(app: &AppHandle, phase: RemoteRequestPhase,
     }
 }
 
-fn settle_restarting_remote(app: &AppHandle, outcome: Settlement) {
-    let current = app.package_info().version.to_string();
+fn settle_restarting_remote_for_target(app: &AppHandle, target: &str, outcome: Settlement) {
     let Some(req) = app
         .try_state::<Updater>()
         .and_then(|u| u.state.lock().expect("updater state").remote_request.clone())
-        .filter(|r| r.phase == RemoteRequestPhase::Restarting && r.target == current)
+        .filter(|r| r.phase == RemoteRequestPhase::Restarting && r.target == target)
     else {
         return;
     };
@@ -631,25 +667,42 @@ fn settle_restarting_remote(app: &AppHandle, outcome: Settlement) {
     );
 }
 
+fn settle_restarting_remote(app: &AppHandle, outcome: Settlement) {
+    let current = app.package_info().version.to_string();
+    settle_restarting_remote_for_target(app, &current, outcome);
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn is_installing_update(state: &State) -> bool {
     matches!(state.phase, Phase::Downloading | Phase::Installing | Phase::Installed) || state.install.is_some()
 }
 
 pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
-    settle_restarting_remote(app, Settlement::Completed);
-    promote_startup_failed_remote_app(app, RemoteRequestPhase::Completed, None);
+    let current = app.package_info().version.to_string();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let rollback = read_rollback_record(app);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let restored_failed_target = rollback
+        .as_ref()
+        .filter(|rec| rollback_matches_restored_version(rec, &current, &rec.to_version))
+        .map(|rec| rec.to_version.clone());
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let restored_failed_target: Option<String> = None;
+
+    if let Some(failed_target) = restored_failed_target {
+        settle_restarting_remote_for_target(app, &failed_target, Settlement::Failed("rolled_back"));
+        promote_startup_failed_remote_for_target(app, &failed_target, RemoteRequestPhase::Failed, Some("rolled_back"));
+    } else {
+        settle_restarting_remote_for_target(app, &current, Settlement::Completed);
+        promote_startup_failed_remote_for_target(app, &current, RemoteRequestPhase::Completed, None);
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(data_dir) = app.path().app_local_data_dir() {
-        let current = app.package_info().version.to_string();
-        use avibe_runtime_host::update_rollback::{
-            cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE, WINDOWS_FALLBACK_BACKUP_DIR_NAME,
-        };
-        let (app_clone, store, app_parent, fallback_dir) = (
+        use avibe_runtime_host::update_rollback::{cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
+        let (app_clone, store, app_parent) = (
             app.clone(),
             UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE)),
             super::update_install::current_rollback_app_parent(),
-            cfg!(target_os = "windows").then(|| data_dir.join(WINDOWS_FALLBACK_BACKUP_DIR_NAME)),
         );
         drop(tokio::task::spawn_blocking(move || {
             let Ok(_fs_lock) = super::update_install::install_fs_lock().try_lock() else {
@@ -659,7 +712,7 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
                 .try_state::<Updater>()
                 .is_some_and(|u| is_installing_update(&u.state.lock().expect("updater state")))
             {
-                cleanup_on_ready(&store, &current, app_parent.as_deref(), fallback_dir.as_deref());
+                cleanup_on_ready(&store, &current, app_parent.as_deref());
             }
         }));
     }
@@ -668,6 +721,13 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
 pub(crate) fn on_bootstrap_failed(app: &AppHandle) {
     if !super::is_exiting(app) {
         settle_restarting_remote(app, Settlement::Failed("startup_failed"));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(rec) = read_rollback_record(app) {
+            let current = app.package_info().version.to_string();
+            if rollback_matches_restored_version(&rec, &current, &rec.to_version) {
+                settle_restarting_remote_for_target(app, &rec.to_version, Settlement::Failed("startup_failed"));
+            }
+        }
     }
 }
 
@@ -702,8 +762,13 @@ pub(crate) async fn handle_launch_failure(
                 pending
             })
         }
-        fn check_old_bundle_and_db(&self, backup: &Path, version: &str) -> Option<DatabaseRevisionCheck> {
-            super::update_install::verify_rollback_backup(backup, version).then(|| {
+        fn check_old_bundle_and_db(
+            &self,
+            backup: &Path,
+            version: &str,
+            expected_bundle_runtime_id: Option<&str>,
+        ) -> Option<DatabaseRevisionCheck> {
+            super::update_install::verify_rollback_backup(backup, version, expected_bundle_runtime_id).then(|| {
                 current_avibe_home().map_or(DatabaseRevisionCheck::Unavailable, |home| {
                     check_bundle_database_compatibility_for_rollback(
                         &super::update_install::rollback_runtime_dir(backup),
@@ -734,10 +799,27 @@ pub(crate) async fn handle_launch_failure(
                 .map_or_else(|| self.data_dir.join("update-skipped.json"), |u| u.skipped_path.clone());
             persist_skipped_version(&path, bad_version)
         }
-        fn swap_and_launch_old(&self, backup: &Path, version: &str) -> Result<SwapOutcome, String> {
-            super::update_install::rollback_and_restart(&self.app, backup, version, || {
-                settle_restarting_remote(&self.app, Settlement::Failed("rolled_back"));
-                promote_startup_failed_remote_app(&self.app, RemoteRequestPhase::Failed, Some("rolled_back"));
+        fn swap_and_launch_old(
+            &self,
+            backup: &Path,
+            version: &str,
+            expected_bundle_runtime_id: Option<&str>,
+        ) -> Result<SwapOutcome, String> {
+            super::update_install::rollback_and_restart(&self.app, backup, version, expected_bundle_runtime_id, || {
+                // On macOS the in-process swap already succeeded; on Windows the
+                // detached helper has not swapped yet, so Windows settles
+                // "rolled_back" only when the restored previous app reaches Ready.
+                #[cfg(target_os = "macos")]
+                {
+                    let current = self.app.package_info().version.to_string();
+                    settle_restarting_remote_for_target(&self.app, &current, Settlement::Failed("rolled_back"));
+                    promote_startup_failed_remote_for_target(
+                        &self.app,
+                        &current,
+                        RemoteRequestPhase::Failed,
+                        Some("rolled_back"),
+                    );
+                }
             })
         }
         fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
@@ -752,7 +834,7 @@ pub(crate) async fn handle_launch_failure(
     };
     let (current, backup_path, status_owned) = (
         app.package_info().version.to_string(),
-        super::update_install::find_rollback_backup(&data_dir),
+        super::update_install::find_rollback_backup(),
         status.clone(),
     );
     let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
@@ -788,7 +870,12 @@ fn reconcile_remote_request_on_startup(app: &AppHandle) {
     let Some(request) = request else {
         return;
     };
-    let Some(outcome) = startup_remote_request_outcome(&request, &app.package_info().version.to_string()) else {
+    let current = app.package_info().version.to_string();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let outcome = startup_remote_request_outcome_with_rollback(&request, &current, read_rollback_record(app).as_ref());
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let outcome = startup_remote_request_outcome(&request, &current);
+    let Some(outcome) = outcome else {
         return;
     };
     settle_update(
@@ -3160,6 +3247,46 @@ mod tests {
         assert!(!is_installing_update(&state));
         state.install = Some(LocalInstall::start("3.2.5".into(), SystemTime::now()));
         assert!(is_installing_update(&state));
+    }
+
+    #[test]
+    fn restored_old_version_defers_rolled_back_receipt_until_ready() {
+        use avibe_runtime_host::update_rollback::{UpdateRollbackRecord, UpdateRollbackState};
+
+        let restarting = RemoteRequestStatus::new(
+            "req-rb",
+            "3.2.5",
+            RemoteRequestPhase::Restarting,
+            None,
+            None,
+            SystemTime::UNIX_EPOCH,
+        );
+        let swapping = UpdateRollbackRecord::pending("3.2.4", "3.2.5", None).transition(UpdateRollbackState::Swapping);
+        // Without a matching rollback record, starting 3.2.4 while Restarting 3.2.5 is a version mismatch.
+        assert_eq!(
+            startup_remote_request_outcome_with_rollback(&restarting, "3.2.4", None),
+            Some(Settlement::RestartVersionMismatch)
+        );
+        // With Swapping(3.2.4 -> 3.2.5), starting 3.2.4 leaves Restarting pending until Ready.
+        assert_eq!(
+            startup_remote_request_outcome_with_rollback(&restarting, "3.2.4", Some(&swapping)),
+            None
+        );
+        // Starting 3.2.5 (e.g. R4/R5 failed and helper relaunched B) leaves Restarting pending too.
+        assert_eq!(
+            startup_remote_request_outcome_with_rollback(&restarting, "3.2.5", Some(&swapping)),
+            None
+        );
+        // A different target or pending_verification record does not suppress RestartVersionMismatch.
+        let pending = UpdateRollbackRecord::pending("3.2.4", "3.2.5", None);
+        assert_eq!(
+            startup_remote_request_outcome_with_rollback(&restarting, "3.2.4", Some(&pending)),
+            Some(Settlement::RestartVersionMismatch)
+        );
+        // Only the restored version's matching target settles rolled_back; unrelated target does not.
+        assert!(rollback_matches_restored_version(&swapping, "3.2.4", "3.2.5"));
+        assert!(!rollback_matches_restored_version(&swapping, "3.2.5", "3.2.5"));
+        assert!(!rollback_matches_restored_version(&swapping, "3.2.4", "3.2.6"));
     }
 
     fn pending_request(id: &str, target: &str, created: u64, ttl: u64) -> DesktopUpdateRequest {

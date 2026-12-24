@@ -97,7 +97,7 @@ pub(crate) fn current_rollback_app_parent() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn find_rollback_backup(_data_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_rollback_backup() -> Option<PathBuf> {
     current_rollback_app_parent().map(|p| p.join(avibe_runtime_host::update_rollback::MACOS_ROLLBACK_BACKUP_NAME))
 }
 
@@ -112,7 +112,7 @@ pub(crate) fn verify_macos_rollback_bundle(backup: &Path, version: &str) -> bool
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_rollback_backup(backup: &Path, version: &str) -> bool {
+pub(crate) fn verify_rollback_backup(backup: &Path, version: &str, _expected_bundle_runtime_id: Option<&str>) -> bool {
     verify_macos_rollback_bundle(backup, version)
 }
 
@@ -122,6 +122,7 @@ pub(crate) fn rollback_and_restart(
     app: &AppHandle,
     backup: &Path,
     version: &str,
+    _expected_bundle_runtime_id: Option<&str>,
     before_restart: impl FnOnce(),
 ) -> Result<avibe_runtime_host::update_rollback::SwapOutcome, String> {
     use avibe_runtime_host::update_rollback::{SwapFs, SwapOutcome};
@@ -269,9 +270,29 @@ pub fn install_with_before_exit(
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let directory = current.parent().ok_or("missing installation directory")?;
     let data_dir = app.path().app_local_data_dir().ok();
-    let rollback_backup = data_dir
-        .as_deref()
-        .map(|d| windows_rollback_backup_target(directory, d));
+    // Read the installation's own manifest identity BEFORE copying the backup (B5).
+    let from_bundle_runtime_id =
+        avibe_runtime_host::private_runtime::read_bundle_runtime_id(&directory.join("runtime"));
+    let rollback_backup = match windows_rollback_backup_target(directory) {
+        Ok(backup) if from_bundle_runtime_id.is_some() => Some(backup),
+        Ok(_) => {
+            if let Some(shell) = app.try_state::<super::Shell>() {
+                shell.diagnostics.record(
+                    "update.rollback.backup_skipped",
+                    &[("reason", "runtime_manifest_missing".into())],
+                );
+            }
+            None
+        }
+        Err(reason) => {
+            if let Some(shell) = app.try_state::<super::Shell>() {
+                shell
+                    .diagnostics
+                    .record("update.rollback.backup_skipped", &[("reason", reason.into())]);
+            }
+            None
+        }
+    };
     let staging = tempfile::Builder::new()
         .prefix("avibe-update-")
         .tempdir()
@@ -325,18 +346,20 @@ pub fn install_with_before_exit(
         }
         return Err(error);
     }
-    if let (Some(dir), Some(backup)) = (&data_dir, &rollback_backup) {
+    if let Some(dir) = &data_dir {
         let store = UpdateRollbackStore::new(dir.join(UPDATE_ROLLBACK_FILE));
-        let from_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
-        if let Err(error) = store.write(&UpdateRollbackRecord::pending(
-            app.package_info().version.to_string(),
-            version,
-            from_id,
-        )) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = remove_path_no_follow(backup);
-            return Err(format!("rollback state write: {error}"));
+        if let Some(backup) = &rollback_backup {
+            let from_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
+            let record = UpdateRollbackRecord::pending(app.package_info().version.to_string(), version, from_id)
+                .with_bundle_runtime_id(from_bundle_runtime_id);
+            if let Err(error) = store.write(&record) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = remove_path_no_follow(backup);
+                return Err(format!("rollback state write: {error}"));
+            }
+        } else {
+            let _ = store.clear();
         }
     }
     before_exit();
@@ -408,18 +431,22 @@ fn is_real_windows_entry(path: &Path, want_dir: bool) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_rollback_backup_target(install_dir: &Path, data_dir: &Path) -> PathBuf {
-    use avibe_runtime_host::update_rollback::{WINDOWS_FALLBACK_BACKUP_DIR_NAME, WINDOWS_ROLLBACK_BACKUP_NAME};
-    if let Some(parent) = install_dir.parent().filter(|p| is_real_windows_entry(p, true)) {
-        if tempfile::Builder::new()
-            .prefix(".avibe-rb-probe-")
-            .tempfile_in(parent)
-            .is_ok()
-        {
-            return parent.join(WINDOWS_ROLLBACK_BACKUP_NAME);
-        }
+fn windows_rollback_backup_target(install_dir: &Path) -> Result<PathBuf, &'static str> {
+    use avibe_runtime_host::update_rollback::WINDOWS_ROLLBACK_BACKUP_NAME;
+    if !is_real_windows_entry(install_dir, true) {
+        return Err("install_dir_not_real");
     }
-    data_dir.join(WINDOWS_FALLBACK_BACKUP_DIR_NAME).join("previous")
+    let Some(parent) = install_dir.parent().filter(|p| is_real_windows_entry(p, true)) else {
+        return Err("parent_not_real");
+    };
+    if tempfile::Builder::new()
+        .prefix(".avibe-rb-probe-")
+        .tempfile_in(parent)
+        .is_err()
+    {
+        return Err("parent_unwritable");
+    }
+    Ok(parent.join(WINDOWS_ROLLBACK_BACKUP_NAME))
 }
 
 #[cfg(target_os = "windows")]
@@ -428,15 +455,19 @@ pub(crate) fn current_rollback_app_parent() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn find_rollback_backup(data_dir: &Path) -> Option<PathBuf> {
-    use avibe_runtime_host::update_rollback::{WINDOWS_FALLBACK_BACKUP_DIR_NAME, WINDOWS_ROLLBACK_BACKUP_NAME};
-    [
-        current_rollback_app_parent().map(|p| p.join(WINDOWS_ROLLBACK_BACKUP_NAME)),
-        Some(data_dir.join(WINDOWS_FALLBACK_BACKUP_DIR_NAME).join("previous")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|candidate| is_real_windows_entry(candidate, true))
+pub(crate) fn find_rollback_backup() -> Option<PathBuf> {
+    use avibe_runtime_host::update_rollback::WINDOWS_ROLLBACK_BACKUP_NAME;
+    let exe = std::env::current_exe().ok()?;
+    let install_dir = exe.parent()?;
+    if !is_real_windows_entry(install_dir, true) {
+        return None;
+    }
+    let parent = install_dir.parent()?;
+    if !is_real_windows_entry(parent, true) {
+        return None;
+    }
+    let candidate = parent.join(WINDOWS_ROLLBACK_BACKUP_NAME);
+    is_real_windows_entry(&candidate, true).then_some(candidate)
 }
 
 #[cfg(target_os = "windows")]
@@ -445,40 +476,69 @@ pub(crate) fn rollback_runtime_dir(backup: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn verify_rollback_backup(backup: &Path, expected_version: &str) -> bool {
+fn verify_windows_rollback_backup_at(
+    current_exe: &Path,
+    backup: &Path,
+    expected_version: &str,
+    expected_bundle_runtime_id: Option<&str>,
+) -> bool {
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
-    let Ok(current_exe) = std::env::current_exe() else {
+    let Some(expected_rt_id) = expected_bundle_runtime_id.filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    let Some(current_dir) = current_exe.parent() else {
         return false;
     };
     let Some(backup_exe) = current_exe.file_name().map(|n| backup.join(n)) else {
         return false;
     };
-    if !is_real_windows_entry(backup, true)
+    if !is_real_windows_entry(current_dir, true)
+        || !is_real_windows_entry(current_exe, false)
+        || !is_real_windows_entry(backup, true)
         || !is_real_windows_entry(&backup_exe, false)
-        || !is_real_windows_entry(&backup.join("runtime"), true)
-        || !is_real_windows_entry(&backup.join("runtime").join("runtime-manifest.json"), false)
     {
+        return false;
+    }
+    if !avibe_runtime_host::private_runtime::verify_bundle_runtime_id(&backup.join("runtime"), expected_rt_id) {
+        return false;
+    }
+    let backup_cu_dir = backup.join("computer-use");
+    if std::fs::symlink_metadata(&backup_cu_dir).is_ok() && !is_real_windows_entry(&backup_cu_dir, true) {
+        return false;
+    }
+    let backup_driver = backup_cu_dir.join("cua-driver.exe");
+    let current_driver = current_dir.join("computer-use").join("cua-driver.exe");
+    let need_driver =
+        std::fs::symlink_metadata(&backup_driver).is_ok() || std::fs::symlink_metadata(&current_driver).is_ok();
+    if need_driver && !is_real_windows_entry(&backup_driver, false) {
         return false;
     }
     let Ok(powershell) = windows_powershell_path() else {
         return false;
     };
+    // Fail-closed Authenticode verification pinned to our publisher SimpleName +
+    // code-signing EKU (no issuer/expiry/thumbprint pin so certificate rotation works).
     let script = concat!(
         "$ErrorActionPreference='Stop';",
+        "function Verify-Pe([string]$p){",
+        "$s=Get-AuthenticodeSignature -LiteralPath $p;",
+        "if($s.Status -ne 'Valid' -or $s.SignatureType -ne 'Authenticode' -or $null -eq $s.SignerCertificate){exit 1};",
+        "$c=$s.SignerCertificate;",
+        "if($c.GetNameInfo('SimpleName',$false) -cne 'YUHAO CHEN'){exit 1};",
+        "$e=@($c.Extensions|Where-Object{$_.Oid.Value -eq '2.5.29.37'}|ForEach-Object{$_.EnhancedKeyUsages}|Where-Object{$_.Value -eq '1.3.6.1.5.5.7.3.3'});",
+        "if($e.Count -eq 0){exit 1}};",
         "$i=[System.Diagnostics.FileVersionInfo]::GetVersionInfo($env:AVIBE_RB_BACKUP_EXE);",
         "if($i.ProductName -cne 'Avibe' -or $i.ProductVersion -cne $env:AVIBE_RB_VERSION){exit 1};",
-        "$c=Get-AuthenticodeSignature -LiteralPath $env:AVIBE_RB_CURRENT_EXE;",
-        "if($c.Status -eq 'Valid' -and $c.SignerCertificate){",
-        "$b=Get-AuthenticodeSignature -LiteralPath $env:AVIBE_RB_BACKUP_EXE;",
-        "if($b.Status -ne 'Valid' -or -not $b.SignerCertificate -or ",
-        "$b.SignerCertificate.Thumbprint -ine $c.SignerCertificate.Thumbprint){exit 1}}",
+        "Verify-Pe $env:AVIBE_RB_CURRENT_EXE;",
+        "Verify-Pe $env:AVIBE_RB_BACKUP_EXE;",
+        "if(-not [string]::IsNullOrEmpty($env:AVIBE_RB_BACKUP_DRIVER)){Verify-Pe $env:AVIBE_RB_BACKUP_DRIVER}",
     );
-    let Ok(mut child) = Command::new(powershell)
-        .current_dir(std::env::temp_dir())
+    let mut cmd = Command::new(powershell);
+    cmd.current_dir(std::env::temp_dir())
         .creation_flags(0x08000000)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env(
@@ -490,11 +550,18 @@ pub(crate) fn verify_rollback_backup(backup: &Path, expected_version: &str) -> b
             strip_windows_verbatim(&current_exe.to_string_lossy()),
         )
         .env("AVIBE_RB_VERSION", expected_version)
+        .env(
+            "AVIBE_RB_BACKUP_DRIVER",
+            if need_driver {
+                strip_windows_verbatim(&backup_driver.to_string_lossy())
+            } else {
+                String::new()
+            },
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
         return false;
     };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -511,16 +578,34 @@ pub(crate) fn verify_rollback_backup(backup: &Path, expected_version: &str) -> b
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_rollback_backup(
+    backup: &Path,
+    expected_version: &str,
+    expected_bundle_runtime_id: Option<&str>,
+) -> bool {
+    std::env::current_exe().ok().is_some_and(|cur| {
+        verify_windows_rollback_backup_at(&cur, backup, expected_version, expected_bundle_runtime_id)
+    })
+}
+
 /// Caller holds `install_fs_lock()`.
 #[cfg(target_os = "windows")]
 pub(crate) fn rollback_and_restart(
     app: &AppHandle,
     backup: &Path,
     version: &str,
+    expected_bundle_runtime_id: Option<&str>,
     before_restart: impl FnOnce(),
 ) -> Result<avibe_runtime_host::update_rollback::SwapOutcome, String> {
     use avibe_runtime_host::update_rollback::SwapOutcome;
     use std::time::{Duration, Instant};
+    let expected_rt_id = expected_bundle_runtime_id
+        .filter(|id| !id.is_empty())
+        .ok_or("missing expected rollback runtime identity")?;
+    if !verify_rollback_backup(backup, version, Some(expected_rt_id)) {
+        return Err("rollback backup verification failed".into());
+    }
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let directory = current.parent().ok_or("missing installation directory")?;
     let staging = tempfile::Builder::new()
@@ -531,7 +616,8 @@ pub(crate) fn rollback_and_restart(
     let payload = serde_json::json!({
         "action": "rollback",
         "pid": std::process::id(), "directory": directory, "executable": current,
-        "backup": backup, "version": version, "staging": staging.path(),
+        "backup": backup, "version": version, "expectedRuntimeId": expected_rt_id,
+        "staging": staging.path(),
         "errorTitle": catalog.title, "errorMessage": catalog.install_failed,
     });
     let mut child = spawn_windows_update_helper(
@@ -825,17 +911,105 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_rollback_backup_target_prefers_writable_sibling_outside_temp() {
+    fn windows_rollback_backup_target_requires_real_install_dir_and_writable_real_parent() {
+        use std::process::Command;
+
         let root = tempfile::tempdir().unwrap();
         let install_dir = root.path().join("Avibe");
-        let data_dir = root.path().join("Data");
         std::fs::create_dir_all(&install_dir).unwrap();
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let target = windows_rollback_backup_target(&install_dir, &data_dir);
         assert_eq!(
-            target,
-            root.path()
-                .join(avibe_runtime_host::update_rollback::WINDOWS_ROLLBACK_BACKUP_NAME)
+            windows_rollback_backup_target(&install_dir),
+            Ok(root
+                .path()
+                .join(avibe_runtime_host::update_rollback::WINDOWS_ROLLBACK_BACKUP_NAME))
         );
+
+        // B4: installation directory that is itself a junction keeps no rollback backup.
+        let junction_install = root.path().join("AvibeJunction");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_install)
+            .arg(&install_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            windows_rollback_backup_target(&junction_install),
+            Err("install_dir_not_real")
+        );
+        let _ = std::fs::remove_dir(&junction_install);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_verify_rollback_backup_fails_closed_on_unsigned_or_missing_runtime_id() {
+        let root = tempfile::tempdir().unwrap();
+        let current_dir = root.path().join("Avibe");
+        let backup_dir = root
+            .path()
+            .join(avibe_runtime_host::update_rollback::WINDOWS_ROLLBACK_BACKUP_NAME);
+        let rt_dir = backup_dir.join("runtime");
+        std::fs::create_dir_all(&current_dir).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let cur_exe = current_dir.join("avibe-desktop.exe");
+        let bak_exe = backup_dir.join("avibe-desktop.exe");
+        std::fs::copy(&exe, &cur_exe).unwrap();
+        std::fs::copy(&exe, &bak_exe).unwrap();
+
+        let payload = b"test-runtime-zip-payload";
+        let payload_sha = "006f838a382e673593f24231a2ddf966321027271866f82a6f20b7f76430499f";
+        std::fs::write(rt_dir.join("runtime.zip"), payload).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": 2,
+            "runtime_version": "3.2.15",
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "archive": "runtime.zip",
+            "archive_sha256": payload_sha,
+            "archive_size": payload.len(),
+            "unpacked_size": 100,
+            "entry_count": 1,
+            "tree_sha256": "b".repeat(64),
+            "python_entrypoint": "python/python.exe",
+            "node_entrypoint": "tools/node.exe",
+            "npm_entrypoint": "tools/npm-cli.js",
+            "python_distribution": { "url": "https://example.invalid/py.zip", "sha256": "c".repeat(64) },
+            "node_distribution": { "url": "https://example.invalid/node.zip", "sha256": "d".repeat(64) },
+            "npm_version": "10.0.0",
+            "avibe_wheel": { "name": "avibe-3.2.15-py3-none-any.whl", "sha256": "e".repeat(64) },
+        });
+        std::fs::write(
+            rt_dir.join("runtime-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        // Confirm the runtime manifest & archive themselves verify cleanly so the check below
+        // genuinely reaches the fail-closed Authenticode verification on unsigned PEs.
+        assert!(avibe_runtime_host::private_runtime::verify_bundle_runtime_id(
+            &rt_dir,
+            payload_sha
+        ));
+
+        // Missing or mismatched runtime id fails closed.
+        assert!(!verify_windows_rollback_backup_at(
+            &cur_exe,
+            &backup_dir,
+            "3.2.15",
+            None
+        ));
+        assert!(!verify_windows_rollback_backup_at(
+            &cur_exe,
+            &backup_dir,
+            "3.2.15",
+            Some(&"0".repeat(64))
+        ));
+        // Valid runtime id + unsigned binaries fail closed at Authenticode verification.
+        assert!(!verify_windows_rollback_backup_at(
+            &cur_exe,
+            &backup_dir,
+            "3.2.15",
+            Some(payload_sha)
+        ));
     }
 }
