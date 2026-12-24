@@ -37,7 +37,6 @@ from core.native_dispatch_phase import (
     set_dispatch_phase,
 )
 from modules.agents.base import AgentRequest
-from modules.agents.service import STALE_STOP_REASONS
 from modules.agents.catalog import AGENT_BACKENDS, NATIVE_CLI_BACKENDS, display_name_for_backend, is_agent_backend
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
@@ -2097,6 +2096,8 @@ class MessageHandler(BaseHandler):
                     await self._handle_missing_agent(context, agent_name)
                 return False
             if not handled:
+                from modules.agents.service import STALE_STOP_REASONS
+
                 if request.stop_failure_reason and request.stop_failure_reason not in STALE_STOP_REASONS:
                     await self._say_stop_failed(context, agent_name)
                 else:

@@ -16,7 +16,6 @@ from core.message_context import (
 )
 from modules.agents.native_sessions.types import NativeResumeSession
 from modules.agents.base import AgentRequest
-from modules.agents.service import STALE_STOP_REASONS
 from modules.im import MessageContext, InlineKeyboard, InlineButton
 
 from .base import BaseHandler, _ROOM_STOP_STATE, agent_room_command
@@ -1309,6 +1308,8 @@ class CommandHandlers(BaseHandler):
                     context.platform_specific = {}
                 context.platform_specific["stop_failure_reason"] = request.stop_failure_reason
             if not handled and not suppress_notice:
+                from modules.agents.service import STALE_STOP_REASONS
+
                 if in_room_stop and request.stop_failure_reason and request.stop_failure_reason not in STALE_STOP_REASONS:
                     await self._say_stop_failed(context, agent_name)
                 else:
