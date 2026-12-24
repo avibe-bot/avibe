@@ -256,6 +256,28 @@ describe('PermissionsPage state model', () => {
     expect(screen.queryByText('permissions.access.emptyBody')).toBeNull();
   });
 
+  it('says what somebody let in can read, by the role that is chosen', async () => {
+    api.getPermissions.mockResolvedValue(response());
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.addAccess' }));
+    expect(screen.getByText('permissions.access.reads.viewer')).toBeTruthy();
+    expect(screen.queryByText('permissions.access.reads.member')).toBeNull();
+
+    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
+    expect(screen.getByText('permissions.access.reads.member')).toBeTruthy();
+    expect(screen.queryByText('permissions.access.reads.viewer')).toBeNull();
+  });
+
+  it('says in the Project rule that earlier chats are read too', async () => {
+    api.getPermissions.mockResolvedValue(response());
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
+    fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
+    expect(screen.getByText('permissions.projects.reads')).toBeTruthy();
+  });
+
   it('keeps the public audience visible alongside explicit assignments', async () => {
     const publicPolicy = response();
     publicPolicy.projection.instance.access_mode = 'public';

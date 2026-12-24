@@ -590,6 +590,9 @@ function AccessEntryDialog({
                 { id: 'member', label: t('permissions.roles.member') },
               ]}
             />
+            <p className="text-[12px] leading-5 text-muted">
+              {t(role === 'member' ? 'permissions.access.reads.member' : 'permissions.access.reads.viewer')}
+            </p>
           </div>
         </div>
         <DialogFooter>
@@ -790,7 +793,10 @@ function ProjectAccessDialog({
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>{t('permissions.projects.dialogTitle', { name: project?.display_name })}</DialogTitle>
-            <DialogDescription>{t('permissions.projects.dialogBody')}</DialogDescription>
+            <DialogDescription>
+              {t('permissions.projects.dialogBody')}
+              <span className="block">{t('permissions.projects.reads')}</span>
+            </DialogDescription>
           </DialogHeader>
           {conflict ? <Notice tone="warning" icon={AlertTriangle} title={t('permissions.states.conflictTitle')} body={t(refreshRequired ? error === 'permissions_pairing_changed' ? 'permissions.states.pairingChangedBody' : 'permissions.states.conflictRefreshBody' : 'permissions.states.conflictBody')} /> : null}
           {error ? <Notice tone="danger" icon={ShieldX} title={t('permissions.states.errorTitle')} body={t(`permissions.errors.${error}`, { defaultValue: t('permissions.errors.generic') })} /> : null}

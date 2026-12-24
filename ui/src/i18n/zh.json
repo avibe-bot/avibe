@@ -8849,6 +8849,10 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
+      "reads": {
+        "viewer": "对方能读到你和每位伙伴的主对话，以及你没有单独限制的每个项目，包括以前的内容。",
+        "member": "对方能读到你和每位伙伴的主对话、所有项目，以及不在项目里的对话，包括以前的内容。"
+      },
       "narrowTitle": "确认减少访问权限",
       "narrowBody": "更改主体或降低其角色会移除现有访问权限。请确认此策略更改后再保存。",
       "emailPlaceholder": "name@example.com",
@@ -8864,6 +8868,7 @@
       "emptyBody": "当前 Avibe 尚未发布任何项目。",
       "dialogTitle": "项目访问 · {{name}}",
       "dialogBody": "选择谁可以打开和使用此项目。",
+      "reads": "能打开这个项目的人，能读到里面的所有对话，包括以前的。",
       "accessRule": "访问规则",
       "bindings": "访问绑定",
       "bindingRequired": "受限访问至少需要一个绑定。",
@@ -8872,16 +8877,16 @@
       "modes": {
         "inherit": "继承 Avibe 权限",
         "restricted": "受限",
-        "owner_only": "仅所有者"
+        "owner_only": "所有者和管理者"
       },
       "modeHelp": {
         "inherit": "所有能使用此 Avibe 的用户都能使用该项目。",
-        "restricted": "只有选中的用户、域名和群组可以使用该项目。",
-        "owner_only": "只有 Avibe 所有者可以使用该项目。"
+        "restricted": "只有选中的用户、域名和群组，以及所有者和管理者，可以使用该项目。",
+        "owner_only": "只有所有者和管理者可以使用该项目。"
       },
       "audience": {
         "inherit": "使用 Avibe 角色",
-        "owner_only": "仅所有者"
+        "owner_only": "所有者和管理者"
       },
       "narrowTitle": "收紧项目访问权限？",
       "narrowBody": "策略应用后，部分用户可能立即失去访问权限。"

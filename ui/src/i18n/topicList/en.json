@@ -160,6 +160,11 @@
       "hint": "Project-level instructions (AGENTS.md) handed to the Agent for every topic in this project."
     }
   },
+  "permissions": {
+    "projects": {
+      "reads": "Anyone who can open this Project can read every topic in it, including earlier ones."
+    }
+  },
   "chat": {
     "untitled": "Untitled topic",
     "archived": {
