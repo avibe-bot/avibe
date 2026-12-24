@@ -9,7 +9,7 @@ import {
   type JsxAttribute,
   type JsxOpeningLikeElement,
   type Node,
-} from 'typescript/unstable/ast';
+} from 'typescript/ast';
 import { describe, expect, it } from 'vitest';
 
 import { parseSource } from '../../scripts/typescriptSource.mjs';

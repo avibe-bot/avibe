@@ -22,6 +22,7 @@ import { createSessionsApi, type SessionsApi } from '../lib/apiClient/domains/se
 import type { SettingsApi } from '../lib/apiClient/domains/settingsApi';
 import type { ShowPagesApi } from '../lib/apiClient/domains/showPagesApi';
 import type { SystemApi } from '../lib/apiClient/domains/systemApi';
+import { createTopicListApi, type TopicListApi } from '../lib/apiClient/domains/topicListApi';
 import type { VaultApi } from '../lib/apiClient/domains/vaultApi';
 import { createLazyApiDomain, type LazyApiDomainOptions } from '../lib/apiClient/lazyDomain';
 import { createApiTransport, type ApiTransport } from '../lib/apiClient/transport';
@@ -77,6 +78,7 @@ export type ApiContextType =
   & ModelsApi
   & ProjectsApi
   & SessionsApi
+  & TopicListApi
   & BotsAgentsApi
   & VaultApi
   & HarnessApi
@@ -397,6 +399,7 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...createInitialModelsApi(transport),
       ...createProjectsApi(transport),
       ...sessions.api,
+      ...createTopicListApi(transport),
       ...createLazyApiDomain<Omit<BotsAgentsApi, keyof InitialBotsAgentsApi>>(
         () => import('../lib/apiClient/domains/botsAgentsApi').then((m) => m.createBotsAgentsApi(transport)),
         BOTS_AGENTS_DEFERRED_METHODS,

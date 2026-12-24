@@ -713,8 +713,8 @@ def test_rules_rendering_splits_over_24k_and_skips_unchanged_rewrite(tmp_path: P
     assert all((Path(d) / "AGENTS.md").is_file() and len((Path(d) / "AGENTS.md").read_bytes()) <= MAX_RULE_FILE_BYTES and Path(d).is_relative_to(rules_base) for d in first.directories)
 
     rendered = (Path(first.directories[0]) / "AGENTS.md").read_text(encoding="utf-8")
-    assert "Do not create Antigravity native automations, sidecars" in rendered
-    assert all(command in rendered for command in ("vibe task add", "vibe watch add", "vibe agent run"))
+    assert "Do not create Antigravity native automations, sidecars" not in rendered
+    assert rendered.startswith("## Section 0\n")
 
     mtimes = {d: (Path(d) / "AGENTS.md").stat().st_mtime_ns for d in first.directories}
     second = render_session_rules("sess-key:repo", large, base_dir=rules_base)
@@ -723,6 +723,17 @@ def test_rules_rendering_splits_over_24k_and_skips_unchanged_rewrite(tmp_path: P
     capped = render_session_rules("sess-key:capped", "\n".join(f"Line {i}: " + ("x" * 100) for i in range(1200)), base_dir=rules_base)
     assert sum((Path(d) / "AGENTS.md").stat().st_size for d in capped.directories) <= MAX_RULE_TOTAL_BYTES
     assert all((Path(d) / "AGENTS.md").stat().st_size <= MAX_RULE_FILE_BYTES for d in capped.directories) and list(project_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_antigravity_wechat_omits_quick_replies_prompt(tmp_path: Path) -> None:
+    async with make_agent_harness(tmp_path) as h:
+        req = make_request(message="hi", workdir=h.workdir, platform="wechat")
+        await h.agent.handle_message(req)
+        rendered = "\n".join(
+            path.read_text(encoding="utf-8") for path in sorted(h.agent._rules_base_dir.rglob("AGENTS.md"))
+        )
+        assert "## Quick-reply buttons" not in rendered
 
 
 @pytest.mark.asyncio

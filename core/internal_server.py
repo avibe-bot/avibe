@@ -986,6 +986,14 @@ def create_app(
         from vibe.macos_session_diagnostics import current_macos_session_state
 
         payload = {"ok": True, "service": "vibe-remote-internal", "version": 1}
+        if device_channel_release.SHIPS_V1:
+            browser_generation = device_channel_release.browser_account_loaded_generation()
+            payload["browser_account_loaded_generation"] = browser_generation
+            browser_active = await asyncio.to_thread(
+                device_channel_release.browser_account_channel_state, generation=browser_generation,
+            )
+            if browser_active is not None:
+                payload["browser_account_channel_active"] = browser_active
         from config.credential_fields import PlatformCredentialHealth
         health = getattr(getattr(controller, "config", None), "system_credentials", None)
         if isinstance(health, PlatformCredentialHealth):

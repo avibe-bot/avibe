@@ -76,7 +76,7 @@ from storage.models import (
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
 from core.read_attribution import count_logical, track_read_op
-from core.watch_protocol import NO_EVENT_EXIT_CODE
+from core.watch_protocol import DONE_EXIT_CODE, NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
     DEFINITION_AGENT_BINDING_REVISION_KEY,
     SESSION_SETTINGS_SNAPSHOT_KEY,
@@ -1699,7 +1699,7 @@ def definition_lifecycle_detail(
     # it had nothing worth an Agent turn. Reading it as an ending that "went wrong"
     # made a quiet watch — the whole point of the code — look broken in
     # ``vibe watch show/list`` and in the Harness UI.
-    if last_exit_code not in (None, 0, NO_EVENT_EXIT_CODE):
+    if last_exit_code not in (None, 0, NO_EVENT_EXIT_CODE, DONE_EXIT_CODE):
         return "error"
     # Scheduled tasks never write an exit code, so the code alone would report
     # every failed one as a normal ending; ``last_error`` is where their failure
@@ -7405,6 +7405,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 )
                 retry_is_healthy = bool(row.get("enabled")) and exit_code in retry_codes
                 successful_exit_codes = {0, NO_EVENT_EXIT_CODE}
+                if row.get("mode") == "forever" and row.get("retired_at") and not row.get("enabled"):
+                    successful_exit_codes.add(DONE_EXIT_CODE)
                 waiter_failed = bool(
                     (
                         exit_code is not None

@@ -334,7 +334,12 @@ reduced-motion form.
     message that started it by one `--motion-beat`.
   - The running card takes the working bubble's place as the reply does: the
     bubble fades, the card grows in. When the turn ends the card fades
-    (`instant`) and the reply and its chip grow in.
+    (`instant`) and the reply and its chip grow in. When the working bubble or
+    running card leaves and nothing takes its place (such as after Stop or a
+    turn ending without a new message, with or without `revise_latest`), it
+    fades in place (`fast`, exit) first, and only once it is down to 10% does
+    the conversation glide into the room (`350 ms`, `move`); if a message
+    arrives in between, it takes over from the remaining fade as below.
   - **One after the other.** What takes the place of the turn at work (the
     card for the bubble; the reply and the chip for the card, together or a
     moment apart) starts once the copy of what held it has faded to 10%
@@ -349,6 +354,24 @@ reduced-motion form.
     live one replaces, an older page. The first row the stream delivers after
     a reconnect is live again. A row is live only while it is shown: one the
     retained window dropped, read back with an older page, lands still.
+  - **Rewriting or withdrawing the latest Bot message** (`revise_latest`): when
+    a live event raises a visible on-screen row's revision while the reader
+    follows the tail, changed paragraphs and the old button block fade out
+    (`instant`, exit, 0–~90 ms); from ~90 ms new paragraphs fade in (`base`,
+    enter) over a 3 s pale mint wash (ease-out, opacity only) as the
+    conversation glides as for a disclosure (`440 ms` open / `350 ms` close,
+    `move`), while unchanged start/end paragraphs keep their DOM nodes and
+    compensate the glide. The bubble, words, and rows animate only `opacity`,
+    `transform`, and `clip-path`; as one allowed exception, an empty, contained,
+    `aria-hidden` outline box behind the row animates its own `width` and
+    `height` on the same curve so the right and lower edges travel together
+    without laying out anything after it. On withdrawal, words and buttons fade out together and the room closes
+    (`350 ms`, `move`), leaving the head. Any quick-reply buttons on the
+    rewritten row are held non-interactive (place kept) for ~530 ms in every
+    on-screen form (full motion, reduced motion, and scrolled up), then fade in
+    (`fast`, enter) under full motion. Reduced motion swaps words at once with
+    no fade or glide, keeps the 3 s wash on changed paragraphs, and keeps the
+    same ~530 ms button hold; scrolled up neither moves, fades, nor washes.
 - **Opening and closing** what the transcript folds (an execution-process
   chip, a Harness group, a Harness row's body, the running card's full view;
   owner, 2026-11-08, variant D of the disclosure lab at 0.5×): the layout

@@ -330,6 +330,31 @@ export function classifyRedirectLocationOriginClass(
   }
 }
 
+export type PostLogoutBrowserWsOutcome = 'passed' | 'passed_document_replaced' | 'failed';
+
+export function evaluatePostLogoutBrowserWsOutcome(options: {
+  sockets: readonly { closed: boolean }[];
+  pageUrl: string;
+  idpOrigin: string;
+}): PostLogoutBrowserWsOutcome {
+  if (options.sockets.every((s) => s.closed)) return 'passed';
+  try {
+    if (options.idpOrigin && new URL(options.pageUrl).origin === options.idpOrigin) {
+      return 'passed_document_replaced';
+    }
+  } catch {
+    // Unparseable page URL stays failed.
+  }
+  return 'failed';
+}
+
+export function sanitizeNetError(errorText: string | undefined): string {
+  if (!errorText) return 'unknown';
+  const match = /\b(net::ERR_[A-Z0-9_]+)\b/.exec(errorText);
+  if (match) return match[1];
+  return classifyRequestFailure(errorText);
+}
+
 export function classifyRequestFailure(errorText: string | undefined): RequestFailureCategory {
   if (!errorText) return 'unknown';
   if (/access control/i.test(errorText)) return 'access_control_checks';

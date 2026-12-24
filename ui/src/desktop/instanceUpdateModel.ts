@@ -51,6 +51,16 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   const accepted = install?.phase === 'accepted';
   // An accepted install the shell still follows: under way, whatever the instance's last answer shows.
   const followed = accepted && following;
+  // A cut install or concurrent in-progress reply whose single recovery read also
+  // failed leaves a failed receipt with one of these codes; once the instance
+  // answers running another version than `installed_from`, count it as done.
+  const unreachableUpgraded = install?.phase === 'failed'
+    && (install.error_code === 'instance_unreachable'
+      || install.error_code === 'install_locked'
+      || install.error_code === 'restart_pending'
+      || install.error_code === 'activation_superseded')
+    && install.installed_from !== null
+    && normalizeVersion(snapshot.current) !== normalizeVersion(install.installed_from);
   // Whether the instance now runs another version than when the install was accepted. Where the shell could
   // not say what it ran then, an unchanged offer of the same version stands in for "nothing changed".
   const changed = accepted && (install.installed_from !== null
@@ -60,7 +70,8 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   // desktop install), or a desktop-managed host's unsettled `remote_request`. While it does not answer, that
   // last report stands for an install this shell follows, or for a host/Runtime `install` for a bounded time
   // (desktop-managed host installs share the 120 s reconnect cap with the chip before showing timeout).
-  const ownInstall = snapshot.install ? now - Date.parse(snapshot.install.started_at) < OWN_INSTALL_MS : false;
+  const ownInstallBase = update.fetched_at ?? snapshot.install?.started_at ?? null;
+  const ownInstall = snapshot.install && ownInstallBase !== null ? now - Date.parse(ownInstallBase) < OWN_INSTALL_MS : false;
   const outageBase = update.fetched_at ?? snapshot.install?.started_at ?? null;
   const managedOutageTimedOut = managed && Boolean(snapshot.install) && !reachable && !followed && ownInstall
     && outageBase !== null && now - Date.parse(outageBase) >= RECONNECT_LIMIT_MS;
@@ -86,13 +97,18 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
     : modelFromRuntime(snapshot, {
       checking: sending === 'check',
       installing: sending === 'install',
+      disconnected: !reachable,
+      installStartedAt: sending === 'install' ? (install?.updated_at ?? null) : null,
       // Followed, and the Runtime has not reported an install of its own: it is restarting into it.
       restarting: followed && !snapshot.install,
       // No longer followed: it runs another version (the result names that one, since a standalone install
       // is not pinned to the version clicked; a release offered since speaks instead), or nothing changed
       // and it did not finish. The shell takes a retry from then on.
-      result: install?.phase === 'failed' || (accepted && !followed && !changed) ? { ok: false, target: install?.target ?? null }
-        : accepted && !followed && !offered ? { ok: true, target: snapshot.current } : null,
+      result: (install?.phase === 'failed' && !unreachableUpgraded) || (accepted && !followed && !changed)
+        ? { ok: false, target: install?.target ?? null }
+        : ((accepted && !followed) || unreachableUpgraded) && !offered
+          ? { ok: true, target: snapshot.current }
+          : null,
       prereleases: can && typeof snapshot.prereleases === 'boolean' ? snapshot.prereleases : null,
       autoUpdate: can && typeof snapshot.auto_update === 'boolean' ? snapshot.auto_update : null,
       checkedAt: update.fetched_at,

@@ -371,7 +371,9 @@ final class DeviceRequestsTests: XCTestCase {
         try await eventually { self.channel.requests.count > before }
     }
 
-    /// A lapse while receipts are going out keeps every one not yet sent.
+    /// A lapse while receipts are going out keeps every one: an answer that
+    /// comes after it is not acted on, and nothing more goes out. Both go out
+    /// once the link is usable again (the instance takes a repeated receipt).
     func testALapseDuringAFlushKeepsTheRest() async throws {
         let loop = makeLoop()
         let first = try XCTUnwrap(DeviceRequestClaim.parse(claimBody(lease: "lease-a"), link: try use()))
@@ -392,7 +394,13 @@ final class DeviceRequestsTests: XCTestCase {
         links.suspend()
         await held.deliver()
         await flushed
-        XCTAssertEqual(try results.load().count, 1, "the one not yet sent is kept")
+        XCTAssertEqual(try results.load().count, 2, "neither is settled")
+        XCTAssertEqual(channel.requests.filter { $0.path == .result }.count, sentBefore + 1, "nothing more goes out")
+        links.authenticated(accountID: "account-1", instanceIDs: ["instance-1", "instance-2"])
+        confirmLinks()
+        await loop.flushResults()
+        XCTAssertTrue(try results.load().isEmpty)
+        XCTAssertEqual(channel.requests.filter { $0.path == .result }.count, sentBefore + 3)
     }
 
     /// A typed refusal of the request itself on progress says nothing is
@@ -1240,10 +1248,13 @@ final class DeviceRequestsTests: XCTestCase {
     /// nothing back; the link's floor (503) holds the next upload until it
     /// passes; a signed-out account sends nothing.
     /// With the tunnel forbidden and no direct path (the route unavailable),
-    /// nothing is sent: the poll and a Health upload back off and wait, and
+    /// nothing is sent: the poll and a Health upload wait without escalating
+    /// a network failure backoff, and
     /// nothing goes out another way.
     func testAnUnavailableRouteSendsNothingAndWaits() async throws {
         route = .unavailable
+        var routeChecks = 0
+        onRoute = { routeChecks += 1 }
         let loop = makeLoop()
         loop.refresh()
         let body: [String: Any] = ["device_seq": 1]
@@ -1252,9 +1263,15 @@ final class DeviceRequestsTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertTrue(channel.requests.isEmpty, "\(channel.requests.map(\.path))")
         XCTAssertTrue(loop.isPolling, "it waits")
-        // The route comes back: after the floor the poll goes on.
+        // Several waits for local route preparation must not accumulate the
+        // exponential delay reserved for failed network exchanges.
+        for _ in 0..<4 {
+            let previousChecks = routeChecks
+            clock = clock.addingTimeInterval(1)
+            try await eventually { routeChecks > previousChecks }
+        }
         route = .normal
-        clock = clock.addingTimeInterval(61)
+        clock = clock.addingTimeInterval(1)
         try await eventually { self.channel.requests.contains { $0.path == .claim } }
     }
 
