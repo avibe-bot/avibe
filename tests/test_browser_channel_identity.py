@@ -1302,6 +1302,33 @@ def test_v2_preflight_exposes_only_protocol_headers(account_socket):
     assert "Access-Control-Allow-Credentials" not in response.headers
 
 
+@pytest.mark.parametrize(
+    ("ready", "override", "allowed"), [
+        (False, None, "neither"),
+        (True, None, "official"),
+        (False, _ORIGIN, "development"),
+        (True, _ORIGIN, "development"),
+        (True, "", "neither"),
+    ],
+)
+def test_browser_origin_default_obeys_release_gate_without_changing_overrides(
+    account_socket, monkeypatch, ready, override, allowed,
+):
+    official = "chrome-extension://badbncpidahpfhacoplbflhiagoknoem"
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_EXTENSION_READY", ready)
+    if override is None:
+        monkeypatch.delenv(account_channel.EXTENSION_ORIGINS_ENV)
+    else:
+        monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, override)
+    for kind, origin in (("official", official), ("development", _ORIGIN), ("other", _OTHER_ORIGIN)):
+        response = account_socket.client.options(_PATH, headers={
+            "Origin": origin, "Access-Control-Request-Method": "POST",
+        })
+        assert response.status_code == (204 if kind == allowed else 403)
+        assert response.headers.get("Access-Control-Allow-Origin") == (origin if kind == allowed else None)
+    assert not account_socket.calls
+
+
 @pytest.mark.parametrize(("method", "headers"), [("DELETE", "content-type"), ("POST", "authorization")])
 def test_v2_rejected_preflight_is_not_cached(account_socket, method, headers):
     response = account_socket.client.options(_PATH, headers={

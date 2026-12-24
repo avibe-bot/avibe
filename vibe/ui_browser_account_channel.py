@@ -42,6 +42,7 @@ CONNECTION_PATH = browser_channel_runtime.RELAY_CONNECTION_PATH
 CONNECTION_METHODS = ("GET", "POST", "OPTIONS")
 STREAM_HEADER = "X-Avibe-Stream"
 EXTENSION_ORIGINS_ENV = "AVIBE_BROWSER_EXTENSION_ORIGINS"
+_OFFICIAL_EXTENSION_ORIGIN = "chrome-extension://badbncpidahpfhacoplbflhiagoknoem"
 _EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 _BINARY = "application/octet-stream"
 _DOWNLINK_PREAMBLE = b"AVB2"
@@ -435,8 +436,12 @@ def _allowed_origin(request: Request) -> str | None:
     origins = request.headers.getlist("origin")
     if len(origins) != 1 or not _EXTENSION_ORIGIN.fullmatch(origins[0]):
         return None
-    allowed = os.environ.get(EXTENSION_ORIGINS_ENV, "").split(",")
-    return origins[0] if any(origin.strip() == origins[0] for origin in allowed) else None
+    override = os.environ.get(EXTENSION_ORIGINS_ENV)
+    if override is None:
+        return origins[0] if (
+            device_channel_release.SHIPS_BROWSER_EXTENSION_READY and origins[0] == _OFFICIAL_EXTENSION_ORIGIN
+        ) else None
+    return origins[0] if any(origin.strip() == origins[0] for origin in override.split(",")) else None
 
 
 def _at_stream_capacity(streams: dict[str, _HttpTransport], peer: str | None = None) -> bool:
