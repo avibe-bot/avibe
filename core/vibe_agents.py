@@ -1201,6 +1201,7 @@ class VibeAgentStore:
         description: Any = _UNSET,
         model: Any = _UNSET,
         reasoning_effort: Any = _UNSET,
+        speed: Any = _UNSET,
         system_prompt: Any = _UNSET,
         metadata: Any = _UNSET,
         enabled: Any = _UNSET,
@@ -1238,6 +1239,24 @@ class VibeAgentStore:
                 values["model"] = _clean_optional(model) or recommended_agent_model(existing.backend)
             if reasoning_effort is not _UNSET:
                 values["reasoning_effort"] = _clean_optional(reasoning_effort)
+            activity = None
+            record = agent_bot_record(existing)
+            if record and any(v is not _UNSET for v in (model, reasoning_effort, speed)):
+                from core.bots import bot_session_id
+                from storage.workbench_sessions_service import sync_bot_route
+                from vibe.authorization import require_instance_role
+
+                require_instance_role(resolve_resource_access_context(user_context), "owner")
+                changes = {key: values[key] for key in ("model", "reasoning_effort") if key in values}
+                if speed is not _UNSET:
+                    changes["speed"] = speed
+                activity = sync_bot_route(conn, bot_session_id(record["handle"]), agent_id=existing.id,
+                                          seed=only_if_model_unset, **changes)
+                if activity:
+                    values.pop("model", None)
+                    values.pop("reasoning_effort", None)
+            if speed is not _UNSET and not activity:
+                raise ValueError("Unsupported Agent fields: speed")
             if system_prompt is not _UNSET:
                 values["system_prompt"] = _clean_optional(system_prompt)
             if metadata is not _UNSET:
@@ -1267,10 +1286,10 @@ class VibeAgentStore:
             agent = self._from_row(updated)
         # The Bot role is its Agent description, including edits through Agent APIs/CLI.
         record = agent_bot_record(agent)
-        if record is not None and agent.description != existing.description:
+        if record is not None and (agent.description != existing.description or activity):
             from core.inbox_events import publish_bots_changed
 
-            publish_bots_changed(str(record["handle"]))
+            publish_bots_changed(str(record["handle"]), activity=activity)
         return agent
 
     def set_enabled(self, name: str, enabled: bool, *, user_context: Any = None) -> VibeAgent:

@@ -2334,6 +2334,17 @@ def set_workbench_prefs(
 def _catalog_agent_payloads(store, agents, *, brief=False):
     """Project human labels after the caller has filtered the exact Agent rows."""
     rows = [_vibe_agent_payload(agent, brief=brief) for agent in agents]
+    bots = {"ses_" + row["bot"]["handle"]: row for row in rows if row["bot"]}
+    if bots:
+        from sqlalchemy import select
+        from storage.agent_session_rows import decode_metadata_object, session_speed
+        from storage.models import agent_sessions
+
+        c = agent_sessions.c
+        with store.engine.connect() as conn:
+            for sid, owner, raw in conn.execute(select(c.id, c.agent_id, c.metadata_json).where(c.id.in_(bots))):
+                if bots[sid]["id"] == owner:
+                    bots[sid]["speed"] = session_speed(decode_metadata_object(raw))
     _attach_catalog_assistant_labels(store, rows)
     return rows
 
@@ -2600,6 +2611,9 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
         "enabled",
     }
     kwargs: dict[str, object] = {}
+    if "speed" in payload:
+        allowed_fields.add("speed")
+        kwargs["speed"] = payload["speed"]
     if "description" in payload:
         kwargs["description"] = payload.get("description")
     if "model" in payload:
@@ -2644,7 +2658,7 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
             return _agent_lifecycle_error(exc)
         except AgentReferenceRewriteError as exc:
             return _agent_reference_rewrite_error(exc)
-        return {"ok": True, "agent": _vibe_agent_payload(agent)}
+        return {"ok": True, "agent": _catalog_agent_payloads(store, [agent])[0]}
     finally:
         store.close()
 

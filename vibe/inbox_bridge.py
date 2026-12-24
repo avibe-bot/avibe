@@ -120,6 +120,10 @@ async def run_inbox_bridge() -> None:
                         and data == {"definition_type": "device-channel"}):
                     from core import device_poll_wake
                     device_poll_wake.changed()
+                if event_type == "bots.changed" and isinstance(data, dict):
+                    activity = data.pop("_session_activity", None)
+                    if isinstance(activity, dict):
+                        broker.publish("session.activity", activity)
                 broker.publish(event_type, data)
         except asyncio.CancelledError:
             _set_bridge_connected(False)

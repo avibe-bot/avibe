@@ -818,6 +818,9 @@ class BotService:
                 record["hide_details"] = previous["hide_details"]
             self._write_record(conn, agent, record)
             self._sync_session_title(conn, bot_session_id(handle), name)
+            from storage.workbench_sessions_service import sync_bot_route
+
+            sync_bot_route(conn, bot_session_id(handle), agent_id=agent.id)
             # A Bot set again reconnects its conversation, and with it when the user last wrote there.
             bot = self._require_bot(conn, handle)
         self.ensure_home(bot, authorization_context=context)

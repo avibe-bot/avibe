@@ -43,6 +43,43 @@ def test_only_roster_and_avatar_reads_are_open_to_instance_readers():
         assert http_authorization_policy(method, path).minimum_role == "owner", (method, path)
 
 
+def test_chat_and_agent_writes_share_settings_and_notify_both_readers(client, monkeypatch):
+    from core import inbox_events
+    from vibe import internal_client
+    from vibe.sse_broker import broker
+
+    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
+    monkeypatch.setattr(internal_client, "publish_event_sync", lambda *a, **kw: None)
+    client.get("/api/bots")
+    created = client.post("/api/bots", json={"display_name": "Other", "model": "other"}, headers=csrf_headers(client))
+    other = created.get_json()["bot"]
+    events = []
+    monkeypatch.setattr(broker, "publish", lambda event, data: events.append((event, data)))
+
+    def check(expected):
+        assert [data["handle"] for event, data in events if event == "bots.changed"] == ["main"]
+        assert [(data["session_id"], data["event"]) for event, data in events if event == "session.activity"] == [
+            ("ses_main", "updated")
+        ]
+        catalog = {a["name"]: a for a in client.get("/api/agents").get_json()["agents"]}
+        assert "speed" not in catalog["vibey"]
+        for actual in (client.get("/api/agents/main").get_json()["agent"], catalog["main"],
+                       client.get("/api/sessions/ses_main").get_json()):
+            assert {key: actual[key] for key in expected} == expected
+        assert client.get("/api/sessions/" + other["session_id"]).get_json()["model"] == "other"
+        events.clear()
+
+    chat = dict(model="from-chat", reasoning_effort="low", speed="fast")
+    response = client.patch("/api/sessions/ses_main", json=chat, headers=csrf_headers(client))
+    assert response.status_code == 200, response.get_json()
+    check(chat)
+    settings = dict(model="from-settings", reasoning_effort=None, speed=None)
+    response = client.patch("/api/agents/main", json=settings, headers=csrf_headers(client))
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["agent"]["speed"] is None
+    check(settings)
+
+
 def test_the_bot_lifecycle_over_http(client, tmp_path):
     listed = client.get("/api/bots")
     assert listed.status_code == 200, listed.get_json()

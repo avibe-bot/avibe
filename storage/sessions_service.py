@@ -1320,6 +1320,10 @@ class SQLiteSessionsService:
             result = conn.execute(statement)
             if result.rowcount and (agent_id or agent_name):
                 assistant_history.remember_binding(conn, session_id)
+            if result.rowcount and is_bot_session_id(session_id):
+                from storage.workbench_sessions_service import sync_bot_route
+
+                sync_bot_route(conn, session_id)
             return bool(result.rowcount)
 
     def succeed_retired_session_route(
@@ -1358,7 +1362,17 @@ class SQLiteSessionsService:
                     **values, updated_at=_utc_now_iso()
                 )
             )
-            return bool(result.rowcount)
+            activity = None
+            if result.rowcount and is_bot_session_id(session_id):
+                from storage.workbench_sessions_service import sync_bot_route
+
+                activity = sync_bot_route(conn, session_id)
+        if activity:
+            from core.bots import bot_handle_for_session_id
+            from core.inbox_events import publish_bots_changed
+
+            publish_bots_changed(bot_handle_for_session_id(session_id), activity=activity)
+        return bool(result.rowcount)
 
     def bind_agent_session_by_id(
         self,

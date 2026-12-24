@@ -13448,6 +13448,11 @@ def _publish_session_update_activity(
     previous_session: dict | None = None,
 ) -> None:
     """Publish one canonical title/placement reconciliation sequence."""
+    from core.bots import bot_handle_for_session_id
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and (session.get("metadata") or {}).get("kind") in {"main", "bot"}:
+        broker.publish("bots.changed", {"handle": handle})
     broker.publish(
         "session.activity",
         {

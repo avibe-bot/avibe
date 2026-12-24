@@ -225,7 +225,7 @@ def publish_run_updated(**kwargs: Any) -> None:
     bus.publish(RUNS_UPDATED_EVENT, run_updated_payload(**kwargs))
 
 
-def publish_bots_changed(handle: str) -> None:
+def publish_bots_changed(handle: str, *, activity: dict | None = None) -> None:
     """Refetch the Owner's Bot list after commit, regardless of the writer's process.
 
     Controller writes use its bus. Other writers reuse the internal events bridge,
@@ -235,6 +235,8 @@ def publish_bots_changed(handle: str) -> None:
     payload = {"handle": handle}
     if is_controller_process():
         bus.publish(BOTS_CHANGED_EVENT, payload)
+        if activity:
+            bus.publish("session.activity", activity)
         return
 
     from uuid import uuid4
@@ -245,12 +247,15 @@ def publish_bots_changed(handle: str) -> None:
     event_id = uuid4().hex
     remember_local_event(event_id)
     broker.publish(BOTS_CHANGED_EVENT, payload)
+    if activity:
+        broker.publish("session.activity", activity)
     try:
         from vibe import internal_client
 
-        internal_client.publish_event_sync(
-            BOTS_CHANGED_EVENT, {**payload, "_event_id": event_id}, timeout=1.5
-        )
+        envelope = {**payload, "_event_id": event_id}
+        if activity:
+            envelope["_session_activity"] = activity
+        internal_client.publish_event_sync(BOTS_CHANGED_EVENT, envelope, timeout=1.5)
     except Exception:
         # The durable mutation succeeded. Reconnection makes clients re-read it.
         logger.debug("bots.changed bridge publish failed", exc_info=True)
