@@ -29,10 +29,12 @@ from urllib.parse import urlsplit
 
 from .quota import (
     SubscriptionQuotaError,
+    _RATE_LIMIT_COOLDOWN_CEILING,
     _cooldown,
     _iso,
     _load_object,
     _moment,
+    _not_json,
     _number,
     _percent,
     _read_cache_bytes,
@@ -64,6 +66,8 @@ _MAX_CACHE_BYTES: Final = 2 * 1024 * 1024
 _MAX_ROWS: Final = 64
 _MAX_AMOUNT: Final = 1e12
 _CURRENCY: Final = re.compile(r"[A-Z]{3}")
+# Spellings of an authority that two URL parsers may read as two hosts.
+_UNCLEAR_AUTHORITY: Final = re.compile(r"[\\%@\s\x00-\x1f\x7f]")
 _LONG_FRACTION: Final = re.compile(r"(\.\d{6})\d+")
 
 # Vendors whose official API tells an ordinary key its account balance.
@@ -113,16 +117,22 @@ def balance_target(base_url: Optional[str], official_hosts: frozenset[str]) -> O
         return None
     try:
         parts = urlsplit(base_url)
-        host = (parts.hostname or "").lower()
         port = parts.port
+        host = (parts.hostname or "").removesuffix(".")
+        if ":" not in host:
+            # One spelling per host, the one the HTTP client connects to.
+            host = host.encode("idna").decode("ascii")
+        host = host.lower()
     except ValueError:
         return None
-    if parts.scheme.lower() not in {"http", "https"} or not host:
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"} or not host or port == 0 or _UNCLEAR_AUTHORITY.search(parts.netloc):
         return None
+    default_port = port in {None, 443 if scheme == "https" else 80}
     direct = DIRECT_BALANCE_ROOTS.get(host)
-    if direct is not None:
+    if direct is not None and scheme == "https" and default_port:
         return BalanceTarget("direct", direct[1], host, direct[0])
-    if host in official_hosts:
+    if direct is not None or host in official_hosts:
         return None
     segments = [part for part in parts.path.split("/") if part]
     # The protocol's own suffixes, then sub2api's platform prefix: there, a spent
@@ -132,9 +142,13 @@ def balance_target(base_url: Optional[str], official_hosts: frozenset[str]) -> O
     if segments and segments[-1] == "antigravity":
         segments.pop()
     label = f"[{host}]" if ":" in host else host
-    if port is not None and port != {"http": 80, "https": 443}[parts.scheme.lower()]:
+    if not default_port:
         label = f"{label}:{port}"
-    return BalanceTarget("relay", "/".join([f"{parts.scheme.lower()}://{label}", *segments]), label)
+    return BalanceTarget("relay", "/".join([f"{scheme}://{label}", *segments]), label)
+
+
+# A fingerprint of the host, matched whole; no error of a model call is classified here.
+_SUB2API_REFUSAL: Final = {"code": "API_KEY_REQUIRED"}
 
 
 def is_sub2api_refusal(status: int, body: bytes) -> bool:
@@ -146,7 +160,7 @@ def is_sub2api_refusal(status: int, body: bytes) -> bool:
         payload = json.loads(body)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return False
-    return isinstance(payload, dict) and payload.get("code") == "API_KEY_REQUIRED"
+    return isinstance(payload, dict) and payload.items() >= _SUB2API_REFUSAL.items()
 
 
 # ── Parsers ─────────────────────────────────────────────────────────────────
@@ -165,6 +179,13 @@ def _money(value: object) -> Optional[float]:
 def _time(value: object) -> Optional[datetime]:
     # Go writes nanoseconds; Python 3.10 reads at most microseconds.
     return _moment(_LONG_FRACTION.sub(r"\1", value)) if isinstance(value, str) and len(value) <= 64 else None
+
+
+def _week_end(started: Optional[datetime]) -> Optional[datetime]:
+    try:
+        return started + timedelta(days=7) if started is not None else None
+    except OverflowError:
+        return None
 
 
 def _limit(period: str, limit: object, used: object, resets_at: Optional[datetime]) -> Optional[dict[str, Any]]:
@@ -246,8 +267,7 @@ def parse_sub2api(body: object, *, now: datetime) -> dict[str, Any]:
         if plan:
             reading["expiry_known"] = True
             expires = plan.get("expires_at")
-            started = _time(plan.get("weekly_window_start"))
-            week_ends = started + timedelta(days=7) if started is not None else None
+            week_ends = _week_end(_time(plan.get("weekly_window_start")))
             # The relay clears a finished week at the next request, not in this report.
             week_over = week_ends is not None and week_ends <= now
             limits = [
@@ -428,7 +448,7 @@ class BalanceBook:
         self._official_hosts = official_hosts
         self._cache_path = cache_path
         self._accounts: dict[str, _Account] = {}
-        # What each relay address turned out to be: a site, or None for no known relay.
+        # What each relay address turned out to be, by its account key: a site, or None for no known relay.
         self._sites: dict[str, tuple[Optional[str], datetime]] = {}
         # Sources that served a request after their last reading, whatever it said.
         self._served: set[str] = set()
@@ -509,27 +529,32 @@ class BalanceBook:
         official = self._official_hosts()
         members: dict[str, tuple[BalanceTarget, list[BalanceSourceRef]]] = {}
         unsupported: list[str] = []
-        roots: set[str] = set()
+        named: set[str] = set()
         for ref in refs:
             target = balance_target(ref.base_url, official)
-            if target is not None:
-                roots.add(target.root)
-            if target is None or (target.kind == "relay" and self._known_not_relay(target.root)):
+            if target is None:
                 unsupported.append(ref.source_id)
                 continue
             identity = target.root if target.kind == "relay" else f"source:{ref.source_id}"
             key = f"bal_{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]}"
+            named.add(key)
+            if self._known_not_relay(key):
+                unsupported.append(ref.source_id)
+                continue
             members.setdefault(key, (target, []))[1].append(ref)
         groups = [_Group(key, target, tuple(items)) for key, (target, items) in members.items()]
-        if self._prune(groups, roots):
+        if self._prune(groups, named):
             await self._persist()
         return groups, unsupported
 
-    def _known_not_relay(self, root: str) -> bool:
-        known = self._sites.get(root)
-        return known is not None and known[0] is None and self._now() - known[1] < _NOT_A_RELAY_RECHECK
+    def _known_not_relay(self, key: str) -> bool:
+        known = self._sites.get(key)
+        return (
+            known is not None and known[0] is None
+            and timedelta(0) <= self._now() - known[1] < _NOT_A_RELAY_RECHECK
+        )
 
-    def _prune(self, groups: Sequence[_Group], roots: set[str]) -> bool:
+    def _prune(self, groups: Sequence[_Group], named: set[str]) -> bool:
         """Forget what belongs to a removed Source, a replaced key or an address no longer used."""
 
         changed = False
@@ -551,13 +576,18 @@ class BalanceBook:
                     balance.source_ids = [sid for sid in balance.source_ids if sid not in gone]
                 account.balances = [balance for balance in account.balances if balance.source_ids]
             if account.asked and account.asked != grants:
-                # A new or replaced key is read now, not when the old round's turn comes.
+                # A new or replaced key is read now, not when the old round's turn comes,
+                # and a round still out must not file the old key's figures.
+                if account.task is not None:
+                    account.task.cancel()
+                    account.task = None
                 account.attempted_at = None
                 account.failures = {
                     sid: why for sid, why in account.failures.items() if grants.get(sid) == account.asked.get(sid)
                 }
-        for root in [root for root in self._sites if root not in roots]:
-            del self._sites[root]
+                account.asked = {}
+        for key in [key for key in self._sites if key not in named]:
+            del self._sites[key]
             changed = True
         return changed
 
@@ -568,7 +598,11 @@ class BalanceBook:
         if account.task is not None and not account.task.done():
             return account.task
         now = self._now()
-        if self._closed or (account.cooldown_until is not None and now < account.cooldown_until):
+        # A wait longer than any we set means the clock was set back; it is over.
+        if self._closed or (
+            account.cooldown_until is not None
+            and timedelta(0) < account.cooldown_until - now <= _RATE_LIMIT_COOLDOWN_CEILING
+        ):
             return None
         last = account.attempted_at
         if last is None and since_last_read:
@@ -576,6 +610,7 @@ class BalanceBook:
             last = account.last_read()
         if last is not None and timedelta(0) <= now - last < interval:
             return None
+        account.asked = {ref.source_id: ref.grant for ref in group.refs}
         account.task = asyncio.create_task(self._read(group, account), name=f"model-hub-balance-{group.key}")
         return account.task
 
@@ -583,7 +618,6 @@ class BalanceBook:
         try:
             async with self._slots:
                 account.attempted_at = self._now()
-                account.asked = {ref.source_id: ref.grant for ref in group.refs}
                 await self._read_account(group, account)
         except asyncio.CancelledError:
             raise
@@ -604,18 +638,18 @@ class BalanceBook:
         if exc.reason == "rate_limited":
             account.cooldown_until = _cooldown(self._now(), exc.retry_after_seconds)
 
-    async def _site(self, target: BalanceTarget) -> Optional[str]:
-        if target.site is not None:
-            return target.site
-        known = self._sites.get(target.root)
-        if known is not None and (known[0] is not None or self._known_not_relay(target.root)):
+    async def _site(self, group: _Group) -> Optional[str]:
+        if group.target.site is not None:
+            return group.target.site
+        known = self._sites.get(group.key)
+        if known is not None and known[0] is not None:
             return known[0]
-        site = await self._recognize(target.root)
-        self._sites[target.root] = (site, self._now())
+        site = await self._recognize(group.target.root)
+        self._sites[group.key] = (site, self._now())
         return site
 
     async def _read_account(self, group: _Group, account: _Account) -> None:
-        site = await self._site(group.target)
+        site = await self._site(group)
         if site is None:
             return
         fresh: dict[str, _Reading] = {}
@@ -633,7 +667,7 @@ class BalanceBook:
                 host_wide = exc if exc.host_wide else None
         if group.target.kind == "relay" and not fresh and set(failures.values()) <= {"unsupported", "malformed"}:
             # The host no longer answers like the relay it was: ask what it is next time.
-            self._sites.pop(group.target.root, None)
+            self._sites.pop(group.key, None)
         amounts = await self._same_wallets(group, site, fresh)
         account.readings.update(fresh)
         self._served.difference_update(fresh)
@@ -728,11 +762,11 @@ class BalanceBook:
                 continue
             if account.task is not None and not account.task.done():
                 pending.append(group.key)
-            if group.target.kind == "relay" and self._known_not_relay(group.target.root):
+            if self._known_not_relay(group.key):
                 # Recognised by this very read.
                 refused.extend(ref.source_id for ref in group.refs)
                 continue
-            if group.target.kind == "relay" and group.target.root not in self._sites and not account.readings:
+            if group.target.kind == "relay" and group.key not in self._sites and not account.readings:
                 # Not reached yet, so not known to be a relay at all.
                 continue
             if account.readings or account.failures:
@@ -815,7 +849,7 @@ class BalanceBook:
     def _document(self) -> dict[str, Any]:
         return {
             "version": _CACHE_VERSION,
-            "sites": {root: [site, _iso(at)] for root, (site, at) in self._sites.items()},
+            "sites": {key: [site, _iso(at)] for key, (site, at) in self._sites.items()},
             "accounts": {
                 key: {
                     "readings": {
@@ -865,13 +899,15 @@ class BalanceBook:
                 return {}, {}
             if len(raw) > _MAX_CACHE_BYTES:
                 raise ValueError("too large")
-            document = json.loads(raw)
-            if document["version"] != _CACHE_VERSION:
+            document = json.loads(raw, parse_constant=_not_json)
+            # An escaped lone surrogate decodes but cannot be served as UTF-8 JSON.
+            json.dumps(document, ensure_ascii=False).encode("utf-8")
+            if type(document["version"]) is not int or document["version"] != _CACHE_VERSION:
                 raise ValueError("unknown version")
             accounts = {str(key): self._load_account(item) for key, item in document["accounts"].items()}
             sites = {
-                str(root): (site if site in _PARSERS else None, _stored_time(at))
-                for root, (site, at) in document["sites"].items()
+                str(key): (site if site in _PARSERS else None, _stored_time(at))
+                for key, (site, at) in document["sites"].items()
             }
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
             logger.warning("Model Hub balance file is unreadable; starting over: %s", type(exc).__name__)
@@ -884,13 +920,24 @@ class BalanceBook:
         for source_id, row in item["readings"].items():
             ref, generation = row["grant"]
             figures = {name: row["figures"][name] for name in _FIGURES}
+            for amount in figures["balances"]:
+                _stored_number(amount["amount"])
+            for limit in figures["limits"]:
+                _stored_number(limit["used"])
+                if limit["limit"] is not None:
+                    _stored_number(limit["remaining"])
+                    _stored_number(limit["used_pct"])
+                _moment(limit["resets_at"])
             readings[str(source_id)] = _Reading((ref, generation), figures, _stored_time(row["fetched_at"]))
         balances = [
             _Balance(
-                str(row["currency"]), float(row["amount"]), row["topped_up"], row["granted"],
+                str(row["currency"]), _stored_number(row["amount"]), _number(row["topped_up"]), _number(row["granted"]),
                 _stored_time(row["fetched_at"]),
                 [str(sid) for sid in row["source_ids"] if sid in readings],
-                [(datetime.fromtimestamp(at, tz=timezone.utc), float(amount)) for at, amount in row["samples"]],
+                [
+                    (datetime.fromtimestamp(at, tz=timezone.utc), _stored_number(amount))
+                    for at, amount in row["samples"]
+                ],
             )
             for row in item["balances"]
         ]
@@ -900,6 +947,13 @@ class BalanceBook:
 _FIGURES: Final = (
     "basis", "balances", "limits", "expires_at", "expiry_known", "currency", "today_spend", "month_spend",
 )
+
+
+def _stored_number(value: object) -> float:
+    number = _number(value)
+    if number is None:
+        raise ValueError("unreadable number")
+    return number
 
 
 def _stored_time(value: object) -> datetime:

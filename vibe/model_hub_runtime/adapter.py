@@ -4028,8 +4028,11 @@ class CLIProxyEngineAdapter:
         try:
             metadata = await run_owned_in_thread(self.state_store.credential_metadata, credential_ref)
             stored = metadata.get("base_url") or official_api_key_base_url(str(metadata.get("vendor") or ""))
-            target = balance_target(stored, official_api_key_hosts()) if metadata.get("kind") == "api_key" else None
-            if target is None or target.root != root or (target.site or site) != site or site not in BALANCE_PATHS:
+            target = balance_target(stored, official_api_key_hosts())
+            if (
+                metadata.get("kind") != "api_key" or metadata.get("protocol") == "search"
+                or target is None or target.root != root or site != (target.site or "sub2api")
+            ):
                 raise BalanceError("unavailable")
             key = await run_owned_in_thread(self.state_store.read_api_key, credential_ref)
         except (EngineStateError, OSError, ValueError):
