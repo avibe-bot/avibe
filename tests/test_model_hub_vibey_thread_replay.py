@@ -106,6 +106,91 @@ async def test_explicit_thread_rejection_round_trips_through_hub(tmp_path, refus
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('replacement', ['answer', 'continue', 'silent', 'refused', 'write_failed', 'after_byte'])
+async def test_silent_thread_gets_at_most_one_plain_send_in_the_turn(tmp_path, monkeypatch, replacement):
+    from types import SimpleNamespace
+    from core.agent_core.ai import _common
+    from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+    from tests.agent_core.agent.test_compaction import make_agent, run
+    from tests.agent_core.fakes import InMemoryTranscriptStore
+
+    primary = _source('src_primary01', 'Claude', vendor='anthropic', protocol='anthropic', model_id='claude-test')
+    prior = int(replacement == 'continue')
+    parent = SUCCESS.replace('"usage":{"input_tokens":1}', '"id":"msg_parent","usage":{"input_tokens":23000}')
+    handles = [LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS), (parent.encode(),))] if prior else []
+    handles.append(InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT)))
+    if replacement in ('answer', 'continue'):
+        handles.append(LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS), (SUCCESS.encode(),)))
+    elif replacement == 'silent':
+        handles.append(InvokeHandle(_outcome(RawOutcomeKind.TIMEOUT)))
+    elif replacement == 'refused':
+        handles.append(InvokeHandle(_outcome(RawOutcomeKind.HTTP_ERROR, status=400)))
+    svc = _vibey_service(tmp_path, [primary], handles=handles)
+    now = [100.0]
+    monkeypatch.setattr(_common, 'time', SimpleNamespace(monotonic=lambda: now[0], time_ns=_common.time.time_ns))
+    invoke = svc.adapter.invoke
+
+    async def engine(source_id, model_id, request, *args, **kwargs):
+        if len(svc.adapter.requests) == prior or replacement == 'silent':
+            assert request.vibey_stream.patient
+            received = replacement == 'after_byte'
+            request.vibey_stream.hops.append(dict(source_id=source_id, policy='full', limit_ms=600000,
+                                                 cut_ms=None if received else 600000,
+                                                 first_byte_ms=1 if received else None, first_output_ms=None))
+            now[0] += 601
+        return await invoke(source_id, model_id, request, *args, **kwargs)
+
+    monkeypatch.setattr(svc.adapter, 'invoke', engine)
+    gateway = ModelHubTurnGateway(svc)
+    router = ModelHubRuntimeRouter(service=svc, turn_gateway=gateway)
+    adapter = AnthropicAdapter(gateway=True)
+    store = InMemoryTranscriptStore()
+    if replacement == 'write_failed':
+        async def unavailable(*args, **kwargs):
+            raise OSError('attempt not committed')
+        monkeypatch.setattr(store, 'append_audit', unavailable)
+    try:
+        if prior:
+            hop = await router.resolve_hop('menu-alias', process_scope='vibey:silent', turn_id='parent')
+            initial = make_agent(adapter, store=store, selection=selection_from_hop(hop))
+            assert (await run(initial, 'history ' * 8000, row='parent'))[-1].cause is None
+            completion = router.settle_turn('parent', settled_by=SETTLED_BY_TERMINAL_RESULT, ts='2026-12-09T00:00:00Z')
+            if completion:
+                await completion
+        hop = await router.resolve_hop('menu-alias', process_scope='vibey:silent', turn_id='input')
+        agent = make_agent(adapter, store=store, selection=selection_from_hop(hop))
+        events = await run(agent)
+        sends = svc.adapter.requests[prior:]
+        assert sends[0]['thread']['type'] == ('continue' if prior else 'create')
+        assert len(sends) == (1 if replacement in ('write_failed', 'after_byte') else 2)
+        assert {event.turn_id for event in events} == {'input'}
+        if len(sends) == 2:
+            assert 'thread' not in sends[1] and len(sends[1]['messages']) == (3 if prior else 1)
+            assert sends[1].plain_thread_recovery
+            audit = store.attempts[0][2]
+            assert audit['error'] == 'thread_first_byte_cut' and audit['reserve_thread_replay'] is True
+            assert 'usage' not in audit and audit['cache']['thread_attempts'][0]['body_bytes'] > 0
+        responses = [r for r in store.rows['session'] if r.kind == 'response'][prior:]
+        if replacement in ('answer', 'continue'):
+            assert len(responses) == 1 and events[-1].cause is None
+            assert responses[0].message.usage.input_tokens == 1
+            [full] = responses[0].payload['cache']['thread_attempts']
+            assert full['mode'] == 'full' and full['body_bytes'] > 0 and full['ordinary_baseline_bytes'] == 0
+            assert len(store.attempts) == 1
+        else:
+            assert not responses
+            cause = events[-1].cause
+            assert not (cause.retryable or cause.continuable or cause.pending_input_retry)
+            if replacement in ('silent', 'write_failed'):
+                assert cause.kind == 'stalled'
+            elif replacement == 'after_byte':
+                assert cause.kind == 'server'
+    finally:
+        await adapter.aclose()
+        await gateway.close()
+
+
+@pytest.mark.asyncio
 async def test_pinned_thread_rejection_keeps_provider_code_through_real_hub(tmp_path):
     import json
     from core.agent_core.ai.message_threads import record_http_error

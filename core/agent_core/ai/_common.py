@@ -1715,6 +1715,7 @@ class PinUnavailable(HandOff):
 PAUSE_TURN = HandOff("pause_turn")
 #: An HTTP error the adapter answers by sending again (``drive_sse_stream``'s ``refused``).
 REFUSED = HandOff("refused")
+FIRST_BYTE_CUT = HandOff("thread_first_byte_cut")
 
 
 def _pin_unavailable(body: str) -> PinUnavailable | None:
@@ -2037,7 +2038,7 @@ async def drive_sse_stream(
                     cancel,
                     timeout_s=None if gateway else PROVIDER_SILENCE_TIMEOUT_S,
                 )
-                if response is not None and gateway and stream_requests is not None:
+                if response is not None and gateway and (stream_requests is not None or bound_pin_handback):
                     hops = _stream_hops(response.headers)
                 if response is not None and capture is not None:
                     capture.response(response.status_code, response.headers)
@@ -2060,11 +2061,19 @@ async def drive_sse_stream(
                             headers=response.headers,
                         )
                     else:
+                        # Only the local engine can attest to a full wait without even a ping.
+                        hop = hops[0] if bound_pin_handback and hops and len(hops) == 1 else None
+                        cut = (hop and not assembler.streamed and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)
+                               and hop['policy'] == 'full' and hop['cut_ms'] == PROVIDER_SILENCE_TIMEOUT_S * 1000)
                         finish_stream(answered=False)
                         if body is not None and on_http_error is not None:
                             on_http_error(response.status_code, body)
                         if body is None:
                             candidate = assembler.aborted(cancel.reason)
+                        elif cut:
+                            await record_failure("http_error", "stalled")
+                            yield FIRST_BYTE_CUT
+                            return
                         elif (
                             gateway
                             and response.status_code == 409

@@ -1742,6 +1742,20 @@ def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     return receipt if isinstance(receipt, dict) else {}
 
 
+def thread_replay_spent(turn: dict[str, Any], response_seq: int | None) -> bool:
+    return _start_receipt(turn).get("thread_replay_after") == (response_seq or 0)
+
+
+def reserve_thread_replay(conn: Connection, turn_id: str, response_seq: int | None) -> bool:
+    """Spend the silent thread's one full replay before sending, even across restart."""
+    turn = get_turn(conn, turn_id)
+    if not turn or turn.get("backend") != "vibey" or thread_replay_spent(turn, response_seq):
+        return False
+    receipt = dict(_start_receipt(turn), thread_replay_after=response_seq or 0)
+    return cas_turn(conn, turn_id, expected_version=turn["version"], expected_states=("active",),
+                    values={"start_receipt_json": _canonical_json(receipt)}) is not None
+
+
 def restart_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     """The restart streak a Turn's start receipt carries, if it was rerun after a restart."""
     receipt = _start_receipt(turn)

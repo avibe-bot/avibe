@@ -1175,12 +1175,15 @@ class Agent:
                         cache["thread_attempts"] = observation.attempts
                     if purpose == "conversation":
 
-                        async def settle_discard(wire_attempt: dict) -> None:
+                        async def settle_discard(wire_attempt: dict) -> bool | None:
                             # A rejected send is a non-context attempt, not part of the replacement's context size.
                             usage = wire_attempt.get("discarded_usage")
-                            if cache is None and usage is None:
+                            reserve = wire_attempt["failure"] == "thread_first_byte_cut"
+                            if cache is None and usage is None and not reserve:
                                 return
                             payload = {"version": 1, "error": wire_attempt["failure"]}
+                            if reserve:
+                                payload["reserve_thread_replay"] = True
                             if usage is not None:
                                 payload["usage"] = usage
                             if cache is not None:
@@ -1193,7 +1196,7 @@ class Agent:
                                 )
                                 payload["cache"] = facts
                                 payload["cache_state"] = list(self._cache_tracker.latest.values())
-                            await self._audit("attempt", payload)
+                            return await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
                 upload_size = None
@@ -3292,14 +3295,16 @@ class Agent:
         self._committed_state, self._committed_state_json = state, representation
         return tuple(row for row in committed if row.kind != "agent_state")
 
-    async def _audit(self, kind: Literal["fork_turn", "attempt"], payload: Mapping[str, Any]) -> None:
-        """A non-context audit row; never context, so losing it never fails the run."""
+    async def _audit(self, kind: Literal["fork_turn", "attempt"], payload: Mapping[str, Any]) -> bool:
+        """A lost audit is diagnostic only, but cannot authorize a second send."""
         try:
             await self._scope.call(
                 lambda: self.store.append_audit(self.session_id, kind, deepcopy(dict(payload))),
                 interruptible=False,
             )
+            return True
         except _Aborted:
             raise
         except Exception as error:
             self._outcome.diagnostic(type(error).__name__, f"Audit write failed ({kind}): {error}")
+            return False

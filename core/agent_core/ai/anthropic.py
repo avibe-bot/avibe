@@ -26,6 +26,7 @@ from core.agent_core.ai.claude_thinking import (
 from core.agent_core.ai.hosted import anthropic_hosted_block, citation, reported_counts
 from core.agent_core.ai.image_limits import LoadedImage
 from core.agent_core.ai._common import (
+    FIRST_BYTE_CUT,
     PIN_MODEL_HEADER,
     ServedHopResolver,
     WireRequest,
@@ -1014,7 +1015,8 @@ class AnthropicAdapter(ProviderAdapter):
 
                 speculative = bool(attempt and attempt.mode != "full")
                 explicit_thread_refusal = False
-                recovering_thread = unsupported_replay and not continuations
+                silence_replay = plain_replay == FIRST_BYTE_CUT.reason and not continuations
+                recovering_thread = silence_replay or (unsupported_replay and not continuations)
                 if recovering_thread and self._gateway:
                     # The failed attempt was pinned to this exact Source. Keep
                     # its authorization, but not the thread beta or declarations.
@@ -1055,7 +1057,7 @@ class AnthropicAdapter(ProviderAdapter):
                     on_encoded=remember_body,
                     on_upload=uploaded if request.on_upload and not continuations else None,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
-                    bound_pin_handback=speculative,
+                    bound_pin_handback=speculative or silence_replay,
                     on_send=record_send if attempt else None,
                     on_http_error=record_http_error if attempt else None,
                     refused=_rejects_ttl if prefix_ttl is not None and (not speculative or replacement) and not recovering_thread else None,
@@ -1068,6 +1070,16 @@ class AnthropicAdapter(ProviderAdapter):
                 stop_reason = refusal_detail = None
                 try:
                     async for event in driver:
+                        if event is FIRST_BYTE_CUT:
+                            binding(event.reason)
+                            if cancel.cancelled:
+                                yield assembler.aborted(cancel.reason)
+                                return
+                            if speculative and not replacement and not (visible or message_started or assembler.streamed):
+                                failed = plain_replay = event.reason
+                                break
+                            yield ProviderError("stalled", event.reason, False, silence_exhausted=True)
+                            return
                         if isinstance(event, PinUnavailable):
                             binding("pin_unavailable")
                             if recovering_thread:
@@ -1083,6 +1095,9 @@ class AnthropicAdapter(ProviderAdapter):
                             break
                         if event is PAUSE_TURN:
                             binding("pause_turn")
+                            if silence_replay:
+                                yield ProviderError("thread_recovery_failed", "thread recovery failed: pause_turn", False)
+                                return
                             continued = True
                             break
                         if event is REFUSED:
@@ -1107,7 +1122,7 @@ class AnthropicAdapter(ProviderAdapter):
                                     malformed_tool_calls=(),
                                     partial=replace(event.partial, error_message=diagnostic) if event.partial else None,
                                     pending_input_retry=(
-                                        http_error_status in (400, 404)
+                                        not silence_replay and http_error_status in (400, 404)
                                         and event.kind == "invalid_request"
                                         and not (visible or assembler.streamed or event.silence_exhausted)
                                     ),
@@ -1249,6 +1264,7 @@ class AnthropicAdapter(ProviderAdapter):
                 if failed is not None:
                     attempt.record["failure"] = failed
                     replacement = True
+                    settled = False
                     if (
                         observation.settle_discard
                         and observation.attempts
@@ -1266,8 +1282,12 @@ class AnthropicAdapter(ProviderAdapter):
                                 else "unknown"
                             )
                         # Settle before handing the replay to HTTPX: Stop during the replacement cannot erase this send.
-                        await observation.settle_discard(attempt.record)
-                        observation.attempts.pop()
+                        settled = await observation.settle_discard(attempt.record)
+                        if settled or failed != FIRST_BYTE_CUT.reason:
+                            observation.attempts.pop()
+                    if failed == FIRST_BYTE_CUT.reason and not settled:
+                        yield ProviderError("stalled", failed, False, silence_exhausted=True)
+                        return
                     assembler = new_assembler()
                     assembler.hosted_render_omitted = prepared.hosted_render_omitted
                     response_usage = None

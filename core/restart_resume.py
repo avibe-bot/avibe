@@ -122,8 +122,10 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         or session["agent_backend"] != "vibey"
         or stop_requested(conn, turn)
         or _initial_run_ended(conn, str(turn["id"]))
-        or restart_streak(conn, turn)[0] >= RESTART_RESUME_LIMIT
     ):
+        return "unavailable"
+    streak, response_seq = restart_streak(conn, turn)
+    if streak >= RESTART_RESUME_LIMIT or deliveries.thread_replay_spent(turn, response_seq):
         return "unavailable"
     if deliveries.turn_has_unresolved_steer(conn, str(turn["id"])):
         return "wait"

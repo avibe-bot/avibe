@@ -151,7 +151,7 @@ class ThreadObservation:
 
     session_id: str | None
     attempts: list[dict[str, Any]] = field(default_factory=list)
-    settle_discard: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    settle_discard: Callable[[dict[str, Any]], Awaitable[bool | None]] | None = None
     ordinary_retry: bool = False
     carry_projection: str = ""
     # True only for the initial conversation request of a transcript-only resume.
