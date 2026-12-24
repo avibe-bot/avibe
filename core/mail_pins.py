@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 
 from core.mail import MailError
 from storage.models import (
-    mail_addresses as addresses, mail_changes as changes, mail_pins as pins, mail_retired_keys as retired,
+    mail_addresses as addresses, mail_changes as changes, mail_friends as friends, mail_pins as pins, mail_retired_keys as retired,
 )
 
 
@@ -113,8 +113,14 @@ def _install(conn: Connection, change: PinChange, *, local_label: str | None = N
     if old != peer:
         conn.execute(insert(pins).values(**scope, **asdict(peer)).on_conflict_do_update(set_=asdict(peer)))
     if peer.label not in ("local", local_label) and (old != peer or change.moved):
+        # Agreement by number can create two friends with the same label.
+        # Only the original active owner may be reached by that label.
+        active = select(friends.c.instance_id).filter_by(**scope).where(
+            friends.c.instance_id == addresses.c.instance_id, friends.c.state.in_(("friend", "asked", "stopped"))
+        ).correlate(addresses).exists()
         conn.execute(insert(addresses).values(**scope, label=peer.label, instance_id=peer.instance_id)
-                     .on_conflict_do_update(set_={"instance_id": peer.instance_id}))
+                     .on_conflict_do_update(set_={"instance_id": peer.instance_id},
+                                            where=(addresses.c.instance_id != change.binding.local_instance_id) & ~active))
 
 
 def ask(conn: Connection, change: PinChange) -> None:

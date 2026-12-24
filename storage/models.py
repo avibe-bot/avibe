@@ -354,7 +354,29 @@ mail_friends = Table(
     Column("key_id", String, nullable=False),
     Column("request", String, nullable=False),
     Column("state", String, nullable=False),
+    Column("name", String),
+    Column("since", String),
+    Column("added_by", String),
+    Column("note", Text),
+    Column("key_changed", String),
+    Column("same_owner", Boolean),
+    Column("entry_id", String),
+    Index("ix_mail_friends_entry", "backend_origin", "local_instance_id", "entry_id"),
     Index("ix_mail_friends_label", "backend_origin", "local_instance_id", "label"),
+    Index("ix_mail_friends_state", "backend_origin", "local_instance_id", "state", "since"),
+)
+
+mail_friend_work = Table(
+    "mail_friend_work", metadata,
+    Column("id", String, nullable=False, unique=True),
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("kind", String, primary_key=True),
+    Column("slot", String, primary_key=True),
+    Column("created_at", String, nullable=False),
+    Column("due_at", String),
+    Column("payload_json", Text, nullable=False),
+    Index("ix_mail_friend_work_due", "backend_origin", "local_instance_id", "kind", "due_at"),
 )
 
 mail_letters = Table(

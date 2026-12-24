@@ -379,10 +379,12 @@ class MailStore:
             now = _now()
             parent = None
             if reply_to is not None:
-                parent = conn.execute(select(letters.c.message_id, letters.c.thread_id, letters.c.hops).where(
-                    letters.c.id == reply_to, letters.c.to_bot == sender, letters.c.route == "local",
+                parent = conn.execute(select(letters.c.message_id, letters.c.thread_id, letters.c.hops, letters.c.route).where(
+                    letters.c.id == reply_to, letters.c.to_bot == sender,
                 )).first()
-                if parent is None:
+                if parent and parent.route == "incoming":
+                    raise MailError("reply_address", to=to)
+                if parent is None or parent.route != "local":
                     raise LookupError(reply_to)
             # Replying to an older thread must not reset a recent read's hop floor.
             hops = max(parent.hops + 1 if parent else 0, _inherited_hops(conn, session_id, now))

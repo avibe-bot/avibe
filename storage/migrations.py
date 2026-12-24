@@ -266,7 +266,7 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
-        "mail_names", "mail_friends", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_names", "mail_friends", "mail_friend_work", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
         "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
         "topics",
         "topic_messages",
@@ -1726,6 +1726,9 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
     expected = _expected_head_tables(conn)
     if expected is HEAD_TABLES:
         if (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
+            return False
+        if not {"name", "since", "added_by", "note", "key_changed", "same_owner", "entry_id"}.issubset(
+                _column_names(conn, "mail_friends")):
             return False
         if not {"peer_instance_id", "peer_message_id", "claimed_date"}.issubset(_column_names(conn, "mail_letters")):
             return False

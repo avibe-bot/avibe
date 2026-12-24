@@ -63,7 +63,9 @@ def has_open_mailbox() -> bool:
         if not path.is_file():
             return False
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
-            return db.execute("SELECT 1 FROM mail_names WHERE closed_at IS NULL LIMIT 1").fetchone() is not None
+            if db.execute("SELECT 1 FROM mail_names WHERE closed_at IS NULL LIMIT 1").fetchone():
+                return True
+            return db.execute("SELECT 1 FROM mail_friends LIMIT 1").fetchone() is not None
     except Exception:
         return False
 

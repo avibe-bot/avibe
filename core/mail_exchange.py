@@ -23,6 +23,7 @@ from config.v2_config import V2Config, config_file_lock
 from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
+from core.mail_friend_exchange import FriendExchange
 from core.mail_exchange_work import binding_tag, read_marker
 from core.mail_peer import Decision, Opened, PeerMailStore, Wait
 from core.mail_pins import Binding, Peer
@@ -236,6 +237,7 @@ class _Round:
         self.network_failed = False
         self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
         self.relay.deadline = deadline
+        self.friends = FriendExchange(self)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
@@ -458,9 +460,14 @@ class _Round:
         if isinstance(opened, custody.MailOpenUnavailable):
             raise custody.MailCustodyError(authorization_required=opened.authorization_required)
         if isinstance(opened, custody.MailOpenRejected):
-            return Decision("refused", "unreadable")
+            return Decision("discarded") if row.request else Decision("refused", "unreadable")
         facts = Opened(row.key_id, row.letter["letter_id"], opened.kind, opened.sender_id, opened.sender_seal_key,
                        opened.sender_sign_key, opened.sender_key_id)
+        if row.request:
+            self.friends.receive(facts, opened.content, row.same_owner)
+            return Decision("discarded")
+        if (facts.sender_id, facts.sender_key_id) != (row.sender.instance_id, row.sender.key_id):
+            return Decision("refused", "unreadable")
         return self.commit(self.store.receive, facts, opened.content, relay_row_id=row.id)
 
     def pull(self) -> None:
@@ -478,7 +485,7 @@ class _Round:
             self.check()
             identity.attest_snapshot(self.snapshot, target="current", config=self.config)
         self.attested = True
-        answer = self.relay.pull(key)
+        answer = self.friends.pull(key)
         if answer.letters:
             # Even a short page can be byte-limited. Drain until an empty
             # answer, observing the same quiet window as a fresh wake.
@@ -575,11 +582,12 @@ class _Round:
     def unqueued(self, outcome: Outcome) -> Result:
         return Result(outcome, to_addr=str(self.target) if self.target else None)
 
-    def enqueue(self, session_id, peer, subject, body, reply_to) -> Result:
+    def enqueue(self, session_id, peer, subject, body, reply_to, *, from_pin=False) -> Result:
         if self.author and peer.instance_id != self.author:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
-        queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
+        queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
+                             from_pin=from_pin)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -594,7 +602,7 @@ class _Round:
                 if not peer or conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
                         **asdict(self.binding), label=peer.label)) != self.author:
                     return self.unqueued(Outcome.UNAVAILABLE)
-            return self.enqueue(session_id, peer, subject, body, reply_to)
+            return self.enqueue(session_id, peer, subject, body, reply_to, from_pin=True)
 
     def queue(self, session_id: str, address: Address | None, subject: str, body: str, reply_to: str | None) -> Result:
         # Failed selectors spend no sender slots. Bound these separately per
@@ -794,6 +802,8 @@ class _Round:
                 # Count from completion, including a slow or ambiguous answer.
                 # A wake during this window stays due for the trailing edge.
                 service.quiet_until = suspend_elapsed() + 5
+        if not self.network_failed:
+            self.work("friends", self.friends.run)
         self.work("outbox", self.outbox)
         if not self.network_failed:
             self.work("expiry", self.expire)

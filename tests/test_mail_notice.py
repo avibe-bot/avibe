@@ -216,7 +216,7 @@ def test_failure_scan_and_unseen_count_use_marker_indexes(mailbox):
 async def test_overturned_and_refined_failures_do_not_reappear(mailbox):
     store, handler = mailbox
     client = PeerMailStore(store, BINDING, HOME.label)
-    keys = [client.queue("ses_alice", BOB, "bob", "", "").letter_id for _ in range(2)]
+    keys = [client.queue("ses_alice", BOB, "bob", "", "letter").letter_id for _ in range(2)]
     for key in keys:
         assert client.prepare(key, BOB)
         client.attempting(key)

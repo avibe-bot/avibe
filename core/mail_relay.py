@@ -36,6 +36,7 @@ class Failure(str, Enum):
     METHOD = "method_not_allowed"
     REBIND = "rebind_required"
     STATE = "state_changed"
+    FRIENDS = "friends_changed"
     REPLACE = "new_key_required"
     KEY = "key_changed"
     FULL = "mailbox_full"
@@ -61,11 +62,18 @@ class Record:
 
 
 class RelayError(Exception):
-    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None):
+    def __init__(self, code: Failure, *, retry_after: int = 0, record: Record | None = None, friends_state: str | None = None):
         super().__init__(code.value)
         self.code = code
         self.retry_after = retry_after
         self.record = record
+        self.friends_state = friends_state
+
+
+@dataclass(frozen=True, order=True)
+class Mark:
+    instance_id: str
+    key_id: str
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,9 @@ class Row:
     lease_token: str
     key_id: str
     letter: dict[str, str] | None = field(repr=False)
+    request: bool
+    sender: Mark | None
+    same_owner: bool | None
 
 
 @dataclass(frozen=True)
@@ -137,13 +148,38 @@ def _record(obj, *, changed=False) -> Record:
     return Record(key, on, state)
 
 
+def _friends_state(value: object) -> str:
+    _require(type(value) is str and (value == "none" or re.fullmatch("[0-9a-f]{32}", value)))
+    return value
+
+
+def _mark(value: object) -> Mark:
+    _exact(value, "instance_id", "key_id")
+    try:
+        custody.validate_instance_id(value["instance_id"])
+        custody.decode_field(value["key_id"], 32)
+    except ValueError:
+        raise RelayError(Failure.PROTOCOL) from None
+    return Mark(**value)
+
+
+def _marks(values) -> set[Mark]:
+    _require(type(values) is list and len(values) <= 5000)
+    result = {_mark(value) for value in values}
+    _require(len(result) == len(values))
+    return result
+
+
 def _row(value, key_id: str) -> Row:
-    outer = {"id", "lease_token", "key_id"}
+    _require(isinstance(value, _Object) and type(value.get("request")) is bool)
+    request = value["request"]
+    outer = {"id", "lease_token", "key_id", "request", "same_owner" if request else "sender"}
     inner = {"letter_id", "sealed"}
-    _require(isinstance(value, _Object) and outer <= value.keys() <= outer | inner and value.repeated <= inner)
-    _require(value["key_id"] == key_id)
+    _require(outer <= value.keys() <= outer | inner and value.repeated <= inner)
+    _require(value["key_id"] == key_id and (not request or type(value["same_owner"]) is bool))
     letter = None if value.repeated else custody.filter_untrusted_letter({k: value.get(k) for k in inner})
-    return Row(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter)
+    return Row(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter, request,
+               None if request else _mark(value["sender"]), value.get("same_owner"))
 
 
 def _batch(obj, key):
@@ -161,6 +197,13 @@ def _error(status, obj, action, retry):
         return RelayError(Failure.ABSENT)
     known = {400: [Failure.INVALID], 401: [Failure.UNAUTHORIZED], 403: [Failure.FORBIDDEN],
              405: [Failure.METHOD], 415: [Failure.MEDIA], 429: [Failure.LIMIT], 503: [Failure.UNAVAILABLE]}
+    if status == 409:
+        if action == "friends" and obj.get("error") == "state_changed":
+            _exact(obj, "error", "state")
+            return RelayError(Failure.STATE, friends_state=_friends_state(obj["state"]))
+        if action == "pull" and obj.get("error") == "friends_changed":
+            _exact(obj, "error", "friends_state")
+            return RelayError(Failure.FRIENDS, friends_state=_friends_state(obj["friends_state"]))
     conflicts = [Failure.REBIND]
     if action in ("put", "delete", "pull", "send", "ack", "refuse"):
         conflicts.append(Failure.STATE)
@@ -325,7 +368,8 @@ class Relay:
     def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None], *, limits=None, stop=None):
         origin, instance, secret = credentials
         self.origin = custody.validate_backend_origin(origin)
-        self.prefix = f"/api/v1/instances/{custody.validate_instance_id(instance)}/mail/"
+        self.instance_id = custody.validate_instance_id(instance)
+        self.prefix = f"/api/v1/instances/{self.instance_id}/mail/"
         _require(re.fullmatch(r"[\x21-\x2b\x2d-\x7e]{1,512}", secret))
         self.secret = secret
         self.check = check
@@ -338,6 +382,8 @@ class Relay:
 
     def _call(self, action: str, payload=None, *, before_write=None):
         bucket = "key" if action in ("get", "put", "delete") else action
+        if action == "send" and payload.get("request") is True:
+            bucket = "request"
         if not self.available(bucket):
             raise RelayError(Failure.LIMIT)
         try:
@@ -352,8 +398,10 @@ class Relay:
     def _request(self, action: str, payload, before_write):
         method = action.upper() if action in ("get", "put", "delete") else "POST"
         path = self.prefix + ("key" if method != "POST" else action)
+        if action == "friends":
+            method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(action, 2048)
+        cap = {"friends": PULL_BYTES, "send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(action, 2048)
         _require(not data or len(data) <= cap)
         deadline = time.monotonic() + (_PULL_DEADLINE if action == "pull" else _DEADLINE)
         if self.deadline is not None:
@@ -384,7 +432,7 @@ class Relay:
                 with conn.getresponse() as response:
                     status = response.status
                     try:
-                        obj = _read(response, PULL_BYTES if action == "pull" else 16_384, deadline)
+                        obj = _read(response, PULL_BYTES if action in ("pull", "friends") else 16_384, deadline)
                     except (RelayError, OSError, http.client.HTTPException):
                         if status == 404:
                             raise RelayError(Failure.ABSENT) from None
@@ -432,18 +480,39 @@ class Relay:
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
         return Peer(**obj)
 
-    def pull(self, key_id: str) -> Pull:
-        _, obj = self._call("pull", {"key_id": key_id})
-        _exact(obj, "letters", "poll_after_seconds")
+    def compare_friends(self, state: str, marks: set[Mark]) -> tuple[set[Mark], set[Mark]]:
+        _, obj = self._call("friends", dict(state=state, all=[vars(m) for m in sorted(marks)]))
+        _exact(obj, "state", "unknown", "unsent")
+        _require(_friends_state(obj["state"]) == state)
+        add, remove = _marks(obj["unknown"]), _marks(obj["unsent"])
+        _require(add <= marks and not remove.intersection(marks) and all(m.instance_id != self.instance_id for m in remove))
+        return add, remove
+
+    def change_friends(self, state: str, add: set[Mark], remove: set[Mark], *, before_write) -> str:
+        _, obj = self._call("friends", dict(state=state, add=[vars(m) for m in sorted(add)],
+                                           remove=[vars(m) for m in sorted(remove)]), before_write=before_write)
+        _exact(obj, "state")
+        updated = _friends_state(obj["state"])
+        _require(updated not in (state, "none"))
+        return updated
+
+    def pull(self, key_id: str, friends_state: str = "none") -> Pull:
+        _, obj = self._call("pull", {"key_id": key_id, "friends_state": friends_state})
+        _exact(obj, "letters", "friends_state", "poll_after_seconds")
+        _require(_friends_state(obj["friends_state"]) == friends_state)
         delay = obj["poll_after_seconds"]
         _require(type(delay) is int and 10 <= delay <= 3600)
         rows = tuple(_row(value, key_id) for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}) == len({row.lease_token for row in rows}))
         return Pull(rows, delay)
 
-    def send(self, key_id: str, peer: Peer, letter_id: str, sealed: str, *, before_write=None) -> None:
-        _, obj = self._call("send", dict(key_id=key_id, recipient_id=peer.instance_id, recipient_key_id=peer.key_id,
-                                         letter_id=letter_id, sealed=sealed), before_write=before_write)
+    def send(self, key_id: str, peer: Peer, letter_id: str, sealed: str, *, before_write=None, request: bool = False) -> None:
+        payload = dict(key_id=key_id, recipient_id=peer.instance_id, recipient_key_id=peer.key_id,
+                       letter_id=letter_id, sealed=sealed)
+        if request:
+            custody.decode_field(sealed, 4144)
+            payload["request"] = True
+        _, obj = self._call("send", payload, before_write=before_write)
         _exact(obj, "accepted")
         _require(obj["accepted"] is True)
 

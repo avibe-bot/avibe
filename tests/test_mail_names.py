@@ -53,10 +53,34 @@ def test_upgrade_keeps_the_old_writer_off_and_preserves_history_on_reopen(tmp_pa
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT bot, note FROM mail_names").fetchall() == [("main", "note")]
         assert db.execute("SELECT receipt, request FROM mail_outbox").fetchone() == (None, None)
+        later = {models.mail_friends: {"entry_id", "name", "since", "added_by", "note", "key_changed", "same_owner"}}
         for table in (models.mail_names, models.mail_friends, models.mail_decisions, models.mail_outbox):
-            assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+            assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys()) - later.get(table, set())
             with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized|denied"):
                 run_read_only_query(f"SELECT * FROM {table.name}", db_path=path, page_request=None)
+
+
+def test_pending_friend_work_survives_migration_retry_and_is_private(tmp_path):
+    path = tmp_path / "friends.db"
+    parent, revision = "20261225_0140", "20261225_0141"
+    source = (Path(__file__).parents[1] / f"storage/alembic/versions/{revision}_mail_friend_work.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    migrations.run_migrations(path, revision=parent)
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO mail_friends VALUES ('origin','one','two','peer','seal','sign','pair','request','friend')")
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT request, since, key_changed FROM mail_friends").fetchall() == [("request", None, None)]
+        assert not db.execute("SELECT 1 FROM mail_friend_work").fetchall()
+        db.execute("INSERT INTO mail_friend_work VALUES ('id','origin','one','yes','two','now','now','{}')")
+    command.downgrade(migrations.alembic_config(path), parent)
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT kind, slot FROM mail_friend_work").fetchall() == [("yes", "two")]
+        for table in (models.mail_friends, models.mail_friend_work):
+            assert {row[1] for row in db.execute(f"PRAGMA table_info({table.name})")} == set(table.c.keys())
+    with pytest.raises(ReadOnlyQueryError):
+        run_read_only_query("SELECT * FROM mail_friend_work", page_request=None, db_path=path)
 
 
 def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(management_http, monkeypatch):
@@ -130,6 +154,11 @@ def test_reset_probe_reads_open_names_even_when_paused_without_creating_or_waiti
         db.execute("INSERT INTO mail_names VALUES ('closed')")
         db.commit()
         assert not mail_names.has_open_mailbox()
+        db.execute("CREATE TABLE mail_friends (instance_id TEXT)")
+        db.execute("INSERT INTO mail_friends VALUES ('two')")
+        db.commit()
+        assert mail_names.has_open_mailbox()
+        db.execute("DELETE FROM mail_friends")
         db.execute("INSERT INTO mail_names VALUES (NULL)")
         db.commit()
         assert mail_names.has_open_mailbox()
