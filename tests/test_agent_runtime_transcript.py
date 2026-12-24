@@ -501,6 +501,14 @@ async def test_checkpoint_and_tail_reads_use_bounded_searches_without_temp_sort(
                  for sql, params in statements]
     for sql, plan in plans:
         assert "SEARCH" in plan, (sql, plan)
+        if "json_each(c.delivery_history_json" in sql:
+            # The carry/continuation union now also seeks a checkpoint by Turn.
+            # Only the JSON array of an exact carry child can be iterated.
+            assert "ix_agent_events_turn_sequence_id (turn_id=?)" in plan, plan
+            assert "ix_session_turns_session_outcome (session_id=? AND terminal_outcome=?)" in plan, plan
+            plan = plan.replace("SCAN e VIRTUAL TABLE", "", 1)
+            assert "SCAN" not in plan and "TEMP B-TREE" not in plan, (sql, plan)
+            continue
         assert "SCAN" not in plan and "TEMP B-TREE" not in plan, (sql, plan)
         if "event_type =" in sql:
             assert "ix_agent_events_session_type_context_seq" in plan, plan

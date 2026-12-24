@@ -360,10 +360,10 @@ export type RebindDialog =
   | { kind: 'confirm' }
   /** After avibe.bot did not accept deleting the old binding (this computer's key no longer
    *  works): clear this computer only, then bind as a new computer. */
-  | { kind: 'asNewLocal'; healthConnected: boolean }
+  | { kind: 'asNewLocal'; healthConnected: boolean; hasOpenMailbox?: boolean }
   /** Binding as a new computer by first deleting the old binding at avibe.bot (the instance's new
    *  preview). `releaseAt` / `holdDays`: how long the name stays the original account's. */
-  | { kind: 'asNewCloud'; healthConnected: boolean; releaseAt?: string; holdDays?: number }
+  | { kind: 'asNewCloud'; healthConnected: boolean; hasOpenMailbox?: boolean; releaseAt?: string; holdDays?: number }
   /** The reset finished: this computer is no longer bound. `oldHost`: the name it had. */
   | { kind: 'resetDone'; oldHost?: string }
   /** Bound again. */
@@ -375,10 +375,10 @@ export type RebindDialog =
  *  instance is doing it and continues by itself. `notChanged`: avibe.bot did not accept it and
  *  remote access is as it was before. `needsRepair`: only this computer can sort it out. */
 export type UnbindState =
-  | { state: 'ready' }
+  | { state: 'ready'; busy?: boolean }
   /** This page's own ask was refused before anything began (a preview or a confirmation that did
    *  not go through): the page's 「没有完成，请再试一次。」, and the entry stays. */
-  | { state: 'failed' }
+  | { state: 'failed'; busy?: boolean }
   /** The instance says this Avibe cannot be unbound here: no entry, as for 「更改域名」. */
   | { state: 'ineligible' }
   | { state: 'unbinding' }
@@ -396,6 +396,8 @@ export type UnbindConfirmState = {
    *  name the computer rather than say 「这台电脑」 / 「那台电脑」; without a name, 「运行 Avibe 的那台电脑」. */
   computer?: string;
   healthConnected: boolean;
+  /** At least one partner mailbox is open on this Avibe (`letters: true` only). */
+  hasOpenMailbox?: boolean;
   releaseAt?: string;
   holdDays?: number;
   busy?: boolean;

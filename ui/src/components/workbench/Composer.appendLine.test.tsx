@@ -103,6 +103,17 @@ describe.each([
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it('puts a quote behind typed words, also where nothing can be mentioned', async () => {
+    const onDraftChange = vi.fn();
+    const handle = createRef<ComposerHandle>();
+    render(composer({ initialDraft: 'About this:', mentions, handle }, onDraftChange));
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(textOf(box)).toBe('About this:'));
+    act(() => { handle.current!.appendText('"due on Friday" '); });
+    await waitFor(() => expect(onDraftChange).toHaveBeenLastCalledWith('About this: "due on Friday" '));
+    await waitFor(() => expect(textOf(screen.getByRole('textbox'))).toBe('About this: "due on Friday" '));
+  });
+
   it('starts the draft without a leading line when the composer is empty', async () => {
     const onDraftChange = vi.fn();
     const handle = createRef<ComposerHandle>();

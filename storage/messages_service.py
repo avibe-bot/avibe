@@ -110,6 +110,14 @@ def _new_message_id() -> str:
     return f"msg_{int(time.time() * 1_000_000):015x}{uuid.uuid4().hex[:8]}"
 
 
+def stored_content(content: Mapping[str, Any] | None, text: str | None) -> dict[str, Any]:
+    """Keep distinct rich text, but never duplicate the display column on a Message."""
+    body = dict(content or {})
+    if isinstance(text, str) and body.get("text") == text:
+        del body["text"]
+    return body
+
+
 def _row_to_payload(
     row: dict[str, Any],
     *,
@@ -117,6 +125,7 @@ def _row_to_payload(
     include_local_error_detail: bool = False,
     conn: Connection | None = None,
     revisions: revision_display.Projection | None = None,
+    plain_quota: bool = True,
 ) -> dict[str, Any]:
     coordinates = {}
     try:
@@ -127,6 +136,10 @@ def _row_to_payload(
         # A transcript row's model payload (the Avibe Agent's context) is not display:
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
+        content.pop("retry_done", None)
+        # The public payload (also used for revision receipts) still has both spellings.
+        if row.get("content_text") is not None:
+            content.setdefault("text", row["content_text"])
         if row.get('type') in ('result', 'output'):
             coordinates = (revisions or revision_display.Projection(conn)).take(content, row.get('session_id'), row['type'])
         if isinstance(content.get("quick_replies"), list) and content["quick_replies"]:
@@ -145,7 +158,7 @@ def _row_to_payload(
         # Only project live ownership; stored content cannot advertise a wait.
         content.pop("quota_continuation", None)
         try:
-            text = quota_notices.project(conn, row, metadata, content) or text
+            text = quota_notices.project(conn, row, metadata, content, plain=plain_quota) or text
         except Exception:
             logger.warning("Could not project quota ending for Message=%s", row.get("id"))
     # A failure notice in the workspace Session reports on another Session: name it,
@@ -524,10 +537,17 @@ def build_snippet(content_text: str, query: str) -> dict[str, str]:
     return {"prefix": prefix, "match": match, "suffix": suffix}
 
 
-def _readable_session_filter(conn, scope_ids, include_visible_bots):
+def _in_chat(table):
+    from storage.message_deliveries import TOPIC_INPUT
+    return table.c.id.not_like(TOPIC_INPUT + '%')
+
+
+def _readable_session_filter(conn, scope_ids, include_visible_bots, topics=False):
     if scope_ids is None:
         return None
     in_scope = agent_sessions.c.scope_id.in_(set(scope_ids))
+    if topics:
+        in_scope = or_(in_scope, agent_sessions.c.visibility == 'topic')
     if include_visible_bots:
         return or_(in_scope, agent_sessions.c.id.in_(visible_bot_session_ids(conn)))
     return in_scope
@@ -762,7 +782,7 @@ def search_messages(
     def match(rows):
         return (
             rows.c.platform == platform,
-            *context_visibility.visible(_mask, rows),
+            _in_chat(rows), *context_visibility.visible(_mask, rows),
             rows.c.content_text.is_not(None),
             rows.c.content_text.ilike(like_pattern, escape="\\"),
             # A Retry press's input draws no row, so it is never a search hit.
@@ -1058,7 +1078,7 @@ def find_in_session(
             messages.c.metadata_json,
         )
         .where(messages.c.session_id == session_id)
-        .where(messages.c.type.in_(type_list), *context_visibility.visible(_mask, messages))
+        .where(_in_chat(messages), messages.c.type.in_(type_list), *context_visibility.visible(_mask, messages))
         .order_by(order_value.asc(), messages.c.id.asc())
     )
 
@@ -1085,11 +1105,12 @@ def find_in_session(
                 fallback = content.get("text") if isinstance(content.get("text"), str) else ""
                 text = row.get("content_text") or fallback or ""
                 if row["type"] == NOTIFY_TYPE and metadata.get("event") == "backend_failure":
-                    if projected is None:
-                        from storage import quota_notices
+                    from storage import quota_notices
 
-                        projected = quota_notices.text_by_id(conn, session_id)
-                    text = projected.get(row["id"], text)
+                    if projected is None:
+                        projected = quota_notices.display_wait(conn, session_id)
+                    if projected is not None:
+                        text = projected.get(row["id"]) or quota_notices.plain_text(conn, session_id, row["id"], metadata) or text
                 if not text:
                     continue
                 # Never trust persisted mention display names or openable flags before live
@@ -1148,7 +1169,11 @@ def _message_write_metadata(
     author: str,
     message_type: str,
 ) -> dict[str, Any]:
+    from storage.quota_episode import UNREAD
+
     row_metadata = dict(metadata or {})
+    # Only the winning Turn writer may mark a first Bot quota ending.
+    row_metadata.pop(UNREAD, None)
     if (
         session_id == WORKSPACE_NOTICE_SESSION_ID
         and author == "agent"
@@ -1177,6 +1202,7 @@ def append(
     delivered_at: Optional[str] = None,
     read_at: Optional[str] = None,
     read_on_insert: bool = False,
+    private_topic: bool = False,
     context_seq: Optional[int] = None,
     include_local_error_detail: bool = False,
 ) -> dict[str, Any]:
@@ -1188,12 +1214,8 @@ def append(
     uses the creation timestamp when no explicit read time was supplied.
     """
 
-    body: dict[str, Any] = {}
-    if content:
-        body.update(content)
-    if text is not None:
-        body.setdefault("text", text)
-    plain = text if text is not None else body.get("text") or None
+    plain = text if text is not None else (content or {}).get("text") or None
+    body = stored_content(content, plain)
 
     # Default the type from the author so legacy callers that only set ``author``
     # (e.g. show-page transcript annotations) stay correctly typed — a human row
@@ -1209,8 +1231,9 @@ def append(
     )
     now = canonical_message_timestamp(_utc_now_iso())
     assert now is not None
+    from storage.message_deliveries import TOPIC_INPUT
     payload = {
-        "id": _new_message_id(),
+        "id": (TOPIC_INPUT if private_topic else "") + _new_message_id(),
         "scope_id": scope_id,
         "session_id": session_id,
         "platform": platform,
@@ -1254,6 +1277,7 @@ def get_message(
     *,
     session_id: Optional[str] = None,
     include_local_error_detail: bool = False,
+    plain_quota: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Load one message by id, optionally requiring its owning session."""
 
@@ -1265,7 +1289,7 @@ def get_message(
         return None
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
-    row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail)
+    row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -1359,10 +1383,7 @@ def promote_suppressed_native_message(
     native_message_id = str(native_message_id or "").strip()
     if not platform or not native_message_id:
         return None
-    body: dict[str, Any] = {}
-    if content:
-        body.update(content)
-    body.setdefault("text", text)
+    body = stored_content(content, text)
     now = canonical_message_timestamp(_utc_now_iso())
     assert now is not None
     scope_predicate = (
@@ -1502,7 +1523,8 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
     # instead of sorting the Session. Only equal non-null delivery timestamps
     # need a local id sort (created_at precedes id in the covering index).
     order, op = ("DESC", "<") if older else ("ASC", ">")
-    params = {"sid": session_id, "limit": limit}
+    from storage.message_deliveries import TOPIC_INPUT
+    params = {"sid": session_id, "limit": limit, "topic": TOPIC_INPUT + "%"}
     parts = []
     for i, (author, kind) in enumerate(streams):
         params[f"a{i}"] = author
@@ -1510,7 +1532,7 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
         for stamp, null_test in (("created_at", "IS NULL"), ("delivered_at", "IS NOT NULL")):
             part = f"""SELECT {stamp} AS stamp, id FROM messages INDEXED BY {_HISTORY_INDEX}
                        WHERE author = :a{i} AND session_id = :sid AND type = :t{i}
-                         AND delivered_at {null_test}"""
+                         AND delivered_at {null_test} AND id NOT LIKE :topic"""
             if anchor is not None:
                 part += f" AND ({stamp}, id) {op} (:anchor, :mid)"
             parts.append(part)
@@ -1586,7 +1608,7 @@ def activity_message_filter(types, table=messages):
     """Exclude private room mirrors before the shared summary/detail scan limit."""
     c = table.c
     stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
-    return and_(c.type.in_(types), c.id.not_like("stop:%"),
+    return and_(_in_chat(table), c.type.in_(types), c.id.not_like("stop:%"),
                 or_(c.type != 'assistant', stamp.is_distinct_from('true')))
 
 
@@ -1678,7 +1700,7 @@ def list_session_messages(
     allowed = list(types) if types is not None else None
     # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
-    membership = context_visibility.visible(_mask, messages, context=context)
+    membership = (_in_chat(messages), *context_visibility.visible(_mask, messages, context=context))
     anchor_membership = context_visibility.visible(_mask, messages, context=True)
     order_value = _history_order(None if context else _mask, session_id)
     revisions = revision_display.Projection(conn, authorization_context)
@@ -1898,7 +1920,16 @@ def _workspace_notice_unread_predicate() -> Any | None:
     )
 
 
-def unread_message_predicates() -> tuple[Any, ...]:
+def _bot_ending_predicate():
+    from storage.quota_episode import UNREAD
+
+    # Pin the unread index by Bot Session before inspecting the private marker.
+    return and_(messages.c.type == NOTIFY_TYPE, messages.c.author == "agent", messages.c.read_at.is_(None),
+                current_bot_session_predicate(messages.c.session_id, topics=False),
+                func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
+
+
+def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
     Do not combine these with SQL OR: SQLite can choose a platform/history walk.
@@ -1909,7 +1940,15 @@ def unread_message_predicates() -> tuple[Any, ...]:
     workspace = _workspace_notice_unread_predicate()
     if workspace is None:
         return catalog
-    return (*catalog, workspace)
+    if only_session:
+        # Generated Session ids never belong to the reserved Bot namespace.
+        # A targeted read pays for at most one kind of special notice.
+        from storage.agent_session_rows import is_bot_session_id
+
+        if only_session == WORKSPACE_NOTICE_SESSION_ID:
+            return (*catalog, workspace)
+        return (*catalog, _bot_ending_predicate()) if is_bot_session_id(only_session) else catalog
+    return (*catalog, workspace, _bot_ending_predicate())
 
 
 def _unread_platform_filter(platform: str | None):
@@ -1928,14 +1967,18 @@ def _unread_platform_filter(platform: str | None):
     """))
 
 
-def _session_not_excluded():
+def _visibilities(topics):
+    return (*INBOX_SESSION_VISIBILITIES, 'topic') if topics else INBOX_SESSION_VISIBILITIES
+
+
+def _session_not_excluded(topics=False):
     # Keep unplaced and legacy orphan messages. Probe the Session of an unread
     # row by primary key rather than rebuilding every excluded Session id.
     return ~select(agent_sessions.c.id).where(
         agent_sessions.c.id == messages.c.session_id,
         or_(
             agent_sessions.c.status == "archived",
-            agent_sessions.c.visibility.not_in(INBOX_SESSION_VISIBILITIES),
+            agent_sessions.c.visibility.not_in(_visibilities(topics)),
         ),
     ).exists()
 
@@ -1991,6 +2034,7 @@ def unread_counts(
 def unread_counts_by_session(
     conn: Connection,
     *,
+    topics=False,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
@@ -2004,7 +2048,7 @@ def unread_counts_by_session(
     Session and are skipped. The predicate matches each Inbox card's count.
     """
 
-    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
+    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots, topics)
     query = (
         select(messages.c.session_id, func.count())
         .where(messages.c.session_id.is_not(None), _unread_platform_filter(platform))
@@ -2018,7 +2062,7 @@ def unread_counts_by_session(
                 select(agent_sessions.c.id).where(
                     readable_sessions,
                     agent_sessions.c.status != "archived",
-                    agent_sessions.c.visibility.in_(INBOX_SESSION_VISIBILITIES),
+                    agent_sessions.c.visibility.in_(_visibilities(topics)),
                 )
             )
         )
@@ -2026,12 +2070,12 @@ def unread_counts_by_session(
         # Filter excluded (archived / background) Sessions once per grouped
         # session_id rather than once per unread message row; keeps legacy
         # orphan messages that have no agent_sessions row.
-        query = query.having(_session_not_excluded())
+        query = query.having(_session_not_excluded(topics))
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
     counts: dict[str, int] = {}
-    for predicate in unread_message_predicates():
+    for predicate in unread_message_predicates(only_session):
         for session_id, count in conn.execute(query.where(predicate)).all():
             counts[session_id] = counts.get(session_id, 0) + int(count)
     return counts
@@ -2043,6 +2087,7 @@ _READABLE_SESSION_CHUNK_SIZE = 500
 def unread_summary(
     conn: Connection,
     *,
+    topics=False,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
@@ -2090,10 +2135,18 @@ def unread_summary(
         )
         .where(_unread_platform_filter(platform), predicate, *hidden_filters)
         .group_by(*catalog_group_cols)
-        .having(_session_not_excluded())
+        .having(_session_not_excluded(topics))
         for predicate in _unread_catalog_predicates()
     ]
     workspace_predicate = _workspace_notice_unread_predicate()
+    if workspace_predicate is not None:
+        arms.append(
+            select(literal(0).label("is_catalog"), literal(None).label("scope_id"),
+                   messages.c.session_id.label("session_id"), func.count().label("cnt"))
+            .where(_unread_platform_filter(platform), _bot_ending_predicate(), *hidden_filters)
+            .group_by(messages.c.platform, messages.c.session_id)
+            .having(_session_not_excluded(topics))
+        )
     if workspace_predicate is not None and WORKSPACE_NOTICE_SESSION_ID not in hidden_set:
         arms.append(
             select(
@@ -2104,7 +2157,7 @@ def unread_summary(
             )
             .where(_unread_platform_filter(platform), workspace_predicate)
             .group_by(messages.c.platform, messages.c.session_id)
-            .having(_session_not_excluded())
+            .having(_session_not_excluded(topics))
         )
     if not arms:
         return {}, {}
@@ -2141,10 +2194,10 @@ def unread_summary(
             if (
                 row.status is not None
                 and row.status != "archived"
-                and row.visibility in INBOX_SESSION_VISIBILITIES
+                and row.visibility in _visibilities(topics)
                 and (
                     (row.scope_id is not None and row.scope_id in allowed_scope_set)
-                    or row.id in visible_bots
+                    or row.id in visible_bots or (topics and row.visibility == "topic")
                 )
             ):
                 readable_ids.add(row.id)
@@ -2162,6 +2215,7 @@ def session_unread_summary(
     session_id: str,
     *,
     _mask=None,
+    topics=False,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
@@ -2183,7 +2237,7 @@ def session_unread_summary(
 
     # Check this Session once in the masked snapshot. An unrestricted reader
     # can see legacy orphans, but restricted reads require a matching Session.
-    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
+    readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots, topics)
     lookup = select(agent_sessions.c.status, agent_sessions.c.visibility).where(agent_sessions.c.id == session_id)
     if readable_sessions is not None:
         lookup = lookup.where(readable_sessions)
@@ -2191,7 +2245,7 @@ def session_unread_summary(
     if session is None:
         if readable_sessions is not None:
             return empty
-    elif session.status == "archived" or session.visibility not in INBOX_SESSION_VISIBILITIES:
+    elif session.status == "archived" or session.visibility not in _visibilities(topics):
         return empty
 
     base_filters = [
@@ -2205,7 +2259,7 @@ def session_unread_summary(
     first_key: tuple[str, str] | None = None
     first_id: str | None = None
 
-    for predicate in unread_message_predicates():
+    for predicate in unread_message_predicates(session_id):
         count = int(
             conn.execute(
                 select(func.count()).select_from(messages).where(*base_filters, predicate)
@@ -2298,6 +2352,7 @@ def _staged_cte(stmt: Any, name: str, *, materialized: bool) -> Any:
 def list_inbox_sessions(
     conn: Connection,
     *,
+    topics=False,
     platform: Optional[str] = "avibe",
     unread_only: bool = False,
     limit: int = 30,
@@ -2346,7 +2401,7 @@ def list_inbox_sessions(
         selected_value = order_value if column_name is None else getattr(msg.c, column_name)
         query = (
             select(selected_value)
-            .where(msg.c.session_id == session_id)
+            .where(msg.c.session_id == session_id, _in_chat(msg))
             .order_by(order_value.desc(), msg.c.id.desc())
             .limit(1)
             # Nested inside another scalar lookup, do not bring the Session
@@ -2423,7 +2478,7 @@ def list_inbox_sessions(
 
     candidates_stmt = select(*candidate_columns).where(
         agent_sessions.c.status != "archived",
-        agent_sessions.c.visibility.in_(INBOX_SESSION_VISIBILITIES),
+        agent_sessions.c.visibility.in_(_visibilities(topics)),
     )
     if only_session:
         candidates_stmt = candidates_stmt.where(agent_sessions.c.id == only_session)
@@ -2588,9 +2643,10 @@ def list_inbox_sessions(
     # filter: even an arbitrarily long run of withdrawals costs at most 20 rows.
     older = messages.alias()
     stamp = transcript_order_value(older)
-    candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at')).where(
+    candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at'),
+                        older.c.metadata_json).where(
         older.c.session_id == page.session_id,
-        older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
+        _in_chat(older), older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
     ).correlate(limited_sessions)
     if platform is not None:
         candidates = candidates.where(older.c.platform == platform)
@@ -2599,7 +2655,8 @@ def list_inbox_sessions(
     def withdrawn(body):
         return case((func.json_valid(body), func.json_extract(body, '$.withdrawn')))
 
-    predecessor = select(func.json_array(prior.c.id, prior.c.type, prior.c.content_text, prior.c.content_json, prior.c.at)
+    predecessor = select(func.json_array(prior.c.id, prior.c.type, prior.c.content_text, prior.c.content_json,
+                                         prior.c.at, prior.c.metadata_json)
                          ).where(withdrawn(prior.c.content_json).is_not(1)).limit(1).scalar_subquery()
     # Distinguish a skipped probe (NULL) from an exhausted window (empty array).
     fallback = case((preview_msg.c.content_text == '', case((withdrawn(preview_msg.c.content_json) == 1,
@@ -2617,6 +2674,7 @@ def list_inbox_sessions(
             preview_msg.c.type.label("preview_type"),
             preview_msg.c.content_text.label("preview_text"),
             preview_msg.c.content_json.label("preview_json"),
+            case((preview_msg.c.type == NOTIFY_TYPE, preview_msg.c.metadata_json)).label("preview_meta"),
         )
         .select_from(
             limited_sessions.join(preview_msg, preview_msg.c.id == page.preview_id)
@@ -2633,8 +2691,9 @@ def list_inbox_sessions(
     revisions = revision_display.Projection(conn, authorization_context)
     for row in rows[:effective_limit]:
         if row['previous_preview'] is not None:
-            previous = json.loads(row['previous_preview']) or [None] * 5
-            row = dict(row, **dict(zip(('preview_id', 'preview_type', 'preview_text', 'preview_json', 'preview_at'), previous)))
+            previous = json.loads(row['previous_preview']) or [None] * 6
+            fields = ('preview_id', 'preview_type', 'preview_text', 'preview_json', 'preview_at', 'preview_meta')
+            row = dict(row, **dict(zip(fields, previous)))
         preview = row["preview_text"]
         coordinates = {}
         if row['preview_type'] == 'result' and '"revision"' in (row['preview_json'] or ''):
@@ -2642,7 +2701,10 @@ def list_inbox_sessions(
         if row["preview_type"] == NOTIFY_TYPE:
             from storage import quota_notices
 
-            preview = quota_notices.text_by_id(conn, row["session_id"]).get(row["preview_id"], preview)
+            sid, mid = row["session_id"], row["preview_id"]
+            live = quota_notices.display_wait(conn, sid)
+            if live is not None:
+                preview = live.get(mid) or quota_notices.plain_text(conn, sid, mid, _parse_json_dict(row['preview_meta'])) or preview
         if not preview and row["preview_json"]:
             try:
                 preview = (json.loads(row["preview_json"]) or {}).get("text") or ""
@@ -2720,7 +2782,10 @@ def get_inbox_session(
     """Return one session's inbox row (or None if it has no agent ``result`` /
     terminal ``notify`` yet). Used to build realtime ``inbox.session.updated``
     payloads."""
-    rows = list_inbox_sessions(conn, platform=platform, only_session=session_id, limit=1)["sessions"]
+    from storage.agent_session_rows import is_partner_topic
+    from storage import topic_list_setting
+    topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
+    rows = list_inbox_sessions(conn, platform=platform, topics=topics, only_session=session_id, limit=1)["sessions"]
     return rows[0] if rows else None
 
 

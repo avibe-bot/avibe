@@ -58,11 +58,11 @@ from core.handlers.model_hub.identifiers import model_id_without_credential_addr
 from core.handlers.model_hub import reset_cards
 from core.handlers.model_hub.balance import (
     BALANCE_FETCH_TIMEOUT_SECONDS,
-    BALANCE_PATHS,
+    RELAY_SITES,
     BalanceError,
     balance_target,
-    is_sub2api_refusal,
-    parse_balance,
+    read_balance,
+    recognize_site,
 )
 from core.handlers.model_hub.quota import (
     CLAUDE_PLAN_FETCH_TIMEOUT_SECONDS,
@@ -1578,12 +1578,12 @@ def _fetch_subscription_quota(
     return parsed
 
 
-async def _balance_get(url: str, key: str | None) -> tuple[int, dict[str, str], bytes]:
+async def _balance_get(url: str, authorization: str | None) -> tuple[int, dict[str, str], bytes]:
     """One GET that follows no redirect. No key, URL or upstream text leaves it in an error."""
 
     headers = {"Accept": "application/json", "User-Agent": f"Avibe/{AVIBE_VERSION}"}
-    if key is not None:
-        headers["Authorization"] = f"Bearer {key}"
+    if authorization is not None:
+        headers["Authorization"] = authorization
     timeout = aiohttp.ClientTimeout(total=BALANCE_FETCH_TIMEOUT_SECONDS)
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
@@ -4018,9 +4018,12 @@ class CLIProxyEngineAdapter:
     async def recognize_relay(self, root: str) -> str | None:
         """Ask the host, without a key, whether it is a relay whose balance we can read."""
 
-        status, headers, body = await _balance_get(f"{root}{BALANCE_PATHS['sub2api']}", None)
-        _raise_for_balance_status(status, headers)
-        return "sub2api" if is_sub2api_refusal(status, body) else None
+        async def probe(path: str) -> tuple[int, bytes]:
+            status, headers, body = await _balance_get(f"{root}{path}", None)
+            _raise_for_balance_status(status, headers)
+            return status, body
+
+        return await recognize_site(probe)
 
     async def api_key_balance(self, credential_ref: str, site: str, root: str) -> dict[str, Any]:
         """Read what is left for one API key from the host the key is already used with."""
@@ -4031,19 +4034,24 @@ class CLIProxyEngineAdapter:
             target = balance_target(stored, official_api_key_hosts())
             if (
                 metadata.get("kind") != "api_key" or metadata.get("protocol") == "search"
-                or target is None or target.root != root or site != (target.site or "sub2api")
+                or target is None or target.root != root
+                or (site not in RELAY_SITES if target.site is None else site != target.site)
             ):
                 raise BalanceError("unavailable")
             key = await run_owned_in_thread(self.state_store.read_api_key, credential_ref)
         except (EngineStateError, OSError, ValueError):
             raise BalanceError("unavailable") from None
-        status, headers, body = await _balance_get(f"{root}{BALANCE_PATHS[site]}", key)
-        _raise_for_balance_status(status, headers)
-        if status in {401, 403}:
-            raise BalanceError("refused")
-        if status != 200:
-            raise BalanceError("unsupported")
-        return parse_balance(site, body, now=datetime.now(timezone.utc))
+
+        async def ask(path: str, form: str | None) -> bytes:
+            status, headers, body = await _balance_get(f"{root}{path}", form.format(key=key) if form is not None else None)
+            _raise_for_balance_status(status, headers)
+            if status in {401, 403} and form is not None:
+                raise BalanceError("refused")
+            if status != 200:
+                raise BalanceError("unsupported")
+            return body
+
+        return await read_balance(site, ask, now=datetime.now(timezone.utc))
 
     @engine_operation
     async def reset_card_account_key(self, source_id: str, vendor: str, credential_ref: str) -> str | None:

@@ -37,6 +37,95 @@ def test_only_owner_changes_the_instance_flag(management_http, monkeypatch):
     assert management_http("viewer")("GET", "/api/session").get_json()["topic_list"] is True
 
 
+def test_root_chat_requires_explicit_null_and_root_access(management_http, tmp_path):
+    owner = management_http('owner')
+    url = '/api/sessions'
+    missing = owner('POST', url, payload={})
+    assert missing.status_code == 400 and missing.get_json() == {'error': 'project_id is required'}
+    assert owner('POST', url, payload={'project_id': None}).content == missing.content
+    with get_cached_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        project = _create(conn, tmp_path / 'restricted')
+    for payload in ({}, {'project_id': ''}, {'project_id': ' '}):
+        response = owner('POST', url, payload=payload)
+        assert response.status_code == 400 and response.content == missing.content
+    viewer = management_http('viewer')
+    assert viewer('POST', url, payload={'project_id': None}).status_code == 403
+    with get_cached_sqlite_engine().begin() as conn:
+        access.apply_project_access_intent(conn, {
+            'project_id': project['id'], 'mode': 'restricted', 'revision': 1,
+            'bindings': [{'principal_kind': 'email', 'principal_value': 'viewer@example.com', 'access_role': 'editor'}],
+        })
+    assert viewer('POST', url, payload={'project_id': None}).status_code == 403
+    assert not owner('GET', '/api/topic-list').get_json()['root']['rows']
+
+
+@pytest.mark.parametrize('role', ['member', 'owner'])
+def test_root_chat_create_and_dispatch_without_project(management_http, tmp_path, monkeypatch, role):
+    """Creation, unlike a move, must supply a durable workdir even without a scope."""
+    from core.vibe_agents import VibeAgentStore
+    from storage import sessions_service
+    from tests.test_topic_moves import _request
+    from vibe import internal_client
+    from vibe.sse_broker import broker
+
+    store = VibeAgentStore()
+    try:
+        store.ensure_builtin_default_agents(['codex', 'claude'])
+        store.set_default_agent_name('codex')
+    finally:
+        store.close()
+    engine = get_cached_sqlite_engine()
+    topic_list_setting.apply(engine, {'enabled': True})
+    client = management_http(role)
+    from pathlib import Path
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(sessions_service, '_runtime_default_workdir', lambda: '/tmp/short-lived')
+    events = []
+    monkeypatch.setattr(broker, 'publish', lambda kind, data: events.append((kind, data)))
+    payload = {'project_id': None, 'title': 'Standalone'}
+    if role == 'member':
+        payload['agent_name'] = 'claude'
+    response = client('POST', '/api/sessions', payload=payload)
+    assert response.status_code == 201, response.get_json()
+    chat = response.get_json()
+    sid = chat['id']
+    assert chat['project_id'] is chat['scope_id'] is None and chat['title'] == 'Standalone'
+    assert chat['agent_name'] == payload.get('agent_name', 'codex')
+    folder = tmp_path / 'work'
+    assert folder.is_dir()
+    created, = [data for kind, data in events if kind == 'session.activity' and data['event'] == 'created']
+    assert created['session_id'] == sid and _event('session.activity', created)['project_id'] is None
+    row, = client('GET', '/api/topic-list').get_json()['root']['rows']
+    assert row['id'] == sid and row['project_id'] is None
+    calls = []
+
+    async def dispatch(data):
+        calls.append(_request(data['session_id'], chat['agent_backend']))
+        return {'status_code': 202, 'body': {'delivery_state': 'queued'}}
+
+    monkeypatch.setattr(internal_client, 'dispatch_async', dispatch)
+    sent = client('POST', f'/api/sessions/{sid}/messages', payload={'text': 'start'})
+    assert sent.status_code == 202, sent.get_json()
+    first, = calls
+    assert str(first.working_path) == str(folder)
+    assert first.context.platform_specific['agent_run_target']['project_base'] is None
+    with engine.begin() as conn:
+        _answer(conn, sid, 'uniquereply')
+    for enabled in (False, True):
+        topic_list_setting.apply(engine, {'enabled': enabled})
+        assert client('GET', f'/api/sessions/{sid}').get_json()['project_id'] is None
+        assert sid in {r['session_id'] for r in client('GET', '/api/inbox').get_json()['sessions']}
+        assert sid in {r['session_id'] for r in client('GET', '/api/search/messages?q=uniquereply').get_json()['sessions']}
+
+
+def test_root_chat_uses_non_temp_default(monkeypatch):
+    from storage import sessions_service
+
+    monkeypatch.setattr(sessions_service, '_runtime_default_workdir', lambda: '/tmp-sibling/work')
+    assert sessions_service.root_chat_workdir() == '/tmp-sibling/work'
+
+
 def test_first_frame_and_its_continuations(management_http, tmp_path):
     owner = management_http("owner")
     url = "/api/topic-list"

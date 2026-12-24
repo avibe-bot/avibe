@@ -294,7 +294,7 @@ describe('what the reader does to a topic', () => {
   const session = (server: Server, id: string) => sessionOf(server.chats.get(id)!);
   const withWrites = async () => {
     const writes = {
-      createSession: vi.fn(async ({ project_id: place }: { project_id: string }) => {
+      createSession: vi.fn(async ({ project_id: place }: { project_id: string | null }) => {
         server.put('made', { place, at: at(200), title: 'Made here' });
         return { ...session(server, 'made'), created_at: at(200) };
       }),
@@ -342,6 +342,16 @@ describe('what the reader does to a topic', () => {
 
     await act(async () => { await page.tree.forkSession(null, 'r1'); });
     expect(ids(page, null)).toEqual(['fork', 'r1']);
+  });
+
+  it('a new one in no Project stands on top of the root at once, and in no Project', async () => {
+    const { page } = await withWrites();
+    let made: { id: string } | null = null;
+    await act(async () => { made = await page.tree.createSessionForProject(null); });
+    expect(made).toMatchObject({ id: 'made' });
+    expect(ids(page, null)).toEqual(['made', 'r1']);
+    expect(ids(page, 'a')).not.toContain('made');
+    expect(page.list.group('a').total).toBe(12);
   });
 
   it('archive takes it out once, however often it is told', async () => {
