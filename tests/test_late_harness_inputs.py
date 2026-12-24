@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timezone
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,13 +11,13 @@ from sqlalchemy import event
 
 from core.handlers.message_handler import MessageHandler
 from core.session_turns import _segment_dispatch_text
-from storage import harness_delivery, quota_continuations as quota
-from storage.models import agent_runs
+from storage import harness_delivery, message_deliveries as delivery, quota_continuations as quota
+from storage.models import agent_events, agent_runs, messages
 from tests.test_quota_continuation import SID, _claim, _cut, _observe
 from tests.test_session_delivery_fsm import (  # noqa: F401
     _activate, _context, _fsm_schema_template, _insert_queued_delivery_with_run, _row, managers,
 )
-from tests.test_turn_input_handoff import _end, _run, _run_delivery, _start_next
+from tests.test_turn_input_handoff import _complete, _end, _run, _run_delivery, _start_next
 from tests.test_sqlite_admission_reads import _fire, _reads, store  # noqa: F401
 
 
@@ -28,14 +29,23 @@ def clock(monkeypatch):
     return clock
 
 
-def _input(engine, key, trigger, source, at, facts=None):
+@pytest.fixture(autouse=True)
+def local_time(monkeypatch):
+    with monkeypatch.context() as local:
+        local.setenv("TZ", "Asia/Kathmandu")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def _input(engine, key, trigger, source, at, facts=None, *, actor=None, text="same event"):
     if trigger == "watch" and facts is None:
         facts = {"watch_hook_outcome": "event"}
-    _insert_queued_delivery_with_run(engine, delivery_id=key, text="same event", now="2026-11-29T12:10:14Z",
+    _insert_queued_delivery_with_run(engine, delivery_id=key, text=text, now="2026-11-29T12:10:14Z",
                                      run_id=key, run_status="running", trigger=trigger)
     with engine.begin() as conn:
         conn.execute(agent_runs.update().where(agent_runs.c.id == key).values(
-            run_type=trigger, source_kind=source, created_at=at, metadata_json=json.dumps(facts or {})))
+            run_type=trigger, source_kind=source, source_actor=actor, created_at=at, metadata_json=json.dumps(facts or {})))
     return _row(engine, key)
 
 
@@ -64,15 +74,140 @@ def test_dispatch_timing_follows_each_body_not_run_sort_order_or_attempt_time(ma
     assert "delivered=" not in rendered and "input=" not in rendered
     lines = [line for line in rendered.splitlines() if line.startswith("[Written ")]
     assert lines == [
-        "[Written 2026-11-29T12:05:14+00:00; delivered 5 minutes late: check that it still applies before acting.]",
-        "[Written 2026-11-29T20:00:10+08:00; delivered 10 minutes late: check that it still applies before acting.]",
-        "[Written 2026-11-29T20:00:10+08:00; delivered 10 minutes late: check that it still applies before acting.]",
+        "[Written 2026-11-29 17:50:14 UTC+05:45; delivered 5 minutes late: check that it still applies before acting.]",
+        "[Written 2026-11-29 17:45:10 UTC+05:45; delivered 10 minutes late: check that it still applies before acting.]",
+        "[Written 2026-11-29 17:45:10 UTC+05:45; delivered 10 minutes late: check that it still applies before acting.]",
     ]
     assert _render(first, rows, steer=True) == rendered
     (sql, args), = [q for q in reads if "agent_runs.created_at" in q[0].partition("FROM")[0]]
     with engine.connect() as conn:
         plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args))
         assert "SEARCH agent_runs" in plan and "(id=?)" in plan, plan
+
+
+def _agent(engine, key, actor="sender", at="2026-11-29T12:10:00Z"):
+    return _input(engine, key, "agent_run", "agent", at, actor=actor, text=f"body {key}")
+
+
+def _accept(engine, rows):
+    with engine.begin() as conn:
+        turn = delivery.new_turn_id()
+        delivery.claim_start_batch(conn, turn_id=turn, session_id=SID, backend="codex", deliveries=rows,
+                                   dispatch_text=_segment_dispatch_text(rows))
+        _complete(conn, turn)
+
+
+ONE = "[Written 2026-11-29 17:55:00 UTC+05:45, before 1 newer message from this sender that you already have.]"
+
+
+@pytest.mark.parametrize("count", [1, 5])
+def test_accepted_overtakes_win_even_when_clock_steps_back(managers, clock, count):
+    manager, _, engine, _, _ = managers
+    _accept(engine, [_agent(engine, "prior", at="2026-11-29T12:10:14Z")])
+    first = _agent(engine, "A")
+    newer = [_agent(engine, f"B{i}", at="2026-11-29T12:09:59Z") for i in range(count)]
+    assert "[Written " not in _render(manager, [first])  # still queued
+    assert "[Written " not in _render(manager, [first, *newer])
+    _accept(engine, [*newer, _agent(engine, "other", "another"), _agent(engine, "canceled"), _agent(engine, "stopping")])
+    with engine.begin() as conn:
+        conn.execute(agent_runs.update().where(agent_runs.c.id == "canceled").values(status="canceled"))
+        conn.execute(agent_runs.update().where(agent_runs.c.id == "stopping").values(cancel_requested=1))
+    if count == 5:
+        clock.now.return_value = datetime(2026, 11, 29, 13, 11, tzinfo=timezone.utc)
+    with _reads(engine) as reads:
+        rendered = _render(manager, [first])
+    expected = ONE if count == 1 else (
+        "[Written 2026-11-29 17:55:00 UTC+05:45, before 5 newer messages from this sender that you already have.]"
+    )
+    assert [line for line in rendered.splitlines() if line.startswith("[Written ")] == [expected]
+    assert _render(manager, [first], steer=True) == rendered
+    with engine.connect() as conn:
+        plan = "\n".join(r[3] for sql, args in reads if "ix_agent_runs_source_session" in sql or "context_compaction" in sql
+                         for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args))
+    assert "ix_agent_runs_source_session (source_kind=? AND session_id=? AND source_actor=? AND rowid>?)" in plan, plan
+    assert "SEARCH d USING INDEX" in plan and "SEARCH m USING INDEX" in plan, plan
+    assert "ix_agent_events_session_type_context_seq" in plan and "TEMP B-TREE" not in plan, plan
+
+
+def test_reset_not_ordinary_compaction_fences_prior_acceptance(managers, clock):
+    manager, _, engine, _, _ = managers
+    a = _agent(engine, "A")
+    _accept(engine, [_agent(engine, "B")])
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == "B").values(context_seq=1))
+    for seq, summary in [(2, "kept"), (3, ""), (4, "later")]:
+        with engine.begin() as conn:
+            conn.execute(agent_events.insert().values(id=f"cut{seq}", session_id=SID, platform="avibe",
+                event_type="context_compaction", visibility="context", context_seq=seq, metadata_json="{}",
+                content_json=json.dumps(dict(mode="dropped", first_kept_seq=seq, summary=summary)),
+                created_at=a["submitted_at"], updated_at=a["submitted_at"]))
+        assert (ONE in _render(manager, [a])) == (seq == 2)
+
+
+def test_same_turn_replay_and_senderless_runs_have_no_overtakes(managers, clock):
+    manager, _, engine, _, _ = managers
+    a = _agent(engine, "A")
+    cli = _input(engine, "cli", "agent_run", "cli", "2026-11-29T12:10:00Z", actor="sender")
+    _accept(engine, [a, _agent(engine, "B")])
+    assert "[Written " not in _render(manager, [cli])
+    with engine.connect() as conn:
+        assert not harness_delivery.late_task_hints(conn, ["A", "B"], trigger="agent_run")
+
+
+def test_steer_excludes_its_target_turn_but_counts_an_earlier_turn(managers, clock):
+    manager, _, engine, _, _ = managers
+    a = _agent(engine, "A")
+    _accept(engine, [_agent(engine, "B")])
+    c = _agent(engine, "C")
+    with engine.begin() as conn:
+        delivery.claim_start_batch(conn, turn_id="active", session_id=SID, backend="codex", deliveries=[c],
+                                   dispatch_text=c["dispatch_text"])
+        turn = delivery.get_turn(conn, "active")
+        delivery.bind_native_start(conn, "active", expected_version=turn["version"], runtime_key="r",
+                                   runtime_turn_id="r", native_turn_id="r")
+        delivery.materialize_start_acceptance(conn, turn_id="active", evidence={})
+        steer = delivery.open_steer_attempt(conn, a["id"], expected_version=a["version"], turn_id="active",
+                                            attempt_id="try", expected_native_turn_id="r")
+    assert ONE in _render(manager, [steer], steer=True)
+
+
+def test_second_carry_keeps_first_time_and_separate_bodies(managers, clock):
+    manager, _, engine, _, _ = managers
+    _agent(engine, "A")
+    _agent(engine, "C", "another")
+    for attempt in range(2):
+        with engine.begin() as conn:
+            _end(conn, _start_next(conn), kind="server")
+            owners = [_run_delivery(conn, key) for key in ("A", "C")]
+        if not attempt:
+            _accept(engine, [_agent(engine, "B")])
+        rows = [_row(engine, key) for key in owners]
+        assert [row["dispatch_text"] for row in rows] == ["body A", "body C"]
+        rendered = _render(manager, rows)
+        assert rendered.count("body A") == rendered.count("body C") == rendered.count("[Written ") == 1
+        assert rendered.index("[The previous Turn failed before handling the messages below.]") < rendered.index(ONE)
+
+
+def test_overtake_fault_or_damaged_time_never_blocks_input(managers, clock):
+    manager, _, engine, _, _ = managers
+    a = _agent(engine, "A", at="2026-11-29T11:00:00Z")
+    broken = _agent(engine, "bad", at="broken")
+    _accept(engine, [_agent(engine, "B")])
+    assert "[Written " not in _render(manager, [broken])
+
+    def fail(conn, cursor, sql, *args):
+        if "ix_agent_runs_source_session" in sql:
+            raise RuntimeError("lookup failed")
+
+    event.listen(engine, "before_cursor_execute", fail)
+    try:
+        rendered = _render(manager, [a])
+        assert "[Written " not in rendered and rendered.endswith("body A")
+    finally:
+        event.remove(engine, "before_cursor_execute", fail)
+    with engine.begin() as conn:
+        conn.execute(agent_runs.delete().where(agent_runs.c.id == "A"))
+    assert _render(manager, [a]) == rendered
 
 
 def test_quota_trial_does_not_relabel_transferred_work_as_a_late_input(managers, clock):
@@ -127,7 +262,7 @@ def test_rebound_watch_after_failure_uses_original_run_time_once(managers, clock
         owner = _run_delivery(conn, "event")
     assert owner == "event~carry"
     rendered = _render(restarted, [_row(engine, owner)])
-    assert rendered.count("same event") == rendered.count("[Written 2026-11-29T11:50:12+00:00;") == 1
+    assert rendered.count("same event") == rendered.count("[Written 2026-11-29 17:35:12 UTC+05:45;") == 1
     assert "delivered 20 minutes late:" in rendered
 
 
