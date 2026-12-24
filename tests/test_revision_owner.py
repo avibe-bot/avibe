@@ -506,18 +506,27 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
 
 
 @pytest.mark.parametrize('topic_between', [False, True])
-async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch, topic_between):
-    """Suspension is not a definitive removal. A lost 502 cannot create two successors."""
+@pytest.mark.parametrize('profile_change', [False, True])
+async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch, topic_between, profile_change):
+    """A profile notice is not a new reply. A lost 502 cannot create two successors."""
+    from core.bots import BotService
     from vibe import internal_client
 
     engine, mid = question
     async def unavailable(_payload):
+        if profile_change:
+            with BotService() as service:
+                service.update_bot('main', caller_session_id=SID, display_name='Renamed')
         raise internal_client.InternalServerUnavailable('not connected')
     with monkeypatch.context() as patch:
         patch.setattr(internal_client, 'dispatch_async', unavailable)
         assert (await asyncio.to_thread(_post, mid)).status_code == 502
     did = _head(engine)['freeze_delivery_id']
     with engine.connect() as conn:
+        if profile_change:
+            assert conn.exec_driver_sql("SELECT COUNT(*) FROM messages WHERE type='notify' AND session_id=?",
+                                        (SID,)).scalar_one() == 1
+        assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'suspended'
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
     assert _head(engine)['revision'] == 5
