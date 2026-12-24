@@ -526,9 +526,9 @@ def test_purge_keeps_pending_and_recent_acceptance_then_reaps_receipts(client, m
     _at(monkeypatch, days=50)
     assert not client.store.purge(1)
     client.finish(noted.letter_id, reason="expired")
-    assert client.store.purge(1) == 1
+    assert not client.store.purge(1)  # A different copy can still return a receipt.
     _at(monkeypatch, days=51)
-    assert client.store.purge(1) == 1
+    assert client.store.purge(1) == 2
     assert client.status(accepted.letter_id) is None and client.status(noted.letter_id) is None
     assert client.status(waiting.letter_id).state == "waiting"
     client.finish(changed.letter_id, reason="expired")

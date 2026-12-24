@@ -89,7 +89,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     client.finish(by_note, reason="no_mailbox")
     client.finish(by_note, reason="expired")
     client.finish(by_note, reason="unreadable")
-    assert client.status(by_note).reason == "expired"
+    assert client.status(by_note).reason == "unreadable"
     # A previous binding is retired on activation, independently of reset.
     previous = PeerMailStore(client.store, replace(BINDING, local_instance_id="previous"), HOME.label)
     with engine.begin() as conn:

@@ -311,7 +311,7 @@ def transaction(engine: Engine, *, durable: bool = False) -> Iterator[Connection
             if restore and not conn.invalidated:
                 try:
                     conn.exec_driver_sql("PRAGMA fullfsync=OFF")
-                except Exception:
+                except BaseException:
                     conn.invalidate()
                     raise
     if wake:

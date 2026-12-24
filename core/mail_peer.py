@@ -641,6 +641,23 @@ class PeerMailStore:
             conn.execute(outbox.update().where(page, c.state == "waiting").values(
                 waiting_since=now.isoformat(), sealed=None, sealed_for=None, sealed_at=None))
 
+    def _keep_collecting(self, conn: Connection, letter_id: str, until: datetime) -> None:
+        # Once the row leaves the accepted index, this protects it from purge
+        # and keeps polling for receipts from other copies of the same letter.
+        conn.execute(insert(limits).values(**asdict(self.binding), kind="note", entry_id=letter_id,
+                     expires_at=until.isoformat()).on_conflict_do_nothing())
+
+    def _news_deadline(self, conn: Connection, letter_id: str, row) -> datetime | None:
+        if not (row.accepted_at or row.attempted_at):
+            return None
+        if row.state != "accepted":
+            # An unanswered retry moves the deadline, not the first attempt stamp.
+            expiry = conn.scalar(select(limits.c.expires_at).filter_by(
+                **asdict(self.binding), kind="note", entry_id=letter_id))
+            if expiry:
+                return datetime.fromisoformat(expiry)
+        return datetime.fromisoformat(row.accepted_at) + timedelta(days=21) if row.accepted_at else None
+
     def expire_acceptances(self) -> None:
         """An empty relay queue does not establish delivery. Leave a week for late news."""
         c = outbox.c
@@ -658,8 +675,7 @@ class PeerMailStore:
             for row in rows:
                 until = datetime.fromisoformat(row.accepted_at) + timedelta(days=21)
                 if until > now:
-                    conn.execute(insert(limits).values(**scope, kind="note", entry_id=row.letter_id,
-                                 expires_at=until.isoformat()).on_conflict_do_nothing())
+                    self._keep_collecting(conn, row.letter_id, until)
             mail.outbox_end(conn, c.letter_id.in_([r.letter_id for r in rows]), "expired")
 
     def confirm(self, letter_id: str, receipt: str) -> None:
@@ -673,32 +689,25 @@ class PeerMailStore:
                 **scope, letter_id=letter_id)).first()
             if not row or row.state == "taken" or not row.receipt or not secrets.compare_digest(row.receipt, receipt):
                 return
-            note = dict(**scope, kind="note", entry_id=letter_id)
-            if row.accepted_at:
-                until = datetime.fromisoformat(row.accepted_at) + timedelta(days=21)
-            elif row.attempted_at:
-                expiry = conn.scalar(select(limits.c.expires_at).filter_by(**note))
-                if not expiry:
-                    return
-                until = datetime.fromisoformat(expiry)
-            else:
+            until = self._news_deadline(conn, letter_id, row)
+            if not until or mail._now() >= until:
                 return
-            if mail._now() >= until:
-                return
-            conn.execute(limits.delete().filter_by(**note))
+            conn.execute(limits.delete().filter_by(**scope, kind="note", entry_id=letter_id))
             mail.outbox_end(conn, c.letter_id == letter_id, None, taken=True, attempted_at=None)
 
     def finish(self, letter_id: str, *, reason: str | None = None) -> None:
         """Relay acceptance, or a terminal failure (including a later failure note)."""
-        with self.store._connection(write=True) as conn:
-            row = conn.execute(select(outbox).filter_by(**asdict(self.binding), letter_id=letter_id)).first()
+        c = outbox.c
+        with self.store._connection(write=True, durable=reason in mail.RELAY_NOTES) as conn:
+            row = conn.execute(select(c.state, c.reason, c.row_id, c.accepted_at, c.attempted_at).filter_by(
+                **asdict(self.binding), letter_id=letter_id)).first()
             if not row:
                 return
             allowed = ("waiting", "held", "accepted") if reason else ("waiting",)
             if row.state not in allowed:
                 # A definitive note can still arrive after local abandonment.
                 # A block cannot recall a send already in flight.
-                note = row.reason == "not_confirmed" and reason in mail.RELAY_NOTES
+                note = row.reason in ("not_confirmed", "expired") and reason in mail.RELAY_NOTES and reason != row.reason
                 acceptance = (not reason and row.reason in (mail_holds.BLOCKED, "not_confirmed") and conn.scalar(
                     select(refs.c.row_id).filter_by(row_id=row.row_id)))
                 if not (note or acceptance):
@@ -706,8 +715,14 @@ class PeerMailStore:
             if not conn.scalar(select(letters.c.id).where(letters.c.id == row.row_id)):
                 reason = "missing_letter"
             outcome = {}
-            if not reason or reason in mail.RELAY_NOTES:
+            if not reason:
                 conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note", entry_id=letter_id))
-                outcome["attempted_at"] = None  # The answer is now known.
-            mail.outbox_end(conn, outbox.c.letter_id == letter_id, reason, **outcome,
-                            accepted_at=row.accepted_at if reason else mail._now().isoformat())
+                outcome.update(accepted_at=mail._now().isoformat(), attempted_at=None)
+            elif reason in mail.RELAY_NOTES and (row.accepted_at or row.attempted_at):
+                until = self._news_deadline(conn, letter_id, row)
+                if not until or mail._now() >= until:
+                    return
+                if row.state == "accepted":
+                    self._keep_collecting(conn, letter_id, until)
+                outcome.update(accepted_at=row.accepted_at or row.attempted_at, attempted_at=None)
+            mail.outbox_end(conn, c.letter_id == letter_id, reason, **outcome)

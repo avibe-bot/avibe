@@ -291,6 +291,40 @@ def test_outbox_failure_and_sender_notice_are_one_commit(client):
         assert mail_notice._owed(conn, "alice", failed=True)
 
 
+def test_note_flushes_without_loading_the_envelope_and_releases_the_pool(client, monkeypatch):
+    from types import SimpleNamespace
+
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    assert client.save_seal(key, BOB, b"sealed") and client.attempting(key, b"sealed")
+    monkeypatch.setattr(mail, "sys", SimpleNamespace(platform="darwin"))
+    sql = []
+    event.listen(client.store.engine, "before_cursor_execute", lambda c, cur, stmt, *args: sql.append(stmt))
+    client.finish(key, reason="refused")
+    write = next(i for i, stmt in enumerate(sql) if stmt.startswith("UPDATE mail_outbox"))
+    assert "PRAGMA fullfsync=ON" in sql[:write] and "PRAGMA fullfsync=OFF" in sql[write:]
+    assert not any("mail_outbox.sealed" in stmt for stmt in sql if stmt.startswith("SELECT"))
+
+
+def test_interrupted_flush_restore_evicts_the_connection(client, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mail, "sys", SimpleNamespace(platform="darwin"))
+    engine = client.store.engine
+
+    def interrupt(stmt):
+        if stmt == "PRAGMA fullfsync=OFF":
+            raise GeneratorExit
+        return execute(stmt)
+
+    evicted = []
+    event.listen(engine, "invalidate", lambda *args: evicted.append(True))
+    with pytest.raises(GeneratorExit), mail.transaction(engine, durable=True) as conn:
+        # Interrupt before SQLAlchemy takes responsibility for the statement.
+        execute = conn.exec_driver_sql
+        monkeypatch.setattr(conn, "exec_driver_sql", interrupt)
+    assert evicted
+
+
 def test_receipt_belongs_to_sender_even_without_original_pairing(client):
     queued = client.queue("ses_alice", BOB, "bob", "", "")
     for binding in (Binding("", ""), replace(BINDING, local_instance_id="another")):

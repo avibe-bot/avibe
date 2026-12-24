@@ -852,11 +852,11 @@ def test_no_sender_lookup_on_pull_and_first_note_wins(homes):
     assert server.calls["lookup"] == lookups + 2
     # Discard this letter's positive evidence to test the order of negative notes alone.
     server.receipts = {k: v for k, v in server.receipts.items() if v[1]["letter_id"] != sent.letter_id}
-    for reason in ("expired", "key_replaced"):
+    for reason in ("unreadable", "key_replaced"):
         key = uid()
         server.notes[key] = ("One", dict(id=key, letter_id=sent.letter_id, reason=reason))
     homes.tick("One")
-    assert not server.notes and homes.outcome("One", sent.letter_id) == Outcome.EXPIRED
+    assert not server.notes and homes.outcome("One", sent.letter_id) == Outcome.UNREADABLE
 
 
 @pytest.mark.parametrize("code,outcome", [("no_mailbox", Outcome.NO_MAILBOX), ("mailbox_full", Outcome.MAILBOX_FULL)])
@@ -1630,6 +1630,62 @@ def test_late_receipt_clears_uncertainty_and_failure_notice_after_outage(homes, 
     assert store.purge(1) == 1
 
 
+@pytest.mark.parametrize("receipt_first", [True, False])
+@pytest.mark.parametrize("lose_retry", [True, False])
+def test_receipt_outweighs_a_failure_for_a_second_copy_in_either_order(homes, receipt_first, lose_retry):
+    homes.start()
+    server = homes.relay
+    server.losses["send"] = "after"
+    sent = homes.send()
+    server.advance(120)
+    if lose_retry:
+        server.losses["send"] = "after"
+    homes.tick("One", restart=True)
+    first, second = server.rows
+    assert {row.row["letter_id"] for row in server.rows.values()} == {sent.letter_id}
+    store = homes.store("One").store
+    if receipt_first:
+        server.rows[second].lease = server.now + timedelta(minutes=5)
+        homes.tick("Two")
+        homes.tick("One", restart=True)
+        assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+        homes.send()  # Unrelated mail keeps collection active after the receipt.
+    server.note(second, "key_replaced")
+    homes.tick("One", restart=True)
+    assert not server.notes
+    if not receipt_first:
+        assert homes.outcome("One", sent.letter_id) == Outcome.KEY_REPLACED
+        with store.engine.connect() as conn:
+            assert mail_failures.count(conn, "alice") == 1
+        homes.tick("Two")
+        assert first in server.receipts
+        # Only the most recent possible departure still has a live window.
+        server.advance(21 * 86400 - 1)
+        assert not store.purge(1)
+        homes.tick("One", restart=True)
+    assert not server.receipts and homes.outcome("One", sent.letter_id) == Outcome.TAKEN
+    with store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+
+
+def test_late_refusal_refines_local_expiry_without_another_notice(homes):
+    homes.start()
+    sent = homes.send("absent")
+    homes.relay.advance(13 * 86400)
+    homes.tick("Two")
+    assert homes.relay.notes
+    homes.relay.advance(86400)
+    client = homes.store("One")
+    client.expire_acceptances()
+    assert homes.outcome("One", sent.letter_id) == Outcome.EXPIRED
+    client.receipt(sent.letter_id, session_id="ses_alice", answering=True)
+    homes.relay.advance(86400)
+    homes.tick("One", restart=True)
+    assert not homes.relay.notes and homes.outcome("One", sent.letter_id) == Outcome.REFUSED
+    with client.store.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+
+
 def test_receipt_must_fit_one_letter_and_cannot_be_replayed_for_another(homes):
     homes.start()
     first, second = homes.send(), homes.send()
@@ -1681,6 +1737,11 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
     polls = server.calls["notes"]
     server.advance(901)
     homes.tick("One")
+    assert server.calls["notes"] > polls
+    assert not MailStore(service.engine).purge(1)
+    polls = server.calls["notes"]
+    server.advance(20 * 86400)
+    homes.tick("One", restart=True)
     assert server.calls["notes"] == polls
     assert MailStore(service.engine).purge(1) == 1
     with service.engine.connect() as conn:
