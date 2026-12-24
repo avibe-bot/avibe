@@ -3507,10 +3507,14 @@ def enforce_project_role_capabilities():
     from storage import project_access_service
     from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
-    if resource and resource[0] == "session" and is_partner_topic(resource[1]):
+    if resource and resource[0] in {"session", "show_page"} and is_partner_topic(resource[1]):
         with _projects_engine().connect() as conn:
             if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
                 return jsonify({"ok": False, "error": "not_found"}), 404
+        if resource[0] == "show_page":
+            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
+        if _is_cli_session_activity_request():
+            return None
         # Only the partner receives the input; the topic itself never runs.
         suffix = request.path.split("/", 4)
         if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
@@ -13574,7 +13578,7 @@ def _publish_session_update_activity(
 
     previous_scope_id = previous_session.get("scope_id")
     current_scope_id = session.get("scope_id")
-    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") == "foreground":
+    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") in {"foreground", "topic"}:
         from storage import project_access_service as access, topic_list_setting
 
         if topic_list_setting.events_enabled(_projects_engine()) and all(
@@ -13845,7 +13849,8 @@ async def sessions_cli_activity(session_id: str):
         broker.publish("queue.updated", {"session_id": session_id})
         return jsonify({"ok": True})
 
-    await _wake_quota_after_selection(session_id)
+    if not is_partner_topic(session_id):
+        await _wake_quota_after_selection(session_id)
     previous_session = None
     if "previous_scope_id" in payload and "previous_visibility" in payload:
         previous_session = {
@@ -16682,7 +16687,6 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
-@track_read_op("ui_sse_enrichment")
 def _partner_topic_event_allowed(context):
     from storage import project_access_service
 
@@ -16690,6 +16694,7 @@ def _partner_topic_event_allowed(context):
         return project_access_service.can_read_partner_topic(conn, context)
 
 
+@track_read_op("ui_sse_enrichment")
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.

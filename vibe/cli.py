@@ -547,6 +547,10 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
         return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
                 "error": str(exc), "execution": "not_executed"}
 
+    from storage.agent_session_rows import TOPIC_NOT_RUNNABLE
+
+    if isinstance(exc, UnresolvableSessionTarget) and exc.reason == TOPIC_NOT_RUNNABLE:
+        exc = TaskCliError(str(exc), code=TOPIC_NOT_RUNNABLE, help_command=help_command)
     if isinstance(exc, UnresolvableSessionTarget) and exc.reason == "reserved":
         exc = _reserved_session_cli_error(exc)
     session_code = _login_session_code(exc)
