@@ -3462,7 +3462,7 @@ impl NativeView {
                 .path()
                 .app_local_data_dir()
                 .map_err(failure)?
-                .join("instance-stores");
+                .join(crate::instance_store::INSTANCE_STORES_DIR);
             std::fs::create_dir_all(&root).map_err(failure)?;
             Some(tempfile::tempdir_in(root).map_err(failure)?)
         } else {

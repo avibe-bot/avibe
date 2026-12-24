@@ -288,3 +288,48 @@ it('the instances card sends the existing sign-out action without opening accoun
   expect(document.querySelector('[data-account-sign-out]')).toBeTruthy();
   expect(screen.queryByRole('dialog')).toBeNull();
 });
+
+it('shows Signing out while signing out from Account or retrying after failure', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=account');
+  const pending: Array<(value: unknown) => void> = [];
+  const defer = () => new Promise((resolve) => { pending.push(resolve); }) as never;
+  send.mockImplementationOnce(defer).mockImplementationOnce(defer);
+  const i18n = createInstance(); await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+
+  fireEvent.click(screen.getByRole('button', { name: en.desktopClient.signOut }));
+  expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'sign_out' });
+  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(en.desktopAccount.signingOut);
+  expect(screen.queryByRole('alert')).toBeNull();
+
+  // First attempt fails -> heading falls back to Sign out, alert and Retry appear.
+  await act(async () => { pending.shift()!({ ok: false, error: { code: 'window_unavailable' }, state: { generation: 4 } }); });
+  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(en.desktopClient.signOut);
+  expect(screen.getByRole('alert')).toBeTruthy();
+
+  // Clicking Retry switches back to Signing out while the retry is in flight.
+  fireEvent.click(screen.getByRole('button', { name: en.common.retry }));
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(en.desktopAccount.signingOut);
+  expect(screen.queryByRole('alert')).toBeNull();
+  await act(async () => { pending.shift()!({ ok: true, state: { generation: 5 } }); });
+});
+
+it('shows Opening on This device while returning local from a remote instance', async () => {
+  window.history.replaceState(null, '', '/account/index.html?view=instances');
+  let finish!: (value: unknown) => void;
+  send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }) as never);
+  const i18n = createInstance(); await i18n.init({ lng: 'en', resources: { en: { translation: en } } });
+  render(<I18nextProvider i18n={i18n}><AccountApp /></I18nextProvider>);
+
+  const localRow = document.querySelector('[data-instance-id="local"]')!;
+  fireEvent.click(localRow.querySelector('button')!);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'return_local' });
+  expect(localRow.querySelector('[role="status"]')!.textContent).toBe(en.desktopAccount.opening);
+  expect(localRow.querySelector('svg.animate-spin')).toBeTruthy();
+  expect(document.querySelector('[data-instance-mask]')).toBeTruthy();
+
+  await act(async () => { finish({ ok: true, state: { generation: 5 } }); });
+  expect(localRow.querySelector('[role="status"]')).toBeNull();
+  expect(document.querySelector('[data-instance-mask]')).toBeNull();
+});

@@ -1155,7 +1155,11 @@ async fn launch_owned(
         base
     };
     let directory = if source.runtime.disposable {
-        let Ok(root) = app.path().app_local_data_dir().map(|path| path.join("instance-stores")) else {
+        let Ok(root) = app
+            .path()
+            .app_local_data_dir()
+            .map(|path| path.join(crate::instance_store::INSTANCE_STORES_DIR))
+        else {
             return Status::Fallback;
         };
         if std::fs::create_dir_all(&root).is_err() {
