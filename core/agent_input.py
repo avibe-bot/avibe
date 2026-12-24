@@ -86,6 +86,12 @@ def mail_notice_text(count: int) -> str:
     return MAIL_NOTICE_TEXT.format(count=count, noun=noun)
 
 
+def mail_failure_notice_text(count: int) -> str:
+    """Tell a sending Bot that letters ended without arriving, or may have. Count only: no address, no reason."""
+    ended = "1 letter you sent failed or is unconfirmed" if count == 1 else f"{count} letters you sent failed or are unconfirmed"
+    return f"Mailbox: {ended}. `vibe mail list --sent` shows which."
+
+
 @dataclass(frozen=True)
 class OwnerReply:
     """Verified snapshot references, never inferred from current Session history."""
@@ -335,7 +341,7 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     name, command = _address(sender)
     return (
         "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        f"not for progress. Open with which of the three it is. Report to {name} with `{command}`."
+        f"not for progress. Report to {name} with `{command}`."
     )
 
 

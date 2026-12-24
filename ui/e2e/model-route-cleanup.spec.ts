@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { isCallExpression, isIdentifier, isStringLiteral, type Expression, type Node } from 'typescript/unstable/ast';
+import { isCallExpression, isIdentifier, isStringLiteral, type Expression, type Node } from 'typescript/ast';
 import { transformWithOxc } from 'vite';
 
 import type { AgentChain, HubApi } from './support/api';

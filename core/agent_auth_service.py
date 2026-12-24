@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Optional
 from urllib.parse import unquote_plus
 from config.workdirs import ensure_workdir
 from modules.agents.catalog import (
-    AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
     default_cli_for_backend,
     display_name_for_backend,
@@ -2570,18 +2569,12 @@ class AgentAuthService:
 
     def _load_saved_enabled_backends(self) -> list[str] | None:
         try:
-            from config.v2_config import V2Config
+            from config.v2_config import V2Config, enabled_agent_backends
 
-            agent_config = V2Config.load().agents
+            return enabled_agent_backends(V2Config.load())
         except Exception as err:  # noqa: BLE001
             logger.warning("Failed to load saved enabled backends during runtime refresh: %s", err)
             return None
-
-        return [
-            backend
-            for backend in AGENT_BACKENDS
-            if bool(getattr(getattr(agent_config, backend, None), "enabled", False))
-        ]
 
     def _sync_builtin_default_agents(self) -> None:
         store = getattr(self.controller, "vibe_agent_store", None)
@@ -2590,7 +2583,7 @@ class AgentAuthService:
             return
         enabled_backends = self._load_saved_enabled_backends()
         if enabled_backends is None:
-            enabled_backends = list(getattr(getattr(self.controller, "agent_service", None), "agents", {}).keys())
+            return
         try:
             ensure(enabled_backends)
         except Exception as err:  # noqa: BLE001

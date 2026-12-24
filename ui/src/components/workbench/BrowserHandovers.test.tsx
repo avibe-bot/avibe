@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { Profiler } from 'react';
-import { act, cleanup, render } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -57,6 +57,7 @@ describe('BrowserHandovers', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.resetAllMocks();
     Reflect.deleteProperty(document, 'visibilityState');
   });
 
@@ -154,5 +155,36 @@ describe('BrowserHandovers', () => {
       `/api/sessions/ses_next_${status}/browser-handovers`,
       expect.objectContaining({ cache: 'no-store' }),
     );
+  });
+
+  it.each([403, 404, 503])('keeps a recoverable handover on temporary 503, then clears it on definitive %i', async (status) => {
+    const code = status === 503 ? 'browser_access_disabled' : 'browser_handover_request_refused';
+    mocks.apiFetch
+      .mockResolvedValueOnce(jsonResponse({ handovers: [{ hold_id: 'hold', online: false }] }))
+      .mockResolvedValueOnce(jsonResponse({ code: 'authorization_unavailable' }, 503))
+      .mockResolvedValueOnce(jsonResponse({ code }, status));
+    render(<BrowserHandovers sessionId="example" active />);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByRole('button', { name: 'chat.browserHandover.takeBack' })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(screen.getByRole('button', { name: 'chat.browserHandover.takeBack' })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(screen.queryByRole('button', { name: 'chat.browserHandover.takeBack' })).toBeNull();
+  });
+
+  it('can show a new handover without remounting the chat after the previous one disappeared', async () => {
+    mocks.apiFetch
+      .mockResolvedValueOnce(jsonResponse({ handovers: [{ hold_id: 'old', online: false }] }))
+      .mockResolvedValueOnce(jsonResponse({ code: 'not_found' }, 404))
+      .mockResolvedValueOnce(jsonResponse({ handovers: [{ hold_id: 'new', online: true }] }));
+    render(<BrowserHandovers sessionId="example" active />);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText('chat.browserHandover.offline')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(screen.queryByRole('button', { name: 'chat.browserHandover.takeBack' })).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(screen.getByText('chat.browserHandover.online')).toBeTruthy();
   });
 });

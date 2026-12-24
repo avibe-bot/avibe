@@ -1713,6 +1713,7 @@ class CLIProxyEngineAdapter:
         self._request_lock = asyncio.Lock()
         self._engine_jobs = EngineJobs(self.lifecycle.manager.runtime_dir) if self.lifecycle is not None else None
         self._engine_admission = EngineAdmission()
+        self.withdrawn = self._engine_admission.withdrawn
         self._lifecycle_recovery_lock = asyncio.Lock()
         self._engine_update_lock = asyncio.Lock()
         self._lifecycle_stop = asyncio.Event()

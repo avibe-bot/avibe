@@ -3,6 +3,7 @@
 // named senders of an Organization instance's shared transcript, a message the reader just sent (on
 // screen at once as sending, then the server's row in its place), what waits for a Bot's Turn with
 // "Hide details" on and off, and the phone app drawn edge to edge.
+import type { WorkbenchMessage } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import { MIGRATING_SERVICE_READINESS } from '@/lib/useServiceReadiness';
 import { frames } from '../../frame';
@@ -52,6 +53,17 @@ const botWaiting = (hideDetails: boolean) => chatFixtures({
   queued: botQueue,
   turnState: { ...runningTurn, pending_input_count: botQueue.length },
   extra: { bots: demoBots.map((each) => ({ ...each, hide_details: hideDetails })) },
+});
+// A message from another Bot found no model to run on and is held. Its text stays hidden; the strip says
+// what it waits for, alone or above the user's message waiting behind it.
+const botHeldInput = message('harness', 'harness', '@<bot:product>：请确认依赖升级的时间。', 6, {
+  state: 'queued', author_name: 'agent_run', requires_explicit_retry: true, retry_reason: 'model_supply_refusal',
+});
+const botHeld = (behind: WorkbenchMessage[]) => chatFixtures({
+  session: bot,
+  messages: botAsk,
+  queued: [botHeldInput, ...behind],
+  extra: { bots: demoBots.map((each) => ({ ...each, hide_details: true })) },
 });
 
 const csoBot = demoBots.find((each) => each.handle === 'cso')!;
@@ -174,6 +186,16 @@ const designFrames = frames([
     render: chatDesktop,
   },
   {
+    name: 'bot-queue-held',
+    title: '会话 · 隐藏细节 · 藏起来的输入卡住了：不显示内容，只说明在等什么',
+    width: 1192,
+    height: 640,
+    status: 'shipped',
+    route: chatRoute(bot.id),
+    fixtures: botHeld([]),
+    render: chatDesktop,
+  },
+  {
     name: 'bot-main',
     title: '会话 · 主伙伴的对话还没有消息',
     width: 1192,
@@ -292,6 +314,16 @@ const designFrames = frames([
     status: 'shipped',
     route: chatRoute(bot.id),
     fixtures: botWaiting(true),
+    render: chatPhone,
+  },
+  {
+    name: 'phone-bot-queue-held',
+    title: '会话 · 隐藏细节 · 用户的消息排在卡住的输入后面 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: chatRoute(bot.id),
+    fixtures: botHeld([message('user', 'user', '顺便把 avault 的审计也带上。', 1, { state: 'queued' })]),
     render: chatPhone,
   },
   {

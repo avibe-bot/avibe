@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
@@ -27,6 +27,7 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
   const [pending, setPending] = useState<string>();
   const [revision, setRevision] = useState(0);
   const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/browser-handovers`;
+  const observedEndpoint = useRef<string | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -52,14 +53,27 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
         const response = await apiFetch(endpoint, { cache: 'no-store', signal: requestController.signal });
         if (requestController.signal.aborted || stopped) return;
         if (response.status === 403 || response.status === 404) {
-          stopped = true;
           setHandovers((prev) => (prev.length === 0 ? prev : []));
-          return;
+          // A session with a known projection can receive a new handover
+          // after access is reopened. Do not poll an unavailable feature on
+          // a fresh page, or retry an explicit authorization denial.
+          if (response.status === 403 || observedEndpoint.current !== endpoint) {
+            stopped = true;
+            return;
+          }
+        }
+        if (response.status === 503) {
+          const body = await response.json().catch(() => null) as { code?: unknown } | null;
+          if (requestController.signal.aborted || stopped) return;
+          if (body?.code === 'browser_access_disabled') {
+            setHandovers((prev) => (prev.length === 0 ? prev : []));
+          }
         }
         if (response.ok) {
           const data = await response.json() as { handovers?: Handover[] } | null;
           if (requestController.signal.aborted || stopped) return;
           if (!Array.isArray(data?.handovers)) return;
+          observedEndpoint.current = endpoint;
           const next = data.handovers;
           setHandovers((prev) => (handoversEqual(prev, next) ? prev : next));
         }

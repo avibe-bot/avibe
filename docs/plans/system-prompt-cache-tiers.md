@@ -187,12 +187,14 @@ instructions: pending ~/.avibe/AGENTS.md@3f9a2c; skills@81be07
   component's tier or restart its deadline; arbitrary shell edits are not attributed by guessing.
 - When a snapshot is applied the value becomes `current`, sent once.
 - The field name is lowercase letters, as the block's parser requires.
-- A fixed sentence in the system prompt explains the field once: the listed
-  parts changed after the instructions were loaded; read the current version
-  before relying on them, naming the reader for each name (the file itself,
+- When `instructions` lists pending changes (`pending ...`), an on-demand
+  `<instructions_notice>` block (`INSTRUCTIONS_RELOAD_HINT` in
+  `modules/agents/vibey/prompt.py`) accompanies that input (and any mid-Turn
+  checkpoint state) naming the reader for each changed part (the file itself,
   `vibe skill list`, `vibe mcp --list`, `vibe agent list` and `vibe bot list`,
-  `vibe project list`). Tools and settings have nothing to read and take effect
-  when the snapshot is applied.
+  `vibe project list`; tools and settings need no reading and update when the
+  snapshot reloads). No static reload rule sits in the system prompt on turns
+  where `instructions` is `current`.
 
 The same change removes `date` and `timezone` from the environment block:
 the `[Now: ...]` line that every input carries

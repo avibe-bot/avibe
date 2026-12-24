@@ -183,24 +183,25 @@ describe('transcript Harness groups', () => {
     for (const { id } of members) expect(rendered(id)).toBeNull();
   });
 
-  // A Retry the person pressed is not "From agent": its text stands alone, alone or folded.
-  it('shows a Retry row as its plain text, with no source label', () => {
-    const plain = (id: string) => {
-      const row = rendered(id)!;
-      expect(row.textContent).toMatch(/^Retried/);
-      expect(row.textContent).not.toContain('chat.source');
-      expect(row.querySelector('button')).toBeNull();
-    };
-    renderTranscript({ messages: [userMessage('u1'), retry('h1')] });
-    plain('h1');
+  // The failure notice's own button says "Retried": the input the press admitted draws no row,
+  // folds into no run, and the Turn anchored to it keeps its Activity chip.
+  it('draws no row for a Retry input and keeps the Activity chip anchored to it', () => {
+    renderTranscript({
+      messages: [userMessage('u1'), retry('h1'), reply('r1')],
+      activity: activity([chip('silent', 'h1', 'after')]),
+    });
+    expect(rendered('h1')).toBeNull();
+    expect(screen.queryByText('Retried')).toBeNull();
+    expect(screen.getAllByText(/chat\.agentActivity\.label/)).toHaveLength(1);
+    expect(rendered('r1')).toBeTruthy();
 
     cleanup();
     renderTranscript({ messages: [userMessage('u1'), watch('h1'), watch('h2'), retry('h3')] });
-    const toggle = groupToggle(3);
-    expect(toggle.textContent).toContain('Retried');
-    expect(toggle.textContent).not.toContain('chat.source');
+    const toggle = groupToggle(2);
+    expect(toggle.textContent).not.toContain('Retried');
     fireEvent.click(toggle);
-    plain('h3');
+    expect(rendered('h3')).toBeNull();
+    expect(screen.queryByText('Retried')).toBeNull();
   });
 
   it('grows in place as Harness messages arrive and as older ones load', () => {
