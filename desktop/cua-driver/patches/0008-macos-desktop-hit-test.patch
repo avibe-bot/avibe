@@ -1,0 +1,680 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/main.rs b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+index 2cefb79..00b2202 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/main.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+@@ -295,6 +295,15 @@ fn build_driver(
+     compatibility_mode: bool,
+     host_owns_permission_ux: bool,
+ ) -> Result<Arc<cua_driver_sdk::CuaDriver>, cua_driver_sdk::DriverError> {
++    // Initialize on main before cua-serve or a direct MCP worker can receive
++    // desktop input, including when there is no cursor overlay to start AppKit.
++    #[cfg(target_os = "macos")]
++    if host_owns_permission_ux
++        && cua_driver_core::embedded_mode()
++        && std::env::var_os("AVIBE_MAC_DESKTOP_CONTROL_POLICY").is_some()
++    {
++        platform_macos::session::prepare_desktop_appkit();
++    }
+     cua_driver_sdk::CuaDriver::try_create_service_for_host(cua_driver_sdk::DriverHostOptions {
+         cursor,
+         host_owns_permission_ux,
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/session.rs b/libs/cua-driver/rust/crates/platform-macos/src/session.rs
+index 80a444c..d465ae3 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/session.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/session.rs
+@@ -43,6 +43,31 @@ pub fn has_graphic_access() -> bool {
+     status == 0 && (attributes & SESSION_HAS_GRAPHIC_ACCESS) != 0
+ }
+
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static DESKTOP_APPKIT_READY: AtomicBool = AtomicBool::new(false);
++
++/// Only the embedded desktop host owns AppKit startup, never an input worker.
++/// Match the cursor overlay's accessory policy without running its event loop.
++pub fn prepare_desktop_appkit() {
++    use objc2::{class, msg_send, runtime::AnyObject};
++
++    if !has_graphic_access() || objc2_foundation::MainThreadMarker::new().is_none() {
++        return;
++    }
++    // SAFETY: on the graphic session's main thread, sharedApplication returns
++    // the singleton and setActivationPolicy: takes NSInteger and returns BOOL.
++    let accessory: bool = unsafe {
++        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
++        msg_send![app, setActivationPolicy: 1isize] // NSApplicationActivationPolicyAccessory
++    };
++    DESKTOP_APPKIT_READY.store(accessory, Ordering::Release);
++}
++
++pub(crate) fn desktop_appkit_ready() -> bool {
++    DESKTOP_APPKIT_READY.load(Ordering::Acquire)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+index 5e3aa0f..bdcdd25 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+@@ -63,14 +63,20 @@ impl Refusal {
+     }
+ }
+
+-pub(super) fn window_at(windows: &[Window], (x, y): (f64, f64)) -> Option<&Window> {
+-    windows.iter().find(|window| {
+-        let bounds = &window.bounds;
+-        x >= bounds.x
+-            && y >= bounds.y
+-            && x < bounds.x + bounds.width
+-            && y < bounds.y + bounds.height
+-    })
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) enum HitTestTarget {
++    /// WindowServer routed this point to a window in the live scene.
++    Window(u32),
++    /// The hit is an excluded desktop-layer window.
++    BareDesktop,
++    /// The hit is missing from the live stack and not proven desktop.
++    Changed,
++    /// AppKit could not identify a recipient.
++    Unavailable,
++}
++
++pub(super) fn bounds_contains(bounds: &WindowBounds, (x, y): (f64, f64)) -> bool {
++    x >= bounds.x && y >= bounds.y && x < bounds.x + bounds.width && y < bounds.y + bounds.height
+ }
+
+ #[derive(Clone, Debug, PartialEq, Serialize)]
+@@ -122,19 +128,6 @@ pub(super) fn same_target<'a>(
+     }
+ }
+
+-/// Like `same_target`, but also accepts bare desktop (`None`) when both the
+-/// observed frame and the live WindowServer stack agree no window covers the
+-/// point (used for a drag destination on empty desktop space).
+-pub(super) fn same_optional_target<'a>(
+-    observed: Option<&Window>,
+-    live: Option<&'a Window>,
+-) -> Result<Option<&'a Window>, Refusal> {
+-    match (observed, live) {
+-        (None, None) => Ok(None),
+-        _ => same_target(observed, live).map(Some),
+-    }
+-}
+-
+ pub(super) fn is_browser(bundle: &str) -> bool {
+     matches!(
+         bundle,
+@@ -247,25 +240,14 @@ mod tests {
+     }
+
+     #[test]
+-    fn input_can_only_stay_on_the_observed_top_window() {
++    fn input_requires_an_identical_observed_window() {
+         let app = window(1, 5, 0);
+-        let scene = [window(2, 7, 8), app.clone()];
+-        let point = (0.0, 20.0);
+-        let actual = window_at(&scene, point);
+-        assert_eq!(actual, Some(&scene[0]));
+-        assert_eq!(same_target(Some(&app), actual), Err(Refusal::TargetChanged));
++        let other = window(2, 7, 8);
++        assert_eq!(same_target(Some(&app), Some(&other)), Err(Refusal::TargetChanged));
+         assert_eq!(same_target(Some(&app), Some(&app)), Ok(&app));
+         assert_eq!(same_target(None, None), Err(Refusal::TargetUnverified));
+-        assert_eq!(same_optional_target(None, None), Ok(None));
+-        assert_eq!(
+-            same_optional_target(None, Some(&app)),
+-            Err(Refusal::TargetChanged)
+-        );
+-        assert_eq!(
+-            same_optional_target(Some(&app), None),
+-            Err(Refusal::TargetChanged)
+-        );
+-        assert_eq!(same_optional_target(Some(&app), Some(&app)), Ok(Some(&app)));
++        assert_eq!(same_target(None, Some(&app)), Err(Refusal::TargetChanged));
++        assert_eq!(same_target(Some(&app), None), Err(Refusal::TargetChanged));
+     }
+
+     #[test]
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+index 76e7083..9e02d41 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+@@ -1,8 +1,8 @@
+ //! Mac desktop operations for the managed Avibe driver. The packaged tool
+ //! policy, not this registry, decides whether a caller can reach these tools.
+
+-use super::desktop_admission::{self as admission, Pixel, Refusal, Window};
+-use super::desktop_frame::{self, Scene};
++use super::desktop_admission::{self as admission, bounds_contains, HitTestTarget, Pixel, Refusal, Window};
++use super::desktop_frame::{self, live_hit_target, Scene};
+ use async_trait::async_trait;
+ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+ use cua_driver_core::protocol::{Content, ToolResult};
+@@ -372,11 +372,12 @@ fn map_action_points(scene: &Scene, action: &Action) -> Result<Vec<(f64, f64)>,
+         .collect()
+ }
+
+-fn checked_targets<'a>(
++fn checked_targets_with_hit_test<'a>(
+     seen: &Scene,
+     live: &'a Scene,
+     points: &[(f64, f64)],
+     allow_bare_tail: bool,
++    mut hit_test: impl FnMut(&Scene, (f64, f64)) -> HitTestTarget,
+ ) -> Result<Vec<Option<&'a Window>>, Refusal> {
+     if seen.displays != live.displays {
+         return Err(Refusal::TargetChanged);
+@@ -390,14 +391,34 @@ fn checked_targets<'a>(
+     points
+         .iter()
+         .enumerate()
+-        .map(|(index, point)| {
+-            let observed = admission::window_at(&seen.windows, *point);
+-            let current = admission::window_at(&live.windows, *point);
+-            if allow_bare_tail && index > 0 {
+-                admission::same_optional_target(observed, current)
+-            } else {
+-                admission::same_target(observed, current).map(Some)
++        .map(|(index, &point)| {
++            let (seen_above, live_above, target) = match hit_test(live, point) {
++                HitTestTarget::Unavailable => return Err(Refusal::DesktopSceneUnavailable),
++                HitTestTarget::Changed => return Err(Refusal::TargetChanged),
++                HitTestTarget::Window(id) => {
++                    let live_idx = live.windows.iter().position(|w| w.window_id == id)
++                        .ok_or(Refusal::TargetChanged)?;
++                    let current = &live.windows[live_idx];
++                    if !bounds_contains(&current.bounds, point) {
++                        return Err(Refusal::TargetChanged);
++                    }
++                    let seen_idx = seen.windows.iter().position(|w| w.window_id == id)
++                        .ok_or(Refusal::TargetChanged)?;
++                    admission::same_target(Some(&seen.windows[seen_idx]), Some(current))?;
++                    (&seen.windows[..seen_idx], &live.windows[..live_idx], Some(current))
++                }
++                HitTestTarget::BareDesktop => (&seen.windows[..], &live.windows[..], None),
++            };
++            // WindowServer skipped the live occluders. We may discount an
++            // observed cover only if it is still unchanged and above the hit.
++            for cover in seen_above.iter().filter(|w| bounds_contains(&w.bounds, point)) {
++                let current = live_above.iter().find(|w| w.window_id == cover.window_id);
++                admission::same_target(Some(cover), current)?;
++            }
++            if target.is_none() && !(allow_bare_tail && index > 0) {
++                return Err(Refusal::TargetUnverified);
+             }
++            Ok(target)
+         })
+         .collect()
+ }
+@@ -436,27 +457,36 @@ fn audit_record(
+     })
+ }
+
++fn target_ids(targets: &[Option<&Window>]) -> Vec<Option<u32>> {
++    targets.iter().map(|w| w.map(|w| w.window_id)).collect()
++}
++
+ fn verify_live_targets(
+     frame: &Frame,
+     points: &[(f64, f64)],
+     allow_bare_tail: bool,
+     policy_path: &Path,
+-) -> Result<Scene, Refusal> {
++    expected: Option<&[Option<u32>]>,
++) -> Result<Vec<Option<Window>>, Refusal> {
+     let scene = &frame.scene;
+     let policy = &frame.policy;
+     if DesktopPolicy::read(policy_path)? != *policy {
+         return Err(Refusal::TargetChanged);
+     }
+     let live = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
+-    checked_targets(scene, &live, points, allow_bare_tail)?;
+-    // Recheck WindowServer immediately before dispatch; a live read can race
+-    // the capture's layout.
++    let first = checked_targets_with_hit_test(scene, &live, points, allow_bare_tail, live_hit_target)?;
++    // A shaped window can start intercepting clicks without changing its
++    // bounds. Pin routing across both reads and every post-audit guard.
+     let latest = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
+-    checked_targets(scene, &latest, points, allow_bare_tail)?;
+-    if DesktopPolicy::read(policy_path)? != *policy {
++    let targets = checked_targets_with_hit_test(scene, &latest, points, allow_bare_tail, live_hit_target)?;
++    let ids = target_ids(&targets);
++    if ids != target_ids(&first)
++        || expected.is_some_and(|prior| prior != ids.as_slice())
++        || DesktopPolicy::read(policy_path)? != *policy
++    {
+         return Err(Refusal::TargetChanged);
+     }
+-    Ok(latest)
++    Ok(targets.into_iter().map(|w| w.cloned()).collect())
+ }
+
+ fn dispatch(
+@@ -473,18 +503,21 @@ fn dispatch(
+     // The capture was required to have an intact layout. Convert only through
+     // its per-display transform, then compare to live geometry and targets.
+     let points = map_action_points(scene, &action)?;
+-    let latest = verify_live_targets(frame, &points, allow_bare_tail, policy_path)?;
+-    let targets = checked_targets(scene, &latest, &points, allow_bare_tail)?;
+-    append_audit(policy_path, audit_record(session, &action, &targets, &points))?;
++    let targets = verify_live_targets(frame, &points, allow_bare_tail, policy_path, None)?;
++    let audit_targets = targets.iter().map(Option::as_ref).collect::<Vec<_>>();
++    append_audit(policy_path, audit_record(session, &action, &audit_targets, &points))?;
++    let audited_ids = target_ids(&audit_targets);
++    let recheck = |points: &[(f64, f64)]| {
++        verify_live_targets(frame, points, allow_bare_tail, policy_path, Some(&audited_ids))
++    };
+     if frame.expires <= Instant::now() {
+         return Err(Refusal::TargetChanged.into());
+     }
+-    let latest = verify_live_targets(frame, &points, allow_bare_tail, policy_path)?;
+-    let targets = checked_targets(scene, &latest, &points, allow_bare_tail)?;
++    recheck(&points)?;
+     use crate::input::{keyboard, mouse};
+     let interruption = std::cell::Cell::new(None);
+     let recheck_point = |x, y| {
+-        verify_live_targets(frame, &[(x, y)], false, policy_path)
++        recheck(&[(x, y)])
+             .map(|_| ())
+             .map_err(|reason| {
+                 interruption.set(Some(reason));
+@@ -530,7 +563,7 @@ fn dispatch(
+                     interruption.set(Some(Refusal::TargetChanged));
+                     return Err(anyhow::anyhow!("{}", Refusal::TargetChanged.code()));
+                 }
+-                verify_live_targets(frame, &points, allow_bare_tail, policy_path)
++                recheck(&points)
+                     .map(|_| ())
+                     .map_err(|reason| {
+                         interruption.set(Some(reason));
+@@ -561,19 +594,18 @@ fn dispatch(
+             )
+         }
+         Action::Key { key } => {
+-            let target = targets[0].ok_or(Refusal::TargetUnverified)?;
++            let target = targets[0].as_ref().ok_or(Refusal::TargetUnverified)?;
+             keyboard::press_key(target.pid, &key, &[])
+         }
+         Action::Hotkey { key, modifiers } => {
+-            let target = targets[0].ok_or(Refusal::TargetUnverified)?;
++            let target = targets[0].as_ref().ok_or(Refusal::TargetUnverified)?;
+             let modifiers = modifiers.iter().map(String::as_str).collect::<Vec<_>>();
+             keyboard::hotkey(target.pid, &key, &modifiers)
+         }
+         Action::Type { text } => {
+             for character in text.chars() {
+-                let current = verify_live_targets(frame, &points, false, policy_path)
+-                    .map_err(DispatchError::Interrupted)?;
+-                let window = current.focused().ok_or(DispatchError::Input)?;
++                let current = recheck(&points).map_err(DispatchError::Interrupted)?;
++                let window = current[0].as_ref().ok_or(DispatchError::Input)?;
+                 keyboard::type_text(window.pid, &character.to_string())
+                     .map_err(|_| DispatchError::Input)?;
+             }
+@@ -760,13 +792,158 @@ mod tests {
+         assert!(!directory.path().join("desktop-input-audit.jsonl").exists());
+     }
+
++    use HitTestTarget::{BareDesktop, Window as Hit};
++
++    fn check<'a>(
++        seen: &Scene,
++        live: &'a Scene,
++        points: &[(f64, f64)],
++        allow_bare_tail: bool,
++        hits: &[HitTestTarget],
++    ) -> Result<Vec<Option<&'a Window>>, Refusal> {
++        let mut hits = hits.iter();
++        checked_targets_with_hit_test(seen, live, points, allow_bare_tail, |_, _| {
++            *hits.next().expect("unexpected hit test")
++        })
++    }
++
++    fn overlay_scene() -> Scene {
++        let mut dock = window(3, 30, 20, "Dock", 0.0);
++        dock.bounds.width = 1024.0;
++        dock.bounds.height = 768.0;
++        let mut overlay = window(4, 40, 3, "Cursor HUD", 0.0);
++        overlay.bounds = dock.bounds.clone();
++        let mut finder = window(1, 10, 0, "Finder", 100.0);
++        finder.bounds.y = 100.0;
++        Scene {
++            displays: vec![admission::Display {
++                id: 1,
++                bounds: dock.bounds.clone(),
++                width_px: 1024,
++                height_px: 768,
++            }],
++            windows: vec![dock, overlay, finder],
++            focus: Some((1, 10)),
++        }
++    }
++
++    #[test]
++    fn audit_names_the_routed_app_or_system_surface_not_the_first_rectangle() {
++        let mut seen = overlay_scene();
++        for (id, layer, owner, x, width) in [
++            (50, 24, "Menubar", 0.0, 1024.0),
++            (60, 25, "Control Center", 900.0, 124.0),
++        ] {
++            let mut bar = window(5, id, layer, owner, x);
++            bar.bounds.width = width;
++            bar.bounds.height = 30.0;
++            seen.windows.insert(0, bar);
++        }
++        for (x, y, id, owner) in [
++            (150.0, 150.0, 10, "Finder"),
++            (512.0, 750.0, 30, "Dock"),
++            (20.0, 12.0, 50, "Menubar"),
++            (984.0, 12.0, 60, "Control Center"),
++        ] {
++            let point = Pixel { display_id: 1, x, y };
++            let click = Action::Click { point };
++            let points = map_action_points(&seen, &click).unwrap();
++            let targets = check(&seen, &seen, &points, false, &[Hit(id)]).unwrap();
++            let record = audit_record("fixture", &click, &targets, &points);
++            assert_eq!(record["targets"][0]["app"], owner);
++            assert_eq!(record["targets"][0]["window_id"], id);
++        }
++
++        let drag = parse_action(&json!({
++            "kind": "drag", "from": {"display_id":1,"x":150,"y":150},
++            "to": {"display_id":1,"x":155,"y":155},
++        })).unwrap();
++        let points = map_action_points(&seen, &drag).unwrap();
++        let targets = check(&seen, &seen, &points, drag.allows_bare_tail(), &[Hit(10), Hit(10)]).unwrap();
++        let record = audit_record("fixture", &drag, &targets, &points);
++        for i in 0..2 {
++            assert_eq!(record["targets"][i]["app"], "Finder");
++        }
++    }
++
++    #[test]
++    fn new_app_or_consent_dialog_refuses_click_and_either_drag_endpoint() {
++        let seen = overlay_scene();
++        let p = (150.0, 150.0);
++        let q = (125.0, 125.0);
++        for (layer, owner) in [(0, "Editor"), (8, "UserNotificationCenter"), (1000, "CoreServicesUIAgent")] {
++            let mut live = seen.clone();
++            let mut blocker = window(9, 90, layer, owner, 140.0);
++            blocker.bounds.y = 140.0;
++            let index = live.windows.iter().take_while(|w| w.layer > layer).count();
++            live.windows.insert(index, blocker);
++            assert_eq!(check(&seen, &live, &[p], false, &[Hit(90)]), Err(Refusal::TargetChanged));
++            assert_eq!(check(&seen, &live, &[p, q], true, &[Hit(90), Hit(10)]), Err(Refusal::TargetChanged));
++            assert_eq!(check(&seen, &live, &[q, p], true, &[Hit(10), Hit(90)]), Err(Refusal::TargetChanged));
++        }
++    }
++
++    #[test]
++    fn observed_cover_must_still_be_unchanged_and_above_the_hit() {
++        let mut seen = overlay_scene();
++        let mut editor = window(2, 20, 0, "Editor", 140.0);
++        editor.bounds.y = 140.0;
++        seen.windows.insert(2, editor);
++        let p = (150.0, 150.0);
++        let q = (125.0, 125.0);
++        let mut raised = seen.clone();
++        raised.windows.swap(2, 3);
++        let mut moved = seen.clone();
++        moved.windows[2].bounds.x = 300.0;
++        let mut closed = seen.clone();
++        closed.windows.remove(2);
++        for live in [&raised, &moved, &closed] {
++            assert_eq!(check(&seen, live, &[p], false, &[Hit(10)]), Err(Refusal::TargetChanged));
++            assert_eq!(check(&seen, live, &[q, p], true, &[Hit(10), Hit(10)]), Err(Refusal::TargetChanged));
++        }
++        let mut bare = seen.clone();
++        bare.windows.truncate(2);
++        assert_eq!(check(&seen, &bare, &[p], false, &[BareDesktop]), Err(Refusal::TargetChanged));
++        // Keep the source, but expose bare desktop at the destination.
++        seen.windows[3].bounds.width = 40.0;
++        closed.windows[2].bounds.width = 40.0;
++        assert_eq!(check(&seen, &closed, &[q, p], true, &[Hit(10), BareDesktop]), Err(Refusal::TargetChanged));
++    }
++
++    #[test]
++    fn only_a_verified_drag_tail_can_hit_bare_desktop_through_overlays() {
++        let seen = overlay_scene();
++        let bare = Pixel { display_id: 1, x: 950.0, y: 500.0 };
++        for action in [Action::Click { point: bare }, Action::Move { point: bare }] {
++            let points = map_action_points(&seen, &action).unwrap();
++            assert_eq!(check(&seen, &seen, &points, action.allows_bare_tail(), &[BareDesktop]),
++                Err(Refusal::TargetUnverified));
++        }
++        let p = (150.0, 150.0);
++        let b = (bare.x, bare.y);
++        assert_eq!(check(&seen, &seen, &[b, p], true, &[BareDesktop, Hit(10)]), Err(Refusal::TargetUnverified));
++        assert_eq!(check(&seen, &seen, &[p, b], true, &[Hit(10), BareDesktop]),
++            Ok(vec![Some(&seen.windows[2]), None]));
++        for (hit, refusal) in [
++            (HitTestTarget::Unavailable, Refusal::DesktopSceneUnavailable),
++            (HitTestTarget::Changed, Refusal::TargetChanged),
++            (Hit(999), Refusal::TargetChanged), // missing live window
++            (Hit(10), Refusal::TargetChanged),  // outside Finder bounds
++        ] {
++            assert_eq!(check(&seen, &seen, &[p, b], true, &[Hit(10), hit]), Err(refusal));
++        }
++        let mut changed = seen.clone();
++        changed.displays[0].width_px *= 2;
++        assert_eq!(check(&seen, &changed, &[p], false, &[]), Err(Refusal::TargetChanged));
++    }
++
+     #[test]
+     fn keyboard_target_follows_the_observed_focus() {
+         let seen = scene();
+         let mut live = seen.clone();
+         live.focus = Some((2, 20));
+         assert_eq!(
+-            checked_targets(&seen, &live, &[], false),
++            check(&seen, &live, &[], false, &[]),
+             Err(Refusal::TargetChanged)
+         );
+     }
+@@ -957,7 +1134,8 @@ mod tests {
+         let points = map_action_points(&seen, &drag).unwrap();
+         assert_eq!(points, vec![(150.0, 50.0), (-1700.0, -40.0)]);
+
+-        let targets = checked_targets(&seen, &seen, &points, drag.allows_bare_tail()).unwrap();
++        let hits = [Hit(10), Hit(20)];
++        let targets = check(&seen, &seen, &points, drag.allows_bare_tail(), &hits).unwrap();
+         assert_eq!(targets[0].unwrap().window_id, 10);
+         assert_eq!(targets[1].unwrap().window_id, 20);
+
+@@ -980,7 +1158,7 @@ mod tests {
+         let mut live_dest_changed = seen.clone();
+         live_dest_changed.windows[1].title = "Different Tab".into();
+         assert_eq!(
+-            checked_targets(&seen, &live_dest_changed, &points, drag.allows_bare_tail()),
++            check(&seen, &live_dest_changed, &points, drag.allows_bare_tail(), &hits),
+             Err(Refusal::TargetChanged)
+         );
+
+@@ -988,7 +1166,7 @@ mod tests {
+         let mut live_src_changed = seen.clone();
+         live_src_changed.windows[0].bounds.x += 5.0;
+         assert_eq!(
+-            checked_targets(&seen, &live_src_changed, &points, drag.allows_bare_tail()),
++            check(&seen, &live_src_changed, &points, drag.allows_bare_tail(), &hits),
+             Err(Refusal::TargetChanged)
+         );
+
+@@ -1002,11 +1180,12 @@ mod tests {
+         .unwrap();
+         let bare_points = map_action_points(&seen, &bare_dest_drag).unwrap();
+         assert_eq!(bare_points, vec![(150.0, 50.0), (-120.0, 800.0)]);
+-        let bare_targets = checked_targets(
++        let bare_targets = check(
+             &seen,
+             &seen,
+             &bare_points,
+             bare_dest_drag.allows_bare_tail(),
++            &[Hit(10), BareDesktop],
+         )
+         .unwrap();
+         assert_eq!(bare_targets[0].unwrap().window_id, 10);
+@@ -1035,11 +1214,12 @@ mod tests {
+             },
+         );
+         assert_eq!(
+-            checked_targets(
++            check(
+                 &seen,
+                 &live_popup_at_bare,
+                 &bare_points,
+-                bare_dest_drag.allows_bare_tail()
++                bare_dest_drag.allows_bare_tail(),
++                &[Hit(10), Hit(99)],
+             ),
+             Err(Refusal::TargetChanged)
+         );
+@@ -1053,11 +1233,12 @@ mod tests {
+         .unwrap();
+         let bare_origin_points = map_action_points(&seen, &bare_origin_drag).unwrap();
+         assert_eq!(
+-            checked_targets(
++            check(
+                 &seen,
+                 &seen,
+                 &bare_origin_points,
+-                bare_origin_drag.allows_bare_tail()
++                bare_origin_drag.allows_bare_tail(),
++                &[BareDesktop, Hit(10)],
+             ),
+             Err(Refusal::TargetUnverified)
+         );
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
+index 1e6b94b..4ab6ed1 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
+@@ -1,6 +1,6 @@
+ //! A display capture and its independently validated WindowServer evidence.
+
+-use super::desktop_admission::{self as admission, Display, Refusal, Window};
++use super::desktop_admission::{self as admission, Display, HitTestTarget, Refusal, Window};
+ use crate::windows::WindowBounds;
+ use anyhow::{anyhow, bail, Result};
+ use core_graphics::display::CGDisplay;
+@@ -82,6 +82,58 @@ impl Scene {
+     }
+ }
+
++#[link(name = "AppKit", kind = "framework")]
++extern "C" {
++    fn NSApplicationLoad() -> objc2::runtime::Bool;
++}
++
++/// Both coordinate spaces use points. Only the primary screen fixes the
++/// shared origin, even for a hit above, below or left of it.
++fn cocoa_point((x, y): (f64, f64), primary_height: f64) -> Option<objc2_foundation::NSPoint> {
++    let flipped = primary_height - y;
++    (primary_height.is_finite() && primary_height > 0.0 && x.is_finite() && flipped.is_finite())
++        .then(|| objc2_foundation::NSPoint::new(x, flipped))
++}
++
++pub(super) fn live_hit_target(live: &Scene, point: (f64, f64)) -> HitTestTarget {
++    use objc2::{class, msg_send};
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    if !crate::session::has_graphic_access() || !crate::session::desktop_appkit_ready() {
++        return HitTestTarget::Unavailable;
++    }
++    // AppKit was initialized on main. Confirm the connection before asking
++    // WindowServer for a hit; never cache a transient failure.
++    static CONNECTED: AtomicBool = AtomicBool::new(false);
++    if !CONNECTED.load(Ordering::Acquire) {
++        if !unsafe { NSApplicationLoad() }.as_bool() {
++            return HitTestTarget::Unavailable;
++        }
++        CONNECTED.store(true, Ordering::Release);
++    }
++    let Some(primary) = live.displays.iter().find(|d| d.bounds.x == 0.0 && d.bounds.y == 0.0) else {
++        return HitTestTarget::Unavailable;
++    };
++    let Some(point) = cocoa_point(point, primary.bounds.height) else {
++        return HitTestTarget::Unavailable;
++    };
++    // SAFETY: +[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]
++    // takes NSPoint and NSInteger, and returns NSInteger. Zero starts at the front.
++    let number: isize = unsafe {
++        msg_send![class!(NSWindow), windowNumberAtPoint: point, belowWindowWithWindowNumber: 0isize]
++    };
++    let Ok(id @ 1..) = u32::try_from(number) else {
++        return HitTestTarget::Unavailable;
++    };
++    if live.windows.iter().any(|w| w.window_id == id) {
++        return HitTestTarget::Window(id);
++    }
++    match crate::windows::desktop_hit_layer(id) {
++        Some(layer) if layer < 0 => HitTestTarget::BareDesktop,
++        _ => HitTestTarget::Changed,
++    }
++}
++
+ pub(super) struct Capture {
+     pub scene: Scene,
+     pub images: Vec<Vec<u8>>,
+@@ -219,6 +271,25 @@ pub(super) fn capture(
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn cocoa_coordinates_flip_about_primary_height_not_the_hit_display() {
++        for ((x, y), expected_y) in [
++            ((150.0, 50.0), 932.0),       // primary
++            ((-1700.0, 40.0), 942.0),     // left
++            ((80.0, -120.0), 1102.0),     // above
++            ((40.0, 1120.0), -138.0),     // below
++            ((1800.5, 1020.5), -38.5),    // taller secondary, fractional points
++        ] {
++            let point = cocoa_point((x, y), 982.0).unwrap();
++            assert_eq!((point.x, point.y), (x, expected_y));
++        }
++        for height in [0.0, -1.0, f64::INFINITY, f64::NAN] {
++            assert!(cocoa_point((0.0, 0.0), height).is_none());
++        }
++        assert!(cocoa_point((f64::NAN, 0.0), 982.0).is_none());
++        assert!(cocoa_point((0.0, f64::INFINITY), 982.0).is_none());
++    }
++
+     fn window(window_id: u32, bundle: Option<&str>) -> Window {
+         Window {
+             pid: window_id as i32,
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+index 2ea6094..2e9e15b 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+@@ -117,6 +117,21 @@ enum LayerFilter {
+ }
+
+ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
++    window_list(options, kCGNullWindowID, layers)
++}
++
++/// The desktop inventory excludes desktop elements. Look up just the actual
++/// hit, without that filter; a missing/unreadable layer must not grant a drop.
++pub(crate) fn desktop_hit_layer(window_id: u32) -> Option<i32> {
++    const INCLUDING_WINDOW: u32 = 1 << 3; // kCGWindowListOptionIncludingWindow
++    window_list(INCLUDING_WINDOW, window_id, LayerFilter::AnyLayer)
++        .windows
++        .into_iter()
++        .find(|w| w.window_id == window_id)
++        .map(|w| w.layer)
++}
++
++fn window_list(options: u32, relative_to: u32, layers: LayerFilter) -> WindowEnumeration {
+     use core_foundation::{
+         array::CFArray,
+         base::{CFGetTypeID, CFTypeRef, TCFType},
+@@ -134,7 +149,7 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
+         .as_ref()
+         .and_then(|query| query.current_space_id());
+
+-    let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
++    let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, relative_to) };
+     if raw_ref.is_null() {
+         return WindowEnumeration {
+             windows: vec![],

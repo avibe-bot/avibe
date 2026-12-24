@@ -32,6 +32,10 @@
         {
           "file": "patches/0006-macos-dialog-continuation.patch",
           "sha256": "311ccfa590469c4687cb84aad249fce7e0e21b8aa54fc83e6c15d3fa7311affd"
+        },
+        {
+          "file": "patches/0008-macos-desktop-hit-test.patch",
+          "sha256": "4b6e364c5ad88886d77ef6f6b652e84e5a7b00513ee4ba4debeb2ea9789796c5"
         }
       ],
       "patch_order": [
@@ -39,7 +43,8 @@
         "patches/0003-macos-desktop-control.patch",
         "patches/0004-macos-dialog-evidence.patch",
         "patches/0005-macos-desktop-instance-consent.patch",
-        "patches/0006-macos-dialog-continuation.patch"
+        "patches/0006-macos-dialog-continuation.patch",
+        "patches/0008-macos-desktop-hit-test.patch"
       ],
       "desktop_control_profile": {
         "policy": "desktop-control/policy.yaml",
