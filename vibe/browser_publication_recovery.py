@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import secrets
 from dataclasses import asdict, replace
 from urllib.parse import quote, urlsplit
@@ -15,6 +16,27 @@ from vibe import browser_channel_custody as custody
 from vibe import remote_access
 
 _MAX_REPLY = 4096
+
+
+def _read_reply(response):
+    lengths = response.headers.get_all("Content-Length", [])
+    encodings = response.headers.get_all("Transfer-Encoding", [])
+    length = None
+    if encodings:
+        if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked" or not response.chunked:
+            raise ValueError("Invalid browser publication transfer encoding")
+    elif lengths:
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0].strip()):
+            raise ValueError("Invalid browser publication content length")
+        length = int(lengths[0])
+        if length > _MAX_REPLY:
+            raise ValueError("Browser publication reply exceeds its size limit")
+    else:
+        raise ValueError("Missing browser publication response framing")
+    raw = response.read(_MAX_REPLY + 1)
+    if len(raw) > _MAX_REPLY or (length is not None and len(raw) != length):
+        raise ValueError("Incomplete or oversized browser publication reply")
+    return custody.parse_document(raw)
 
 
 def request(config, method, payload=None):
@@ -50,10 +72,7 @@ def request(config, method, payload=None):
                 break
             if (response.getheader("Age") or "0").strip() != "0":
                 break
-            raw = response.read(_MAX_REPLY + 1)
-            if len(raw) > _MAX_REPLY:
-                break
-            data = custody.parse_document(raw)
+            data = _read_reply(response)
             if response.status == 409 and isinstance(data, dict) and data.keys() == {"error"}:
                 raise remote_access.BackendRequestError(409, data)
             if response.status == 200:
@@ -64,7 +83,7 @@ def request(config, method, payload=None):
     raise ValueError("Browser publication could not be verified")
 
 
-def verify(journal: Journal, *, number, key, version, endpoints, next_sequence, send, commit) -> Registration:
+def verify(journal: Journal, *, key, version, endpoints, next_sequence, send, commit) -> Registration:
     """Use only durable local evidence to classify an authenticated observation."""
     def pending():
         raise MobileError(VERIFICATION_PENDING, 503)
@@ -113,38 +132,52 @@ def verify(journal: Journal, *, number, key, version, endpoints, next_sequence, 
             returned = observation(send("POST", asdict(claim)))
         except remote_access.BackendRequestError as error:
             if error.payload == {"error": "publication_observation_changed"}:
-                return False  # Re-read a bounded number of times; never adopt new proof.
+                return  # Re-read a bounded number of times; never adopt new proof.
             pending()
         if returned != claim.result():
             pending()
         acknowledge(returned, clear_put=journal.put is not None, clear_claim=True)
-        return True
 
     def endpoint_payload(sequence_number):
         return {"public_key": key, "key_version": version, "controller_generation": number,
                 "publish_sequence": sequence_number, **endpoints}
 
+    def still_current_endpoint(value, attempt):
+        return (attempt is not None and attempt.binding_id is not None
+                and value.publication.controller_generation == number
+                and attempt == Attempt.from_put(value.binding_id, endpoint_payload(value.publication.publish_sequence)))
+
     for evidence in (journal.ack, journal.put):
         if evidence is not None and (evidence.public_key, evidence.key_version) != (key, version):
             raise MobileError(PAIRING_REQUIRED, 503)  # Local custody loss cannot be repaired from GET.
 
-    # At most one predecessor replay, one new claim, and one race-driven re-read
-    # are needed under the single-writer lock. Repeated ambiguity stays pending.
-    for _ in range(4):
+    # A bounded loop can settle a predecessor, reserve and claim a new
+    # generation, and read again after a race. Repeated ambiguity stays pending.
+    for _ in range(6):
         ack = journal.ack
         put = journal.put
         claim = journal.claim
+        number = journal.high
         if (ack is not None and ack.publication.controller_generation == number and put is None and claim is None):
             if not endpoints:
                 return ack
             payload = endpoint_payload(max(next_sequence, ack.publication.publish_sequence + 1))
-            intent = Attempt.from_put(ack.binding_id, payload)
-            return put_attempt(intent, payload)
+            return put_attempt(Attempt.from_put(ack.binding_id, payload), payload)
 
         try:
             current = observation(send("GET", None))
         except remote_access.BackendRequestError:
             pending()
+        if ack is not None and (matches(ack, put) or (claim is not None and ack == claim.result())):
+            # A previous process confirmed the winner and stopped before clearing
+            # its intents. Older observations cannot undo that durable decision.
+            if current != ack:
+                conflict()
+            settled_endpoint = matches(ack, put) and still_current_endpoint(ack, put)
+            acknowledge(ack, clear_put=put is not None, clear_claim=claim is not None)
+            if settled_endpoint:
+                return ack
+            continue
         if ack is None and current is None:
             if put is None:
                 payload = {"public_key": key, "key_version": version,
@@ -165,21 +198,22 @@ def verify(journal: Journal, *, number, key, version, endpoints, next_sequence, 
             acknowledge(current, clear_put=True, clear_claim=True)
             continue
         if matches(current, put):
-            was_current = current.publication.controller_generation == number
-            was_first = put.binding_id is None
+            settled_endpoint = still_current_endpoint(current, put)
             acknowledge(current, clear_put=True, clear_claim=False)
-            if was_current and not was_first:
-                return current  # The current sender just settled this endpoint renewal.
+            if settled_endpoint:
+                return current
             continue
         if current is None or current != ack:
             conflict()
         if current.publication.controller_generation == number:
-            # Do not substitute a new endpoint attempt for a possibly late one.
-            # Only the same still-current endpoint payload may be retried here.
             payload = endpoint_payload(put.publication.publish_sequence)
-            if put != Attempt.from_put(current.binding_id, payload):
-                pending()
-            return put_attempt(put, payload)
+            if put == Attempt.from_put(current.binding_id, payload):
+                return put_attempt(put, payload)
+            # The same elected Controller owns the journal, but its endpoints
+            # changed. Keep the unknown PUT and fence it with a fresh publication
+            # generation. IPC admission and its SQLite incarnation do not change.
+            number = sequence(number + 1)
+            write(high=number)
         fresh = Claim(current, number, secrets.token_urlsafe(32))
         claim_attempt(fresh)
     pending()

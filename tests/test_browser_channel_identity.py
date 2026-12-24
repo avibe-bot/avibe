@@ -607,7 +607,8 @@ def test_readback_without_proof_preserves_receipt_and_never_writes(paired_config
 
 
 @pytest.mark.parametrize("race", ["late_put_before_claim", "late_put_after_claim"])
-def test_delayed_endpoint_put_is_ordered_against_claim(paired_config, monkeypatch, race):
+@pytest.mark.parametrize("restarted", [False, True])
+def test_delayed_endpoint_put_is_ordered_against_claim(paired_config, monkeypatch, race, restarted):
     _, lifetime, account = _ordered_publication(monkeypatch)
     _publish(lifetime)
     late = None
@@ -621,7 +622,7 @@ def test_delayed_endpoint_put_is_ordered_against_claim(paired_config, monkeypatc
     monkeypatch.setattr(publication_recovery, "request", lose)
     with pytest.raises(MobileError, match="verification_pending"):
         _publish(lifetime, 19112)
-    fresh = device_channel_release.start_browser_controller()
+    fresh = device_channel_release.start_browser_controller() if restarted else lifetime
     won = False
 
     def race_on_claim(config, method, payload):
@@ -643,6 +644,7 @@ def test_delayed_endpoint_put_is_ordered_against_claim(paired_config, monkeypatc
     _publish(fresh, 19113)
     assert not any(payload == late for method, payload in account.calls if method == "PUT")
     assert account.lease_writes[-1]["loopback_port"] == 19113
+    assert account.lease_writes[-1]["controller_generation"] > lifetime.number
     assert len(account.lease_writes) == (3 if race == "late_put_before_claim" else 2)
 
 
@@ -738,7 +740,7 @@ def test_system_retirement_or_idempotent_off_cannot_forge_owner_edge(paired_conf
 
 
 @contextmanager
-def _subprocess_account(paired_config, respond):
+def _subprocess_account(paired_config, respond, *, framing=None):
     methods = {"GET", "POST", "PUT"}
     cloud = paired_config.remote_access.vibe_cloud
 
@@ -758,7 +760,9 @@ def _subprocess_account(paired_config, respond):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(raw)))
+            headers = framing(self.command, len(raw)) if framing else [("Content-Length", str(len(raw)))]
+            for name, value in headers:
+                self.send_header(name, value)
             self.end_headers()
             with suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(raw)
@@ -872,6 +876,207 @@ def test_controller_crash_at_each_reservation_boundary_skips_unused_generation(p
         assert next_controller.returncode == 0 and json.loads(output)["number"] == journal.proposed.number + 1
     assert [m for m, _ in account.calls] == ["GET", "POST", "PUT"]
     assert [data["loopback_port"] for data in account.lease_writes] == [19111, 19113]
+
+
+def test_listener_withdraws_lan_while_an_unapplied_put_is_unknown(paired_config, monkeypatch):
+    _, controller, account = _ordered_publication(monkeypatch)
+    enabled, removed = threading.Event(), threading.Event()
+    attempts = Queue()
+    applied = Queue()
+    close = browser_loopback._Listener.close
+
+    async def closing(listener):
+        if listener.network is not None:
+            removed.set()
+        await close(listener)
+
+    def request(config, method, payload):
+        if method == "PUT" and payload.get("lan_candidates"):
+            attempts.put(payload)
+            assert removed.wait(5)
+            raise TimeoutError  # The account never received this snapshot.
+        response = account.request(config, method, payload)
+        if method == "PUT" and "loopback_port" in payload:
+            applied.put(payload)
+        return response
+
+    monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, _ORIGIN)
+    monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.02)
+    monkeypatch.setattr(browser_loopback, "_REFRESH_SECONDS", 0.10)
+    monkeypatch.setattr(browser_loopback._Listener, "close", closing)
+    monkeypatch.setattr(browser_loopback, "_configured_interfaces",
+                        lambda: [IPv4Interface("127.0.0.1/8")] if enabled.is_set() else [])
+    monkeypatch.setattr(identity, "private_ipv4", lambda host: host)
+    monkeypatch.setattr(publication_recovery, "request", request)
+    with browser_loopback.serving_browser_loopback(controller=controller):
+        first = applied.get(timeout=5)
+        enabled.set()
+        withdrawn = attempts.get(timeout=5)
+        enabled.clear()
+        while True:
+            fresh = applied.get(timeout=5)
+            if fresh["controller_generation"] > first["controller_generation"]:
+                break
+        assert withdrawn["controller_generation"] == first["controller_generation"] == controller.number
+        assert fresh["loopback_port"] == first["loopback_port"] and fresh["lan_candidates"] == []
+        assert device_channel_release.select_browser_controller(controller.id) == controller
+    assert attempts.empty()
+    assert [m for m, _ in account.calls].count("POST") == 1
+    assert all(not entry["lan_candidates"] for entry in account.lease_writes)
+
+
+def test_listener_does_not_retry_an_endpoint_snapshot_withdrawn_during_get(paired_config, monkeypatch):
+    _, controller, account = _ordered_publication(monkeypatch)
+    _publish(controller)
+    still_available = True
+
+    def lose(config, method, payload):
+        assert method == "PUT"
+        raise TimeoutError
+
+    monkeypatch.setattr(publication_recovery, "request", lose)
+    with pytest.raises(MobileError, match="verification_pending"):
+        _publish(controller, 19112)
+
+    def observe_withdrawal(config, method, payload):
+        nonlocal still_available
+        assert method == "GET"
+        still_available = False
+        return account.request(config, method, payload)
+
+    monkeypatch.setattr(publication_recovery, "request", observe_withdrawal)
+    account.calls.clear()
+    with pytest.raises(MobileError, match="verification_pending"):
+        identity.register_browser_identity(generation=controller, publish_sequence=1, loopback_port=19112,
+                                           endpoints_current=lambda: still_available)
+    assert [method for method, _ in account.calls] == ["GET"]
+    assert [item["loopback_port"] for item in account.lease_writes] == [19111]
+
+
+@pytest.mark.parametrize(("winner", "observed"), [
+    ("claim", "prior"), ("claim", "attempt"), ("attempt", "prior"), ("claim", "winner"), ("attempt", "winner"),
+])
+def test_only_the_acknowledged_winner_is_eligible_after_cleanup_interruption(paired_config, monkeypatch, winner, observed):
+    from storage import browser_publication
+
+    _, first, account = _ordered_publication(monkeypatch)
+    _publish(first)
+    local_receipt = identity._key_path().read_bytes()
+    old = account.row
+    late = None
+
+    def still_in_flight(config, method, payload):
+        nonlocal late
+        assert method == "PUT"
+        late = payload
+        raise TimeoutError
+
+    monkeypatch.setattr(publication_recovery, "request", still_in_flight)
+    with pytest.raises(MobileError, match="verification_pending"):
+        _publish(first, 19112)
+    successor = device_channel_release.start_browser_controller()
+    store = browser_publication.store
+    delivered = False
+
+    def settle(config, method, payload):
+        nonlocal delivered
+        if method == "POST" and winner == "attempt" and not delivered:
+            delivered = True
+            account.apply("PUT", late)
+        return account.request(config, method, payload)
+
+    def fail_after_ack(journal):
+        if journal.claim is None and journal.put is None and journal.ack.publication.pair > (first.number, 2):
+            raise OSError(errno.EIO, "stopped after syncing the acknowledgment")
+        return store(journal)
+
+    monkeypatch.setattr(publication_recovery, "request", settle)
+    with monkeypatch.context() as fault:
+        fault.setattr(browser_publication, "store", fail_after_ack)
+        with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+            _publish(successor, 19113)
+    durable = browser_publication._read()
+    assert durable.put is not None and durable.claim is not None
+    assert durable.ack == (durable.claim.result() if winner == "claim" else publication_recovery.observation({"registration": account.row}))
+    if observed == "attempt":
+        older_service = Account()
+        older_service.row = old
+        older_service.apply("PUT", late)
+        account.row = older_service.row
+    elif observed == "prior":
+        account.row = old
+    account.calls.clear()
+    newest = device_channel_release.start_browser_controller()
+    if observed == "winner":
+        _publish(newest, 19114)
+        assert [m for m, _ in account.calls] == ["GET", "GET", "POST", "PUT"]
+        fresh = browser_publication._read()
+        assert fresh.ack.publication.controller_generation == newest.number and not (fresh.put or fresh.claim)
+    else:
+        with pytest.raises(MobileError, match="pairing_required"):
+            _publish(newest, 19114)
+        assert [m for m, _ in account.calls] == ["GET"]
+        fenced = browser_publication._read()
+        assert fenced.conflict and (fenced.ack, fenced.put, fenced.claim) == (durable.ack, durable.put, durable.claim)
+    assert identity._key_path().read_bytes() == local_receipt
+
+
+def test_journal_rejects_a_claim_whose_expected_predecessor_is_not_proved(paired_config, monkeypatch):
+    from storage import browser_publication
+
+    _, lifetime, account = _ordered_publication(monkeypatch)
+    _publish(lifetime)
+    controller = device_channel_release.start_browser_controller()
+
+    def lose_claim(config, method, payload):
+        if method == "POST":
+            raise TimeoutError
+        return account.request(config, method, payload)
+
+    monkeypatch.setattr(publication_recovery, "request", lose_claim)
+    with pytest.raises(MobileError, match="verification_pending"):
+        _publish(controller, 19112)
+    original = browser_publication._read()
+    unexpected = replace(original.claim.expected, publication=replace(
+        original.claim.expected.publication, fingerprint=_encoded(bytes(32)),
+    ))
+    browser_publication.store(replace(original, claim=replace(original.claim, expected=unexpected)))
+    account.calls.clear()
+    with pytest.raises(MobileError, match="pairing_required"):
+        _publish(controller, 19113)
+    assert not account.calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a disposable Controller process")
+@pytest.mark.parametrize(("method", "framing"), [("GET", "short"), ("GET", "contradictory"), ("PUT", "short")])
+def test_account_http_framing_cannot_turn_a_valid_json_prefix_into_proof(paired_config, monkeypatch, tmp_path, method, framing):
+    from storage import browser_publication
+    from vibe import browser_channel_setting as setting
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    account = Account()
+
+    def frame(which, length):
+        if which != method:
+            return [("Content-Length", str(length))]
+        if framing == "short":
+            return [("Content-Length", str(length + 10))]
+        return [("Content-Length", str(length)), ("Transfer-Encoding", "chunked")]
+
+    with _subprocess_account(paired_config, lambda verb, data: account.request(None, verb, data), framing=frame) as worker:
+        controller = worker(tmp_path, 19111)
+        controller.communicate(timeout=10)
+        assert controller.returncode != 0
+    journal = browser_publication._read()
+    assert journal.ack is None and not journal.conflict
+    assert not account.lease_writes
+    if method == "GET":
+        assert [m for m, _ in account.calls] == ["GET"] and journal.put is None
+    else:
+        assert [m for m, _ in account.calls] == ["GET", "PUT"] and journal.put.matches(
+            publication_recovery.observation({"registration": account.row}),
+        )
 
 
 @pytest.mark.parametrize("advance", [False, True])

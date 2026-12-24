@@ -222,7 +222,7 @@ def load_registered_browser_identity() -> RegisteredBrowserIdentity:
 
 def register_browser_identity(
     *, generation, publish_sequence: int | None = None, loopback_port: int | None = None,
-    lan_candidates: list[LanCandidate] | None = None,
+    lan_candidates: list[LanCandidate] | None = None, endpoints_current=None,
 ) -> RegisteredBrowserIdentity:
     """Publish one Controller snapshot without holding the config lock over the PUT."""
     if not generation:
@@ -242,7 +242,7 @@ def register_browser_identity(
         with lock:
             return _register_browser_identity(
                 loopback_port, lan_candidates, decision=decision, generation=generation,
-                controller_generation=controller_generation, publish_sequence=publish_sequence,
+                controller_generation=controller_generation, publish_sequence=publish_sequence, endpoints_current=endpoints_current,
             )
     except (OSError, ValueError, RuntimeError, SQLAlchemyError, SQLiteError, MigrationLockTimeout):
         raise _state_unavailable() from None
@@ -266,7 +266,7 @@ def _validate_lan_candidates(candidates: list[LanCandidate]) -> None:
 
 def _register_browser_identity(
     loopback_port: int | None, lan_candidates: list[LanCandidate] | None, *, decision, generation,
-    controller_generation: int | None, publish_sequence: int | None,
+    controller_generation: int | None, publish_sequence: int | None, endpoints_current,
 ) -> RegisteredBrowserIdentity:
     from vibe.remote_access import BackendRequestError, _device_json_request, device_binding
 
@@ -353,6 +353,9 @@ def _register_browser_identity(
     else:
         def send(method, payload):
             require_current_scope()
+            if (method == "PUT" and ("loopback_port" in payload or "lan_candidates" in payload)
+                    and endpoints_current is not None and not endpoints_current()):
+                raise MobileError(browser_publication.VERIFICATION_PENDING, 503)
             try:
                 return browser_publication_recovery.request(config, method, payload)
             except (OSError, ValueError, RecursionError, http.client.HTTPException):
@@ -379,7 +382,7 @@ def _register_browser_identity(
 
         try:
             confirmed = browser_publication_recovery.verify(
-                checkpoint, number=controller_generation, key=key.public_key, version=_KEY_VERSION,
+                checkpoint, key=key.public_key, version=_KEY_VERSION,
                 endpoints={name: fields[name] for name in ("loopback_port", "lan_candidates") if name in fields},
                 next_sequence=publish_sequence, send=send, commit=commit,
             )

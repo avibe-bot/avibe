@@ -98,24 +98,30 @@ class Journal:
         if result.proposed and (result.proposed.number != result.high
                                 or (result.stamp and result.stamp.number >= result.high)):
             raise ValueError("Invalid publication reservation")
-        max_number = result.stamp.number if result.stamp else 0
+        max_number = (result.high - 1 if result.proposed else result.high) if result.stamp else 0
+        ack, put, claim = result.ack, result.put, result.claim
         if any(item and (item.publication is None or item.publication.controller_generation > max_number)
-               for item in (result.ack, result.put)):
-            raise ValueError("Publication evidence exceeds the incarnation")
-        if result.claim and (result.ack is None or result.claim.controller_generation > max_number):
-            raise ValueError("Invalid journaled publication claim")
-        if result.put:
-            if result.put.binding_id is None:
-                result.put.first_payload()
-                if result.ack and not result.put.matches(result.ack):
-                    raise ValueError("Mismatched initial publication")
-            elif (result.ack is None or result.put.binding_id != result.ack.binding_id
-                  or (result.put.public_key, result.put.key_version) != (result.ack.public_key, result.ack.key_version)):
+               for item in (ack, put)):
+            raise ValueError("Publication evidence exceeds the reservation")
+        if put and put.binding_id is None:
+            put.first_payload()
+            if claim or (ack and not put.matches(ack)):
+                raise ValueError("Mismatched initial publication")
+        elif put:
+            if not ack or (put.binding_id, put.public_key, put.key_version) != (ack.binding_id, ack.public_key, ack.key_version):
                 raise ValueError("Publication attempt changed its key or binding")
-        if result.claim and (result.claim.expected.binding_id, result.claim.expected.public_key,
-                             result.claim.expected.key_version) != (result.ack.binding_id, result.ack.public_key,
-                                                                     result.ack.key_version):
-            raise ValueError("Publication claim changed its key or binding")
+            if not claim and not put.matches(ack) and put.publication.pair <= ack.publication.pair:
+                raise ValueError("Publication attempt did not advance its predecessor")
+        if claim:
+            expected = claim.expected
+            if (not ack or claim.controller_generation > max_number
+                    or (expected.binding_id, expected.public_key, expected.key_version)
+                    != (ack.binding_id, ack.public_key, ack.key_version)):
+                raise ValueError("Invalid journaled publication claim")
+            if put and not (expected.publication.pair < put.publication.pair < (claim.controller_generation, 1)):
+                raise ValueError("Publication attempt did not precede the claim")
+            if ack not in (expected, claim.result()) and not (put and put.matches(ack)):
+                raise ValueError("Publication acknowledgment did not follow the claim predecessor")
         return result
 
 
@@ -329,6 +335,6 @@ def verifying_pairing(scope):
         current = _read()
         return (isinstance(current, Journal) and current.stamp is not None and current.stamp.decision.scope == scope
                 and (current.proposed is not None or current.ack is None or current.put is not None or current.claim is not None
-                     or current.ack.publication.controller_generation != current.stamp.number))
+                     or current.ack.publication.controller_generation != current.high))
     except (OSError, ValueError, RecursionError):
         return False
