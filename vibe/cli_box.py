@@ -68,7 +68,9 @@ def _name(addr: Any, *, cli: bool = True) -> str:
 
 
 def _local(value: Any) -> str:
-    dt = datetime.fromisoformat(value)
+    if not isinstance(value, str):
+        raise ValueError
+    dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
     return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone().strftime("%m-%d %H:%M")
 
 

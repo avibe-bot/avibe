@@ -195,6 +195,17 @@ def test_send_when_later_kept_and_when_advice(invoke):
     assert "queue" not in args
 
 
+def test_send_when_later_kept_as_answer(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "number": 50415, "kept": True})
+    assert run("product/50414", "--when", "later") == (
+        0,
+        "Kept for product as 50415, answering 50414. It wakes nobody: product sees with its next input that something is unread.\n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product/50414", message="brief\n", no_reply=False, later=True)
+
+
 def test_send_now_and_next_print_when_advice_and_strip_controls(invoke):
     run, submit = invoke
     submit.return_value = result({"ok": True, "run": {"number": 50415}, "when": "now\x1b[31m\tif broken\n"})
@@ -223,17 +234,23 @@ def test_send_later_refusals_and_unknown_code_fallback(invoke, address, argv, pa
     submit.assert_called_once()
 
 
-def test_send_later_uncertain_never_points_to_runs_list(invoke):
+def test_send_later_uncertain_points_to_outbox(invoke):
     run, submit = invoke
     submit.side_effect = internal_client.InternalServerTimeout
-    assert run("product", "--when", "later") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
+    assert run("product", "--when", "later") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been kept. `vibe outbox --all` shows it if so.\n",
+    )
     submit.assert_called_once()
 
 
 def test_send_later_missing_kept_or_number_is_uncertain(invoke):
     run, submit = invoke
     submit.return_value = result({"ok": True, "number": 50415})
-    assert run("product", "--when", "later") == (1, "Not certain: no clear answer came from the service, so this may have been sent.\n")
+    assert run("product", "--when", "later") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been kept. `vibe outbox --all` shows it if so.\n",
+    )
     submit.assert_called_once()
 
 
@@ -248,10 +265,12 @@ def test_help_and_usage_match_words(capsys):
     assert out == (
         "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-        "  ADDRESS                  product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
-        "  --text-file FILE         read the text from a UTF-8 file instead\n"
-        "  --no-reply               no answer and no read receipt wanted\n"
-        "  --when {now,next,later}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended; later: kept until the other one reads its inbox; wakes nobody\n"
+        "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+        "  --text-file FILE  read the text from a UTF-8 file instead\n"
+        "  --no-reply        no answer and no read receipt wanted\n"
+        "  --when now        joins the running Turn, or starts one (default)\n"
+        "  --when next       waits until the running Turn has ended\n"
+        "  --when later      kept until the other one reads its inbox; wakes nobody\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"

@@ -279,3 +279,24 @@ def test_help_and_usage_for_all_four_commands(invoke, capsys):
     out, err = capsys.readouterr()
     assert out == ""
     assert json.loads(err)["usage"] == "usage: vibe outbox withdraw NUMBER"
+
+
+def test_z_timestamps_replace_z_before_fromisoformat(invoke, monkeypatch):
+    from vibe import cli_box
+
+    class _Py310Datetime(datetime):
+        @classmethod
+        def fromisoformat(cls, value: str):
+            if value.endswith("Z"):
+                raise ValueError("Invalid isoformat string")
+            return datetime.fromisoformat(value)
+
+    monkeypatch.setattr(cli_box, "datetime", _Py310Datetime)
+    run, submit, _ = invoke
+    submit.return_value = result({
+        "ok": True,
+        "unread": 1,
+        "senders": [{"address": "product", "count": 1, "since": "2026-12-24T01:12:00Z"}],
+    })
+    assert run("inbox") == (0, f"1 unread.\nproduct  1, since {_at('2026-12-24T01:12:00+00:00')}\n")
+    submit.assert_called_once()

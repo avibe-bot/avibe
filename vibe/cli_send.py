@@ -12,10 +12,12 @@ from core.send_address import AddressError, SendAddress, parse_address
 
 _HELP = """usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
-  ADDRESS                  product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
-  --text-file FILE         read the text from a UTF-8 file instead
-  --no-reply               no answer and no read receipt wanted
-  --when {now,next,later}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended; later: kept until the other one reads its inbox; wakes nobody
+  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
+  --text-file FILE  read the text from a UTF-8 file instead
+  --no-reply        no answer and no read receipt wanted
+  --when now        joins the running Turn, or starts one (default)
+  --when next       waits until the running Turn has ended
+  --when later      kept until the other one reads its inbox; wakes nobody
 example:
   vibe send product <<'MSG_END'
   The build is done.
@@ -63,14 +65,14 @@ def _refusal(code: str, name: str, number: str | int | None, error: str = "") ->
 
 
 def _uncertain(address: SendAddress, *, later: bool = False) -> int:
+    if later:
+        return _error("Not certain: no clear answer came from the service, so this may have been kept. `vibe outbox --all` shows it if so.")
     # Only a lost reply needs a local lookup. Never bootstrap, migrate or
     # resubmit. Do not guess the kind of an ambiguous name from its spelling.
     from core.bots import bot_session_id
     from storage.db import sqlite_engine_scope
 
     line = "Not certain: no clear answer came from the service, so this may have been sent."
-    if later:
-        return _error(line)
     try:
         with sqlite_engine_scope(read_only=True) as engine, engine.connect() as conn:
             target = address.target(conn)
@@ -135,7 +137,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     if type(number) is not int or number <= 0:
         return _uncertain(address, later=later)
     answering = f", answering {address.answers}" if address.answers is not None else ""
-    print(f"Kept for {address.name} as {number}. It wakes nobody: {address.name} sees with its next input that something is unread."
+    print(f"Kept for {address.name} as {number}{answering}. It wakes nobody: {address.name} sees with its next input that something is unread."
           if later else f"Sent to {address.name} as {number}{answering}.")
     if isinstance(when := payload.get("when"), str) and when:
         print(f"{address.name} on when to write to it: {_safe(when)}")
