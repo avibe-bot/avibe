@@ -35,15 +35,20 @@ export function UnbindLine({ state }: { state: UnbindState }) {
   return null;
 }
 
-/** What ends, what is removed for good, and what stays: one wording wherever the binding at
- *  avibe.bot is deleted (unbinding, binding as a new computer). `computer`: named from another
- *  device. `nameLine`: how long the name stays, and with whom. */
-export function UnbindConsequences({ healthConnected, computer, nameLine }: { healthConnected: boolean; computer?: string; nameLine?: string }) {
+/** What ends, what is removed for good, and what stays: one wording wherever the binding is
+ *  cleared (unbinding, binding as a new computer). `computer`: named from another device.
+ *  `nameLine`: how long the name stays, and with whom. */
+export function UnbindConsequences({
+  healthConnected, hasOpenMailbox, computer, nameLine,
+}: {
+  healthConnected: boolean; hasOpenMailbox?: boolean; computer?: string; nameLine?: string;
+}) {
   const { t } = useTranslation();
   const lost = [
     t('devices.unbind.lostRemote'),
     t('devices.unbind.lostAccess'),
     ...(healthConnected ? [computer ? withComputer(t, 'devices.unbind.lostHealthNamed', { computer }) : t('devices.unbind.lostHealth')] : []),
+    ...(hasOpenMailbox ? [computer ? withComputer(t, 'devices.unbind.lostLettersNamed', { computer }) : t('devices.unbind.lostLetters')] : []),
   ];
   return (
     <ul className="flex flex-col gap-2 text-[13px] leading-relaxed text-foreground">
@@ -90,7 +95,12 @@ export function UnbindConfirm({ host, confirm, onConfirm, onCancel }: {
           <DialogTitle className="text-balance">{t('devices.unbind.confirmTitle', { host })}</DialogTitle>
           <DialogDescription><KeptTail text={t('devices.unbind.confirmLead')} /></DialogDescription>
         </DialogHeader>
-        <UnbindConsequences healthConnected={confirm.healthConnected} computer={computer} nameLine={unbindNameKeptText(t, host, date, confirm.holdDays, computer)} />
+        <UnbindConsequences
+          healthConnected={confirm.healthConnected}
+          hasOpenMailbox={confirm.hasOpenMailbox}
+          computer={computer}
+          nameLine={unbindNameKeptText(t, host, date, confirm.holdDays, computer)}
+        />
         <p className={`rounded-lg px-3.5 py-2.5 text-[12px] leading-relaxed ${confirm.remote ? 'border border-gold/40 bg-gold/10 text-foreground' : 'bg-field/60 text-muted'}`}>
           <KeptTail
             fill
