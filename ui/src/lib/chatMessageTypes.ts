@@ -81,6 +81,18 @@ export function isConversationResetNotice(message: {
   return isNotifyMessageType(message.type) && message.metadata?.event === 'conversation_reset';
 }
 
+export function isBotProfileChangedNotice(message: {
+  type: string;
+  author?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return (
+    isNotifyMessageType(message.type)
+    && message.author === 'system'
+    && message.metadata?.event === 'bot_profile_changed'
+  );
+}
+
 export function isBackendFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {

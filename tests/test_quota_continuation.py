@@ -301,8 +301,9 @@ async def test_im_stop_reaches_the_backend_once_or_reports_failure(managers, fau
         ok = await handler.handle_im_stop(incoming)
     if fault == "lookup_claim":
         assert failed and accepted == [incoming] and not ok and send.await_count == 1
-    elif fault in {"both", "exception"}:
-        assert attempts[-1] is incoming
+    elif fault in {"both", "exception", "unknown"}:
+        # An unknown outcome (also a fault inside the backend) never gets a second interrupt.
+        assert attempts[-1] is incoming if fault == "both" else len(attempts) == 1
         assert not ok and not accepted and send.await_count == 1
         assert "error.stopFailed" in send.await_args.args[1] and "private fault" not in send.await_args.args[1]
     else:

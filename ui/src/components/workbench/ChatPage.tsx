@@ -14,7 +14,7 @@ import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import { conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
+import { BOT_SESSION_ID_PREFIX, conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { BrowserHandovers } from './BrowserHandovers';
@@ -2942,6 +2942,13 @@ export const ChatPage: React.FC = () => {
       // prove it survived, so the recovery arrives here (Codex P2). A stream
       // that did prove it fires nothing — it already delivered them.
       onConnected: catchUpAfterGap,
+      onBotsChanged: ({ handle }) => {
+        const currentSessionId = sessionIdRef.current;
+        if (!currentSessionId || !isBotSessionId(currentSessionId)) return;
+        if (offlineSessionIdRef.current === currentSessionId) return;
+        if (handle && currentSessionId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        void workbenchEventsCallbacksRef.current.reconcile();
+      },
       onAuthorizationChanged: (data) => {
         const currentSessionId = sessionIdRef.current;
         if (!currentSessionId) return;

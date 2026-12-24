@@ -73,8 +73,6 @@ import { REPAIR_DESTINATION, REPAIR_LABEL_KEY, canReauth, reauthBodyKey, reauthC
 import { QUOTA_EXHAUSTED, RATE_LIMITED } from './supply';
 import { activeSourceAdoption, sourceStatePresentation } from './sourceStatePresentation';
 import { useDeadlineClock } from './useDeadlineClock';
-import { SourceBalance } from './Balance';
-import type { BalanceRead } from './useBalance';
 import { SourceTestDialog } from './SourceTestDialog';
 import { ACCENT_ICON, ACCENT_TILE, sourceVisual } from './vendorMeta';
 import type {
@@ -90,7 +88,6 @@ import type {
 } from './types';
 
 const EMPTY_ADDED_IDS: ReadonlySet<string> = new Set();
-const readUsageMonth = () => modelsApi.getUsageSummary('30d');
 const EMPTY_CAPABILITIES: ModelCapability[] = [];
 
 const SourceManageMenu = React.memo(function SourceManageMenu({
@@ -225,9 +222,7 @@ export const SourceDetailPanel: React.FC<{
    * page read behind it lands the new state here.
    */
   onRefreshQuota?: () => Promise<void>;
-  /** The balance read, for an API-key Source: what is left, or that its vendor does not say. */
-  balance?: BalanceRead;
-}> = React.memo(function SourceDetailPanel({ source, trackMutation, onReauth, onMutationCommitted, headingRef, activeBackends, hostedTools, onRetryHostedTools, hostedPending, onClearHostedRefusal, onSaveSearch, onSaveFetch, onRetryFetch, onRetryService, serviceView, onManageSource, onOpenUsage, onRefreshQuota, balance }) {
+}> = React.memo(function SourceDetailPanel({ source, trackMutation, onReauth, onMutationCommitted, headingRef, activeBackends, hostedTools, onRetryHostedTools, hostedPending, onClearHostedRefusal, onSaveSearch, onSaveFetch, onRetryFetch, onRetryService, serviceView, onManageSource, onOpenUsage, onRefreshQuota }) {
   const { t, i18n } = useTranslation();
   const [refreshingQuota, setRefreshingQuota] = React.useState(false);
   const refreshingQuotaAlive = React.useRef(true);
@@ -1056,7 +1051,6 @@ export const SourceDetailPanel: React.FC<{
         <div className="min-w-0"><dt>{t('settings.models.sourceDetail.metadata.type')}</dt><dd className="truncate" title={interfaceLabel}>{interfaceLabel}</dd></div>
         <div className="min-w-0"><dt>{t('settings.models.sourceDetail.metadata.lastFetched')}</dt><dd className="truncate">{lastFetched}</dd></div>
       </dl>
-      {balance && <SourceBalance sourceId={source.id} balance={balance} readMonth={readUsageMonth} onOpenUsage={onOpenUsage} />}
       {searchSettings}
       {fetchSettings}
       </>}
