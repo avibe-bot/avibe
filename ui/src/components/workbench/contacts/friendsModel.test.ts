@@ -8,7 +8,10 @@ import {
   buildFriendAndSentRows,
   buildOutsideFriendRow,
   buildPartnerDealings,
+  formatFriendsRefusal,
+  formatShortLocalDate,
   resolveContactsHeaderStateWithFriends,
+  sanitizeDisplayText,
   sanitizeFriendNameInput,
   sanitizeFriendNoteInput,
   sanitizeFriendRemarkInput,
@@ -27,7 +30,7 @@ function makeFriend(overrides: Partial<LetterFriend> = {}): LetterFriend {
     named: false,
     remark: null,
     since: '2026-12-10T09:00:00Z',
-    key_since: '2026-12-10T09:00:00Z',
+    key_since: '2026-12-10',
     added_by: { kind: 'owner', bot: null },
     state: 'friend',
     key_changed: null,
@@ -67,7 +70,7 @@ describe('friendsModel', () => {
     expect(unknownOwner.aside).not.toBe('我的另一台');
   });
 
-  it('shows latest dealing with server-supplied partner display name (even if removed locally) or 还没有来往', () => {
+  it('shows latest dealing, just-agreed line (request-out 6), or 还没有来往', () => {
     const withDealings = buildOutsideFriendRow(
       makeFriend({
         name: 'Harbor QA',
@@ -81,6 +84,14 @@ describe('friendsModel', () => {
       (h) => h,
     );
     expect(withDealings.line).toContain('和已移除伙伴来往');
+
+    const justAgreed = buildOutsideFriendRow(
+      makeFriend({ since: '2026-12-24T14:59:30Z', with: [] }),
+      t,
+      NOW,
+      (h) => h,
+    );
+    expect(justAgreed.line).toContain('成为好友 · ');
 
     const none = buildOutsideFriendRow(makeFriend({ with: [] }), t, NOW, (h) => h);
     expect(none.line).toBe('还没有来往');
@@ -117,7 +128,7 @@ describe('friendsModel', () => {
     expect(dealings[0].line).toContain('5 封信');
   });
 
-  it('renders sent rows with optional name and blocked rows with date', () => {
+  it('renders sent rows with optional name and blocked rows strictly under verified address (#7)', () => {
     const sent: LetterSentRequest[] = [
       {
         id: 's1',
@@ -146,23 +157,23 @@ describe('friendsModel', () => {
     expect(rows[0]).toMatchObject({ title: 'Atlas 客服', mono: false, aside: 'atlas', line: '等对方同意' });
     expect(rows[1]).toMatchObject({ title: 'hi@meadow', mono: true, line: '30 天没有回应' });
 
+    // Even if a blocked stranger gave itself the name 「奶酪包」, the row displays its verified address.
     const blocked = buildBlockedRows(
-      [{ id: 'b1', avibe: 'bulk', address: 'deals@bulk', name: null, at: '2026-12-20T10:00:00Z' }],
+      [{ id: 'b1', avibe: 'bulk', address: 'deals@bulk', name: '奶酪包', at: '2026-12-20T10:00:00Z' }],
       t,
-      'zh',
     );
-    expect(blocked[0]).toMatchObject({ id: 'b1', title: 'deals@bulk', mono: true });
-    expect(blocked[0].line).toContain('你拉黑的');
+    expect(blocked[0]).toEqual({ id: 'b1', title: 'deals@bulk', mono: true, line: '已拉黑' });
   });
 
-  it('sanitizes single-line name (64), note (100), and remark (200) inputs', () => {
+  it('sanitizes bidi marks, zero-width chars (#5), and single-line input lengths', () => {
+    expect(sanitizeDisplayText('A\u202EB\u200BC\u2066D\uFEFF')).toBe('ABCD');
     expect(sanitizeFriendNameInput('a\nb\tc\u0007')).toBe('a b c');
     expect(Array.from(sanitizeFriendNameInput('字'.repeat(80)))).toHaveLength(64);
     expect(Array.from(sanitizeFriendNoteInput('字'.repeat(120)))).toHaveLength(100);
     expect(Array.from(sanitizeFriendRemarkInput('字'.repeat(250)))).toHaveLength(200);
   });
 
-  it('combines waits problem counts and waiting friend requests in the header state', () => {
+  it('requires EVERY readable source before saying 「没有新的事。」 (#2d)', () => {
     expect(
       resolveContactsHeaderStateWithFriends({
         waitsCounts: { waiting: 4, problem: 2 },
@@ -182,5 +193,63 @@ describe('friendsModel', () => {
         t,
       }),
     ).toBe('没有新的事。');
+
+    // Waits unread (null) with 0 requests MUST NOT say 「没有新的事。」.
+    expect(
+      resolveContactsHeaderStateWithFriends({
+        waitsCounts: null,
+        canReadWaits: true,
+        lettersEnabled: true,
+        waitingRequests: 0,
+        t,
+      }),
+    ).toBeUndefined();
+
+    // 0 waits while requests are still loading/unreadable (null) MUST NOT say 「没有新的事。」.
+    expect(
+      resolveContactsHeaderStateWithFriends({
+        waitsCounts: { waiting: 4, problem: 0 },
+        canReadWaits: true,
+        lettersEnabled: true,
+        waitingRequests: null,
+        t,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('formats action-specific refusals, lookup rate limits, and timeout uncertainty (#8)', () => {
+    expect(formatFriendsRefusal({ error: 'limit', retry_after: 120 }, t, { context: 'find' })).toBe(
+      '查得太频繁了，请约 2 分钟后再试。',
+    );
+    expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'remove' })).toBe(
+      '没有移除，再试一次。',
+    );
+    expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'withdraw' })).toBe(
+      '没有撤回，再试一次。',
+    );
+    expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'block' })).toBe(
+      '没有拉黑，再试一次。',
+    );
+    expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'unblock' })).toBe(
+      '没有取消拉黑，再试一次。',
+    );
+    expect(formatFriendsRefusal({ error: 'later' }, t, { context: 'remove', timedOut: true })).toBe(
+      '没有收到回应，不确定有没有生效，已为你刷新。',
+    );
+  });
+
+  it('parses bare YYYY-MM-DD as a local calendar day and shows the year when different from now (#13)', () => {
+    // Bare date must always stay day 20 (never UTC midnight shifted back to 19 in negative UTC offsets).
+    const sameYear = formatShortLocalDate('2026-12-20', 'en', NOW);
+    expect(sameYear).toContain('20');
+    expect(sameYear).not.toContain('2026');
+
+    const prevYear = formatShortLocalDate('2025-12-20', 'en', NOW);
+    expect(prevYear).toContain('20');
+    expect(prevYear).toContain('2025');
+
+    const prevYearZh = formatShortLocalDate('2025-12-20', 'zh', NOW);
+    expect(prevYearZh).toContain('2025');
+    expect(prevYearZh).toContain('20');
   });
 });

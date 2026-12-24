@@ -1,6 +1,7 @@
 // Pure view-model helpers for the Friends slice of 通讯录 (Contacts):
 // friend sorting (newest `last`, then newest `since`), list rows, sent request rows,
-// blocked rows, partner card dealings, refusal copy, date formatting, and combined header state.
+// blocked rows, partner card dealings, action-specific refusal copy, local calendar date
+// formatting, bidi/zero-width sanitization, and combined header state.
 import type { TFunction } from 'i18next';
 
 import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
@@ -50,9 +51,30 @@ export type PartnerDealingRowModel = {
   line: string;
 };
 
+export type FriendsRefusalContext =
+  | 'find'
+  | 'add'
+  | 'edit'
+  | 'agree'
+  | 'decline'
+  | 'block'
+  | 'unblock'
+  | 'withdraw'
+  | 'remove';
+
+// Strip Unicode bidi overrides/isolates/marks and zero-width characters from untrusted display strings.
+const UNSAFE_DISPLAY_CHARS_RE = /[\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
+const BARE_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const JUST_AGREED_WINDOW_MS = 10 * 60_000;
+
+/** Remove direction marks and zero-width characters before rendering stranger-provided text. */
+export function sanitizeDisplayText(raw: string): string {
+  return raw.replace(UNSAFE_DISPLAY_CHARS_RE, '');
+}
+
 /** First grapheme uppercase for a friend/request monogram tile. */
 export function monogramInitial(text: string): string {
-  const trimmed = text.trim();
+  const trimmed = sanitizeDisplayText(text).trim();
   if (!trimmed) return '?';
   return Array.from(trimmed)[0]?.toUpperCase() ?? '?';
 }
@@ -100,18 +122,51 @@ export function sortFriendsForList(friends: readonly LetterFriend[]): LetterFrie
   });
 }
 
-/** Format an ISO UTC timestamp or YYYY-MM-DD date in the reader's local zone as a concise month-day string. */
-export function formatShortLocalDate(iso: string | null | undefined, language: string): string | null {
+/**
+ * Format an ISO UTC timestamp or bare calendar date (`YYYY-MM-DD`) in the reader's local zone.
+ * A bare calendar date is interpreted as a local calendar day (never UTC midnight).
+ * Includes the year when the date is in a different calendar year from `now`.
+ */
+export function formatShortLocalDate(
+  iso: string | null | undefined,
+  language: string,
+  now?: number,
+): string | null {
   if (!iso) return null;
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+
+  let parsed: Date;
+  const bareMatch = BARE_DATE_RE.exec(trimmed);
+  if (bareMatch) {
+    const year = Number(bareMatch[1]);
+    const month = Number(bareMatch[2]);
+    const day = Number(bareMatch[3]);
+    parsed = new Date(year, month - 1, day);
+    if (
+      parsed.getFullYear() !== year
+      || parsed.getMonth() !== month - 1
+      || parsed.getDate() !== day
+    ) {
+      return null;
+    }
+  } else {
+    parsed = new Date(trimmed);
+    if (Number.isNaN(parsed.getTime())) return null;
+  }
+
+  const referenceYear = new Date(now ?? Date.now()).getFullYear();
+  const includeYear = parsed.getFullYear() !== referenceYear;
   try {
     return new Intl.DateTimeFormat(language.startsWith('zh') ? 'zh-CN' : 'en-US', {
+      ...(includeYear ? { year: 'numeric' } : {}),
       month: 'short',
       day: 'numeric',
     }).format(parsed);
   } catch {
-    return parsed.toISOString().slice(0, 10);
+    return includeYear
+      ? `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`
+      : `${parsed.getMonth() + 1}/${parsed.getDate()}`;
   }
 }
 
@@ -121,7 +176,7 @@ export function resolvePartnerDisplayName(
   serverName: string | null | undefined,
   resolveBotName: (handle: string) => string,
 ): string {
-  const fromServer = serverName?.trim();
+  const fromServer = serverName ? sanitizeDisplayText(serverName).trim() : '';
   if (fromServer) return fromServer;
   if (!handle) return '';
   return resolveBotName(handle);
@@ -136,9 +191,9 @@ export function resolveActorPartnerName(
 
 /**
  * Combined Contacts subtitle when `letters` is enabled:
- * joins failing timers (`problem > 0`) and waiting friend requests (`waitingRequests > 0`),
- * or shows 「没有新的事。」 / "Nothing new." once at least one readable source answered with 0,
- * or returns `undefined` when nothing readable has answered cleanly.
+ * joins failing timers (`problem > 0`) and waiting friend requests (`waitingRequests > 0`).
+ * Shows 「没有新的事。」 / "Nothing new." ONLY when EVERY readable source has answered with 0
+ * (never while timers or friend requests are unread/loading).
  */
 export function resolveContactsHeaderStateWithFriends(input: {
   waitsCounts: HarnessWaitsCounts | null | undefined;
@@ -173,7 +228,8 @@ export function resolveContactsHeaderStateWithFriends(input: {
   if (parts.length === 1) {
     return parts[0];
   }
-  if (problemKnown || requestsKnown) {
+  const waitsReady = !canReadWaits || problemKnown;
+  if (waitsReady && requestsKnown) {
     return t('contacts.header.nothingNew');
   }
   return undefined;
@@ -185,14 +241,16 @@ export function buildOutsideFriendRow(
   now: number,
   resolveBotName: (handle: string) => string,
 ): FriendListRowModel {
-  const trimmedName = friend.name ? normalizeSingleLine(friend.name) : '';
-  const title = trimmedName || friend.address;
-  const mono = !trimmedName;
+  const cleanedName = friend.name
+    ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
+    : '';
+  const title = cleanedName || friend.address;
+  const mono = !cleanedName;
   // 「我的另一台」 ONLY for `same_owner: true` (`null` writes nothing about ownership).
   const aside =
     friend.same_owner === true
       ? t('contacts.mailFriends.myOtherAvibe')
-      : trimmedName
+      : cleanedName
         ? friend.avibe
         : undefined;
 
@@ -215,7 +273,12 @@ export function buildOutsideFriendRow(
         ? t('contacts.mailFriends.row.dealingWithTime', { partner: partnerName, time: rel })
         : t('contacts.mailFriends.row.dealing', { partner: partnerName });
     } else {
-      line = t('contacts.mailFriends.row.noDealings');
+      const sinceMs = parseEpochMs(friend.since);
+      const justAgreed = sinceMs !== Number.NEGATIVE_INFINITY && now >= sinceMs && now - sinceMs <= JUST_AGREED_WINDOW_MS;
+      const sinceRel = justAgreed ? formatRelativeTimestamp(friend.since, t, now) : null;
+      line = sinceRel
+        ? t('contacts.mailFriends.row.justBecameFriends', { time: sinceRel })
+        : t('contacts.mailFriends.row.noDealings');
     }
   }
 
@@ -234,7 +297,7 @@ export function buildSentRequestRow(
   sent: LetterSentRequest,
   t: TFunction,
 ): FriendListRowModel {
-  const trimmedName = sent.name ? normalizeSingleLine(sent.name) : '';
+  const trimmedName = sent.name ? normalizeSingleLine(sanitizeDisplayText(sent.name)) : '';
   const title = trimmedName || sent.address;
   const mono = !trimmedName;
   const aside = trimmedName ? sent.avibe : undefined;
@@ -274,23 +337,17 @@ export function buildFriendAndSentRows(
   ];
 }
 
+/** Blocked strangers stand under their verified address (`deals@bulk`), never under a self-claimed name. */
 export function buildBlockedRows(
   blocked: readonly LetterBlockedEntry[],
   t: TFunction,
-  language: string,
 ): BlockedListRowModel[] {
-  return blocked.map((entry) => {
-    const trimmedName = entry.name ? normalizeSingleLine(entry.name) : '';
-    const date = formatShortLocalDate(entry.at, language);
-    return {
-      id: entry.id,
-      title: trimmedName || entry.address,
-      mono: !trimmedName,
-      line: date
-        ? t('contacts.mailFriends.blocked.rowLine', { date })
-        : t('contacts.mailFriends.blocked.rowLinePlain'),
-    };
-  });
+  return blocked.map((entry) => ({
+    id: entry.id,
+    title: entry.address,
+    mono: true,
+    line: t('contacts.mailFriends.blocked.rowLine'),
+  }));
 }
 
 /**
@@ -309,7 +366,9 @@ export function buildPartnerDealings(
     if (!dealings || dealings.length === 0) continue;
     const match = dealings.find((d) => d.bot === partnerHandle);
     if (!match || match.letters <= 0) continue;
-    const trimmedName = friend.name ? normalizeSingleLine(friend.name) : '';
+    const trimmedName = friend.name
+      ? normalizeSingleLine(friend.named ? friend.name : sanitizeDisplayText(friend.name))
+      : '';
     const rel = formatRelativeTimestamp(match.last, t, now);
     const line = rel
       ? t('contacts.card.dealingLineWithTime', {
@@ -342,17 +401,48 @@ export function extractAvibeFromAddress(address: string): string {
   return trimmed;
 }
 
-/** Map a server refusal code from `/api/mail/friends/*` to user-facing localized copy. */
+function fallbackFailureForContext(context: FriendsRefusalContext, t: TFunction): string {
+  switch (context) {
+    case 'find':
+      return t('contacts.mailFriends.add.findLater');
+    case 'add':
+      return t('contacts.mailFriends.refusal.failedAdd');
+    case 'edit':
+      return t('contacts.mailFriends.refusal.failedEdit');
+    case 'remove':
+      return t('contacts.mailFriends.refusal.failedRemove');
+    case 'withdraw':
+      return t('contacts.mailFriends.refusal.failedWithdraw');
+    case 'block':
+      return t('contacts.mailFriends.refusal.failedBlock');
+    case 'unblock':
+      return t('contacts.mailFriends.refusal.failedUnblock');
+    case 'agree':
+    case 'decline':
+    default:
+      return t('contacts.mailFriends.refusal.failedGeneric');
+  }
+}
+
+/** Map a server refusal code from `/api/mail/friends/*` to action-appropriate localized copy. */
 export function formatFriendsRefusal(
   refusal: FriendsRefusal,
   t: TFunction,
-  _language?: string,
+  options?: { context?: FriendsRefusalContext; timedOut?: boolean; avibe?: string },
 ): string {
+  const context = options?.context ?? 'add';
+  if (options?.timedOut && context !== 'find') {
+    return t('contacts.mailFriends.refusal.timedOut');
+  }
   switch (refusal.error) {
     case 'invalid_address':
-      return t('contacts.mailFriends.refusal.invalidAddress');
+      return context === 'find'
+        ? t('contacts.mailFriends.add.findInvalidFormat')
+        : t('contacts.mailFriends.refusal.invalidAddress');
     case 'unknown_avibe':
-      return t('contacts.mailFriends.refusal.unknownAvibe');
+      return options?.avibe
+        ? t('contacts.mailFriends.add.findNotFound', { avibe: options.avibe })
+        : t('contacts.mailFriends.refusal.unknownAvibe');
     case 'self':
       return t('contacts.mailFriends.refusal.self');
     case 'already_friend':
@@ -363,6 +453,11 @@ export function formatFriendsRefusal(
       return t('contacts.mailFriends.refusal.noOwnMailbox');
     case 'limit': {
       const mins = Math.max(1, Math.ceil(refusal.retry_after / 60));
+      if (context === 'find') {
+        return refusal.retry_after > 0
+          ? t('contacts.mailFriends.refusal.findLimitWithWait', { minutes: mins })
+          : t('contacts.mailFriends.refusal.findLimit');
+      }
       return refusal.retry_after > 0
         ? t('contacts.mailFriends.refusal.limitWithWait', { minutes: mins })
         : t('contacts.mailFriends.refusal.limit');
@@ -382,6 +477,6 @@ export function formatFriendsRefusal(
     case 'forbidden':
     case 'unknown':
     default:
-      return t('contacts.mailFriends.refusal.failed');
+      return fallbackFailureForContext(context, t);
   }
 }

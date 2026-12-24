@@ -1,7 +1,9 @@
 // 通讯录 (Contacts) container: reads partners via `useBots()`, the active partner's card via
 // `GET /api/bots/<handle>/card`, global wait counts via `GET /api/harness/waits/counts`,
-// and—strictly when `/api/session` carries `letters: true`—friends, requests, blocked entries,
-// dealings, and partner mailboxes via `workbench/letters/`.
+// and—strictly when `/api/session` carries `letters: true` for owners—friends, requests,
+// blocked entries, dealings, and partner mailboxes via `workbench/letters/`.
+// Non-partner cards (requests, friend, sent, blocked) live in `/contacts?...` search params so
+// browser/system Back works natively on phones and desktops without adding new top-level routes.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
@@ -19,7 +21,7 @@ import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useMinute } from '@/lib/useMinute';
 
 import { CapabilityTabs } from '../CapabilityTabs';
-import type { FriendKnownKind } from '../letters/friendsApi';
+import type { FriendKnownKind, LetterSentRequest } from '../letters/friendsApi';
 import { PartnerMailbox } from '../letters/PartnerMailbox';
 import { useFriends } from '../letters/useFriends';
 import { useFriendsCount } from '../letters/useFriendsCount';
@@ -55,6 +57,23 @@ type FriendsDetailSelection =
   | { kind: 'sent'; id: string }
   | { kind: 'blocked'; id: string };
 
+function readFriendsDetailFromSearch(search: string): FriendsDetailSelection | null {
+  const params = new URLSearchParams(search);
+  if (params.get('view') === 'requests') return { kind: 'requests' };
+  const friendId = params.get('friend');
+  if (friendId) return { kind: 'friend', id: friendId };
+  const sentId = params.get('sent');
+  if (sentId) return { kind: 'sent', id: sentId };
+  const blockedId = params.get('blocked');
+  if (blockedId) return { kind: 'blocked', id: blockedId };
+  return null;
+}
+
+function friendsDetailPath(selection: FriendsDetailSelection): string {
+  if (selection.kind === 'requests') return '/contacts?view=requests';
+  return `/contacts?${selection.kind}=${encodeURIComponent(selection.id)}`;
+}
+
 function scrollOwner(root: HTMLElement | null): HTMLElement | null {
   if (!root) return null;
   const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
@@ -79,7 +98,7 @@ export function ContactsPage({
   /** Optional explicit partner handle; defaults to the `:handle` route parameter. */
   handle?: string;
 } = {}) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
@@ -109,13 +128,23 @@ export function ContactsPage({
   const friendsCountState = useFriendsCount();
   const friendsState = useFriends();
 
-  const [friendsDetail, setFriendsDetail] = useState<FriendsDetailSelection | null>(null);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  // Holds just-created sent entries so opening one while the big list read is still unread
+  // displays the real entry instead of claiming it is gone.
+  const [recentlyCreatedSent, setRecentlyCreatedSent] = useState<Record<string, LetterSentRequest>>({});
 
   const routeHandle = propHandle ?? params.handle ?? null;
-  const activeFriendsDetail = lettersEnabled && routeHandle === null ? friendsDetail : null;
+  const activeFriendsDetail = useMemo(
+    () => (lettersEnabled && routeHandle === null ? readFriendsDetailFromSearch(location.search) : null),
+    [lettersEnabled, routeHandle, location.search],
+  );
   const detailOpen = routeHandle !== null || activeFriendsDetail !== null;
   const effectiveHandle = routeHandle;
+
+  const activeFriendsDetailRef = useRef(activeFriendsDetail);
+  useEffect(() => {
+    activeFriendsDetailRef.current = activeFriendsDetail;
+  }, [activeFriendsDetail]);
 
   // Hold the partners list order whenever a mouse pointer hovers or a finger touches it.
   const [pointerHeld, setPointerHeld] = useState(false);
@@ -396,7 +425,6 @@ export function ContactsPage({
 
   const handleSelectPartner = useCallback(
     (handle: string) => {
-      setFriendsDetail(null);
       if (handle === effectiveHandle) {
         if (canReadBots && !isPageHidden()) {
           noteDirectCardRead();
@@ -404,21 +432,21 @@ export function ContactsPage({
         }
         return;
       }
-      if (!isDesktop) savePhoneScroll();
-      navigate(contactCardPath(handle), { state: { fromContactsList: true } });
+      if (!isDesktop && !detailOpen) savePhoneScroll();
+      navigate(contactCardPath(handle), { state: { fromContactsList: !detailOpen } });
     },
-    [canReadBots, effectiveHandle, fetchPartnerCard, isDesktop, navigate, noteDirectCardRead, savePhoneScroll],
+    [canReadBots, detailOpen, effectiveHandle, fetchPartnerCard, isDesktop, navigate, noteDirectCardRead, savePhoneScroll],
   );
 
   const openFriendsDetail = useCallback(
     (selection: FriendsDetailSelection) => {
+      const targetPath = friendsDetailPath(selection);
+      const currentPath = `${location.pathname}${location.search}`;
+      if (targetPath === currentPath) return;
       if (!isDesktop && !detailOpen) savePhoneScroll();
-      setFriendsDetail(selection);
-      if (routeHandle !== null) {
-        navigate('/contacts');
-      }
+      navigate(targetPath, { state: { fromContactsList: !detailOpen } });
     },
-    [detailOpen, isDesktop, navigate, routeHandle, savePhoneScroll],
+    [detailOpen, isDesktop, location.pathname, location.search, navigate, savePhoneScroll],
   );
 
   const handleSelectOutsideFriend = useCallback(
@@ -453,16 +481,12 @@ export function ContactsPage({
   );
 
   const handleBack = useCallback(() => {
-    if (activeFriendsDetail !== null) {
-      setFriendsDetail(null);
-      return;
-    }
     if (openedFromList) {
       navigate(-1);
       return;
     }
     navigate('/contacts');
-  }, [activeFriendsDetail, navigate, openedFromList]);
+  }, [navigate, openedFromList]);
 
   const resolveBotName = useCallback(
     (handle: string): string => {
@@ -497,9 +521,9 @@ export function ContactsPage({
   const blockedRows = useMemo(
     () =>
       lettersEnabled && friendsState.available
-        ? buildBlockedRows(friendsState.blocked, t, i18n.language)
+        ? buildBlockedRows(friendsState.blocked, t)
         : [],
-    [lettersEnabled, friendsState.available, friendsState.blocked, t, i18n.language],
+    [lettersEnabled, friendsState.available, friendsState.blocked, t],
   );
 
   // Prefer the full snapshot's count once loaded (so optimistic answer updates reflect immediately),
@@ -555,12 +579,20 @@ export function ContactsPage({
         }
       : null;
 
+  const friendsListLoadError =
+    lettersEnabled && friendsState.loadError && !friendsState.loaded
+      ? t('contacts.mailFriends.listLoadFailed')
+      : null;
+
+  // Scene book-first-day: keep the invite hint until an outside (non-own) friend or sent request exists.
+  const hasOutsideNonOwnFriend =
+    friendsState.friends.some((f) => f.same_owner !== true) || friendsState.sent.length > 0;
   const inviteHint =
     lettersEnabled &&
     friendsState.loaded &&
+    !friendsState.loadError &&
     friendsState.available &&
-    friendsState.friends.length === 0 &&
-    friendsState.sent.length === 0
+    !hasOutsideNonOwnFriend
       ? t('contacts.mailFriends.inviteHint')
       : null;
 
@@ -614,9 +646,15 @@ export function ContactsPage({
     [lettersEnabled, friendsState.available, activePartner, friendsState.friends, t, now],
   );
 
-  const clearDetailIfMatching = useCallback((id: string) => {
-    setFriendsDetail((cur) => (cur && cur.kind !== 'requests' && cur.id === id ? null : cur));
-  }, []);
+  const clearDetailIfMatching = useCallback(
+    (id: string) => {
+      const cur = activeFriendsDetailRef.current;
+      if (cur && cur.kind !== 'requests' && cur.id === id) {
+        navigate('/contacts', { replace: true });
+      }
+    },
+    [navigate],
+  );
 
   const handleRemoveFriend = useCallback(
     async (id: string) => {
@@ -630,7 +668,15 @@ export function ContactsPage({
   const handleWithdrawSent = useCallback(
     async (id: string) => {
       const res = await friendsState.withdrawSent(id);
-      if (res.ok) clearDetailIfMatching(id);
+      if (res.ok) {
+        setRecentlyCreatedSent((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        clearDetailIfMatching(id);
+      }
       return res;
     },
     [clearDetailIfMatching, friendsState],
@@ -644,6 +690,9 @@ export function ContactsPage({
     },
     [clearDetailIfMatching, friendsState],
   );
+
+  const friendsFirstLoadPending = friendsState.loading && !friendsState.loaded;
+  const friendsUnreadError = !friendsState.loaded && friendsState.loadError;
 
   // An entry keeps ONE id across its whole friendship (`sent` <-> `friends`), so an open
   // card follows the id seamlessly when a waiting request becomes a friend (or vice versa).
@@ -677,7 +726,8 @@ export function ContactsPage({
         requests={friendsState.requests}
         proposals={friendsState.proposals}
         cannotCheck={friendsState.cannotCheck}
-        loading={friendsState.loading && !friendsState.loaded}
+        loaded={friendsState.loaded}
+        loading={friendsFirstLoadPending}
         error={friendsState.loadError ? t('contacts.mailFriends.requests.loadFailed') : null}
         now={now}
         resolveBotName={resolveBotName}
@@ -690,7 +740,9 @@ export function ContactsPage({
     );
   } else if (activeFriendsDetail?.kind === 'friend' || activeFriendsDetail?.kind === 'sent') {
     const friendMatch = friendsState.friends.find((item) => item.id === activeFriendsDetail.id) ?? null;
-    const sentMatch = friendsState.sent.find((item) => item.id === activeFriendsDetail.id) ?? null;
+    const sentMatch =
+      friendsState.sent.find((item) => item.id === activeFriendsDetail.id) ??
+      (!friendsState.loaded ? recentlyCreatedSent[activeFriendsDetail.id] ?? null : null);
     const showAsFriend =
       activeFriendsDetail.kind === 'friend' ? Boolean(friendMatch || !sentMatch) : Boolean(!sentMatch && friendMatch);
     if (showAsFriend) {
@@ -700,6 +752,8 @@ export function ContactsPage({
           key={activeFriendsDetail.id}
           friend={friendMatch}
           pending={friendsState.isPending(activeFriendsDetail.id)}
+          loading={friendsFirstLoadPending}
+          unreadError={friendsUnreadError}
           now={now}
           resolveBotName={resolveBotName}
           botForHandle={botForHandle}
@@ -716,6 +770,9 @@ export function ContactsPage({
           key={activeFriendsDetail.id}
           sent={sentMatch}
           pending={friendsState.isPending(activeFriendsDetail.id)}
+          loading={friendsFirstLoadPending}
+          unreadError={friendsUnreadError}
+          now={now}
           resolveBotName={resolveBotName}
           onWithdraw={handleWithdrawSent}
           onSendAgain={(input) => friendsState.againSent(input)}
@@ -731,6 +788,9 @@ export function ContactsPage({
         key={activeFriendsDetail.id}
         entry={found}
         pending={friendsState.isPending(activeFriendsDetail.id)}
+        loading={friendsFirstLoadPending}
+        unreadError={friendsUnreadError}
+        now={now}
         onUnblock={handleUnblockFriend}
         onBack={!isDesktop ? handleBack : undefined}
       />
@@ -753,6 +813,7 @@ export function ContactsPage({
         outsideFriends={outsideFriends}
         blocked={blockedRows}
         inviteHint={inviteHint}
+        friendsLoadError={friendsListLoadError}
         partnersLoading={!botsLoaded}
         listError={listError}
         waitsRow={waitsRow}
@@ -773,7 +834,10 @@ export function ContactsPage({
           submitting={friendsState.adding}
           onFindFriend={friendsState.findFriend}
           onAddFriend={friendsState.addFriend}
-          onAdded={(entry) => openFriendsDetail({ kind: 'sent', id: entry.id })}
+          onAdded={(entry) => {
+            setRecentlyCreatedSent((prev) => ({ ...prev, [entry.id]: entry }));
+            openFriendsDetail({ kind: 'sent', id: entry.id });
+          }}
           onOpenKnown={handleOpenKnown}
           onNavigate={handleNavigate}
         />

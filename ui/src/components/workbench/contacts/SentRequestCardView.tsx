@@ -9,17 +9,23 @@ import type { FriendsActionResult } from '@/components/workbench/letters/useFrie
 import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
 import { cn } from '@/lib/utils';
 
-import { ContactsGroup } from './contactsPrimitives';
+import { ContactsGroup, PartnerCardBodySkeleton } from './contactsPrimitives';
 import {
   formatFriendsRefusal,
   formatShortLocalDate,
   monogramInitial,
   resolveActorPartnerName,
+  sanitizeDisplayText,
 } from './friendsModel';
 
 export interface SentRequestCardViewProps {
   sent: LetterSentRequest | null;
   pending?: boolean;
+  /** True while the first friends read is still in flight. */
+  loading?: boolean;
+  /** True when the friends list has never loaded and failed to read (never claim "not found"). */
+  unreadError?: boolean;
+  now: number;
   resolveBotName: (handle: string) => string;
   onWithdraw?: (id: string) => Promise<FriendsActionResult<void>>;
   onSendAgain?: (input: { id: string; confirmed?: boolean }) => Promise<FriendsActionResult<unknown>>;
@@ -29,6 +35,9 @@ export interface SentRequestCardViewProps {
 export function SentRequestCardView({
   sent,
   pending = false,
+  loading = false,
+  unreadError = false,
+  now,
   resolveBotName,
   onWithdraw,
   onSendAgain,
@@ -39,20 +48,28 @@ export function SentRequestCardView({
   const addressRef = useRef<HTMLSpanElement | null>(null);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [confirmKeyChangedId, setConfirmKeyChangedId] = useState<string | null>(null);
+  const [activeAction, setActiveAction] = useState<{ id: string; kind: 'again' | 'withdraw' } | null>(null);
 
   if (!sent) {
     return (
       <div className="flex w-full flex-col gap-5">
         {onBack ? <BackButton onBack={onBack} /> : null}
-        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-          {t('contacts.mailFriends.sent.notFound')}
-        </div>
+        {loading ? (
+          <PartnerCardBodySkeleton label={t('common.loading')} />
+        ) : (
+          <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
+            {unreadError
+              ? t('contacts.mailFriends.card.loadFailed')
+              : t('contacts.mailFriends.sent.notFound')}
+          </div>
+        )}
       </div>
     );
   }
 
-  const displayName = sent.name?.trim() || sent.address;
-  const monoTitle = !sent.name?.trim();
+  const cleanName = sent.name ? sanitizeDisplayText(sent.name).trim() : '';
+  const displayName = cleanName || sent.address;
+  const monoTitle = !cleanName;
   const statusText =
     sent.state === 'no_answer'
       ? t('contacts.mailFriends.row.sentNoAnswer')
@@ -60,7 +77,7 @@ export function SentRequestCardView({
         ? t('contacts.mailFriends.row.sentHeldBack')
         : t('contacts.mailFriends.row.sentWaiting');
 
-  const sentDate = formatShortLocalDate(sent.at, i18n.language) ?? sent.at;
+  const sentDate = formatShortLocalDate(sent.at, i18n.language, now) ?? sent.at;
   const byText =
     sent.by.kind === 'bot' && sent.by.bot
       ? t('contacts.mailFriends.sent.byBot', { bot: resolveActorPartnerName(sent.by, resolveBotName) })
@@ -71,35 +88,60 @@ export function SentRequestCardView({
     : t('contacts.mailFriends.sent.summaryPlain', { when: sentDate, by: byText });
 
   const isCopied = copyFeedback.copiedKey === sent.id;
-
   const actionError = actionErrorState?.id === sent.id ? actionErrorState.message : null;
   const confirmKeyChanged = confirmKeyChangedId === sent.id && sent.state === 'no_answer';
+  const sendingAgain = activeAction?.id === sent.id && activeAction.kind === 'again';
+  const withdrawing = activeAction?.id === sent.id && activeAction.kind === 'withdraw';
+  const busy = pending || sendingAgain || withdrawing;
 
   const handleWithdraw = async () => {
-    if (!onWithdraw || pending) return;
+    if (!onWithdraw || busy) return;
     const targetId = sent.id;
     setActionErrorState(null);
     setConfirmKeyChangedId(null);
-    const res = await onWithdraw(targetId);
-    if (!res.ok) {
-      setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
+    setActiveAction({ id: targetId, kind: 'withdraw' });
+    try {
+      const res = await onWithdraw(targetId);
+      if (!res.ok) {
+        setActionErrorState({
+          id: targetId,
+          message: formatFriendsRefusal(res.refusal, t, {
+            context: 'withdraw',
+            timedOut: res.timedOut,
+          }),
+        });
+      }
+    } finally {
+      setActiveAction((cur) => (cur?.id === targetId && cur.kind === 'withdraw' ? null : cur));
     }
   };
 
   const handleSendAgain = async (confirmed = false) => {
-    if (!onSendAgain || pending) return;
+    if (!onSendAgain || busy) return;
     const targetId = sent.id;
     setActionErrorState(null);
-    const res = await onSendAgain({ id: targetId, ...(confirmed ? { confirmed: true } : {}) });
-    if (res.ok) {
-      setConfirmKeyChangedId((cur) => (cur === targetId ? null : cur));
-      return;
+    setActiveAction({ id: targetId, kind: 'again' });
+    try {
+      const res = await onSendAgain({ id: targetId, ...(confirmed ? { confirmed: true } : {}) });
+      if (res.ok) {
+        setConfirmKeyChangedId((cur) => (cur === targetId ? null : cur));
+        return;
+      }
+      if (res.refusal.error === 'confirm') {
+        setConfirmKeyChangedId(targetId);
+        return;
+      }
+      setActionErrorState({
+        id: targetId,
+        message: formatFriendsRefusal(res.refusal, t, {
+          context: 'add',
+          timedOut: res.timedOut,
+          avibe: sent.avibe,
+        }),
+      });
+    } finally {
+      setActiveAction((cur) => (cur?.id === targetId && cur.kind === 'again' ? null : cur));
     }
-    if (res.refusal.error === 'confirm') {
-      setConfirmKeyChangedId(targetId);
-      return;
-    }
-    setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
   };
 
   return (
@@ -175,7 +217,7 @@ export function SentRequestCardView({
           {t('contacts.mailFriends.sent.waitingNote')}
         </p>
       ) : sent.state === 'held_back' ? (
-        <p className="px-1 text-sm leading-relaxed text-destructive-ink">
+        <p className="px-1 text-sm leading-relaxed text-muted">
           {t('contacts.mailFriends.sent.heldBackNote')}
         </p>
       ) : null}
@@ -190,16 +232,16 @@ export function SentRequestCardView({
               type="button"
               variant="brand"
               size="xs"
-              disabled={pending}
+              disabled={busy}
               onClick={() => void handleSendAgain(true)}
             >
-              {t('contacts.mailFriends.requests.confirmSend')}
+              {t('contacts.mailFriends.add.confirmSubmit')}
             </Button>
             <Button
               type="button"
               variant="secondary"
               size="xs"
-              disabled={pending}
+              disabled={busy}
               onClick={() => setConfirmKeyChangedId(null)}
             >
               {t('common.cancel')}
@@ -214,10 +256,10 @@ export function SentRequestCardView({
             type="button"
             variant="brand"
             size="sm"
-            disabled={pending}
+            disabled={busy}
             onClick={() => void handleSendAgain(false)}
           >
-            {pending ? t('contacts.mailFriends.sent.sendingAgain') : t('contacts.mailFriends.sent.sendAgain')}
+            {sendingAgain ? t('contacts.mailFriends.sent.sendingAgain') : t('contacts.mailFriends.sent.sendAgain')}
           </Button>
         ) : null}
         {onWithdraw ? (
@@ -225,10 +267,10 @@ export function SentRequestCardView({
             type="button"
             variant="secondary"
             size="sm"
-            disabled={pending}
+            disabled={busy}
             onClick={() => void handleWithdraw()}
           >
-            {pending ? t('contacts.mailFriends.sent.withdrawing') : t('contacts.mailFriends.sent.withdraw')}
+            {withdrawing ? t('contacts.mailFriends.sent.withdrawing') : t('contacts.mailFriends.sent.withdraw')}
           </Button>
         ) : null}
       </div>

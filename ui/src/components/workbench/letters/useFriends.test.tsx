@@ -827,7 +827,7 @@ describe('useFriends', () => {
       await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
       await flushMicrotasks(8);
     });
-    expect(await againPromise).toEqual({ ok: false, refusal: { error: 'later' } });
+    expect(await againPromise).toEqual({ ok: false, refusal: { error: 'later' }, timedOut: true });
     expect(await withdrawPromise).toEqual({ ok: true });
     expect(postCalls).toEqual(['/api/mail/friends/again', '/api/mail/friends/withdraw']);
     expect(getCount).toBeGreaterThan(baseGets);
@@ -979,5 +979,61 @@ describe('useFriends', () => {
     const unblocked = await act(() => result.current.unblockFriend(blockedId));
     expect(unblocked).toEqual({ ok: true });
     expect(result.current.blocked).toHaveLength(0);
+  });
+
+  it('preserves existing with/last history when edit responds without history and follow-up GET fails (#10)', async () => {
+    const server = createFakeFriendsServer({
+      initial: {
+        friends: [
+          {
+            id: 'fr_hist',
+            avibe: 'harbor',
+            address: 'qa@harbor',
+            name: 'Harbor QA',
+            named: true,
+            remark: null,
+            since: '2026-12-10T09:00:00Z',
+            key_since: '2026-12-10',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: false,
+            same_owner_claim: false,
+            with: [{ bot: 'product', name: '产品伙伴', letters: 7, last: '2026-12-24T14:55:00Z' }],
+            last: '2026-12-24T14:55:00Z',
+          },
+        ],
+      },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/friends/edit') {
+        const res = (await server.handleRequest(path, init))!;
+        const body = (await res.json()) as Record<string, unknown>;
+        // Simulate real server `core/mail_friend_settings.py:118-119`: edit omits history.
+        return new Response(JSON.stringify({ ...body, with: [], last: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return (await server.handleRequest(path, init))!;
+    });
+
+    const { result } = renderHook(() => useFriends(), { wrapper: createWrapper() });
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(result.current.friends[0].with).toHaveLength(1);
+
+    // Make the post-edit background refresh fail with `later` so only the optimistic merge survives.
+    server.setRefusal('list', { error: 'later' });
+    const edited = await act(() =>
+      result.current.editFriend({ id: 'fr_hist', name: 'Harbor Release QA', remark: 'Checked' }),
+    );
+    expect(edited.ok).toBe(true);
+    expect(result.current.friends[0]).toMatchObject({
+      name: 'Harbor Release QA',
+      last: '2026-12-24T14:55:00Z',
+      with: [{ bot: 'product', name: '产品伙伴', letters: 7, last: '2026-12-24T14:55:00Z' }],
+    });
   });
 });

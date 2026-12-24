@@ -17,7 +17,7 @@ import type { Bot } from '@/lib/bots';
 import { cn } from '@/lib/utils';
 
 import { formatRelativeTimestamp } from './contactsModel';
-import { ContactsGroup, ContactsRow } from './contactsPrimitives';
+import { ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
 import {
   formatFriendsRefusal,
@@ -25,14 +25,22 @@ import {
   monogramInitial,
   resolveActorPartnerName,
   resolvePartnerDisplayName,
+  sanitizeDisplayText,
 } from './friendsModel';
 
-// Product ruling (12-25 04:29): omit 「不再是好友」 on own second Avibe until the owner nods.
-const SHOW_REMOVE_ON_OWN_AVIBE = false;
+// Product ruling (12-25 04:29 & 07:27): on his own second Avibe, offer 「不再是好友」
+// only when its key changed and traffic is stopped (one condition, easy to widen).
+function canRemoveOwnAvibeFriend(friend: LetterFriend): boolean {
+  return friend.state === 'stopped';
+}
 
 export interface FriendCardViewProps {
   friend: LetterFriend | null;
   pending?: boolean;
+  /** True while the first friends read is still in flight. */
+  loading?: boolean;
+  /** True when the friends list has never loaded and failed to read (never claim "not found"). */
+  unreadError?: boolean;
   now: number;
   resolveBotName: (handle: string) => string;
   botForHandle?: (handle: string) => Bot | undefined;
@@ -49,6 +57,8 @@ export interface FriendCardViewProps {
 export function FriendCardView({
   friend,
   pending = false,
+  loading = false,
+  unreadError = false,
   now,
   resolveBotName,
   botForHandle,
@@ -62,20 +72,30 @@ export function FriendCardView({
   const addressRef = useRef<HTMLSpanElement | null>(null);
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
   const [editOpenForId, setEditOpenForId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
 
   if (!friend) {
     return (
       <div className="flex w-full flex-col gap-5">
         {onBack ? <BackButton onBack={onBack} /> : null}
-        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-          {t('contacts.mailFriends.card.notFound')}
-        </div>
+        {loading ? (
+          <PartnerCardBodySkeleton label={t('common.loading')} />
+        ) : (
+          <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
+            {unreadError
+              ? t('contacts.mailFriends.card.loadFailed')
+              : t('contacts.mailFriends.card.notFound')}
+          </div>
+        )}
       </div>
     );
   }
 
-  const displayName = friend.name?.trim() || friend.address;
-  const monoTitle = !friend.name?.trim();
+  const cleanName = friend.name
+    ? (friend.named ? friend.name : sanitizeDisplayText(friend.name)).trim()
+    : '';
+  const displayName = cleanName || friend.address;
+  const monoTitle = !cleanName;
   const isOwnOtherAvibe = friend.same_owner === true;
 
   // 「我的另一台」 ONLY when `same_owner === true`; `null` never guesses ownership.
@@ -98,10 +118,10 @@ export function FriendCardView({
       return bNorm > aNorm ? 1 : -1;
     });
 
-  const keySinceDate = formatShortLocalDate(friend.key_since, i18n.language);
+  const keySinceDate = formatShortLocalDate(friend.key_since, i18n.language, now);
   const showKeyRow = friend.state === 'stopped' || Boolean(keySinceDate);
 
-  const sinceDate = formatShortLocalDate(friend.since, i18n.language);
+  const sinceDate = formatShortLocalDate(friend.since, i18n.language, now);
   let sinceLine: string;
   if (friend.added_by.kind === 'bot' && friend.added_by.bot) {
     const botLabel = resolveActorPartnerName(friend.added_by, resolveBotName);
@@ -118,18 +138,30 @@ export function FriendCardView({
       : t('contacts.mailFriends.card.addedByOwnerNoDate');
   }
 
-  const canRemoveFriend = !isOwnOtherAvibe || SHOW_REMOVE_ON_OWN_AVIBE;
+  const canRemoveFriend = !isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend);
   const isCopied = copyFeedback.copiedKey === friend.id;
   const actionError = actionErrorState?.id === friend.id ? actionErrorState.message : null;
   const editOpen = editOpenForId === friend.id;
+  const isRemoving = removingId === friend.id;
 
   const handleRemove = async () => {
-    if (!onRemoveFriend || pending) return;
+    if (!onRemoveFriend || pending || isRemoving) return;
     const targetId = friend.id;
     setActionErrorState(null);
-    const res = await onRemoveFriend(targetId);
-    if (!res.ok) {
-      setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
+    setRemovingId(targetId);
+    try {
+      const res = await onRemoveFriend(targetId);
+      if (!res.ok) {
+        setActionErrorState({
+          id: targetId,
+          message: formatFriendsRefusal(res.refusal, t, {
+            context: 'remove',
+            timedOut: res.timedOut,
+          }),
+        });
+      }
+    } finally {
+      setRemovingId((cur) => (cur === targetId ? null : cur));
     }
   };
 
@@ -295,7 +327,7 @@ export function FriendCardView({
               type="button"
               variant="secondary"
               size="sm"
-              disabled={pending}
+              disabled={pending || isRemoving}
               onClick={() => setEditOpenForId(friend.id)}
             >
               {t('contacts.mailFriends.card.edit')}
@@ -306,10 +338,10 @@ export function FriendCardView({
               type="button"
               variant="secondary"
               size="sm"
-              disabled={pending}
+              disabled={pending || isRemoving}
               onClick={() => void handleRemove()}
             >
-              {pending ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
+              {isRemoving ? t('contacts.mailFriends.card.removing') : t('contacts.mailFriends.card.remove')}
             </Button>
           ) : null}
         </div>
@@ -326,9 +358,8 @@ export function FriendCardView({
           open={editOpen}
           onOpenChange={(next) => setEditOpenForId(next ? friend.id : null)}
           friend={friend}
-          saving={pending}
+          saving={pending && !isRemoving}
           onSave={onEditFriend}
-          onChanged={() => setEditOpenForId(null)}
         />
       ) : null}
     </div>

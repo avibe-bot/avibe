@@ -1,10 +1,10 @@
-// 好友申请 (Friend requests): incoming requests from other Avibes (agree or block with confirmation)
-// and proposals from this Avibe's own partners (`spec-mailbox.md`: request-in 1-9, including #6 拉黑).
-// Stranger-authored text (claimed name, note) is rendered strictly as plain text inside a
-// framed block—never Markdown, never clickable links.
+// 好友申请 (Friend requests): incoming requests from other Avibes (agree or block at far right
+// with confirmation) and proposals from this Avibe's own partners (`spec-mailbox.md`: request-in 1-9).
+// Stranger-authored text is stripped of bidi/zero-width marks and isolated in its own `<bdi>` or
+// framed plain-text block—never Markdown, never clickable links, and never cutting the verified `@avibe`.
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft } from 'lucide-react';
+import { Ban, ChevronLeft } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type {
@@ -15,17 +15,21 @@ import type {
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 
 import { formatRelativeTimestamp } from './contactsModel';
+import { SplitAddress } from './contactsPrimitives';
 import {
   extractAvibeFromAddress,
   formatFriendsRefusal,
   monogramInitial,
   resolvePartnerDisplayName,
+  sanitizeDisplayText,
 } from './friendsModel';
 
 export interface FriendRequestsViewProps {
   requests: readonly LetterIncomingRequest[];
   proposals: readonly LetterFriendProposal[];
   cannotCheck: boolean;
+  /** True once at least one full friends read succeeded; when false and `error` is set, never say "none". */
+  loaded?: boolean;
   loading?: boolean;
   error?: string | null;
   now: number;
@@ -45,6 +49,7 @@ export function FriendRequestsView({
   requests,
   proposals,
   cannotCheck,
+  loaded = true,
   loading = false,
   error = null,
   now,
@@ -55,14 +60,18 @@ export function FriendRequestsView({
   onAnswerProposal,
   onBack,
 }: FriendRequestsViewProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const [itemError, setItemError] = useState<Record<string, string | null>>({});
   const [confirmProposal, setConfirmProposal] = useState<Record<string, boolean>>({});
   const [confirmBlockId, setConfirmBlockId] = useState<string | null>(null);
+  // Persists across the re-read when an acted-on request/proposal returns `changed` and disappears.
+  const [staleNotice, setStaleNotice] = useState<string | null>(null);
 
   const total = requests.length + proposals.length;
-  const subtitle =
-    total === 0
+  const unreadFailure = !loaded && Boolean(error);
+  const subtitle = unreadFailure
+    ? null
+    : total === 0
       ? t('contacts.mailFriends.requests.empty')
       : requests.length > 0 && proposals.length > 0
         ? t('contacts.mailFriends.requests.subtitleBoth', {
@@ -75,27 +84,38 @@ export function FriendRequestsView({
           : t('contacts.mailFriends.requests.subtitleProposalsOnly', { count: proposals.length });
 
   const handleAgreeRequest = async (id: string) => {
+    setStaleNotice(null);
     setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
     if (confirmBlockId === id) setConfirmBlockId(null);
     const res = await onAgreeRequest(id);
     if (!res.ok) {
+      if (res.refusal.error === 'changed') {
+        setStaleNotice(t('contacts.mailFriends.requests.staleChanged'));
+        return;
+      }
       setItemError((prev) => ({
         ...prev,
-        [id]: formatFriendsRefusal(res.refusal, t, i18n.language),
+        [id]: formatFriendsRefusal(res.refusal, t, { context: 'agree', timedOut: res.timedOut }),
       }));
     }
   };
 
   const handleBlockRequest = async (id: string) => {
+    setStaleNotice(null);
     setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
     const res = await onBlockRequest(id);
     if (res.ok) {
       setConfirmBlockId((cur) => (cur === id ? null : cur));
       return;
     }
+    if (res.refusal.error === 'changed') {
+      setConfirmBlockId((cur) => (cur === id ? null : cur));
+      setStaleNotice(t('contacts.mailFriends.requests.staleChanged'));
+      return;
+    }
     setItemError((prev) => ({
       ...prev,
-      [id]: formatFriendsRefusal(res.refusal, t, i18n.language),
+      [id]: formatFriendsRefusal(res.refusal, t, { context: 'block', timedOut: res.timedOut }),
     }));
   };
 
@@ -104,6 +124,7 @@ export function FriendRequestsView({
     answer: 'agree' | 'decline',
     confirmed = false,
   ) => {
+    setStaleNotice(null);
     setItemError((prev) => (prev[id] ? { ...prev, [id]: null } : prev));
     const res = await onAnswerProposal({ id, answer, ...(confirmed ? { confirmed: true } : {}) });
     if (res.ok) {
@@ -115,9 +136,17 @@ export function FriendRequestsView({
       setConfirmProposal((prev) => ({ ...prev, [id]: true }));
       return;
     }
+    if (refusal.error === 'changed') {
+      setConfirmProposal((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
+      setStaleNotice(t('contacts.mailFriends.requests.staleChanged'));
+      return;
+    }
     setItemError((prev) => ({
       ...prev,
-      [id]: formatFriendsRefusal(refusal, t, i18n.language),
+      [id]: formatFriendsRefusal(refusal, t, {
+        context: answer === 'decline' ? 'decline' : 'agree',
+        timedOut: res.timedOut,
+      }),
     }));
   };
 
@@ -138,10 +167,25 @@ export function FriendRequestsView({
         <h2 className="text-xl font-bold leading-tight text-foreground">
           {t('contacts.mailFriends.requests.title')}
         </h2>
-        {!loading ? (
+        {!loading && subtitle ? (
           <p className="text-xs leading-relaxed text-muted">{subtitle}</p>
         ) : null}
       </div>
+
+      {staleNotice ? (
+        <p role="alert" className="rounded-lg border border-edge bg-field px-3 py-2 text-xs leading-relaxed text-muted">
+          {staleNotice}
+        </p>
+      ) : null}
+
+      {unreadFailure && error ? (
+        <div
+          role="status"
+          className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted"
+        >
+          {error}
+        </div>
+      ) : null}
 
       {requests.map((request) => {
         const busy = isPending(request.id);
@@ -149,12 +193,13 @@ export function FriendRequestsView({
         const wantsLabel = request.wants
           ? resolvePartnerDisplayName(request.wants, request.wants_name, resolveBotName)
           : null;
-        const metaParts = [
-          request.name ? t('contacts.mailFriends.requests.claimedName', { name: request.name }) : null,
+        const cleanClaimedName = request.name ? sanitizeDisplayText(request.name).trim() : '';
+        const cleanNote = sanitizeDisplayText(request.note).trim();
+        const trustedMetaParts = [
           wantsLabel ? t('contacts.mailFriends.requests.wantsPartner', { partner: wantsLabel }) : null,
           rel,
         ].filter((part): part is string => Boolean(part));
-        const metaLine = metaParts.reduce<string>(
+        const trustedMetaLine = trustedMetaParts.reduce<string>(
           (acc, part) => (acc ? t('contacts.mailFriends.requests.metaJoin', { first: acc, second: part }) : part),
           '',
         );
@@ -176,11 +221,24 @@ export function FriendRequestsView({
                 {monogramInitial(request.address)}
               </span>
               <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="min-w-0 truncate font-mono text-sm font-semibold text-foreground">
-                  {request.address}
-                </span>
-                {metaLine ? (
-                  <span className="truncate text-xs text-muted">{metaLine}</span>
+                <SplitAddress
+                  address={request.address}
+                  className="text-sm font-semibold text-foreground"
+                />
+                {cleanClaimedName || trustedMetaLine ? (
+                  <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs text-muted">
+                    {cleanClaimedName ? (
+                      <bdi
+                        data-stranger-name=""
+                        className="inline-block max-w-[11rem] truncate align-bottom text-muted"
+                      >
+                        {t('contacts.mailFriends.requests.claimedName', { name: cleanClaimedName })}
+                      </bdi>
+                    ) : null}
+                    {trustedMetaLine ? (
+                      <span className="shrink-0">{trustedMetaLine}</span>
+                    ) : null}
+                  </span>
                 ) : null}
               </span>
             </div>
@@ -205,12 +263,12 @@ export function FriendRequestsView({
               </p>
             ) : null}
 
-            {request.note.trim() ? (
+            {cleanNote ? (
               <div
                 data-stranger-note=""
                 className="rounded-lg border border-edge bg-field px-3 py-2.5 text-sm leading-relaxed text-foreground whitespace-pre-wrap break-words"
               >
-                {request.note}
+                <bdi>{cleanNote}</bdi>
               </div>
             ) : null}
 
@@ -251,19 +309,20 @@ export function FriendRequestsView({
                 >
                   {t('contacts.mailFriends.requests.agree')}
                 </Button>
+                {cannotCheck ? (
+                  <span className="text-xs text-muted">{t('contacts.mailFriends.requests.cannotCheck')}</span>
+                ) : null}
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="text-destructive-ink"
+                  className="ml-auto text-destructive-ink"
                   disabled={busy}
                   onClick={() => setConfirmBlockId(request.id)}
                 >
+                  <Ban aria-hidden="true" className="size-4" />
                   {t('contacts.mailFriends.requests.block')}
                 </Button>
-                {cannotCheck ? (
-                  <span className="text-xs text-muted">{t('contacts.mailFriends.requests.cannotCheck')}</span>
-                ) : null}
               </div>
             )}
 
@@ -320,7 +379,7 @@ export function FriendRequestsView({
                     disabled={busy}
                     onClick={() => void handleProposalAction(proposal.id, 'agree', true)}
                   >
-                    {t('contacts.mailFriends.requests.confirmSend')}
+                    {t('contacts.mailFriends.add.confirmSubmit')}
                   </Button>
                   <Button
                     type="button"
@@ -365,7 +424,7 @@ export function FriendRequestsView({
         );
       })}
 
-      {error ? (
+      {!unreadFailure && error ? (
         <p role="status" className="px-1 text-xs leading-relaxed text-muted">
           {error}
         </p>

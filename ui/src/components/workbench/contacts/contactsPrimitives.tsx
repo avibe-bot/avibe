@@ -75,6 +75,31 @@ export function ContactsGroup({
   );
 }
 
+/**
+ * Displays an address (`local@avibe`) so the local name half truncates first and the
+ * verified `@avibe` half is never cut off on narrow viewports.
+ */
+export function SplitAddress({
+  address,
+  className,
+}: {
+  address: string;
+  className?: string;
+}) {
+  const at = address.lastIndexOf('@');
+  if (at <= 0 || at === address.length - 1) {
+    return <span className={clsx('min-w-0 truncate font-mono', className)}>{address}</span>;
+  }
+  const local = address.slice(0, at);
+  const host = address.slice(at);
+  return (
+    <span className={clsx('flex min-w-0 items-baseline font-mono', className)} title={address}>
+      <span className="min-w-0 truncate">{local}</span>
+      <span className="shrink-0">{host}</span>
+    </span>
+  );
+}
+
 /** A row in the Contacts list (`Row` in kit/abilities.tsx): supports partners (link) and friends/sent/blocked (button). */
 export function ContactsRow({
   lead,
@@ -121,14 +146,16 @@ export function ContactsRow({
         <span className="flex min-w-0 items-center gap-1.5">
           <span
             className={clsx(
-              'min-w-0 truncate font-semibold',
+              'min-w-0 flex-1 truncate font-semibold',
               mono ? 'font-mono text-sm' : 'text-base',
               dim ? 'text-muted' : 'text-foreground',
             )}
           >
             {title}
           </span>
-          {aside ? <span className="ml-0.5 shrink-0 text-xs text-muted">{aside}</span> : null}
+          {aside ? (
+            <span className="ml-0.5 max-w-[45%] shrink truncate text-xs text-muted">{aside}</span>
+          ) : null}
         </span>
         {line ? (
           <span

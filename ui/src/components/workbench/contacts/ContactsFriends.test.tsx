@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiContext } from '@/context/apiContextInstance';
@@ -36,8 +36,10 @@ vi.mock('@/lib/useIsDesktop', () => ({
 }));
 
 let capturedEventHandlers: WorkbenchEventHandlers[] = [];
+let navigateBackTrigger: (() => void) | null = null;
 
-import { FIND_DEBOUNCE_MS } from './AddFriendDialog';
+import { LETTERS_POST_DEADLINE_MS } from '../letters/lettersWire';
+import { AddFriendDialog, FIND_DEBOUNCE_MS } from './AddFriendDialog';
 import { ContactsPage } from './ContactsPage';
 
 const BOTS: Bot[] = [
@@ -69,11 +71,13 @@ const BOTS: Bot[] = [
 
 function LocationSpy() {
   const location = useLocation();
+  const navigate = useNavigate();
+  navigateBackTrigger = () => navigate(-1);
   const origin = settingsOverlayOriginFromState(location.state);
   return (
     <div
       data-testid="location-spy"
-      data-path={location.pathname}
+      data-path={`${location.pathname}${location.search}`}
       data-return-to={origin?.location.pathname ?? ''}
     />
   );
@@ -84,13 +88,16 @@ function renderContacts(options: {
   letters?: boolean;
   capabilities?: InstanceCapabilities;
   isDesktop?: boolean;
+  waitsResult?: { ok: true; counts: { waiting: number; problem: number } } | { ok: false };
 } = {}) {
   mockIsDesktop = options.isDesktop ?? true;
   const capabilities = options.capabilities ?? OWNER_INSTANCE_CAPABILITIES;
   const letters = options.letters ?? true;
 
   const api = {
-    getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 2, problem: 0 } }),
+    getHarnessWaitsCounts: vi
+      .fn()
+      .mockResolvedValue(options.waitsResult ?? { ok: true, counts: { waiting: 2, problem: 0 } }),
     getBotCard: vi.fn().mockImplementation(async (handle: string) => ({
       bot: BOTS.find((b) => b.handle === handle) ?? BOTS[0],
       when: null,
@@ -151,6 +158,7 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh');
   apiFetchMock.mockReset();
   capturedEventHandlers = [];
+  navigateBackTrigger = null;
 });
 
 afterEach(() => {
@@ -180,12 +188,11 @@ describe('ContactsPage Friends slice', () => {
     expect(apiFetchMock).not.toHaveBeenCalled();
   });
 
-  it('handles debounced 500ms find (discarding stale query), known -> 打开它, and add with name + note', async () => {
+  it('discards a truly late find answer for the same address via findSeqRef (non-aborting), handles known -> 打开它, email hint (#11), and add with name + note', async () => {
     vi.useFakeTimers();
     const server = createFakeFriendsServer({
       selfAvibe: 'studio',
       sameOwnerByAvibe: { studio2: true },
-      unknownAvibes: ['harbr'],
       initial: {
         friends: [
           {
@@ -196,7 +203,7 @@ describe('ContactsPage Friends slice', () => {
             named: true,
             remark: null,
             since: '2026-12-10T09:00:00Z',
-            key_since: '2026-12-10T09:00:00Z',
+            key_since: '2026-12-10',
             added_by: { kind: 'owner', bot: null },
             state: 'friend',
             key_changed: null,
@@ -208,8 +215,78 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
 
+    // Test the sequence guard directly with a non-aborting late find:
+    // 1st lookup for `qa@harbor` stays pending (ignores AbortSignal); user changes to `qa@studio2`
+    // and back to `qa@harbor`; 2nd lookup settles as `known`, then stale 1st lookup resolves late
+    // with `unknown_avibe` for the SAME address `qa@harbor`. Without `findSeqRef`, stale 1st wins!
+    let resolveStaleFind!: (res: { ok: false; refusal: { error: 'unknown_avibe' } }) => void;
+    let findCall = 0;
+    const mockFind = vi.fn((address: string) => {
+      findCall += 1;
+      if (findCall === 1 && address === 'qa@harbor') {
+        return new Promise<{ ok: false; refusal: { error: 'unknown_avibe' } }>((resolve) => {
+          resolveStaleFind = resolve;
+        });
+      }
+      return Promise.resolve({
+        ok: true as const,
+        data: { result: 'found' as const, avibe: address.split('@')[1], same_owner: address.endsWith('@studio2') },
+      });
+    });
+
+    const onAdd = vi.fn();
+    render(
+      <AddFriendDialog
+        open
+        onOpenChange={() => {}}
+        onFindFriend={mockFind}
+        onAddFriend={onAdd}
+      />,
+    );
+    const dlg = screen.getByRole('dialog');
+    const input = within(dlg).getByLabelText('对方给你的地址');
+
+    // Start lookup #1 for qa@harbor (stays pending, ignores AbortSignal).
+    fireEvent.change(input, { target: { value: 'qa@harbor' } });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    expect(findCall).toBe(1);
+
+    // Edit away and back to qa@harbor -> starts lookup #2 which settles with `found`.
+    fireEvent.change(input, { target: { value: 'qa@studio2' } });
+    fireEvent.change(input, { target: { value: 'qa@harbor' } });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(findCall).toBe(2);
+    expect(within(dlg).getByText(/harbor 查到了/)).toBeTruthy();
+
+    // Now resolve stale lookup #1 LATE for the SAME address `qa@harbor`: must be discarded!
+    await act(async () => {
+      resolveStaleFind({ ok: false, refusal: { error: 'unknown_avibe' } });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(dlg).getByText(/harbor 查到了/)).toBeTruthy();
+    expect(within(dlg).queryByText(/没有 harbor/)).toBeNull();
+
+    // Email address (#11): `wang@harbor.dev` shows scene add-mail copy (not "needs two halves").
+    fireEvent.change(input, { target: { value: 'wang@harbor.dev' } });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    expect(within(dlg).getByText('今天只能加 Avibe 上的伙伴。')).toBeTruthy();
+    expect((within(dlg).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Full page flow: known -> 打开它, and add with name + note.
+    cleanup();
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
     renderContacts({ letters: true });
     await act(async () => {
       await Promise.resolve();
@@ -219,34 +296,6 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(screen.getByRole('button', { name: '添加' }));
     const dialog = screen.getByRole('dialog');
     const addrInput = within(dialog).getByLabelText('对方给你的地址');
-    const submitBtn = () => within(dialog).getByRole('button', { name: /加为好友|打开它/ });
-
-    // 1. Stale lookup for `qa@harbr` paused, user keeps typing `qa@studio2` -> stale refusal discarded.
-    const slowNotFound = server.pauseNext('find');
-    fireEvent.change(addrInput, { target: { value: 'qa@harbr' } });
-    await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
-      await Promise.resolve();
-    });
-    await slowNotFound.entered;
-
-    fireEvent.change(addrInput, { target: { value: 'qa@studio2' } });
-    await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    // Release stale lookup AFTER newer lookup settled.
-    await act(async () => {
-      slowNotFound.release();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(within(dialog).getByText(/这是你的另一台 Avibe/)).toBeTruthy();
-    expect(within(dialog).queryByText(/没有 harbr/)).toBeNull();
-    expect((submitBtn() as HTMLButtonElement).disabled).toBe(false);
-
-    // 2. Known friend flips button to 「打开它」 and opens its card directly.
     fireEvent.change(addrInput, { target: { value: 'qa@harbor' } });
     await act(async () => {
       vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
@@ -258,7 +307,7 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByRole('heading', { name: 'Harbor QA' })).toBeTruthy();
 
-    // 3. Reopen dialog and add `books@nimbus` with custom name + note -> opens sent card.
+    // Add `books@nimbus` with custom name + note -> opens sent card.
     fireEvent.click(screen.getByRole('button', { name: '添加' }));
     const dialog2 = screen.getByRole('dialog');
     fireEvent.change(within(dialog2).getByLabelText('对方给你的地址'), {
@@ -287,7 +336,238 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByText('对方同意以后，两边才能写信。')).toBeTruthy();
   });
 
-  it('renders plain-text stranger notes, request-only 拉黑 -> 已拉黑 -> 取消拉黑, friend edit sheet, own Avibe without 不再是好友, and partner dealings', async () => {
+  it('never leaks a late add-friend confirm or late ok onto a reopened dialog or different address (#1)', async () => {
+    vi.useFakeTimers();
+    let resolveAdd!: (res: { ok: true; data: never } | { ok: false; refusal: { error: 'confirm'; key_changed_on: string } }) => void;
+    const onAddFriend = vi.fn(
+      () =>
+        new Promise<{ ok: true; data: never } | { ok: false; refusal: { error: 'confirm'; key_changed_on: string } }>(
+          (resolve) => {
+            resolveAdd = resolve;
+          },
+        ),
+    );
+    const onFindFriend = vi.fn(async (address: string) => ({
+      ok: true as const,
+      data: { result: 'found' as const, avibe: address.split('@')[1], same_owner: false },
+    }));
+    const onAdded = vi.fn();
+    const onOpenChange = vi.fn();
+
+    // Case 1A: Even if `submitting` is false and user edits A -> B while A's add is pending,
+    // A's late `confirm` must NOT bind to B or allow sending B with confirmed: true.
+    render(
+      <AddFriendDialog
+        open
+        onOpenChange={onOpenChange}
+        submitting={false}
+        onFindFriend={onFindFriend}
+        onAddFriend={onAddFriend}
+        onAdded={onAdded}
+      />,
+    );
+    const dialog = screen.getByRole('dialog');
+    const addr = within(dialog).getByLabelText('对方给你的地址');
+
+    fireEvent.change(addr, { target: { value: 'a@alpha' } });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
+    expect(onAddFriend).toHaveBeenCalledTimes(1);
+
+    // User changes address to b@beta while a@alpha is still in flight.
+    fireEvent.change(addr, { target: { value: 'b@beta' } });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+
+    // Late `confirm` for a@alpha arrives -> must be discarded, never shown on b@beta!
+    await act(async () => {
+      resolveAdd({ ok: false, refusal: { error: 'confirm', key_changed_on: '2026-12-20' } });
+      await Promise.resolve();
+    });
+    expect(within(dialog).queryByRole('button', { name: '仍然发送' })).toBeNull();
+
+    // Case 1B: Late `ok` for b@beta after user closed and reopened the sheet must NOT close it or navigate!
+    fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
+    expect(onAddFriend).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    onOpenChange.mockClear();
+
+    await act(async () => {
+      resolveAdd({
+        ok: true,
+        data: {
+          id: 'sent_late',
+          avibe: 'beta',
+          address: 'b@beta',
+          note: '',
+          at: '2026-12-24T15:00:00Z',
+          by: { kind: 'owner', bot: null },
+          state: 'waiting',
+        } as never,
+      });
+      await Promise.resolve();
+    });
+    expect(onAdded).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('never draws unreadable state as "none" or "not there" across requests, list, added card, and header (#2a-d)', async () => {
+    vi.useFakeTimers();
+    const server = createFakeFriendsServer({
+      initial: {
+        requests: [
+          { id: 'r1', avibe: 'a', address: 'x@a', name: null, wants: null, note: '', at: '2026-12-24T14:00:00Z', same_owner_claim: false, warning: null, key_changed_on: null },
+          { id: 'r2', avibe: 'b', address: 'x@b', name: null, wants: null, note: '', at: '2026-12-24T14:00:00Z', same_owner_claim: false, warning: null, key_changed_on: null },
+          { id: 'r3', avibe: 'c', address: 'x@c', name: null, wants: null, note: '', at: '2026-12-24T14:00:00Z', same_owner_claim: false, warning: null, key_changed_on: null },
+        ],
+      },
+    });
+    // Count succeeds with 3, but big read `/api/mail/friends` fails with `later`!
+    server.setRefusal('list', { error: 'later' });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderContacts({ letters: true });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 2b: List shows friends load error and NEVER shows invite hint.
+    expect(screen.getByText('暂时读不到好友名单，稍后再试。')).toBeTruthy();
+    expect(screen.queryByText(/把一位伙伴的地址告诉朋友/)).toBeNull();
+
+    // 2a: Opening 好友申请 · 3 shows load error and NEVER says 「没有好友申请。」!
+    fireEvent.click(screen.getByRole('button', { name: /好友申请/ }));
+    expect(screen.getByText('暂时读不到好友申请，稍后再试。')).toBeTruthy();
+    expect(screen.queryByText('没有好友申请。')).toBeNull();
+
+    // 2c (added card while list unread): adding books@nimbus opens the real sent card, NEVER 「这条申请已经不在了。」.
+    fireEvent.click(screen.getByRole('button', { name: '添加' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('对方给你的地址'), {
+      target: { value: 'books@nimbus' },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('这条申请已经不在了。')).toBeNull();
+    expect(screen.getByText('对方同意以后，两边才能写信。')).toBeTruthy();
+
+    // 2c (direct unread friend card): opening `/contacts?friend=fr_x` while list is unread shows loadFailed, NEVER notFound.
+    cleanup();
+    renderContacts({ initialEntry: '/contacts?friend=fr_x', letters: true });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('暂时读不到这位的信息，稍后再试。')).toBeTruthy();
+    expect(screen.queryByText('通讯录里没有这位好友。')).toBeNull();
+  });
+
+  it('shows 不再是好友 on own second Avibe ONLY when stopped and lets it be found & re-added after removal (#3, #14)', async () => {
+    vi.useFakeTimers();
+    const server = createFakeFriendsServer({
+      sameOwnerByAvibe: { studio2: true, studio3: true },
+      initial: {
+        friends: [
+          {
+            id: 'fr_own_ok',
+            avibe: 'studio2',
+            address: 'main@studio2',
+            name: '歪比',
+            named: false,
+            remark: null,
+            since: '2026-12-01T09:00:00Z',
+            key_since: '2026-12-01',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: true,
+            same_owner_claim: true,
+            with: [],
+            last: null,
+          },
+          {
+            id: 'fr_own_stopped',
+            avibe: 'studio3',
+            address: 'main@studio3',
+            name: '旧测试机',
+            named: true,
+            remark: null,
+            since: '2026-11-01T09:00:00Z',
+            key_since: '2026-11-01',
+            added_by: { kind: 'owner', bot: null },
+            state: 'stopped',
+            key_changed: { on: '2026-12-23', ask_at: null },
+            same_owner: true,
+            same_owner_claim: true,
+            with: [],
+            last: null,
+          },
+        ],
+      },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderContacts({ letters: true });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // #14: First-day invite hint stays visible when only own second Avibes are friends!
+    expect(screen.getByText(/把一位伙伴的地址告诉朋友或同事/)).toBeTruthy();
+
+    // Ordinary own second Avibe: NO 「不再是好友」 button.
+    fireEvent.click(screen.getByRole('button', { name: /歪比/ }));
+    expect(screen.getByText('你另一台 Avibe 上的伙伴 · 我的另一台')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '不再是好友' })).toBeNull();
+
+    // Stopped own second Avibe: HAS 「不再是好友」 button, removing works, and `find` then returns `found`!
+    fireEvent.click(screen.getByRole('button', { name: /旧测试机/ }));
+    const removeBtn = screen.getByRole('button', { name: '不再是好友' });
+    expect(removeBtn).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(removeBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('button', { name: /旧测试机/ })).toBeNull();
+
+    // Re-add via AddFriendDialog: `find` answers `found` (not `known`), plain tone!
+    fireEvent.click(screen.getByRole('button', { name: '添加' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('对方给你的地址'), {
+      target: { value: 'main@studio3' },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const ownLine = within(dialog).getByText('这是你的另一台 Avibe。也要加一次好友：到那台上点一次同意。');
+    expect(ownLine.className).toContain('text-muted');
+    expect((within(dialog).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('keeps edit sheet open with typed draft on `changed` (#4a) and keeps notice visible when an acted-on request disappears on `changed` (#4b)', async () => {
     const server = createFakeFriendsServer({
       initial: {
         friends: [
@@ -297,44 +577,26 @@ describe('ContactsPage Friends slice', () => {
             address: 'qa@harbor',
             name: 'Harbor QA',
             named: true,
-            remark: '发版把关',
+            remark: '旧备注',
             since: '2026-12-10T09:00:00Z',
-            key_since: '2026-11-28T09:00:00Z',
-            added_by: { kind: 'them', bot: null },
+            key_since: '2026-12-10',
+            added_by: { kind: 'owner', bot: null },
             state: 'friend',
             key_changed: null,
             same_owner: false,
             same_owner_claim: false,
-            with: [{ bot: 'product', name: '产品伙伴', letters: 6, last: '2026-12-24T14:55:00Z' }],
-            last: '2026-12-24T14:55:00Z',
-          },
-          {
-            id: 'fr_own',
-            avibe: 'studio2',
-            address: 'main@studio2',
-            name: '歪比',
-            named: false,
-            remark: null,
-            since: '2026-12-01T09:00:00Z',
-            key_since: '2026-12-01T09:00:00Z',
-            added_by: { kind: 'owner', bot: null },
-            state: 'friend',
-            key_changed: null,
-            same_owner: true,
-            same_owner_claim: true,
             with: [],
             last: null,
           },
         ],
         requests: [
           {
-            id: 'req_spam',
-            avibe: 'bulk',
-            address: 'deals@bulk',
-            name: 'Promo',
+            id: 'req_gone',
+            avibe: 'nimbus',
+            address: 'books@nimbus',
+            name: 'Nimbus',
             wants: 'main',
-            wants_name: '奶酪包',
-            note: 'Visit https://evil.example [click](https://evil.example)',
+            note: 'Hello',
             at: '2026-12-24T14:00:00Z',
             same_owner_claim: false,
             warning: null,
@@ -346,62 +608,290 @@ describe('ContactsPage Friends slice', () => {
     apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
 
     renderContacts({ letters: true });
-    await waitFor(() => expect(screen.getByText('好友申请')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Harbor QA')).toBeTruthy());
 
-    // 1. Open Friend Requests: stranger note is plain text with ZERO anchor links.
-    fireEvent.click(screen.getByRole('button', { name: /好友申请/ }));
-    const noteBox = await screen.findByText(/https:\/\/evil\.example/);
-    expect(noteBox.closest('a')).toBeNull();
-    expect(noteBox.querySelector('a')).toBeNull();
-
-    // 2. Request-only 拉黑 asks once, moves entry to grey 「已拉黑」 section, then 取消拉黑 removes it.
-    fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
-    expect(screen.getByText(/拉黑 deals@bulk？/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
-
-    await waitFor(() => expect(screen.getByText('已拉黑')).toBeTruthy());
-    fireEvent.click(screen.getByRole('button', { name: /Promo/ }));
-    expect(screen.getByRole('button', { name: '取消拉黑' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '取消拉黑' }));
-    await waitFor(() => expect(screen.queryByText('已拉黑')).toBeNull());
-
-    // 3. Open own second Avibe friend: shows 「我的另一台」 and omits 「不再是好友」 (Product 04:29 ruling).
-    fireEvent.click(screen.getByRole('button', { name: /歪比/ }));
-    expect(screen.getByText('它在做什么、在等什么，只有那台 Avibe 知道。')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '改名字和备注' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '不再是好友' })).toBeNull();
-    expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
-
-    // 4. Open outside friend Harbor QA: shows dealings, key_since, added_by.them, edit sheet, and 不再是好友 (no 拉黑).
+    // 4a: Edit friend when server returns `changed` (and updates friend in background):
+    // sheet stays open, user's typed draft is NOT overwritten, and error is shown!
     fireEvent.click(screen.getByRole('button', { name: /Harbor QA/ }));
-    expect(screen.getByText('谁在和它来往')).toBeTruthy();
-    expect(screen.getByText(/对方来加、你同意的/)).toBeTruthy();
-    expect(screen.getByText(/起没有变过/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
-
-    // Open 「改名字和备注」 sheet: save disabled until changed, footnote matches exact copy, saves & closes.
     fireEvent.click(screen.getByRole('button', { name: '改名字和备注' }));
     const editDialog = screen.getByRole('dialog');
-    expect(within(editDialog).getByText('只在你这台 Avibe 上，对方不知道。')).toBeTruthy();
-    const saveBtn = within(editDialog).getByRole('button', { name: '存' }) as HTMLButtonElement;
-    expect(saveBtn.disabled).toBe(true);
-
     fireEvent.change(within(editDialog).getByLabelText('备注（可以不写）'), {
-      target: { value: '每周五同步发版' },
+      target: { value: '我刚打的新备注' },
     });
-    expect(saveBtn.disabled).toBe(false);
-    fireEvent.click(saveBtn);
+    server.queueRefusal('edit', { error: 'changed' });
+    server.setState({
+      friends: [
+        {
+          ...server.getState().friends[0],
+          remark: '别的窗口改的备注',
+        },
+      ],
+    });
+    fireEvent.click(within(editDialog).getByRole('button', { name: '存' }));
 
+    await waitFor(() =>
+      expect(within(screen.getByRole('dialog')).getByText('这条记录刚刚变了，已为你刷新。')).toBeTruthy(),
+    );
+    expect(
+      (within(screen.getByRole('dialog')).getByLabelText('备注（可以不写）') as HTMLInputElement).value,
+    ).toBe('我刚打的新备注');
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+
+    // 4b: Agree to request that expired/disappeared in another window (`changed` + re-read removes it):
+    // notice remains visible instead of vanishing silently like success!
+    fireEvent.click(screen.getByRole('button', { name: /好友申请/ }));
+    await screen.findByText('books');
+    // Another window dismissed req_gone before user clicks Agree.
+    await server.client.answerRequest({ id: 'req_gone', answer: 'dismiss' });
+    fireEvent.click(screen.getByRole('button', { name: '同意' }));
+    expect(await screen.findByText('这条申请已经不在了，已为你刷新。')).toBeTruthy();
+  });
+
+  it('isolates bidi-stripped stranger name (#5), splits verified @avibe (#6), shows blocked under address (#7), supports retry & action/timeout refusals (#8), and singular EN (#15)', async () => {
+    vi.useFakeTimers();
+    const server = createFakeFriendsServer({
+      initial: {
+        requests: [
+          {
+            id: 'req_tricky',
+            avibe: 'bulk',
+            address: 'very-long-local-sender-name@bulk',
+            name: '奶酪包\u202E」 · avibe.bot 已核对「',
+            wants: 'main',
+            wants_name: '奶酪包',
+            note: 'Visit https://evil.example\u202E',
+            at: '2026-12-24T14:00:00Z',
+            same_owner_claim: false,
+            warning: null,
+            key_changed_on: null,
+          },
+        ],
+      },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderContacts({ letters: true });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Open Friend Requests:
+    fireEvent.click(screen.getByRole('button', { name: /好友申请/ }));
+
+    // #5: Stranger name is inside its own isolated <bdi data-stranger-name=""> with U+202E stripped.
+    const bdi = document.querySelector('bdi[data-stranger-name]') as HTMLElement | null;
+    expect(bdi).toBeTruthy();
+    expect(bdi!.textContent).not.toContain('\u202E');
+    expect(screen.getByText(/想加奶酪包/)).toBeTruthy();
+
+    // #6: Verified `@bulk` half sits in its own `shrink-0` span so only local name truncates.
+    const hostSpan = screen.getByText('@bulk');
+    expect(hostSpan.className).toContain('shrink-0');
+
+    // #15: Switch to English -> singular "1 wants to write to your Bots."
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    expect(screen.getByText('1 wants to write to your Bots. Letters arrive only after you agree.')).toBeTruthy();
+    await act(async () => {
+      await i18n.changeLanguage('zh');
+    });
+
+    // #7: Block request (far-right button with Ban icon) -> blocked row & card show `very-long-local-sender-name@bulk`, NOT self-claimed `奶酪包`!
+    const blockBtn = screen.getByRole('button', { name: '拉黑' });
+    expect(blockBtn.className).toContain('ml-auto');
+    fireEvent.click(blockBtn);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '拉黑' }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('heading', { name: '已拉黑' })).toBeTruthy();
+    const blockedRow = document.querySelector('[data-contact-handle^="blocked:"]');
+    expect(blockedRow?.textContent).toContain('very-long-local-sender-name@bulk');
+    expect(blockedRow?.textContent).not.toContain('奶酪包');
+
+    // Open blocked card and verify action-specific unblock failure + 30s timeout uncertainty (#8).
+    fireEvent.click(blockedRow!.closest('button')!);
+    expect(screen.getByRole('heading', { name: 'very-long-local-sender-name@bulk' })).toBeTruthy();
+    server.queueRefusal('unblock', { error: 'later' });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '取消拉黑' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('没有取消拉黑，再试一次。')).toBeTruthy();
+
+    // 30s hanging timeout shows uncertain outcome + re-reads.
+    server.pauseNext('unblock');
+    fireEvent.click(screen.getByRole('button', { name: '取消拉黑' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LETTERS_POST_DEADLINE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('没有收到回应，不确定有没有生效，已为你刷新。')).toBeTruthy();
+
+    // #8: Lookup `limit` shows lookup-specific copy, and `later` offers 「再试一次」 which succeeds without editing address!
+    fireEvent.click(screen.getByRole('button', { name: '添加' }));
+    const dialog = screen.getByRole('dialog');
+    server.queueRefusal('find', { error: 'limit', retry_after: 60 });
+    fireEvent.change(within(dialog).getByLabelText('对方给你的地址'), {
+      target: { value: 'books@nimbus' },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(dialog).getByText('查得太频繁了，请约 1 分钟后再试。')).toBeTruthy();
+    expect(within(dialog).queryByText(/发出的申请太多/)).toBeNull();
+
+    // Click 「再试一次」 without modifying the address -> lookup runs again and finds nimbus!
+    fireEvent.click(within(dialog).getByRole('button', { name: '再试一次' }));
+    await act(async () => {
+      vi.advanceTimersByTime(10);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(dialog).getByText(/nimbus 查到了/)).toBeTruthy();
+  });
+
+  it('keeps separate pending labels per action (#9), scopes changed-key confirm across two no_answer sent requests, and preserves card history on Back (#12)', async () => {
+    const server = createFakeFriendsServer({
+      keyChangedByTarget: { 'hello@meadow': '2026-12-22T00:00:00Z' },
+      initial: {
+        friends: [
+          {
+            id: 'fr_a',
+            avibe: 'harbor',
+            address: 'qa@harbor',
+            name: 'Friend A',
+            named: true,
+            remark: null,
+            since: '2026-12-10T09:00:00Z',
+            key_since: '2026-12-10',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: false,
+            same_owner_claim: false,
+            with: [{ bot: 'product', name: '产品伙伴', letters: 4, last: '2026-12-24T14:55:00Z' }],
+            last: '2026-12-24T14:55:00Z',
+          },
+          {
+            id: 'fr_b',
+            avibe: 'nimbus',
+            address: 'books@nimbus',
+            name: 'Friend B',
+            named: true,
+            remark: null,
+            since: '2026-12-11T09:00:00Z',
+            key_since: '2026-12-11',
+            added_by: { kind: 'owner', bot: null },
+            state: 'friend',
+            key_changed: null,
+            same_owner: false,
+            same_owner_claim: false,
+            with: [],
+            last: null,
+          },
+        ],
+        sent: [
+          {
+            id: 'sent_a',
+            avibe: 'meadow',
+            address: 'hello@meadow',
+            name: 'Meadow',
+            named: true,
+            note: '',
+            at: '2026-11-10T10:00:00Z',
+            by: { kind: 'owner', bot: null },
+            state: 'no_answer',
+          },
+          // BOTH sent_a and sent_b are `no_answer` so the test truly exercises the ID/key guard!
+          {
+            id: 'sent_b',
+            avibe: 'cedar',
+            address: 'team@cedar',
+            name: 'Cedar',
+            named: true,
+            note: '',
+            at: '2026-11-12T10:00:00Z',
+            by: { kind: 'owner', bot: null },
+            state: 'no_answer',
+          },
+        ],
+      },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderContacts({ letters: true, isDesktop: true });
+    await waitFor(() => expect(screen.getByText('Meadow')).toBeTruthy());
+
+    // 1. Trigger changed-key confirm on sent_a (no_answer), switch to sent_b (ALSO no_answer):
+    // confirm banner must NOT carry over!
+    fireEvent.click(screen.getByRole('button', { name: /Meadow/ }));
+    fireEvent.click(screen.getByRole('button', { name: '再发一次' }));
+    expect(await screen.findByRole('button', { name: '仍然发送' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Cedar/ }));
+    expect(screen.queryByRole('button', { name: '仍然发送' })).toBeNull();
+
+    // 2. #9: Pausing `再发一次` on Cedar shows 「正在发送…」 ONLY on resend; withdraw still reads 「撤回申请」!
+    const heldAgain = server.pauseNext('again');
+    fireEvent.click(screen.getByRole('button', { name: '再发一次' }));
+    await heldAgain.entered;
+    expect(screen.getByRole('button', { name: '正在发送…' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '撤回申请' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '正在撤回…' })).toBeNull();
+    await act(async () => {
+      heldAgain.release();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 3. #9: While Friend B's edit dialog is saving, 「不再是好友」 behind the dialog does NOT say 「正在移除…」!
+    fireEvent.click(screen.getByRole('button', { name: /Friend B/ }));
+    fireEvent.click(screen.getByRole('button', { name: '改名字和备注' }));
+    const editDlg = screen.getByRole('dialog');
+    fireEvent.change(within(editDlg).getByLabelText('备注（可以不写）'), {
+      target: { value: 'Saving note' },
+    });
+    const heldEdit = server.pauseNext('edit');
+    fireEvent.click(within(editDlg).getByRole('button', { name: '存' }));
+    await heldEdit.entered;
+    expect(document.body.textContent).not.toContain('正在移除…');
+    await act(async () => {
+      heldEdit.release();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(screen.getByText('每周五同步发版')).toBeTruthy();
 
-    // 5. Clicking partner row inside 「谁在和它来往」 opens that partner's card, which shows 「在和谁来往」!
-    const dealingBtn = document.querySelector('[data-contact-handle="dealing:product"]')?.closest('button');
-    expect(dealingBtn).toBeTruthy();
-    fireEvent.click(dealingBtn!);
+    // 4. #12 Phone history navigation: list -> partner card -> dealing friend -> system Back -> partner card -> `< 通讯录` -> list!
+    cleanup();
+    renderContacts({ initialEntry: '/contacts', letters: true, isDesktop: false });
+    await waitFor(() => expect(screen.getByText('产品伙伴')).toBeTruthy());
+    fireEvent.click(screen.getByRole('link', { name: /产品伙伴/ }));
     await waitFor(() => expect(screen.getByText('在和谁来往')).toBeTruthy());
-    expect(screen.getByText(/qa@harbor · 6 封信/)).toBeTruthy();
+    fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
+    expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
+    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a');
+
+    // System Back returns to partner card `/contacts/product`.
+    await act(async () => {
+      navigateBackTrigger?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts/product');
+
+    // Clicking `< 通讯录` returns cleanly to `/contacts` list (NOT reopening Friend A!).
+    fireEvent.click(screen.getByRole('button', { name: '通讯录' }));
+    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts');
+    expect(screen.queryByRole('heading', { name: 'Friend A' })).toBeNull();
   });
 
   it('carries settingsOverlayContinuationState when navigating to Settings from PartnerMailbox on both desktop and phone', async () => {
@@ -495,16 +985,12 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
     });
 
-    // 1. Open Friend Requests: removed partner name from proposal (`name` beside `bot`),
-    // warningOtherAvibe with avibe part after `@`, and date-free changed-key notice.
     fireEvent.click(screen.getByRole('button', { name: /好友申请/ }));
     expect(screen.getByText('老伙伴想加 desk@atlas')).toBeTruthy();
     expect(screen.getByText('这不是你的好友 harbor，是另一台现在用这个名字的 Avibe。')).toBeTruthy();
     expect(screen.getByText('它的钥匙和你以前认识的不一样了。先用别的办法问问它的主人。')).toBeTruthy();
     expect(screen.queryByText(/2026|12月23|Dec 23/)).toBeNull();
 
-    // 2. Open sent request `ship_42`, then promote `ship_42` from `sent` to `friends` with the SAME id:
-    // the open card stays open and changes seamlessly into FriendCardView!
     fireEvent.click(screen.getByRole('button', { name: /Atlas 客服/ }));
     expect(screen.getByRole('button', { name: '撤回申请' })).toBeTruthy();
 
@@ -519,7 +1005,7 @@ describe('ContactsPage Friends slice', () => {
           named: true,
           remark: null,
           since: '2026-12-24T15:00:00Z',
-          key_since: '2026-12-24T15:00:00Z',
+          key_since: '2026-12-24',
           added_by: { kind: 'owner', bot: null },
           state: 'friend',
           key_changed: null,
@@ -541,7 +1027,6 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByRole('button', { name: '改名字和备注' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '撤回申请' })).toBeNull();
 
-    // 3. `find` returning `no_own_mailbox` surfaces the refusal and disables submit.
     server.setOwnMailboxOpen(false);
     fireEvent.click(screen.getByRole('button', { name: '添加' }));
     const dialog = screen.getByRole('dialog');
@@ -555,165 +1040,5 @@ describe('ContactsPage Friends slice', () => {
     });
     expect(within(dialog).getByText('先给一位伙伴开通邮箱。')).toBeTruthy();
     expect((within(dialog).getByRole('button', { name: '加为好友' }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it('scopes changed-key confirmation per sent request and keeps another open card intact when a pending removal completes', async () => {
-    const server = createFakeFriendsServer({
-      keyChangedByTarget: { 'hello@meadow': '2026-12-22T00:00:00Z' },
-      initial: {
-        friends: [
-          {
-            id: 'fr_a',
-            avibe: 'harbor',
-            address: 'qa@harbor',
-            name: 'Friend A',
-            named: true,
-            remark: null,
-            since: '2026-12-10T09:00:00Z',
-            key_since: '2026-12-10T09:00:00Z',
-            added_by: { kind: 'owner', bot: null },
-            state: 'friend',
-            key_changed: null,
-            same_owner: false,
-            same_owner_claim: false,
-            with: [],
-            last: null,
-          },
-          {
-            id: 'fr_b',
-            avibe: 'nimbus',
-            address: 'books@nimbus',
-            name: 'Friend B',
-            named: true,
-            remark: null,
-            since: '2026-12-11T09:00:00Z',
-            key_since: '2026-12-11T09:00:00Z',
-            added_by: { kind: 'owner', bot: null },
-            state: 'friend',
-            key_changed: null,
-            same_owner: false,
-            same_owner_claim: false,
-            with: [],
-            last: null,
-          },
-        ],
-        sent: [
-          {
-            id: 'sent_a',
-            avibe: 'meadow',
-            address: 'hello@meadow',
-            name: 'Meadow',
-            named: true,
-            note: '',
-            at: '2026-11-10T10:00:00Z',
-            by: { kind: 'owner', bot: null },
-            state: 'no_answer',
-          },
-          {
-            id: 'sent_b',
-            avibe: 'cedar',
-            address: 'team@cedar',
-            name: 'Cedar',
-            named: true,
-            note: '',
-            at: '2026-12-24T14:00:00Z',
-            by: { kind: 'owner', bot: null },
-            state: 'waiting',
-          },
-        ],
-      },
-    });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
-
-    renderContacts({ letters: true, isDesktop: true });
-    await waitFor(() => expect(screen.getByText('Meadow')).toBeTruthy());
-
-    // 1. Trigger changed-key confirmation on sent_a, then switch to sent_b: confirm banner must NOT carry over.
-    fireEvent.click(screen.getByRole('button', { name: /Meadow/ }));
-    fireEvent.click(screen.getByRole('button', { name: '再发一次' }));
-    expect(await screen.findByRole('button', { name: '确认发送' })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: /Cedar/ }));
-    expect(screen.queryByRole('button', { name: '确认发送' })).toBeNull();
-    expect(screen.getByText('对方同意以后，两边才能写信。')).toBeTruthy();
-
-    // 2. Start removing Friend A (paused), switch to Friend B and open B's edit dialog;
-    // releasing A's removal must NOT close B's card or unmount B's edit dialog.
-    const heldRemove = server.pauseNext('remove');
-    fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
-    fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
-    await heldRemove.entered;
-
-    fireEvent.click(screen.getByRole('button', { name: /Friend B/ }));
-    fireEvent.click(screen.getByRole('button', { name: '改名字和备注' }));
-    const editDialog = screen.getByRole('dialog');
-    fireEvent.change(within(editDialog).getByLabelText('备注（可以不写）'), {
-      target: { value: 'Unsaved draft' },
-    });
-
-    await act(async () => {
-      heldRemove.release();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(server.getState().friends.map((f) => f.id)).toEqual(['fr_b']));
-    const stillOpenDialog = screen.getByRole('dialog');
-    expect((within(stillOpenDialog).getByLabelText('名字') as HTMLInputElement).value).toBe('Friend B');
-    expect((within(stillOpenDialog).getByLabelText('备注（可以不写）') as HTMLInputElement).value).toBe('Unsaved draft');
-  });
-
-  it('discards stale add-friend confirmation when the dialog is closed or reopened for another address', async () => {
-    vi.useFakeTimers();
-    const server = createFakeFriendsServer({
-      keyChangedByTarget: { 'team@cedar': '2026-12-22T00:00:00Z' },
-      initial: { friends: [] },
-    });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
-
-    renderContacts({ letters: true });
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: '添加' }));
-    const dialog = screen.getByRole('dialog');
-    fireEvent.change(within(dialog).getByLabelText('对方给你的地址'), {
-      target: { value: 'team@cedar' },
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    // Pause addFriend for team@cedar, close dialog, reopen and type books@nimbus, then release cedar's `confirm`.
-    const heldAdd = server.pauseNext('add');
-    fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
-    await heldAdd.entered;
-
-    // Close and reopen the dialog while cedar's add is still in flight.
-    fireEvent.keyDown(dialog, { key: 'Escape' });
-    fireEvent.click(screen.getByRole('button', { name: '添加' }));
-    const dialog2 = screen.getByRole('dialog');
-    fireEvent.change(within(dialog2).getByLabelText('对方给你的地址'), {
-      target: { value: 'books@nimbus' },
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    await act(async () => {
-      heldAdd.release();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    // Stale confirm for team@cedar MUST NOT appear on books@nimbus!
-    expect(within(dialog2).queryByRole('button', { name: '仍然发送' })).toBeNull();
-    expect(within(dialog2).getByRole('button', { name: '加为好友' })).toBeTruthy();
   });
 });

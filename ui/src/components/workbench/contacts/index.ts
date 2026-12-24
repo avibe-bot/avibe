@@ -30,6 +30,7 @@ export {
   resolveActorPartnerName,
   resolveContactsHeaderStateWithFriends,
   resolvePartnerDisplayName,
+  sanitizeDisplayText,
   sanitizeFriendNameInput,
   sanitizeFriendNoteInput,
   sanitizeFriendRemarkInput,
@@ -37,5 +38,6 @@ export {
   sortFriendsForList,
   type BlockedListRowModel,
   type FriendListRowModel,
+  type FriendsRefusalContext,
   type PartnerDealingRowModel,
 } from './friendsModel';

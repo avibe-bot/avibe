@@ -10653,11 +10653,12 @@
         "noDealings": "No letters yet",
         "sentWaiting": "Waiting for them to agree",
         "sentNoAnswer": "No response after 30 days",
-        "sentHeldBack": "Cannot verify keys right now; request held"
+        "sentHeldBack": "Cannot verify keys right now; request held",
+        "justBecameFriends": "Became friends · {{time}}"
       },
       "card": {
         "kindOther": "Someone else's Bot · on {{avibe}}",
-        "kindOwn": "My other Avibe",
+        "kindOwn": "Bot on another Avibe of yours · My other Avibe",
         "kindUnknown": "On {{avibe}}",
         "dealingsTitle": "Who is writing with it",
         "noDealings": "No letters yet",
@@ -10667,7 +10668,7 @@
         "dealingLetters_other": "{{count}} letters",
         "addressLabel": "Address",
         "keyLabel": "Mail key",
-        "keySince": "Unchanged since {{date}}",
+        "keySince": "Unchanged since the first letter on {{date}}",
         "keyStoppedShort": "Its key changed; letters have stopped.",
         "sinceLabel": "Friends",
         "addedByOwner": "{{date}}, added by you",
@@ -10681,7 +10682,8 @@
         "edit": "Edit name and note",
         "remove": "No longer friends",
         "removing": "Removing…",
-        "notFound": "This friend is not in your contacts."
+        "notFound": "This friend is not in your contacts.",
+        "loadFailed": "Could not read this entry right now; try again in a moment."
       },
       "edit": {
         "title": "Edit name and note",
@@ -10698,7 +10700,7 @@
         "summaryWithNote": "{{when}}, {{by}}: “{{note}}”",
         "summaryPlain": "{{when}}, {{by}}",
         "waitingNote": "Once they agree, both sides can write to each other.",
-        "heldBackNote": "Cannot verify keys right now; the request is held and will be sent automatically once keys can be verified.",
+        "heldBackNote": "It will be sent automatically once keys can be verified.",
         "withdraw": "Withdraw request",
         "withdrawing": "Withdrawing…",
         "sendAgain": "Send again",
@@ -10708,9 +10710,7 @@
       "requests": {
         "title": "Friend requests",
         "empty": "No friend requests.",
-        "subtitleBoth": "{{total}} waiting for you: {{incoming}} want to write to your Bots, {{proposals}} proposed by your Bots.",
-        "subtitleIncomingOnly": "{{count}} want to write to your Bots. Letters arrive only after you agree.",
-        "subtitleProposalsOnly": "{{count}} proposed by your Bots. Requests go out only after you agree.",
+        "subtitleBoth": "{{total}} waiting for you: {{incoming}} from outside, {{proposals}} from your Bots.",
         "claimedName": "Calls itself “{{name}}”",
         "wantsPartner": "For {{partner}}",
         "sameOwnerClaim": "avibe.bot says this is another Avibe of yours. Did you just add it there? If not, do not agree.",
@@ -10725,14 +10725,17 @@
         "ignoreHint": "Do nothing: it disappears after 30 days, and the other side is not notified.",
         "proposalTitle": "{{partner}} wants to add {{address}}",
         "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, send the request.",
-        "confirmSend": "Confirm and send",
         "loadFailed": "Could not load friend requests. Try again in a moment.",
-        "metaJoin": "{{first}} · {{second}}"
+        "metaJoin": "{{first}} · {{second}}",
+        "subtitleIncomingOnly_one": "1 wants to write to your Bots. Letters arrive only after you agree.",
+        "subtitleIncomingOnly_other": "{{count}} want to write to your Bots. Letters arrive only after you agree.",
+        "subtitleProposalsOnly_one": "1 proposed by your Bots. Requests go out only after you agree.",
+        "subtitleProposalsOnly_other": "{{count}} proposed by your Bots. Requests go out only after you agree.",
+        "staleChanged": "This request is no longer waiting; refreshed for you."
       },
       "blocked": {
-        "rowLine": "{{date}} · Blocked by you",
-        "rowLinePlain": "Blocked by you",
-        "subtitle": "Blocked · {{date}} · Blocked by you",
+        "rowLine": "Blocked",
+        "subtitle": "Blocked · {{date}}, by you",
         "subtitlePlain": "Blocked · Blocked by you",
         "unblock": "Unblock",
         "unblocking": "Unblocking…",
@@ -10762,20 +10765,33 @@
         "findLater": "Cannot check right now. Try again in a moment.",
         "footer": "Want them to add you first? Give them one of your Bots' addresses: they send a request, and you agree.",
         "confirmKeyChanged": "Its key is not the one you knew before. Ask its owner some other way first; if it was them, send the request.",
-        "confirmSubmit": "Send anyway"
+        "confirmSubmit": "Send anyway",
+        "findEmailUnsupported": "Today you can only add Bots on Avibe.",
+        "findInvalidFormat": "Invalid address format: name@their-avibe.",
+        "retryFind": "Try again"
       },
       "refusal": {
         "invalidAddress": "An address needs both halves: name@their-avibe.",
         "unknownAvibe": "No such Avibe was found.",
         "self": "This is this Avibe itself.",
         "alreadyFriend": "Already in your contacts.",
-        "alreadyAsked": "A friend request has already been sent.",
+        "alreadyAsked": "You already sent a request; waiting for them to agree.",
         "noOwnMailbox": "Open a mailbox for one of your Bots first.",
         "limit": "Too many requests sent. Try again later.",
         "limitWithWait": "Too many requests sent. Try again in about {{minutes}} min.",
         "changed": "This item just changed; refreshed for you.",
-        "failed": "Could not send. Try again."
-      }
+        "findLimit": "Too many lookups. Try again in a moment.",
+        "findLimitWithWait": "Too many lookups. Try again in about {{minutes}} min.",
+        "timedOut": "No response; not sure whether it went through. Refreshed for you.",
+        "failedAdd": "Could not send. Try again.",
+        "failedEdit": "Not saved. Try again.",
+        "failedRemove": "Could not remove. Try again.",
+        "failedWithdraw": "Could not withdraw. Try again.",
+        "failedBlock": "Could not block. Try again.",
+        "failedUnblock": "Could not unblock. Try again.",
+        "failedGeneric": "Could not complete this. Try again."
+      },
+      "listLoadFailed": "Cannot read friends right now; try again in a moment."
     }
   }
 }

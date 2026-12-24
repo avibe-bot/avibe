@@ -1,6 +1,7 @@
 // 「改名字和备注」 sheet (`kit/abilities.tsx` TagsSheet without labels, exact copy from UI lead):
 // edits `name` (<=64 chars, empty restores its own name) and `remark` (<=200 chars) on this Avibe only.
-import { type FormEvent, type KeyboardEvent, useId, useRef, useState } from 'react';
+// On any refusal (including `changed`), the sheet stays open with the user's draft intact.
+import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
@@ -15,7 +16,12 @@ import {
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import { isComposingKey } from '@/lib/imeComposition';
 
-import { sanitizeFriendNameInput, sanitizeFriendRemarkInput } from './friendsModel';
+import {
+  formatFriendsRefusal,
+  sanitizeDisplayText,
+  sanitizeFriendNameInput,
+  sanitizeFriendRemarkInput,
+} from './friendsModel';
 
 export interface EditFriendDialogProps {
   open: boolean;
@@ -27,8 +33,6 @@ export interface EditFriendDialogProps {
     name?: string;
     remark?: string;
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
-  /** Called when `changed` is returned so the container can close the sheet if the friend is gone. */
-  onChanged?: () => void;
 }
 
 const preventComposingEnter = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -41,7 +45,6 @@ export function EditFriendDialog({
   friend,
   saving = false,
   onSave,
-  onChanged,
 }: EditFriendDialogProps) {
   const { t } = useTranslation();
   const nameId = useId();
@@ -50,20 +53,34 @@ export function EditFriendDialog({
   // Initial value is the name he gave it (empty when unnamed so its own name stands as placeholder).
   const initialName = friend.named ? (friend.name ?? '') : '';
   const initialRemark = friend.remark ?? '';
-  const namePlaceholder = !friend.named && friend.name ? friend.name : friend.address;
+  const namePlaceholder =
+    !friend.named && friend.name ? sanitizeDisplayText(friend.name) : friend.address;
 
   const [draftName, setDraftName] = useState(initialName);
   const [draftRemark, setDraftRemark] = useState(initialRemark);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [draftForId, setDraftForId] = useState(`${friend.id}:${initialName}:${initialRemark}`);
+  const [seededSessionKey, setSeededSessionKey] = useState<string | null>(null);
   const saveSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const currentSeed = `${friend.id}:${initialName}:${initialRemark}`;
-  if (draftForId !== currentSeed) {
-    setDraftForId(currentSeed);
-    setDraftName(initialName);
-    setDraftRemark(initialRemark);
-    setSaveError(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      saveSeqRef.current += 1;
+    };
+  }, []);
+
+  // Seed draft only when opening the sheet (or switching to another friend id) so a background
+  // refresh triggered by `changed` never overwrites what the user typed.
+  const openKey = open ? friend.id : null;
+  if (openKey !== seededSessionKey) {
+    setSeededSessionKey(openKey);
+    if (open) {
+      setDraftName(initialName);
+      setDraftRemark(initialRemark);
+      setSaveError(null);
+    }
   }
 
   const trimmedName = draftName.trim();
@@ -73,8 +90,6 @@ export function EditFriendDialog({
   const handleOpenChange = (next: boolean) => {
     if (!next) {
       saveSeqRef.current += 1;
-      setDraftName(initialName);
-      setDraftRemark(initialRemark);
       setSaveError(null);
     }
     onOpenChange(next);
@@ -90,16 +105,18 @@ export function EditFriendDialog({
       name: trimmedName,
       remark: trimmedRemark,
     });
-    if (seq !== saveSeqRef.current) return;
+    if (!mountedRef.current || seq !== saveSeqRef.current) return;
     if (res.ok) {
       onOpenChange(false);
       return;
     }
-    if (res.refusal.error === 'changed') {
-      onChanged?.();
-      return;
-    }
-    setSaveError(t('contacts.mailFriends.edit.saveFailed'));
+    // Keep the sheet open with what he typed on every refusal, including `changed`.
+    setSaveError(
+      formatFriendsRefusal(res.refusal, t, {
+        context: 'edit',
+        timedOut: res.timedOut,
+      }),
+    );
   };
 
   return (
@@ -117,6 +134,7 @@ export function EditFriendDialog({
             <Input
               id={nameId}
               value={draftName}
+              disabled={saving}
               maxLength={FRIEND_NAME_MAX_LENGTH}
               placeholder={namePlaceholder}
               onChange={(event) => {
@@ -134,6 +152,7 @@ export function EditFriendDialog({
             <Input
               id={remarkId}
               value={draftRemark}
+              disabled={saving}
               maxLength={FRIEND_REMARK_MAX_LENGTH}
               onChange={(event) => {
                 setDraftRemark(sanitizeFriendRemarkInput(event.target.value));

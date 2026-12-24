@@ -1,6 +1,7 @@
-// 「加为好友」 (Add friend) dialog (`spec-contacts.md`: add, add-not-found, add-off, add-already, add-own).
-// Debounced 500 ms `find` lookup (one at a time, stale answers discarded), optional 64-char name,
-// 100-char plain-text note, 「打开它」 for known entries, and `confirm {key_changed_on}` round-trip.
+// 「加为好友」 (Add friend) dialog (`spec-contacts.md`: add, add-not-found, add-off, add-already, add-own, add-mail).
+// Debounced 500 ms `find` lookup (one at a time, stale answers discarded, retry button on `later`/`limit`),
+// optional 64-char name, 100-char plain-text note, 「打开它」 for known entries, and address-bound
+// `confirm` round-trip so a late answer can never confirm or close a different draft.
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -34,10 +35,17 @@ export const FIND_DEBOUNCE_MS = 500;
 
 type FindLookupState =
   | { status: 'idle' }
-  | { status: 'incomplete' }
+  | { status: 'incomplete'; query: string }
+  | { status: 'email'; query: string }
   | { status: 'checking'; query: string }
   | { status: 'result'; query: string; data: FriendFindResult }
   | { status: 'refused'; query: string; refusal: FriendsRefusal };
+
+type AddRefusalState = {
+  address: string;
+  refusal: FriendsRefusal;
+  timedOut?: boolean;
+};
 
 export interface AddFriendDialogProps {
   open: boolean;
@@ -66,6 +74,11 @@ function splitAddressHalves(trimmed: string): { local: string; avibe: string } |
   return { local: trimmed.slice(0, at), avibe: trimmed.slice(at + 1) };
 }
 
+/** An address whose host part contains a dot (e.g. `wang@harbor.dev`) is an email address, not an Avibe name. */
+function looksLikeEmailAddress(halves: { local: string; avibe: string }): boolean {
+  return halves.avibe.includes('.');
+}
+
 export function AddFriendDialog({
   open,
   onOpenChange,
@@ -76,20 +89,34 @@ export function AddFriendDialog({
   onOpenKnown,
   onNavigate,
 }: AddFriendDialogProps) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const addressId = useId();
   const nameId = useId();
   const noteId = useId();
   const [address, setAddress] = useState('');
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
-  const [refusalState, setRefusalState] = useState<{ address: string; refusal: FriendsRefusal } | null>(null);
+  const [refusalState, setRefusalState] = useState<AddRefusalState | null>(null);
   const [findState, setFindState] = useState<FindLookupState>({ status: 'idle' });
+  const [findRetryNonce, setFindRetryNonce] = useState(0);
 
+  const mountedRef = useRef(true);
   const findSeqRef = useRef(0);
   const findAbortRef = useRef<AbortController | null>(null);
   const submitSeqRef = useRef(0);
   const onFindRef = useRef(onFindFriend);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      submitSeqRef.current += 1;
+      findSeqRef.current += 1;
+      findAbortRef.current?.abort();
+      findAbortRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     onFindRef.current = onFindFriend;
   }, [onFindFriend]);
@@ -110,15 +137,22 @@ export function AddFriendDialog({
     const trimmed = address.trim();
     if (!trimmed) {
       cancelInFlight();
-      queueMicrotask(() => setFindState({ status: 'idle' }));
+      queueMicrotask(() => {
+        if (mountedRef.current) setFindState({ status: 'idle' });
+      });
       return;
     }
 
     const halves = splitAddressHalves(trimmed);
+    const delayMs = findRetryNonce > 0 ? 0 : FIND_DEBOUNCE_MS;
     const timer = window.setTimeout(() => {
       cancelInFlight();
       if (!halves) {
-        setFindState({ status: 'incomplete' });
+        setFindState({ status: 'incomplete', query: trimmed });
+        return;
+      }
+      if (looksLikeEmailAddress(halves)) {
+        setFindState({ status: 'email', query: trimmed });
         return;
       }
       const seq = findSeqRef.current;
@@ -130,7 +164,7 @@ export function AddFriendDialog({
       if (!findFn) return;
       void findFn(trimmed, controller.signal)
         .then((res) => {
-          if (seq !== findSeqRef.current || controller.signal.aborted) return;
+          if (!mountedRef.current || seq !== findSeqRef.current || controller.signal.aborted) return;
           if (res.ok) {
             setFindState({ status: 'result', query: trimmed, data: res.data });
           } else {
@@ -138,16 +172,16 @@ export function AddFriendDialog({
           }
         })
         .catch(() => {
-          if (seq !== findSeqRef.current || controller.signal.aborted) return;
+          if (!mountedRef.current || seq !== findSeqRef.current || controller.signal.aborted) return;
           setFindState({ status: 'refused', query: trimmed, refusal: { error: 'later' } });
         });
-    }, FIND_DEBOUNCE_MS);
+    }, delayMs);
 
     return () => {
       window.clearTimeout(timer);
       cancelInFlight();
     };
-  }, [address, open]);
+  }, [address, open, findRetryNonce]);
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {
@@ -160,12 +194,14 @@ export function AddFriendDialog({
       setNote('');
       setRefusalState(null);
       setFindState({ status: 'idle' });
+      setFindRetryNonce(0);
     }
     onOpenChange(next);
   };
 
   const trimmedAddress = address.trim();
-  const refusal = refusalState?.address === trimmedAddress ? refusalState.refusal : null;
+  const activeRefusal = refusalState?.address === trimmedAddress ? refusalState : null;
+  const refusal = activeRefusal?.refusal ?? null;
   const halves = splitAddressHalves(trimmedAddress);
   const currentFind =
     findState.status === 'result' && findState.query === trimmedAddress
@@ -180,10 +216,13 @@ export function AddFriendDialog({
   const submitRequest = async (confirmed = false) => {
     if (!trimmedAddress || submitting) return;
     if (onFindFriend && currentFind?.result !== 'found') return;
-    if (confirmed && (refusalState?.address !== trimmedAddress || refusalState.refusal.error !== 'confirm')) {
+    // A changed-key confirmation belongs strictly to the exact address it was given for.
+    const submittedAddress = confirmed ? activeRefusal?.address : trimmedAddress;
+    if (!submittedAddress) return;
+    if (confirmed && (activeRefusal?.refusal.error !== 'confirm' || submittedAddress !== trimmedAddress)) {
       return;
     }
-    const submittedAddress = trimmedAddress;
+
     const seq = ++submitSeqRef.current;
     setRefusalState(null);
     const cleanedName = sanitizeFriendNameInput(name).trim();
@@ -194,13 +233,17 @@ export function AddFriendDialog({
       ...(cleanedNote ? { note: cleanedNote } : {}),
       ...(confirmed ? { confirmed: true } : {}),
     });
-    if (seq !== submitSeqRef.current) return;
+    if (!mountedRef.current || seq !== submitSeqRef.current) return;
     if (res.ok) {
       handleOpenChange(false);
       onAdded?.(res.data);
       return;
     }
-    setRefusalState({ address: submittedAddress, refusal: res.refusal });
+    setRefusalState({
+      address: submittedAddress,
+      refusal: res.refusal,
+      timedOut: res.timedOut,
+    });
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -215,14 +258,17 @@ export function AddFriendDialog({
   };
 
   // Compute live lookup status line under the address field.
-  let findLine: { text: string; tone: 'ok' | 'plain' } | null = null;
+  let findLine: { text: string; tone: 'ok' | 'plain'; canRetry?: boolean } | null = null;
   if (isChecking) {
     findLine = { text: t('contacts.mailFriends.add.findChecking'), tone: 'plain' };
-  } else if (findState.status === 'incomplete' && trimmedAddress) {
+  } else if (findState.status === 'incomplete' && findState.query === trimmedAddress) {
     findLine = { text: t('contacts.mailFriends.add.findNeedBothHalves'), tone: 'plain' };
+  } else if (findState.status === 'email' && findState.query === trimmedAddress) {
+    findLine = { text: t('contacts.mailFriends.add.findEmailUnsupported'), tone: 'plain' };
   } else if (currentFind?.result === 'found') {
     if (currentFind.same_owner === true) {
-      findLine = { text: t('contacts.mailFriends.add.findOwn'), tone: 'ok' };
+      // Scene add-own: plain text (not green).
+      findLine = { text: t('contacts.mailFriends.add.findOwn'), tone: 'plain' };
     } else {
       findLine = {
         text: t('contacts.mailFriends.add.findFound', {
@@ -250,19 +296,15 @@ export function AddFriendDialog({
       findLine = { text: t('contacts.mailFriends.add.findKnownBlocked'), tone: 'plain' };
     }
   } else if (currentFindRefusal) {
-    if (currentFindRefusal.error === 'unknown_avibe' && halves?.avibe) {
-      findLine = {
-        text: t('contacts.mailFriends.add.findNotFound', { avibe: halves.avibe }),
-        tone: 'plain',
-      };
-    } else if (currentFindRefusal.error === 'later') {
-      findLine = { text: t('contacts.mailFriends.add.findLater'), tone: 'plain' };
-    } else {
-      findLine = {
-        text: formatFriendsRefusal(currentFindRefusal, t, i18n.language),
-        tone: 'plain',
-      };
-    }
+    const canRetry = currentFindRefusal.error === 'later' || currentFindRefusal.error === 'limit';
+    findLine = {
+      text: formatFriendsRefusal(currentFindRefusal, t, {
+        context: 'find',
+        avibe: halves?.avibe,
+      }),
+      tone: 'plain',
+      canRetry,
+    };
   }
 
   const isConfirm = refusal?.error === 'confirm';
@@ -297,6 +339,7 @@ export function AddFriendDialog({
               onChange={(event) => {
                 submitSeqRef.current += 1;
                 setAddress(event.target.value);
+                setFindRetryNonce(0);
                 if (refusalState) setRefusalState(null);
               }}
               onKeyDown={preventComposingEnter}
@@ -307,15 +350,29 @@ export function AddFriendDialog({
               className="font-mono"
             />
             {findLine ? (
-              <p
-                role="status"
-                className={cn(
-                  'text-xs leading-relaxed',
-                  findLine.tone === 'ok' ? 'text-mint-ink' : 'text-muted',
-                )}
-              >
-                {findLine.text}
-              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p
+                  role="status"
+                  className={cn(
+                    'text-xs leading-relaxed',
+                    findLine.tone === 'ok' ? 'text-mint-ink' : 'text-muted',
+                  )}
+                >
+                  {findLine.text}
+                </p>
+                {findLine.canRetry ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-auto px-1.5 py-0.5 text-xs text-foreground"
+                    disabled={submitting}
+                    onClick={() => setFindRetryNonce((n) => n + 1)}
+                  >
+                    {t('contacts.mailFriends.add.retryFind')}
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
           </div>
 
@@ -386,7 +443,13 @@ export function AddFriendDialog({
             </div>
           ) : refusal ? (
             <div role="alert" className="flex flex-col gap-2 text-xs leading-relaxed text-destructive-ink">
-              <p>{formatFriendsRefusal(refusal, t, i18n.language)}</p>
+              <p>
+                {formatFriendsRefusal(refusal, t, {
+                  context: 'add',
+                  timedOut: activeRefusal?.timedOut,
+                  avibe: halves?.avibe,
+                })}
+              </p>
               {activePairRefusal ? (
                 <Button variant="secondary" size="xs" className="self-start" asChild>
                   <ContactsActionLink href={PAIR_AVIBE_HREF} onNavigate={onNavigate}>

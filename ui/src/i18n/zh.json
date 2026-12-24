@@ -10653,17 +10653,18 @@
         "noDealings": "还没有来往",
         "sentWaiting": "等对方同意",
         "sentNoAnswer": "30 天没有回应",
-        "sentHeldBack": "现在核对不了钥匙，申请先不发"
+        "sentHeldBack": "现在核对不了钥匙，申请先不发",
+        "justBecameFriends": "成为好友 · {{time}}"
       },
       "card": {
         "kindOther": "别人的伙伴 · 住在 {{avibe}}",
-        "kindOwn": "我的另一台",
+        "kindOwn": "你另一台 Avibe 上的伙伴 · 我的另一台",
         "kindUnknown": "住在 {{avibe}}",
         "dealingsTitle": "谁在和它来往",
         "noDealings": "还没有来往",
         "addressLabel": "地址",
         "keyLabel": "邮件钥匙",
-        "keySince": "从 {{date}} 起没有变过",
+        "keySince": "从 {{date}} 第一次来往起没有变过",
         "keyStoppedShort": "它换了钥匙，信停了。",
         "sinceLabel": "好友",
         "addedByOwner": "{{date}}，你加的",
@@ -10681,7 +10682,8 @@
         "dealingLettersWithTime_one": "{{count}} 封信 · {{time}}",
         "dealingLettersWithTime_other": "{{count}} 封信 · {{time}}",
         "dealingLetters_one": "{{count}} 封信",
-        "dealingLetters_other": "{{count}} 封信"
+        "dealingLetters_other": "{{count}} 封信",
+        "loadFailed": "暂时读不到这位的信息，稍后再试。"
       },
       "edit": {
         "title": "改名字和备注",
@@ -10698,7 +10700,7 @@
         "summaryWithNote": "{{when}}，{{by}}：「{{note}}」",
         "summaryPlain": "{{when}}，{{by}}",
         "waitingNote": "对方同意以后，两边才能写信。",
-        "heldBackNote": "现在核对不了钥匙，申请先不发。能核对之后会自动发出去。",
+        "heldBackNote": "能核对之后会自动发出去。",
         "withdraw": "撤回申请",
         "withdrawing": "正在撤回…",
         "sendAgain": "再发一次",
@@ -10709,8 +10711,6 @@
         "title": "好友申请",
         "empty": "没有好友申请。",
         "subtitleBoth": "{{total}} 份在等你：{{incoming}} 位想给你的伙伴写信，{{proposals}} 位是你的伙伴想加的。",
-        "subtitleIncomingOnly": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
-        "subtitleProposalsOnly": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
         "claimedName": "自称「{{name}}」",
         "wantsPartner": "想加{{partner}}",
         "sameOwnerClaim": "avibe.bot 说这是你的另一台。你刚才在那台上加的吗？不是就别点。",
@@ -10725,14 +10725,17 @@
         "ignoreHint": "不理它：30 天后自己消失，对方不会知道。",
         "proposalTitle": "{{partner}}想加 {{address}}",
         "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再发送申请。",
-        "confirmSend": "确认发送",
         "loadFailed": "暂时读不到好友申请，稍后再试。",
-        "metaJoin": "{{first}} · {{second}}"
+        "metaJoin": "{{first}} · {{second}}",
+        "subtitleIncomingOnly_one": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
+        "subtitleIncomingOnly_other": "{{count}} 位想给你的伙伴写信。你同意了，信才进得来。",
+        "subtitleProposalsOnly_one": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
+        "subtitleProposalsOnly_other": "{{count}} 位是你的伙伴想加的。你点头了，申请才会发出去。",
+        "staleChanged": "这条申请已经不在了，已为你刷新。"
       },
       "blocked": {
-        "rowLine": "{{date}} · 你拉黑的",
-        "rowLinePlain": "你拉黑的",
-        "subtitle": "已拉黑 · {{date}} · 你拉黑的",
+        "rowLine": "已拉黑",
+        "subtitle": "已拉黑 · {{date}}，你拉黑的",
         "subtitlePlain": "已拉黑 · 你拉黑的",
         "unblock": "取消拉黑",
         "unblocking": "正在取消…",
@@ -10762,20 +10765,33 @@
         "findLater": "现在查不了，过一会儿再试。",
         "footer": "想让对方来加你？把一位伙伴的地址告诉他：他发申请，你同意。",
         "confirmKeyChanged": "对方的钥匙和你以前认识的不一样了。先用别的办法问问它的主人；是他，再发送申请。",
-        "confirmSubmit": "仍然发送"
+        "confirmSubmit": "仍然发送",
+        "findEmailUnsupported": "今天只能加 Avibe 上的伙伴。",
+        "findInvalidFormat": "地址格式不对：名字@那台 Avibe。",
+        "retryFind": "再试一次"
       },
       "refusal": {
         "invalidAddress": "地址要两半：名字@那台 Avibe。",
         "unknownAvibe": "没有这台 Avibe。",
         "self": "这是这台 Avibe 自己。",
-        "alreadyFriend": "它已经在通讯录里了。",
-        "alreadyAsked": "已经发过好友申请了，在等对方同意。",
+        "alreadyFriend": "它已经在通讯录里。",
+        "alreadyAsked": "你已经发过申请，等对方同意。",
         "noOwnMailbox": "先给一位伙伴开通邮箱。",
         "limit": "发出的申请太多了，请稍后再试。",
         "limitWithWait": "发出的申请太多了，请约 {{minutes}} 分钟后再试。",
         "changed": "这条记录刚刚变了，已为你刷新。",
-        "failed": "没有发出，再试一次。"
-      }
+        "findLimit": "查得太频繁了，请稍后再试。",
+        "findLimitWithWait": "查得太频繁了，请约 {{minutes}} 分钟后再试。",
+        "timedOut": "没有收到回应，不确定有没有生效，已为你刷新。",
+        "failedAdd": "没有发出，再试一次。",
+        "failedEdit": "没有存上，再试一次。",
+        "failedRemove": "没有移除，再试一次。",
+        "failedWithdraw": "没有撤回，再试一次。",
+        "failedBlock": "没有拉黑，再试一次。",
+        "failedUnblock": "没有取消拉黑，再试一次。",
+        "failedGeneric": "没有完成，再试一次。"
+      },
+      "listLoadFailed": "暂时读不到好友名单，稍后再试。"
     }
   }
 }

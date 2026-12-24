@@ -1,5 +1,6 @@
 // Blocked request entry card (`spec-contacts.md` scene 拉黑 #1 and #3 only;
 // #2 and #4 do not exist in the first version because letters of a blocked stranger do not arrive).
+// Always displays the verified address (`deals@bulk`), never a stranger's self-claimed name.
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Ban, ChevronLeft } from 'lucide-react';
@@ -7,14 +8,18 @@ import { Ban, ChevronLeft } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsApi';
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
-import { cn } from '@/lib/utils';
 
-import { ContactsGroup } from './contactsPrimitives';
+import { ContactsGroup, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { formatFriendsRefusal, formatShortLocalDate } from './friendsModel';
 
 export interface BlockedCardViewProps {
   entry: LetterBlockedEntry | null;
   pending?: boolean;
+  /** True while the first friends read is still in flight. */
+  loading?: boolean;
+  /** True when the friends list has never loaded and failed to read (never claim "not found"). */
+  unreadError?: boolean;
+  now: number;
   onUnblock?: (id: string) => Promise<FriendsActionResult<void>>;
   onBack?: () => void;
 }
@@ -22,39 +27,60 @@ export interface BlockedCardViewProps {
 export function BlockedCardView({
   entry,
   pending = false,
+  loading = false,
+  unreadError = false,
+  now,
   onUnblock,
   onBack,
 }: BlockedCardViewProps) {
   const { t, i18n } = useTranslation();
   const [actionErrorState, setActionErrorState] = useState<{ id: string; message: string } | null>(null);
+  const [unblockingId, setUnblockingId] = useState<string | null>(null);
 
   if (!entry) {
     return (
       <div className="flex w-full flex-col gap-5">
         {onBack ? <BackButton onBack={onBack} /> : null}
-        <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-          {t('contacts.mailFriends.blocked.notFound')}
-        </div>
+        {loading ? (
+          <PartnerCardBodySkeleton label={t('common.loading')} />
+        ) : (
+          <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
+            {unreadError
+              ? t('contacts.mailFriends.card.loadFailed')
+              : t('contacts.mailFriends.blocked.notFound')}
+          </div>
+        )}
       </div>
     );
   }
 
-  const displayName = entry.name?.trim() || entry.address;
-  const monoTitle = !entry.name?.trim();
-  const date = formatShortLocalDate(entry.at, i18n.language);
+  const date = formatShortLocalDate(entry.at, i18n.language, now);
   const subtitle = date
     ? t('contacts.mailFriends.blocked.subtitle', { date })
     : t('contacts.mailFriends.blocked.subtitlePlain');
 
   const actionError = actionErrorState?.id === entry.id ? actionErrorState.message : null;
+  const isUnblocking = unblockingId === entry.id;
+  const busy = pending || isUnblocking;
 
   const handleUnblock = async () => {
-    if (!onUnblock || pending) return;
+    if (!onUnblock || busy) return;
     const targetId = entry.id;
     setActionErrorState(null);
-    const res = await onUnblock(targetId);
-    if (!res.ok) {
-      setActionErrorState({ id: targetId, message: formatFriendsRefusal(res.refusal, t, i18n.language) });
+    setUnblockingId(targetId);
+    try {
+      const res = await onUnblock(targetId);
+      if (!res.ok) {
+        setActionErrorState({
+          id: targetId,
+          message: formatFriendsRefusal(res.refusal, t, {
+            context: 'unblock',
+            timedOut: res.timedOut,
+          }),
+        });
+      }
+    } finally {
+      setUnblockingId((cur) => (cur === targetId ? null : cur));
     }
   };
 
@@ -70,13 +96,8 @@ export function BlockedCardView({
           <Ban className="size-6" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <h2
-            className={cn(
-              'truncate font-bold leading-tight text-muted',
-              monoTitle ? 'font-mono text-lg' : 'text-xl',
-            )}
-          >
-            {displayName}
+          <h2 className="truncate font-mono text-lg font-bold leading-tight text-muted">
+            {entry.address}
           </h2>
           <span className="truncate text-sm text-muted">{subtitle}</span>
         </div>
@@ -99,10 +120,10 @@ export function BlockedCardView({
             type="button"
             variant="secondary"
             size="sm"
-            disabled={pending}
+            disabled={busy}
             onClick={() => void handleUnblock()}
           >
-            {pending
+            {isUnblocking
               ? t('contacts.mailFriends.blocked.unblocking')
               : t('contacts.mailFriends.blocked.unblock')}
           </Button>

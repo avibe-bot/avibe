@@ -197,7 +197,7 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
 
   const partners = buildPartnerListRows(bots, t, NOW, { includeRole: true });
   const outsideFriends = buildFriendAndSentRows(friends, sent, t, NOW, resolveBotName);
-  const blocked = buildBlockedRows(BLOCKED_ENTRIES, t, i18n.language);
+  const blocked = buildBlockedRows(BLOCKED_ENTRIES, t);
   const headerState = resolveContactsHeaderStateWithFriends({
     waitsCounts: { waiting: 8, problem: 2 },
     canReadWaits: true,
@@ -300,6 +300,7 @@ export function SentRequestCardScene() {
     <div className="px-4 py-3">
       <SentRequestCardView
         sent={sent}
+        now={NOW}
         resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || h}
         onWithdraw={noopAsync}
         onSendAgain={noopAsync}
@@ -314,6 +315,7 @@ export function BlockedCardScene() {
     <div className="px-4 py-3">
       <BlockedCardView
         entry={BLOCKED_ENTRIES[0]}
+        now={NOW}
         onUnblock={noopAsync}
         onBack={() => {}}
       />

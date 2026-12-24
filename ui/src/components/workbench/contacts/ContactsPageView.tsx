@@ -45,6 +45,8 @@ export interface ContactsPageViewProps {
   blocked?: readonly BlockedListRowModel[];
   /** Hint below the friends list when `letters` is on and no outside friends or sent requests exist yet. */
   inviteHint?: string | null;
+  /** Quiet status line when outside friends could not be read (`letters` on). */
+  friendsLoadError?: string | null;
   /** True while the first partner list read is still in flight. */
   partnersLoading?: boolean;
   /** Shown in place of the partners list when the roster cannot be read yet. */
@@ -76,6 +78,7 @@ export function ContactsPageView({
   outsideFriends = [],
   blocked = [],
   inviteHint = null,
+  friendsLoadError = null,
   partnersLoading = false,
   listError = null,
   waitsRow,
@@ -243,7 +246,11 @@ export function ContactsPageView({
                 </ContactsGroup>
               </div>
             ) : null}
-            {inviteHint ? (
+            {friendsLoadError ? (
+              <p role="status" className="px-1 pt-1 text-xs leading-relaxed text-muted">
+                {friendsLoadError}
+              </p>
+            ) : inviteHint ? (
               <p className="px-1 pt-1 text-xs leading-relaxed text-muted">{inviteHint}</p>
             ) : null}
           </section>
