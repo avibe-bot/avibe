@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { conversationDetails, liveBotAgentNames, parseBot, parseMainBotUnavailable } from './bots';
+import { botsInFixedOrder, conversationDetails, liveBotAgentNames, parseBot, parseMainBotUnavailable } from './bots';
 
 // What a Bot's conversation shows besides what the Bot says (docs/plans/bots.md D5):
 // "Hide details" (per Bot, on by default) and the Settings switch "Show Agent
@@ -18,6 +18,12 @@ describe('conversationDetails', () => {
 });
 
 describe('parseBot', () => {
+  it('keeps when a Bot was added, which gives its face a place that never moves', () => {
+    const read = (handle: string, created_at: string) => parseBot({ handle, created_at })!;
+    const bots = [read('money', '2026-12-17T00:00:00Z'), read('product', '2026-11-08T00:00:00Z'), { ...read('main', '2026-12-20T00:00:00Z'), builtin: true }];
+    expect(botsInFixedOrder(bots).map((bot) => bot.handle)).toEqual(['main', 'product', 'money']);
+  });
+
   it('reads "Hide details" as on unless the server says it is off', () => {
     const payload = { handle: 'cso', display_name: 'CSO', avatar: null, role: '', builtin: false };
 

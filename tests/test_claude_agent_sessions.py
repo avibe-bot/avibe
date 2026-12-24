@@ -163,9 +163,12 @@ class _StubController:
             *,
             current_receiver_task=None,
             activation_retired=False,
+            expected_client=None,
             reason="unspecified",
         ):
             del activation_retired, reason
+            if expected_client is not None and self.claude_sessions.get(composite_key) is not expected_client:
+                return
             receiver_task = self.receiver_tasks.pop(composite_key, None)
             client = self.claude_sessions.pop(composite_key, None)
             cleanup_from_receiver = receiver_task is not None and receiver_task is current_receiver_task
@@ -536,6 +539,56 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(runtime_key, controller.claude_sessions)
         self.assertFalse(service._turn_gates[runtime_key].lock.locked())
 
+    async def test_canceling_stop_itself_does_not_claim_a_stopped_result(self):
+        controller = _StubController()
+        controller.emit_agent_message = AsyncMock()
+        agent = ClaudeAgent(controller)
+        key = "wechat_o9:/tmp/work"
+        entered = asyncio.Event()
+
+        async def interrupt():
+            entered.set()
+            await asyncio.Event().wait()
+
+        controller.claude_sessions[key] = SimpleNamespace(interrupt=interrupt, disconnect=AsyncMock())
+        stop = SimpleNamespace(context=SimpleNamespace(platform_specific={}), composite_session_id=key)
+        stopping = asyncio.create_task(agent.handle_stop(stop))
+        await asyncio.wait_for(entered.wait(), 2)
+        stopping.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stopping
+        controller.emit_agent_message.assert_not_awaited()
+        self.assertNotIn(key, agent._stop_interrupts)
+
+    async def test_late_stop_cleanup_leaves_the_replacement_client_and_request_alone(self):
+        controller = _StubController()
+        controller.emit_agent_message = AsyncMock()
+        agent = ClaudeAgent(controller)
+        key = "wechat_o9:/tmp/work"
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def reaction(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        agent._remove_ack_reaction = reaction
+        agent._remove_specific_pending_reaction = AsyncMock()
+        controller.claude_sessions[key] = SimpleNamespace(interrupt=AsyncMock(), disconnect=AsyncMock())
+        agent._pending_requests[key] = [SimpleNamespace(context=SimpleNamespace(platform_specific={}))]
+        stop = SimpleNamespace(context=SimpleNamespace(platform_specific={}), composite_session_id=key)
+        stopping = asyncio.create_task(agent.handle_stop(stop))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await agent.clear_sessions("wechat-user")
+            fresh = controller.claude_sessions[key] = SimpleNamespace(disconnect=AsyncMock())
+            pending = agent._pending_requests[key] = [SimpleNamespace()]
+        finally:
+            release.set()
+            await stopping
+        self.assertIs(controller.claude_sessions.get(key), fresh)
+        self.assertIs(agent._pending_requests.get(key), pending)
+        fresh.disconnect.assert_not_awaited()
+
     async def test_handle_stop_releases_runtime_turn_gate(self):
         controller = _StubController()
         runtime_key = "wechat_o9:/tmp/work"
@@ -576,7 +629,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         gate = service._get_turn_gate(runtime_key)
         await gate.lock.acquire()
         gate.token = "R1"
-        controller.claude_sessions[runtime_key] = _Client()
+        client = controller.claude_sessions[runtime_key] = _Client()
 
         request = SimpleNamespace(
             context=SimpleNamespace(platform_specific={}),
@@ -598,6 +651,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             runtime_key,
             current_receiver_task=None,
             activation_retired=False,
+            expected_client=client,
             reason="user_stop",
         )
         self.assertFalse(service._turn_gates[runtime_key].lock.locked())
@@ -764,7 +818,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         gate = service._get_turn_gate(runtime_key)
         await gate.lock.acquire()
         gate.token = "R1"
-        controller.claude_sessions[runtime_key] = _Client()
+        client = controller.claude_sessions[runtime_key] = _Client()
 
         request = SimpleNamespace(
             context=SimpleNamespace(platform_specific={}),
@@ -786,6 +840,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
             runtime_key,
             current_receiver_task=None,
             activation_retired=False,
+            expected_client=client,
             reason="user_stop",
         )
         controller.processing_indicator.finish.assert_awaited_once_with(

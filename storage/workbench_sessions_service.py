@@ -182,6 +182,7 @@ def _row_to_payload(
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     metadata.pop("topic_root", None)
     metadata.pop("archive_anchor", None)
+    metadata.pop("pending_inputs", None)
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
     if not include_local_details:
