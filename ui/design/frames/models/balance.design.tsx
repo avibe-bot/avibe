@@ -43,14 +43,25 @@ const stale: BalanceAccount = {
   balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-180) })),
   sources: wallet.sources.map((source) => ({ ...source, state: 'stale' as const, error_key: 'models.balance.error.unavailable', fetched_at: at(-180) })),
 };
-// One key was refused days ago, another still answers: the old wallet keeps its own age.
-const mixed: BalanceAccount = {
+// Two keys with limits of their own, and one of the three on the wallet refused: the others still tell it, so it is fresh.
+const keys: BalanceAccount = {
   ...wallet,
-  balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-60 * 24 * 3), source_ids: ['src_claude'] })),
+  balances: wallet.balances.map((item) => ({ ...item, source_ids: ['src_grok', 'src_deepseek'] })),
   sources: [
-    { ...claude, state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-60 * 24 * 3) },
-    { ...gpt, basis: 'key_limit', expiry_known: true, limits: [{ period: '1d', limit: 20, used: 1.4, remaining: 18.6, used_pct: 7, resets_at: null }] },
+    { ...claude, basis: 'key_limit', expiry_known: true, expires_at: at(60 * 24 * 67), limits: [
+      { period: '5h', limit: 10, used: 1.2, remaining: 8.8, used_pct: 12, resets_at: at(210) },
+      { period: '1d', limit: 20, used: 7.6, remaining: 12.4, used_pct: 38, resets_at: at(60 * 10) },
+    ] },
+    { ...gpt, basis: 'key_limit', expiry_known: true, limits: [{ period: '7d', limit: 50, used: 29.5, remaining: 20.5, used_pct: 59, resets_at: at(60 * 50) }] },
+    grok,
+    { ...key({ source_id: 'src_deepseek', display_name: 'DeepSeek', vendor: 'deepseek' }), state: 'error', error_key: 'models.balance.error.refused', fetched_at: null, basis: null },
   ],
+};
+// The only key of a relay, refused three days ago.
+const refused: BalanceAccount = {
+  ...wallet, state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-60 * 24 * 3),
+  balances: wallet.balances.map((item) => ({ ...item, state: 'stale' as const, fetched_at: at(-60 * 24 * 3), source_ids: ['src_claude'] })),
+  sources: [{ ...claude, state: 'stale', error_key: 'models.balance.error.refused', fetched_at: at(-60 * 24 * 3) }],
 };
 const direct: BalanceAccount = {
   ...wallet, id: 'bal_0000000000000002', kind: 'direct', host: 'api.deepseek.com', display_name: 'DeepSeek',
@@ -121,7 +132,8 @@ const designFrames = frames([
   wide('relay', '中转站', wallet.id, [wallet]),
   at390('relay-limits', '中转站，密钥有限额', limits.id, [limits]),
   at390('relay-stale', '中转站，没查到', stale.id, [stale]),
-  at390('relay-mixed', '中转站，一把密钥被拒', mixed.id, [mixed], 1000),
+  at390('relay-keys', '中转站，几把密钥，一把被拒', keys.id, [keys], 1280),
+  at390('relay-refused', '中转站，唯一的密钥被拒', refused.id, [refused]),
   at390('direct', '直连的供应商', direct.id, [direct]),
   wide('direct', '直连的供应商', direct.id, [direct]),
   at390('direct-none', '不提供余额查询的供应商', 'src_xai', []),

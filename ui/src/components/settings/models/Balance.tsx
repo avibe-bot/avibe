@@ -26,6 +26,7 @@ import {
   providerTellsNoBalance,
   resetClock,
   shownBalances,
+  tightestLimit,
 } from './balanceProjection';
 import { formatNameList, formatSentences } from './format';
 import type { BalanceAccount, BalanceLimit, BalanceSource, Source, UsageReport } from './types';
@@ -49,9 +50,15 @@ const useBalanceText = (now: number) => {
     const read = account.fetched_at === null ? null : quota.ago(Date.parse(account.fetched_at));
     const fresh = freshBalances(account);
     if (account.state === 'error' || read === null) return t((account.error_key ?? 'models.balance.error.unavailable') as never) as string;
+    const kept = shownBalances(account);
+    if (fresh.length === 0 && kept.length > 0) {
+      return t('settings.models.balance.state.amountOld', {
+        amount: formatNameList(kept.map((item) => money(item.amount, item.currency)), i18n.language),
+        ago: quota.ago(Math.min(...kept.map((item) => Date.parse(item.fetched_at)))),
+      }) as string;
+    }
     if (account.state === 'stale') return t('settings.models.balance.state.stale', { ago: read }) as string;
     if (fresh.length === 0) {
-      if (account.balances.length > 0) return t('settings.models.balance.state.stale', { ago: quota.ago(Date.parse(account.balances[0].fetched_at)) }) as string;
       if (account.sources.every((source) => source.limits.length === 0)) return t('settings.models.balance.state.nothing') as string;
       return t(account.sources.length === 1 ? 'settings.models.balance.state.limitsOnlyOne' : 'settings.models.balance.state.limitsOnly') as string;
     }
@@ -77,8 +84,24 @@ const useBalanceText = (now: number) => {
     if (account.kind === 'relay') return state(account);
     return formatNameList(account.sources.flatMap((source) => source.limits).map((limit) => `${limitName(limit)} ${left(limit) ?? ''}`.trim()), i18n.language);
   };
-  const clock = (at: number) => resetClock(at, now, i18n.language, (time) => t('settings.models.balance.limit.tomorrow', { time }) as string);
-  return { t, i18n, quota, money, day, state, left, limitName, spoken, clock };
+  /** 「21:30 重置」, or 「21:30 恢复」 for one that is used up; null when that time is unknown or past. */
+  const resets = (limit: BalanceLimit): string | null => {
+    const at = limit.resets_at === null ? NaN : Date.parse(limit.resets_at);
+    if (!(at > now)) return null;
+    const time = resetClock(at, now, i18n.language, (clock) => t('settings.models.balance.limit.tomorrow', { time: clock }) as string);
+    return t(limitLeftPct(limit, now) === 0 ? 'settings.models.balance.limit.back' : 'settings.models.balance.limit.resets', { time }) as string;
+  };
+  /** 「每周 14% 剩余，周三 14:00 重置。」: what a provider without a balance says under its name. */
+  const limitState = (source: BalanceSource): string | null => {
+    const limit = tightestLimit(source, now);
+    if (limit === null) return null;
+    const said = { name: limitName(limit), left: left(limit) ?? '' };
+    const clock = resets(limit);
+    return (clock === null
+      ? t('settings.models.balance.state.limit', said)
+      : t('settings.models.balance.state.limitClock', { ...said, clock })) as string;
+  };
+  return { t, i18n, quota, money, day, state, left, limitName, limitState, resets, spoken };
 };
 
 type BalanceText = ReturnType<typeof useBalanceText>;
@@ -114,15 +137,14 @@ const Asked: React.FC<{ account: BalanceAccount; balance: BalanceRead; text: Bal
 };
 
 const LimitRow: React.FC<{ limit: BalanceLimit; currency: string; now: number; text: BalanceText }> = ({ limit, currency, now, text }) => {
-  const { t, money, clock } = text;
+  const { t, money } = text;
   const left = limitLeftPct(limit, now);
   const label = text.limitName(limit);
   if (left === null) {
     return <Fact label={label}>{t('settings.models.balance.limit.unlimited', { used: money(limit.used ?? 0, currency) })}</Fact>;
   }
   const spent = left <= 0;
-  const resetsAt = limit.resets_at === null ? null : Date.parse(limit.resets_at);
-  const resets = resetsAt !== null && resetsAt > now ? resetsAt : null;
+  const resets = text.resets(limit);
   return (
     <div className="flex flex-col gap-1.5 px-3.5 py-3">
       <span className="flex items-center justify-between gap-2">
@@ -145,7 +167,7 @@ const LimitRow: React.FC<{ limit: BalanceLimit; currency: string; now: number; t
         ? <span className="text-xs text-muted">{t('settings.models.quota.reset.done')}</span>
         : resets !== null && (
           <span className={cn('self-end text-xs tabular-nums', spent ? 'font-medium text-destructive-ink' : 'text-muted')}>
-            {t(spent ? 'settings.models.balance.limit.back' : 'settings.models.balance.limit.resets', { time: clock(resets) })}
+            {resets}
           </span>
         )}
     </div>
@@ -235,7 +257,8 @@ export const RelayBalance: React.FC<{
   const now = fixedNow ?? ticking;
   const text = useBalanceText(now);
   const { t, quota, money, state } = text;
-  const old = account.balances.filter((item) => item.state === 'stale');
+  // An old balance is in the sentence; it needs a row only beside one that is fresh.
+  const old = freshBalances(account).length > 0 ? account.balances.filter((item) => item.state === 'stale') : [];
   const byId = new Map(sources.map((source) => [source.id, source]));
   const single = account.sources.length === 1;
   return (
@@ -255,7 +278,7 @@ export const RelayBalance: React.FC<{
         </div>
       )}
       {account.sources.map((source) => (
-        <KeyFacts key={source.source_id} source={source} title={single ? t('settings.models.balance.thisKey') as string : source.display_name} now={now} text={text} />
+        <KeyFacts key={source.source_id} source={source} title={t(single ? 'settings.models.balance.thisKey' : 'settings.models.balance.keyOf', { name: source.display_name }) as string} now={now} text={text} />
       ))}
       <section className="flex flex-col gap-1.5">
         <PageSectionTitle title={t('settings.models.balance.relaySources') as string} />
@@ -317,6 +340,7 @@ export const DirectBalance: React.FC<{
             ? [t(coversAWeek(first) ? 'settings.models.balance.dailyFallWeek' : 'settings.models.balance.dailyFall', { amount: money(first.daily_fall, first.currency) }) as string]
             : []),
         ], i18n.language)}
+        {account.state === 'ok' && first === undefined && text.limitState(source)}
       </Head>
       {account.state === 'stale' && account.sources.some(keyRefused) && <p className="model-hub-accent-ink--gold text-xs">{t('models.balance.error.refused')}</p>}
       {first !== undefined && (
@@ -327,7 +351,7 @@ export const DirectBalance: React.FC<{
           {others.map((item) => <Fact key={item.currency} label={t('settings.models.balance.part.other')}>{money(item.amount, item.currency)}</Fact>)}
         </div>
       )}
-      {account.sources.map((item) => <KeyFacts key={item.source_id} source={item} title={t('settings.models.balance.thisKey') as string} now={now} text={text} dated />)}
+      {account.sources.map((item) => <KeyFacts key={item.source_id} source={item} title={t(item.basis === 'plan' ? 'settings.models.balance.plan' : 'settings.models.balance.thisKey') as string} now={now} text={text} dated />)}
       <MonthUse sourceId={source.source_id} readMonth={readMonth} onOpen={onOpenUsage} text={text} />
       <Asked account={main} balance={balance} text={text} />
     </div>

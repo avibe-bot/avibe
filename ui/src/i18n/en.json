@@ -2414,6 +2414,8 @@
         "title": "Balance",
         "relay": "Relay",
         "thisKey": "This key",
+        "keyOf": "Key of {{name}}",
+        "plan": "Plan",
         "relaySources": "Sources on this relay",
         "models_one": "{{model}}",
         "models_other": "{{model}} and others, {{count}} in all",
@@ -2433,6 +2435,9 @@
           "amountDays_other": "{{amount}} left, about {{count}} days.",
           "amountUnderADay": "{{amount}} left, less than a day.",
           "stale": "The balance could not be read. These figures are from {{ago}}.",
+          "amountOld": "{{amount}} left, figure from {{ago}}.",
+          "limit": "{{name}} {{left}}.",
+          "limitClock": "{{name}} {{left}}, {{clock}}.",
           "limitsOnly": "The relay reports the limits of these keys, not a balance.",
           "limitsOnlyOne": "The relay reports the limits of this key, not a balance.",
           "nothing": "The relay does not report a balance."
@@ -4512,7 +4517,7 @@
     },
     "balance": {
       "error": {
-        "refused": "The provider refused this key",
+        "refused": "This key was refused",
         "rate_limited": "Checks are limited. This will be checked again later.",
         "unsupported": "The provider doesn't report what is left for this key",
         "unavailable": "Can't check what is left right now",

@@ -66,6 +66,18 @@ export const keyRefused = (source: BalanceSource): boolean => source.state !== '
 
 export const limitWasReset = (limit: BalanceLimit, now: number): boolean => limit.resets_at !== null && Date.parse(limit.resets_at) <= now;
 
+/** The limit that ends first: the least left; of several used up, the one that comes back last. */
+export function tightestLimit(source: BalanceSource, now: number): BalanceLimit | null {
+  let tightest: { limit: BalanceLimit; left: number } | null = null;
+  for (const limit of source.limits) {
+    const left = limitLeftPct(limit, now);
+    if (left === null) continue;
+    const later = (limit.resets_at ?? '') > (tightest?.limit.resets_at ?? '');
+    if (tightest === null || left < tightest.left || (left === 0 && tightest.left === 0 && later)) tightest = { limit, left };
+  }
+  return tightest?.limit ?? null;
+}
+
 /** What is left of a limit, in whole percent; a reset that has passed gave it back. Null is unlimited. */
 export function limitLeftPct(limit: BalanceLimit, now: number): number | null {
   if (limit.used_pct === null) return null;
