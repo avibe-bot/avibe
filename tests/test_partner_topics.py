@@ -65,7 +65,7 @@ def test_page_cannot_start_retry_continue_steer_or_fork(topic, management_http, 
     monkeypatch.setattr(internal_client, "send_now", unexpected)
     sid, _ = topic
     owner = management_http("owner")
-    for action, payload in [("messages", {"text": "start"}), ("messages", {"retry_for": "notice"}),
+    for action, payload in [("messages", {"retry_for": "notice"}),
                             ("messages", {"retry_for": "notice", "continue_on_backend": "vibey"}),
                             ("queue/delivery/send-now", {}), ("fork", {})]:
         response = owner("POST", f"/api/sessions/{sid}/{action}", payload=payload)
@@ -302,7 +302,7 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert row["partner"] == "research" and row["agent_name"] is row["agent_display_name"] is None
     assert row["sentence"]["text"] == "Independent answer" and row["sentence"]["message_id"] == answer
     assert row["sorted_at"] == row["last_active_at"]
-    assert row["capabilities"] == {"can_chat": False, "can_edit": True, "can_move": True}
+    assert row["capabilities"] == {"can_chat": True, "can_edit": True, "can_move": True}
     assert frame["projects"][0]["total"] == 1
     assert owner("GET", f"{url}/page?place={pid}").get_json()["rows"] == [row]
     assert owner("GET", f"{url}/row/{sid}").get_json() == {"row": row}
@@ -362,22 +362,22 @@ def test_shared_project_grants_no_title_message_total_or_event(topic, management
             sessions.get_session(conn, sid)
 
 
-def test_no_inbox_unread_badge_or_push_even_for_owner(topic, management_http):
+def test_owner_inbox_unread_badge_and_push(topic, management_http):
     from core.web_push_notifications import _badge_count_for_user_key, _owners_hidden_from_session
     from storage import messages_service
 
     sid, pid = topic
     with get_cached_sqlite_engine().begin() as conn:
         _answer(conn, sid)
-        assert sid not in messages_service.unread_counts_by_session(conn, platform="avibe")
+        assert sid in messages_service.unread_counts_by_session(conn, platform="avibe", topics=True)
         contexts = {"self": instance_owner_context()}
-        assert _owners_hidden_from_session(conn, session_id=sid, user_keys=["self"], contexts=contexts) == ["self"]
-        assert _badge_count_for_user_key(conn, user_key="self", contexts=contexts, preferences={}) == 0
+        assert _owners_hidden_from_session(conn, session_id=sid, user_keys=["self"], contexts=contexts) == []
+        assert _badge_count_for_user_key(conn, user_key="self", contexts=contexts, preferences={}) == 1
     owner = management_http("owner")
-    assert sid not in owner("GET", "/api/inbox").text
-    assert _event(sid, kind="inbox.session.updated") is None
+    assert sid in owner("GET", "/api/inbox").text
+    assert _event(sid, kind="inbox.session.updated") is not None
     frame = owner("GET", f"/api/topic-list?open={pid}:5").get_json()
-    assert frame["projects"][0]["unread"] == frame["open"][pid]["rows"][0]["unread"] == 0
+    assert frame["projects"][0]["unread"] == frame["open"][pid]["rows"][0]["unread"] == 1
 
 
 def test_off_answers_are_identical_with_topics_and_without_them(partner, management_http, tmp_path):

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Iterable, Mapping
 
 from sqlalchemy import and_, case, func, literal, or_, select
-from storage.agent_session_rows import is_partner_topic
+from storage.agent_session_rows import SESSION_ID_ALPHABET, is_partner_topic
 from sqlalchemy.engine import Connection
 
 CATEGORY_BOT = "bot"
@@ -64,7 +64,7 @@ def current_bot_session_predicate(session_id_column):
     )
     return and_(
         session_id_column.is_not(None),
-        or_(session_id_column.in_(bot_session_ids), session_id_column.like("top__________")),
+        or_(session_id_column.in_(bot_session_ids), session_id_column.op("GLOB")("top" + f"[{SESSION_ID_ALPHABET}]" * 10)),
     )
 
 

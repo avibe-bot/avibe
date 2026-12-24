@@ -3297,6 +3297,12 @@ class ConsolidatedMessageDispatcher:
             # finalized, and an internal token must never be what a later steer
             # reads back as the turn's result.
             terminal_body = materialize_citations(terminal_body, citations)
+            if output_semantics.metadata.get('intentional_silence') or (
+                raw_text.strip() and not strip_silent_blocks(raw_text).strip()
+            ):
+                quota_evidence['intentional_silence'] = True
+            if enhanced and enhanced.buttons:
+                quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
             if manager is not None:
                 manager.on_terminal_result(
@@ -3317,6 +3323,19 @@ class ConsolidatedMessageDispatcher:
                         "output_provenance": output_semantics.provenance(context),
                     },
                 )
+        # The durable result above belongs to the Turn. A topic-only reply
+        # has no second destination in the permanent conversation.
+        from storage import message_deliveries as deliveries
+        specific = context.platform_specific or {}
+        if visible_output_type and str(specific.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
+            def private_reply():
+                from storage.db import get_cached_sqlite_engine
+                with get_cached_sqlite_engine().connect() as conn:
+                    return deliveries.topic_only(conn, specific.get('turn_token'))
+
+            persisted = output_semantics.persisted_row_id
+            if (persisted.startswith(deliveries.TOPIC_INPUT) if persisted else await asyncio.to_thread(private_reply)):
+                enhanced, text, raw_text, level, result_footer = None, '', '', 'silent', None
         # How an output with content is shown is decided once, by the presentation
         # policy (``core.presentation``); every branch below executes that decision,
         # and a decision outside what they can execute is refused rather than half-run.

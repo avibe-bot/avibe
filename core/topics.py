@@ -147,7 +147,9 @@ def admit_owner_input(conn, sid, topic_id, room, title, message_id, text):
               "topic": im_name(title) or "New topic", "context_floor": floor or 0,
               "sender_id": "owner", "sender_name": "Owner", "role": "admin", "is_reply": False, "body_chars": len(text)}
     native_id = deliveries.native_dedupe_key("avibe", message_id, scope_id=room)
-    return admit_room_input(conn, sid, origin, native_id, text, deliveries.new_delivery_id(), owner_topic=True).delivery
+    from storage.agent_session_rows import is_partner_topic
+    prefix = deliveries.TOPIC_INPUT if is_partner_topic(topic_id) else ''
+    return admit_room_input(conn, sid, origin, native_id, text, prefix + deliveries.new_delivery_id(), owner_topic=True).delivery
 
 
 def _post(conn: Connection, topic, text: str, now: str) -> dict:

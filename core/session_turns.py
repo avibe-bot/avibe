@@ -10812,6 +10812,8 @@ class SessionTurnManager:
     def _publish_materialized_delivery(self, delivery_id: str, *successors: str) -> None:
         """Publish one accepted immutable Message after its transaction commits."""
 
+        if delivery_id.startswith(delivery_store.TOPIC_INPUT):
+            return
         if delivery_id.startswith("~quota_"):
             quota_notices.publish(self._sqlite_engine(), delivery_id)
             # Acceptance creates a model input. Only actual progress publishes its label.

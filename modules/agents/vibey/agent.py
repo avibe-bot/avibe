@@ -1740,7 +1740,9 @@ class VibeyAgent(BaseAgent):
             else:
                 # A reply the model chose to keep silent: the Turn's end with no reply of
                 # its own; any earlier reply in the Turn was already delivered as one.
-                await emit_output(self.controller, context, TurnEnd(output=terminal_output_for(request)))
+                output = terminal_output_for(request)
+                output = replace(output, metadata={**output.metadata, 'intentional_silence': True})
+                await emit_output(self.controller, context, TurnEnd(output=output))
             return
         if run.stop_requested and reason == "aborted":
             # The stop receipt IM shows, as for the other backends.
