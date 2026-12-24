@@ -6,8 +6,12 @@ import asyncio
 import errno
 import json
 import os
+import shutil
 import socket
+import stat
+import struct
 import subprocess
+import tempfile
 import threading
 from contextlib import suppress
 from pathlib import Path
@@ -580,6 +584,129 @@ def test_windows_unhandled_500_response_carries_instance_header():
             descriptor=descriptor,
         ),
     )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+def test_unix_descriptor_lifetime_and_replacement():
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "s"
+        first = control_ipc.PosixUnixSocketHost(path)
+        previous = first.bind()
+        first.publish(previous)
+        file = first.descriptor_path
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(file.parent.stat().st_mode) == 0o700
+        before = internal_client.resolve_control_endpoint(path)
+        other = control_ipc.PosixUnixSocketHost(path)
+        with pytest.raises(OSError):
+            other.bind()
+        assert internal_client.resolve_control_endpoint(path) == before
+        previous.listener.close()  # Leave both names as after a crash.
+        bound = other.bind()
+        try:
+            other.publish(bound)
+            first.cleanup(previous)
+            after = internal_client.resolve_control_endpoint(path)
+            assert after.descriptor is not None and after.descriptor != before.descriptor
+            assert after.descriptor.instance_id == other.instance_id
+            file.chmod(0o644)
+            with pytest.raises(internal_client.InternalServerUnavailable):
+                internal_client.resolve_control_endpoint(path)
+            file.chmod(0o600)
+            file.write_text("not JSON")
+            with pytest.raises(internal_client.InternalServerUnavailable):
+                internal_client.resolve_control_endpoint(path)
+            file.unlink()
+            file.symlink_to(Path(root) / "absent")
+            with pytest.raises(internal_client.InternalServerUnavailable):
+                internal_client.resolve_control_endpoint(path)
+        finally:
+            other.cleanup(bound)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.parametrize(
+    "name,owner,accepted",
+    [
+        ("Python", True, True),
+        ("python3.13", True, True),
+        ("node", True, True),
+        ("curl", True, False),
+        (None, True, True),
+        (None, False, False),
+        ("python", False, False),
+    ],
+)
+def test_earlier_unix_callers(monkeypatch, name, owner, accepted):
+    sock = MagicMock(family=socket.AF_UNIX)
+    sock.getsockopt.return_value = struct.pack("iII", 123, os.getuid() + int(not owner), 0)
+    monkeypatch.setattr(control_ipc.sys, "platform", "linux")
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    executable = MagicMock(return_value=f"/bin/{name}", side_effect=None if name else PermissionError())
+    monkeypatch.setattr(os, "readlink", executable)
+    assert control_ipc.earlier_unix_caller(sock) is accepted
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.asyncio
+async def test_unix_same_check_as_on_windows(monkeypatch):
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "s"
+        monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(path))
+        controller = _controller_double()
+        controller._internal_server_listening = asyncio.Event()
+        task = asyncio.create_task(internal_server.serve(controller))
+        try:
+            await asyncio.wait_for(controller._internal_server_listening.wait(), 5)
+            if task.done():
+                await task
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(path)), base_url="http://localhost"
+            ) as client:
+                for value in ("Bearer wrong", "", "Basic other", "Bearer"):
+                    assert (await client.get("/internal/health", headers={"Authorization": value})).status_code == 401
+                assert (await client.get("/internal/health")).status_code == 200  # earlier Python caller
+                endpoint = internal_client.resolve_control_endpoint()
+                assert endpoint.descriptor is not None
+                reply = await client.get("/internal/health", headers=endpoint.headers)
+                assert reply.status_code == 200
+                assert reply.headers["X-Avibe-Control-Instance"] == endpoint.descriptor.instance_id
+                duplicate = list(endpoint.headers.items()) + [("Authorization", "Bearer wrong")]
+                assert (await client.get("/internal/health", headers=duplicate)).status_code == 401
+            if curl := shutil.which("curl"):
+                process = await asyncio.create_subprocess_exec(
+                    curl,
+                    "-q",
+                    "--noproxy",
+                    "*",
+                    "--unix-socket",
+                    str(path),
+                    "--max-time",
+                    "5",
+                    "-so",
+                    os.devnull,
+                    "-w",
+                    "%{http_code}",
+                    "http://localhost/internal/health",
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                assert (await process.communicate())[0] == b"401"
+            monkeypatch.setattr(control_ipc, "earlier_unix_caller", lambda sock: False)
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(path)), base_url="http://localhost"
+            ) as client:
+                assert (await client.get("/internal/health")).status_code == 401
+            assert await internal_client.health()
+            assert await asyncio.to_thread(internal_client.health_sync)
+            stream = internal_client.stream_events()
+            try:
+                assert await anext(stream) == ("connected", {})
+            finally:
+                await stream.aclose()
+        finally:
+            await _stop_server(task)
+        assert not path.exists()
+        assert not Path(f"{path}.ipc/endpoint.json").exists()
 
 
 def test_real_windows_loopback_auth_and_non_ascii_event_sse(monkeypatch, tmp_path):

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import threading
 from types import SimpleNamespace
 
@@ -49,7 +50,8 @@ def test_node_environment_keeps_os_bootstrap_but_not_ambient_credentials(tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not NODE, reason="Node is required for the shipped server adapter")
-async def test_node_snapshot_recovers_same_process_and_never_replays(tmp_path, monkeypatch):
+@pytest.mark.parametrize("transport", ["tcp", pytest.param("unix", marks=pytest.mark.skipif(os.name != "posix", reason="Unix socket"))])
+async def test_node_snapshot_recovers_same_process_and_never_replays(tmp_path, monkeypatch, transport):
     """Absent -> A -> B works; malformed/stale/disconnected replies send once."""
     snapshot = ShowVaultSnapshot(tmp_path)
     requests = []
@@ -74,10 +76,19 @@ async def test_node_snapshot_recovers_same_process_and_never_replays(tmp_path, m
             writer.close()
             await writer.wait_closed()
 
-    server = await asyncio.start_server(receive, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
+    directory = tempfile.TemporaryDirectory()
+    if transport == "unix":
+        path = Path(directory.name) / "show.sock"
+        server = await asyncio.start_unix_server(receive, path)
+        path.chmod(0o600)
+    else:
+        server = await asyncio.start_server(receive, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
 
     def endpoint():
+        if transport == "unix":
+            descriptor = control_ipc.UnixControlDescriptor(state["generation"], "synthetic-token-" + state["generation"])
+            return control_ipc.ControlIpcClientEndpoint("unix", socket_path=path, descriptor=descriptor)
         return control_ipc.ControlIpcClientEndpoint(transport="tcp", descriptor=control_ipc.ControlIpcDescriptor(
             schema_version=1, transport="tcp", host="127.0.0.1", port=port,
             instance_id=state["generation"], bearer_token="synthetic-token-" + state["generation"],
@@ -168,6 +179,7 @@ async def test_node_snapshot_recovers_same_process_and_never_replays(tmp_path, m
         snapshot.close()
         server.close()
         await server.wait_closed()
+        directory.cleanup()
 
 
 def test_snapshot_refresh_skips_unchanged_writes_but_always_resolves(tmp_path, monkeypatch):

@@ -14,7 +14,7 @@ Three properties matter:
    second uvicorn worker, no thread bridge.
 2. **Local-only.** POSIX binds a Unix socket. Windows binds an authenticated
    ephemeral listener on the literal IPv4 loopback address.
-3. **Restrictive discovery.** Unix sockets and Windows endpoint descriptors
+3. **Restrictive discovery.** Unix sockets and endpoint descriptors
    use the narrowest practical current-user permissions.
 
 The endpoint set is intentionally tiny; follow-ups can grow it without
@@ -92,6 +92,19 @@ class _RequestBodyTooLarge(RuntimeError):
     """An internal request exceeded its route-specific hard limit."""
 
 
+def _unix_http_protocol():
+    from uvicorn.protocols.http.auto import AutoHTTPProtocol
+
+    class UnixHTTPProtocol(AutoHTTPProtocol):
+        def connection_made(self, transport):
+            super().connection_made(transport)
+            # Uvicorn copies this connection's state into each request scope.
+            earlier = control_ipc.earlier_unix_caller(transport.get_extra_info("socket"))
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier}
+
+    return UnixHTTPProtocol
+
+
 def _create_controller_loop_server(config: Any) -> Any:
     """Create a uvicorn server without taking over process signal handlers."""
 
@@ -154,11 +167,11 @@ def create_app(
         openapi_url=None,
     )
     if (instance_id is None) != (bearer_token is None):
-        raise ValueError("Windows control IPC requires both instance ID and bearer token")
+        raise ValueError("control IPC requires both instance ID and bearer token")
     if instance_id is not None and bearer_token is not None:
 
         @app.exception_handler(Exception)
-        async def _windows_control_ipc_server_error(_request: Request, _exc: Exception):
+        async def _control_ipc_server_error(_request: Request, _exc: Exception):
             return PlainTextResponse(
                 "Internal Server Error",
                 status_code=500,
@@ -166,12 +179,15 @@ def create_app(
             )
 
         @app.middleware("http")
-        async def _authenticate_windows_control_ipc(request: Request, call_next):
-            scheme, separator, credential = request.headers.get("authorization", "").partition(" ")
+        async def _authenticate_control_ipc(request: Request, call_next):
+            values = request.headers.getlist("authorization")
+            if not values and request.scope.get("state", {}).get("avibe_earlier_caller") is True:
+                return await call_next(request)
+            scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
             authorized = (
                 separator == " "
                 and scheme.lower() == "bearer"
-                and bool(credential)
+                and credential.isascii()
                 and hmac.compare_digest(credential, bearer_token)
             )
             if not authorized:
@@ -2580,9 +2596,7 @@ async def serve(
 ) -> None:
     """Run the internal server forever on the current event loop.
 
-    Returns when the underlying uvicorn server exits. POSIX pre-binds the
-    existing restrictive UDS endpoint. Windows pre-binds an authenticated
-    ephemeral loopback listener and atomically publishes its descriptor before
+    Both hosts pre-bind their listener and publish a private descriptor before
     uvicorn starts accepting requests.
     """
 
@@ -2610,6 +2624,7 @@ async def serve(
             log_config=None,
             access_log=False,
             loop="asyncio",
+            http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
         )
         server = _create_controller_loop_server(config)
@@ -2617,7 +2632,15 @@ async def serve(
         bound = host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
         try:
-            host.publish(bound)
+            if isinstance(host, control_ipc.PosixUnixSocketHost):
+                from core.runtime_work import answer_caught_cancellation, land_step
+
+                published, cancelled = await land_step(asyncio.to_thread(host.publish, bound))
+                if cancelled:
+                    answer_caught_cancellation(published)
+                published.result()
+            else:
+                host.publish(bound)
             _write_internal_server_status("ready")
             # Freeze the warmed controller heap once, by default. Armed only once this
             # listener is published, so the unfreeze command is reachable for as long

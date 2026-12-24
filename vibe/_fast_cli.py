@@ -177,9 +177,17 @@ def _post_unix_json(socket_path: str, path: str, payload: dict[str, object]) -> 
     except UnicodeEncodeError:
         body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
+    from core import unix_control
+
+    try:
+        pair = unix_control.credentials(socket_path)
+    except (OSError, ValueError):
+        return None
+    auth = f"Authorization: Bearer {pair[1]}\r\n" if pair else ""
     request_head = (
         f"POST {path} HTTP/1.1\r\n"
         f"Host: localhost\r\n"
+        f"{auth}"
         f"Content-Type: application/json\r\n"
         f"Content-Length: {len(body_bytes)}\r\n"
         f"Connection: close\r\n"
@@ -237,6 +245,8 @@ def _post_unix_json(socket_path: str, path: str, payload: dict[str, object]) -> 
         value = line[sep + 1 :].strip().decode("latin-1")
         headers[name] = value
 
+    if pair and headers.get(unix_control.INSTANCE_HEADER.lower()) != pair[0]:
+        return None
     if "chunked" in headers.get("transfer-encoding", "").lower():
         decoded = _decode_chunked(body)
         if decoded is None:
