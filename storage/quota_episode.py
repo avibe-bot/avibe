@@ -501,6 +501,7 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
         same = matches_room(conn, sid, room)
         discard = same is None or attempts >= (2 if same else 1) or turn["terminal_outcome"] == "completed"
         body = row["content_text"]
+        waiting_for = None
         if same and not discard:
             try:
                 with optional_step(conn):
@@ -509,6 +510,7 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
                     if linked and linked[0]["id"] == tid:
                         cut = linked[1]
                         body = quota_notices.waiting_text(cut, quota_notices.future_reset(cut))
+                        waiting_for = owner["id"]
                         receipt = _read(conn, sid)
                         evidence = store._json_object(turn["terminal_evidence_json"])
                         notification = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
@@ -521,15 +523,22 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
                                 and same_recipient and receipt.get("push") == "told"):
                             progress = (receipt.get("progress") == turn["initial_delivery_id"]
                                         or _progress(conn, turn, cut, room=True))
-                            discard = _empty_trial(conn, turn, store.deliveries_for_turn(conn, tid), cut, progress)
+                            inputs = store.deliveries_for_turn(conn, tid)
+                            discard = _empty_trial(conn, turn, inputs, cut, progress)
+                            if discard and receipt.get("owner") == turn["initial_delivery_id"]:
+                                # A silent trial replaces the wait the room already heard about.
+                                _save(conn, sid, {**receipt, "owner": waiting_for})
+                            elif (not progress and cut.get("model_output_possible") is False
+                                  and receipt.get("owner") == waiting_for and _automatic_dispatch(conn, turn, inputs)):
+                                discard = True
             except StepFailed:
                 logger.warning("Quota wait unavailable for Turn=%s", tid)
-                body, discard = row["content_text"], False
+                body, discard, waiting_for = row["content_text"], False, None
         if discard:
             conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic"))
             _forget(conn, tid, mid)
             return None
-        _put_due(conn, tid, {**due, "attempts": attempts + 1, "moved": not same})
+        _put_due(conn, tid, {**due, "attempts": attempts + 1, "moved": not same, "owner": waiting_for})
         return body
 
 
@@ -559,7 +568,8 @@ def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str
             turn = store.get_turn(conn, tid)
             stamp = turn["terminal_at"] or turn["created_at"]
             if not conn.scalar(text(_COMPLETED_SINCE), {"sid": sid, "cut": stamp, "current": tid}):
-                _save(conn, sid, {"first": mid, "anchor": mid, "cut": stamp, "push": "told", "room": effect["room"]})
+                _save(conn, sid, {"first": mid, "anchor": mid, "cut": stamp, "push": "told",
+                                  "room": effect["room"], "owner": due.get("owner")})
 
 
 def recover(engine: Engine, tid: str, *, observed: str | None = None, schedule_room=None) -> None:
