@@ -83,7 +83,7 @@ export function useMainBotRoute(enabled: boolean): MainBotRoute {
   useEffect(() => {
     if (!readable) return;
     queueMicrotask(() => void read());
-    return api.connectWorkbenchEvents({
+    return api.connectWorkbenchEvents?.({
       onConnected: scheduleRead,
       onBotsChanged: ({ handle }) => { if (handle === 'main') scheduleRead(); },
       onSessionActivity: (data) => { if (data.session_id === MAIN_BOT_SESSION_ID && data.event === 'updated') scheduleRead(); },

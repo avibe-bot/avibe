@@ -53,8 +53,9 @@ import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { estimateTokens } from '../../lib/tokenEstimate';
 import { useAddModelDialog } from '../../lib/useAddModelDialog';
 import { backendModelComboboxOptions, hubCatalogModels, loadBackendModelsWithRefresh, supersedesHubAnswer, type BackendModels } from '../../lib/backendModels';
-import { currentEffortMenuEpoch, deriveFastToggleState, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useRememberedFastModel } from '../../lib/modelLabelMemory';
+import { currentEffortMenuEpoch, invalidateEffortMenus, rememberEffortMenus, rememberFastModels, useRememberedFastModel } from '../../lib/modelLabelMemory';
 import { FastToggle, FastUnconfirmedNote } from './FastToggle';
+import { deriveFastToggleState } from './useAgentRouteTriggerData';
 import { compatibleEffort, matchedMenuEffort, refusedSavedEffort, resolveEffortOptions } from '../../lib/effortOptions';
 import { effortLabel } from '../../lib/effortLabel';
 // Backend order / labels / accent classes live in lib/backendAccent, shared

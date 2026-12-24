@@ -6,13 +6,19 @@ import {
   useActionShortcuts,
 } from '../../lib/actionShortcuts';
 import {
-  deriveFastToggleState,
   useRememberedEffortMenus,
   useRememberedFastModel,
   useRememberedModelLabel,
+  type FastModelState,
 } from '../../lib/modelLabelMemory';
 import { displayEffortForMenu } from '../../lib/effortOptions';
 import { agentDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
+
+export const deriveFastToggleState = (speed: SessionSpeed, fastState: FastModelState) => {
+  const fastOn = speed === 'fast';
+  const fastOffered = fastState === 'offered';
+  return { fastOn, fastOffered, fastActive: fastOn && fastOffered, fastUnconfirmed: fastOn && fastState === 'unconfirmed' };
+};
 
 // The route fields the picker reads. A subset of WorkbenchSession (chat) and of
 // WorkbenchSessionCreate (the create flow), so both can pass their object directly.

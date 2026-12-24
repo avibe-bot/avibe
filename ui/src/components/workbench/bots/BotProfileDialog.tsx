@@ -124,11 +124,11 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
     };
     read();
     if (!watchCreateAgents) return () => { live = false; };
-    const disconnect = api.connectWorkbenchEvents({
+    const disconnect = api.connectWorkbenchEvents?.({
       onConnected: read,
       onBotsChanged: ({ handle }) => { if (handle === (mainBot?.handle ?? 'main')) read(); },
     });
-    return () => { live = false; disconnect(); };
+    return () => { live = false; disconnect?.(); };
   }, [api, mainBot?.handle, watchCreateAgents]);
 
   // The existing-Agent tab's display name starts as the Agent's name until the user types one.
