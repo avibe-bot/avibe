@@ -2382,7 +2382,7 @@ describe('ChatPage transcript hydration', () => {
       }));
       mocks.api.getTurnState.mockResolvedValue(initialState);
       mocks.api.getSessionActivity.mockResolvedValue({ groups: [] });
-      render(
+      const rendered = render(
         <MemoryRouter initialEntries={['/chat/session-new']}>
           <SessionSwitcher />
           <SessionSwitcher sessionId="session-new" label="return chat" />
@@ -2395,6 +2395,7 @@ describe('ChatPage transcript hydration', () => {
       await flushPromises();
       act(() => mocks.events?.onConnectionState('connected'));
       await flushPromises();
+      return rendered;
     };
 
     beforeEach(() => {
@@ -2912,6 +2913,112 @@ describe('ChatPage transcript hydration', () => {
         await Promise.resolve();
       });
       expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
+    });
+    it('does not arm a post-grace turn-state timer after authoritative turn.end already cleared working', async () => {
+      await mountIdleWithActivity(idleTurnState);
+      mocks.api.getTurnState.mockResolvedValue(idleTurnState);
+      mocks.api.getTurnState.mockClear();
+
+      // Turn 1 starts and settles quickly (< WORKING_SETTLE_GRACE_MS = 4000ms) via turn.end.
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+        await Promise.resolve();
+      });
+      act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(1);
+
+      // Advance past the 4050ms grace window: no extra turn-state timer may fire.
+      await act(async () => {
+        vi.advanceTimersByTime(4_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(1);
+    });
+
+    it('still re-checks after grace for a genuinely working turn, and cancels that pending timer on turn.start, turn.end, or unmount', async () => {
+      const rendered = await mountIdleWithActivity(idleTurnState);
+      mocks.api.getTurnState.mockResolvedValue(idleTurnState);
+      mocks.api.getTurnState.mockClear();
+
+      // Case 1: missed turn.end — idle turn-state lands inside grace while working is still true.
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      expect(mocks.composer?.busy).toBe(true);
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+        await Promise.resolve();
+      });
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(1);
+      // Still inside grace: Stop stays up until the grace re-check runs.
+      expect(mocks.composer?.busy).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(3_300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(2);
+      expect(mocks.composer?.busy).toBe(false);
+
+      // Case 2: a pending grace timer from Turn A is cancelled when Turn B starts.
+      mocks.api.getTurnState.mockClear();
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+        await Promise.resolve();
+      });
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(1);
+
+      // New turn starts before Turn A's grace timer (~3250ms left) fires.
+      await act(async () => {
+        vi.advanceTimersByTime(1_000);
+        await Promise.resolve();
+      });
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      // Advance past Turn A's original deadline (1800 + 2500 = 4300ms > 4050ms), still before 60s poll.
+      await act(async () => {
+        vi.advanceTimersByTime(2_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(1);
+
+      // Case 3: a pending grace timer is cancelled when authoritative turn.end arrives.
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(2);
+      act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(3);
+      await act(async () => {
+        vi.advanceTimersByTime(4_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(3);
+
+      // Case 4: a pending grace timer is cancelled on unmount.
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      await act(async () => {
+        vi.advanceTimersByTime(800);
+        await Promise.resolve();
+      });
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(4);
+      rendered.unmount();
+      await act(async () => {
+        vi.advanceTimersByTime(4_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(4);
     });
   });
 

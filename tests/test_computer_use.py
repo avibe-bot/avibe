@@ -332,3 +332,26 @@ def test_profile_marker_names_frozen_approved_snapshots_on_both_platforms() -> N
     assert frozen["windows"] in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
     # The shell's frozen copy is bound to the same shipped bytes by the
     # runtime-host test shipped_current_files_are_the_frozen_session_display_v1_pair.
+
+
+def test_desktop_control_profile_pins_current_snapshot_and_retains_v1_approval() -> None:
+    """mac-desktop-control-v2 pins the drag-capable snapshot while v1 remains approved."""
+    from core.computer_use import (
+        COMPUTER_USE_DESKTOP_PROFILE,
+        COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+        COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS,
+    )
+
+    manifest = json.loads(Path("desktop/cua-driver/sources.json").read_text(encoding="utf-8"))
+    desktop_profile = manifest["driver"]["macos"]["desktop_control_profile"]
+    shipped_digest = hashlib.sha256(
+        (Path("desktop/cua-driver") / desktop_profile["tool_snapshot"]).read_bytes()
+    ).hexdigest()
+    assert COMPUTER_USE_DESKTOP_PROFILE == "mac-desktop-control-v2"
+    assert shipped_digest == COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
+    assert shipped_digest == desktop_profile["tool_snapshot_sha256"]
+    assert COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS["mac-desktop-control-v2"]["macos"] == shipped_digest
+    v1_digest = "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
+    assert COMPUTER_USE_TOOL_PROFILE_SNAPSHOTS["mac-desktop-control-v1"]["macos"] == v1_digest
+    assert shipped_digest != v1_digest
+    assert COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[shipped_digest] == COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS[v1_digest]

@@ -445,7 +445,6 @@ def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatche
 def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypatch, caplog, path):
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries, quota_waits
-    from tests.test_quota_waits import _enable
 
     sid = "ses_visible"
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
@@ -453,7 +452,6 @@ def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypa
     client = signed_client(installed_state, "member")
     assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "hello"}).status_code == 202
     with create_sqlite_engine().begin() as conn:
-        _enable(conn)
         row = message_deliveries.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
 
     def fail(*args, **kwargs):
@@ -478,7 +476,6 @@ def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypa
 def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, monkeypatch):
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries as store, quota_continuations as quota
-    from storage.models import state_meta
     from tests.test_quota_continuation import _evidence
 
     sid = "ses_visible"
@@ -487,8 +484,6 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
     client = signed_client(installed_state, "member")
     assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "member request"}).status_code == 202
     with create_sqlite_engine().begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=store.turn_now_iso()))
         row = store.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
         identity = store.web_bot_conversation_identity(row)
         assert identity and SessionTurnManager._remote_delivery_execution_denial(conn, row) is None

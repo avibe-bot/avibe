@@ -99,10 +99,10 @@ index 67be045..d49f226 100644
              let adapters = enforcement_adapters_for_call(name, &serde_json::json!({}))
                  .iter()
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
-index c5db9ea..4c48e41 100644
+index c5db9ea..7c678be 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
-@@ -294,6 +294,16 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
+@@ -294,6 +294,17 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
          return capabilities;
      }
      let caps: &[&str] = match tool_name {
@@ -112,6 +112,7 @@ index c5db9ea..4c48e41 100644
 +        "avibe_desktop_input" => &[
 +            "input.pointer.click",
 +            "input.pointer.move",
++            "input.pointer.drag",
 +            "input.keyboard.press",
 +            "input.keyboard.hotkey",
 +            "input.keyboard.type",
@@ -119,7 +120,7 @@ index c5db9ea..4c48e41 100644
          // ── input.pointer ────────────────────────────────────────────
          //
          // Surface 6: tools that accept the opaque `element_token` arg
-@@ -1607,14 +1617,24 @@ impl ToolRegistry {
+@@ -1607,14 +1618,24 @@ impl ToolRegistry {
          };
          let start_ms = now_ms();
          let cursor_event = crate::cursor_events::begin_tool(resolved_name, &args);
@@ -148,7 +149,7 @@ index c5db9ea..4c48e41 100644
              && !matches!(
                  resolved_name,
                  "start_recording"
-@@ -2759,7 +2779,7 @@ fn is_physical_desktop_action(tool: &str) -> bool {
+@@ -2759,7 +2780,7 @@ fn is_physical_desktop_action(tool: &str) -> bool {
              | "set_value"
              | "bring_to_front"
              | "set_window_frame"
@@ -216,7 +217,7 @@ index 32e1ca6..f38326a 100644
      label: &str,
  ) -> anyhow::Result<Vec<u8>> {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
-index f79faf9..2242146 100644
+index f79faf9..ba00c23 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
 @@ -66,7 +66,7 @@ pub fn click_at_xy(
@@ -237,7 +238,7 @@ index f79faf9..2242146 100644
  }
  
  /// Global HID modifier click that restores the user's hardware cursor after
-@@ -90,7 +90,18 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
+@@ -90,7 +90,203 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
      button: &str,
      modifiers: &[&str],
  ) -> anyhow::Result<()> {
@@ -254,10 +255,195 @@ index f79faf9..2242146 100644
 +    admit: impl FnMut(f64, f64) -> anyhow::Result<()>,
 +) -> anyhow::Result<()> {
 +    click_at_xy_desktop_inner(x, y, count, button, &[], false, admit)
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum DesktopDragEventKind {
++    Move,
++    Down,
++    Dragged,
++    Up,
++}
++
++struct MouseUpGuard<'a, F>
++where
++    F: FnMut(DesktopDragEventKind, CGPoint) -> anyhow::Result<()>,
++{
++    post: &'a mut F,
++    pressed: bool,
++    last_point: CGPoint,
++}
++
++impl<F> MouseUpGuard<'_, F>
++where
++    F: FnMut(DesktopDragEventKind, CGPoint) -> anyhow::Result<()>,
++{
++    fn release_at(&mut self, point: CGPoint) -> anyhow::Result<()> {
++        self.last_point = point;
++        if self.pressed {
++            (self.post)(DesktopDragEventKind::Up, point)?;
++            self.pressed = false;
++        }
++        Ok(())
++    }
++}
++
++impl<F> Drop for MouseUpGuard<'_, F>
++where
++    F: FnMut(DesktopDragEventKind, CGPoint) -> anyhow::Result<()>,
++{
++    fn drop(&mut self) {
++        if self.pressed {
++            if (self.post)(DesktopDragEventKind::Up, self.last_point).is_ok() {
++                self.pressed = false;
++            }
++        }
++    }
++}
++
++#[allow(clippy::too_many_arguments)]
++fn run_desktop_drag(
++    from: CGPoint,
++    to: CGPoint,
++    duration_ms: u64,
++    steps: usize,
++    mut admit_before_down: impl FnMut() -> anyhow::Result<()>,
++    mut admit_step: impl FnMut() -> anyhow::Result<()>,
++    mut post: impl FnMut(DesktopDragEventKind, CGPoint) -> anyhow::Result<()>,
++    mut sleep: impl FnMut(std::time::Duration),
++) -> anyhow::Result<()> {
++    let steps = steps.max(1);
++    let step_delay_ms = if steps > 1 {
++        duration_ms / steps as u64
++    } else {
++        duration_ms
++    };
++
++    post(DesktopDragEventKind::Move, from)?;
++    sleep(std::time::Duration::from_millis(30));
++
++    admit_before_down()?;
++
++    let mut guard = MouseUpGuard {
++        post: &mut post,
++        pressed: false,
++        last_point: from,
++    };
++    (guard.post)(DesktopDragEventKind::Down, from)?;
++    guard.pressed = true;
++    sleep(std::time::Duration::from_millis(16));
++
++    for i in 1..=steps {
++        admit_step()?;
++        let point = if i == steps {
++            to
++        } else {
++            let t = i as f64 / steps as f64;
++            CGPoint::new(
++                from.x + (to.x - from.x) * t,
++                from.y + (to.y - from.y) * t,
++            )
++        };
++        (guard.post)(DesktopDragEventKind::Dragged, point)?;
++        guard.last_point = point;
++        if step_delay_ms > 0 {
++            sleep(std::time::Duration::from_millis(step_delay_ms));
++        }
++    }
++
++    guard.release_at(to)?;
++    sleep(std::time::Duration::from_millis(40));
++    Ok(())
++}
++
++/// Global HID drag with pre-press target verification and unconditional
++/// mouse-up cleanup once `mouseDown` has been posted.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn drag_at_xy_desktop_guarded(
++    from_x: f64,
++    from_y: f64,
++    to_x: f64,
++    to_y: f64,
++    duration_ms: u64,
++    steps: usize,
++    button: DragButton,
++    admit_before_down: impl FnMut() -> anyhow::Result<()>,
++    admit_step: impl FnMut() -> anyhow::Result<()>,
++) -> anyhow::Result<()> {
++    use core_graphics::display::CGDisplay;
++    use core_graphics::event::CGEventTapLocation;
++
++    let (cg_button, down_type, dragged_type, up_type) = match button {
++        DragButton::Left => (
++            CGMouseButton::Left,
++            CGEventType::LeftMouseDown,
++            CGEventType::LeftMouseDragged,
++            CGEventType::LeftMouseUp,
++        ),
++        DragButton::Right => (
++            CGMouseButton::Right,
++            CGEventType::RightMouseDown,
++            CGEventType::RightMouseDragged,
++            CGEventType::RightMouseUp,
++        ),
++        DragButton::Middle => (
++            CGMouseButton::Center,
++            CGEventType::OtherMouseDown,
++            CGEventType::OtherMouseDragged,
++            CGEventType::OtherMouseUp,
++        ),
++    };
++
++    let from = CGPoint::new(from_x, from_y);
++    let to = CGPoint::new(to_x, to_y);
++    // Pre-allocate a release event before warping or posting `mouseDown` so
++    // `mouseUp` cleanup cannot fail on a late `CGEventCreateMouseEvent` error.
++    let mut fallback_up = Some(
++        new_global_mouse_event(up_type, from, cg_button)
++            .map_err(|_| anyhow::anyhow!("desktop drag Up pre-allocation failed"))?,
++    );
++    let _ = CGDisplay::warp_mouse_cursor_position(from);
++    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
++    std::thread::sleep(std::time::Duration::from_millis(40));
++
++    run_desktop_drag(
++        from,
++        to,
++        duration_ms,
++        steps,
++        admit_before_down,
++        admit_step,
++        |kind, point| {
++            let event_type = match kind {
++                DesktopDragEventKind::Move => CGEventType::MouseMoved,
++                DesktopDragEventKind::Down => down_type,
++                DesktopDragEventKind::Dragged => dragged_type,
++                DesktopDragEventKind::Up => up_type,
++            };
++            let event = match new_global_mouse_event(event_type, point, cg_button) {
++                Ok(event) => event,
++                Err(()) if kind == DesktopDragEventKind::Up => {
++                    let fallback = fallback_up.take().ok_or_else(|| {
++                        anyhow::anyhow!("desktop drag Up fallback already consumed")
++                    })?;
++                    unsafe { CGEventSetLocation(fallback.as_ptr().cast(), point.x, point.y) };
++                    fallback
++                }
++                Err(()) => {
++                    return Err(anyhow::anyhow!(
++                        "desktop drag {kind:?} event creation failed"
++                    ));
++                }
++            };
++            event.post(CGEventTapLocation::HID);
++            Ok(())
++        },
++        std::thread::sleep,
++    )
  }
  
  fn click_at_xy_desktop_inner(
-@@ -100,6 +111,7 @@ fn click_at_xy_desktop_inner(
+@@ -100,6 +296,7 @@ fn click_at_xy_desktop_inner(
      button: &str,
      modifiers: &[&str],
      preserve_cursor: bool,
@@ -265,7 +451,7 @@ index f79faf9..2242146 100644
  ) -> anyhow::Result<()> {
      use core_graphics::display::CGDisplay;
      use core_graphics::event::CGEventTapLocation;
-@@ -160,6 +172,7 @@ fn click_at_xy_desktop_inner(
+@@ -160,6 +357,7 @@ fn click_at_xy_desktop_inner(
          }
  
          for pair_index in 0..count.max(1) {
@@ -273,7 +459,7 @@ index f79faf9..2242146 100644
              let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
                  .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(down) failed"))?;
              down.set_flags(flags);
-@@ -252,7 +265,7 @@ pub fn scroll_wheel_desktop(
+@@ -252,7 +450,7 @@ pub fn scroll_wheel_desktop(
  /// used only by approved, bounded setup flows after an accessibility element
  /// has proven the exact target point and window.
  pub fn click_at_xy_desktop_preserving_cursor(x: f64, y: f64) -> anyhow::Result<()> {
@@ -282,12 +468,247 @@ index f79faf9..2242146 100644
  }
  
  extern "C" {
+@@ -1850,4 +2048,234 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn desktop_drag_interpolates_across_negative_display_origins_and_releases_once() {
++        let mut posted = Vec::new();
++        run_desktop_drag(
++            CGPoint::new(100.0, 200.0),
++            CGPoint::new(-300.0, -40.0),
++            40,
++            4,
++            || Ok(()),
++            || Ok(()),
++            |kind, point| {
++                posted.push((kind, point.x, point.y));
++                Ok(())
++            },
++            |_| {},
++        )
++        .unwrap();
++
++        assert_eq!(
++            posted,
++            vec![
++                (DesktopDragEventKind::Move, 100.0, 200.0),
++                (DesktopDragEventKind::Down, 100.0, 200.0),
++                (DesktopDragEventKind::Dragged, 0.0, 140.0),
++                (DesktopDragEventKind::Dragged, -100.0, 80.0),
++                (DesktopDragEventKind::Dragged, -200.0, 20.0),
++                (DesktopDragEventKind::Dragged, -300.0, -40.0),
++                (DesktopDragEventKind::Up, -300.0, -40.0),
++            ]
++        );
++    }
++
++    #[test]
++    fn desktop_drag_refusal_before_down_never_presses_or_releases() {
++        let mut posted = Vec::new();
++        let err = run_desktop_drag(
++            CGPoint::new(10.0, 20.0),
++            CGPoint::new(110.0, 120.0),
++            50,
++            5,
++            || anyhow::bail!("desktop_target_changed"),
++            || Ok(()),
++            |kind, point| {
++                posted.push((kind, point.x, point.y));
++                Ok(())
++            },
++            |_| {},
++        )
++        .unwrap_err();
++
++        assert!(err.to_string().contains("desktop_target_changed"));
++        assert_eq!(posted, vec![(DesktopDragEventKind::Move, 10.0, 20.0)]);
++    }
++
++    #[test]
++    fn desktop_drag_always_posts_mouse_up_on_mid_drag_interruption_or_error() {
++        // Case 1: policy interruption on step 3 releases at the last dragged point (step 2).
++        let mut posted = Vec::new();
++        let mut step = 0usize;
++        let err = run_desktop_drag(
++            CGPoint::new(0.0, 0.0),
++            CGPoint::new(100.0, 0.0),
++            40,
++            4,
++            || Ok(()),
++            || {
++                step += 1;
++                if step == 3 {
++                    anyhow::bail!("desktop_mode_disabled");
++                }
++                Ok(())
++            },
++            |kind, point| {
++                posted.push((kind, point.x, point.y));
++                Ok(())
++            },
++            |_| {},
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("desktop_mode_disabled"));
++        assert_eq!(
++            posted,
++            vec![
++                (DesktopDragEventKind::Move, 0.0, 0.0),
++                (DesktopDragEventKind::Down, 0.0, 0.0),
++                (DesktopDragEventKind::Dragged, 25.0, 0.0),
++                (DesktopDragEventKind::Dragged, 50.0, 0.0),
++                (DesktopDragEventKind::Up, 50.0, 0.0),
++            ]
++        );
++
++        // Case 2: CGEvent creation/post failure on the first drag step still releases at `from`.
++        let mut posted_err = Vec::new();
++        let err = run_desktop_drag(
++            CGPoint::new(15.0, 25.0),
++            CGPoint::new(95.0, 25.0),
++            40,
++            4,
++            || Ok(()),
++            || Ok(()),
++            |kind, point| {
++                if kind == DesktopDragEventKind::Dragged {
++                    anyhow::bail!("synthetic drag event failure");
++                }
++                posted_err.push((kind, point.x, point.y));
++                Ok(())
++            },
++            |_| {},
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("synthetic drag event failure"));
++        assert_eq!(
++            posted_err,
++            vec![
++                (DesktopDragEventKind::Move, 15.0, 25.0),
++                (DesktopDragEventKind::Down, 15.0, 25.0),
++                (DesktopDragEventKind::Up, 15.0, 25.0),
++            ]
++        );
++
++        // Case 3: panic unwind mid-drag still releases via Drop guard.
++        let posted_panic = std::sync::Mutex::new(Vec::new());
++        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let mut count = 0usize;
++            let _ = run_desktop_drag(
++                CGPoint::new(0.0, 0.0),
++                CGPoint::new(100.0, 0.0),
++                40,
++                4,
++                || Ok(()),
++                || {
++                    count += 1;
++                    if count == 2 {
++                        panic!("simulated mid-drag panic");
++                    }
++                    Ok(())
++                },
++                |kind, point| {
++                    posted_panic.lock().unwrap().push((kind, point.x, point.y));
++                    Ok(())
++                },
++                |_| {},
++            );
++        }));
++        assert!(outcome.is_err());
++        assert_eq!(
++            *posted_panic.lock().unwrap(),
++            vec![
++                (DesktopDragEventKind::Move, 0.0, 0.0),
++                (DesktopDragEventKind::Down, 0.0, 0.0),
++                (DesktopDragEventKind::Dragged, 25.0, 0.0),
++                (DesktopDragEventKind::Up, 25.0, 0.0),
++            ]
++        );
++
++        // Case 4: failure creating Down itself never posts a spurious Up.
++        let mut posted_down_err = Vec::new();
++        let err = run_desktop_drag(
++            CGPoint::new(10.0, 10.0),
++            CGPoint::new(50.0, 50.0),
++            40,
++            4,
++            || Ok(()),
++            || Ok(()),
++            |kind, point| {
++                if kind == DesktopDragEventKind::Down {
++                    anyhow::bail!("down creation failed");
++                }
++                posted_down_err.push((kind, point.x, point.y));
++                Ok(())
++            },
++            |_| {},
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("down creation failed"));
++        assert_eq!(
++            posted_down_err,
++            vec![(DesktopDragEventKind::Move, 10.0, 10.0)]
++        );
++
++        // Case 5: failure on the final Up in release_at keeps the guard armed
++        // so Drop retries posting Up at `to` instead of leaving the button down.
++        let mut posted_up_retry = Vec::new();
++        let mut up_attempts = 0usize;
++        let err = run_desktop_drag(
++            CGPoint::new(10.0, 20.0),
++            CGPoint::new(90.0, 60.0),
++            20,
++            2,
++            || Ok(()),
++            || Ok(()),
++            |kind, point| {
++                if kind == DesktopDragEventKind::Up {
++                    up_attempts += 1;
++                    if up_attempts == 1 {
++                        anyhow::bail!("transient up failure");
++                    }
++                }
++                posted_up_retry.push((kind, point.x, point.y));
++                Ok(())
++            },
++            |_| {},
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("transient up failure"));
++        assert_eq!(up_attempts, 2);
++        assert_eq!(
++            posted_up_retry,
++            vec![
++                (DesktopDragEventKind::Move, 10.0, 20.0),
++                (DesktopDragEventKind::Down, 10.0, 20.0),
++                (DesktopDragEventKind::Dragged, 50.0, 40.0),
++                (DesktopDragEventKind::Dragged, 90.0, 60.0),
++                (DesktopDragEventKind::Up, 90.0, 60.0),
++            ]
++        );
++
++        // Case 6: relocating a pre-allocated fallback Up CGEvent updates its
++        // coordinates without posting any event to WindowServer.
++        let fallback = new_global_mouse_event(
++            CGEventType::LeftMouseUp,
++            CGPoint::new(10.0, 20.0),
++            CGMouseButton::Left,
++        )
++        .unwrap();
++        unsafe { CGEventSetLocation(fallback.as_ptr().cast(), -320.0, 48.0) };
++        let relocated = fallback.location();
++        assert_eq!((relocated.x, relocated.y), (-320.0, 48.0));
++    }
+ }
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..ea04482
+index 0000000..5e3aa0f
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,550 @@
 +//! Capture-side admission for desktop screenshots. This module creates no
 +//! input events. Capture blanks Avibe's own windows — the desktop app and the
 +//! Vault, and in a browser the local Workbench (including its Vault and Show
@@ -339,7 +760,6 @@ index 0000000..ea04482
 +    AuditUnavailable,
 +    TargetChanged,
 +    TargetUnverified,
-+    DesktopDragUnsupported,
 +}
 +
 +impl Refusal {
@@ -350,7 +770,6 @@ index 0000000..ea04482
 +            Self::AuditUnavailable => "desktop_audit_unavailable",
 +            Self::TargetChanged => "desktop_target_changed",
 +            Self::TargetUnverified => "desktop_target_unverified",
-+            Self::DesktopDragUnsupported => "desktop_drag_unsupported",
 +        }
 +    }
 +}
@@ -411,6 +830,19 @@ index 0000000..ea04482
 +        }
 +        (None, None) => Err(Refusal::TargetUnverified),
 +        _ => Err(Refusal::TargetChanged),
++    }
++}
++
++/// Like `same_target`, but also accepts bare desktop (`None`) when both the
++/// observed frame and the live WindowServer stack agree no window covers the
++/// point (used for a drag destination on empty desktop space).
++pub(super) fn same_optional_target<'a>(
++    observed: Option<&Window>,
++    live: Option<&'a Window>,
++) -> Result<Option<&'a Window>, Refusal> {
++    match (observed, live) {
++        (None, None) => Ok(None),
++        _ => same_target(observed, live).map(Some),
 +    }
 +}
 +
@@ -535,6 +967,16 @@ index 0000000..ea04482
 +        assert_eq!(same_target(Some(&app), actual), Err(Refusal::TargetChanged));
 +        assert_eq!(same_target(Some(&app), Some(&app)), Ok(&app));
 +        assert_eq!(same_target(None, None), Err(Refusal::TargetUnverified));
++        assert_eq!(same_optional_target(None, None), Ok(None));
++        assert_eq!(
++            same_optional_target(None, Some(&app)),
++            Err(Refusal::TargetChanged)
++        );
++        assert_eq!(
++            same_optional_target(Some(&app), None),
++            Err(Refusal::TargetChanged)
++        );
++        assert_eq!(same_optional_target(Some(&app), Some(&app)), Ok(Some(&app)));
 +    }
 +
 +    #[test]
@@ -819,10 +1261,10 @@ index 0000000..ea04482
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..a81a3ef
+index 0000000..b962a7e
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,1037 @@
 +//! Mac desktop operations for the managed Avibe driver. The packaged tool
 +//! policy, not this registry, decides whether a caller can reach these tools.
 +
@@ -949,6 +1391,20 @@ index 0000000..a81a3ef
 +    expires: Instant,
 +}
 +
++const DEFAULT_DRAG_STEPS: u32 = 20;
++const MAX_DRAG_STEPS: u32 = 200;
++const DEFAULT_DRAG_DURATION_MS: u64 = 500;
++const MAX_DRAG_DURATION_MS: u64 = 10_000;
++
++#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
++#[serde(rename_all = "snake_case")]
++enum DesktopDragButton {
++    #[default]
++    Left,
++    Right,
++    Middle,
++}
++
 +#[derive(Deserialize)]
 +#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 +enum Action {
@@ -956,6 +1412,14 @@ index 0000000..a81a3ef
 +    DoubleClick { point: Pixel },
 +    RightClick { point: Pixel },
 +    Move { point: Pixel },
++    Drag {
++        from: Pixel,
++        to: Pixel,
++        #[serde(default)]
++        button: DesktopDragButton,
++        steps: Option<u32>,
++        duration_ms: Option<u64>,
++    },
 +    Key { key: String },
 +    Hotkey { key: String, modifiers: Vec<String> },
 +    Type { text: String },
@@ -968,6 +1432,7 @@ index 0000000..a81a3ef
 +            Self::DoubleClick { .. } => "double_click",
 +            Self::RightClick { .. } => "right_click",
 +            Self::Move { .. } => "move",
++            Self::Drag { .. } => "drag",
 +            Self::Key { .. } => "key",
 +            Self::Hotkey { .. } => "hotkey",
 +            Self::Type { .. } => "type",
@@ -980,9 +1445,27 @@ index 0000000..a81a3ef
 +            | Self::DoubleClick { point }
 +            | Self::RightClick { point }
 +            | Self::Move { point } => vec![*point],
++            Self::Drag { from, to, .. } => vec![*from, *to],
 +            _ => vec![],
 +        }
 +    }
++
++    fn allows_bare_tail(&self) -> bool {
++        matches!(self, Self::Drag { .. })
++    }
++}
++
++fn parse_action(value: &Value) -> Result<Action, Refusal> {
++    let action = serde_json::from_value::<Action>(value.clone())
++        .map_err(|_| Refusal::TargetUnverified)?;
++    if matches!(&action, Action::Type { text } if text.is_empty() || text.chars().count() > 64)
++        || matches!(&action, Action::Hotkey { modifiers, .. } if modifiers.is_empty() || modifiers.len() > 4)
++        || matches!(&action, Action::Drag { steps: Some(steps), .. } if *steps == 0 || *steps > MAX_DRAG_STEPS)
++        || matches!(&action, Action::Drag { duration_ms: Some(duration_ms), .. } if *duration_ms > MAX_DRAG_DURATION_MS)
++    {
++        return Err(Refusal::TargetUnverified);
++    }
++    Ok(action)
 +}
 +
 +impl DesktopControl {
@@ -1113,39 +1596,92 @@ index 0000000..a81a3ef
 +            "The desktop target changed. Observe the desktop again before acting."
 +        }
 +        Refusal::TargetUnverified => "The driver could not verify the desktop input target.",
-+        Refusal::DesktopDragUnsupported => "Full desktop control does not support dragging.",
 +    })
 +    .with_structured(json!({"code":reason.code(), "dispatched":dispatched}))
++}
++
++fn map_action_points(scene: &Scene, action: &Action) -> Result<Vec<(f64, f64)>, Refusal> {
++    action
++        .points()
++        .into_iter()
++        .map(|pixel| {
++            scene
++                .displays
++                .iter()
++                .find_map(|display| display.map_pixel(pixel))
++                .ok_or(Refusal::TargetUnverified)
++        })
++        .collect()
 +}
 +
 +fn checked_targets<'a>(
 +    seen: &Scene,
 +    live: &'a Scene,
 +    points: &[(f64, f64)],
-+) -> Result<Vec<&'a Window>, Refusal> {
++    allow_bare_tail: bool,
++) -> Result<Vec<Option<&'a Window>>, Refusal> {
 +    if seen.displays != live.displays {
 +        return Err(Refusal::TargetChanged);
 +    }
 +    if points.is_empty() {
-+        return Ok(vec![admission::same_target(
++        return Ok(vec![Some(admission::same_target(
 +            seen.focused(),
 +            live.focused(),
-+        )?]);
++        )?)]);
 +    }
 +    points
 +        .iter()
-+        .map(|point| {
-+            admission::same_target(
-+                admission::window_at(&seen.windows, *point),
-+                admission::window_at(&live.windows, *point),
-+            )
++        .enumerate()
++        .map(|(index, point)| {
++            let observed = admission::window_at(&seen.windows, *point);
++            let current = admission::window_at(&live.windows, *point);
++            if allow_bare_tail && index > 0 {
++                admission::same_optional_target(observed, current)
++            } else {
++                admission::same_target(observed, current).map(Some)
++            }
 +        })
 +        .collect()
++}
++
++fn audit_record(
++    session: &str,
++    action: &Action,
++    targets: &[Option<&Window>],
++    points: &[(f64, f64)],
++) -> Value {
++    let identity = targets
++        .iter()
++        .enumerate()
++        .map(|(index, target)| match target {
++            Some(target) => json!({
++                "app": target.app_name,
++                "title": target.title,
++                "pid": target.pid,
++                "window_id": target.window_id,
++                "position": points.get(index),
++            }),
++            None => json!({
++                "app": Value::Null,
++                "title": Value::Null,
++                "pid": Value::Null,
++                "window_id": Value::Null,
++                "position": points.get(index),
++            }),
++        })
++        .collect::<Vec<_>>();
++    json!({
++        "unix_ms": time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000,
++        "session": session,
++        "action": action.name(),
++        "targets": identity,
++    })
 +}
 +
 +fn verify_live_targets(
 +    frame: &Frame,
 +    points: &[(f64, f64)],
++    allow_bare_tail: bool,
 +    policy_path: &Path,
 +) -> Result<Scene, Refusal> {
 +    let scene = &frame.scene;
@@ -1154,11 +1690,11 @@ index 0000000..a81a3ef
 +        return Err(Refusal::TargetChanged);
 +    }
 +    let live = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
-+    checked_targets(scene, &live, points)?;
++    checked_targets(scene, &live, points, allow_bare_tail)?;
 +    // Recheck WindowServer immediately before dispatch; a live read can race
 +    // the capture's layout.
 +    let latest = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
-+    checked_targets(scene, &latest, points)?;
++    checked_targets(scene, &latest, points, allow_bare_tail)?;
 +    if DesktopPolicy::read(policy_path)? != *policy {
 +        return Err(Refusal::TargetChanged);
 +    }
@@ -1175,52 +1711,22 @@ index 0000000..a81a3ef
 +        return Err(Refusal::DesktopSceneUnavailable.into());
 +    }
 +    let scene = &frame.scene;
++    let allow_bare_tail = action.allows_bare_tail();
 +    // The capture was required to have an intact layout. Convert only through
 +    // its per-display transform, then compare to live geometry and targets.
-+    let points = action
-+        .points()
-+        .into_iter()
-+        .map(|pixel| {
-+            scene
-+                .displays
-+                .iter()
-+                .find_map(|display| display.map_pixel(pixel))
-+                .ok_or(Refusal::TargetUnverified)
-+        })
-+        .collect::<Result<Vec<_>, _>>()?;
-+    let latest = verify_live_targets(frame, &points, policy_path)?;
-+    let targets = checked_targets(scene, &latest, &points)?;
-+    let identity = targets
-+        .iter()
-+        .enumerate()
-+        .map(|(index, target)| {
-+            json!({
-+                "app": target.app_name,
-+                "title": target.title,
-+                "pid": target.pid,
-+                "window_id": target.window_id,
-+                "position": points.get(index),
-+            })
-+        })
-+        .collect::<Vec<_>>();
-+    append_audit(
-+        policy_path,
-+        json!({
-+            "unix_ms": time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000,
-+            "session": session,
-+            "action": action.name(),
-+            "targets": identity,
-+        }),
-+    )?;
++    let points = map_action_points(scene, &action)?;
++    let latest = verify_live_targets(frame, &points, allow_bare_tail, policy_path)?;
++    let targets = checked_targets(scene, &latest, &points, allow_bare_tail)?;
++    append_audit(policy_path, audit_record(session, &action, &targets, &points))?;
 +    if frame.expires <= Instant::now() {
 +        return Err(Refusal::TargetChanged.into());
 +    }
-+    let latest = verify_live_targets(frame, &points, policy_path)?;
-+    let targets = checked_targets(scene, &latest, &points)?;
++    let latest = verify_live_targets(frame, &points, allow_bare_tail, policy_path)?;
++    let targets = checked_targets(scene, &latest, &points, allow_bare_tail)?;
 +    use crate::input::{keyboard, mouse};
 +    let interruption = std::cell::Cell::new(None);
 +    let recheck_point = |x, y| {
-+        verify_live_targets(frame, &[(x, y)], policy_path)
++        verify_live_targets(frame, &[(x, y)], false, policy_path)
 +            .map(|_| ())
 +            .map_err(|reason| {
 +                interruption.set(Some(reason));
@@ -1248,14 +1754,66 @@ index 0000000..a81a3ef
 +            )
 +        }
 +        Action::Move { .. } => mouse::move_cursor_desktop(points[0].0, points[0].1),
-+        Action::Key { key } => keyboard::press_key(targets[0].pid, &key, &[]),
++        Action::Drag {
++            button,
++            steps,
++            duration_ms,
++            ..
++        } => {
++            let drag_button = match button {
++                DesktopDragButton::Left => mouse::DragButton::Left,
++                DesktopDragButton::Right => mouse::DragButton::Right,
++                DesktopDragButton::Middle => mouse::DragButton::Middle,
++            };
++            let steps = steps.unwrap_or(DEFAULT_DRAG_STEPS) as usize;
++            let duration_ms = duration_ms.unwrap_or(DEFAULT_DRAG_DURATION_MS);
++            let admit_before_down = || {
++                if frame.expires <= Instant::now() {
++                    interruption.set(Some(Refusal::TargetChanged));
++                    return Err(anyhow::anyhow!("{}", Refusal::TargetChanged.code()));
++                }
++                verify_live_targets(frame, &points, allow_bare_tail, policy_path)
++                    .map(|_| ())
++                    .map_err(|reason| {
++                        interruption.set(Some(reason));
++                        anyhow::anyhow!("{}", reason.code())
++                    })
++            };
++            let admit_step = || match DesktopPolicy::read(policy_path) {
++                Ok(policy) if policy == frame.policy => Ok(()),
++                Ok(_) => {
++                    interruption.set(Some(Refusal::TargetChanged));
++                    Err(anyhow::anyhow!("{}", Refusal::TargetChanged.code()))
++                }
++                Err(reason) => {
++                    interruption.set(Some(reason));
++                    Err(anyhow::anyhow!("{}", reason.code()))
++                }
++            };
++            mouse::drag_at_xy_desktop_guarded(
++                points[0].0,
++                points[0].1,
++                points[1].0,
++                points[1].1,
++                duration_ms,
++                steps,
++                drag_button,
++                admit_before_down,
++                admit_step,
++            )
++        }
++        Action::Key { key } => {
++            let target = targets[0].ok_or(Refusal::TargetUnverified)?;
++            keyboard::press_key(target.pid, &key, &[])
++        }
 +        Action::Hotkey { key, modifiers } => {
++            let target = targets[0].ok_or(Refusal::TargetUnverified)?;
 +            let modifiers = modifiers.iter().map(String::as_str).collect::<Vec<_>>();
-+            keyboard::hotkey(targets[0].pid, &key, &modifiers)
++            keyboard::hotkey(target.pid, &key, &modifiers)
 +        }
 +        Action::Type { text } => {
 +            for character in text.chars() {
-+                let current = verify_live_targets(frame, &points, policy_path)
++                let current = verify_live_targets(frame, &points, false, policy_path)
 +                    .map_err(DispatchError::Interrupted)?;
 +                let window = current.focused().ok_or(DispatchError::Input)?;
 +                keyboard::type_text(window.pid, &character.to_string())
@@ -1295,7 +1853,7 @@ index 0000000..a81a3ef
 +        if self.input {
 +            INPUT.get_or_init(|| ToolDef {
 +                name: INPUT_TOOL.into(),
-+                description: "Dispatch verified clicks, pointer movement, and keyboard input against a recent macOS desktop frame. Desktop dragging is not supported.".into(),
++                description: "Dispatch verified clicks, pointer movement, drags, and keyboard input against a recent macOS desktop frame.".into(),
 +                input_schema: json!({"type":"object", "additionalProperties":false, "required":["session","frame_id","action"], "properties":{
 +                    "session":{"type":"string"}, "frame_id":{"type":"string"}, "action":{"type":"object"},
 +                }}),
@@ -1331,17 +1889,9 @@ index 0000000..a81a3ef
 +            else {
 +                return refusal(Refusal::TargetUnverified);
 +            };
-+            if args["action"]["kind"].as_str() == Some("drag") {
-+                return refusal(Refusal::DesktopDragUnsupported);
-+            }
-+            let Ok(action) = serde_json::from_value::<Action>(args["action"].clone()) else {
++            let Ok(action) = parse_action(&args["action"]) else {
 +                return refusal(Refusal::TargetUnverified);
 +            };
-+            if matches!(&action, Action::Type { text } if text.is_empty() || text.chars().count() > 64)
-+                || matches!(&action, Action::Hotkey { modifiers, .. } if modifiers.is_empty() || modifiers.len() > 4)
-+            {
-+                return refusal(Refusal::TargetUnverified);
-+            }
 +            Some((id, action))
 +        } else {
 +            None
@@ -1394,27 +1944,61 @@ index 0000000..a81a3ef
 +    }
 +
 +    #[tokio::test]
-+    async fn desktop_drag_is_refused_before_observation_or_dispatch() {
++    async fn desktop_drag_validates_arguments_and_requires_a_fresh_frame() {
 +        let directory = tempfile::tempdir().unwrap();
 +        let tool = DesktopTool::new(
 +            Arc::new(DesktopControl::default()),
 +            true,
 +            directory.path().join("missing-policy.json"),
 +        );
-+        let result = tool.invoke(json!({
-+            "_session_id": "fixture",
-+            "frame_id": "unused",
-+            "action": {
-+                "kind": "drag",
-+                "from": {"display_id": 1, "x": 3, "y": 4},
-+                "to": {"display_id": 2, "x": 5, "y": 6},
-+            },
-+        })).await;
-+        assert_eq!(result.is_error, Some(true));
-+        assert_eq!(result.structured_content, Some(json!({
-+            "code": "desktop_drag_unsupported",
-+            "dispatched": false,
-+        })));
++
++        // A valid drag action is no longer refused as desktop_drag_unsupported;
++        // without a matching frame it reports desktop_target_changed cleanly.
++        let valid = tool
++            .invoke(json!({
++                "_session_id": "fixture",
++                "frame_id": "missing-frame",
++                "action": {
++                    "kind": "drag",
++                    "from": {"display_id": 1, "x": 3, "y": 4},
++                    "to": {"display_id": 2, "x": 5, "y": 6},
++                },
++            }))
++            .await;
++        assert_eq!(valid.is_error, Some(true));
++        assert_eq!(
++            valid.structured_content,
++            Some(json!({
++                "code": "desktop_target_changed",
++                "dispatched": false,
++            }))
++        );
++
++        // Bounds and strict field validation refuse invalid drag payloads as target_unverified.
++        for bad_action in [
++            json!({"kind": "drag", "from": {"display_id": 1, "x": 0, "y": 0}}),
++            json!({"kind": "drag", "from": {"display_id": 1, "x": 0, "y": 0}, "to": {"display_id": 1, "x": 10, "y": 10}, "button": "back"}),
++            json!({"kind": "drag", "from": {"display_id": 1, "x": 0, "y": 0}, "to": {"display_id": 1, "x": 10, "y": 10}, "steps": 0}),
++            json!({"kind": "drag", "from": {"display_id": 1, "x": 0, "y": 0}, "to": {"display_id": 1, "x": 10, "y": 10}, "steps": 201}),
++            json!({"kind": "drag", "from": {"display_id": 1, "x": 0, "y": 0}, "to": {"display_id": 1, "x": 10, "y": 10}, "duration_ms": 10001}),
++            json!({"kind": "drag", "from": {"display_id": 1, "x": 0, "y": 0}, "to": {"display_id": 1, "x": 10, "y": 10}, "extra": true}),
++        ] {
++            let result = tool
++                .invoke(json!({
++                    "_session_id": "fixture",
++                    "frame_id": "unused",
++                    "action": bad_action,
++                }))
++                .await;
++            assert_eq!(result.is_error, Some(true));
++            assert_eq!(
++                result.structured_content,
++                Some(json!({
++                    "code": "desktop_target_unverified",
++                    "dispatched": false,
++                }))
++            );
++        }
 +        assert!(!directory.path().join("desktop-input-audit.jsonl").exists());
 +    }
 +
@@ -1424,7 +2008,7 @@ index 0000000..a81a3ef
 +        let mut live = seen.clone();
 +        live.focus = Some((2, 20));
 +        assert_eq!(
-+            checked_targets(&seen, &live, &[]),
++            checked_targets(&seen, &live, &[], false),
 +            Err(Refusal::TargetChanged)
 +        );
 +    }
@@ -1539,6 +2123,183 @@ index 0000000..a81a3ef
 +        assert!(frames.frames.lock().unwrap().contains_key("fixture-a"));
 +        frames.retire_session("fixture-a");
 +        assert!(frames.frames.lock().unwrap().is_empty());
++    }
++
++    #[test]
++    fn drag_maps_cross_display_endpoints_checks_targets_and_emits_audit() {
++        use super::super::desktop_admission::Display;
++        let seen = Scene {
++            displays: vec![
++                Display {
++                    id: 1,
++                    bounds: WindowBounds {
++                        x: 0.0,
++                        y: 0.0,
++                        width: 1512.0,
++                        height: 982.0,
++                    },
++                    width_px: 3024,
++                    height_px: 1964,
++                },
++                Display {
++                    id: 2,
++                    bounds: WindowBounds {
++                        x: -1920.0,
++                        y: -100.0,
++                        width: 1920.0,
++                        height: 1080.0,
++                    },
++                    width_px: 1920,
++                    height_px: 1080,
++                },
++            ],
++            windows: vec![
++                window(1, 10, 0, "Finder", 100.0),
++                Window {
++                    pid: 2,
++                    window_id: 20,
++                    layer: 0,
++                    z_index: 1,
++                    bounds: WindowBounds {
++                        x: -1800.0,
++                        y: -80.0,
++                        width: 500.0,
++                        height: 400.0,
++                    },
++                    app_name: "Browser".into(),
++                    title: "Upload".into(),
++                    bundle_id: Some("com.google.Chrome".into()),
++                },
++            ],
++            focus: Some((1, 10)),
++        };
++
++        // Cross-window, cross-display drag across mixed DPI + negative origin.
++        let drag = parse_action(&json!({
++            "kind": "drag",
++            "from": {"display_id": 1, "x": 300.0, "y": 100.0},
++            "to": {"display_id": 2, "x": 220.0, "y": 60.0},
++            "button": "left",
++            "steps": 10,
++            "duration_ms": 250,
++        }))
++        .unwrap();
++        let points = map_action_points(&seen, &drag).unwrap();
++        assert_eq!(points, vec![(150.0, 50.0), (-1700.0, -40.0)]);
++
++        let targets = checked_targets(&seen, &seen, &points, drag.allows_bare_tail()).unwrap();
++        assert_eq!(targets[0].unwrap().window_id, 10);
++        assert_eq!(targets[1].unwrap().window_id, 20);
++
++        let directory = tempfile::tempdir().unwrap();
++        let policy_path = directory.path().join("desktop-policy.json");
++        let record = audit_record("ses-drag", &drag, &targets, &points);
++        append_audit(&policy_path, record.clone()).unwrap();
++        let audit_line =
++            std::fs::read_to_string(directory.path().join("desktop-input-audit.jsonl")).unwrap();
++        let parsed: Value = serde_json::from_str(&audit_line).unwrap();
++        assert_eq!(parsed["action"], "drag");
++        assert_eq!(parsed["session"], "ses-drag");
++        assert_eq!(parsed["targets"].as_array().unwrap().len(), 2);
++        assert_eq!(parsed["targets"][0]["window_id"], 10);
++        assert_eq!(parsed["targets"][0]["position"], json!([150.0, 50.0]));
++        assert_eq!(parsed["targets"][1]["window_id"], 20);
++        assert_eq!(parsed["targets"][1]["position"], json!([-1700.0, -40.0]));
++
++        // Target changed at destination window refuses before dispatch.
++        let mut live_dest_changed = seen.clone();
++        live_dest_changed.windows[1].title = "Different Tab".into();
++        assert_eq!(
++            checked_targets(&seen, &live_dest_changed, &points, drag.allows_bare_tail()),
++            Err(Refusal::TargetChanged)
++        );
++
++        // Target changed at origin window refuses before dispatch.
++        let mut live_src_changed = seen.clone();
++        live_src_changed.windows[0].bounds.x += 5.0;
++        assert_eq!(
++            checked_targets(&seen, &live_src_changed, &points, drag.allows_bare_tail()),
++            Err(Refusal::TargetChanged)
++        );
++
++        // Drag to bare desktop succeeds when observed and live both have no window at `to`,
++        // but refuses with TargetChanged if a window appears at `to`.
++        let bare_dest_drag = parse_action(&json!({
++            "kind": "drag",
++            "from": {"display_id": 1, "x": 300.0, "y": 100.0},
++            "to": {"display_id": 2, "x": 1800.0, "y": 900.0},
++        }))
++        .unwrap();
++        let bare_points = map_action_points(&seen, &bare_dest_drag).unwrap();
++        assert_eq!(bare_points, vec![(150.0, 50.0), (-120.0, 800.0)]);
++        let bare_targets = checked_targets(
++            &seen,
++            &seen,
++            &bare_points,
++            bare_dest_drag.allows_bare_tail(),
++        )
++        .unwrap();
++        assert_eq!(bare_targets[0].unwrap().window_id, 10);
++        assert!(bare_targets[1].is_none());
++        let bare_record = audit_record("ses-drag", &bare_dest_drag, &bare_targets, &bare_points);
++        assert_eq!(bare_record["targets"][1]["window_id"], Value::Null);
++        assert_eq!(bare_record["targets"][1]["position"], json!([-120.0, 800.0]));
++
++        let mut live_popup_at_bare = seen.clone();
++        live_popup_at_bare.windows.insert(
++            0,
++            Window {
++                pid: 9,
++                window_id: 99,
++                layer: 8,
++                z_index: 0,
++                bounds: WindowBounds {
++                    x: -200.0,
++                    y: 700.0,
++                    width: 200.0,
++                    height: 200.0,
++                },
++                app_name: "Popup".into(),
++                title: "Alert".into(),
++                bundle_id: Some("com.example.popup".into()),
++            },
++        );
++        assert_eq!(
++            checked_targets(
++                &seen,
++                &live_popup_at_bare,
++                &bare_points,
++                bare_dest_drag.allows_bare_tail()
++            ),
++            Err(Refusal::TargetChanged)
++        );
++
++        // Drag starting on bare desktop is refused as TargetUnverified.
++        let bare_origin_drag = parse_action(&json!({
++            "kind": "drag",
++            "from": {"display_id": 2, "x": 1800.0, "y": 900.0},
++            "to": {"display_id": 1, "x": 300.0, "y": 100.0},
++        }))
++        .unwrap();
++        let bare_origin_points = map_action_points(&seen, &bare_origin_drag).unwrap();
++        assert_eq!(
++            checked_targets(
++                &seen,
++                &seen,
++                &bare_origin_points,
++                bare_origin_drag.allows_bare_tail()
++            ),
++            Err(Refusal::TargetUnverified)
++        );
++
++        // Out-of-bounds pixel on either endpoint is refused as TargetUnverified.
++        let bad_to = parse_action(&json!({
++            "kind": "drag",
++            "from": {"display_id": 1, "x": 300.0, "y": 100.0},
++            "to": {"display_id": 2, "x": 1920.0, "y": 0.0},
++        }))
++        .unwrap();
++        assert_eq!(map_action_points(&seen, &bad_to), Err(Refusal::TargetUnverified));
 +    }
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs

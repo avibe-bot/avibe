@@ -19,7 +19,7 @@
         },
         {
           "file": "patches/0003-macos-desktop-control.patch",
-          "sha256": "d2f81f1277a4c77cb4f3f21a4eb38f6148bd20c1dbdc72450a00e4c9361defe0"
+          "sha256": "dce1ed06fb66a73f4f761f5430bed8a234c36100596196e40346b11898e1ad69"
         },
         {
           "file": "patches/0004-macos-dialog-evidence.patch",
@@ -32,6 +32,10 @@
         {
           "file": "patches/0006-macos-dialog-continuation.patch",
           "sha256": "311ccfa590469c4687cb84aad249fce7e0e21b8aa54fc83e6c15d3fa7311affd"
+        },
+        {
+          "file": "patches/0008-macos-desktop-hit-test.patch",
+          "sha256": "4b6e364c5ad88886d77ef6f6b652e84e5a7b00513ee4ba4debeb2ea9789796c5"
         }
       ],
       "patch_order": [
@@ -39,13 +43,14 @@
         "patches/0003-macos-desktop-control.patch",
         "patches/0004-macos-dialog-evidence.patch",
         "patches/0005-macos-desktop-instance-consent.patch",
-        "patches/0006-macos-dialog-continuation.patch"
+        "patches/0006-macos-dialog-continuation.patch",
+        "patches/0008-macos-desktop-hit-test.patch"
       ],
       "desktop_control_profile": {
         "policy": "desktop-control/policy.yaml",
         "policy_sha256": "025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9",
         "tool_snapshot": "desktop-control/tools-v0.31.0.json",
-        "tool_snapshot_sha256": "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
+        "tool_snapshot_sha256": "45fa1c254091cfd36177949461292457e20e10b67bd4606b810c979093c27fe8"
       }
     },
     "windows": {

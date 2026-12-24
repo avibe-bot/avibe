@@ -1,10 +1,10 @@
 /* @vitest-environment jsdom */
 
-// Stream-gap catch-up for experimental flags (`topic_list`):
+// Stream-gap catch-up for experimental flags (`revise_latest` and `topic_list`):
 // when a page slept through an `experiments.changed` broadcast, reconnecting
 // reads `/api/session` quietly for both local and remote readers and announces
-// iff the flag differs from what the mounted shell currently shows, turning the
-// shell over in place without remounting or losing input.
+// once iff either flag changed from the last authoritative `/api/session` read,
+// turning the mounted shell over in place without remounting or losing input.
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useEffect, useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -77,6 +77,7 @@ import { ApiProvider, useApi } from '@/context/ApiContext';
 import { EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
+import { useReviseLatestEnabled } from '@/lib/useReviseLatestEnabled';
 
 const json = (body: unknown, statusCode = 200) =>
   new Response(JSON.stringify(body), {
@@ -84,7 +85,7 @@ const json = (body: unknown, statusCode = 200) =>
     headers: { 'Content-Type': 'application/json' },
   });
 
-const localSession = (flags: { topic_list?: boolean } = {}) => ({
+const localSession = (flags: { revise_latest?: boolean; topic_list?: boolean } = {}) => ({
   remote: false as const,
   instance_kind: 'personal' as const,
   instance_role: 'owner' as const,
@@ -93,7 +94,7 @@ const localSession = (flags: { topic_list?: boolean } = {}) => ({
   ...flags,
 });
 
-const remoteSession = (flags: { topic_list?: boolean } = {}) => ({
+const remoteSession = (flags: { revise_latest?: boolean; topic_list?: boolean } = {}) => ({
   remote: true as const,
   authenticated: true as const,
   email: 'owner@example.com',
@@ -120,6 +121,7 @@ function listenAnnouncements() {
 function mountLiveApp(mountCounter: { count: number }) {
   const Shell = () => {
     const api = useApi();
+    const reviseLatest = useReviseLatestEnabled();
     const topicList = useTopicListEnabled();
     const [draft, setDraft] = useState('');
     useEffect(() => {
@@ -128,6 +130,7 @@ function mountLiveApp(mountCounter: { count: number }) {
     }, [api]);
     return (
       <div>
+        <div data-testid="revise">{reviseLatest ? 'on' : 'off'}</div>
         <div data-testid="topics">{topicList ? 'on' : 'off'}</div>
         <input
           aria-label="Draft"
@@ -159,20 +162,34 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-describe('workbenchEvents stream-gap catch-up for topic_list', () => {
+describe('workbenchEvents stream-gap catch-up for experiments', () => {
   it.each([
+    {
+      name: 'remote reader catches revise_latest after a stream gap',
+      makeSession: remoteSession,
+      changedFlags: { revise_latest: true },
+      testId: 'revise',
+    },
     {
       name: 'remote reader catches topic_list after a stream gap',
       makeSession: remoteSession,
       changedFlags: { topic_list: true },
+      testId: 'topics',
+    },
+    {
+      name: 'local reader catches revise_latest after a stream gap',
+      makeSession: localSession,
+      changedFlags: { revise_latest: true },
+      testId: 'revise',
     },
     {
       name: 'local reader catches topic_list after a stream gap',
       makeSession: localSession,
       changedFlags: { topic_list: true },
+      testId: 'topics',
     },
   ])('$name without remounting the shell or losing typed input', async ({
-    makeSession, changedFlags,
+    makeSession, changedFlags, testId,
   }) => {
     let currentSession: unknown = makeSession();
     apiFetch.mockImplementation(async (path: string) => {
@@ -186,7 +203,7 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
     const mounts = { count: 0 };
     try {
       mountLiveApp(mounts);
-      expect((await screen.findByTestId('topics')).textContent).toBe('off');
+      expect((await screen.findByTestId(testId)).textContent).toBe('off');
       await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
       expect(mounts.count).toBe(1);
 
@@ -199,7 +216,7 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
         FakeEventSource.instances[0].emit('connected', { sub_id: 1, source: 'controller' });
       });
 
-      await waitFor(() => expect(screen.getByTestId('topics').textContent).toBe('on'));
+      await waitFor(() => expect(screen.getByTestId(testId).textContent).toBe('on'));
       expect(announcements.count()).toBe(1);
       expect(mounts.count).toBe(1);
       expect((screen.getByLabelText('Draft') as HTMLInputElement).value).toBe('unsent note across sleep');
@@ -210,14 +227,14 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
 
   it('announces nothing before any authoritative /api/session read, when flags are unchanged, or when the quiet read fails', async () => {
     apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/session') return json(localSession({ topic_list: true }));
+      if (path === '/api/session') return json(localSession({ revise_latest: true, topic_list: true }));
       if (path === '/api/asr/status') return json({ consent: 'granted' });
       return json({ ok: true });
     });
 
     const announcements = listenAnnouncements();
     try {
-      // No mounted shell yet: stream gap stays silent.
+      // No non-quiet /api/session read yet: stream gap stays silent.
       const BareSubscriber = () => {
         const api = useApi();
         useEffect(() => api.connectWorkbenchEvents({}), [api]);
@@ -250,7 +267,7 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
       });
 
       mountLiveApp({ count: 0 });
-      expect((await screen.findByTestId('topics')).textContent).toBe('off');
+      expect((await screen.findByTestId('revise')).textContent).toBe('off');
       await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
 
       const sessionCallsBeforeGap = apiFetch.mock.calls.filter(([p]) => p === '/api/session').length;
@@ -290,20 +307,22 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
     const mounts = { count: 0 };
     try {
       mountLiveApp(mounts);
-      expect((await screen.findByTestId('topics')).textContent).toBe('off');
+      expect((await screen.findByTestId('revise')).textContent).toBe('off');
       await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
 
-      currentSession = localSession({ topic_list: true });
+      // Switch turns on elsewhere, then two reconnect gaps happen back-to-back while the page still shows off.
+      currentSession = localSession({ revise_latest: true });
       act(() => {
         FakeEventSource.instances[0].emit('connected', { sub_id: 1, source: 'controller' });
         FakeEventSource.instances[0].emit('connected', { sub_id: 2, source: 'controller' });
       });
 
-      await waitFor(() => expect(screen.getByTestId('topics').textContent).toBe('on'));
+      await waitFor(() => expect(screen.getByTestId('revise').textContent).toBe('on'));
       expect(announcements.count()).toBeGreaterThanOrEqual(1);
       expect(announcements.count()).toBeLessThanOrEqual(2);
       expect(mounts.count).toBe(1);
 
+      // Once the page shows the new value, another gap announces nothing.
       const settledCount = announcements.count();
       const sessionCallsBeforeThirdGap = apiFetch.mock.calls.filter(([p]) => p === '/api/session').length;
       act(() => {
@@ -330,12 +349,12 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
     let exposedApi: ReturnType<typeof useApi> | null = null;
     const Probe = () => {
       const api = useApi();
-      const topicList = useTopicListEnabled();
+      const reviseLatest = useReviseLatestEnabled();
       useEffect(() => {
         exposedApi = api;
         return api.connectWorkbenchEvents({});
       }, [api]);
-      return <div data-testid="topics">{topicList ? 'on' : 'off'}</div>;
+      return <div data-testid="revise">{reviseLatest ? 'on' : 'off'}</div>;
     };
 
     render(
@@ -348,19 +367,21 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
       </ApiProvider>,
     );
 
-    expect((await screen.findByTestId('topics')).textContent).toBe('off');
+    expect((await screen.findByTestId('revise')).textContent).toBe('off');
     await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
 
-    currentSession = localSession({ topic_list: true });
+    // Switch turns ON; another consumer calls getAuthSession() directly without updating AuthGuard's shell.
+    currentSession = localSession({ revise_latest: true });
     await act(async () => {
       await exposedApi!.getAuthSession();
     });
-    expect(screen.getByTestId('topics').textContent).toBe('off');
+    expect(screen.getByTestId('revise').textContent).toBe('off');
 
+    // The next stream gap compares against what the page actually shows (off) and turns the page over.
     act(() => {
       FakeEventSource.instances[0].emit('connected', { sub_id: 1, source: 'controller' });
     });
-    await waitFor(() => expect(screen.getByTestId('topics').textContent).toBe('on'));
+    await waitFor(() => expect(screen.getByTestId('revise').textContent).toBe('on'));
   });
 
   it('still turns the page over when a non-quiet read starts and lands while a gap read is in flight', async () => {
@@ -385,12 +406,12 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
     let exposedApi: ReturnType<typeof useApi> | null = null;
     const Probe = () => {
       const api = useApi();
-      const topicList = useTopicListEnabled();
+      const reviseLatest = useReviseLatestEnabled();
       useEffect(() => {
         exposedApi = api;
         return api.connectWorkbenchEvents({});
       }, [api]);
-      return <div data-testid="topics">{topicList ? 'on' : 'off'}</div>;
+      return <div data-testid="revise">{reviseLatest ? 'on' : 'off'}</div>;
     };
 
     render(
@@ -403,10 +424,11 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
       </ApiProvider>,
     );
 
-    expect((await screen.findByTestId('topics')).textContent).toBe('off');
+    expect((await screen.findByTestId('revise')).textContent).toBe('off');
     await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
 
-    currentSession = localSession({ topic_list: true });
+    // Switch turns ON; a gap read starts and stays in flight while a non-quiet read starts and lands.
+    currentSession = localSession({ revise_latest: true });
     deferNextSession = true;
     act(() => {
       FakeEventSource.instances[0].emit('connected', { sub_id: 1, source: 'controller' });
@@ -416,11 +438,12 @@ describe('workbenchEvents stream-gap catch-up for topic_list', () => {
     await act(async () => {
       await exposedApi!.getAuthSession();
     });
-    expect(screen.getByTestId('topics').textContent).toBe('off');
+    expect(screen.getByTestId('revise').textContent).toBe('off');
 
+    // Now the in-flight gap read lands and turns the page over.
     await act(async () => {
-      resolveDeferredGapRead(json(localSession({ topic_list: true })));
+      resolveDeferredGapRead(json(localSession({ revise_latest: true })));
     });
-    await waitFor(() => expect(screen.getByTestId('topics').textContent).toBe('on'));
+    await waitFor(() => expect(screen.getByTestId('revise').textContent).toBe('on'));
   });
 });

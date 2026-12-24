@@ -625,6 +625,13 @@ const PetSurface: React.FC = () => {
     }
   }, [api, binding, canChat, data, draftReferences, epoch, setComposing, setDetailOpen, setPanel, setUncertain]);
   const reviseLatestEnabled = useReviseLatestEnabled();
+  const { refreshTail } = data;
+  const prevReviseLatestRef = useRef(reviseLatestEnabled);
+  useEffect(() => {
+    const prev = prevReviseLatestRef.current;
+    prevReviseLatestRef.current = reviseLatestEnabled;
+    if (!prev && reviseLatestEnabled) refreshTail();
+  }, [refreshTail, reviseLatestEnabled]);
   const submit = async () => {
     const submitted = draft;
     // Dictated and sent as it was heard: the Agent is told it may hold recognition errors.

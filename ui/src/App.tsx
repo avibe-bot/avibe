@@ -81,7 +81,7 @@ import { ComposerBridgeProvider } from './context/ComposerBridgeProvider';
 import { UnsavedChangesProvider } from './context/UnsavedChangesProvider';
 import { AgentationToggle } from './components/AgentationToggle';
 import { PwaLoopbackLinkGuard } from './components/PwaLoopbackLinkGuard';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
     checkRemoteAuthForPath,
@@ -375,8 +375,8 @@ const SIGNAL_RECHECK_WINDOW_MS = 60_000;
 function authorityOf(session: SessionInfo | null): string {
     if (!session) return '';
     return JSON.stringify(session, (key, value: unknown) => {
-        // The topic list turns over in the mounted shell, with what stands in an input.
-        if (key === 'session_expires_at' || key === 'topic_list') return undefined;
+        // Experimental UI switches turn over in the mounted shell, with what stands in an input.
+        if (key === 'session_expires_at' || key === 'topic_list' || key === 'revise_latest') return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
@@ -469,7 +469,8 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
     }, [isSetupRoute]);
 
     // Declared before the check below, so that check reads what this render shows.
-    useEffect(() => {
+    // Layout effect: an experiment event firing right after commit must see `'ready'`.
+    useLayoutEffect(() => {
         guardStatusRef.current = guardStatus;
     }, [guardStatus]);
 

@@ -325,6 +325,9 @@ describe('PartnerMailbox (Cut 1)', () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await screen.findByText('helper@studio');
+    // Focus lands on the section heading instead of falling onto document.body.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.textContent).toContain('邮箱');
     expect(screen.getByText('写信用这个')).toBeTruthy();
     expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
   });
@@ -1277,7 +1280,13 @@ describe('PartnerMailbox (Cut 2: multi-name, notes, writes-from, remove & restor
     const api = { connectWorkbenchEvents: connectEventsSpy } as unknown as ApiContextType;
     const { unmount } = render(
       <InstanceAuthorizationContext.Provider
-        value={{ authorizationState: 'current', capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true }}
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          letters: true,
+        }}
       >
         <ApiContext.Provider value={api}>
           <RouteSurfaceActiveContext.Provider value={true}>

@@ -317,6 +317,7 @@ class ScheduledTaskStore:
         expected_schedule_generation: Optional[dict[str, str]] = None,
         expected_terminal_run_id: Optional[str] = None,
         retry_busy: bool = False,
+        reset_clock: bool = False,
     ) -> bool:
         """Persist a whole task row; ``False`` means the guard refused the write.
 
@@ -361,6 +362,7 @@ class ScheduledTaskStore:
                     expected_schedule_generation=expected_schedule_generation,
                     expected_terminal_run_id=expected_terminal_run_id,
                     retry_busy=retry_busy,
+                    reset_clock=reset_clock or (expect.enabled and not task.enabled and task.schedule_type == "cron"),
                 )
             else:
                 # No agent-guard kwargs: the only caller that passes a queued run is
@@ -565,7 +567,7 @@ class ScheduledTaskStore:
         if not enabled and task.retirement_reason == TASK_RETIREMENT_SCHEDULE_CONSUMED:
             task.metadata[TASK_PAUSED_AFTER_CONSUMPTION] = "paused"
         task.updated_at = _utc_now_iso()
-        if not self._write_task(task, expect):
+        if not self._write_task(task, expect, reset_clock=enabled and not expect.enabled):
             # A pause/resume that lost to a teardown must not be reported as applied:
             # this write also restores ``last_error`` and ``session_id`` from the stale
             # mirror, so letting it "succeed" would erase the reclaim's pause reason.
@@ -702,6 +704,7 @@ class ScheduledTaskStore:
             expect,
             expected_enabled_agent_id=expected_enabled_agent_id,
             expected_reference_agent_id=expected_reference_agent_id,
+            reset_clock=True,
         ):
             # The edit did NOT land, and its payload would have restored the Session
             # binding, enabled state and reclaim snapshot the teardown just changed.

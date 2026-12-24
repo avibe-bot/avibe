@@ -8,7 +8,7 @@ import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
 import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
-import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
+import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isRetryDoneFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { isRetryInput } from '../../lib/chatTrigger';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
@@ -992,7 +992,10 @@ export const Transcript = memo(function Transcript({
           onResetConversation={
             onResetConversation && index === latestResetFailureIndex ? onResetConversation : undefined
           }
-          retryDisabled={isNotifyMessageType(message.type) && (working || index < latestRetryBoundary)}
+          retryDisabled={
+            isNotifyMessageType(message.type)
+            && (working || index < latestRetryBoundary || isRetryDoneFailureNotice(message))
+          }
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
           onOpenLocalFile={openLocalFile}
