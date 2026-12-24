@@ -2503,7 +2503,8 @@ def test_binding_transition_initializes_sqlite_before_taking_config_lock(monkeyp
             yield
 
     monkeypatch.setattr("storage.importer.ensure_sqlite_state", tracking_ensure)
-    monkeypatch.setattr("config.v2_config.config_file_lock", tracking_lock)
+    # The custody wrapper holds the actual config lock after pinning the binding.
+    monkeypatch.setattr("vibe.system_secrets.config_file_lock", tracking_lock)
     monkeypatch.setattr(
         "storage.remote_access_authorization_service._ensure_sqlite_state",
         lambda: tracking_ensure(),
