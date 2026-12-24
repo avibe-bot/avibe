@@ -851,6 +851,44 @@ describe('AddApiKeyDialog · replacement', () => {
       expect(screen.queryByRole('button', { name: /^Retry$|^重试$/i }) !== null).toBe(retries);
     },
   );
+
+  it('focuses the new key field on a second open after a successful replacement', async () => {
+    vi.spyOn(modelsApi, 'replaceCredential').mockResolvedValueOnce({
+      source: successfulReplacementSource(),
+      removed_hops: [],
+      interrupted: [],
+    });
+    const settlement = replacementSettlement();
+    const trackMutation: TrackSourceMutation = (work) => work(blockedSource, settlement);
+    const onClose = vi.fn();
+    const view = (open: boolean) => (
+      <I18nextProvider i18n={i18n}>
+        <AddApiKeyDialog
+          mode="replace"
+          open={open}
+          source={blockedSource}
+          trackMutation={trackMutation}
+          onClose={onClose}
+        />
+      </I18nextProvider>
+    );
+
+    const { rerender } = render(view(true));
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText(/^New API key$|^新的 API Key$/i), 'sk-first');
+    await user.click(screen.getByRole('button', { name: /^Replace$|^更换$/i }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+
+    rerender(view(false));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    rerender(view(true));
+
+    const keyInput = screen.getByLabelText(/^New API key$|^新的 API Key$/i) as HTMLInputElement;
+    expect(keyInput.disabled).toBe(false);
+    expect(document.activeElement).toBe(keyInput);
+  });
 });
 
 describe('AddApiKeyDialog · vendor accessibility', () => {

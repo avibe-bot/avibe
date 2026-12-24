@@ -7,6 +7,8 @@ import { apiFailure, modelsApi } from './modelsApi';
 import { beginRegionRead, foldRegionRead, loadingRegion, readRegion, readyRegion, settleRegionRead, type RegionRead } from './regionRead';
 import type { HostedToolClear, HostedToolName, HostedToolPut, HostedToolsStatus } from './types';
 
+const LOADING_HOSTED_TOOLS = loadingRegion<HostedToolsStatus>();
+
 /**
  * The hosted-tools read, shared by Tools, Sources activation, and Source detail.
  *
@@ -33,8 +35,6 @@ import type { HostedToolClear, HostedToolName, HostedToolPut, HostedToolsStatus 
  * that is itself out of date (being re-read, or kept after its read failed)
  * holds every tool it shows the same way, for the same reason.
  */
-const LOADING_HOSTED_TOOLS = loadingRegion<HostedToolsStatus>();
-
 export function useHostedTools(active: boolean, revision: string | null = null, surface: string | null = null) {
   const { t } = useTranslation();
   const { showToast } = useToast();
