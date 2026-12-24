@@ -1315,11 +1315,7 @@ export const ChatPage: React.FC = () => {
     // A run the list already shows opens as running: the dots and Stop are in
     // place at once, and the bootstrap's turn state corrects them. The list's
     // live row wins over the snapshot's; a Session it shows idle opens idle.
-    const projectsTree = getProjectsTree();
-    const projectId = snapshot.session.project_id;
-    const listed = projectId
-      ? projectsTree?.sessionsOf(projectId).sessions?.find((row) => row.id === snapshot.session.id)
-      : undefined;
+    const listed = listedSession(getProjectsTree(), snapshot.session.id, snapshot.session.project_id);
     if (!turnKnownRef.current && (listed ?? snapshot.session).agent_status === 'running') {
       workingSeededRef.current = true;
       // Not a send: no registration grace holds back an idle answer.
