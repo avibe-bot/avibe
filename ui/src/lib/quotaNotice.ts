@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 
-import { isBackendFailureNotice } from './chatMessageTypes';
+import { canCarryQuotaNotice } from './chatMessageTypes';
 
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 const HAS_TZ_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
@@ -20,7 +20,7 @@ type QuotaNoticePayload = {
 };
 
 function readQuotaNotice(message: QuotaNoticeCandidate): QuotaNoticePayload | null {
-  if (!isBackendFailureNotice(message)) return null;
+  if (!canCarryQuotaNotice(message)) return null;
   const content = message.content;
   if (!content || typeof content !== 'object') return null;
   const raw = content as {
