@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
@@ -13,6 +13,7 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
   const [pending, setPending] = useState<string>();
   const [revision, setRevision] = useState(0);
   const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/browser-handovers`;
+  const observedEndpoint = useRef<string | null>(null);
 
   useEffect(() => {
     if (!active) return;
@@ -23,7 +24,10 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
         const response = await apiFetch(endpoint, { cache: 'no-store', signal: controller.signal });
         if (response.status === 403 || response.status === 404) {
           if (!controller.signal.aborted) setHandovers([]);
-          return;
+          // A session with a known projection can receive a new handover
+          // after access is reopened. Do not poll an unavailable feature on
+          // a fresh page, or retry an explicit authorization denial.
+          if (response.status === 403 || observedEndpoint.current !== endpoint) return;
         }
         if (response.status === 503
             && (await response.json().catch(() => null))?.code === 'browser_access_disabled') {
@@ -32,7 +36,10 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
         if (response.ok) {
           const data = await response.json() as { handovers?: Handover[] } | null;
           if (!Array.isArray(data?.handovers)) return;
-          if (!controller.signal.aborted) setHandovers(data.handovers);
+          if (!controller.signal.aborted) {
+            observedEndpoint.current = endpoint;
+            setHandovers(data.handovers);
+          }
         }
       } catch {
         // Keep Take back visible through a transient instance connection loss.

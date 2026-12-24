@@ -62,6 +62,9 @@ export const SettingsServicePage: React.FC = () => {
   }, [api]);
 
   const { isRunning, isMigrating, isStarting } = resolveServiceDisplayState(status, readiness);
+  // Runtime changes trigger a read; only the setting endpoint can say the
+  // saved browser decision has been loaded by both processes.
+  const browserRuntimeRevision = [readiness.state, status.service_pid ?? status.pid, status.ui_pid].join(':');
   const startupRefusalMessage = !isMigrating ? formatStartupRefusalMessage(status, t) : null;
   // Where the server listens decides who can reach this computer: the Owner's to change.
   const { capabilities } = useInstanceAuthorization();
@@ -372,7 +375,10 @@ export const SettingsServicePage: React.FC = () => {
         />
         {/* ui/design: settings/service/browser-extension */}
         {config?.capabilities?.browser_channel_settings === true && (
-          <BrowserExtensionSettingRow onAvailability={setBrowserAccessAvailable} />
+          <BrowserExtensionSettingRow
+            runtimeRevision={browserRuntimeRevision}
+            onAvailability={setBrowserAccessAvailable}
+          />
         )}
         {/* ui/design: settings/service/browser-lan */}
         {canChangeListener && config?.capabilities?.browser_lan === true

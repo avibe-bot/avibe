@@ -2139,6 +2139,82 @@ describe('desktop mini v2 interaction contract', () => {
     });
   });
 
+  it('holds Pet quick replies for ~530 ms when a visible message revision rises (both N->N and 0->N buttons)', async () => {
+    reviseLatest = true;
+    // 1. N -> N buttons on rev 1 -> rev 2.
+    const rev1 = message('q_hold', 'S', {
+      text: 'Version 1 question',
+      revision: 1,
+      content: { quick_replies: ['Confirm', 'Cancel'] },
+    });
+    const rev2 = message('q_hold', 'S', {
+      text: 'Version 2 revised question',
+      revision: 2,
+      revised_at: '2026-12-23T04:42:00Z',
+      content: { quick_replies: ['Confirm', 'Cancel'] },
+    });
+    tails.S = [message('u1', 'S', { author: 'user', type: 'user' }), rev1];
+    mainSession('S');
+    const view1 = render(<PetPage />);
+    await showDetail();
+    const confirmBtn = (await screen.findByRole('button', { name: 'Confirm' })) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await emit((h) => h.onMessageUpdated?.(rev2));
+      await waitFor(() =>
+        expect(view1.container.querySelector('[data-quick-replies-held]')).not.toBeNull(),
+      );
+      const btnDuring = view1.container.querySelector('[data-quick-replies] button') as HTMLButtonElement;
+      expect(btnDuring.disabled).toBe(true);
+      fireEvent.click(btnDuring);
+      expect(api.sendSessionMessage).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(560);
+      });
+      expect(view1.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      expect(btnDuring.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      view1.unmount();
+    }
+
+    // 2. 0 -> N buttons appearing on rev 1 -> rev 2.
+    const noBtnRev1 = message('q_hold_0n', 'S', {
+      text: 'Version 1 without buttons',
+      revision: 1,
+      content: {},
+    });
+    const withBtnRev2 = message('q_hold_0n', 'S', {
+      text: 'Version 2 with new buttons',
+      revision: 2,
+      revised_at: '2026-12-23T04:43:00Z',
+      content: { quick_replies: ['Approve'] },
+    });
+    tails.S = [message('u2', 'S', { author: 'user', type: 'user' }), noBtnRev1];
+    mainSession('S');
+    const view2 = render(<PetPage />);
+    await showDetail();
+    expect(view2.container.querySelector('[data-quick-replies]')).toBeNull();
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await emit((h) => h.onMessageUpdated?.(withBtnRev2));
+      await waitFor(() =>
+        expect(view2.container.querySelector('[data-quick-replies-held]')).not.toBeNull(),
+      );
+      act(() => {
+        vi.advanceTimersByTime(560);
+      });
+      expect(view2.container.querySelector('[data-quick-replies-held]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      view2.unmount();
+    }
+  });
+
   it('sends metadata.held_revision on Pet typed and dictated submits when revise_latest is on, and exact today bodies when off', async () => {
     const rev1 = message('m_pet_bot', 'S', {
       text: 'Version 1',

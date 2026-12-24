@@ -2,7 +2,7 @@
 /* @vitest-environment-options {"url": "http://127.0.0.1:5123/settings/service"} */
 
 import { createInstance } from 'i18next';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
 const statusContext = vi.hoisted(() => ({
-  status: { state: 'running', service_pid: 4321 },
+  status: { state: 'running', service_pid: 4321, ui_pid: 4320 },
   health: true,
   readiness: undefined as ServiceReadiness | undefined,
   refreshStatus: vi.fn(),
@@ -44,18 +44,21 @@ const renderPage = (lng: 'en' | 'zh' = 'en') => {
     interpolation: { escapeValue: false },
     initImmediate: false,
   });
-  return render(
+  const page = () => (
     <I18nextProvider i18n={i18n}>
       <MemoryRouter>
         <SettingsServicePage />
       </MemoryRouter>
-    </I18nextProvider>,
+    </I18nextProvider>
   );
+  const result = render(page());
+  return { ...result, updateStatus: () => result.rerender(page()) };
 };
 
 afterEach(() => {
   cleanup();
-  statusContext.status = { state: 'running', service_pid: 4321 };
+  vi.useRealTimers();
+  statusContext.status = { state: 'running', service_pid: 4321, ui_pid: 4320 };
   statusContext.readiness = undefined;
   authorization.capabilities = { is_instance_owner: true };
   vi.clearAllMocks();
@@ -84,7 +87,7 @@ describe('service control refused by the server', () => {
 
   it('tells the person the start did not happen and why', async () => {
     api.getConfig.mockResolvedValue({ ui: {} });
-    statusContext.status = { state: 'stopped', service_pid: 4321 };
+    statusContext.status = { state: 'stopped', service_pid: 4321, ui_pid: 4320 };
     // What StatusProvider.control throws for the 409 /api/control answers when
     // the service running here is not this desktop Runtime's.
     statusContext.control.mockRejectedValue(
@@ -176,6 +179,57 @@ describe('the console server address for someone who is not the owner', () => {
 });
 
 describe('browser extension access', () => {
+  it('refreshes the saved setting on the same page as both processes restart', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    statusContext.control.mockResolvedValue({});
+    let activation = 'restart_required';
+    apiFetch.mockImplementation(async () => Response.json({ enabled: true, activation }));
+    const page = renderPage();
+
+    expect(await screen.findByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: en.common.restart }));
+    expect(statusContext.control).toHaveBeenCalledWith('restart');
+
+    activation = 'unknown';
+    statusContext.status = { state: 'restarting', service_pid: 4321, ui_pid: 4320 };
+    page.updateStatus();
+    expect(await screen.findByText(en.settings.browserExtensionStatusUnknown)).toBeTruthy();
+
+    activation = 'restart_required';
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4320 };
+    page.updateStatus();
+    expect(await screen.findByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+
+    activation = 'applied';
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4323 };
+    page.updateStatus();
+    expect(await screen.findByText(en.settings.browserExtensionApplied)).toBeTruthy();
+    expect(screen.getByRole('switch', { name: en.settings.browserExtensionTitle }).getAttribute('aria-checked')).toBe('true');
+  });
+
+  it.each([503, 'unknown'])('finishes restart readback when the first read after startup returns %s', async (firstRead) => {
+    vi.useFakeTimers();
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    statusContext.control.mockResolvedValue({});
+    apiFetch
+      .mockResolvedValueOnce(Response.json({ enabled: true, activation: 'restart_required' }))
+      .mockResolvedValueOnce(firstRead === 503
+        ? Response.json({}, { status: 503 })
+        : Response.json({ enabled: true, activation: firstRead }))
+      .mockResolvedValueOnce(Response.json({ enabled: true, activation: 'applied' }));
+    const page = renderPage();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(en.settings.browserExtensionRestart)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.common.restart }));
+    statusContext.status = { state: 'running', service_pid: 4322, ui_pid: 4323 };
+    page.updateStatus();
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.queryByText(en.settings.browserExtensionApplied)).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.getByText(en.settings.browserExtensionApplied)).toBeTruthy();
+  });
+
   it('shows the saved default and restart instruction, then reflects the owner PUT response', async () => {
     api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
     apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false, activation: 'applied', can_enable: true })))
@@ -445,7 +499,7 @@ describe('database migrating state in Settings > Service', () => {
 
   it('overrides a stale cached running status when readiness reports database_migrating', async () => {
     api.getConfig.mockResolvedValue({ ui: {} });
-    statusContext.status = { state: 'running', service_pid: 4321 };
+    statusContext.status = { state: 'running', service_pid: 4321, ui_pid: 4320 };
     statusContext.readiness = MIGRATING_SERVICE_READINESS;
 
     renderPage('en');

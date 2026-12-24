@@ -99,7 +99,8 @@ describe('apiFetch remote auth recovery', () => {
         vi.fn(async () => Response.json({ error }, { status: 401 })),
       );
 
-      const response = await apiFetch('/api/inbox');
+      const response = await apiFetch(error === 'remote_access_login_required'
+        ? '/api/sessions/example/browser-handovers' : '/api/inbox');
 
       expect(response.status).toBe(401);
       await vi.waitFor(() => expect(remoteAuth.reportRemoteAuthorizationState).toHaveBeenCalledWith(

@@ -32,6 +32,28 @@ def _supervisor_isolation_kwargs() -> dict[str, object]:
     return {"start_new_session": True}
 
 
+def _atomic_write_pid_snippet(path: Path) -> str:
+    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    return (
+        f"tmp = Path({str(tmp)!r}); "
+        f"tmp.write_text(str(os.getpid()), encoding='utf-8'); "
+        f"os.replace(tmp, {str(path)!r}); "
+    )
+
+
+def _wait_for_pid_file(path: Path, *, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+            if text:
+                return int(text)
+        except (FileNotFoundError, ValueError):
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for valid pid in {path}")
+
+
 def test_watch_worker_hides_supervisor_identity_and_preserves_empty_arguments() -> None:
     marker = "supervisor-only-marker"
     env = dict(os.environ)
@@ -163,8 +185,8 @@ def test_posix_watch_worker_survives_term_until_waiter_exits(tmp_path: Path) -> 
                 (
                     "import os,signal,time; from pathlib import Path; "
                     "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                    f"Path({str(waiter_pid_path)!r}).write_text(str(os.getpid())); "
-                    "time.sleep(30)"
+                    + _atomic_write_pid_snippet(waiter_pid_path)
+                    + "time.sleep(30)"
                 ),
             ],
             shell_command=None,
@@ -173,10 +195,7 @@ def test_posix_watch_worker_survives_term_until_waiter_exits(tmp_path: Path) -> 
     process.stdin.close()
 
     try:
-        deadline = time.monotonic() + 5
-        while not waiter_pid_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        waiter_pid = int(waiter_pid_path.read_text())
+        waiter_pid = _wait_for_pid_file(waiter_pid_path)
         os.killpg(process.pid, signal.SIGTERM)
         time.sleep(0.2)
         assert process.poll() is None
@@ -253,8 +272,8 @@ def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
                 (
                     "import os,signal,time; from pathlib import Path; "
                     "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                    f"Path({str(waiter_pid_path)!r}).write_text(str(os.getpid())); "
-                    "time.sleep(30)"
+                    + _atomic_write_pid_snippet(waiter_pid_path)
+                    + "time.sleep(30)"
                 ),
             ],
             shell_command=None,
@@ -263,10 +282,7 @@ def test_posix_watch_worker_leaves_identity_anchor_if_supervisor_is_killed(
     process.stdin.close()
 
     try:
-        deadline = time.monotonic() + 5
-        while not waiter_pid_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        waiter_pid = int(waiter_pid_path.read_text())
+        waiter_pid = _wait_for_pid_file(waiter_pid_path)
         identity = psutil.Process(process.pid)
         expected = PersistedProcessIdentity(
             pid=process.pid,
