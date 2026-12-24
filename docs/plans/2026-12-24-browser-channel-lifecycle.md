@@ -33,12 +33,18 @@ matches before a new Controller can publish. A supported offline SQLite restore
 stamps a separate witness before swapping the file; replacing the image with
 an older copy also breaks the checkpoint comparison. Neither the checkpoint
 nor the restore witness is part of a SQLite backup. A definitive ordering
-refusal stops publication and latches the pairing in that checkpoint. Restart,
-Off/On, and retry will not clear it. The owner can still turn access off.
+refusal stops publication and latches the pairing in that checkpoint, with an
+independent SQLite fallback if the config lock or checkpoint write fails. A
+pending marker created outside SQLite before the PUT also blocks a later sender
+if the first process died or neither refusal write committed. A live sender
+holds the existing registration lock until it has handled the reply. Restart,
+Off/On, and retry will not clear an unresolved marker. The owner can still turn
+access off.
 
 Recovery uses a verified new pairing. Runtime authentication uses the new
-device secret; when an old account binding is known, the endpoint must return
-a different binding before the checkpoint can resume ordinary publication.
+device secret. The first registration in the new pairing is identity-only;
+when an old account binding is known, the endpoint must return a different
+binding before the checkpoint can resume publishing local addresses.
 Preserving the same pairing through a deliberate rollback of the whole machine
 would need a server-side atomic claim. Keep that as a future #6212 option;
 never guess the account watermark or send an unsequenced retry.

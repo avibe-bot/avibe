@@ -16,6 +16,7 @@ const blockedText = {
   config: 'settings.browserExtensionReadConfigFailed',
   pairing_changed: 'settings.browserExtensionPairingChanged',
   publication_pairing_required: 'settings.browserExtensionPublicationPairingRequired',
+  publication_pairing_verifying: 'settings.browserExtensionPublicationPairingVerifying',
   paused: 'settings.browserExtensionPaused',
   unpaired: 'settings.browserExtensionUnpaired',
 } as const;

@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import stat
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from sqlite3 import Error as SQLiteError
 from urllib.parse import urlsplit
@@ -23,7 +24,7 @@ from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import browser_publication, device_channel_registry
 from storage.db import get_cached_sqlite_engine
-from storage.lock import MigrationFileLock, MigrationLockTimeout
+from storage.lock import MigrationLockTimeout
 from vibe import browser_channel_custody as custody
 from vibe.account_assertion import verify_rs256_assertion
 from vibe.account_session_revoke import pairing_epoch
@@ -233,7 +234,7 @@ def register_browser_identity(
     decision = device_channel_release.capture_browser_decision(generation=generation)
     if controller_generation is not None:
         browser_publication.require(generation)
-    lock = MigrationFileLock(get_state_dir() / "browser-channel-registration.lock", timeout_seconds=10)
+    lock = browser_publication.registration_lock()
     try:
         if lan_candidates is not None:
             _validate_lan_candidates(lan_candidates)
@@ -307,7 +308,10 @@ def _register_browser_identity(
     with config_file_lock(), device_channel_registry.settings_writer() as db:
         device_channel_release.check_browser_writer(db, decision, scope=scope)
         if controller_generation is not None:
-            browser_publication.require(generation, db=db)
+            checkpoint = browser_publication.require(generation, db=db)
+            if checkpoint.phase == "repaired":
+                # Confirm the new account binding before updating its leases.
+                loopback_port = lan_candidates = None
         config = V2Config.load(recover=False)
         expected = _scope(config, db=db)
         epoch = expected[0]
@@ -335,6 +339,12 @@ def _register_browser_identity(
         fields["lan_candidates"] = lan_candidates
     if controller_generation is not None:
         fields.update(controller_generation=controller_generation, publish_sequence=publish_sequence)
+    attempt = browser_publication.begin_attempt(scope) if controller_generation is not None else None
+
+    def complete_attempt():
+        if attempt is not None:
+            attempt.unlink()
+
     try:
         require_current_scope()
         try:
@@ -350,18 +360,35 @@ def _register_browser_identity(
         if (controller_generation is not None and error.status == 409
                 and error.payload.get("error") in {"stale_publication", "publication_conflict", "publication_sequence_required"}):
             try:
-                with config_file_lock():
-                    browser_publication.block_scope(scope)
+                with ExitStack() as locks:
+                    try:
+                        locks.enter_context(config_file_lock())
+                    except OSError:
+                        browser_publication.record_checkpoint_failure(scope)
+                    else:
+                        browser_publication.block_scope(scope)
             except (MobileError, OSError, ValueError, SQLAlchemyError, SQLiteError) as local_error:
-                raise MobileError(browser_publication.PAIRING_REQUIRED, 503) from local_error
+                # Neither refusal write is known to have committed. Leave the
+                # pre-PUT reservation in place for the next publisher.
+                raise _state_unavailable() from local_error
             raise MobileError(browser_publication.PAIRING_REQUIRED, 503) from None
+        complete_attempt()
         if error.status == 409 and error.payload.get("error") in {"pairing_changed", "key_version_conflict"}:
             with config_file_lock(), device_channel_registry.settings_writer() as db:
                 compare_and_clear(db)
         raise _state_unavailable() from None
+    except (MobileError, RuntimeError):
+        # Ordinary unavailable responses still use the existing refresh path.
+        # A crash or an observed ordering refusal does not clear the marker.
+        complete_attempt()
+        raise
     binding_id = _binding_id(receipt.get("binding_id"))
     if type(receipt.get("key_version")) is not int or receipt["key_version"] != _KEY_VERSION:
         raise _state_unavailable()
+    if attempt is not None and (checkpoint.phase != "repaired" or checkpoint.account_binding != binding_id):
+        # A successful reply settles the publication even if this Controller
+        # has retired in the meantime. The receipt writer remains fenced.
+        complete_attempt()
     with config_file_lock(), device_channel_registry.settings_writer() as db:
         try:
             require_current_scope(db=db)

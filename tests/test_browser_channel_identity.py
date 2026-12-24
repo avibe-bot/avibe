@@ -420,30 +420,35 @@ def test_blocked_publication_resumes_only_after_server_confirms_a_new_pairing(pa
     assert setting.save_choice(True, owner).transition.scope != opened.scope
     device_channel_release.configure_browser_channel_at_startup()
     current = device_channel_release.start_browser_controller()
+    assert setting.read_settings().blocked == "publication_pairing_verifying"
     if rebind_on_server:
         binding = "new-server-binding"
-        assert identity.register_browser_identity(generation=current, publish_sequence=1).binding_id == binding
+        assert identity.register_browser_identity(generation=current, publish_sequence=1, loopback_port=19111).binding_id == binding
         assert setting.read_settings().blocked is None
-        identity.register_browser_identity(generation=current, publish_sequence=2)
+        identity.register_browser_identity(generation=current, publish_sequence=2, loopback_port=19111, lan_candidates=[])
         assert len(calls) == 2
+        assert calls[1][1]["loopback_port"] == 19111 and calls[1][1]["lan_candidates"] == []
     else:
         with pytest.raises(MobileError, match="browser_publication_pairing_required"):
-            identity.register_browser_identity(generation=current, publish_sequence=1)
+            identity.register_browser_identity(generation=current, publish_sequence=1, loopback_port=19111)
         with pytest.raises(MobileError, match="browser_publication_pairing_required"):
             identity.register_browser_identity(generation=current, publish_sequence=2)
         assert setting.read_settings().blocked == "publication_pairing_required"
         assert len(calls) == 1
     assert all(secret == "new-fixture-device-secret" for secret, _ in calls)
+    assert "loopback_port" not in calls[0][1] and "lan_candidates" not in calls[0][1]
 
 
-@pytest.mark.parametrize("fail_checkpoint_write", [False, True])
-def test_late_ordering_refusal_blocks_a_successor_on_the_same_binding(paired_config, monkeypatch, fail_checkpoint_write):
+@pytest.mark.parametrize("failure", [None, "checkpoint_write", "config_lock", "both"])
+def test_late_ordering_refusal_blocks_a_successor_on_the_same_binding(paired_config, monkeypatch, failure):
     from storage import browser_publication
+    from storage.lock import MigrationLockTimeout
     from vibe import browser_channel_setting as setting
 
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
     monkeypatch.setattr(setting, "release_ready", lambda: True)
     monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
-    setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    setting.save_choice(True, owner)
     device_channel_release.configure_browser_channel_at_startup()
     first = device_channel_release.start_browser_controller()
     requests = []
@@ -455,33 +460,64 @@ def test_late_ordering_refusal_blocks_a_successor_on_the_same_binding(paired_con
             waiting.set()
             assert reply.wait(5)
             raise remote_access.BackendRequestError(409, {"error": "stale_publication"})
-        return {"binding_id": "same-server-binding", "key_version": 1}
+        binding = "new-server-binding" if len(requests) == 3 else "same-server-binding"
+        return {"binding_id": binding, "key_version": 1}
 
     monkeypatch.setattr(remote_access, "_device_json_request", put)
     identity.register_browser_identity(generation=first, publish_sequence=1)
     receipt = identity._key_path().read_bytes()
     with ThreadPoolExecutor(max_workers=1) as pool:
         delayed = pool.submit(identity.register_browser_identity, generation=first, publish_sequence=2)
-        try:
-            assert waiting.wait(5)
-            next_lifetime = device_channel_release.start_browser_controller()
-            if fail_checkpoint_write:
-                write = browser_publication._write
+        with monkeypatch.context() as faults:
+            try:
+                assert waiting.wait(5)
+                next_lifetime = device_channel_release.start_browser_controller()
+                assert setting.read_settings().blocked is None  # A is still awaiting the reply.
+                if failure == "checkpoint_write":
+                    write = browser_publication._write
 
-                def persist(checkpoint):
-                    if checkpoint.phase == "blocked":
-                        raise OSError("synthetic sidecar write failure")
-                    write(checkpoint)
+                    def persist(checkpoint):
+                        if checkpoint.phase == "blocked":
+                            raise OSError("synthetic sidecar write failure")
+                        write(checkpoint)
 
-                monkeypatch.setattr(browser_publication, "_write", persist)
-        finally:
-            reply.set()
-        with pytest.raises(MobileError, match="browser_publication_pairing_required"):
-            delayed.result(timeout=5)
+                    faults.setattr(browser_publication, "_write", persist)
+                if failure in {"config_lock", "both"}:
+                    @contextmanager
+                    def configuration_busy():
+                        raise MigrationLockTimeout("synthetic config lock timeout")
+                        yield
+
+                    faults.setattr(identity, "config_file_lock", configuration_busy)
+                if failure == "both":
+                    def sqlite_busy(db, scope):
+                        raise OperationalError("synthetic refusal write failure")
+
+                    faults.setattr(browser_publication, "_record_checkpoint_failure", sqlite_busy)
+            finally:
+                reply.set()
+            code = "instance_eligibility_unavailable" if failure == "both" else "browser_publication_pairing_required"
+            with pytest.raises(MobileError, match=code):
+                delayed.result(timeout=5)
+    if failure in {"checkpoint_write", "config_lock"}:
+        with settings_writer() as db:
+            assert browser_publication._checkpoint_failed(db, first.scope)
     with pytest.raises(MobileError, match="browser_publication_pairing_required"):
         identity.register_browser_identity(generation=next_lifetime, publish_sequence=1)
     assert setting.read_settings().blocked == "publication_pairing_required"
     assert len(requests) == 2 and identity._key_path().read_bytes() == receipt
+
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_secret = "successor-fixture-device-secret"
+    config.remote_access.vibe_cloud.session_secret = "successor-fixture-session-secret"
+    device_registry.retire_binding(first.scope[1], epoch=first.scope[2], now=1)
+    config.save()
+    assert setting.save_choice(True, owner).transition.scope != first.scope
+    device_channel_release.configure_browser_channel_at_startup()
+    replacement = device_channel_release.start_browser_controller()
+    registered = identity.register_browser_identity(generation=replacement, publish_sequence=1)
+    assert len(requests) == 3 and registered.binding_id == "new-server-binding"
+    assert setting.read_settings().blocked is None
 
 
 @pytest.mark.parametrize("advance", [False, True])
@@ -3553,7 +3589,7 @@ def test_open_chat_clears_after_owner_closes_with_unavailable_scope(account_sock
     })
     with _connect_http(state) as stream:
         caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
-    _, generation = _production_decision_for_ipc(monkeypatch, state.service)
+    _, generation = _production_decision_for_ipc(monkeypatch, state)
     path = f"/api/sessions/{caller.session_id}/browser-handovers"
     assert state.client.get(path).json()["handovers"][0]["hold_id"] == hold_id
 

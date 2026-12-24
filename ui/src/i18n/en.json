@@ -1185,6 +1185,7 @@
     "browserExtensionSettingUnavailable": "The browser access setting is temporarily unavailable. Try again.",
     "browserExtensionPairingChanged": "Browser access is paused because the pairing changed. Turn it off before enabling it for the new pairing.",
     "browserExtensionPublicationPairingRequired": "Avibe can’t update this instance’s browser connection addresses. Pair this instance again under Remote access to resume updates.",
+    "browserExtensionPublicationPairingVerifying": "Avibe is checking the new pairing before updating browser connection addresses.",
     "browserExtensionPaused": "Browser access is paused while Remote access is unavailable.",
     "browserExtensionUnpaired": "Pair this instance to use browser access. You can turn off the saved setting now.",
     "browserExtensionPairingUnavailable": "Browser access needs an active pairing. Check Remote access, then try again.",

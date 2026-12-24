@@ -8,16 +8,19 @@ a crash between the two leaves a mismatch, never evidence to reuse a sequence.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 
 from config.atomic_io import read_snapshot, write_atomic
-from config.paths import get_sqlite_state_path
+from config.paths import get_sqlite_state_path, get_state_dir
 from core.mobile_health_contract import MobileError
+from storage.lock import MigrationFileLock, MigrationLockTimeout
 from storage.models import state_meta
 
 PAIRING_REQUIRED = "browser_publication_pairing_required"
@@ -36,6 +39,47 @@ class Checkpoint:
 
 def _path():
     return get_sqlite_state_path().with_name("browser-publication.json")
+
+
+def registration_lock(*, timeout_seconds: float = 10) -> MigrationFileLock:
+    return MigrationFileLock(get_state_dir() / "browser-channel-registration.lock", timeout_seconds=timeout_seconds)
+
+
+def _attempt_path(scope) -> Path:
+    epoch = scope[2]
+    if not re.fullmatch(r"[0-9a-f]{64}", epoch):
+        raise ValueError("Invalid browser pairing epoch")
+    return _path().with_name(f"browser-publication-{epoch}.pending")
+
+
+def _attempt_pending(path: Path) -> bool:
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def begin_attempt(scope) -> Path:
+    """Reserve a PUT under the registration lock, before it can reach the account."""
+    path = _attempt_path(scope)
+    if _attempt_pending(path):
+        raise MobileError(PAIRING_REQUIRED, 503)
+    # Kept on an ordering refusal, including when neither the checkpoint nor
+    # the SQLite latch can be updated. A process crash also leaves it in place.
+    write_atomic(path, b"pending\n")
+    return path
+
+
+def _attempt_abandoned(scope) -> bool:
+    path = _attempt_path(scope)
+    if not _attempt_pending(path):
+        return False
+    try:
+        with registration_lock(timeout_seconds=0):
+            return _attempt_pending(path)
+    except MigrationLockTimeout:
+        return False  # A sender still holds the reservation.
 
 
 def _restore_path(database):
@@ -97,6 +141,14 @@ def _record_checkpoint_failure(db, scope):
     db.execute(insert(state_meta).values(
         key=_FAILED_CHECKPOINT_PREFIX + scope[2], value_json="true", updated_at=str(int(time.time())),
     ).on_conflict_do_nothing(index_elements=[state_meta.c.key]))
+
+
+def record_checkpoint_failure(scope):
+    """Commit the refusal for the captured scope without acquiring config locks."""
+    from storage.device_channel_registry import settings_writer
+
+    with settings_writer() as writer:
+        _record_checkpoint_failure(writer, scope)
 
 
 def start(db, prior, lifetime, *, existing_key: bool):
@@ -161,10 +213,7 @@ def block_scope(scope, *, db=None):
     if db is not None:
         _record_checkpoint_failure(db, scope)
     else:
-        from storage.device_channel_registry import settings_writer
-
-        with settings_writer() as writer:
-            _record_checkpoint_failure(writer, scope)
+        record_checkpoint_failure(scope)
 
 
 def confirm(db, lifetime, binding):
@@ -184,7 +233,7 @@ def requires_pairing(db, scope):
     from storage.browser_channel_lifecycle import controller_record, is_retired
 
     try:
-        if _checkpoint_failed(db, scope):
+        if _checkpoint_failed(db, scope) or _attempt_abandoned(scope):
             return True
         current, restore = _read(), _restore_stamp()
         prior = controller_record(db)
@@ -197,3 +246,12 @@ def requires_pairing(db, scope):
                 or (current.number, current.incarnation) != (prior["number"], prior["incarnation"]))
     except (OSError, ValueError):
         return True
+
+
+def verifying_pairing(scope):
+    """A replacement pairing is not ready until the account service confirms it."""
+    try:
+        current = _read()
+        return current is not None and current.scope == scope and current.phase == "repaired"
+    except (OSError, ValueError):
+        return False
