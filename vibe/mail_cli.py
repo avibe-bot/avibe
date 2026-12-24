@@ -70,12 +70,13 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "None is open there, or it no longer lets this one in; which of the two is not told."
     ),
     "held": (
-        "Not sent yet: {avibe} has a new key. "
-        "Your user is asked whether it is still the same; the letter leaves after a yes."
+        "Not sent: {avibe} has a new key. "
+        "Your user has to remove it from the friends and add it again; then write again."
     ),
     "blocked": "Not sent: your user has blocked {avibe} since its key changed.",
     "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
     "given_up": "Not sent: it could not go out within 24 hours.",
+    "withdrawn": "Not sent: the name it was written from is closed, or {avibe} is no longer a friend.",
     "no_exchange": "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never came.",

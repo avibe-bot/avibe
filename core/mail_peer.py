@@ -120,7 +120,8 @@ class PeerMailStore:
             mail.outbox_end(conn, c.state.in_(("held", "waiting")) & other, "pairing_reset",
                             backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                             wire_parent=None, wire_thread=None, request=None, receipt=None)
-            mail.outbox_end(conn, c.state.in_(("held", "waiting")) & c.receipt.is_(None), "given_up")
+            legacy = c.receipt.is_(None) | c.request.is_(None)
+            mail.outbox_end(conn, c.state.in_(("held", "waiting")) & legacy, "failed")
             remember_local(conn, self.binding, self.local_label)
 
     def _open_budget(self, conn: Connection, now: datetime) -> Wait | None:
@@ -478,7 +479,7 @@ class PeerMailStore:
 
     def _sender_still_admitted(self, conn: Connection, row, letter, peer: Peer) -> bool:
         """A retry cannot cross a friendship or substitute a different writing name."""
-        if not row.receipt or not row.request or mail_names.recipient(conn, letter.from_addr.partition("@")[0]) != letter.from_bot:
+        if mail_names.recipient(conn, letter.from_addr.partition("@")[0]) != letter.from_bot:
             return False
         friend = self._friend(conn, peer.instance_id)
         return bool(friend and friend.state == "friend" and row.request == friend.request
@@ -492,6 +493,10 @@ class PeerMailStore:
                 return None
             validate_peer(directory, self.binding, self.local_label)
             target = outbox.c.letter_id == letter_id
+            if not row.receipt or not row.request:
+                # Rows queued by an earlier build are local history, never v2 submissions.
+                mail.outbox_end(conn, target, "failed")
+                return None
             if row.target_id != directory.instance_id:
                 # Retry lookup is by immutable instance ID, never by label.
                 mail.outbox_end(conn, target, "address_changed")
@@ -506,15 +511,11 @@ class PeerMailStore:
             if blocked(conn, self.binding, directory.instance_id):
                 mail.outbox_end(conn, target, mail_holds.BLOCKED)
                 return None
-            if not row.receipt or not row.request:
-                # Rows queued by an earlier build are local history, never v2 submissions.
-                mail.outbox_end(conn, target, "given_up")
-                return None
             if check_pin(conn, self.binding, self.local_label, directory):
                 conn.execute(outbox.update().where(target).values(state="held"))
                 return None
             if not self._sender_still_admitted(conn, row, letter, directory):
-                mail.outbox_end(conn, target, "given_up")
+                mail.outbox_end(conn, target, "withdrawn")
                 return None
             name = letter.from_addr.partition("@")[0]
             # A relay may accept a send whose response is lost. A reply can
@@ -536,10 +537,17 @@ class PeerMailStore:
             if (not row or (waiting_since is not None and waiting_since != row.waiting_since)
                     or now >= datetime.fromisoformat(row.waiting_since) + timedelta(hours=24)):
                 return None
+            target = outbox.c.letter_id == letter_id
+            if not row.receipt or not row.request:
+                mail.outbox_end(conn, target, "failed")
+                return None
             letter = conn.execute(select(letters.c.from_addr, letters.c.from_bot).filter_by(id=row.row_id)).first()
             peer = peer or Peer(**json.loads(row.peer_json))
-            if not letter or row.target_id != peer.instance_id or not self._sender_still_admitted(conn, row, letter, peer):
-                mail.outbox_end(conn, outbox.c.letter_id == letter_id, "given_up")
+            if not letter or row.target_id != peer.instance_id:
+                mail.outbox_end(conn, target, "missing_letter" if not letter else "address_changed")
+                return None
+            if not self._sender_still_admitted(conn, row, letter, peer):
+                mail.outbox_end(conn, target, "withdrawn")
                 return None
             note = dict(**scope, kind="note", entry_id=letter_id)
             prior = conn.scalar(select(limits.c.expires_at).filter_by(**note))

@@ -357,6 +357,11 @@ class MailStore:
                 raise MailError("no_own_mailbox")
             label = instance_label(config)
             target = Address.parse(to, label)
+            # A local reply supplies the parent's bare handle, not a name to resolve again.
+            if "@" in to:
+                recipient = mail_names.recipient(conn, target.bot)
+                if recipient is not None:
+                    target = Address(recipient, target.label)
             if target.bot == sender:
                 raise MailError("self_address")
             if not _recipient_enabled(conn, target.bot):

@@ -51,15 +51,15 @@ def _resolve_send_target(to: str, current_label: str) -> tuple[str, Address | No
         label = domain.removesuffix(_SUFFIX)
         if not _LABEL.fullmatch(label):
             raise MailError("invalid_address")
-        if label in (current_label, "local"):
-            if not is_valid_handle(bot):
-                raise MailError("invalid_address")
-            return str(Address(bot, label)), None
-        try:
-            mail_names.check_name(bot)
-        except mail_names.Refused:
-            raise MailError("invalid_address") from None
-        return normalized, Address(bot, label)
+        local = label in (current_label, "local")
+        if not (local and is_valid_handle(bot)):
+            try:
+                mail_names.check_name(bot)
+            except mail_names.Refused:
+                raise MailError("invalid_address") from None
+        # Local ownership is resolved under the same writer as delivery.
+        address = Address(bot, label)
+        return (str(address), None) if local else (normalized, address)
     if to.translate(_ASCII_LOWER).endswith(_SUFFIX):
         raise MailError("bare_avibe", to=to)
     return to, None

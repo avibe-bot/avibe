@@ -67,6 +67,7 @@ class Outcome(str, Enum):
     BLOCKED = "blocked"
     WAITING = "waiting"
     GIVEN_UP = "given_up"
+    WITHDRAWN = "withdrawn"
     PAIRING_RESET = "pairing_reset"
     NOT_CONFIRMED = "not_confirmed"
     FAILED = "failed"

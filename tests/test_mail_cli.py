@@ -374,12 +374,15 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
             "None is open there, or it no longer lets this one in; which of the two is not told."
         ),
         Outcome.HELD: (
-            "Not sent yet: other has a new key. "
-            "Your user is asked whether it is still the same; the letter leaves after a yes."
+            "Not sent: other has a new key. "
+            "Your user has to remove it from the friends and add it again; then write again."
         ),
         Outcome.BLOCKED: "Not sent: your user has blocked other since its key changed.",
         Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for 24 hours.",
         Outcome.GIVEN_UP: "Not sent: it could not go out within 24 hours.",
+        Outcome.WITHDRAWN: (
+            "Not sent: the name it was written from is closed, or other is no longer a friend."
+        ),
         Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
         Outcome.NOT_CONFIRMED: (
             "Not confirmed: the letter to bob@other may have been sent; avibe.bot's answer never came."
@@ -726,8 +729,8 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     # 3. Author (One) has a new key: reply is held and the Bot reads the held sentence with One's address.
     homes.relay.keys["One"] = fresh_peer("One", "one-renamed")
     want_held_new = (
-        "Not sent yet: one-renamed has a new key. "
-        "Your user is asked whether it is still the same; the letter leaves after a yes."
+        "Not sent: one-renamed has a new key. "
+        "Your user has to remove it from the friends and add it again; then write again."
     )
     held_reply = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation", human=True)
     assert held_reply.startswith(want_held_new + "\nid: ")

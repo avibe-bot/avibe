@@ -752,6 +752,19 @@ def test_state_notes_and_key_change_relookup(homes):
     assert len(server.rows) == 2
 
 
+def test_legacy_failure_notes_do_not_stop_collection_of_current_notes(homes):
+    homes.start()
+    expected = {}
+    for outcome in (Outcome.NO_SUCH_BOT, Outcome.UNVERIFIED_SENDER, Outcome.REFUSED):
+        sent = homes.send()
+        expected[sent.letter_id] = outcome
+        row_id = next(key for key, row in homes.relay.rows.items() if row.row["letter_id"] == sent.letter_id)
+        homes.relay.note(row_id, outcome.value)
+    homes.tick("One")
+    assert not homes.relay.notes
+    assert {key: homes.outcome("One", key) for key in expected} == expected
+
+
 def test_no_sender_lookup_on_pull_and_first_note_wins(homes):
     homes.start()
     server = homes.relay
