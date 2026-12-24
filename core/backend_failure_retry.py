@@ -70,7 +70,7 @@ def notice_retryable(notice: dict[str, Any] | None) -> bool:
 
 
 def _notice(conn: Connection, session_id: str, notice_id: str) -> dict[str, Any]:
-    notice = messages_service.get_message(conn, notice_id, session_id=session_id)
+    notice = messages_service.get_message(conn, notice_id, session_id=session_id, plain_quota=False)
     if notice is None:
         notice = _workspace_notice(conn, session_id, notice_id)
     if not notice_retryable(notice):

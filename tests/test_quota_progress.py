@@ -37,12 +37,12 @@ async def test_first_saved_progress_changes_live_anchor_and_reload_before_end(ep
         await message_mirror.persist_agent_message_async(context, kind, f"step {step}", metadata={"turn_id": tid})
         engine.dispose()
         rows = _rows(engine, sid)
-        assert rows[1]["id"] == anchor and rows[1]["text"] == "quota failure"
+        assert rows[1]["id"] == anchor and rows[1]["text"] == "Fixture0 quota used up."
         assert rows[2]["text"] == "Continued by itself"
         assert [r["type"] for r in rows[3:]] == (["output"] * (step + 1) if kind == "output" else [])
     live = [r["id"] for name, r in events if name == "message.new"]
     assert live[0] == rows[2]["id"] and live.count(live[0]) == 1
-    assert any(name == "message.updated" and r["id"] == anchor and r["text"] == "quota failure" for name, r in events)
+    assert any(name == "message.updated" and r["id"] == anchor and r["text"] == "Fixture0 quota used up." for name, r in events)
     # Even when the provider has no output evidence, the trial was productive.
     await _fail(gate, context, 1)
     assert len(_notices(engine, sid)) == 2
@@ -51,8 +51,8 @@ async def test_first_saved_progress_changes_live_anchor_and_reload_before_end(ep
     assert any(r["id"] == second and "continues by itself" in r["text"] for r in _rows(engine, sid))
     events.clear()
     await message_mirror.persist_agent_message_async(context, kind, "another attempt", metadata={"turn_id": tid})
-    assert any(name == "message.updated" and r["id"] == second and r["text"] == "quota failure" for name, r in events)
-    assert any(r["id"] == second and r["text"] == "quota failure" for r in _rows(engine, sid))
+    assert any(name == "message.updated" and r["id"] == second and r["text"] == "Fixture1 quota used up." for name, r in events)
+    assert any(r["id"] == second and r["text"] == "Fixture1 quota used up." for r in _rows(engine, sid))
     assert [r["id"] for r in _rows(engine, sid) if r["type"] == "harness"] == [live[0]]
     assert not any(name == "message.new" and r["type"] == "harness" for name, r in events)
 
@@ -156,7 +156,7 @@ async def test_no_progress_end_refreshes_the_live_sentence(episode, monkeypatch)
     events = []
     monkeypatch.setattr(inbox_events.bus, "publish", lambda topic, row: events.append((topic, row)))
     assert _end(gate, tid)["changed"]
-    assert any(name == "message.updated" and r["id"] == asks[0]["message_id"] and r["text"] == "quota failure"
+    assert any(name == "message.updated" and r["id"] == asks[0]["message_id"] and r["text"] == "Fixture0 quota used up."
                for name, r in events)
 
 

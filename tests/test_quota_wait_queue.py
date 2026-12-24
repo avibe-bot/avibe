@@ -289,7 +289,7 @@ async def test_stopped_wait_never_acquires_the_next_tasks_button(queue, monkeypa
         messages_service.mark_session_read(conn, q.sid)
     q.unread = 0
     assert (await q.gate.cancel(q.sid, person_stop=True))["ok"]
-    stopped = [("user", "Write the plan"), ("notify", "quota failure")]
+    stopped = [("user", "Write the plan"), ("notify", plain)]
     for i, (rid, prompt) in enumerate(((daily, "Daily report"), (manual, "Manual check"))):
         # The drain can beat the Stop response. Capture the transcript on
         # both sides of native acceptance, then re-read after reopening.

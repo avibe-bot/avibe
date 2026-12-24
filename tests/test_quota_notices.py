@@ -45,7 +45,7 @@ def updates(monkeypatch):
 
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize("trusted", [False, True])
-def test_notice_before_terminal_is_projected_after_commit_and_stop_restores_it(managers, updates, language, trusted, monkeypatch):
+def test_notice_before_terminal_is_projected_after_commit_and_plain_after_stop(managers, updates, language, trusted, monkeypatch):
     gate, _, engine, other, _ = managers
     turn, _ = asyncio.run(_activate(gate))
     original = _notice(engine, turn)
@@ -56,7 +56,8 @@ def test_notice_before_terminal_is_projected_after_commit_and_stop_restores_it(m
     clock.now.return_value = boundary - timedelta(microseconds=1)
     reset = boundary.astimezone()
     instant = "2033-07-07T03:05:00Z"
-    _cut(gate, turn, notice_language=language, reset_at=instant if trusted else None)
+    _cut(gate, turn, notice_language=language, reset_at=instant if trusted else None,
+         stream_started=True, model_output_possible=True)
     live, = updates
     assert live == _read(other, original)
     with other.connect() as conn:
@@ -86,7 +87,8 @@ def test_notice_before_terminal_is_projected_after_commit_and_stop_restores_it(m
                 assert messages_service.find_in_session(conn, session_id=SID, query=untimed)["total"] == 1
     assert asyncio.run(gate.cancel(SID))["ok"]
     assert len(updates) == 2 and updates[-1] == _read(other, original)
-    assert updates[-1]["text"] == updates[-1]["content"]["text"] == original["text"]
+    plain = t("modelHub.recovery.quota", language, source="Fixture")
+    assert updates[-1]["text"] == updates[-1]["content"]["text"] == plain != original["text"]
     assert "quota_continuation" not in updates[-1]["content"]
 
 
@@ -177,7 +179,8 @@ def test_exact_cancel_over_web_and_controller_repeat_stale_and_unavailable(manag
         assert response.status_code == 200 and response.get_json() == {"ok": True, "status": "canceled"}
     assert actors == ["person"] * 2
     assert len(updates) == 2 and updates[-1] == _read(other, notice)
-    assert updates[-1]["text"] == notice["text"] and "quota_continuation" not in updates[-1]["content"]
+    assert updates[-1]["id"] == notice["id"] and updates[-1]["text"] == "Fixture quota used up."
+    assert "quota_continuation" not in updates[-1]["content"]
     next_turn, _ = asyncio.run(_activate(gate))
     _cut(gate, next_turn)
     successor = _observe(gate).delivery_id
@@ -217,7 +220,7 @@ def test_retirement_without_materialization_clears_the_live_ending(managers, upd
                 assert quota.pending(conn, SID)  # The next scan has not retired the stale marker yet.
         assert not _claim(gate, seen)
     assert len(updates) == 2 and updates[-1] == _read(other, original)
-    assert updates[-1]["text"] == original["text"] and "quota_continuation" not in updates[-1]["content"]
+    assert updates[-1]["text"] == "Fixture quota used up." and "quota_continuation" not in updates[-1]["content"]
 
 
 def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers, updates):
@@ -234,12 +237,35 @@ def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers
     for pending in (True, False):
         if not pending:
             assert asyncio.run(gate.cancel(SID))["ok"]
-        expected = live["text"] if pending else original["text"]
+        expected = live["text"] if pending else "Fixture quota used up."
         with other.connect() as conn:
-            for query, count in (("continues by itself", int(pending)), (original["text"], int(not pending))):
+            for query, count in (("continues by itself", int(pending)), (original["text"], 0), (expected, 1)):
                 assert messages_service.find_in_session(conn, session_id=SID, query=query)["total"] == count
             assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
         assert ("quota_continuation" in _read(other, original)["content"]) is pending
+
+
+def test_withdrawn_preview_uses_the_preceding_cut_and_preserves_detail(managers, updates):
+    gate, _, engine, other, _ = managers
+    tid, _ = asyncio.run(_activate(gate))
+    original = _notice(engine, tid)
+    detail = "private provider reason"
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == original["id"]).values(
+            metadata_json=json.dumps({**original["metadata"], "local_error_detail": detail})))
+    _cut(gate, tid, stream_started=True, model_output_possible=True)
+    assert asyncio.run(gate.cancel(SID))["ok"]
+    with engine.begin() as conn:
+        latest = messages_service.append(conn, session_id=SID, scope_id=None, platform="avibe", author="agent",
+                                         source="agent", message_type="result", text="withdrawn answer")
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == "withdrawn answer"
+        conn.execute(messages.update().where(messages.c.id == latest["id"]).values(
+            content_text="", content_json=json.dumps({"withdrawn": True})))
+    with other.connect() as conn:
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == "Fixture quota used up."
+        row = messages_service.get_message(conn, original["id"], include_local_error_detail=True)
+        assert row["metadata"]["local_error_detail"] == detail and detail not in row["text"]
+        assert "local_error_detail" not in messages_service.get_message(conn, original["id"])["metadata"]
 
 
 def test_failed_wait_lookup_keeps_the_stored_notice_and_preview(managers, updates, monkeypatch, caplog):
@@ -277,4 +303,5 @@ def test_only_the_linked_failure_is_projected_and_lookups_are_by_turn(managers, 
     live, = updates
     assert live["id"] == linked["id"] and live["content"]["quota_continuation"]["cut_turn_id"] == turn
     assert "quota_continuation" not in _read(engine, unrelated)["content"]
+    assert _read(engine, unrelated)["text"] == "original failure"
     assert plans and all("SEARCH messages USING INDEX ix_messages_turn_id" in plan for plan in plans), plans

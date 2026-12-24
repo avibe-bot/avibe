@@ -672,7 +672,8 @@ def publish(engine: Engine, sid: str, effect: Row, *, schedule_room=None) -> Non
             with engine.connect() as conn:
                 receipt = _read(conn, sid) if owed else {}
                 stale = owed and (receipt.get("first") != owed or receipt.get("push") != "owed")
-                row = messages_service.get_message(conn, mid, session_id=sid, include_local_error_detail=True)
+                row = messages_service.get_message(conn, mid, session_id=sid, include_local_error_detail=True,
+                                                   plain_quota=False)
                 inbox = messages_service.get_inbox_session(conn, sid)
             # False is definitive ineligibility, never an acknowledgement.
             scheduled = not stale and maybe_notify_inbox_message(row, inbox)
