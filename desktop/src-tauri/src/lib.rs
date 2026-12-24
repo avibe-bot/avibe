@@ -2155,6 +2155,7 @@ fn workbench_navigation_failure_status(ready: &BootstrapStatus, origin: &Loopbac
 /// anywhere earlier — before a navigation is known to have succeeded — leaves a
 /// live connection behind on every path that then fails.
 fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<AtomicU8>) {
+    migration::note_managed_runtime_active(&app);
     notifications::start(&app, origin.clone());
     let host = app.state::<Shell>().host.clone();
     let generation = app.state::<Shell>().monitor_generation.clone();
@@ -3442,9 +3443,17 @@ fn handle_menu(app: &AppHandle, id: &str) {
         }
         updater::CHANNEL_ID => updater::toggle_channel(app),
         LOGIN_MENU_ID => toggle_start_at_login(app),
-        "desktop-client-account" => instance_client::menu_present(app, "account"),
-        "desktop-client-instances" => instance_client::menu_present(app, "instances"),
-        "desktop-client-sign-out" => instance_client::menu_present(app, "sign-out"),
+        "desktop-client-account" | "desktop-client-instances" | "desktop-client-sign-out" => {
+            focus_or_restore_main_window(app);
+            instance_client::menu_present(
+                app,
+                match id {
+                    "desktop-client-account" => "account",
+                    "desktop-client-instances" => "instances",
+                    _ => "sign-out",
+                },
+            );
+        }
         notifications::MENU_ID => {
             notifications::toggle(app);
         }
@@ -3576,6 +3585,10 @@ pub fn run() {
                             api.prevent_close();
                             if let Some(window) = app.get_window(MAIN_WINDOW) {
                                 instance_client::retire_claim_presentation(app);
+                                instance_client::retire_pending_account_presentation(app);
+                                if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+                                    gate.mark_closed_to_tray();
+                                }
                                 let _ = window.hide();
                                 instance_client::retire_claim_presentation(app);
                             }

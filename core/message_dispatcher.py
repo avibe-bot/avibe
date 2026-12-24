@@ -4824,6 +4824,8 @@ class ConsolidatedMessageDispatcher:
                             raise RuntimeError("image upload returned no message id")
                     except DatabaseReadDenied:
                         continue  # Never retry a protected attachment as another type.
+                    except NotImplementedError:
+                        raise
                     except Exception as image_err:
                         logger.warning(
                             "Image upload failed for %s, fallback to file upload: %r",

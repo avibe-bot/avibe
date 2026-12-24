@@ -205,14 +205,24 @@ pub fn fixture_presentation_snapshot(app: &AppHandle) {
     }).unwrap();
 }
 ''')
-        needle = "        let result = retired.and(removed);"
+        needle = (
+            "            || destroyed || self.app.get_webview(&check_label).is_none(),\n"
+            "            crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,\n"
+            "        )\n"
+            "        .await"
+        )
         assert native.read_text().count(needle) == 1
-        native.write_text(native.read_text().replace(needle, """
-        let result = retired.and(removed);
-        let result = if result.is_ok() && crate::FIXTURE_RETIRE_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            Err(failure("fixture retirement result"))
-        } else { result };
-"""))
+        native.write_text(native.read_text().replace(needle, """            || destroyed || self.app.get_webview(&check_label).is_none(),
+            crate::instance_store::DIRECTORY_REMOVE_TIMEOUT,
+        )
+        .await
+        .and_then(|()| {
+            if crate::FIXTURE_RETIRE_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Err(failure("fixture retirement result"))
+            } else {
+                Ok(())
+            }
+        })"""))
         needle = "                let result = reveal_view(&app, &view, &epoch, &bundle, &destination);"
         assert native.read_text().count(needle) == 1
         native.write_text(native.read_text().replace(needle, needle + """
@@ -973,7 +983,7 @@ pub(crate) async fn fixture_open_installed(app: &AppHandle, key: String) {
                         'match command["label"].as_str() { Some(label)=>handle.get_webview(label), None=>instance_client::active_webview(&handle) }')
     example.write_text(text)
     text = store.read_text()
-    needle = 'pub(crate) fn destroy_completed(window: &Webview) -> Result<(), String> {\n'
+    needle = 'pub fn destroy_completed(window: &Webview) -> Result<(), String> {\n'
     assert text.count(needle) == 1
     text = text.replace(needle, needle + '''    if window.label().starts_with("main-account-") && crate::fixture_apps::failure("account-destroy") {
         println!("{}",serde_json::json!({"event":"account_destroy_failed","label":window.label()}));

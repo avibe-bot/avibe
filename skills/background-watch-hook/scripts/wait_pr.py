@@ -602,6 +602,16 @@ def _codex_summary_code_review(body: str) -> dict[str, Any] | None:
     return code_review if isinstance(code_review, dict) else None
 
 
+def _has_check(repo: str, head: str, token: str | None) -> bool:
+    # Existence only. Include skipped checks, unselected workflows and external CI.
+    url = f"https://api.github.com/repos/{repo}/commits/{head}"
+    runs = github_get(f"{url}/check-runs?filter=all&per_page=1", token)["check_runs"]
+    statuses = [] if runs else github_get(f"{url}/statuses?per_page=1", token)
+    if not isinstance(runs, list) or not isinstance(statuses, list):
+        raise RuntimeError("Invalid GitHub check or status inventory")
+    return bool(runs or statuses)
+
+
 def _codex_review_stall(
     state: dict[str, Any],
     *,
@@ -1331,6 +1341,7 @@ def _render_activity(
     ignored_authors: set[str] | None = None,
     ignore_patterns: list[re.Pattern[str]] | None = None,
     coalesce_success: bool = False,
+    notify_head: bool = False,
 ) -> tuple[str | None, int, int, int, int, str]:
     ignored_authors = ignored_authors or set()
     ignore_patterns = ignore_patterns or []
@@ -1402,6 +1413,20 @@ def _render_activity(
     next_issue_comment_cursor = max(issue_comment_cursor, max_id(state["issue_comments"]))
     next_reaction_cursor = max(reaction_cursor, max_id(state["reactions"]))
     next_pr_status = current_pr_status
+
+    if coalesce_success and actionable_only:
+        # Mask only these deltas in the wake comparison. The caller adopts
+        # the unmodified observation even on quiet polls. Deletions, including
+        # a disappearing thread, must still reach the snapshot fallback.
+        resolved = {key: True for key, old, new in thread_changes if old is False and new is True}
+        thread_changes = [change for change in thread_changes if change[0] not in resolved]
+        if snapshot is not None and resolved:
+            snapshot = {**snapshot, "review_threads": {**snapshot.get("review_threads", {}), **resolved}}
+        if has_head_event and not notify_head:
+            has_head_event = False
+            if snapshot is not None:
+                pr = {**snapshot.get("pull_request", {}), "head_sha": current_head_sha}
+                snapshot = {**snapshot, "pull_request": pr}
 
     if coalesce_success:
         def quiet(item: dict[str, Any]) -> bool:
@@ -1621,6 +1646,8 @@ def _watch_identity(
             material_fields["ci_sha"] = legacy_ci_sha
     if args.coalesce_success:
         material_fields["coalesce_success"] = True
+        if args.actionable_only and args.notify_head:
+            material_fields["notify_head"] = True
     # Only a non-default stall window is material, so watches seeded before the stall
     # report existed keep their identity.
     if getattr(args, "review_stall_minutes", DEFAULT_REVIEW_STALL_MINUTES) != DEFAULT_REVIEW_STALL_MINUTES:
@@ -2584,13 +2611,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Include reviews and comments authored by the current authenticated GitHub user",
     )
     parser.add_argument(
+        "--notify-head",
+        action="store_true",
+        help=(
+            "With --coalesce-success --actionable-only, keep reporting PR head pushes for "
+            "followers; pass on both --seed-state and the armed waiter or the Watch refuses "
+            "the state file"
+        ),
+    )
+    parser.add_argument(
         "--actionable-only",
         action="store_true",
         help=(
-            "Only wake the Agent for review activity that needs a response: reviews carrying a "
-            "verdict or a body, inline review comments, the Codex pass reaction, and merged/closed "
-            "transitions. Drops bodyless COMMENTED review envelopes, bot trigger comments such as "
-            "'@codex review', and draft toggles."
+            "Wake only for actionable PR activity: verdict/body reviews, inline comments, Codex pass "
+            "reactions, and merged/closed transitions. Drops empty COMMENTED envelopes, '@codex review' "
+            "triggers, and draft toggles; with --coalesce-success, also quiets pushes and "
+            "thread resolutions"
         ),
     )
     parser.add_argument(
@@ -2642,8 +2678,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--coalesce-success",
         action="store_true",
         help=(
-            "In combined PR/CI mode, defer recognized Codex and CI successes until both are "
-            "present at the same head; findings, errors, and unfamiliar activity still report"
+            "In combined PR/CI mode, wait for same-head Codex + CI success before reporting; findings, "
+            "errors, and unfamiliar activity still report. With --actionable-only, quiets pushes "
+            "(unless --notify-head) and resolved threads, flags a 45-min unclaimed push once, and "
+            "retires a forever watch on merge/close (exit 65)"
         ),
     )
     parser.add_argument(
@@ -2651,10 +2689,10 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_REVIEW_STALL_MINUTES,
         help=(
-            "PR mode: report when Codex's summary has shown the current head's review running "
-            "this many minutes on an open PR (a re-request restarts the clock), and again each "
-            "further interval while it stays stuck; 0 disables. A head Codex never started on "
-            "is not detected. Default 30."
+            "PR mode: report when Codex's summary shows the current head running this many minutes on "
+            "an open PR (re-requesting resets the clock), repeating each interval; 0 disables. Only "
+            "tracks started reviews (quiet combined mode separately flags unclaimed heads at 45 min). "
+            "Default 30."
         ),
     )
     parser.add_argument(
@@ -2715,6 +2753,21 @@ def main() -> int:
     watch_id = _managed_watch_id()
     delivery_stamp = _last_delivery()
     two_phase = watch_id is not None
+
+    can_retire = (
+        two_phase and args.coalesce_success and args.actionable_only
+        and os.getenv("AVIBE_WATCH_DONE_EXIT_CODE") == "65"
+    )
+
+    def finish(status: str | None, *, reported: bool = False) -> int:
+        # Standalone, once and older supervisors retain the event-only protocol.
+        # A PR closed without a merge is often reopened seconds later (to rerun CI):
+        # report it, and retire only when the next cycle still finds it closed.
+        if can_retire and status in ACTIONABLE_PR_STATUSES and not (reported and status == "closed"):
+            print("avibe-watch: done", file=sys.stderr)
+            return 65
+        return 0
+
     if args.seed_state and two_phase:
         print("--seed-state is a pre-watch command and cannot run as a managed watch", file=sys.stderr)
         return 2
@@ -2740,7 +2793,7 @@ def main() -> int:
             file=sys.stderr,
         )
         _deliver(replay_output)
-        return 0
+        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
     token = get_token()
     if token is None and not args.allow_unauthenticated:
         print(
@@ -2893,7 +2946,7 @@ def main() -> int:
     )
     if replay_output is not None:
         _deliver(replay_output)
-        return 0
+        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
 
     resume_cursors = {key: _saved_int(saved, key) for key in STATE_CURSOR_KEYS}
     resumed = not args.catch_up and all(value is not None for value in resume_cursors.values())
@@ -2933,6 +2986,9 @@ def main() -> int:
     # A state file from before the stall report has none, which reads as nothing
     # reported yet: a review already stuck then is reported on the first cycle.
     reported_stall = (_saved_str(saved, REVIEW_STALL_KEY) or "") if resumed else ""
+    # A short per-SHA ledger survives A → B → A and the draft-to-ready clock reset.
+    pickup = dict(saved["head_pickup"]) if resumed and isinstance(saved.get("head_pickup"), dict) else {}
+    quiet_pushes = args.actionable_only and args.coalesce_success and not args.notify_head
     saved_stall_head = saved.get(REVIEW_STALL_HEAD_KEY) if resumed else None
     stall_head: dict[str, str] = (
         {
@@ -3197,6 +3253,7 @@ def main() -> int:
                 actionable_only=args.actionable_only,
                 ignored_authors=ignored_authors,
                 ignore_patterns=ignore_patterns,
+                notify_head=args.notify_head,
                 coalesce_success=args.coalesce_success and not (args.catch_up or explicit_replay),
             )
             return PRReport(activity[0], activity[1:], state)
@@ -3369,6 +3426,52 @@ def main() -> int:
                 return False
             return actions_output is None
 
+        def _pickup_notice(head: str, now: datetime, status: str) -> str | None:
+            if not quiet_pushes or not head or args.catch_up or explicit_replay:
+                return None
+            head = head.casefold()
+            reviews = state["reviews"]
+            comments = state["issue_comments"]
+            if any(_is_codex_item(item) for items in (reviews, comments, state["review_comments"]) for item in items):
+                pickup["seen_codex"] = True
+            if pickup.get(head) == "done":
+                return None
+            for review in reviews:
+                if str(review.get("commit_id")).casefold() == head and (
+                    _is_codex_item(review) or not pickup.get("seen_codex")
+                ):
+                    pickup[head] = "done"
+                    return None
+            for item in comments:
+                if not _is_codex_item(item):
+                    continue
+                code = _codex_summary_code_review(str(item.get("body") or "")) or {}
+                if _is_codex_clean_pass(item, head) or (
+                    str(code.get("commit_sha")).casefold() == head and code.get("status") in ("running", "completed")
+                ):
+                    pickup[head] = "done"
+                    return None
+            if any(str(run.get("head_sha")).casefold() == head for run in state.get("actions", [])):
+                pickup[head] = "checks"
+            since = _github_time(stall_head["at"]) or now
+            if args.seed_state or status != "open" or (now - since).total_seconds() < 45 * 60:
+                return None
+            if pickup.get(head) != "checks":
+                probe = github_request(lambda: _has_check(args.repo, head, token), unauthenticated=token is None)
+                if probe.error:
+                    print(f"GitHub pickup check failed: {probe.error}", file=sys.stderr)
+                    return None
+                if probe.value:
+                    pickup[head] = "checks"
+            if pickup.get(head) == "checks":
+                if not pickup.get("seen_codex"):
+                    return None
+                missing = "no Codex review"
+            else:
+                missing = "no check or review"
+            pickup[head] = "done"
+            return f"{args.repo}#{args.pr}@{head[:12]}: {missing} started since {since.isoformat()} (45 min)."
+
         def _with_review_stall(output: str | None) -> str | None:
             """Add a Codex review stall not yet reported to this cycle's output.
 
@@ -3388,6 +3491,9 @@ def main() -> int:
                 stall_head = {"sha": head, "at": now.isoformat(), "status": pr_status}
             elif head:
                 stall_head = {**stall_head, "status": pr_status}
+            notice = _pickup_notice(head, now, pr_status)
+            if notice:
+                output = f"{output}\n{notice}" if output else notice
             if args.seed_state or args.catch_up or explicit_replay or not head:
                 return output
             stall = _codex_review_stall(
@@ -3445,6 +3551,8 @@ def main() -> int:
                 REVIEW_STALL_KEY: reported_stall,
                 REVIEW_STALL_HEAD_KEY: dict(stall_head),
             }
+            if quiet_pushes:
+                fields["head_pickup"] = dict(pickup)
             if ci_enabled:
                 fields[ACTIONS_SNAPSHOT_KEY] = actions_snapshot or {workflow: [] for workflow in args.workflow}
                 fields[ACTIONS_OBSERVED_KEY] = actions_observed
@@ -3610,6 +3718,8 @@ def main() -> int:
             if args.seed_state:
                 print(f"Seeded GitHub PR baseline in {args.state_file}", file=sys.stderr)
                 return 0
+            if done := finish(pr_status):
+                return done
         else:
             _write_cursor_output(
                 args.cursor_output,
@@ -3620,7 +3730,7 @@ def main() -> int:
                 pr_status=pr_status,
             )
             _report_pr(initial_output, pre_event_fields)
-            return 0
+            return finish(pr_status, reported=True)
     else:
         pr_cursor = since_pr_id if since_pr_id is not None else (0 if args.catch_up else max_id(state["pull_requests"]))
         print(
@@ -3776,6 +3886,8 @@ def main() -> int:
                 # Nothing is being reported, so there is no delivery to wait for.
                 _persist_pr_state()
                 tracked_head_sha = observed_head_sha
+                if done := finish(pr_status):
+                    return done
                 continue
 
             _write_cursor_output(
@@ -3803,7 +3915,7 @@ def main() -> int:
 
         print(cache.summary(), file=sys.stderr)
         report(output)
-        return 0
+        return finish(pr_status, reported=True) if args.pr is not None else 0
 
 
 def run_cli() -> int:

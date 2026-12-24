@@ -117,21 +117,24 @@ describe('a standalone instance', () => {
   });
 
   it('counts a failed instance_unreachable receipt as done when the instance now runs another version than installed_from', () => {
-    // Request and recovery read were both lost (e.g. laptop slept), then the new version answered.
-    const done = instanceSection(state({
-      request: install('failed', false, { error_code: 'instance_unreachable', installed_from: '3.2.8rc2' }),
-      snapshot: NEW,
-    }), NOW);
-    expect(done.model?.status).toEqual({ kind: 'updated', version: '3.2.8rc4' });
-    expect(done.canUpdate).toBe(false);
+    // Request and recovery read were both lost (e.g. laptop slept), or a repeated
+    // request received an in-progress code while restarting, then the new version answered.
+    for (const code of ['instance_unreachable', 'install_locked', 'restart_pending', 'activation_superseded'] as const) {
+      const done = instanceSection(state({
+        request: install('failed', false, { error_code: code, installed_from: '3.2.8rc2' }),
+        snapshot: NEW,
+      }), NOW);
+      expect(done.model?.status).toEqual({ kind: 'updated', version: '3.2.8rc4' });
+      expect(done.canUpdate).toBe(false);
 
-    // Same old version still running -> remains failed.
-    const stillOld = instanceSection(state({
-      request: install('failed', false, { error_code: 'instance_unreachable', installed_from: '3.2.8rc2' }),
-      snapshot: OLD,
-    }), NOW);
-    expect(stillOld.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
-    expect(stillOld.canUpdate).toBe(true);
+      // Same old version still running -> remains failed.
+      const stillOld = instanceSection(state({
+        request: install('failed', false, { error_code: code, installed_from: '3.2.8rc2' }),
+        snapshot: OLD,
+      }), NOW);
+      expect(stillOld.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+      expect(stillOld.canUpdate).toBe(true);
+    }
 
     // Explicit failure from Avibe (not instance_unreachable) stays failed even if version differs.
     const explicitFail = instanceSection(state({

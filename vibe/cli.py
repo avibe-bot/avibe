@@ -49,7 +49,13 @@ from core.caller_context import (
     caller_resource_user_context,
     caller_resource_user_context_from_env,
 )
-from core.watch_protocol import DEFAULT_RETRY_EXIT_CODE, NO_EVENT_EXIT_CODE, NO_EVENT_MARKER
+from core.watch_protocol import (
+    DEFAULT_RETRY_EXIT_CODE,
+    DONE_EXIT_CODE,
+    DONE_MARKER,
+    NO_EVENT_EXIT_CODE,
+    NO_EVENT_MARKER,
+)
 from vibe import __version__
 from vibe.i18n import t as i18n_t
 from vibe.logging_config import RedactingFormatter, configure_library_logging
@@ -2455,12 +2461,13 @@ def _watch_add_examples_text() -> str:
     return _heredoc_ends_at_column_zero(dedent(
         f"""\
         Waiter exit codes:
-          0      one new event: start the follow-up Run
-          {DEFAULT_RETRY_EXIT_CODE}     still waiting (any --retry-exit-code): rerun after --retry-delay
-          {NO_EVENT_EXIT_CODE}     plus the stderr line '{NO_EVENT_MARKER}': quiet cycle, no Agent turn
-          other  failure (124 = timed out): a follow-up Run, then the Watch stops
-        A once Watch stops at its first event or quiet cycle; --forever re-arms after each.
-        Exit 0 only for a new event: rapid repeats pause the Watch. A bare {NO_EVENT_EXIT_CODE} is a failure.
+          0      new event: start follow-up Run
+          {DEFAULT_RETRY_EXIT_CODE}     waiting (--retry-exit-code): rerun after --retry-delay
+          {NO_EVENT_EXIT_CODE}     + stderr '{NO_EVENT_MARKER}': quiet cycle, no turn
+          {DONE_EXIT_CODE}     + stderr '{DONE_MARKER}': end --forever (stdout = last report)
+          other  failure (124 = timeout): once notifies, stops; --forever retries
+        Once ends on 0 or marked {NO_EVENT_EXIT_CODE}; --forever re-arms until marked {DONE_EXIT_CODE}.
+        Bare {NO_EVENT_EXIT_CODE}/{DONE_EXIT_CODE} fail; pipes can drop exit/marker. Rapid 0s pause.
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
@@ -13272,6 +13279,14 @@ def cmd_start(
         }
         startup_deadline = None
         if desktop_receipt:
+            # Load the readiness-wait and receipt modules only on the desktop
+            # receipt path, before starting the budget clock, so cold imports
+            # neither overrun --desktop-ready-timeout nor starve a short
+            # override, while leaving ordinary `vibe start` untouched.
+            import asyncio  # noqa: F401
+            import httpx  # noqa: F401
+            import vibe.desktop_startup  # noqa: F401
+
             service_kwargs["initial_ready_timeout"] = 0
             startup_deadline = time.monotonic() + (
                 runtime.SERVICE_SLOW_START_TIMEOUT_SECONDS
@@ -16189,7 +16204,7 @@ def _add_message_args(group, description: str) -> None:
     )
 
 
-def build_parser():
+def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
@@ -16198,7 +16213,7 @@ def build_parser():
     from vibe.topic_cli import add_topic_parser
 
     add_topic_parser(subparsers)
-    add_device_parser(subparsers)
+    add_device_parser(subparsers, account_browser=account_browser)
     add_mail_parser(subparsers)
     add_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -19405,7 +19420,13 @@ def main():
             sys.exit(0)
         voice_device = where == "voice"
     if not (argv and (argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover") or voice_device)):
-        parser = build_parser()
+        account_browser = False
+        if argv[:2] == ["device", "tab"]:
+            from core.device_channel_release import configured_browser_account_channel
+
+            account_browser = configured_browser_account_channel()
+        # Ordinary invocations keep the static parser and its call contract.
+        parser = build_parser(account_browser=True) if account_browser else build_parser()
         args = parser.parse_args()
         if args.command == "version":
             sys.exit(cmd_version(args))

@@ -52,7 +52,7 @@ service_pid = os.getpid()
 
 
 def stage(name: str) -> None:
-    if case == "eof":
+    if case in ("eof", "budget"):
         print(
             f"fixture: {name} wall_s={time.monotonic() - started:.3f} cpu_s={time.process_time() - started_cpu:.3f}",
             file=sys.stderr, flush=True,
@@ -184,15 +184,18 @@ def housekeeping_work(*_args):
     stage("housekeeping ended")
 
 
-if case == "eof":
+if case in ("eof", "budget"):
     # Receipt mode skips start_ui's own wait; observe the real combined wait instead.
     wait_ready = runtime.wait_for_desktop_startup_ready
 
     def observed_wait_ready(*args, **kwargs):
+        trace["wait_enter_ms"] = (time.monotonic() - started) * 1000
         stage("desktop readiness wait entered")
-        pid = wait_ready(*args, **kwargs)
-        stage("desktop readiness wait returned")
-        return pid
+        try:
+            return wait_ready(*args, **kwargs)
+        finally:
+            trace["wait_return_ms"] = (time.monotonic() - started) * 1000
+            stage("desktop readiness wait returned")
 
     runtime.wait_for_desktop_startup_ready = observed_wait_ready
 
@@ -222,6 +225,7 @@ try:
     except RuntimeError:
         if case != "budget":
             raise
+        stage("cmd_start raised RuntimeError")
         result = 1
     trace["result"] = result
     trace["ready_timeout"] = args.desktop_ready_timeout

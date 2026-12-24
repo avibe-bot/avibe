@@ -467,6 +467,9 @@ export type VoicePcmCaptureHandlers = {
   onSamples: (samples: Int16Array<ArrayBuffer>) => void;
   /** The input's loudness (RMS, 0–1) every `VOICE_LEVEL_INTERVAL_MS`. */
   onLevel?: (rms: number) => void;
+  /** Called once when real audio is flowing (first non-zero sample, or on Bluetooth headsets
+   *  after 300 ms of zero samples from `voice.captureStart`). */
+  onAudio?: () => void;
   /** A recording that could not be decoded to PCM, to be transcribed as it is; `last` once the
    *  take is over and nothing follows it. */
   onFile?: (blob: Blob, durationMs: number, last: boolean) => void;
@@ -1024,6 +1027,8 @@ export type VoiceRecordingPipelineOptions = {
   /** The microphone's loudness (RMS, 0–1) every `VOICE_LEVEL_INTERVAL_MS` while it records;
    *  a meter's, never stored. */
   onLevel?: (rms: number) => void;
+  /** Called once when real audio is flowing from the capture. */
+  onAudio?: () => void;
   /** How the take is recorded: through Web Audio, without it (no live words or levels; its
    *  segments come as they complete), or without it and getting no sound from the microphone. */
   onCaptureState?: (state: VoiceCaptureState) => void;
@@ -1159,6 +1164,13 @@ export class VoiceRecordingPipeline {
             onLevel: (rms: number) => {
               // A stopping capture is flushing what was heard: the microphone is closed.
               if (!this.stopped && !this.stopping) options.onLevel?.(rms);
+            },
+          }
+        : {}),
+      ...(options.onAudio
+        ? {
+            onAudio: () => {
+              if (!this.stopped && !this.stopping) options.onAudio?.();
             },
           }
         : {}),

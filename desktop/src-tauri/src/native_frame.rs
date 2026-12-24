@@ -84,6 +84,7 @@ pub fn clamp<R: Runtime>(window: &Window<R>) -> tauri::Result<()> {
 pub struct InitialMainWindowGate {
     suppress_initial_show: Arc<AtomicBool>,
     stay_hidden_until_revealed: Arc<AtomicBool>,
+    closed_to_tray: Arc<AtomicBool>,
 }
 
 impl InitialMainWindowGate {
@@ -93,6 +94,7 @@ impl InitialMainWindowGate {
         Self {
             suppress_initial_show: Arc::new(AtomicBool::new(start_hidden)),
             stay_hidden_until_revealed: Arc::new(AtomicBool::new(start_hidden)),
+            closed_to_tray: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -102,6 +104,7 @@ impl InitialMainWindowGate {
         let show = !self.suppress_initial_show.swap(false, Ordering::SeqCst);
         if show {
             self.stay_hidden_until_revealed.store(false, Ordering::SeqCst);
+            self.closed_to_tray.store(false, Ordering::SeqCst);
         }
         show
     }
@@ -112,12 +115,26 @@ impl InitialMainWindowGate {
         self.stay_hidden_until_revealed.load(Ordering::SeqCst)
     }
 
+    /// Whether the physical `main` window should remain hidden during
+    /// background transitions (initial hidden login startup, or after the user
+    /// closed `main` to the tray).
+    pub fn should_stay_hidden(&self) -> bool {
+        self.stay_hidden_until_revealed.load(Ordering::SeqCst) || self.closed_to_tray.load(Ordering::SeqCst)
+    }
+
+    /// Records that the user explicitly closed `main` to the tray so an
+    /// in-flight restore or switch does not pop the hidden window back open.
+    pub fn mark_closed_to_tray(&self) {
+        self.closed_to_tray.store(true, Ordering::SeqCst);
+    }
+
     /// Marks the main window as revealed so later transitions (such as
     /// remote-instance switches or late `on_window_ready` after an early open)
     /// show and focus normally.
     pub fn mark_revealed(&self) {
         self.suppress_initial_show.store(false, Ordering::SeqCst);
         self.stay_hidden_until_revealed.store(false, Ordering::SeqCst);
+        self.closed_to_tray.store(false, Ordering::SeqCst);
     }
 }
 
