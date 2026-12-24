@@ -812,10 +812,10 @@ class _InFlightTerminalize:
 
 @dataclass
 class _EndQueueHold:
-    deadline: float
-    holders: int = 0
+    rows: dict[tuple[str | None, ...], asyncio.Task[dict]] = field(default_factory=dict)
     released: asyncio.Event = field(default_factory=asyncio.Event)
-    timed_out: bool = False
+    expiry: asyncio.TimerHandle | None = None
+    resumed: asyncio.Task | None = None
 
 
 @dataclass
@@ -902,7 +902,8 @@ class SessionTurnManager:
     """
 
     POINT_WRITER_WAIT_SECONDS = 3.0
-    END_QUEUE_LIMIT_SECONDS = 25.0  # Inside the 30 s End and Send now IPC deadlines.
+    END_ANSWER_SECONDS = 25.0  # Inside the 30 s End and Send now IPC deadlines.
+    END_QUEUE_LIMIT_SECONDS = 75.0  # Allow Claude's 60 s interrupt; Codex may still be waiting.
 
     # Backoff for re-sending an interruption notice the transport claimed to be
     # ready for and then failed to deliver. Short enough to catch a blip, long
@@ -960,6 +961,7 @@ class SessionTurnManager:
         self._point_writers: dict[str, asyncio.Event] = {}
         self._resetting_conversations: set[str] = set()
         self._end_queue_holders: dict[str, _EndQueueHold] = {}
+        self._end_tasks: set[asyncio.Task] = set()
         self._conversation_reset_receipts: dict[str, asyncio.Future[dict[str, Any]]] = {}
         # A busy cut can be retried after its own Stop has finished.
         self._reset_stopped_turns: dict[str, str] = {}
@@ -4409,8 +4411,9 @@ class SessionTurnManager:
             ):
                 raise ValueError("P3 requires content")
         if request.priority == "p1" and not content_present:
-            while hold := self._end_queue_holders.get(request.session_id):
-                await hold.released.wait()
+            if hold := self._end_queue_holders.get(request.session_id):
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(hold.released.wait(), self.END_ANSWER_SECONDS)
         backend, resolved_context = self._delivery_backend(
             request.session_id,
             context,
@@ -14991,41 +14994,65 @@ class SessionTurnManager:
         return await self._run_off_loop(check)
 
     async def hold_queue_during_end(
-        self, session_id: str, end: Callable[[], Awaitable[dict]], *, active: bool,
+        self, session_id: str, end: Callable[[], Awaitable[dict]], *, active: bool, row: tuple[str | None, ...] = (),
     ) -> dict:
-        """Share one admission fence and deadline, even if a second press now sees an idle runtime."""
+        """Share one admission fence, even if a second press now sees an idle runtime.
+
+        The answer has a deadline, the End does not: adapters settle their own
+        marks on their own timeouts, but none of them expects a canceled Stop.
+        """
         hold = self._end_queue_holders.get(session_id)
         loop = asyncio.get_running_loop()
         if hold is None:
             # Reset/restore owns its own wake. A plain idle Disconnect needs no fence.
             if not active or session_id in self._resetting_conversations or session_id in self._conversation_reset_receipts:
                 return await end()
-            hold = self._end_queue_holders[session_id] = _EndQueueHold(loop.time() + self.END_QUEUE_LIMIT_SECONDS)
+            hold = self._end_queue_holders[session_id] = _EndQueueHold()
+            hold.expiry = loop.call_later(self.END_QUEUE_LIMIT_SECONDS, self._release_end_hold, session_id, hold)
             self._resetting_conversations.add(session_id)
-        hold.holders += 1
-        task = asyncio.create_task(end())
-        try:
-            # wait_for can outlive its timeout while an adapter drains cancellation.
-            done, _ = await asyncio.wait({task}, timeout=hold.deadline - loop.time())
-            if done:
-                return task.result()
-            if not hold.timed_out:
-                hold.timed_out = True
-                logger.warning("End timed out; releasing queue for Session=%s", session_id)
-            return {"ok": False, "error": "stop_failed"}
-        finally:
-            if not task.done():
-                task.cancel()
-                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-            hold.holders -= 1
-            if not hold.holders:
-                del self._end_queue_holders[session_id]
-                self._resetting_conversations.remove(session_id)
-                hold.released.set()
-                try:
-                    await self._resume_post_terminal(session_id)
-                except Exception:
-                    logger.warning("Could not resume the queue after End for Session=%s", session_id, exc_info=True)
+
+        async def held() -> dict:
+            try:
+                return await end()
+            finally:
+                del hold.rows[row]
+                if not hold.rows:
+                    self._release_end_hold(session_id, hold)
+                    if hold.resumed is not None:
+                        await hold.resumed
+
+        # A second press joins only this row and only in this generation of the hold.
+        task = hold.rows.get(row)
+        if task is None:
+            task = hold.rows[row] = asyncio.create_task(held())
+            self._end_tasks.add(task)
+            task.add_done_callback(self._end_tasks.discard)
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        done, _ = await asyncio.wait({task}, timeout=self.END_ANSWER_SECONDS)
+        return task.result() if done else {"ok": False, "error": "stop_failed"}
+
+    def _release_end_hold(self, session_id: str, hold: _EndQueueHold) -> None:
+        if self._end_queue_holders.get(session_id) is not hold:
+            return
+        if hold.rows:
+            logger.warning("End still running; releasing queue for Session=%s", session_id)
+        hold.expiry.cancel()
+        del self._end_queue_holders[session_id]
+        self._resetting_conversations.remove(session_id)
+        hold.released.set()
+
+        async def resume() -> None:
+            if self._shutting_down:
+                return
+            try:
+                await self._resume_post_terminal(session_id)
+            except Exception:
+                logger.warning("Could not resume the queue after End for Session=%s", session_id, exc_info=True)
+
+        if not self._shutting_down:
+            hold.resumed = asyncio.create_task(resume())
+            self._end_tasks.add(hold.resumed)
+            hold.resumed.add_done_callback(self._end_tasks.discard)
 
     async def can_continue_after_stop(self, session_id: str) -> bool:
         """Include accepted Stops that SQLite cannot yet see. Let the caller handle read failures."""

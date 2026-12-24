@@ -897,6 +897,12 @@ async def _settle_workbench_turn(
     try:
         result = await manager.cancel(session_id, person_stop=True)
         if isinstance(result, dict) and result.get("ok"):
+            # Joining a previous Stop only waits for its receipt. It does not
+            # authorize reaping a live client after an unanswered interrupt.
+            if result.get("status") == "cancel_requested" and not result.get("interrupt_accepted"):
+                owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+                if owner and owner.get("control_receipt_outcome") != "accepted":
+                    return {"ok": False, "error": "stop_failed", "unconfirmed": True}
             return {
                 "ok": True,
                 "action": "stopped",
@@ -904,10 +910,13 @@ async def _settle_workbench_turn(
                 "stop_status": result.get("status"),
                 "backend": result.get("backend"),
             }
+        if isinstance(result, dict) and result.get("code") == "stop_unknown":
+            return {"ok": False, "error": "stop_failed", "turn_settled": False, "detail": result}
         # Only the held graph path excludes a successor between the owner
         # check and cancel. If that Turn finished, stop the residual adapter.
+        hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
         if (isinstance(result, dict) and result.get("code") == "not_in_flight"
-                and session_id in getattr(manager, "_end_queue_holders", {})):
+                and hold and asyncio.current_task() in hold.rows.values()):
             return None
         return {
             "ok": False,
@@ -1464,6 +1473,8 @@ async def _end_active_agent(
         stop_result = await _stop_runtime_agent(
             controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base,
         )
+    if stop_result.pop("unconfirmed", False):
+        return stop_result
     stop_ok = bool(stop_result.get("ok"))
     # The canonical stop interrupts the turn (and releases its runtime gate via
     # the turn's own context — verified in Incus) but does NOT free the rest of
@@ -1599,7 +1610,7 @@ async def end_running_agent(
 
     hold = getattr(getattr(controller, "session_turns", None), "hold_queue_during_end", None)
     if hold and session_id:
-        return await hold(session_id, end, active=state == "active")
+        return await hold(session_id, end, active=state == "active", row=(backend, base, composite_key))
     return await end()
 
 

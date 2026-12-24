@@ -550,14 +550,15 @@ async def test_next_work_starts_once_after_last_teardown(managers, monkeypatch, 
         assert result.state == 'queued' and not result.reason
     if behind == 'second':
         second = asyncio.create_task(_press(gate, row))
-        await asyncio.wait_for(entered[1].wait(), 2)
+        await asyncio.sleep(0)
+        assert not second.done()
     assert not starts
     release[0].set()
-    assert (await first)['ok']
+    result = await first
+    assert result['ok']
     if behind == 'second':
-        assert order == [0] and not starts
-        release[1].set()
-        assert (await second)['ok']
+        assert await asyncio.wait_for(second, 2) == result
+        assert order == [0] and not entered[1].is_set()
     assert [text for _, text in starts] == ['Daily report']
     assert SID not in gate._resetting_conversations
 
@@ -586,12 +587,40 @@ async def test_second_press_now_idle_still_holds_the_queue(managers, monkeypatch
     else:
         next(iter(adapter._sessions.values())).active_turn = None
     second = asyncio.create_task(_press(gate, row))
-    await asyncio.wait_for(entered[1].wait(), 2)
+    await asyncio.sleep(0)
+    assert not second.done() and not starts
     release[0].set()
-    assert (await first)['ok'] and not starts
-    release[1].set()
-    assert (await second)['ok'] and len(starts) == 1
+    result = await first
+    assert result['ok'] and await asyncio.wait_for(second, 2) == result
+    assert len(starts) == 1 and not entered[1].is_set()
     gate.controller.command_handler.handle_stop.assert_called_once()
+
+
+async def test_other_row_keeps_its_own_end_until_both_teardowns_finish(managers, monkeypatch):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    starts.clear()
+    _queue_task(engine)
+    row = _row(gate, 'codex', SID, monkeypatch)
+    other = {**row, 'base_session_id': SUB, 'composite_key': None}
+    entered, release = {key: asyncio.Event() for key in (SID, SUB)}, {key: asyncio.Event() for key in (SID, SUB)}
+
+    async def tear(base):
+        entered[base].set()
+        await release[base].wait()
+        return {}
+
+    agent = _teardown(gate, 'codex', monkeypatch, tear)
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[SID].wait(), 2)
+    await _settle(gate)
+    agent._turn_registry.get_active_turn = lambda _: False
+    second = asyncio.create_task(_press(gate, other))
+    await asyncio.wait_for(entered[SUB].wait(), 2)
+    release[SID].set()
+    assert (await first)['ok'] and not starts
+    release[SUB].set()
+    assert (await second)['ok'] and len(starts) == 1
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
@@ -664,7 +693,7 @@ async def test_vibey_end_honors_existing_reset_owner(managers, monkeypatch, rese
 
 
 @pytest.mark.parametrize('exit_kind', ['timeout', 'cancel', 'error', 'restart', 'send', 'changed'])
-async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(managers, monkeypatch, caplog, exit_kind):
+async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(managers, monkeypatch, exit_kind):
     gate, restarted, engine, _, starts = managers
     await _active(gate, 'codex')
     starts.clear()
@@ -677,8 +706,6 @@ async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(manag
             await release.wait()
         except asyncio.CancelledError:
             canceled.set()
-            if exit_kind == 'timeout':
-                await release.wait()  # Even a client draining cancellation cannot extend the hold.
             raise
         if exit_kind == 'error':
             raise RuntimeError('teardown failed')
@@ -686,7 +713,7 @@ async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(manag
 
     _teardown(gate, 'codex', monkeypatch, tear)
     if exit_kind == 'timeout':
-        monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 0.5)
+        monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.25)
     pressing = asyncio.create_task(_press(gate, row))
     await asyncio.wait_for(entered.wait(), 2)
     await _settle(gate)
@@ -701,26 +728,30 @@ async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(manag
             with engine.begin() as conn:
                 assert store.retire_queued(conn, SID, reply.delivery_id)
             _queue_task(engine)
-    if exit_kind == 'restart':
-        # Only the replacement controller drains. A dead controller has no cleanup wake.
-        monkeypatch.setattr(gate, '_resume_post_terminal', AsyncMock())
-    if exit_kind in ('cancel', 'restart'):
-        pressing.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await pressing
-        await asyncio.wait_for(canceled.wait(), 1)
+    if exit_kind in ('cancel', 'restart', 'timeout'):
+        if exit_kind == 'timeout':
+            assert await asyncio.wait_for(pressing, 2) == {'ok': False, 'error': 'stop_failed'}
+            assert await asyncio.wait_for(sending, 2) == {
+                'ok': False, 'code': 'session_reset_busy', 'session_id': SID,
+            }
+        else:
+            pressing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pressing
         if exit_kind == 'restart':
+            await asyncio.wait_for(gate.release_for_service_shutdown(), 2)
+        assert not starts and not canceled.is_set() and SID in gate._resetting_conversations
+        pending, = gate._end_tasks
+        release.set()
+        await asyncio.wait_for(asyncio.shield(pending), 2)
+        if exit_kind == 'restart':
+            assert not starts and _state(engine, {'id': reply.delivery_id}) == 'queued'
             assert await restarted.drain_delivery_queue(SID)
     else:
-        if exit_kind != 'timeout':
-            release.set()
+        release.set()
         result = await asyncio.wait_for(pressing, 2)
         assert result['ok'] is (exit_kind in ('send', 'changed'))
-        if exit_kind == 'timeout':
-            await asyncio.wait_for(canceled.wait(), 1)
-            assert result['error'] == 'stop_failed' and caplog.text.count('End timed out') == 1
-            release.set()
-    if exit_kind in ('send', 'changed', 'timeout'):
+    if exit_kind in ('send', 'changed'):
         answer = await asyncio.wait_for(sending, 2)
         if exit_kind == 'changed':
             assert answer.get('code') == 'stale_head' or answer.get('status') == 'empty', answer
@@ -730,6 +761,152 @@ async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(manag
     assert [text for _, text in starts] == ['Daily report' if exit_kind == 'changed' else 'Next']
     gate._resetting_conversations.add(SID)
     assert (await gate.reset_bot_conversation(SID, notice='reset'))['code'] == 'session_reset_busy'
+
+
+async def test_expired_end_cannot_own_a_new_press_or_release_its_queue(managers, monkeypatch, caplog):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    starts.clear()
+    row = _row(gate, 'codex', SID, monkeypatch)
+    entered, release = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+
+    async def tear(base):
+        index = int(entered[0].is_set())
+        entered[index].set()
+        await release[index].wait()
+        return {}
+
+    _teardown(gate, 'codex', monkeypatch, tear)
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.1)
+    monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 0.5)
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[0].wait(), 2)
+    await _settle(gate)
+    _queue_task(engine)
+    old = gate._end_queue_holders[SID]
+    old_end, = old.rows.values()
+    assert await first == {'ok': False, 'error': 'stop_failed'}
+    assert not starts and not old_end.done()
+    await asyncio.wait_for(old.released.wait(), 2)
+    await old.resumed
+    assert not old_end.done() and len(starts) == 1
+    assert caplog.text.count('End still running; releasing queue') == 1
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 2)
+    monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 5)
+    second = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[1].wait(), 2)
+    new = gate._end_queue_holders[SID]
+    assert new is not old
+    release[0].set()
+    await old_end
+    assert gate._end_queue_holders[SID] is new and not new.released.is_set()
+    assert SID in gate._resetting_conversations and not second.done()
+    release[1].set()
+    assert (await second)['ok'] and new.released.is_set()
+    assert SID not in gate._resetting_conversations
+
+
+@pytest.mark.parametrize('busy', [False, True])
+async def test_slow_claude_interrupt_keeps_its_receiver_and_does_not_confirm_unknown_stop(managers, monkeypatch, busy):
+    from tests.test_claude_receiver_result_settle import DeliveryReceipt, _build_agent, _ResultMessage
+
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'claude')
+    starts.clear()
+    row = _row(gate, 'claude', SID, monkeypatch)
+    key, context = row['composite_key'], _context()
+    agent = _build_agent([])
+    agent._pending_requests[key] = [SimpleNamespace(context=context)]
+    agent.emit_result_message = AsyncMock(return_value=DeliveryReceipt(None))
+    entered, give_up, ready, seen, finish = (asyncio.Event() for _ in range(5))
+
+    async def interrupt():
+        entered.set()
+        await give_up.wait()
+        raise TimeoutError('no interrupt receipt')
+
+    async def receive():
+        await ready.wait()
+        yield _ResultMessage()
+        seen.set()
+        await finish.wait()
+
+    client = SimpleNamespace(interrupt=AsyncMock(side_effect=interrupt), receive_messages=receive, disconnect=AsyncMock())
+    agent.claude_sessions[key] = client
+    agent.session_handler.active_sessions = {key}
+    receiver = agent.receiver_tasks[key] = asyncio.create_task(
+        agent._receive_messages(client, SID, '/tmp', context, composite_key=key))
+
+    async def stop(ctx):
+        request = SimpleNamespace(context=context, composite_session_id=key, stop_failure_reason=None)
+        ok = await agent.handle_stop(request)
+        ctx.platform_specific['stop_failure_reason'] = request.stop_failure_reason
+        return ok
+
+    gate.controller.command_handler.handle_stop.side_effect = stop
+    if busy:
+        monkeypatch.setattr(gate, '_probe_stop_writer', AsyncMock(side_effect=asyncio.TimeoutError()))
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.15)
+    try:
+        first = asyncio.create_task(_press(gate, row))
+        await asyncio.wait_for(entered.wait(), 2)
+        with engine.connect() as conn:
+            tid = store.active_turn(conn, SID)['id']
+        assert await first == {'ok': False, 'error': 'stop_failed'}
+        assert await _press(gate, row) == {'ok': False, 'error': 'stop_failed'}
+        assert gate.controller.command_handler.handle_stop.await_count == 1
+        with engine.connect() as conn:
+            assert store.active_turn(conn, SID)['id'] == tid
+        assert key in agent._steering_closing_keys()
+        end, = gate._end_tasks
+        give_up.set()
+        assert not (await asyncio.wait_for(asyncio.shield(end), 2))['ok']
+        assert key not in agent._steering_closing_keys() and key in agent._ambiguous_interrupt_keys()
+        # A later press may join the unconfirmed control, but that is not acceptance.
+        again = await _press(gate, row)
+        assert not again['ok'] and again['error'] == 'stop_failed', again
+        client.interrupt.assert_awaited_once()
+        reply = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='Next'), context=_context())
+        assert reply.state == 'queued' and not starts
+        ready.set()
+        await asyncio.wait_for(seen.wait(), 2)
+        agent.emit_result_message.assert_awaited_once()
+        assert key not in agent._ambiguous_interrupt_keys()
+        await gate._terminalize_durable_turn_async(tid, 'completed', settled_by='result', evidence_kind='terminal_result')
+        await gate._resume_post_terminal(SID)
+        assert [text for _, text in starts] == ['Next']
+        assert not gate._signaling_stops and not gate._room_stops and not gate._early_stops
+    finally:
+        give_up.set()
+        ready.set()
+        finish.set()
+        await asyncio.wait_for(receiver, 2)
+
+
+async def test_late_stop_receipt_is_shared_and_a_later_press_can_confirm_it(managers, monkeypatch):
+    gate, _, _, _, _ = managers
+    await _active(gate, 'claude')
+    row = _row(gate, 'claude', SID, monkeypatch)
+    entered, accept = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(ctx):
+        entered.set()
+        await accept.wait()
+        return True
+
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.15)
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered.wait(), 2)
+    assert not (await first)['ok']
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 2)
+    second = asyncio.create_task(_press(gate, row))
+    await asyncio.sleep(0)
+    assert not second.done()
+    accept.set()
+    assert (await second)['ok']
+    assert (await _press(gate, row))['ok']
+    gate.controller.command_handler.handle_stop.assert_awaited_once()
 
 
 async def test_accepted_continuation_during_teardown_is_not_an_ended_session(managers, monkeypatch):
