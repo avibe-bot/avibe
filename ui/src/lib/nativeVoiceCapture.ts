@@ -71,6 +71,28 @@ const nativeEnd = (reason: string | undefined): VoiceNativeEnd => (
   NATIVE_ENDS.has(reason as VoiceNativeEnd) ? reason as VoiceNativeEnd : 'other'
 );
 
+const NATIVE_CAPTURE_ENDED_MESSAGE = /^native voice capture ended: ([a-z_]+)$/;
+
+/** Builds the capture error for a take the App ended on its own (`interrupted`, `route`, …),
+ *  carrying `nativeEnd` non-enumerably so error equality keeps its shape. */
+export const nativeCaptureEndedError = (reason: VoiceNativeEnd): Error => {
+  const error = new Error(`native voice capture ended: ${reason}`);
+  Object.defineProperty(error, 'nativeEnd', { value: reason, enumerable: false });
+  return error;
+};
+
+/** Why the App ended a capture on its own, or null for any other error. */
+export const nativeCaptureEndReason = (error: unknown): VoiceNativeEnd | null => {
+  if (!error || typeof error !== 'object') return null;
+  const tagged = (error as { nativeEnd?: unknown }).nativeEnd;
+  if (typeof tagged === 'string') return nativeEnd(tagged);
+  if (error instanceof Error) {
+    const match = NATIVE_CAPTURE_ENDED_MESSAGE.exec(error.message);
+    if (match) return nativeEnd(match[1]);
+  }
+  return null;
+};
+
 /** The most samples handed on at once: 100 ms, what the App sends at a time. A take the App
  *  began at touch-down arrives first as everything since then, in one event (over a second of
  *  audio); live recognition takes frames, not one of any size. */
@@ -258,6 +280,7 @@ const holdTimings = (timings: NativeVoiceHoldTimings | undefined): Partial<Voice
     holdWhy: holdWhy(timings.why),
     holdRoute: holdRoute(timings.route),
     holdRecMs: count(timings.recognisedAt),
+    cueMs: 'cueMs' in timings ? count(timings.cueMs) : count(timings.hapticAt),
     holdLiveMs: count(timings.liveAt),
     holdBufMs: count(timings.firstBufferAt),
     holdAdoptMs: count(timings.adoptedAt),
@@ -458,7 +481,7 @@ export class NativePcmCapture implements VoicePcmCapture {
           this.attempt.nativeEnd = reason;
           this.trace?.ended(this.attempt, 'error', null);
         }
-        this.handlers.onError(new Error(`native voice capture ended: ${reason}`));
+        this.handlers.onError(nativeCaptureEndedError(reason));
       }
       this.finish();
     }

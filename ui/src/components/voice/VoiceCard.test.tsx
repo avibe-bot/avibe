@@ -42,6 +42,39 @@ describe('VoiceCard', () => {
     expect(screen.getByText('帮我看一下发布')).toBeTruthy();
     expect(screen.getByText(en.voice.interrupted.dropped)).toBeTruthy();
   });
+
+  it('shows starting words and starting meter in starting and locked-starting states without changing card layout', async () => {
+    const renderCard = (phase: 'starting' | 'listening' | 'locked', starting = false) => (
+      <I18nextProvider i18n={i18n}>
+        <VoiceCard to={{ name: 'Vibey' }} phase={phase} seconds={0} starting={starting} />
+      </I18nextProvider>
+    );
+    const { container, rerender } = render(renderCard('starting'));
+    expect(screen.getByText('Starting the microphone…')).toBeTruthy();
+    expect(screen.queryByText(en.pet.voice.listening)).toBeNull();
+    const startingCardClass = (container.querySelector('.rounded-3xl') as HTMLElement).className;
+    const startingMeter = container.querySelector('[data-voice-meter="starting"]');
+    expect(startingMeter).toBeTruthy();
+
+    rerender(renderCard('listening'));
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(screen.queryByText('Starting the microphone…')).toBeNull();
+    expect((container.querySelector('.rounded-3xl') as HTMLElement).className).toBe(startingCardClass);
+    expect(container.querySelector('[data-voice-meter="live"]')).toBeTruthy();
+
+    // Locked while still starting keeps the starting words and animation until live arrives.
+    rerender(renderCard('locked', true));
+    expect(screen.getByText('Starting the microphone…')).toBeTruthy();
+    expect(container.querySelector('[data-voice-meter="starting"]')).toBeTruthy();
+
+    await i18n.changeLanguage('zh');
+    try {
+      rerender(renderCard('starting'));
+      expect(screen.getByText('正在开麦…')).toBeTruthy();
+    } finally {
+      await i18n.changeLanguage('en');
+    }
+  });
 });
 
 describe('VoiceCard recording without Web Audio', () => {

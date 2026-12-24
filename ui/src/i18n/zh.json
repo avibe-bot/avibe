@@ -9257,6 +9257,7 @@
   },
   "voice": {
     "to": "说给{{name}}",
+    "starting": "正在开麦…",
     "cutOff": "已中断",
     "lockedChip": "锁定中",
     "tidying": "整理中…",

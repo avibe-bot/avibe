@@ -54,6 +54,8 @@ export type HoldView = Pick<
   level?: VoiceLevelSource | null;
   /** Live recognition is not working for this take. */
   liveUnavailable?: boolean;
+  /** True while an iOS `voiceHold` 4+ take is still waiting for `live` past its grace window. */
+  micStarting?: boolean;
   /** How the take is recorded: through Web Audio, without it, or without it and getting no sound. */
   captureState?: VoiceCaptureState;
 };

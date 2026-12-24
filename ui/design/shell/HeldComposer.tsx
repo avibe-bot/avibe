@@ -102,8 +102,8 @@ export function HeldComposer({
   };
   const { phase } = view;
   // Held, locked, interrupted, or settling: the box stays above the shield and halo, as Composer raises its own.
-  const raised = phase === 'listening' || phase === 'recording' || phase === 'armed' || phase === 'locked' || phase === 'interrupted' || phase === 'settling';
-  const mouseOn = pointer === 'mouse' && (phase === 'pressing' || phase === 'listening' || phase === 'recording' || phase === 'armed');
+  const raised = phase === 'starting' || phase === 'listening' || phase === 'recording' || phase === 'armed' || phase === 'locked' || phase === 'interrupted' || phase === 'settling';
+  const mouseOn = pointer === 'mouse' && (phase === 'pressing' || phase === 'starting' || phase === 'listening' || phase === 'recording' || phase === 'armed');
   return (
     <div className="pointer-events-none absolute inset-0 z-50 flex flex-col justify-end">
       <ComposerSlot boxRef={slotRef}>
@@ -117,6 +117,7 @@ export function HeldComposer({
             over={view.over}
             seconds={view.seconds}
             level={view.level}
+            starting={view.micStarting}
             canSend={Boolean(view.text.trim())}
             onSendLocked={noop}
           />

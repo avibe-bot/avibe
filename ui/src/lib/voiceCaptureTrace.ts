@@ -173,6 +173,8 @@ export type VoiceCaptureAttempt = {
   /** The audio output port when the hold began (`AVAudioSession.Port` raw value, or `none`). */
   holdRoute?: VoiceHoldRoute;
   holdRecMs?: number;
+  /** From touch-down to the speak-now vibration (`voiceHold` 4+: at `live`). */
+  cueMs?: number;
   holdLiveMs?: number;
   holdBufMs?: number;
   holdAdoptMs?: number;

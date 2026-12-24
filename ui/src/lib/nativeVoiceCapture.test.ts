@@ -12,6 +12,8 @@ import {
   NATIVE_CAPTURE_SAMPLE_RATE,
   NATIVE_HOLD_GONE,
   nativeCaptureAllowed,
+  nativeCaptureEndedError,
+  nativeCaptureEndReason,
   NativePcmCapture,
   nativeCaptureFactory,
 } from './nativeVoiceCapture';
@@ -181,11 +183,32 @@ describe('NativePcmCapture', () => {
     const attempt = trace.toEvent('sent').attempts[0];
     expect(attempt).toMatchObject({
       kind: 'native', mic: 'ok', end: 'rendered',
-      hold: 'early', holdRoute: 'Speaker', holdRecMs: 200, holdLiveMs: 61, holdBufMs: 160, holdAdoptMs: 231, holdUpMs: 2_480, holdActMs: 38, holdStartMs: 21,
+      hold: 'early', holdRoute: 'Speaker', holdRecMs: 200, cueMs: 200, holdLiveMs: 61, holdBufMs: 160, holdAdoptMs: 231, holdUpMs: 2_480, holdActMs: 38, holdStartMs: 21,
     });
     expect(Object.keys(attempt).filter((key) => key.startsWith('hold')).sort()).toEqual(
       ['hold', 'holdActMs', 'holdAdoptMs', 'holdBufMs', 'holdLiveMs', 'holdRecMs', 'holdRoute', 'holdStartMs', 'holdUpMs'],
     );
+  });
+
+  it('keeps cueMs from touch-down to vibration and ignores malformed values', async () => {
+    const runWithTimings = async (timings: Record<string, unknown>) => {
+      const on = handlers();
+      const trace = new VoiceCaptureTrace('hold', 'dictation-cue');
+      adoptAnswer = async () => ({ sampleRate: 16_000, timings });
+      const capture = adoptedCaptureFactory('n0123456789abcdef')(emptyVoiceStream(), 16_000, 0, on, 5_000, trace) as NativePcmCapture;
+      await capture.start();
+      const attempt = trace.toEvent('sent').attempts[0];
+      capture.stop();
+      for (const listener of [...listeners]) listener({ take: 'n0123456789abcdef', ended: true });
+      return attempt;
+    };
+
+    expect(await runWithTimings({ variant: 'late', recognisedAt: 200, cueMs: 640, hapticAt: 200 })).toMatchObject({
+      holdRecMs: 200,
+      cueMs: 640,
+    });
+    expect('cueMs' in (await runWithTimings({ variant: 'late', recognisedAt: 200, cueMs: -1, hapticAt: 200 }))).toBe(false);
+    expect('cueMs' in (await runWithTimings({ variant: 'late', recognisedAt: 200 }))).toBe(false);
   });
 
   it('keeps the App\'s hold why and output route from fixed sets, maps unknown values to unknown, and omits absent fields', async () => {
@@ -444,6 +467,9 @@ describe('NativePcmCapture', () => {
     emit({ ended: true, reason: 'interrupted' });
     expect(on.onSamples).toHaveBeenCalledTimes(1);
     expect(on.onError).toHaveBeenCalledWith(new Error('native voice capture ended: interrupted'));
+    expect(nativeCaptureEndReason(on.onError.mock.calls[0][0])).toBe('interrupted');
+    expect(nativeCaptureEndReason(nativeCaptureEndedError('route'))).toBe('route');
+    expect(nativeCaptureEndReason(new Error('other'))).toBeNull();
     expect(on.onStopped).toHaveBeenCalledTimes(1);
     expect(on.onError.mock.invocationCallOrder[0]).toBeLessThan(on.onStopped.mock.invocationCallOrder[0]);
   });

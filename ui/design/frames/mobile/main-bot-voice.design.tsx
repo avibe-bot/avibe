@@ -52,6 +52,7 @@ const designFrames = frames([
   frame('a-idle-running', '1b · 静止：歪比在工作', () => screen('idle', undefined, 5), mainRunningFixtures),
   frame('b-pressed', '2 · 按下 100ms 后歪比按下去（未到 200ms：松开 = 点一下，打开对话）', () => screen('pressed')),
   frame('b-waiting', '2b · 按满 200ms，等麦克风开始收音（iPhone 上约 0.5 秒，最长约 1 秒）：歪比保持按下，没有卡片也不震动', () => screen('pressed')),
+  frame('c-starting', '2c · iOS App 已识别长按，但麦克风超过 300ms 还没出声：卡片先亮起并显示「正在开麦…」，出声震动后切到正在听，卡片尺寸不变', () => screen('recording', { phase: 'starting', seconds: 0 })),
   frame('c-listening', '3 · 麦克风开始收音：轻震一下，开始录音，还没听到字；波形只有很轻的呼吸', () => screen('recording', { phase: 'listening', seconds: 1 })),
   frame('d-recording', '4 · 录音中：实时转写，波形是麦克风的真实音量（最新在右）；上滑取消 · 松开发送', () => screen('recording', recording)),
   frame('d-recording-reduced', '4c · 系统开了「减少动态效果」：只有一条静态音量条', () => screen('recording', { ...recording, level: stillVoiceLevel(speakingMeter, { reducedMotion: true }) })),

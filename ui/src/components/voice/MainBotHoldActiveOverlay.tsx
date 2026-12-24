@@ -102,6 +102,7 @@ export function MainBotHoldActiveOverlay({
       level={hold.level}
       liveUnavailable={hold.liveUnavailable}
       captureState={hold.captureState}
+      starting={hold.micStarting}
       onCancel={hold.cancelSettling}
       actions={
         showRetry || showDesktopSend ? (

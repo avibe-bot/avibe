@@ -64,7 +64,7 @@ export function VoiceArcOverlay({
   className?: string;
 }) {
   const { t } = useTranslation();
-  const holding = phase === 'listening' || phase === 'recording' || phase === 'armed';
+  const holding = phase === 'starting' || phase === 'listening' || phase === 'recording' || phase === 'armed';
   const locked = phase === 'locked';
   const interrupted = phase === 'interrupted';
   const nearCap = locked && seconds >= LOCKED_WARN_SECONDS;

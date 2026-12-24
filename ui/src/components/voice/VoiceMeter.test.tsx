@@ -85,6 +85,16 @@ describe('VoiceMeter', () => {
     expect(second).toBeGreaterThan(first);
   });
 
+  it('sweeps softly while the microphone is still starting', () => {
+    const { container } = render(<VoiceMeter mode="starting" />);
+    expect(container.querySelector('[data-voice-meter="starting"] > span')?.className).toContain('bg-mint/45');
+    for (let at = 16; at <= 500; at += 16) runFrame(at);
+    const first = scales(container).indexOf(Math.max(...scales(container)));
+    for (let at = 516; at <= 800; at += 16) runFrame(at);
+    const second = scales(container).indexOf(Math.max(...scales(container)));
+    expect(second).toBeGreaterThan(first);
+  });
+
   it('shows one static volume bar, and no frames, with reduced motion', () => {
     vi.useFakeTimers();
     reduced = true;

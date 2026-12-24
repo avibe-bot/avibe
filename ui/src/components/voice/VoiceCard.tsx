@@ -18,7 +18,7 @@ export { VoiceClose, VoiceHalo, type VoiceTarget };
 // finger slides to to cancel. The tab bar's main Bot anchors them above the bar; a
 // composer anchors them above itself.
 
-export type VoiceCardPhase = 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
+export type VoiceCardPhase = 'starting' | 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
 
 /** A microphone that gives the take no sound: its meter flat. */
 const NO_SOUND_LEVEL: VoiceLevelSource = { read: () => 0, still: Array.from({ length: 24 }, () => 0) };
@@ -55,6 +55,7 @@ export function VoiceCard({
   level,
   liveUnavailable = false,
   captureState = 'live',
+  starting = false,
   onCancel,
 }: {
   to: VoiceTarget;
@@ -74,6 +75,9 @@ export function VoiceCard({
   /** Recorded without Web Audio (`recorder`: no level to draw, so the meter holds still), or so
    *  and getting no sound from the microphone (`no_sound`: the card says so; the take goes on). */
   captureState?: VoiceCaptureState;
+  /** Locked while the microphone is still starting (`voiceHold` 4+, before `live`): keeps the
+   *  starting words and level animation without changing the card's size or layout. */
+  starting?: boolean;
   /** Settling: stop waiting for the take's words (`useHoldToTalk().cancelSettling`), the × at the
    *  end of the "Finishing…" line (ui/design: composer/hold-mobile/f-settling). */
   onCancel?: (() => void) | null;
@@ -84,7 +88,8 @@ export function VoiceCard({
   const armed = phase === 'armed';
   const locked = phase === 'locked';
   const interrupted = phase === 'interrupted';
-  const running = phase === 'listening' || phase === 'recording' || armed || locked;
+  const micStarting = phase === 'starting' || (locked && starting);
+  const running = phase === 'starting' || phase === 'listening' || phase === 'recording' || armed || locked;
   const nearCap = locked && seconds >= LOCKED_WARN_SECONDS;
   // Keep the newest words in view while they arrive (once the take is over the reader scrolls),
   // and fade the top edge only when there is more above.
@@ -169,7 +174,9 @@ export function VoiceCard({
                   <span className="text-muted">{stash}</span>
                 </>
               ) : (
-                <span className="text-muted">{running ? t('pet.voice.listening') : t('voice.noText')}</span>
+                <span className="text-muted">
+                  {running ? t(micStarting ? 'voice.starting' : 'pet.voice.listening') : t('voice.noText')}
+                </span>
               )}
             </p>
           </div>
@@ -208,9 +215,15 @@ export function VoiceCard({
             {t('voice.liveUnavailable')}
           </div>
         )}
-        {running && (captureState === 'recorder' && !armed
+        {running && (captureState === 'recorder' && !armed && !micStarting
           ? <VoiceRecordingMark />
-          : <VoiceMeter level={captureState === 'no_sound' ? NO_SOUND_LEVEL : level} mode={armed ? 'armed' : 'live'} fill />)}
+          : (
+            <VoiceMeter
+              level={captureState === 'no_sound' ? NO_SOUND_LEVEL : level}
+              mode={armed ? 'armed' : micStarting ? 'starting' : 'live'}
+              fill
+            />
+          ))}
       </div>
     </div>
   );

@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useLayoutEffect, useRef } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { NATIVE_HOLD_GONE } from '../../lib/nativeVoiceCapture';
+import { NATIVE_HOLD_GONE, nativeCaptureEndedError } from '../../lib/nativeVoiceCapture';
 import { noteAppVoice } from '../../lib/appVoice';
 import { NATIVE_HOLD_GRACE_MS } from '../../lib/nativeVoiceHold';
 import { VoiceCaptureTrace } from '../../lib/voiceCaptureTrace';
@@ -73,6 +73,7 @@ const native = vi.hoisted(() => ({
   /** The App recognises holds itself (`voiceHold`), what it answers to a list of surfaces, the
    *  takes the page refused, and what listens to its word about a press. */
   hold: vi.fn(() => false),
+  holdLive: vi.fn(() => false),
   surfaces: vi.fn(async (_surfaces: { id: string }[], _holdMs: number) => 'ok'),
   reject: vi.fn(async (_take: string) => undefined),
   holdListeners: [] as ((event: { phase: string; take: string; surface?: string; step?: string }) => void)[],
@@ -160,6 +161,7 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   nativeVoiceCapturePrepare: native.prepare,
   nativeVoiceCaptureKeepAwake: native.keepAwake,
   hasNativeVoiceHold: native.hold,
+  hasNativeVoiceHoldLive: native.holdLive,
   nativeVoiceHoldSurfaces: native.surfaces,
   nativeVoiceHoldReject: native.reject,
   onNativeVoiceHold: (handler: (typeof native.holdListeners)[number]) => {
@@ -209,7 +211,7 @@ const flush = () => act(async () => {
 });
 const down = (el: HTMLElement, y = 500, pointerType = 'touch') => fireEvent.pointerDown(el, { button: 0, pointerId: 1, clientX: 100, clientY: y, pointerType });
 const move = (el: HTMLElement, y: number, x = 100) => fireEvent.pointerMove(el, { pointerId: 1, clientX: x, clientY: y });
-const up = (el: HTMLElement, y = 500) => fireEvent.pointerUp(el, { pointerId: 1, clientX: 100, clientY: y });
+const up = (el: HTMLElement, y = 500, x = 100) => fireEvent.pointerUp(el, { pointerId: 1, clientX: x, clientY: y });
 async function holdFor(el: HTMLElement, ms = 200) {
   down(el);
   await act(async () => {
@@ -255,6 +257,7 @@ beforeEach(() => {
   native.compatibility.mockReset().mockReturnValue(false);
   native.prepare.mockReset().mockResolvedValue(true);
   native.hold.mockReset().mockReturnValue(false);
+  native.holdLive.mockReset().mockReturnValue(false);
   native.surfaces.mockReset().mockResolvedValue('ok');
   native.reject.mockReset().mockResolvedValue(undefined);
   native.holdListeners = [];
@@ -2432,6 +2435,256 @@ describe('a hold the iOS App recognises', () => {
     await holdFor(el);
     expect(pipeline.takes).toHaveLength(1);
     expect(pipeline.takes[0].input.nativeCapture).toBe(true);
+  });
+
+  // Contract (`voiceHold` 4+): vibration and `live` arrive when first real audio arrives.
+  // The card appears at `recognised`, says "Starting the microphone…" only if `live` has not
+  // arrived after 300 ms, and switches to listening at `live`.
+  describe('voiceHold 4+ starting state and pre-audio interruption', () => {
+    const holdLogs = () => telemetry.emit.mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.event === 'dictation_finalized' && event.entry === 'hold');
+
+    it('never shows the starting state when live arrives at 100 ms', async () => {
+      native.holdLive.mockReturnValue(true);
+      const el = await mountFollowed();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      await elapse(100);
+      await say({ phase: 'live', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      // Past the 300 ms window: still listening, never starting.
+      await elapse(350);
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      await speak('你好');
+      expect(hold.phase).toBe('recording');
+      await elapse(250);
+      up(el);
+      expect(pipeline.takes[0].finish).toHaveBeenCalledTimes(1);
+      await act(async () => pipeline.takes[0].resolve('你好'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('你好', { input: 'voice' });
+      expect(hold.outcome).toBe('sent');
+    });
+
+    it('shows the starting state after 300 ms without live, then switches to listening on live', async () => {
+      native.holdLive.mockReturnValue(true);
+      const el = await mountFollowed();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      await elapse(299);
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      await elapse(1);
+      expect(hold.phase).toBe('starting');
+      expect(hold.micStarting).toBe(true);
+      expect(hold.seconds).toBe(0);
+
+      // Clock waits for live rather than counting microphone startup time.
+      await elapse(1_200);
+      expect(hold.phase).toBe('starting');
+      expect(hold.seconds).toBe(0);
+
+      // A stale live for another take is ignored.
+      await say({ phase: 'live', take: 'other', surface: surfaceId() });
+      expect(hold.phase).toBe('starting');
+
+      await say({ phase: 'live', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      await elapse(1_100);
+      expect(hold.seconds).toBe(1);
+      await speak('开麦了');
+      expect(hold.phase).toBe('recording');
+      up(el);
+      await act(async () => pipeline.takes[0].resolve('开麦了'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('开麦了', { input: 'voice' });
+    });
+
+    it('ends with no-sound and never sends or reports a network drop when released before live', async () => {
+      native.holdLive.mockReturnValue(true);
+      const el = await mountFollowed();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+      await elapse(350);
+      expect(hold.phase).toBe('starting');
+
+      up(el);
+      expect(pipeline.takes[0].finish).not.toHaveBeenCalled();
+      expect(pipeline.takes[0].abort).toHaveBeenCalled();
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('no-sound');
+      expect(hold.interruptReason).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+      expect(holdLogs()).toEqual([expect.objectContaining({ outcome: 'no_frames', dictationId: 'take-1' })]);
+    });
+
+    it('reports mic-interrupted and shows no-sound when interrupted before live or before any audio', async () => {
+      // 1) Native capture ended as `interrupted` before `live` (voiceHold 4+).
+      native.holdLive.mockReturnValue(true);
+      const el = await mountFollowed({ onSystemInterrupt: 'interrupt' });
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+      await elapse(350);
+      expect(hold.phase).toBe('starting');
+
+      pipeline.takes[0].captureClass.mockReturnValue('no_frames');
+      await act(async () => pipeline.takes[0].reject(nativeCaptureEndedError('interrupted')));
+      await flush();
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('no-sound');
+      expect(hold.interruptReason).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+      expect(holdLogs()).toEqual([
+        expect.objectContaining({ outcome: 'interrupted', interruptReason: 'mic-interrupted', dictationId: 'take-1' }),
+      ]);
+
+      // 2) System interruption (blur) before `live` also shows no-sound, never dropped.
+      telemetry.emit.mockClear();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n2', surface: surfaceId() });
+      await elapse(350);
+      expect(hold.phase).toBe('starting');
+      act(() => { window.dispatchEvent(new Event('blur')); });
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('no-sound');
+      expect(hold.interruptReason).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+      expect(holdLogs()).toEqual([
+        expect.objectContaining({ outcome: 'interrupted', interruptReason: 'mic-interrupted', dictationId: 'take-2' }),
+      ]);
+
+      // 3) Even on voiceHold 3, a native take that ends as `interrupted` before any audio is
+      //    classed mic-interrupted (not dropped) and shows no-sound.
+      telemetry.emit.mockClear();
+      native.holdLive.mockReturnValue(false);
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n3', surface: surfaceId() });
+      await elapse(100);
+      pipeline.takes[2].captureClass.mockReturnValue('no_frames');
+      await act(async () => pipeline.takes[2].reject(nativeCaptureEndedError('interrupted')));
+      await flush();
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('no-sound');
+      expect(holdLogs()).toEqual([
+        expect.objectContaining({ outcome: 'interrupted', interruptReason: 'mic-interrupted', dictationId: 'take-3' }),
+      ]);
+
+      // 4) Native interruption AFTER audio arrived keeps words under `system` (not `dropped`).
+      telemetry.emit.mockClear();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n4', surface: surfaceId() });
+      await elapse(100);
+      await speak('刚才说到一半');
+      pipeline.takes[3].captureClass.mockReturnValue('sound');
+      pipeline.takes[3].voiced.mockReturnValue(true);
+      await act(async () => pipeline.takes[3].reject(nativeCaptureEndedError('interrupted')));
+      await flush();
+      expect(hold.phase).toBe('interrupted');
+      expect(hold.interruptReason).toBe('system');
+      expect(hold.text).toBe('刚才说到一半');
+      expect(holdLogs()).toEqual([
+        expect.objectContaining({ outcome: 'interrupted', interruptReason: 'system', dictationId: 'take-4' }),
+      ]);
+    });
+
+    it('leaves voiceHold 3 unchanged (never enters starting without live)', async () => {
+      native.holdLive.mockReturnValue(false);
+      const el = await mountFollowed();
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      await elapse(600);
+      expect(hold.phase).toBe('listening');
+      expect(hold.micStarting).toBe(false);
+
+      up(el);
+      expect(hold.phase).toBe('settling');
+      expect(pipeline.takes[0].finish).toHaveBeenCalledTimes(1);
+      await act(async () => pipeline.takes[0].resolve('第三版'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('第三版', { input: 'voice' });
+      expect(hold.outcome).toBe('sent');
+    });
+
+    it('supports sliding to lock and sliding to cancel while starting', async () => {
+      native.holdLive.mockReturnValue(true);
+      const el = await mountFollowed();
+
+      // Slide to lock while starting: locks immediately, keeps micStarting until live arrives.
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n1', surface: surfaceId() });
+      await elapse(300);
+      expect(hold.phase).toBe('starting');
+      expect(hold.micStarting).toBe(true);
+
+      const lockTarget = hold.geo!.t.lock;
+      const lockY = hold.geo!.rootBottom - lockTarget.b;
+      const lockX = hold.geo!.rootLeft + lockTarget.x;
+      move(el, lockY, lockX);
+      expect(hold.over).toBe('lock');
+      expect(hold.phase).toBe('starting');
+      up(el, lockY, lockX);
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(true);
+
+      await say({ phase: 'live', take: 'n1', surface: surfaceId() });
+      expect(hold.phase).toBe('locked');
+      expect(hold.micStarting).toBe(false);
+
+      await speak('锁定说话');
+      await elapse(600);
+      act(() => { hold.sendLocked(); });
+      await act(async () => pipeline.takes[0].resolve('锁定说话'));
+      await flush();
+      expect(send).toHaveBeenCalledWith('锁定说话', { input: 'voice' });
+
+      // Slide to cancel while starting: arms cancel, returns to starting if slid back, cancels on release.
+      down(el);
+      await elapse(200);
+      await say({ phase: 'recognised', take: 'n2', surface: surfaceId() });
+      await elapse(300);
+      expect(hold.phase).toBe('starting');
+
+      const cancelTarget = hold.geo!.t.cancel;
+      const cancelY = hold.geo!.rootBottom - cancelTarget.b;
+      const cancelX = hold.geo!.rootLeft + cancelTarget.x;
+      move(el, cancelY, cancelX);
+      expect(hold.phase).toBe('armed');
+      move(el, 500, 150);
+      expect(hold.phase).toBe('starting');
+
+      move(el, cancelY, cancelX);
+      expect(hold.phase).toBe('armed');
+      up(el, cancelY, cancelX);
+      expect(hold.phase).toBe('idle');
+      expect(hold.outcome).toBe('cancelled');
+      expect(pipeline.takes[1].abort).toHaveBeenCalled();
+    });
   });
 });
 

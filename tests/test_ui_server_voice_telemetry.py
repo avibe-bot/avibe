@@ -344,6 +344,7 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
         "holdWhy": "other",
         "holdRoute": "Speaker",
         "holdRecMs": 200,
+        "cueMs": 420,
         "holdLiveMs": 61,
         "holdBufMs": 160,
         "holdAdoptMs": 231,
@@ -411,7 +412,7 @@ def test_voice_telemetry_keeps_the_ios_apps_timings_of_a_hold_it_recognised(capl
     for bad in (
         {"hold": "sometimes"}, {"holdWhy": "call_audio"}, {"holdWhy": 1},
         {"holdRoute": "Owner AirPods Pro"}, {"holdRoute": ""},
-        {"holdLiveMs": -139}, {"holdAdoptMs": "soon"}, {"holdActMs": True},
+        {"holdLiveMs": -139}, {"cueMs": -1}, {"cueMs": "soon"}, {"holdAdoptMs": "soon"}, {"holdActMs": True},
         {"holdT": "50"}, {"holdTapsW50": -1}, {"holdCfgTo": "Jabra Evolve"}, {"holdRestarts": "1"},
         {"holdCfgMs": -1}, {"cueMs": -5},
         {"holdInput": "BluetoothHFP"}, {"holdInput": "Owner AirPods"}, {"holdCueSource": "timeout"},
@@ -584,6 +585,24 @@ def test_voice_telemetry_logs_how_a_hold_ended(caplog):
         "sent", "hold_tap", "too_short", "no_frames", "muted", "denied", "asking", "kept", "interrupted", "cancelled",
     ]
     assert all(metric["entry"] == "hold" and metric["captureClass"] == "no_frames" for metric in metrics)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
+        response = client.post(
+            "/api/asr/telemetry",
+            json={
+                "event": "dictation_finalized",
+                "outcome": "interrupted",
+                "entry": "hold",
+                "captureClass": "no_frames",
+                "interruptReason": "mic-interrupted",
+                "dictationId": "take-2",
+            },
+            headers=csrf_headers(client),
+        )
+    assert response.status_code == 200
+    _, metric = _logged_metric(caplog)
+    assert metric["interruptReason"] == "mic-interrupted"
 
 
 def test_voice_telemetry_logs_how_a_stalled_take_was_carried(caplog):

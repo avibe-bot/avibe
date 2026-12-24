@@ -311,9 +311,11 @@ _VOICE_CAPTURE_ATTEMPT_INTS = {
     "clockAdvanceMs",
     "renderCalls",
     "emptyInputs",
-    # The App's own timings of a hold it recognised, in ms from touch-down: the cue, the live
-    # microphone, its first audio, the page taking the take, the release.
+    # The App's own timings of a hold it recognised, in ms from touch-down: recognition, the
+    # speak-now vibration (`cueMs`), the live microphone, its first audio, the page taking the
+    # take, the release.
     "holdRecMs",
+    "cueMs",
     "holdLiveMs",
     "holdBufMs",
     "holdAdoptMs",
@@ -532,7 +534,7 @@ def asr_telemetry():
         "browserFamily": {"chrome", "firefox", "edge", "safari", "other", "unknown"},
         "entry": {"tap", "hold", "show_page"},
         "captureClass": {"no_microphone", "no_frames", "muted", "silence", "sound", "recorded"},
-        "interruptReason": {"dropped", "failed", "system", "send-failed"},
+        "interruptReason": {"dropped", "failed", "system", "send-failed", "mic-interrupted"},
         "surface": {"app_shell", "standalone", "mobile_browser", "desktop_browser"},
         "origin": {"loopback", "https", "http", "other"},
         "stop": {"finish", "hidden", "abort", "error"},

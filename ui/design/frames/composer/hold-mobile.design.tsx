@@ -56,6 +56,7 @@ const designFrames = frames([
   frame('a-idle', '1 · 静止：输入框为空、键盘没弹起，占位提示「给首席安全官发消息，或按住说话」', () => <PhoneConversation />),
   frame('b-pressed', '2 · 按下 100ms 后输入框亮起（未到 200ms：松开 = 点一下，弹出键盘）', hold({ phase: 'pressing', progress: 0.5 })),
   frame('b-waiting', '2b · 按满 200ms，等麦克风开始收音（iPhone 上约 0.5 秒，最长约 1 秒）：输入框保持按下，没有卡片也不震动', hold({ phase: 'pressing', progress: 1 })),
+  frame('c-starting', '2c · iOS App 已识别长按，但麦克风超过 300ms 还没出声：卡片先亮起并显示「正在开麦…」，出声震动后切到正在听，卡片尺寸不变', hold({ phase: 'starting', seconds: 0 })),
   frame('c-listening', '3 · 麦克风开始收音：轻震一下，开始录音，还没出字', hold({ phase: 'listening', seconds: 1 })),
   frame('d-recording', '4 · 录音中：实时转写，上滑取消 · 松开发送', hold(recording)),
   frame('d-recording-no-live', '4e · 实时转写连不上（或说了几秒话却一直没出字）：卡片安静地说明，松手后整段识别，说的话都留着', hold({ phase: 'recording', seconds: 23, liveUnavailable: true })),
