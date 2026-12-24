@@ -900,7 +900,10 @@ async def _settle_workbench_turn(
             # Joining a previous Stop only waits for its receipt. It does not
             # authorize reaping a live client after an unanswered interrupt.
             if result.get("status") == "cancel_requested" and not result.get("interrupt_accepted"):
-                owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+                try:
+                    owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+                except _OwnerReadFailed:
+                    return {"ok": False, "error": "stop_failed", "unconfirmed": True}
                 if owner and owner.get("control_receipt_outcome") != "accepted":
                     return {"ok": False, "error": "stop_failed", "unconfirmed": True}
             return {

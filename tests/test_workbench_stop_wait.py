@@ -883,6 +883,55 @@ async def test_slow_claude_interrupt_keeps_its_receiver_and_does_not_confirm_unk
         await asyncio.wait_for(receiver, 2)
 
 
+@pytest.mark.parametrize('unreadable', [False, True])
+async def test_joining_an_unanswered_stop_cannot_reap_the_live_runtime(managers, monkeypatch, unreadable):
+    gate, _, engine, _, _ = managers
+    teardown = await _active(gate, 'codex')
+    row = _row(gate, 'codex', SID, monkeypatch)
+    entered, accept = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(ctx):
+        entered.set()
+        await accept.wait()
+        return True
+
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    first = asyncio.create_task(gate.cancel(SID, person_stop=True))
+    await asyncio.wait_for(entered.wait(), 2)
+    caller, readers = threading.get_ident(), []
+    cancel = gate.cancel
+
+    def fail_receipt(conn, cursor, sql, args, *rest):
+        if not readers and sql.startswith('SELECT') and 'session_turns' in sql:
+            readers.append(threading.get_ident())
+            raise RuntimeError('receipt unavailable')
+
+    async def cancel_then_fault(*args, **kwargs):
+        joined = await cancel(*args, **kwargs)
+        assert joined.get('status') == 'cancel_requested'
+        event.listen(engine, 'before_cursor_execute', fail_receipt)
+        return joined
+
+    try:
+        with monkeypatch.context() as patch:
+            if unreadable:
+                patch.setattr(gate, 'cancel', cancel_then_fault)
+            result = await asyncio.wait_for(_press(gate, row), 2)
+        assert bool(readers) is unreadable and caller not in readers
+        assert not result['ok'] and result['error'] == 'stop_failed', result
+        teardown.assert_not_awaited()
+        with engine.connect() as conn:
+            assert store.active_turn(conn, SID)['control_state'] == 'interrupting'
+    finally:
+        if event.contains(engine, 'before_cursor_execute', fail_receipt):
+            event.remove(engine, 'before_cursor_execute', fail_receipt)
+        accept.set()
+        assert (await asyncio.wait_for(first, 2))['ok']
+    assert (await _press(gate, row))['ok']
+    teardown.assert_awaited_once_with(SID)
+    gate.controller.command_handler.handle_stop.assert_awaited_once()
+
+
 async def test_late_stop_receipt_is_shared_and_a_later_press_can_confirm_it(managers, monkeypatch):
     gate, _, _, _, _ = managers
     await _active(gate, 'claude')
