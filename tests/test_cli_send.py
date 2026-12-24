@@ -183,7 +183,7 @@ def test_timeout_reports_uncertainty_without_retry(invoke, address):
     submit.side_effect = internal_client.InternalServerTimeout
     assert run(address) == (
         1,
-        "Not certain: no clear answer came from the service, so this may have been sent.\n",
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
     )
     submit.assert_called_once()
 
@@ -200,7 +200,84 @@ def test_unclear_service_answers_report_uncertainty_once(invoke, response):
     submit.return_value = response
     assert run("product") == (
         1,
-        "Not certain: no clear answer came from the service, so this may have been sent.\n",
+        "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so.\n",
+    )
+    submit.assert_called_once()
+
+
+def _hhmm(iso: str) -> str:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+
+
+def test_send_when_later_kept_and_waiting_snapshot(invoke):
+    run, submit = invoke
+    t1, t2 = "2026-12-24T11:37:00Z", "2026-12-24T11:38:00+00:00"
+    submit.return_value = result({
+        "ok": True, "number": 50417, "kept": True,
+        "waiting": [{"number": 50415, "at": t1}, {"number": 50416, "at": t2}],
+    })
+    assert run("product", "--when", "later") == (
+        0,
+        "Kept for product as 50417, until it reads its inbox.\n"
+        f"Still waiting there: 50415 ({_hhmm(t1)}), 50416 ({_hhmm(t2)}). Take one back: vibe outbox withdraw NUMBER\n",
+    )
+    submit.assert_called_once()
+    args = submit.call_args.args[0]["arguments"]
+    assert args == dict(address="product", message="brief\n", no_reply=False, later=True)
+    assert "queue" not in args
+
+
+def test_send_when_later_kept_as_answer(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "number": 50415, "kept": True})
+    assert run("product/50414", "--when", "later") == (
+        0,
+        "Kept for product as 50415, answering 50414, until it reads its inbox.\n",
+    )
+    submit.assert_called_once()
+    assert submit.call_args.args[0]["arguments"] == dict(address="product/50414", message="brief\n", no_reply=False, later=True)
+
+
+def test_send_push_prints_waiting_snapshot_when_present(invoke):
+    run, submit = invoke
+    t1 = "2026-12-24T11:37:00Z"
+    submit.return_value = result({"ok": True, "run": {"number": 50416}, "waiting": [{"number": 50415, "at": t1}]})
+    assert run("product", "--when", "next") == (
+        0,
+        f"Sent to product as 50416.\nStill waiting there: 50415 ({_hhmm(t1)}). Take one back: vibe outbox withdraw NUMBER\n",
+    )
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("address, payload, expected", [
+    ("product", {"ok": False, "code": "waiting_for_answer"},
+     "product is waiting for your answer, and later wakes nobody. Send it without --when later."),
+    ("product/50414", {"ok": False, "code": "unread_answer", "number": 50414},
+     "you have not read 50414 yet. `vibe inbox read product/50414` shows it."),
+    ("product", {"ok": False, "code": "needs_session"},
+     "--when later needs a Session, run it from inside one."),
+    ("product", {"ok": False, "code": "future_limit", "error": "Too many waiting."},
+     "Too many waiting."),
+])
+def test_send_later_refusals_and_unknown_code_fallback(invoke, address, payload, expected):
+    run, submit = invoke
+    submit.return_value = result(payload)
+    assert run(address, "--when", "later") == (1, f"Not sent: {expected}\n")
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["timeout", "execution_unknown", "missing_kept"])
+def test_send_later_uncertain_points_to_outbox(invoke, mode):
+    run, submit = invoke
+    if mode == "timeout":
+        submit.side_effect = internal_client.InternalServerTimeout
+    elif mode == "execution_unknown":
+        submit.return_value = failure("timeout", "lost", execution="execution_unknown")
+    else:
+        submit.return_value = result({"ok": True, "number": 50415})
+    assert run("product", "--when", "later") == (
+        1,
+        "Not certain: no clear answer came from the service, so this may have been kept. `vibe outbox --all` shows it if so.\n",
     )
     submit.assert_called_once()
 
@@ -209,7 +286,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
     send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
-    assert send_parser.format_usage().strip() == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]"
+    assert send_parser.format_usage().strip() == "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]"
 
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
@@ -217,12 +294,14 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n"
+        "usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-        "  ADDRESS            product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
-        "  --text-file FILE   read the text from a UTF-8 file instead\n"
-        "  --no-reply         no answer and no read receipt wanted\n"
-        "  --when {now,next}  now: joins the running Turn, or starts one (default); next: waits until the running Turn has ended\n"
+        "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message\n"
+        "  --text-file FILE  read the text from a UTF-8 file instead\n"
+        "  --no-reply        no answer and no read receipt wanted\n"
+        "  --when now        joins the running Turn, or starts one (default)\n"
+        "  --when next       waits until the running Turn has ended\n"
+        "  --when later      kept until the other one reads its inbox; wakes nobody\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"
@@ -230,7 +309,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     )
     for bad_argv in (
         ["send"],
-        ["send", "product", "--when", "later"],
+        ["send", "product", "--when", "soon"],
         ["send", "product", "--text-file"],
         ["send", "--bot", "product"],
         ["send", "product", "--message-file", "-"],
@@ -452,7 +531,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     for label, bad_argv in [
         ("parse_missing_address", ["send"]),
         ("parse_unknown_flag", ["send", "--bot", "product"]),
-        ("parse_bad_when", ["send", "product", "--when", "later"]),
+        ("parse_bad_when", ["send", "product", "--when", "soon"]),
     ]:
         with pytest.raises(SystemExit) as parse_err:
             parser.parse_args(bad_argv)
@@ -479,7 +558,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     assert expected["unreadable"] == "Not sent: the file cannot be read: No such file or directory."
     assert expected["non_utf8"] == "Not sent: the text is not UTF-8."
     assert expected["service_away"] == "Not sent: the Avibe service is not running."
-    assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent."
+    assert expected["uncertain"] == "Not certain: no clear answer came from the service, so this may have been sent. `vibe outbox --all` shows it if so."
     assert expected["header_bot"] == "[Harness: message from product/50414]"
     assert expected["header_session"] == "[Harness: message from sesr3l8q5w2n7/50414]"
     assert expected["header_answer"] == "[Harness: message from product/50414, answers your 50412]"
@@ -492,8 +571,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys):
     )
     assert expected["parse_missing_address"] == "Not sent: the following arguments are required: address. See `vibe send --help`."
     assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
-    assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'later'")
+    assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'soon'")
     assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
-    assert expected["help"].startswith("usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next}]\n")
+    assert expected["help"].startswith("usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")

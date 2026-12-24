@@ -178,7 +178,7 @@ instance Owner.
 
 ### Changes run in the service
 
-`vibe send`, `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
+`vibe send`, `vibe inbox`, `vibe outbox`, `vibe agent run`, `vibe task add|update|pause|resume|run|remove`,
 `vibe watch add|update|pause|resume|remove`, `vibe session update|send-now`,
 `vibe session queue remove`, and `vibe runs cancel` hand the parsed command to
 the running Avibe service, which checks the caller and applies it. Reading
@@ -188,8 +188,8 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
   write offline or start the service. `execution: not_executed` means nothing
   was applied: `service_unavailable` when no service answered, and
   `unsupported_operation` from a running service too old for the command. Start
-  or update the service explicitly, then try again. `vibe send` prints one
-  sentence instead.
+  or update the service explicitly, then try again. `vibe send`, `vibe inbox`,
+  and `vibe outbox` print plain text instead.
 - `execution_unknown` means the change may have been applied, but its answer
   was lost. Inspect the result first (`vibe runs list`, `vibe task show`,
   `vibe watch show`, `vibe session get`); do not retry blindly.
@@ -1186,6 +1186,9 @@ MSG_END
 vibe send product/50414 --when next <<'MSG_END'
 Merged and verified.
 MSG_END
+vibe send product --when later <<'MSG_END'
+Notes for your next check-in.
+MSG_END
 vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
 ```
 
@@ -1194,18 +1197,70 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   sent to your Session. An existing Session id shadows a Bot handle of the same
   spelling.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
-  queues the message behind the running Turn.
+  queues the message behind the running Turn; `--when later` keeps the message
+  until the receiver reads its inbox without waking it (requires an Agent
+  Session, and is refused while the receiver is waiting for your answer or when
+  answering an unread message).
 - `--no-reply` marks informational messages: no answer and no read receipt are
   wanted.
-- On success, stdout prints one line (`Sent to product as 50415.` or
-  `Sent to product as 50415, answering 50414.`). Refusals (`Not sent: ...`) and
-  uncertain outcomes (`Not certain: ...`, exit 1; it may have been sent, so check
-  before you send it again) print one line on stderr.
+- On success, stdout prints `Sent to product as 50415.` (or `Kept for product
+  as 50415, until it reads its inbox.` for `--when later`, with `, answering
+  50414` when answering). If older messages from your Session are still waiting
+  at that receiver, a second line lists them and points to
+  `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain
+  outcomes (`Not certain: ...`, exit 1; check with `vibe outbox --all` before
+  sending again) print one line on stderr.
 - The receiver sees `[Harness: message from product/50414]`,
   `[Harness: message from sesr3l8q5w2n7/50414]`,
   `[Harness: message from product/50414, answers your 50412]`, or
   `[Harness: message 50414 from the CLI]`; several messages merged into one Turn
   list their labels separated by `; `.
+
+### `vibe inbox`
+
+Inspect or read messages sent to the current Agent Session. Run from inside a
+Session; needs the running service.
+
+```bash
+vibe inbox
+vibe inbox --all
+vibe inbox product --q 'build'
+vibe inbox read
+vibe inbox read product/50414
+```
+
+- Default `vibe inbox [ADDRESS]` prints unread counts by sender (`from whom, how
+  many, since when`) and never shows unread text.
+- `--all` lists messages from the last 30 days (`unread` rows omit text; `read`
+  and `answered` rows show the first line up to 80 characters).
+- `--q WORDS` searches messages you have already read in the last 30 days (even
+  without `--all`). Unread messages are never searched; if any exist, the last
+  line reports how many were skipped.
+- `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by
+  `ADDRESS/NUMBER`) and prints the full text verbatim. `read` is always the
+  verb; a Bot named `read` is addressed by its Session id (`ses_read`).
+
+### `vibe outbox`
+
+Inspect messages sent by the current Agent Session or take back a message the
+receiver has not received yet. Run from inside a Session; needs the running
+service.
+
+```bash
+vibe outbox
+vibe outbox --all
+vibe outbox product --q 'report'
+vibe outbox withdraw 50415
+```
+
+- Default `vibe outbox [ADDRESS]` shows waiting messages plus failed
+  (`not delivered`) and uncertain (`not certain`) ones from the last 7 days.
+  `--all` lists the last 30 days (`waiting`, `delivered`, `answered`,
+  `withdrawn`, `not delivered`, `not certain`); `--q WORDS` searches what you
+  sent in the last 30 days even without `--all`.
+- `vibe outbox withdraw NUMBER` takes back a message the receiver has not
+  received yet and erases its stored text. Repeated withdrawal reports
+  `Withdrawn already: ...`.
 
 ### `vibe agent run`
 
@@ -1287,8 +1342,10 @@ shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
 The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
-`no_reply` is included when set. `--sync` replaces this with the finished run
-record; historical callback fields remain readable in stored records.
+`no_reply` is included when set. `waiting` lists older messages from your
+Session still waiting at that receiver (`number`, `at`) when any exist. `--sync`
+replaces this with the finished run record; historical callback fields remain
+readable in stored records.
 
 Successful final callbacks are retired. The target's input tells it to
 report to the sender with `vibe agent run` when the work is done, it needs a
