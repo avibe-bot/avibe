@@ -41,6 +41,9 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     parent = _receive(client, to=alias, from_avibe="elsewhere", **{"from": "other-desk"})
     assert parent.arrival.to_bot == "alice" and parent.arrival.to_addr == alias + "@here.avibe.email"
     assert parent.arrival.from_addr == "other-desk@there.avibe.email"
+    with pytest.raises(MailError, match="reply_address") as wrong:
+        client.queue("ses_alice", BOB, "different", "", "", reply_to=parent.row_id)
+    assert wrong.value.details == {"to": "different@there.avibe.email"}
     new = client.queue("ses_alice", BOB, "other-desk", "", "")
     answer = client.queue("ses_alice", BOB, "other-desk", "", "", reply_to=parent.row_id)
     receipts = set()
@@ -208,6 +211,19 @@ def test_closing_the_mailbox_ends_only_outstanding_letters_from_its_writer(clien
     assert not any("SCAN mail_" in step for step in plans), plans
     assert client.status(pending).reason == "withdrawn"
     assert client.status(accepted).state == "accepted" and client.status(other).state == "waiting"
+
+
+def test_certain_refusal_after_a_close_is_not_an_owner_block(client):
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    dispatch = client.attempting(key)
+    with client.store.engine.begin() as conn:
+        mail_names.edit(conn, "close", {"bot": "alice"})
+    assert client.status(key).reason == "not_confirmed"
+    client.declined(key, dispatch)
+    status = client.status(key)
+    assert status.reason == "withdrawn" and status.attempted_at is None
+    with client.store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
 
 
 def test_retired_pair_and_local_label_can_never_replace_the_current_pin(client):

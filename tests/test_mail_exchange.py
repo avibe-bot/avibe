@@ -171,8 +171,9 @@ def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
     assert reply.outcome == Outcome.ACCEPTED and reply.to_addr == "alice@new-name.avibe.email"
     assert selectors == [{"instance_id": "One"}, {"instance_id": "One"}]
     assert [r.to for r in server.rows.values()] == ["One"]
-    with pytest.raises(mail.MailError, match="not_found"):
+    with pytest.raises(mail.MailError, match="reply_address") as exc:
         service.send("ses_bob", Address("alice", "other"), "Re", "wrong address", reply_to=parent.id)
+    assert exc.value.details == {"to": "alice@other.avibe.email"}
     sent_again = service.send("ses_bob", Address("alice", "one"), "Hello", "another letter")
     assert sent_again.outcome == Outcome.ACCEPTED and sent_again.to_addr == reply.to_addr
     assert selectors == [{"instance_id": "One"}] * 4

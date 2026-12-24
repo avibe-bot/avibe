@@ -1081,6 +1081,12 @@ def test_own_addresses_and_refusals_before_sending_read_as_facts(capsys):
          f"harbor is an Avibe, not an address; those look like <name>@<avibe>. {nothing}"),
         ("reply_name_closed", {"name": "jobs@alex.avibe.email"},
          f"The letter came to jobs@alex, and that is no longer a name of yours. An answer never goes out under another name. {nothing}"),
+        ("reply_address", {"to": "bob@harbor.avibe.email"},
+         "That letter came from another address than bob@harbor. "
+         f"`vibe mail reply ID` answers it where it came from. {nothing}"),
+        ("unknown_bot", {},
+         "That is neither the handle of an enabled Bot on this Avibe nor an address one of them has open. "
+         f"An address on another Avibe looks like <name>@<avibe>. {nothing}"),
         ("no_own_mailbox", {}, f"You have no mailbox. Your user can open one on your card. {nothing}"),
         ("mailbox_disabled", {}, f"Mailboxes aren't available on this Avibe. {nothing}"),
     ):

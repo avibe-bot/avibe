@@ -112,7 +112,11 @@ _ERRORS = {
     "not_a_friend": "{avibe} is not a friend of this Avibe. Your user can add it.",
     "asked": "{avibe} has not agreed to be friends yet.",
     "reply_name_closed": "The letter came to {name}, and that is no longer a name of yours. An answer never goes out under another name.",
-    "unknown_bot": "No enabled Bot on this Avibe has that handle or name. An address on another Avibe looks like <name>@<avibe>.",
+    "reply_address": "That letter came from another address than {to}. `vibe mail reply ID` answers it where it came from.",
+    "unknown_bot": (
+        "That is neither the handle of an enabled Bot on this Avibe nor an address one of them has open. "
+        "An address on another Avibe looks like <name>@<avibe>."
+    ),
     "self_address": "A Bot's mailbox does not accept letters addressed to itself.",
     "too_large": "The letter exceeds the size limit (32 KiB body or 200-character single-line subject).",
     "mailbox_full": "The recipient Bot's inbox is at its unread letter limit.",

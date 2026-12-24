@@ -316,7 +316,7 @@ class PeerMailStore:
                 bot, _, domain = parent.from_addr.partition("@")
                 original = Address(bot, domain.removesuffix(mail._SUFFIX))
                 if address is not None and address != original:
-                    raise MailError("not_found")
+                    raise MailError("reply_address", to=str(address))
                 address = original
             if address is None:
                 raise MailError("not_found")
@@ -369,7 +369,7 @@ class PeerMailStore:
             if parent is None:
                 raise LookupError(reply_to)
             if parent.from_addr.partition("@")[0] != to_bot:
-                raise MailError("not_found")
+                raise MailError("reply_address", to=str(target))
             name = parent.to_addr.partition("@")[0]
             if mail_names.recipient(conn, name) != sender:
                 raise MailError("reply_name_closed", name=name)
@@ -580,9 +580,11 @@ class PeerMailStore:
             if dispatch.previous_expiry:
                 conn.execute(limits.insert().values(**note, expires_at=dispatch.previous_expiry))
             if dispatch.previous is None:
-                conn.execute(outbox.update().filter_by(**scope, letter_id=letter_id, attempted_at=dispatch.stamp).values(
-                    attempted_at=None, reason=case((outbox.c.reason == "not_confirmed", mail_holds.BLOCKED),
-                                                   else_=outbox.c.reason)))
+                attempt = dict(**scope, letter_id=letter_id, attempted_at=dispatch.stamp)
+                target = conn.scalar(select(outbox.c.target_id).filter_by(**attempt, reason="not_confirmed"))
+                ended = mail_holds.BLOCKED if target and blocked(conn, self.binding, target) else "withdrawn"
+                conn.execute(outbox.update().filter_by(**attempt).values(
+                    attempted_at=None, reason=case((outbox.c.reason == "not_confirmed", ended), else_=outbox.c.reason)))
 
     def finish(self, letter_id: str, *, reason: str | None = None) -> None:
         """Relay acceptance, or a terminal failure (including a later failure note)."""
