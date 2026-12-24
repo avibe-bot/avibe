@@ -550,6 +550,8 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
       </MemoryRouter>,
     );
     expect(await screen.findByText('projects')).toBeTruthy();
+    // Wait for passive effects so AuthGuard's guardStatusRef has committed 'ready' before the event.
+    await waitFor(() => expect(mounts).toBe(1));
     const draft = screen.getByLabelText('draft') as HTMLInputElement;
     draft.value = 'half a sentence';
 
@@ -1406,7 +1408,8 @@ describe('AuthGuard topicList copy readiness', () => {
     );
 
     expect((await screen.findByTestId('live-topic-list')).textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`);
-    expect(mounts).toBe(1);
+    // Wait for passive effects so AuthGuard's guardStatusRef has committed 'ready' before the event.
+    await waitFor(() => expect(mounts).toBe(1));
     expect(preloadSpy).not.toHaveBeenCalled();
 
     // Turn on live: stays off + old word while overlay preloads, then flips both in one commit.
