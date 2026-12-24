@@ -826,7 +826,7 @@ class BotService:
             self._sync_session_title(conn, bot_session_id(handle), name)
             from storage.bot_removal import resume_removed_work
 
-            changed = resume_removed_work(conn, previous.get("pause_id"))
+            changed = resume_removed_work(conn, agent.id, previous)
             # A Bot set again reconnects its conversation, and with it when the user last wrote there.
             bot = self._require_bot(conn, handle)
         for kind in changed:

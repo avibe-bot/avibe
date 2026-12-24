@@ -47,9 +47,11 @@ ReclaimMode = Literal["delete", "pause"]
 #: workdir / agent / model forward instead of resetting to scope defaults.
 SESSION_SETTINGS_SNAPSHOT_KEY = "session_settings_snapshot"
 
+#: The one Bot removal allowed to resume a paused definition.
+BOT_PAUSE = "_avibe_bot_pause"
+
 #: Compare-and-set marker stamped when Agent rename/archive rewrites a
 #: definition's direct or snapshotted Agent reference.
-BOT_PAUSE = "_avibe_bot_pause"
 DEFINITION_AGENT_BINDING_REVISION_KEY = "_avibe_agent_binding_revision"
 
 #: Durable SESSION-metadata key listing the settings this session pins

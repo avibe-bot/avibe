@@ -500,6 +500,7 @@ class ScheduledTaskStore:
         ensure_harness_definition_write(user_context)
         ensure_agent_name_access(agent_name, user_context=user_context)
         metadata = metadata_with_resource_user_context(metadata, user_context)
+        DefinitionWriteExpectation().preserve_bot_state(metadata)
         task = ScheduledTask(
             id=uuid4().hex[:12],
             name=name,
@@ -699,6 +700,7 @@ class ScheduledTaskStore:
             metadata if metadata is not None else task.metadata,
             user_context,
         )
+        expect.preserve_bot_state(task.metadata)
         if schedule_changed:
             task.metadata.pop(TASK_PAUSED_AFTER_CONSUMPTION, None)
         task.updated_at = _utc_now_iso()

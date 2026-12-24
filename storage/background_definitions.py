@@ -61,7 +61,8 @@ class DefinitionReceipt:
 
 def _without_bot_pause(raw):
     path = f"$.{_background().BOT_PAUSE}"
-    return case((func.json_valid(raw) == 1, func.json_remove(raw, path)), else_=raw)
+    marked = case((func.json_valid(raw) == 1, func.json_type(raw, path))).is_not(None)
+    return case((marked, func.json_remove(raw, path)), else_=raw)
 
 
 def _reconcile_browser_successors(conn, definition_id):

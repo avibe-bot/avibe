@@ -997,6 +997,15 @@ class DefinitionWriteExpectation:
     agent_binding_revision: Optional[str] = None
     paused_after_consumption: Optional[str] = None
     bot_pause: Optional[str] = None
+    bot_cron_resumed: Optional[str] = None
+
+    def preserve_bot_state(self, metadata: dict) -> None:
+        """An edit may replace the payload, not grant or revoke a removal pause."""
+        for key, value in ((BOT_PAUSE, self.bot_pause), (BOT_CRON_RESUMED, self.bot_cron_resumed)):
+            if value is None:
+                metadata.pop(key, None)
+            else:
+                metadata[key] = value
 
     @classmethod
     def from_read(
@@ -1016,6 +1025,7 @@ class DefinitionWriteExpectation:
             snapshot_captured_at=reclaim_snapshot_marker(metadata),
             agent_binding_revision=definition_agent_binding_revision(metadata),
             bot_pause=metadata.get(BOT_PAUSE) if isinstance(metadata, dict) else None,
+            bot_cron_resumed=metadata.get(BOT_CRON_RESUMED) if isinstance(metadata, dict) else None,
             paused_after_consumption=(metadata.get(TASK_PAUSED_AFTER_CONSUMPTION) if isinstance(metadata, dict) else None),
         )
 
@@ -1096,6 +1106,11 @@ def definition_state_unchanged(expect: DefinitionWriteExpectation) -> list[Any]:
             case((func.json_valid(run_definitions.c.metadata_json) == 1,
                   func.json_extract(run_definitions.c.metadata_json, f"$.{BOT_PAUSE}"))),
             expect.bot_pause,
+        ),
+        unchanged_text(
+            case((func.json_valid(run_definitions.c.metadata_json) == 1,
+                  func.json_extract(run_definitions.c.metadata_json, f"$.{BOT_CRON_RESUMED}"))),
+            expect.bot_cron_resumed,
         ),
         run_definitions.c.enabled == (1 if expect.enabled else 0),
         unchanged_text(run_definitions.c.deleted_at, expect.deleted_at),

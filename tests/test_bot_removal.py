@@ -5,9 +5,9 @@ import pytest
 from sqlalchemy import select
 
 from core.bots import BotService
-from storage import background as bg
+from storage import background as bg, task_clock as clock
 from storage.importer import ensure_sqlite_state
-from storage.models import agent_runs, agents, run_definitions as defs
+from storage.models import agent_runs, agents, run_definitions as defs, task_clock
 from storage.session_reclaim import RECLAIM_PAUSE, reclaim_bound_definitions
 
 
@@ -70,19 +70,33 @@ def test_return_skips_elapsed_one_shot_and_old_cron_callback(bots):
     add(bots, "past", at="2020-01-01T10:00:00")
     add(bots, "later", at="2099-01-01T10:00:00")
     add(bots, "cron")
+    with bots.engine.begin() as conn:
+        clock.reset_cron_clock(conn, "cron")
+        previous = conn.execute(select(task_clock)).one()
     bots.remove_bot("alpha")
+    with bots.engine.connect() as conn:
+        assert not conn.execute(select(task_clock)).first()
+    before = clock.utc_now_iso()
     bots.set_bot("alpha", display_name="Again")
+    with bots.engine.connect() as conn:
+        current = conn.execute(select(task_clock)).one()
+        assert current.definition_id == "cron" and current.generation != previous.generation
+        assert current.through_utc >= before
     assert enabled(bots) == {"cron", "later"}
     assert rows(bots)["past"].retirement_reason == "schedule_missed"
     store = bg.SQLiteBackgroundTaskStore()
     try:
-        assert store.enqueue_definition_run(dict(id="skipped", definition_id="cron", source_kind="scheduler",
-                                                 run_type="scheduled", created_at="2025-01-02T00:00:00+00:00"),
-                                            cron_due_at="2025-01-01T00:00:00+00:00") is None
+        assert store.enqueue_definition_run(dict(id="skipped", task_id="cron", source_kind="scheduler",
+                                                 run_type="scheduled", status="queued", created_at=before),
+                                            suppress_scheduler_successor=True, cron_due_at=before) is None
+        fresh = "2099-01-01T04:00:00+00:00"
+        assert store.enqueue_definition_run(dict(id="next", task_id="cron", source_kind="scheduler",
+                                                 run_type="scheduled", status="queued", created_at=fresh),
+                                            suppress_scheduler_successor=True, cron_due_at=fresh)
     finally:
         store.close()
     with bots.engine.connect() as conn:
-        assert not conn.execute(select(agent_runs.c.id)).first()
+        assert conn.scalars(select(agent_runs.c.id)).all() == ["next"]
 
 
 def test_manual_pause_defeats_stale_full_row_and_reclaim_defeats_return(bots):
@@ -124,6 +138,46 @@ def test_other_removed_endpoint_and_legacy_reconnect_require_manual_resume(bots)
             metadata_json=json.dumps(removed.agent.metadata)))  # older set rebuilt the role without a pause ID
     bots.remove_bot("alpha")
     bots.set_bot("alpha", display_name="Again")
+    assert not enabled(bots)
+
+
+def test_store_pause_wins_and_return_resets_only_the_automatic_watch_cycle(bots):
+    from core.scheduled_tasks_store import ScheduledTaskStore
+    from core.watches import ManagedWatchStore
+
+    add(bots, "task")
+    add(bots, "watch", watch=True)
+    add(bots, "edited")
+    add(bots, "bad", at="invalid")
+    add(bots, "automatic", watch=True, mode="once", last_started_at="2025-01-02", last_error="old",
+        metadata_json=json.dumps({"delivered_reports": 3, "watch_lifetime_started_at": "2025-01-01"}))
+    bots.remove_bot("alpha")
+    tasks, watches = ScheduledTaskStore(), ManagedWatchStore()
+    try:
+        tasks.set_enabled("task", False)
+        tasks.update_task("edited", name="new", session_key="", session_id="ses_alpha", prompt="edited",
+                          schedule_type="at", post_to=None, deliver_key=None, cron=None,
+                          run_at="2099-01-01T00:00:00", timezone_name="UTC", metadata={"other": True})
+        watches.set_enabled("watch", False)
+    finally:
+        tasks._sqlite.close()
+        watches._sqlite.close()
+    bots.set_bot("alpha", display_name="Again")
+    assert enabled(bots) == {"edited", "automatic"}
+    assert rows(bots)["edited"].name == "new"
+    auto = rows(bots)["automatic"]
+    assert auto.last_started_at is auto.last_error is None
+    metadata = json.loads(auto.metadata_json)
+    assert metadata["watch_lifetime_started_at"] == auto.updated_at
+    assert metadata["delivered_reports"] == 3
+
+
+def test_deleted_agent_cannot_pass_its_pauses_to_a_replacement(bots):
+    add(bots, "old")
+    bots.remove_bot("alpha")
+    bots.store.archive("alpha")
+    bots.store.create(name="alpha", backend="vibey")
+    bots.set_bot("alpha", display_name="Replacement")
     assert not enabled(bots)
 
 
