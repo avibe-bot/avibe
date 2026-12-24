@@ -1658,9 +1658,9 @@ jobs:
             throw "Installer output does not point to the uninstall owner"
           }
 
-          # Windows temporarily retains prior generations rather than scanning
-          # open handles (psutil#2894). Verify the second install creates a new
-          # generation, keeps the first, and points the launcher marker at the new one.
+          # One replacement exercises retirement through the real Windows
+          # hardlink/copy launcher. Verify the second install retires the first
+          # generation, leaves one generation, and points the launcher marker at the new one.
           $root = Join-Path $env:USERPROFILE ".avibe\runtime\install-generations"
           $marker = Join-Path $env:USERPROFILE ".local\bin\.vibe.exe.avibe-generation"
           $firstGenerations = @(Get-ChildItem -LiteralPath $root -Directory)
@@ -1672,14 +1672,14 @@ jobs:
           & .\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "Replacement installer failed" }
           $generations = @(Get-ChildItem -LiteralPath $root -Directory)
-          if ($generations.Count -ne 2) {
+          if ($generations.Count -ne 1) {
             $names = ($generations | ForEach-Object { $_.Name }) -join ", "
             $logPath = Join-Path $env:USERPROFILE ".avibe\logs\vibe_remote.log"
             if (Test-Path -LiteralPath $logPath) {
               Write-Host "Retention log tail:"
               Get-Content -LiteralPath $logPath -Tail 120
             }
-            throw "Expected two retained generations on Windows, found $($generations.Count): $names"
+            throw "Expected one selected generation, found $($generations.Count): $names"
           }
           if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
             throw "Launcher generation marker missing at $marker"
@@ -1742,6 +1742,13 @@ jobs:
           $wheel = (Get-ChildItem dist\avibe_os-*.whl | Select-Object -First 1).FullName
           & $python -m scripts.windows_launcher_upgrade_regression --wheel $wheel
           if ($LASTEXITCODE -ne 0) { throw "Native vibe.exe self-upgrade acceptance failed" }
+
+      - name: Verify install.ps1 release preparation, heartbeat, password hiding, and Ctrl+C
+        shell: pwsh
+        run: |
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+          uv run --no-project --python 3.12 --with pytest python -m pytest --noconftest -v -s tests/test_windows_install_release.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer tests failed" }
 
       # Windows on Arm deliberately remains on its x64 3.12 runtime policy.
       # Verify the no-minor-pin 3.15 path on native x64, including the old client.
@@ -1844,9 +1851,8 @@ jobs:
             Set-Content -LiteralPath $userData -Value "keep me"
           }
 
-          # Reuse the real installation (active + retained previous generation)
-          # already verified in the prior steps so uninstall proves it removes both.
-          Add-LauncherPeers -ExpectedCount 2
+          # Reuse the real installation already verified in the prior steps.
+          Add-LauncherPeers -ExpectedCount 1
 
           $status = Invoke-Uninstall -Log uninstall.log
           if ($status -ne 0) { throw "Uninstall exited with $status" }

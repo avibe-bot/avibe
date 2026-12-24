@@ -71,6 +71,7 @@ import {
   DEFINITION_STATUS_FILTERS,
   definitionActiveCount,
   definitionChipLabel,
+  definitionEndedByWaiter,
   definitionExitCodeTone,
   definitionHealth,
   definitionFailureSummaryKey,
@@ -1673,6 +1674,7 @@ export const WatchDetail: React.FC<WatchDetailProps> = memo(function WatchDetail
   const { t } = useTranslation();
   const cmd = formatCommandLine(watch.shell_command, watch.command) || '—';
   const title = definitionRowTitle(watch, t('harness.kind.watch'));
+  const endedByWaiter = definitionEndedByWaiter(watch);
   const showRuntime =
     watch.process_alive === true || (watch.process_alive === false && waiterExpectedAlive(watch));
   return (
@@ -1741,6 +1743,16 @@ export const WatchDetail: React.FC<WatchDetailProps> = memo(function WatchDetail
             <span className="ml-2 font-mono text-[10px] text-muted">
               pid {watch.runtime.pid}
               {watch.runtime.started_at && ` · ${formatLocalDateTime(watch.runtime.started_at)}`}
+            </span>
+          )}
+        </DetailField>
+      )}
+      {endedByWaiter && (
+        <DetailField label={t('harness.detail.finished')}>
+          <span className="text-[12px] text-foreground">{t('harness.detail.endedByWaiter')}</span>
+          {watch.retired_at && (
+            <span className="ml-2 font-mono text-[10px] text-muted">
+              {formatLocalDateTime(watch.retired_at)}
             </span>
           )}
         </DetailField>

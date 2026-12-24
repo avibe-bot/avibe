@@ -20,6 +20,9 @@ from config import paths
 from config.atomic_io import write_atomic
 from core.watch_protocol import (
     DEFAULT_RETRY_EXIT_CODE,
+    DONE_EXIT_CODE,
+    DONE_EXIT_CODE_ENV,
+    DONE_MARKER,
     LAST_DELIVERY_ENV,
     NO_EVENT_EXIT_CODE,
     NO_EVENT_MARKER,
@@ -1130,6 +1133,10 @@ class ManagedWatchStore:
                 or shell_command != watch.shell_command
                 or cwd != watch.cwd
             )
+            rearm = (
+                waiter_lifecycle_changed and watch.mode == "forever" and watch.retired_at
+                and watch.last_exit_code == DONE_EXIT_CODE and not watch.last_error
+            )
             if mode != watch.mode:
                 # A mode change starts a new lifecycle. Completion and failure
                 # metadata from the old mode remains available in run history, but
@@ -1162,7 +1169,11 @@ class ManagedWatchStore:
                 _with_job_watch_authority if watch.job_target is not None else metadata_with_resource_user_context
             )
             watch.metadata = with_authority(metadata if metadata is not None else watch.metadata, user_context)
-            if waiter_lifecycle_changed:
+            if rearm:
+                self._clear_cycle_state(watch, definition_resume_clear_columns("watch", mode))
+                watch.metadata = watch_metadata_after_resume(watch.metadata, resumed_at=_utc_now_iso())
+                watch.enabled = True
+            elif waiter_lifecycle_changed:
                 watch.metadata = dict(watch.metadata)
                 watch.metadata.pop(RECENT_EVENT_TIMESTAMPS_METADATA_KEY, None)
                 watch.metadata.pop(WATCH_FAILURE_BACKOFF, None)
@@ -1278,7 +1289,7 @@ class ManagedWatchStore:
                     candidate.metadata[DELIVERY_ACK_METADATA_KEY] = (
                         _delivered_reports(candidate) + 1
                     )
-            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and candidate.last_started_at:
+            if device_channel_release.browser_account_channel_enabled() and candidate.last_started_at:
                 from storage.browser_handover_grants import WATCH_SETTLED_CYCLE_KEY
 
                 candidate.metadata = {**candidate.metadata, WATCH_SETTLED_CYCLE_KEY: candidate.last_started_at}
@@ -1292,7 +1303,7 @@ class ManagedWatchStore:
                 candidate, expect, queued_run=queued_run, require_activation=require_activation,
                 bookkeeping=(
                     not (disable or pause or event_detected or queued_run is not None)
-                    and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+                    and not device_channel_release.browser_account_channel_enabled()
                     and not (set(metadata_updates or ()) - {RETRYING_SINCE_METADATA_KEY, WATCH_FAILURE_BACKOFF})
                     and candidate.retired_at == watch.retired_at
                 ),
@@ -1389,7 +1400,19 @@ def _cycle_env(watch: ManagedWatch) -> dict[str, str]:
     """
 
     delivered = _delivered_reports(watch)
-    return {WATCH_ID_ENV: watch.id, LAST_DELIVERY_ENV: str(delivered) if delivered else ""}
+    env = {WATCH_ID_ENV: watch.id, LAST_DELIVERY_ENV: str(delivered) if delivered else ""}
+    if watch.mode == "forever":
+        env[DONE_EXIT_CODE_ENV] = str(DONE_EXIT_CODE)
+    return env
+
+
+def _is_done_cycle(watch: ManagedWatch, result: _CycleResult) -> bool:
+    return (
+        watch.mode == "forever"
+        and not result.timed_out
+        and result.exit_code == DONE_EXIT_CODE
+        and any(line.strip() == DONE_MARKER for line in (result.stderr or "").splitlines())
+    )
 
 
 @dataclass(frozen=True)
@@ -2931,6 +2954,22 @@ class ManagedWatchService:
             if not self._owns_service_instance():
                 return
 
+            if _is_done_cycle(watch, result):
+                # The final hook, delivery acknowledgement and retirement must
+                # share the existing guarded transaction. Never re-arm between them.
+                event = bool(result.stdout.strip())
+                await self._commit_cycle_result_async(
+                    watch,
+                    exit_code=DONE_EXIT_CODE,
+                    error=None,
+                    disable=True,
+                    event_detected=event,
+                    prompt=_build_prompt(watch.message or watch.prefix, result.stdout) if event else None,
+                    metadata_updates=_end_retrying(watch),
+                    require_activation=cycle_activation,
+                )
+                return
+
             if result.exit_code == 0:
                 if not await self._commit_success_cycle_async(watch, result):
                     return
@@ -3262,7 +3301,7 @@ class ManagedWatchService:
                     WATCH_HOOK_OUTCOME_METADATA_KEY
                 ),
             }
-            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            if device_channel_release.browser_account_channel_enabled():
                 from storage.browser_handover_grants import WATCH_CYCLE_KEY
 
                 request.metadata[WATCH_CYCLE_KEY] = watch.last_started_at

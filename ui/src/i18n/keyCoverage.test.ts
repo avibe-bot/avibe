@@ -901,6 +901,7 @@ const NON_KEY_LITERALS = [
   'authorization.changed',
   'bots.changed',
   'definitions.updated',
+  'experiments.changed',
   'inbox.session.updated',
   'inbox.unread.changed',
   'message.new',

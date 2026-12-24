@@ -1156,9 +1156,15 @@ def insert_delivery(
 ) -> dict[str, Any]:
     from core import device_channel_release
 
-    # Browser waits distinguish submissions on either side of a subsecond
-    # boundary. Preserve the released timestamp shape while that feature is off.
-    timestamp = now or (turn_now_iso() if device_channel_release.browser_channel_enabled() else utc_now_iso())
+    # Waiting custody needs subsecond order even if the browser routes did
+    # not start. Keep the released timestamp shape for unrelated submissions.
+    from storage.browser_handover_receipts import parked_wait_exists
+
+    timestamp = now or (
+        turn_now_iso() if device_channel_release.browser_channel_enabled() or (
+            snapshot.get("platform") == "avibe" and parked_wait_exists(conn, snapshot.get("session_id"))
+        ) else utc_now_iso()
+    )
     serialized_snapshot = _canonical_json(snapshot)
     history = {"version": 1, "events": []}
     if history_event:
@@ -2054,6 +2060,12 @@ def claimed_workbench_message_payload(
     return _delivery_payload_from_snapshot(deliveries[0], snapshot)
 
 
+def _materialize_browser_custody(conn, turn, rows):
+    from storage.browser_handover_receipts import materialize
+
+    materialize(conn, turn, rows)
+
+
 def materialize_start_acceptance(
     conn: Connection,
     *,
@@ -2077,6 +2089,7 @@ def materialize_start_acceptance(
     if not rows:
         raise RuntimeError("active Turn has no initial Delivery batch")
     if all(row["state"] == "accepted" for row in rows):
+        _materialize_browser_custody(conn, turn, rows)
         return rows
     if any(row["state"] != "claimed" for row in rows):
         raise RuntimeError("initial Delivery batch is only partially materialized")
@@ -2130,6 +2143,7 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=message_id)
         )
+    _materialize_browser_custody(conn, turn, accepted)
     if successors:
         accepted[0]['_successors'] = successors
     return accepted
@@ -2214,6 +2228,7 @@ def materialize_acceptance(
         .where(show_session_events.c.message_id.is_(None))
         .values(message_id=delivery_id)
     )
+    _materialize_browser_custody(conn, target_turn, [accepted])
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, [accepted], late=True)
     return accepted
@@ -2305,6 +2320,7 @@ def materialize_steer_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=message_id)
         )
+    _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
     if successors:
@@ -2507,8 +2523,6 @@ def terminalize_turn(
     evidence_kind: str,
     evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from core import device_channel_release
-
     turn = get_turn(conn, turn_id)
     if turn is None or turn["state"] == "terminal":
         return {"changed": False, "turn": turn}
@@ -2574,10 +2588,15 @@ def terminalize_turn(
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        from storage.browser_handover_receipts import has_grant_storage
+
+        if has_grant_storage(conn):
             from core.restart_resume import stop_requested
             from storage.browser_handover_grants import settle_turn
 
+            # The same writer repairs custody before applying the exact Turn's
+            # termination, even when the browser transport has paused.
+            _materialize_browser_custody(conn, turn, accepted_inputs)
             cancelled = outcome == "canceled" or stop_requested(conn, turn)
             restart_cut = (evidence_kind == "restart_runtime_missing" and outcome == "failed"
                            and turn["state"] == "active" and turn["start_receipt_outcome"] == "accepted"

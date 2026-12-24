@@ -32,6 +32,7 @@ class EngineAdmission:
         self.reason: str | None = None
         self.leases: set[EngineLease] = set()
         self._closures: set[asyncio.Task] = set()
+        self.withdrawn = asyncio.Event()
         self.idle = asyncio.Event()
         self.idle.set()
 
@@ -77,9 +78,12 @@ class EngineAdmission:
 
     def close(self, reason: str) -> None:
         self.reason = reason
+        if reason == "engine_withdrawn":
+            self.withdrawn.set()
 
     def reopen(self) -> None:
         self.reason = None
+        self.withdrawn.clear()
 
     async def interrupt(self) -> None:
         """One terminal signal per admitted unit, never an upstream replay."""

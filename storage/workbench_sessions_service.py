@@ -160,6 +160,7 @@ def _row_to_payload(
     display = assistant_history.session_label(row, metadata, names)
     metadata.pop(assistant_history.SESSION_NAME, None)
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
+    metadata.pop("topic_root", None)
     speed = session_speed(metadata)
     edited = metadata.get("context_edited") is True
     if not include_local_details:
@@ -1372,6 +1373,7 @@ def update_session(
     visibility: Any = _UNSET,
     pinned: Any = _UNSET,
     scope_id: Any = _UNSET,
+    move_actor: str | None = None,
     runtime_idle_through_turn: Optional[str] = None,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     user_context: Any = None,
@@ -1705,28 +1707,42 @@ def update_session(
             target_scope = scope
         values["scope_id"] = target_scope_id
         if target_scope_id != existing.scope_id:
+            # IM anchors name delivery threads. Workbench anchors identify live
+            # clients (also on old chats moved by CLI or forked before this move).
+            workbench_move = (
+                (existing.scope_id is None or project_access_service.project_id_from_scope_id(existing.scope_id) is not None)
+                and (target_scope_id is None or project_access_service.project_id_from_scope_id(target_scope_id) is not None)
+            )
             if SESSION_PROJECT_BASE_METADATA_KEY not in existing_metadata:
                 project_base = normalize_session_project_base(
                     existing.workdir,
                     snapshot_scope_workdir(conn, existing.scope_id),
                 )
-                if project_base is not None:
+                if project_base is not None or workbench_move:
+                    # An explicit null keeps an unscoped cwd from acquiring a
+                    # new parent Project's rules on the very next dispatch.
                     existing_metadata[SESSION_PROJECT_BASE_METADATA_KEY] = project_base
             # Legacy IM caches still consult this metadata key first. A scope
             # move must stop pinning the session to the old channel; removing
             # the override lets the loader derive the key from the new scope.
             existing_metadata.pop("legacy_scope_key", None)
+            existing_metadata.pop("topic_root", None)
+            if workbench_move and target_scope_id is None:
+                existing_metadata["topic_root"] = {
+                    "id": session_id, "project_id": project_access_service.project_id_from_scope_id(existing.scope_id),
+                }
             values["metadata_json"] = _dumps_metadata(existing_metadata)
             # A session anchor encodes its delivery thread relative to its
             # scope. Carrying the old anchor across a move can reinterpret the
             # old channel id as a thread under the new scope. Standalone rows
             # self-anchor; scoped rows use a unique suffix whose base resolves
             # to the destination scope (and therefore no thread).
-            values["session_anchor"] = (
-                session_id
-                if target_scope is None
-                else f"{target_scope.platform}_{target_scope.native_id}:session_{session_id}"
-            )
+            if not workbench_move:
+                values["session_anchor"] = (
+                    session_id
+                    if target_scope is None
+                    else f"{target_scope.platform}_{target_scope.native_id}:session_{session_id}"
+                )
 
     # A PRESENT ``model`` / ``reasoning_effort`` -- any value, including ``None``
     # -- replaces whatever this session pinned, so its explicit-override marker
@@ -1825,6 +1841,10 @@ def update_session(
             current_backend=current.agent_backend,
             requested_backend=agent_backend,
         )
+    if scope_id is not _UNSET and target_scope_id != existing.scope_id and workbench_move:
+        from storage.topic_list_setting import record_move
+
+        record_move(conn, session_id, existing.scope_id, target_scope_id, move_actor or "person", authorization.subject)
     if selector_changed or backend_changes:
         assistant_history.remember_binding(conn, session_id)
     return get_session(conn, session_id, authorization_context=authorization)
@@ -2488,9 +2508,9 @@ def archive_session(
         )
     )
 
-    from core import device_channel_release
+    from storage.browser_handover_receipts import has_grant_storage
 
-    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if has_grant_storage(conn):
         from storage.browser_handover_grants import end_session
 
         end_session(conn, session_id, int(time.time()))

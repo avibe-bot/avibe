@@ -8,6 +8,7 @@ import type { InboxSession } from '../../context/ApiContext';
 import type { Bot } from '../../lib/bots';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { inboxRowStale } from '../../lib/inboxPreview';
+import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import { BotAvatar } from '../ui/bot-avatar';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { Presence } from '../ui/presence';
@@ -65,7 +66,9 @@ export const InboxCard = memo(function InboxCard({
   onMarkRead,
   t,
 }: Props) {
-  const projectLabel = s.project_name || s.project_id || 'avibe';
+  // A topic may stand in no project: it names none, rather than a product.
+  const topics = useTopicListEnabled();
+  const projectLabel = s.project_name || s.project_id || (topics ? null : 'avibe');
   const sessionLabel = s.title?.trim() || s.session_id;
   const href = chatHref(s.session_id);
   const opens = useCardOpen(href, () => onOpen(s));
@@ -111,10 +114,14 @@ export const InboxCard = memo(function InboxCard({
               </>
             ) : (
               <>
-                <span className="inline-flex max-w-[40%] items-center gap-1 truncate rounded-md border border-edge bg-surface-2 px-2 py-0.5 font-semibold text-cyan-ink shadow-elevation-0">
-                  {projectLabel}
-                </span>
-                <span className="text-muted">·</span>
+                {projectLabel && (
+                  <>
+                    <span className="inline-flex max-w-[40%] items-center gap-1 truncate rounded-md border border-edge bg-surface-2 px-2 py-0.5 font-semibold text-cyan-ink shadow-elevation-0">
+                      {projectLabel}
+                    </span>
+                    <span className="text-muted">·</span>
+                  </>
+                )}
                 <Link to={href} {...opens.link} className="flex-1 truncate text-[13px] font-semibold text-foreground focus-visible:outline-none">
                   {sessionLabel}
                 </Link>
