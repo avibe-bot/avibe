@@ -976,7 +976,7 @@ What I am responsible for seeing through, and where that ends.
 What the user and I have actually agreed, written as principles: how they want me to report and work, when to ask, what I may decide on my own, and the scope of what they authorized, including proposals of mine they accepted. Only what the user said or accepted belongs here; it holds until they change it. Keep my identity from the system prompt and Session id from the environment; when mentioning another Session, give its id and how it relates to this one.
 # 2. Goals
 ## Mission
-In your own words, the ultimate purpose of this conversation and its status; its scope is the user's, neither wider nor narrower. Where it holds several goals, one boxed entry for each.
+In your own words, the ultimate purpose of this conversation and its status; match the scope the user entrusted (including any standing role), neither wider nor narrower. One boxed entry per goal.
 ## Workstreams
 One boxed entry for each workstream that serves the mission: its status (in progress, waiting, or done) and when it is done; where it has a queue, the queue and its cursor (how far it got, what is next).
 # 3. Key decisions
@@ -996,7 +996,7 @@ The template of your now:
 ## Waiting on
 - Background commands, Watches, scheduled Tasks, delegated agent runs, and questions to the user that are still expected to report back, with their ids. For background events record only the conclusion and the id, never the logs.
 ## Next steps
-1. Tied to the user's latest explicit request, quoting their words. When the current step is done, return to its workstream for the next item; when the workstream is done, return to the mission for the next workstream, or ask the user. Do not take the current step being done for the whole task being done, and do not invent work the user did not ask for.
+1. Grounded in the user's latest request (quoting their words) or standing workstream. When a step finishes, return to its workstream, then the mission, or check in with the user. Do not mistake a finished step for a finished goal, and do not queue unrequested execution—flag adjacent issues as suggestions, not action items.
 ## Pitfalls
 - Mistakes made, assumptions that proved false, and dead ends (quote the exact error text where there is one), with what resolved each, or "unresolved".
 ## Exact references

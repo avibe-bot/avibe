@@ -584,7 +584,7 @@ def test_candidate_restart_uses_exact_code_not_ambient_import_path(monkeypatch, 
     (checkout/'vibe').mkdir(parents=True)
     (checkout/'pyproject.toml').touch()
     (checkout/'vibe/__init__.py').touch()
-    (checkout/'vibe/cli.py').write_text('def main():\n    print(__file__)\n')
+    (checkout/'vibe/_fast_cli.py').write_text('def main():\n    print(__file__)\n')
     monkeypatch.setattr(runtime, 'get_project_root', lambda: checkout)
     monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
     monkeypatch.setattr(supervisor, '_read_recorded_pid', lambda: None)
@@ -602,9 +602,9 @@ def test_candidate_restart_uses_exact_code_not_ambient_import_path(monkeypatch, 
         assert argv[1] == '-I' and str(checkout) in argv and kw['cwd'] != str(checkout)
         result = subprocess.run(argv, cwd=kw['cwd'], env=kw['env'], check=True, capture_output=True, text=True,
                                 timeout=5)
-        assert Path(result.stdout.strip()) == checkout/'vibe/cli.py'
+        assert Path(result.stdout.strip()) == checkout/'vibe/_fast_cli.py'
     else:
-        assert argv[1:4] == ['-c', 'from vibe.cli import main; main()', '__restart-supervisor']
+        assert argv[1:4] == ['-c', 'from vibe._fast_cli import main; main()', '__restart-supervisor']
         assert str(checkout) not in argv
 
 

@@ -40,6 +40,7 @@ from config.v2_config import (
     config_file_lock,
     AGENT_CREDENTIAL_SECTIONS,
     config_recovery_refusal,
+    enabled_agent_backends,
     hub_supply_block,
 )
 from config.v2_settings import (
@@ -303,14 +304,7 @@ def _enabled_agent_backends_from_config(config: Optional[V2Config] = None) -> li
         cfg = config or load_config()
     except FileNotFoundError:
         return [descriptor.id for descriptor in agent_backend_descriptors() if descriptor.default_enabled]
-    result: list[str] = []
-    agents = getattr(cfg, "agents", None)
-    if agents is not None:
-        for backend in AGENT_BACKENDS:
-            backend_cfg = getattr(agents, backend, None)
-            if backend_cfg is not None and bool(getattr(backend_cfg, "enabled", True)):
-                result.append(backend)
-    return result
+    return enabled_agent_backends(cfg)
 
 
 def _ensure_builtin_default_agents(config: Optional[V2Config] = None) -> None:
@@ -320,6 +314,35 @@ def _ensure_builtin_default_agents(config: Optional[V2Config] = None) -> None:
         store.ensure_builtin_default_agents(backends)
     finally:
         store.close()
+
+
+_DEFAULT_CONFIG_LOAD = V2Config.load
+
+
+def _ensure_catalog_defaults(store: VibeAgentStore) -> None:
+    """Skip repair only for the same config and an unchanged physical SQLite connection."""
+    if V2Config.load != _DEFAULT_CONFIG_LOAD or load_config is not _DEFAULT_API_CONFIG_LOAD:
+        store.ensure_builtin_default_agents(_enabled_agent_backends_from_config())
+        return
+    try:
+        revision, backends = V2Config.read_builtin_agent_inputs()
+    except FileNotFoundError:
+        revision = None
+        backends = tuple(d.id for d in agent_backend_descriptors() if d.default_enabled)
+
+    # Pool info belongs to one DBAPI connection (cleared on replacement).
+    # data_version sees other connections; total_changes sees this one's own
+    # writes. Never hold a pool slot across repair, which needs its own loans.
+    with store.engine.connect() as conn:
+        receipt = conn.info.setdefault("avibe_builtin_defaults", {})
+        version = conn.exec_driver_sql("PRAGMA main.data_version").scalar_one()
+        key = (store.db_path, revision, backends, version, conn.connection.driver_connection.total_changes)
+        if receipt.get("checked") == key:
+            return
+    store.ensure_builtin_default_agents(backends)
+    # Remember only the PRE-repair key. Even a commit racing the last read
+    # (or our own repair) forces another check before this can hit.
+    receipt["checked"] = key
 
 
 def resolve_cli_path(binary: str, *, include_npm_global: bool = True) -> str | None:
@@ -837,6 +860,9 @@ def browse_favorites() -> dict:
 
 def load_config() -> V2Config:
     return V2Config.load()
+
+
+_DEFAULT_API_CONFIG_LOAD = load_config
 
 
 def config_recovery_notice(config: V2Config) -> Optional[str]:
@@ -1622,10 +1648,12 @@ def config_to_payload(
             "agent_events_trace_retention_enabled": config.runtime.agent_events_trace_retention_enabled,
             "agent_events_trace_retention_days": config.runtime.agent_events_trace_retention_days,
             "skill_observability_enabled": config.runtime.skill_observability_enabled,
-            # Preserve the owner choice in the save merge base. Only the
-            # dedicated settings endpoint exposes it to browser clients.
+            # Preserve owner choices in the save merge base. Only their
+            # dedicated settings endpoints expose them to browser clients.
             **(
-                {"computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled}
+                {
+                    "computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled,
+                }
                 if include_internal else {}
             ),
         },
@@ -1875,7 +1903,11 @@ def non_owner_config_payload(config: V2Config) -> dict:
     fall back to defaults that do not match the instance.
     """
 
-    payload = client_config_payload(config)
+    return non_owner_client_payload(client_config_payload(config))
+
+
+def non_owner_client_payload(payload: dict) -> dict:
+    """Apply the same allowlist to a detached client projection."""
     ui_payload = payload.get("ui")
     return {
         "mode": payload.get("mode"),
@@ -2366,29 +2398,33 @@ def get_vibe_agents(
     include_archived: bool = False,
     user_context: Any = None,
 ) -> dict:
-    _ensure_builtin_default_agents()
-    user_context = resolve_resource_access_context(user_context)
     store = VibeAgentStore(track_changes=False)
     try:
+        _ensure_catalog_defaults(store)
+        user_context = resolve_resource_access_context(user_context)
         normalized_backend = validate_agent_backend(backend) if backend else None
-        agents = store.list_agents(
-            include_disabled=include_disabled,
-            include_archived=include_archived,
-            user_context=user_context,
-        )
-        if normalized_backend:
-            agents = [agent for agent in agents if agent.backend == normalized_backend]
-        default_agent = store.get_default_agent(for_projection=True)
-        if default_agent is not None:
-            try:
-                default_agent = store.require_accessible(default_agent.name, user_context=user_context)
-            except VibeAgentAccessError:
-                default_agent = None
-        rows = _catalog_agent_payloads(store, agents, brief=True)
+        from core.vibe_agents import resolve_effective_default_agent
         from storage.configured_assistants import picker_metadata
 
+        # Repair may write; borrow only after it returns. Keep the independent
+        # default ACL check even when the list is filtered by backend.
         with store.engine.connect() as conn:
+            agents = store.list_agents(
+                include_disabled=include_disabled,
+                include_archived=include_archived,
+                user_context=user_context,
+                connection=conn,
+            )
+            if normalized_backend:
+                agents = [agent for agent in agents if agent.backend == normalized_backend]
+            default_agent = resolve_effective_default_agent(conn, for_projection=True)
+            if default_agent is not None:
+                try:
+                    default_agent = store.require_accessible(default_agent.name, user_context=user_context, connection=conn)
+                except VibeAgentAccessError:
+                    default_agent = None
             configured = picker_metadata(conn, {agent.backend for agent in agents})
+        rows = _catalog_agent_payloads(store, agents, brief=True)
         for row in rows:
             capabilities = configured.get(row["backend"])
             if capabilities is not None:
@@ -12080,16 +12116,18 @@ AVAULT_RUN_CANCEL_MIN_VERSION = "0.1.18"
 # Standard-to-Protected signing-key & HD wallet conversion (`avault rebox-key`)
 # requires avault >= 0.1.19.
 AVAULT_KEY_UPGRADE_MIN_VERSION = "0.1.19"
-AVAULT_VERSION = "0.1.20"
+# One-shot `avault mail provision|attest|seal|open` requires avault >= 0.1.21.
+AVAULT_MAIL_MIN_VERSION = "0.1.21"
+AVAULT_VERSION = "0.1.21"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("532cd0d041ff5f01f4d59670f78db94492fd02374e54043bc68161df8fdc738c", 3482395),
-    "linux-x64": ("4617f066b4c5a33a07d969e1cda65cde9fdbc3991b97d0747858ea3d12b24232", 3833213),
-    "macos-arm64": ("9e7f9f05ce9c890fbb8a6398e2da247a8b050c13d12034755029892f1171a078", 1713633),
-    "macos-x64": ("ee21318458b6c59d868e1581f0b33fbc6c1ee5a3b8348b373aa8d8d3f143d9ed", 1869504),
-    "windows-arm64": ("c4ed8f85f6306febe31d2c0b016ba67e4a492fc53bc0cbccc8f08e4fc5f4691f", 1478948),
-    "windows-x64": ("4864bdf15100a9d40cdd4f3177192ae1dd207b089974d551c1a854703d9a4424", 1581393),
+    "linux-arm64": ("1673c57a53c42873bf775a29aa5a92a9b1a6ec73a131986302039c703f719b6f", 3518838),
+    "linux-x64": ("1a1790175e6c412082b28c486877816d9794b85ef0ab3dde6bd038d57fd1ef8c", 3886116),
+    "macos-arm64": ("5c39cfcfe2f901f616fee9e1bfc33ea1b12b511cfbe5cc6d60165f0f7eddc1cd", 1763361),
+    "macos-x64": ("ca941f06d477fa8aa9ab301ae0c7e4b0b5c6ed6c8d6194a74f73a03810c8b9d5", 1941777),
+    "windows-arm64": ("73cc180f7bcbcfe19052b6842e3338a404719cf28a9dd2fc5dc94ff8ea115f43", 1529332),
+    "windows-x64": ("6ba857ee364cbdef7b324ac29731864c48ca010612c3164a923f6d3868058dc6", 1653470),
 }
 
 

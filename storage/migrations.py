@@ -15,13 +15,11 @@ from contextlib import closing
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
-from alembic import command, util as alembic_util
-from alembic.config import Config
-from alembic.runtime.environment import EnvironmentContext
-from alembic.script import ScriptDirectory
-from alembic.script.revision import RevisionError
-from alembic.util import CommandError
+if TYPE_CHECKING:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
 
 from config import paths
 from storage.backups import (
@@ -37,15 +35,40 @@ from storage.compatibility import (
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
 from storage.registry_binding import IncompatibleDatabaseRevisionError
-from storage.db import RegistryBinding, create_sqlite_engine, resolve_sqlite_path, sqlite_url
-from storage.migration_policy import classify_migration, declared_migration_epoch
+from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
+from storage.installed_head import HEAD_EPOCH, installed_head
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
-_ALEMBIC_COMMAND_UPGRADE = command.upgrade
-_ALEMBIC_COMMAND_STAMP = command.stamp
-_DEFAULT_ALEMBIC_MESSAGING_OPTS = getattr(Config(), "messaging_opts", None)
+
+
+@lru_cache(maxsize=1)
+def _alembic():
+    from alembic import command, util as alembic_util
+    from alembic.config import Config
+    from alembic.runtime.environment import EnvironmentContext
+    from alembic.script import ScriptDirectory
+    from alembic.script.revision import RevisionError
+    from alembic.util import CommandError
+    from storage.migration_policy import classify_migration, declared_migration_epoch
+
+    return SimpleNamespace(
+        command=command, alembic_util=alembic_util, Config=Config, EnvironmentContext=EnvironmentContext,
+        ScriptDirectory=ScriptDirectory, RevisionError=RevisionError, CommandError=CommandError,
+        classify_migration=classify_migration, declared_migration_epoch=declared_migration_epoch,
+        upgrade=command.upgrade, stamp=command.stamp, messaging_opts=getattr(Config(), 'messaging_opts', None),
+    )
+
+
+def __getattr__(name: str):
+    # Preserve the public imports and command monkeypatch surface. In particular
+    # asking for command must capture its original callables *before* patching.
+    if name in ('command', 'alembic_util', 'Config', 'EnvironmentContext', 'ScriptDirectory',
+                'RevisionError', 'CommandError', 'classify_migration', 'declared_migration_epoch'):
+        return getattr(_alembic(), name)
+    raise AttributeError(name)
+
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +176,7 @@ class MigrationPreflight:
     committed_cut_hop: tuple[str, str] | None = None
     direct_backup_edge: DirectBackupEdge | None = None
     background_ready: bool = False
+    schema_check: str = "alembic"
 
 
 PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
@@ -238,7 +262,8 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
-        "mail_letters",
+        "mail_names", "mail_friends", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
         "topics",
         "topic_messages",
         "session_status",
@@ -416,7 +441,7 @@ def set_literal_main_option(cfg: Config, name: str, value: str) -> None:
 
 
 def alembic_config(db_path: Path | None = None, *, binding: RegistryBinding | None = None) -> Config:
-    cfg = Config()
+    cfg = sys.modules[__name__].Config()
     set_literal_main_option(cfg, "script_location", str(alembic_dir()))
     original = db_path or paths.get_sqlite_state_path()
     from core import device_channel_release
@@ -456,9 +481,9 @@ def _installed_script_directory(
     # An installed binary's graph is immutable. Keying on each version file's
     # stat metadata keeps isolated source/test graphs honest on additions,
     # deletions, replacements, and in-place edits.
-    cfg = Config()
+    cfg = sys.modules[__name__].Config()
     set_literal_main_option(cfg, "script_location", location)
-    script = ScriptDirectory.from_config(cfg)
+    script = sys.modules[__name__].ScriptDirectory.from_config(cfg)
     # Eagerly materialize Alembic's lazy revision map before publishing the
     # cached instance so concurrent readers never race on its initialization.
     script.get_heads()
@@ -478,13 +503,54 @@ def _script_directory(cfg: Config) -> ScriptDirectory:
         and cfg.get_main_option("output_encoding", "utf-8") == "utf-8"
         and not cfg.get_main_option("timezone")
         and not cfg.get_section("post_write_hooks")
-        and getattr(cfg, "messaging_opts", _DEFAULT_ALEMBIC_MESSAGING_OPTS) == _DEFAULT_ALEMBIC_MESSAGING_OPTS
+        and getattr(cfg, "messaging_opts", _alembic().messaging_opts) == _alembic().messaging_opts
         and not getattr(cfg, "toml_file_name", None)
     ):
         versions_dir = Path(location) / "versions"
         if versions_dir.is_dir():
             return _installed_script_directory(location, _versions_fingerprint(versions_dir))
-    return ScriptDirectory.from_config(cfg)
+    return sys.modules[__name__].ScriptDirectory.from_config(cfg)
+
+
+_DEFAULT_CONFIG = alembic_config
+_DEFAULT_DIRECTORY = _script_directory
+_DEFAULT_LOCATION = alembic_dir
+
+
+def _startup_head() -> str | None:
+    from core import device_channel_release
+
+    # Never substitute for a custom graph, configuration, or patched command.
+    # Once Alembic is loaded, keep using its existing cached graph.
+    if (not device_channel_release.SHIPS_V1 or 'alembic' in sys.modules or 'command' in globals()
+            or alembic_config is not _DEFAULT_CONFIG or _script_directory is not _DEFAULT_DIRECTORY
+            or alembic_dir is not _DEFAULT_LOCATION):
+        return None
+    versions = alembic_dir() / 'versions'
+    try:
+        return installed_head(versions, _versions_fingerprint(versions))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _matches_startup_head(db: sqlite3.Connection, path: Path) -> bool:
+    """Recognize only the physical post-cut stamp; not an application schema check."""
+    head = _startup_head()
+    if not head:
+        return False
+    RegistryBinding(path).check()  # Same path validation as the default alembic_config.
+    return _has_exact_stamp(db, head) and read_compatibility_epoch(db) == HEAD_EPOCH
+
+
+def _has_exact_stamp(db: sqlite3.Connection, head: str) -> bool:
+    return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='alembic_version'").fetchone()
+                and [row[0] for row in db.execute('SELECT version_num FROM alembic_version LIMIT 2')] == [head])
+
+
+def _original_alembic_command(fn, name: str) -> bool:
+    # A direct patch may predate our lazy snapshot, even with functools.wraps.
+    return (fn is getattr(_alembic(), name) and getattr(fn, '__module__', None) == 'alembic.command'
+            and getattr(fn, '__qualname__', None) == name and not hasattr(fn, '__wrapped__'))
 
 
 def _run_alembic_upgrade(cfg: Config, revision: str) -> None:
@@ -495,18 +561,19 @@ def _run_alembic_upgrade(cfg: Config, revision: str) -> None:
     to ``command.upgrade`` whenever a test or caller monkeypatches
     ``command.upgrade`` (or ``storage.migrations.command``).
     """
-    if command.upgrade is not _ALEMBIC_COMMAND_UPGRADE:
+    command = sys.modules[__name__].command
+    if not _original_alembic_command(command.upgrade, 'upgrade'):
         command.upgrade(cfg, revision)
         return
 
     script = _script_directory(cfg)
     if ":" in revision:
-        raise CommandError("Range revision not allowed")
+        raise _alembic().CommandError("Range revision not allowed")
 
     def upgrade(rev, _context):
         return script._upgrade_revs(revision, rev)
 
-    with EnvironmentContext(
+    with _alembic().EnvironmentContext(
         cfg,
         script,
         fn=upgrade,
@@ -525,17 +592,19 @@ def _run_alembic_stamp(cfg: Config, revision: str) -> None:
     re-loading every revision module from disk. Delegates to ``command.stamp``
     whenever a test or caller monkeypatches ``command.stamp``.
     """
-    if command.stamp is not _ALEMBIC_COMMAND_STAMP:
+    command = sys.modules[__name__].command
+    if not _original_alembic_command(command.stamp, 'stamp'):
         command.stamp(cfg, revision)
         return
 
     script = _script_directory(cfg)
+    alembic_util = _alembic().alembic_util
     destination_revs = alembic_util.to_tuple(alembic_util.to_list(revision))
 
     def do_stamp(rev, _context):
         return script._stamp_revs(destination_revs, rev)
 
-    with EnvironmentContext(
+    with _alembic().EnvironmentContext(
         cfg,
         script,
         fn=do_stamp,
@@ -552,7 +621,7 @@ def _run_alembic_stamp(cfg: Config, revision: str) -> None:
 def _cached_file_migration_epoch(
     path: str, mtime_ns: int, ctime_ns: int, size: int, dev: int, ino: int
 ) -> int | None:
-    return declared_migration_epoch(Path(path).read_text(encoding="utf-8"), strict=True)
+    return sys.modules[__name__].declared_migration_epoch(Path(path).read_text(encoding="utf-8"), strict=True)
 
 
 def declared_compatibility_epoch(script: ScriptDirectory, revisions: set[str]) -> int:
@@ -591,9 +660,9 @@ def is_proven_additive_successor(
             bool(pending)
             and declared_compatibility_epoch(script, current_revisions) == epoch
             and declared_compatibility_epoch(script, target_revisions) == epoch
-            and all(classify_migration(item.path).permitted == "additive" for item in pending)
+            and all(sys.modules[__name__].classify_migration(item.path).permitted == "additive" for item in pending)
         )
-    except (CommandError, RevisionError, CompatibilityEpochError, OSError):
+    except (_alembic().CommandError, _alembic().RevisionError, CompatibilityEpochError, OSError):
         return False
 
 
@@ -635,7 +704,8 @@ def run_migrations(
     from core import device_channel_release
 
     original = db_path or paths.get_sqlite_state_path()
-    cfg = alembic_config(original) if device_channel_release.SHIPS_V1 else None
+    candidate = revision == 'head' and not move_empty and _startup_head() is not None
+    cfg = alembic_config(original) if device_channel_release.SHIPS_V1 and not candidate else None
     if cfg is not None and move_empty:
         # Only the service owner opts into the breaking empty move. A lazy
         # opener can coexist with a previous-generation service.
@@ -647,6 +717,12 @@ def run_migrations(
     # repair retains the unbounded lock it owns for migration and validation.
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=0 if move_empty else None):
         with _MIGRATION_LOCK:
+            if candidate:
+                decision = _current_head_preflight(binding)
+                if decision is not None:
+                    require_upgrade_space(target_db, decision)
+                    return decision
+                cfg = alembic_config(original, binding=binding)
             return _run_migrations_locked(
                 target_db,
                 revision=revision,
@@ -813,9 +889,20 @@ def _needs_hot_journal_recovery(exc: sqlite3.OperationalError, db_path: Path) ->
         return False
 
 
-def preflight_for_write(db_path: Path, *, cfg: Config | None = None, revision: str = "head") -> MigrationPreflight:
+def preflight_for_write(db_path: Path, *, cfg: Config | None = None, revision: str = "head",
+                        binding: RegistryBinding | None = None) -> MigrationPreflight:
     """RO admission first; recovery is a separately admitted mutation phase."""
-    cfg = cfg or alembic_config(db_path)
+    if binding is not None:
+        if db_path.expanduser().absolute() not in (binding.original, binding.path):
+            raise IncompatibleDatabaseRevisionError('Migration configuration selects another registry')
+        binding.check()
+    if cfg is None and revision == 'head' and _startup_head() is not None:
+        binding = binding or RegistryBinding(db_path)
+        decision = _current_head_preflight(binding)
+        if decision is not None:
+            require_upgrade_space(binding.path, decision)
+            return decision
+    cfg = cfg or (alembic_config(db_path, binding=binding) if binding is not None else alembic_config(db_path))
     binding = _migration_binding(db_path, cfg)
     if binding is not None:
         db_path = binding.path
@@ -926,6 +1013,43 @@ def _configure_fresh_empty_database(
         return True
 
 
+def _current_head_preflight(binding: RegistryBinding, *, background: bool = False) -> MigrationPreflight | None:
+    """Positive read-only admission. Recovery, diagnostics and all writes stay with full preflight."""
+    global _last_background_admission
+    head = _startup_head()
+    observed = binding.check()
+    if not head or not observed or not observed.st_size:
+        return None
+    try:
+        with closing(sqlite3.connect(binding.path.as_uri() + '?mode=ro', uri=True)) as conn:
+            conn.execute('BEGIN')
+            if not _has_exact_stamp(conn, head) or read_compatibility_epoch(conn) != HEAD_EPOCH:
+                return None
+            require_supported_compatibility_epoch(HEAD_EPOCH)
+            decision = MigrationPreflight(effective_revision='head', stored_revisions=frozenset((head,)),
+                                          compatibility_epoch=HEAD_EPOCH, background_ready=background,
+                                          schema_check='installed_head')
+            if background:
+                key = (os.getpid(), binding.original, binding.path, binding.identity, head, HEAD_EPOCH,
+                       conn.execute('PRAGMA schema_version').fetchone(),
+                       tuple(conn.execute('SELECT type, name, tbl_name, sql FROM sqlite_schema')))
+                binding.check()
+                if _last_background_admission == key:
+                    return decision
+            if _compatible_schema_problem(conn):
+                return None
+            if background:
+                if not _head_schema_ready(conn, _table_names(conn), background_only=True):
+                    return None
+                binding.check()
+                _last_background_admission = key
+            return decision
+    except (sqlite3.Error, CompatibilityEpochError) as exc:
+        if _is_sqlite_busy(exc):
+            raise  # Retrying full preflight would spend a second busy timeout.
+        return None
+
+
 def preflight_database(
     db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False,
     application_open: bool = True, _background_open: bool = False,
@@ -942,6 +1066,12 @@ def preflight_database(
     from storage.device_migration_target import device_boundary, target
 
     background_key = None
+    if cfg is None and read_only and revision == 'head' and _startup_head() is not None:
+        binding = RegistryBinding(db_path)
+        decision = _current_head_preflight(binding, background=_background_open and application_open)
+        if decision is not None:
+            return decision
+        cfg = alembic_config(db_path, binding=binding)
     cfg = cfg or alembic_config(db_path)
     binding = _migration_binding(db_path, cfg)
     db_path = binding.path if binding is not None else resolve_sqlite_path(db_path)
@@ -1029,7 +1159,7 @@ def preflight_database(
                     epoch is None or revision != "head" or len(current_revisions) != 1
                     or not re.fullmatch(r"\d{8}_\d{4}", next(iter(unknown)))
                 ):
-                    raise RevisionError("Stored revisions are not in the installed migration graph")
+                    raise _alembic().RevisionError("Stored revisions are not in the installed migration graph")
                 require_supported_compatibility_epoch(epoch)
                 problem = _compatible_schema_problem(conn, script=script)
                 if problem:
@@ -1112,7 +1242,7 @@ def preflight_database(
                     effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
                     compatibility_epoch=epoch, background_ready=True,
                 )
-    except (CommandError, RevisionError, CompatibilityEpochError) as exc:
+    except (_alembic().CommandError, _alembic().RevisionError, CompatibilityEpochError) as exc:
         from vibe import __version__
 
         raise IncompatibleDatabaseRevisionError(
@@ -1148,6 +1278,8 @@ def _uses_sealed_schedule_schema(conn: sqlite3.Connection, script: ScriptDirecto
     if epoch is None:
         return False
     if script is None:
+        if epoch == HEAD_EPOCH and _startup_head() is not None:
+            return True
         # Normal readiness uses the installed graph, not a URL for a second DB.
         location = alembic_dir()
         script = _installed_script_directory(str(location), _versions_fingerprint(location / 'versions'))
@@ -1284,19 +1416,29 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
             conn.commit()
 
 
-def guard_source_checkout_default_state_migration(db_path: Path | None = None) -> None:
+def guard_source_checkout_default_state_migration(
+    db_path: Path | None = None, *, state_dir: Path | None = None
+) -> None:
     if _env_flag_enabled(ALLOW_DEV_STATE_MIGRATION_ENV):
         return
     if not _running_from_source_checkout():
         return
-    if db_path is None:
-        db_path = paths.get_sqlite_state_path()
-    if not _is_default_user_state_db(db_path):
+    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    default_dirs = _default_user_state_dir_candidates()
+    # Resolve the DB and JSON/backup roots independently: vibe.sqlite itself may be a symlink.
+    if any(target_db == (root / "vibe.sqlite").resolve() for root in default_dirs):
+        target = f"DB at {target_db}"
+    elif state_dir is not None:
+        source = state_dir.expanduser().resolve()
+        if not any(source.is_relative_to(root.resolve()) for root in default_dirs):
+            return
+        target = f"directory at {source}"
+    else:
         return
 
     raise UnsafeDefaultStateMigrationError(
         "Refusing to run SQLite migrations from an Avibe source checkout "
-        f"against the default user state DB at {db_path.expanduser().resolve()}. "
+        f"against the default user state {target}. "
         f"Source root: {_SOURCE_ROOT}. "
         "Set AVIBE_HOME to an isolated development directory before running "
         "worktree/source CLI commands. If you intentionally need to migrate the "
@@ -1312,17 +1454,9 @@ def _running_from_source_checkout() -> bool:
     return (_SOURCE_ROOT / "pyproject.toml").exists() and (_SOURCE_ROOT / "storage" / "migrations.py").exists()
 
 
-def _is_default_user_state_db(db_path: Path) -> bool:
-    target = db_path.expanduser().resolve()
-    return target in _default_user_state_db_candidates()
-
-
-def _default_user_state_db_candidates() -> set[Path]:
+def _default_user_state_dir_candidates() -> tuple[Path, Path]:
     home = Path.home().expanduser().resolve()
-    return {
-        (home / paths.AVIBE_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
-        (home / paths.LEGACY_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
-    }
+    return home / paths.AVIBE_HOME_DIRNAME / "state", home / paths.LEGACY_HOME_DIRNAME / "state"
 
 
 def _env_flag_enabled(name: str) -> bool:
@@ -1493,6 +1627,8 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
     expected = _expected_head_tables(conn)
     if expected is HEAD_TABLES:
         if (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
+            return False
+        if not {"peer_instance_id", "peer_message_id", "claimed_date"}.issubset(_column_names(conn, "mail_letters")):
             return False
         if background_only:
             # The sealed schedule tables belong to the device boundary. Ordinary

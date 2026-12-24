@@ -453,6 +453,29 @@ async def test_C2_rewrites_compose_on_detached_requests_and_select_rewritten_tra
     assert [row.message for row in rows if row.kind == "input"] == [user("hello")]
 
 
+async def test_stable_request_size_is_measured_once_per_attempt(monkeypatch):
+    from core.agent_core.harness import context
+
+    measured = []
+    original = context.sent_tokens
+
+    def count(request, *, extra=0):
+        if extra == 0:
+            measured.append(len(request.messages))
+        return original(request, extra=extra)
+
+    monkeypatch.setattr(context, "sent_tokens", count)
+    reply = replace(assistant("done"), usage=Usage(input_tokens=100))
+    provider = ScriptedProvider([[Done(reply)], [Done(reply)]])
+    agent = make_agent(provider, system="你好世界", context=ContextConfig())
+    await collect(agent, value="abcd")
+    await collect(agent, "again", value="efgh")
+    # First request has no anchor; the second already measures the stable count for its anchored delta.
+    assert measured == [1, 3]
+    rows = await agent.store.load("session")
+    assert [row.payload["request"]["tokens"] for row in rows if row.kind == "response"] == [4, 6]
+
+
 async def test_C3_deny_and_argument_result_rewrites_compose_in_registration_order():
     order = []
 

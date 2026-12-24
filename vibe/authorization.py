@@ -11,6 +11,7 @@ from typing import Any, Iterator, Mapping
 from core import device_channel_release
 from core.inbox_events import (
     BOTS_CHANGED_EVENT,
+    MAILBOXES_UPDATED_EVENT,
     DEFINITIONS_UPDATED_EVENT,
     DEVICE_REQUESTS_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
@@ -82,6 +83,7 @@ _VIEWER_WORKBENCH_EVENTS = frozenset(
         BOTS_CHANGED_EVENT,
         "connected",
         DEVICE_REQUESTS_UPDATED_EVENT,
+        "experiments.changed",
         "inbox.session.updated",
         "inbox.unread.changed",
         "notifications.preferences.updated",
@@ -196,9 +198,13 @@ class AuthorizationContext:
         return self.has_role("owner")
 
     @property
-    def can_change_desktop_control(self) -> bool:
-        """Remote delegation of the Owner role does not grant this setting."""
+    def can_change_owner_machine_settings(self) -> bool:
+        """Direct local Owner or the account that owns the instance remotely."""
         return self.is_instance_owner and (not self.is_remote or self.instance_access_source == "owner")
+
+    @property
+    def can_change_desktop_control(self) -> bool:
+        return self.can_change_owner_machine_settings
 
     def can_use_resource(self, resource_kind: str) -> bool:
         """Return whether the Instance role may use this resource kind.
@@ -459,7 +465,7 @@ def required_workbench_event_role(event_type: str) -> str:
     not exposed to remote Members or Viewers before their policy is defined.
     """
 
-    if event_type in {"room.message", "topic.updated"}:
+    if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
         return "owner"
     if event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
@@ -475,7 +481,7 @@ def can_receive_workbench_event(
     """Return whether an SSE subscriber may receive a workbench event."""
 
     try:
-        if event_type in {"room.message", "topic.updated"}:
+        if event_type in {"room.message", "topic.updated", MAILBOXES_UPDATED_EVENT}:
             require_room_owner(context)
         else:
             require_instance_role(context, required_workbench_event_role(event_type))
@@ -499,7 +505,8 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/projects(?:/[^/]+)?$",
         r"^/api/workbench/prefs$",
         r"^/api/workbench/projects-bootstrap$",
-        r"^/api/bots(?:/[^/]+/avatar)?$",
+        r"^/api/topic-list(?:/page|/row/[^/]+)?$",
+        r"^/api/bots(?:/[^/]+/(?:avatar|card))?$",
         r"^/api/sessions$",
         r"^/api/sessions/[^/]+$",
         r"^/api/sessions/[^/]+/(?:bootstrap|messages(?:/find)?|activity|turn-state)$",
@@ -631,6 +638,8 @@ _MEMBER_HTTP_RULES = tuple(
         ("GET", r"^/api/models/(?:events|usage)$"),
         ("GET", r"^/api/models/quota$"),
         ("POST", r"^/api/models/quota/refresh$"),
+        ("GET", r"^/api/models/balance$"),
+        ("POST", r"^/api/models/balance/refresh$"),
         ("GET", r"^/api/models/hosted-tools$"),
         ("PUT", r"^/api/models/hosted-tools/[^/]+$"),
         ("POST", r"^/api/models/hosted-tools/[^/]+/clear$"),
@@ -732,11 +741,6 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
     for method, pattern in (
         # Whole-device erasure includes schedule operations. Health-only clear stays Viewer.
         ("POST", r"^/api/devices/storage/clear$"),
-        ("GET", r"^/api/board$"),
-        ("GET", r"^/api/board/sessions/[^/]+/dispatches$"),
-        ("GET", r"^/api/inbox/questions$"),
-        ("GET", r"^/api/inbox/envelopes$"),
-        ("POST", r"^/api/inbox/envelopes/[^/]+/(?:dismiss|reopen)$"),
         ("GET", r"^/api/agents$"),
         ("GET", r"^/api/agents/[^/]+$"),
         # MCP Hub reads match Skills; its management routes stay Owner-only.
@@ -822,12 +826,12 @@ def http_authorization_policy(
         # Owner policy alone is insufficient: the handlers additionally enforce
         # direct loopback, and prepare requires exact Origin plus shared CSRF.
         return HttpAuthorizationPolicy("owner", direct_loopback_only=True)
-    if path == "/api/settings/computer-use/full-desktop":
+    if path in {"/api/settings/computer-use/full-desktop", "/api/settings/browser-extension"}:
         return HttpAuthorizationPolicy("owner")
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
-    if _path_in_namespaces(path, ("/api/rooms", "/api/topics")):
+    if _path_in_namespaces(path, ("/api/topics",)):
         return HttpAuthorizationPolicy("owner")
     if path == "/api/platforms/connected-accounts":
         # Live IM identities are not part of the Viewer-readable platform catalog.

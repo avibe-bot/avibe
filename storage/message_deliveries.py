@@ -788,6 +788,15 @@ def is_quota_row(row: Mapping[str, Any]) -> bool:
     return isinstance(key, str) and (key == f"quota:{row.get('session_id')}" or key.startswith("quota-member:"))
 
 
+def count_queued(conn: Connection, session_id: str) -> int:
+    """Count the operational queue without sorting or loading Delivery snapshots."""
+    # delivery_payload always returns a dict, even for missing or invalid JSON.
+    # Only retired (unconfirmed) inputs can be omitted for lack of a payload.
+    c = message_deliveries.c
+    query = select(c.session_id, c.dedupe_key).where(c.session_id == session_id, c.state == "queued")
+    return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -1147,9 +1156,15 @@ def insert_delivery(
 ) -> dict[str, Any]:
     from core import device_channel_release
 
-    # Browser waits distinguish submissions on either side of a subsecond
-    # boundary. Preserve the released timestamp shape while that feature is off.
-    timestamp = now or (turn_now_iso() if device_channel_release.browser_channel_enabled() else utc_now_iso())
+    # Waiting custody needs subsecond order even if the browser routes did
+    # not start. Keep the released timestamp shape for unrelated submissions.
+    from storage.browser_handover_receipts import parked_wait_exists
+
+    timestamp = now or (
+        turn_now_iso() if device_channel_release.browser_channel_enabled() or (
+            snapshot.get("platform") == "avibe" and parked_wait_exists(conn, snapshot.get("session_id"))
+        ) else utc_now_iso()
+    )
     serialized_snapshot = _canonical_json(snapshot)
     history = {"version": 1, "events": []}
     if history_event:
@@ -2045,6 +2060,12 @@ def claimed_workbench_message_payload(
     return _delivery_payload_from_snapshot(deliveries[0], snapshot)
 
 
+def _materialize_browser_custody(conn, turn, rows):
+    from storage.browser_handover_receipts import materialize
+
+    materialize(conn, turn, rows)
+
+
 def materialize_start_acceptance(
     conn: Connection,
     *,
@@ -2068,6 +2089,7 @@ def materialize_start_acceptance(
     if not rows:
         raise RuntimeError("active Turn has no initial Delivery batch")
     if all(row["state"] == "accepted" for row in rows):
+        _materialize_browser_custody(conn, turn, rows)
         return rows
     if any(row["state"] != "claimed" for row in rows):
         raise RuntimeError("initial Delivery batch is only partially materialized")
@@ -2121,6 +2143,7 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=message_id)
         )
+    _materialize_browser_custody(conn, turn, accepted)
     if successors:
         accepted[0]['_successors'] = successors
     return accepted
@@ -2205,6 +2228,7 @@ def materialize_acceptance(
         .where(show_session_events.c.message_id.is_(None))
         .values(message_id=delivery_id)
     )
+    _materialize_browser_custody(conn, target_turn, [accepted])
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, [accepted], late=True)
     return accepted
@@ -2296,6 +2320,7 @@ def materialize_steer_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=message_id)
         )
+    _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
     if successors:
@@ -2498,8 +2523,6 @@ def terminalize_turn(
     evidence_kind: str,
     evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from core import device_channel_release
-
     turn = get_turn(conn, turn_id)
     if turn is None or turn["state"] == "terminal":
         return {"changed": False, "turn": turn}
@@ -2565,10 +2588,15 @@ def terminalize_turn(
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        from storage.browser_handover_receipts import has_grant_storage
+
+        if has_grant_storage(conn):
             from core.restart_resume import stop_requested
             from storage.browser_handover_grants import settle_turn
 
+            # The same writer repairs custody before applying the exact Turn's
+            # termination, even when the browser transport has paused.
+            _materialize_browser_custody(conn, turn, accepted_inputs)
             cancelled = outcome == "canceled" or stop_requested(conn, turn)
             restart_cut = (evidence_kind == "restart_runtime_missing" and outcome == "failed"
                            and turn["state"] == "active" and turn["start_receipt_outcome"] == "accepted"
@@ -2930,15 +2958,37 @@ def outage_hold_generation(conn: Connection, route: tuple[str, str]) -> str | No
     return str(generation) if generation else None
 
 
+_OUTAGE_SUCCESS_ROW = select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == bindparam("route_key"))
+
+
+def _pending_outage_success(
+    conn: Connection, key: str, observed_at: str | None,
+) -> tuple[str, dict[str, Any]] | None:
+    pending = conn.execute(_OUTAGE_SUCCESS_ROW, {"route_key": key}).one_or_none()
+    if pending is None:
+        return None
+    info = _json_object(pending.value_json)
+    # Closing the action summary does not release siblings behind an explicit retry.
+    if info.get("verified"):
+        return None
+    if observed_at is not None and _utc_instant(pending.updated_at) > _utc_instant(observed_at):
+        return None
+    return pending.value_json, info
+
+
+def has_waiting_outage_route(conn: Connection, route: tuple[str, str], observed_at: str | None = None) -> bool:
+    return _pending_outage_success(conn, _outage_success_key(route), observed_at) is not None
+
+
 def record_outage_route_success(conn: Connection, route: tuple[str, str], observed_at: str) -> bool:
     """Only while there is held work: persist the Hub's exact observation across restart."""
     key = _outage_success_key(route)
-    pending = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == key)).one_or_none()
-    info = _json_object(pending.value_json) if pending else {}
-    if not pending or info.get("verified") or _utc_instant(pending.updated_at) > _utc_instant(observed_at):
+    pending = _pending_outage_success(conn, key, observed_at)
+    if pending is None:
         return False
+    value_json, info = pending
     written = conn.execute(update(state_meta).where(
-        state_meta.c.key == key, state_meta.c.value_json == pending.value_json,
+        state_meta.c.key == key, state_meta.c.value_json == value_json,
     ).values(value_json=_canonical_json({**info, "verified": True}), updated_at=observed_at))
     return bool(written.rowcount)
 
@@ -2978,9 +3028,7 @@ def close_outage_episode(conn: Connection, route: tuple[str, str], episode: str)
 
 
 def has_verified_outage_recovery(conn: Connection, delivery: dict[str, Any], route: tuple[str, str]) -> bool:
-    row = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(
-        state_meta.c.key == _outage_success_key(route),
-    )).one_or_none()
+    row = conn.execute(_OUTAGE_SUCCESS_ROW, {"route_key": _outage_success_key(route)}).one_or_none()
     if not row or _json_object(row.value_json).get("verified") is not True:
         return False
     carry = turn_carry(delivery) or {}

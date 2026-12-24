@@ -17,16 +17,21 @@ can degrade gracefully.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
 import stat
+import weakref
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 import httpx
 
 from core import control_ipc
+from core.mobile_health_contract import MobileError
+
 logger = logging.getLogger(__name__)
 
 _SOCKET_ERRORS = (httpx.TransportError, OSError)
@@ -48,6 +53,13 @@ class InternalServerUnavailable(Exception):
 
 class InternalServerTimeout(Exception):
     """Raised when the internal server accepts a probe but does not answer in time."""
+
+
+class BrowserChannelRouteUnavailable(MobileError):
+    """The authenticated private request never reached a browser IPC handler."""
+
+    def __init__(self):
+        super().__init__("device_channel_not_ready", 404)
 
 
 def default_socket_path() -> Path:
@@ -121,6 +133,10 @@ def _validate_response(
 def _verified_socket_path(socket_path: Optional[Path]) -> Path:
     """Return an owner-only controller socket without following filesystem links."""
 
+    return _verified_socket(socket_path)[0]
+
+
+def _verified_socket(socket_path: Optional[Path]) -> tuple[Path, os.stat_result]:
     target = (socket_path or default_socket_path()).expanduser()
     try:
         info = target.lstat()
@@ -134,7 +150,111 @@ def _verified_socket_path(socket_path: Optional[Path]) -> Path:
         raise InternalServerUnavailable(f"dispatch socket owner mismatch at {target}")
     if _CHECK_POSIX_SOCKET_MODE and stat.S_IMODE(info.st_mode) not in _OWNER_ONLY_SOCKET_MODES:
         raise InternalServerUnavailable(f"dispatch socket mode mismatch at {target}")
-    return target
+    return target, info
+
+
+# An open socket can itself hold the event loop alive. Only active callers and
+# the loop's idle timer task own a strong reference, never this registry.
+_unary_clients: weakref.WeakValueDictionary[int, _UnaryClient] = weakref.WeakValueDictionary()
+
+
+_UnaryKey = tuple[control_ipc.ControlIpcClientEndpoint, tuple[int, int, int] | None]
+
+
+def _resolve_generation(socket_path: Optional[Path]) -> _UnaryKey:
+    if socket_path is None and _platform_name() == "nt":
+        # Frozen endpoint equality includes host, port, instance ID and bearer token.
+        return _resolve_endpoint(None), None
+    # Use the same lstat as the owner and mode checks, not a second lookup.
+    target, info = _verified_socket(socket_path)
+    return control_ipc.ControlIpcClientEndpoint(transport="unix", socket_path=target), (
+        info.st_dev, info.st_ino, info.st_ctime_ns,
+    )
+
+
+class DiscardCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request) -> bool:
+        return False
+
+    def return_ok(self, cookie, request) -> bool:
+        return False
+
+
+class _UnaryClient:
+    def __init__(self, key: _UnaryKey) -> None:
+        endpoint, _ = key
+        self.key = key
+        self.client = httpx.AsyncClient(
+            transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            cookies=CookieJar(policy=DiscardCookies()),
+        )
+        self.active = 0
+        self.retired = False
+        self.used = False
+        loop = asyncio.get_running_loop()
+        self.loop = weakref.ref(loop)
+        self.last_use = loop.time()
+        # Do not keep a request context alive between probes.
+        self.reaper = contextvars.Context().run(loop.create_task, self._expire())
+
+    async def _expire(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(5)
+                if not self.active and asyncio.get_running_loop().time() - self.last_use >= 5:
+                    break
+        finally:
+            # asyncio.run also cancels this task on loop shutdown.
+            await self.retire()
+
+    async def retire(self) -> None:
+        if not self.retired:
+            self.retired = True
+            loop_id = id(self.loop())
+            if _unary_clients.get(loop_id) is self:
+                _unary_clients.pop(loop_id, None)
+            if self.reaper is not asyncio.current_task():
+                self.reaper.cancel()
+        if not self.active and not self.client.is_closed:
+            try:
+                await self.client.aclose()
+            except Exception:
+                # Cleanup must not replace a probe result or abort a new generation.
+                logger.debug("Failed to close retired control IPC client", exc_info=True)
+
+
+async def _unary_get(path: str, socket_path: Optional[Path], timeout: httpx.Timeout) -> httpx.Response:
+    """Only health and turn-state GETs share transport. Revalidate on every attempt."""
+    loop = asyncio.get_running_loop()
+    for attempt in range(2):
+        key = await asyncio.to_thread(_resolve_generation, socket_path)
+        endpoint, _ = key
+        holder = _unary_clients.get(id(loop))
+        previous = None
+        if holder is None or holder.loop() is not loop or holder.key != key:
+            previous = holder
+            holder = _UnaryClient(key)
+            _unary_clients[id(loop)] = holder
+        holder.active += 1
+        reused = holder.used
+        try:
+            if previous is not None and previous.loop() is loop:
+                await previous.retire()
+            response = await holder.client.get(path, timeout=timeout)
+            _validate_response(response, endpoint)
+            holder.used = True
+            return response
+        except (httpx.TransportError, OSError, InternalServerUnavailable) as exc:
+            await holder.retire()
+            # Only retry a dropped keep-alive, never an auth failure or timeout.
+            dropped = isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError))
+            if attempt or not reused or not dropped:
+                raise
+        finally:
+            holder.active -= 1
+            holder.last_use = loop.time()
+            if holder.retired:
+                await holder.retire()
 
 
 async def stream_dispatch(
@@ -1071,6 +1191,18 @@ async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = 
     return await _context_request("/internal/restore-points", data, socket_path)
 
 
+def wake_mail_exchange() -> None:
+    """Best-effort prompt to poll. No mail or credentials from the caller."""
+    try:
+        endpoint = _resolve_endpoint(None)
+        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                          headers=endpoint.headers, timeout=.5) as client:
+            response = client.post("/internal/mail/wake")
+            _validate_response(response, endpoint)
+    except Exception:
+        pass  # Normal polling is independent of the hint.
+
+
 async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     return await _context_request('/internal/revise-latest/settings', data, socket_path)
 
@@ -1277,23 +1409,14 @@ async def send_now(
 async def turn_state(session_id: str, *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     """Query whether a turn is in flight for ``session_id`` so a freshly loaded /
     reconnected Chat page can restore its Stop/working state. Returns
-    ``{status_code, body}``; raises ``InternalServerUnavailable`` on socket
-    failure so the route can degrade (assume idle)."""
+    ``{status_code, body}``; socket failures become ``InternalServerUnavailable``
+    and non-connect timeouts become ``InternalServerTimeout`` so routes can degrade."""
 
-    endpoint = await _resolve_endpoint_async(socket_path)
-    transport = _async_transport(endpoint)
     try:
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(1.0, connect=0.2),
-        ) as client:
-            resp = await client.get(f"/internal/turn-state/{session_id}")
-            _validate_response(resp, endpoint)
-    except httpx.ReadTimeout as exc:
+        resp = await _unary_get(f"/internal/turn-state/{session_id}", socket_path, httpx.Timeout(1.0, connect=0.2))
+    except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
         raise InternalServerTimeout(str(exc)) from exc
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except _SOCKET_ERRORS as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -1409,11 +1532,7 @@ async def list_running_agents(
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
-def _parse_health_response(
-    response: httpx.Response,
-    endpoint: control_ipc.ControlIpcClientEndpoint,
-) -> dict[str, Any] | None:
-    _validate_response(response, endpoint)
+def _parse_health_response(response: httpx.Response) -> dict[str, Any] | None:
     if response.status_code != 200:
         return None
     try:
@@ -1444,16 +1563,8 @@ async def health_identity(socket_path: Optional[Path] = None) -> dict[str, Any] 
     """Return the validated Controller health identity, or ``None`` on failure."""
 
     try:
-        endpoint = await _resolve_endpoint_async(socket_path)
-        transport = _async_transport(endpoint)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(2.0, connect=1.0),
-        ) as client:
-            response = await client.get("/internal/health")
-            return _parse_health_response(response, endpoint)
+        response = await _unary_get("/internal/health", socket_path, httpx.Timeout(2.0, connect=1.0))
+        return _parse_health_response(response)
     except Exception:
         return None
 
@@ -1558,7 +1669,8 @@ def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] |
             timeout=httpx.Timeout(2.0, connect=1.0),
         ) as client:
             response = client.get("/internal/health")
-            return _parse_health_response(response, endpoint)
+            _validate_response(response, endpoint)
+            return _parse_health_response(response)
     except Exception:
         return None
 
@@ -1639,26 +1751,42 @@ def health_sync(
         return False
 
 
-async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[str, Any]:
+def _browser_generation_headers(headers, generation):
+    from core import device_channel_release
+
+    decision = device_channel_release.decision_id(generation)
+    if not isinstance(decision, str):
+        return headers
+    values = {**headers, "X-Avibe-Browser-Generation": decision}
+    if (number := device_channel_release.controller_number(generation)) is not None:
+        values["X-Avibe-Browser-Controller-Generation"] = str(number)
+        values["X-Avibe-Browser-Controller-Id"] = device_channel_release.controller_incarnation(generation)
+    return values
+
+
+async def browser_channel_request(
+    operation: str, data: dict[str, Any], *, generation=None,
+) -> dict[str, Any]:
     """Use the same authenticated, instance-fenced IPC as other controller calls."""
     endpoint = await _resolve_endpoint_async(None)
     # A snapshot can wait for the original handover before its transport timer starts.
     seconds = 25.0 if operation == "agent" and data.get("verb") == "snapshot" else 20.0
     async with httpx.AsyncClient(
-        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers, generation),
         timeout=httpx.Timeout(seconds, connect=5.0),
     ) as client:
         response = await client.post(f"/internal/browser-channel/{operation}", json=data)
         return _browser_channel_response(response, endpoint)
 
 
-async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
+async def browser_channel_events(
+    ticket: str, *, generation=None,
+) -> AsyncIterator[dict[str, Any]]:
     from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
-    from core.mobile_health_contract import MobileError
 
     endpoint = await _resolve_endpoint_async(None)
     async with httpx.AsyncClient(
-        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=_browser_generation_headers(endpoint.headers, generation),
         timeout=httpx.Timeout(None, connect=5.0),
     ) as client:
         async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket}) as response:
@@ -1692,13 +1820,19 @@ async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
 
 
 def _browser_channel_response(response, endpoint):
-    from core.mobile_health_contract import MobileError
-
     _validate_response(response, endpoint)
     if response.status_code != 200:
         try:
-            code = response.json().get("code", "device_channel_not_ready")
+            payload = response.json()
         except ValueError:
-            code = "device_channel_not_ready"
+            payload = None
+        # A Controller that booted without this channel has no route. Its
+        # router's exact response differs from a handler refusal ({"code": ...}).
+        if response.status_code == 404 and payload == {"detail": "Not Found"}:
+            raise BrowserChannelRouteUnavailable()
+        code = payload.get("code", "device_channel_not_ready") if isinstance(payload, dict) else "device_channel_not_ready"
         raise MobileError(code, response.status_code)
+    if not response.content:
+        # The owner closed between the authenticated headers and body.
+        raise MobileError("authorization_unavailable", 503)
     return response.json()

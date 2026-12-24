@@ -36,6 +36,8 @@ export function VoiceArcOverlay({
   seconds,
   heard,
   interruptReason,
+  starting = false,
+  awaitingLive = false,
   card,
   extraAboveArc,
   onSend,
@@ -53,6 +55,10 @@ export function VoiceArcOverlay({
   heard: boolean;
   /** Why an interrupted take ended, so the hint pill matches the card copy. */
   interruptReason?: HoldInterruptReason | null;
+  /** True while the card is showing the starting-microphone copy (`voiceHold` 4+, past 300 ms). */
+  starting?: boolean;
+  /** True while waiting for `live` on `voiceHold` 4+ (hides the locked send hint until `live`). */
+  awaitingLive?: boolean;
   /** The VoiceCard element rendered above the arc. */
   card: ReactNode;
   /** Optional pill above the arc (e.g. staged composer attachments). */
@@ -64,15 +70,20 @@ export function VoiceArcOverlay({
   className?: string;
 }) {
   const { t } = useTranslation();
-  const holding = phase === 'listening' || phase === 'recording' || phase === 'armed';
+  const holding = phase === 'starting' || phase === 'listening' || phase === 'recording' || phase === 'armed';
   const locked = phase === 'locked';
   const interrupted = phase === 'interrupted';
   const nearCap = locked && seconds >= LOCKED_WARN_SECONDS;
   const targetsVisible = holding || locked || interrupted;
   const shieldVisible = locked || interrupted || phase === 'settling';
 
+  const micStarting = phase === 'starting' || ((locked || phase === 'armed') && starting);
+
   const hintText = (() => {
-    if (locked) return nearCap ? t('voice.hintLockedNearCap') : t('voice.hintLocked');
+    if (locked) {
+      if (starting || awaitingLive) return null;
+      return nearCap ? t('voice.hintLockedNearCap') : t('voice.hintLocked');
+    }
     if (interrupted) {
       if (interruptReason === 'cap') return heard ? t('voice.hintCap') : t('voice.hintCapEmpty');
       if (interruptReason === 'send-failed') return t('voice.hintSendFailed');
@@ -82,6 +93,7 @@ export function VoiceArcOverlay({
     if (over === 'cancel' || over === 'away') return t('voice.hintCancel');
     if (over === 'edit') return t('voice.hintEdit');
     if (over === 'lock') return t('voice.hintLock');
+    if (micStarting) return t('voice.hintCancel');
     return pointer === 'mouse' ? t('voice.hintHomeMouse') : t('voice.hintHome');
   })();
 
@@ -90,6 +102,7 @@ export function VoiceArcOverlay({
       if (over === 'cancel' || over === 'away') return 'border-destructive/50 text-destructive-ink';
       if (over === 'lock') return 'border-cyan/50 text-cyan-ink';
       if (over === 'edit') return 'border-border-strong text-foreground';
+      if (micStarting) return 'border-border-strong text-muted';
       return 'border-border-strong text-mint-ink';
     }
     if (locked) return nearCap ? 'border-gold/50 text-gold-ink' : 'border-border-strong text-mint-ink';
@@ -149,20 +162,22 @@ export function VoiceArcOverlay({
               />
             </svg>
 
-            <div
-              data-voice-hint
-              className="pointer-events-none absolute z-10 -translate-x-1/2 translate-y-1/2"
-              style={{ left: geo.hint.x, bottom: geo.hint.b }}
-            >
+            {hintText && (
               <div
-                className={clsx(
-                  'relative inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border bg-popover px-3 text-xs font-bold shadow-sm transition-colors',
-                  hintTone,
-                )}
+                data-voice-hint
+                className="pointer-events-none absolute z-10 -translate-x-1/2 translate-y-1/2"
+                style={{ left: geo.hint.x, bottom: geo.hint.b }}
               >
-                {hintText}
+                <div
+                  className={clsx(
+                    'relative inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border bg-popover px-3 text-xs font-bold shadow-sm transition-colors',
+                    hintTone,
+                  )}
+                >
+                  {hintText}
+                </div>
               </div>
-            </div>
+            )}
 
             {targets.map(({ key, icon, label }) => {
               const point = geo.t[key];

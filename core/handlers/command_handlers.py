@@ -1106,20 +1106,34 @@ class CommandHandlers(BaseHandler):
         gate = getattr(self.controller, "session_turns", None)
         owned = False
         wait_may_exist = False
+        lookup_failed = False
         try:
             enabled = gate is not None and await asyncio.to_thread(quota_auto_continue_enabled, gate._sqlite_engine())
-            if not sid and enabled:
+        except Exception:
+            logger.warning("Turn lookup failed during IM Stop")
+            enabled = False
+        if not sid and enabled:
+            try:
                 # A slash trigger is not a thread root. Look up only an existing
                 # binding; resolving a new target could create or rebind a Session.
                 room = context
                 if context.platform == "slack" and context.message_id and context.message_id == payload.get("trigger_id"):
                     room = replace(context, message_id=None)
                 anchor = self.controller.session_handler.get_base_session_id(room)
-                existing = await asyncio.to_thread(self.sessions.find_session_for_anchor, self._get_session_key(room), anchor)
+                from core.services.agent_run_target import find_existing_session_for_context
+
+                existing = await asyncio.to_thread(
+                    find_existing_session_for_context,
+                    room,
+                    controller=self.controller,
+                    base_session_id=anchor,
+                    engine=gate._sqlite_engine(),
+                )
                 sid = existing and existing["id"]
-        except Exception:
-            logger.warning("Turn lookup failed during IM Stop")
-            enabled = False
+            except Exception:
+                logger.warning("Turn lookup failed during IM Stop")
+                wait_may_exist = True
+                lookup_failed = True
         if sid and enabled:
             try:
                 has_wait = bool(await gate.has_quota_wait(sid))
@@ -1136,15 +1150,16 @@ class CommandHandlers(BaseHandler):
                         owned = bool(await gate._has_active_durable_turn_async(sid))
                     except Exception:
                         logger.warning("Turn lookup failed during IM Stop")
-                        owned = False
-        if owned:
+                        owned = True
+        if owned or lookup_failed:
             result = None
-            cancel_error = False
-            try:
-                result = await gate.cancel(sid, person_stop=True)
-            except Exception:
-                logger.warning("Durable turn cancel failed during IM Stop", exc_info=True)
-                cancel_error = True
+            cancel_error = lookup_failed
+            if not lookup_failed:
+                try:
+                    result = await gate.cancel(sid, person_stop=True)
+                except Exception:
+                    logger.warning("Durable turn cancel failed during IM Stop", exc_info=True)
+                    cancel_error = True
             if not cancel_error:
                 if isinstance(result, dict) and result.get("ok"):
                     if (
@@ -1176,10 +1191,11 @@ class CommandHandlers(BaseHandler):
                         f"❌ {self._t('error.stopFailed', error=detail)}",
                     )
                     return False
-            # Fall back to the in-memory Stop path when durable cancel raised
-            # or returned stop_failed/stop_unknown without an accepted interrupt
-            # or an unretired quota wait. Suppress handle_stop's own notices so
-            # we never report noActiveSession or send two answers.
+            # Fall back to the in-memory Stop path when room lookup failed, or
+            # durable cancel raised or returned stop_failed/stop_unknown without
+            # an accepted interrupt or an unretired quota wait. Suppress
+            # handle_stop's own notices so we never report noActiveSession or
+            # send two answers.
             had_payload = context.platform_specific is not None
             had_suppress = had_payload and "suppress_stop_no_active_notice" in context.platform_specific
             prev_suppress = context.platform_specific.get("suppress_stop_no_active_notice") if had_suppress else None
@@ -1201,16 +1217,21 @@ class CommandHandlers(BaseHandler):
                             context.platform_specific = None
             if stopped and not wait_may_exist:
                 return True
-            failure_reason = None if stopped else (context.platform_specific or {}).get("stop_failure_reason")
-            detail = (
-                str(
-                    failure_reason
-                    or (result.get("reason") if isinstance(result, dict) else None)
-                    or (result.get("code") if isinstance(result, dict) else None)
+            if lookup_failed or (cancel_error and wait_may_exist):
+                detail = "stop_failed"
+            else:
+                failure_reason = None if stopped else (context.platform_specific or {}).get("stop_failure_reason")
+                if wait_may_exist and failure_reason == "not_active":
+                    failure_reason = None
+                detail = (
+                    str(
+                        failure_reason
+                        or (result.get("reason") if isinstance(result, dict) else None)
+                        or (result.get("code") if isinstance(result, dict) else None)
+                        or "stop_failed"
+                    ).strip()
                     or "stop_failed"
-                ).strip()
-                or "stop_failed"
-            )
+                )
             await self._get_im_client(context).send_message(
                 context,
                 f"❌ {self._t('error.stopFailed', error=detail)}",
@@ -1223,7 +1244,23 @@ class CommandHandlers(BaseHandler):
         try:
             im_client = self._get_im_client(context)
             session_handler = self.controller.session_handler
-            base_session_id, working_path, composite_key = session_handler.get_session_info(context)
+            base_getter = getattr(session_handler, "get_base_session_id", None)
+            resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
+            working_path_getter = getattr(session_handler, "get_working_path", None)
+            if callable(base_getter) and callable(resolve_target):
+                base_session_id = base_getter(context)
+                working_path = resolve_target(
+                    context,
+                    base_session_id=base_session_id,
+                    create_session=False,
+                ).workdir
+                composite_key = f"{base_session_id}:{working_path}"
+            elif callable(base_getter) and callable(working_path_getter):
+                base_session_id = base_getter(context)
+                working_path = working_path_getter(context)
+                composite_key = f"{base_session_id}:{working_path}"
+            else:
+                base_session_id, working_path, composite_key = session_handler.get_session_info(context)
             payload = context.platform_specific or {}
             backend_base_session_id = str(payload.get("backend_base_session_id") or "").strip()
             backend_composite_session_id = str(payload.get("backend_composite_session_id") or "").strip()

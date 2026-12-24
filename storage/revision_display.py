@@ -20,15 +20,21 @@ class Projection:
 
     @cached_property
     def enabled(self):
+        if self.conn is None:
+            return False
+        lost_write = message_revisions.rollback_guard(self.conn)
         try:
             return (self.context is None or self.context.has_role('member')) and message_revisions.enabled(self.conn)
         except Exception:
+            if lost_write():
+                raise
             logging.getLogger(__name__).warning('Revision display setting unavailable')
             return False
 
     def take(self, content: dict, sid: str, kind: str) -> dict:
         """Move only display facts out of the decoded body, including when disabled."""
-        if not any(key in content for key in (*FIELDS, *PRIVATE)):
+        successor = content.pop('revision_successor', None) is True
+        if not successor and not any(key in content for key in (*FIELDS, *PRIVATE)):
             return {}
         number = content.get('revision')
         withdrawn = content.get('withdrawn') is True
@@ -37,9 +43,13 @@ class Projection:
             content.pop(key, None)
         if not is_bot_session_id(sid):
             return {}
-        if kind == 'output' and withdrawn:
-            # A split of a withdrawal is a display-only slot, not a new editable result.
-            return dict(withdrawn=True, revised_at=values['revised_at']) if self.enabled else {}
+        if kind == 'output':
+            # Row identity survives switch and role changes; only the display
+            # coordinates belong in FIELDS, which streams may strip at delivery.
+            output = {'revision_successor': True} if successor else {}
+            if withdrawn and self.enabled:
+                output.update(withdrawn=True, revised_at=values['revised_at'])
+            return output
         if kind != 'result' or type(number) is not int or number < 1 or not self.enabled:
             return {}
         values['withdrawn'] = withdrawn

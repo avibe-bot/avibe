@@ -20,7 +20,6 @@ import re
 import time
 import unicodedata
 from bisect import bisect_right
-from copy import deepcopy
 from collections import Counter
 from itertools import accumulate
 from dataclasses import asdict, dataclass, field
@@ -31,6 +30,7 @@ from core.agent_core.ai.claude_thinking import is_claude_model
 from core.agent_core.ai.hosted import portable_sizes
 from core.agent_core.ai.transform import SYNTHETIC_TOOL_RESULT
 from core.agent_core.ai.provider import HostedToolRoute, ModelCapabilities, ModelEndpoint, ModelRequest
+from core.agent_core.cloning import clone_messages
 from core.agent_core.harness.projection import ContextView, Unit, _borrowed_context_view, context_view
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import (
@@ -255,7 +255,7 @@ What I am responsible for seeing through, and where that ends.
 What the user and I have actually agreed, written as principles: how they want me to report and work, when to ask, what I may decide on my own, and the scope of what they authorized, including proposals of mine they accepted. Only what the user said or accepted belongs here; it holds until they change it. Keep my identity from the system prompt and Session id from the environment; when mentioning another Session, give its id and how it relates to this one.
 # 2. Goals
 ## Mission
-In your own words, the ultimate purpose of this conversation and its status; its scope is the user's, neither wider nor narrower. Where it holds several goals, one boxed entry for each.
+In your own words, the ultimate purpose of this conversation and its status; match the scope the user entrusted (including any standing role), neither wider nor narrower. One boxed entry per goal.
 ## Workstreams
 One boxed entry for each workstream that serves the mission: its status (in progress, waiting, or done) and when it is done; where it has a queue, the queue and its cursor (how far it got, what is next).
 # 3. Key decisions
@@ -275,7 +275,7 @@ The template of your now:
 ## Waiting on
 - Background commands, Watches, scheduled Tasks, delegated agent runs, and questions to the user that are still expected to report back, with their ids. For background events record only the conclusion and the id, never the logs.
 ## Next steps
-1. Tied to the user's latest explicit request, quoting their words. When the current step is done, return to its workstream for the next item; when the workstream is done, return to the mission for the next workstream, or ask the user. Do not take the current step being done for the whole task being done, and do not invent work the user did not ask for.
+1. Grounded in the user's latest request (quoting their words) or standing workstream. When a step finishes, return to its workstream, then the mission, or check in with the user. Do not mistake a finished step for a finished goal, and do not queue unrequested execution—flag adjacent issues as suggestions, not action items.
 ## Pitfalls
 - Mistakes made, assumptions that proved false, and dead ends (quote the exact error text where there is one), with what resolved each, or "unresolved".
 ## Exact references
@@ -648,9 +648,9 @@ def sent_tokens(request: ModelRequest, *, extra: float = 0) -> int:
     return request_tokens(request.system, request.tools, request.messages, native_hosted_tools(request), extra=extra)
 
 
-def request_facts(request: ModelRequest) -> dict[str, int]:
-    """``ModelResponse.request``: what a response's row records about the request it answered."""
-    return {"tokens": sent_tokens(request)}
+def request_facts(request: ModelRequest, *, measured_tokens: int | None = None) -> dict[str, int]:
+    """The stable byte measure, reusing it only if this attempt's budget already needed it."""
+    return {"tokens": sent_tokens(request) if measured_tokens is None else measured_tokens}
 
 
 def last_anchor(rows: Sequence[ContextEntry], view: ContextView) -> Optional[Anchor]:
@@ -681,7 +681,7 @@ def conversation_history(
 ) -> tuple[ContextView, tuple[Message, ...], Optional[Anchor]]:
     """Borrow the single writer's rows for budgeting. Detach only messages crossing into a request."""
     view = _borrowed_context_view(rows)
-    return view, deepcopy(view.messages), borrowed_last_anchor(rows, view) if anchored else None
+    return view, clone_messages(view.messages), borrowed_last_anchor(rows, view) if anchored else None
 
 
 def _anchor(
@@ -719,8 +719,12 @@ def checkpoint_max_tokens(capabilities: ModelCapabilities, configured: int) -> i
     return min(CHECKPOINT_MAX_TOKENS, output_tokens(capabilities, configured))
 
 
-def _estimate(request: ModelRequest, transcript: Sequence[Message], anchor: Optional[Anchor], extra: float) -> int:
-    """The anchored usage while it holds, grown by the ``tokens()`` of what changed since; else ``tokens()`` of the
+def _estimate(
+    request: ModelRequest, transcript: Sequence[Message], anchor: Optional[Anchor], extra: float,
+) -> tuple[int, int | None]:
+    """Return the route estimate and, only when measured, the stable request count.
+
+    The anchored usage while it holds, grown by the ``tokens()`` of what changed since; else ``tokens()`` of the
     request (section 2).
 
     The transcript through the anchor must still match except for tool result content (clearing or cutting).
@@ -729,27 +733,28 @@ def _estimate(request: ModelRequest, transcript: Sequence[Message], anchor: Opti
     removed is a local estimate taken from a provider count.
     """
     if anchor is None or not _shares_usage(anchor.response, request.endpoint):
-        return sent_tokens(request, extra=extra)
+        return sent_tokens(request, extra=extra), None
     sent = len(anchor.transcript)
     if len(transcript) <= sent or transcript[sent] != anchor.response:
-        return sent_tokens(request, extra=extra)
+        return sent_tokens(request, extra=extra), None
     changed = []
     removed = []
     for now, then in zip(transcript, anchor.transcript):
         if now == then:
             continue
         if not _same_result(now, then):
-            return sent_tokens(request, extra=extra)
+            return sent_tokens(request, extra=extra), None
         changed.append(now)
         removed.append(then)
     # Keep both sides of the persisted delta in the original units. Only the changed transcript needs
     # re-pricing: the provider already counted the shared prefix and the anchored response itself.
     added = [*changed, *transcript[sent + 1:]]
     delta = messages_tokens(added, extra=0) - messages_tokens(removed, extra=0)
-    overhead = sent_tokens(request) - anchor.request_tokens - message_tokens(anchor.response, extra=0) - delta
+    measured = sent_tokens(request)
+    overhead = measured - anchor.request_tokens - message_tokens(anchor.response, extra=0) - delta
     growth = messages_tokens(added, extra=extra) - messages_tokens(removed, extra=extra)
     est = usage_total(anchor.response.usage) + growth + max(0, overhead)
-    return max(est, sent_tokens(request, extra=extra)) if changed else est
+    return (max(est, sent_tokens(request, extra=extra)) if changed else est), measured
 
 
 def _same_result(now: Message, then: Message) -> bool:
@@ -836,6 +841,18 @@ def budget(
     anchor: Optional[Anchor] = None,
     image_sizes: Optional[Mapping[str, int]] = None,
 ) -> Budget:
+    """Budget a request without retaining the stable token count for a response row."""
+    return budget_with_tokens(request, capabilities, transcript=transcript, anchor=anchor, image_sizes=image_sizes)[0]
+
+
+def budget_with_tokens(
+    request: ModelRequest,
+    capabilities: ModelCapabilities,
+    *,
+    transcript: Sequence[Message],
+    anchor: Optional[Anchor] = None,
+    image_sizes: Optional[Mapping[str, int]] = None,
+) -> tuple[Budget, int | None]:
     """``W, L_in, O, M, T, keep`` and ``est`` of a composed ``request`` on the route resolved for it.
 
     Sections 1 and 2: it derives ``W, L_in, M, P, T, keep`` and ``est`` and reads ``O`` from ``request.max_tokens``,
@@ -865,6 +882,7 @@ def budget(
     )
     # Keep Claude's higher text estimate on relays even where sharing billed usage is unsafe.
     extra = 1.5 if is_claude_model(request.endpoint.model_id) else _DEFAULT_EXTRA
+    estimate, measured = _estimate(request, transcript, anchor, extra)
     return Budget(
         window,
         limit,
@@ -872,11 +890,11 @@ def budget(
         margin,
         threshold,
         keep,
-        _estimate(request, transcript, anchor, extra),
+        estimate,
         image_count=image_count,
         image_bytes=image_bytes,
         extra=extra,
-    )
+    ), measured
 
 
 # --- clearing (context.md sections 3 and 4) -------------------------------------------

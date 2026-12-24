@@ -8,18 +8,65 @@ import sys
 import unicodedata
 from typing import Any
 
-MAIL_SOURCE_LINE = (
-    "Letter from {from_addr} (a Bot on this instance; verified by the instance). "
-    "Written outside this conversation; not from your user."
-)
+# What the system knows about the writer, by route. A route this version does
+# not know, as after a rollback, gets the address and no claim about it.
+_SOURCE_FACTS = {
+    "local": " (a Bot on this instance; verified by the instance)",
+    "incoming": " (a Bot on another Avibe; the address is verified, its owner is not)",
+}
+
+
+def _escape_char(ch: str) -> str:
+    escaped = json.dumps(ch)[1:-1]
+    return f"\\u{ord(ch):04x}" if escaped == ch else escaped
+
+
+def _safe_addr(addr: Any) -> str:
+    return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in str(addr))
+
+
+def source_line(letter: dict) -> str:
+    facts = _SOURCE_FACTS.get(letter.get("route"), "")
+    return f"Letter from {_safe_addr(letter['from_addr'])}{facts}. Written outside this conversation; not from your user."
+
 
 _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
+_BODY_KEEP_CC = frozenset({"\n", "\t"})
+NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
+OUTCOME_SENTENCES: dict[str, str] = {
+    "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
+    "no_such_bot": "Not delivered: there is no Bot with the address {to_addr}.",
+    "unreadable": "Not delivered: the Avibe of {to_addr} could not open the letter.",
+    "unverified_sender": (
+        "Not delivered: the Avibe of {to_addr} could not confirm that the letter comes from this one. "
+        "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+        "after the letter was sent."
+    ),
+    "key_replaced": "Not delivered: the letter was sealed for a mail key that the Avibe of {to_addr} no longer uses.",
+    "expired": "No confirmation within 14 days that the letter was collected; it was deleted at avibe.bot.",
+    "mailbox_full": "Not sent: the mailbox of {to_addr} is full, or too many letters from this account already wait there.",
+    "no_mailbox": "Not sent: no mailbox at {to_addr}. The address does not exist, or mail is switched off there.",
+    "held": (
+        "Not sent yet: the mail key of {to_addr} has changed. "
+        "The user is asked whether it is still the same correspondent; the letter waits for the answer."
+    ),
+    "blocked": "Not sent: the user has blocked {to_addr} since its mail key changed.",
+    "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
+    "given_up": "Not sent: it could not go out within 24 hours.",
+    "no_exchange": "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
+    "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
+    "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never arrived.",
+    "failed": "Not sent: this Avibe could not complete the letter.",
+    "missing_receipt": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
+    "missing_letter": "It is not known whether the letter to {to_addr} was sent; its record is gone.",
+}
+WAITING_UNCONFIRMED = "Not confirmed yet. Avibe keeps trying by itself for 24 hours."
 _ERRORS = {
     "mailbox_disabled": "Mailbox is disabled on this instance.",
     "not_a_bot": "Only a Bot's Session has a mailbox.",
-    "not_this_instance": "That address does not belong to this instance.",
+    "invalid_address": "That is not a Bot's address; those look like <bot>@<instance>.avibe.email.",
     "unknown_bot": "No enabled Bot with that handle exists on this instance.",
     "self_address": "A Bot's mailbox does not accept letters addressed to itself.",
     "too_large": "The letter exceeds the size limit (32 KiB body or 200-character single-line subject).",
@@ -111,17 +158,54 @@ def error_message(code: str, verb: str, details: dict) -> str:
 
 def _quote(body: str) -> str:
     from core.agent_input import im_dispatch_text
-    return im_dispatch_text({}, body)
+
+    normalized = body.replace("\r\n", "\n")
+    safe = "".join(
+        _escape_char(ch) if unicodedata.category(ch) == "Cc" and ch not in _BODY_KEEP_CC else ch
+        for ch in normalized
+    )
+    return im_dispatch_text({}, safe)
 
 
 def _quote_subject(subject: str) -> str:
     raw = json.dumps(subject, ensure_ascii=False)
-    return "".join(json.dumps(ch)[1:-1] if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
+    return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
+
+
+def outcome_sentence(outcome: str, to_addr: str, *, attempted_at: str | None = None) -> str:
+    """Return the factual sentence for one cross-instance outcome.
+
+    ``attempted_at`` is set while an earlier try may have arrived. "Not sent
+    yet" would then claim too much.
+    """
+    template = WAITING_UNCONFIRMED if outcome == "waiting" and attempted_at else OUTCOME_SENTENCES.get(outcome)
+    if template is None:
+        return "The mailbox request failed."
+    return template.format(to_addr=_safe_addr(to_addr))
+
+
+def outgoing_outcome(outgoing: dict | None) -> str:
+    """Resolve an ``OutgoingEnvelope.outgoing`` record to its outcome code."""
+    if not isinstance(outgoing, dict):
+        return "missing_receipt"
+    state, reason = outgoing.get("state"), outgoing.get("reason")
+    if state == "failed":
+        if isinstance(reason, str) and reason in OUTCOME_SENTENCES and reason not in NON_ERROR_OUTCOMES:
+            return reason
+        return "failed"
+    if isinstance(state, str) and state in NON_ERROR_OUTCOMES:
+        return state
+    return "failed"
 
 
 def print_result(verb: str, result: dict) -> None:
     """Print human-readable output for a successful ``vibe mail`` command."""
     if verb in _SEND_VERBS:
+        if "outcome" in result:
+            print(result.get("message") or outcome_sentence(result["outcome"], result.get("to_addr", "")))
+            if result.get("id"):
+                print(f"id: {result['id']}")
+            return
         print(f"id: {result['id']}\nmessage_id: {result['message_id']}\nhops: {result['hops']}")
     elif verb in ("list", "log"):
         letters, is_log = result["letters"], verb == "log"
@@ -132,10 +216,20 @@ def print_result(verb: str, result: dict) -> None:
         for i, item in enumerate(letters):
             if spaced and i:
                 print()
-            state = "read" if item["read_at"] else "unread"
+            outgoing = item.get("route") == "outgoing"
+            if outgoing:
+                state = item.get("outcome") or outgoing_outcome(item.get("outgoing"))
+                status = item.get("status") or outcome_sentence(state, item["to_addr"])
+            else:
+                state = "read" if item["read_at"] else "unread"
+                status = None
             hops = f"  hops={item['hops']}" if is_log else ""
             subject = _quote_subject(item["subject"])
-            print(f"{item['id']}  {state}{hops}  {item['date']}  {item['from_addr']} -> {item['to_addr']}  subject={subject}")
+            from_addr = _safe_addr(item["from_addr"])
+            to_addr = _safe_addr(item["to_addr"])
+            print(f"{item['id']}  {state}{hops}  {item['date']}  {from_addr} -> {to_addr}  subject={subject}")
+            if status is not None:
+                print(f"  {status}")
             if is_log and "body" in item:
                 print(_quote(item["body"]))
     elif verb == "read":
@@ -145,7 +239,7 @@ def print_result(verb: str, result: dict) -> None:
         for i, item in enumerate(letters):
             if i:
                 print()
-            print(item.get("source") or MAIL_SOURCE_LINE.format(from_addr=item["from_addr"]))
+            print(item.get("source") or source_line(item))
             print(_quote(item["body"]))
             print(f"id: {item['id']}  reply: vibe mail reply {item['id']} --body-file FILE")
         if more > 0:
@@ -183,15 +277,42 @@ def render_response(args: Any, payload: dict) -> bool:
     """Populate mail error text, render human output, or return False for ``--json``."""
     verb = args.mail_command
     if verb == "read" and payload.get("ok"):
-        # Future nonlocal mail must dispatch source by route and verification.
         payload["letters"] = [
             {
-                "source": MAIL_SOURCE_LINE.format(from_addr=letter["from_addr"]),
+                "source": source_line(letter),
                 **{k: v for k, v in letter.items() if k != "source"},
             }
             for letter in payload.get("letters", ())
         ]
+    elif verb in ("list", "log") and payload.get("ok"):
+        letters = []
+        for letter in payload.get("letters", ()):
+            if letter.get("route") == "outgoing":
+                outgoing = letter.get("outgoing")
+                code = outgoing_outcome(outgoing)
+                attempted_at = outgoing.get("attempted_at") if isinstance(outgoing, dict) else None
+                letters.append({
+                    **letter,
+                    "outcome": code,
+                    "status": outcome_sentence(code, letter.get("to_addr", ""), attempted_at=attempted_at),
+                })
+            else:
+                letters.append(letter)
+        payload["letters"] = letters
+    elif verb in _SEND_VERBS and payload.get("ok") and isinstance(payload.get("outcome"), str) and payload["outcome"]:
+        payload["message"] = outcome_sentence(
+            payload["outcome"], payload.get("to_addr", ""), attempted_at=payload.get("attempted_at"),
+        )
     if not payload.get("ok"):
+        if isinstance(payload.get("outcome"), str) and payload["outcome"]:
+            code = payload["outcome"]
+            payload["code"] = code
+            err = outcome_sentence(code, payload.get("to_addr", ""))
+            payload["error"] = err
+            if args.json:
+                return False
+            print(f"{code}: {err}", file=sys.stderr)
+            return True
         code = payload.get("code", "")
         if code == "invalid_body" and getattr(args, "body_file_open_failed", False):
             code = payload["code"] = "file_open_failed"

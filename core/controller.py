@@ -22,6 +22,7 @@ from config.v2_config import (
     DEFAULT_AGENT_IDLE_TIMEOUT_SECONDS,
     DEFAULT_AGENT_PROGRESS_STYLE,
     MODEL_HUB_NATIVE_BACKENDS,
+    enabled_agent_backends,
 )
 from modules.im import BaseIMClient, MessageContext, IMFactory
 from modules.im.multi import MultiIMClient
@@ -218,6 +219,60 @@ _SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS = 5 * 60
 # Bounded off-loop disk retention for agent_core/jobs and agent_core/prompts.
 _AGENT_CORE_DISK_RETENTION_INTERVAL_SECONDS = 30 * 60
 _AGENT_CORE_DISK_RETENTION_BACKLOG_INTERVAL_SECONDS = 5 * 60
+
+
+def _remove_retired_memory_runtime(cancel: threading.Event) -> None:
+    """Only the old macOS/Linux program tree, never the home's memory data."""
+    import errno
+    import os
+    import stat
+
+    if os.name != "posix" or os.environ.get("AVIBE_RC_PERF_PROBE") == "1":
+        return
+    if cancel.is_set() or not current_process_owns_service_instance():
+        return
+
+    # Pin every directory, including runtime itself. Never resolve a pointer
+    # from current.json or follow a link even if it replaces a checked name.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def remove_directory(parent: int, name: str) -> int:
+        directory = os.open(name, flags, dir_fd=parent)
+        freed = 0
+        try:
+            if os.fstat(directory).st_dev != os.fstat(parent).st_dev:
+                raise OSError(errno.EXDEV, "Unexpected mount in retired runtime")
+            for entry in os.listdir(directory):
+                if cancel.is_set():
+                    raise InterruptedError
+                info = os.stat(entry, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    freed += remove_directory(directory, entry)
+                else:
+                    os.unlink(entry, dir_fd=directory)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        freed += info.st_size
+        finally:
+            os.close(directory)
+        os.rmdir(name, dir_fd=parent)
+        return freed
+
+    try:
+        runtime = os.open(paths.get_runtime_dir(), flags)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return
+        raise
+    try:
+        try:
+            target = os.stat("memory", dir_fd=runtime, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(target.st_mode):
+            freed = remove_directory(runtime, "memory")
+            logger.info("Removed retired Memory runtime: freed_bytes=%d", freed)
+    finally:
+        os.close(runtime)
 
 
 def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] = frozenset()) -> bool:
@@ -425,6 +480,7 @@ class Controller:
         # binds the routing-context builder + exposes the gate endpoints; the gate,
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
+        from core.mail_exchange_work import ExchangeWork
         from core.mail_notice import MailNoticeHandler
         from core.session_turns import SessionTurnManager
 
@@ -443,12 +499,14 @@ class Controller:
         self.runtime_work_supervisor = RuntimeWorkSupervisor(
             on_lease_lost=lambda: self.request_shutdown("service lease lost")
         )
+        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor)
         self._runtime_work_tokens = [
             self.runtime_work_supervisor.register(
                 RuntimeWorkLane.SESSION_DELIVERIES,
                 SessionDeliveryRecoveryHandler(self.session_turns),
             ),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_NOTICES, MailNoticeHandler(self.session_turns)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
         ]
         # The internal server publishes the Session gate before waiting on this
         # event. Controller startup owns backend restoration, durable owner
@@ -563,15 +621,8 @@ class Controller:
         return platforms
 
     def _enabled_agent_backends(self) -> list[str]:
-        result: list[str] = []
-        agent_config = getattr(self.config, "agents", None)
-        if agent_config is None:
-            return [key for key in getattr(self.agent_service, "agents", {}) if not configured_id(key)] or [DEFAULT_AGENT_BACKEND]
-        for backend in AGENT_BACKENDS:
-            cfg = getattr(agent_config, backend, None)
-            if bool(getattr(cfg, "enabled", False)):
-                result.append(backend)
-        return result
+        # Claude stays registered even when its saved switch is off.
+        return enabled_agent_backends(self.config)
 
     def _builtin_agent_models(self) -> list[tuple[str, str]]:
         """The models the built-in native Agents run, by backend name: claude, codex, opencode."""
@@ -1635,6 +1686,12 @@ class Controller:
                 e,
                 exc_info=True,
             )
+        try:
+            start_balances = getattr(getattr(self, "model_hub_service", None), "start_balance_readings", None)
+            if callable(start_balances):
+                start_balances()
+        except Exception as e:
+            logger.error("Failed to start Model Hub balance readings: %s", e, exc_info=True)
 
         try:
             # Off the readiness path: on a first start the seed may wait for a
@@ -2615,6 +2672,8 @@ class Controller:
         if getattr(self, "_shutdown_requested", False):
             return
         self._shutdown_requested = True
+        if (stop := getattr(self, "stop_browser_listener", None)) is not None:
+            stop()
         if (cancel := getattr(self, "_install_sweep_cancel", None)) is not None:
             cancel.set()
         self._service_lock_safe_to_release = False
@@ -2640,6 +2699,17 @@ class Controller:
         """Join passive recovery owners before allowing the loop to stop."""
 
         logger.info("Controller shutdown started: %s", reason)
+        if (stop := getattr(self, "stop_browser_listener", None)) is not None:
+            stop()
+        if (browser_controller := getattr(self, "browser_controller", None)) is not None:
+            from core import device_channel_release
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(device_channel_release.stop_browser_controller, browser_controller), timeout=2,
+                )
+            except Exception:
+                logger.warning("Browser Controller stop deferred; successor must replace the lifetime", exc_info=True)
         try:
             stop_task = self._begin_runtime_work_stack_shutdown()
             grace = max(
@@ -2685,6 +2755,9 @@ class Controller:
     async def _stop_runtime_work_stack(self) -> None:
         """Stop lane consumers before disposing their shared executor."""
 
+        exchange = getattr(self, "mail_exchange", None)
+        if exchange is not None:
+            exchange.stop()
         supervisor = getattr(self, "runtime_work_supervisor", None)
         quiesce = getattr(supervisor, "quiesce", None)
         if callable(quiesce):
@@ -2792,6 +2865,12 @@ class Controller:
                 await stop_supervisor()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
+        cli_stores = getattr(self, "cli_control_stores", None)
+        if cli_stores is not None:
+            try:
+                await asyncio.to_thread(cli_stores.close)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
         if errors:
             self._shutdown_tainted = True
             raise RuntimeError("runtime work stack shutdown failed") from errors[0]
@@ -2889,7 +2968,8 @@ class Controller:
         for name in (
             "session_turns", "session_turn_gate", "message_handler", "session_handler",
             "command_handler", "settings_handler", "message_dispatcher", "processing_indicator",
-            "runtime_work_supervisor", "runtime_ownership", "runtime_activation", "_runtime_work_tokens",
+            "runtime_work_supervisor", "runtime_ownership", "runtime_activation", "_runtime_work_tokens", "mail_exchange",
+            "cli_control_stores",
             "im_client", "im_clients", "_removed_im_clients", "_im_run_exception",
             "agent_service", "agent_auth_service", "backend_restart_coordinator", "vibey_recovery",
             "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh",
@@ -2988,6 +3068,14 @@ class Controller:
                 self._revision_cursor = revision_replies.maintain(engine, getattr(self, '_revision_cursor', ''))
             except Exception as exc:
                 logger.warning('Reply maintenance deferred: %s', type(exc).__name__)
+            try:
+                from storage import browser_handover
+
+                self._browser_request_cursor = browser_handover.prune_expired(
+                    engine, int(time.time()), cursor=getattr(self, "_browser_request_cursor", ""),
+                )
+            except Exception:
+                logger.warning("Expired browser request cleanup deferred", exc_info=True)
         for cleanup in (device_activity.prune, device_health_registry.maintain):
             try:
                 cleanup(engine, int(time.time()), cancel_event)
@@ -3424,6 +3512,11 @@ class Controller:
 
                 now = time.monotonic()
                 if now >= next_install_sweep and not getattr(self, "_shutdown_requested", False):
+                    if next_install_sweep == 0.0:  # First idle pass only; retry failures on the next start.
+                        try:
+                            await asyncio.to_thread(_remove_retired_memory_runtime, cancel)
+                        except Exception as exc:
+                            logger.warning("Deferred retired Memory runtime cleanup (%s)", type(exc).__name__)
                     next_install_sweep = now + _INSTALL_GENERATION_SWEEP_SECONDS
                     try:
                         from vibe.install_generations import collect_install_generations
@@ -3711,6 +3804,13 @@ class Controller:
             phase1_coroutines.append(("Vibey recovery", vibey_recovery.stop, 5))
 
         _run_loop_coroutines(phase1_coroutines)
+
+        cli_stores = getattr(self, "cli_control_stores", None)
+        if cli_stores is not None:
+            try:
+                cli_stores.close()
+            except Exception as e:
+                logger.debug(f"CLI control stores cleanup skipped: {e}")
 
         try:
             from core import internal_server as _internal_server

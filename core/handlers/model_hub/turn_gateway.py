@@ -1226,6 +1226,11 @@ class ModelHubTurnGateway:
             # body is up to tens of MB. Read limits and errors are unchanged.
             raw = await request.read()
             payload = await run_owned_in_thread(lambda: json.loads(raw.decode(request.charset or "utf-8")))
+            # Last body read (including the hook preflight). aiohttp also holds the
+            # bytes on the request, which lives until the downstream stream closes.
+            if getattr(request, "_read_bytes", None) is raw:
+                request._read_bytes = None
+            raw = b""
         except web.HTTPRequestEntityTooLarge:
             terminalizer.fail("invalid_parameter")
             return self._terminal_error_response(
@@ -1403,6 +1408,7 @@ class ModelHubTurnGateway:
                 translation = translate_opencode_tool_names(payload)
                 payload = translation.request
                 execution.response_tool_aliases = translation.response_aliases
+                del translation
             if backend == 'vibey' and stream:
                 # A pinned or single-use handback cannot retry normally. Keep
                 # its full patience instead of cutting a healthy slow answer.
@@ -1438,6 +1444,9 @@ class ModelHubTurnGateway:
                     recovery_observer=terminalizer.update_recovery,
                     prepare_response=prepare_response if buffer_responses else None,
                 )
+                # Resolution owns all fallback hops, including the uncommitted Responses
+                # replay above. Only now can we empty prepare_response's closure cell.
+                payload = {}
                 if execution.resolved is not resolved:
                     adopt(resolved)
         except ModelHubError as exc:

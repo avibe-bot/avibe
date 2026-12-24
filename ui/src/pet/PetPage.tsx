@@ -29,7 +29,7 @@ import { hasDesktopNativeVoiceCapture } from '@/lib/desktopShell';
 import { ShowPageVoiceDictation } from '@/lib/showPageVoiceDictation';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
-import { heldRevisionForMessage } from '@/lib/messageRevision';
+import { heldRevisionForMessage, latestHeldBotRevision, revisionOf } from '@/lib/messageRevision';
 import { useReviseLatestEnabled } from '@/lib/useReviseLatestEnabled';
 
 import { PetAvatar, type PetPose } from './PetAvatar';
@@ -40,7 +40,7 @@ import { onPetHover, petBridge, sessionLink, vaultRequestLink, type PetLayout } 
 import { petPanel, usePetPanel } from './petPanel';
 import { petComposer, usePetComposer } from './petComposer';
 import { petShell, useOnSummon, usePetBinding, usePetDismissed } from './petShell';
-import { derivePetPose, derivePetState, latestExchange, latestFailureNotice, openQuickReplies } from './petState';
+import { derivePetPose, derivePetState, isAgentResult, latestExchange, latestFailureNotice, openQuickReplies } from './petState';
 import { useConversationAgentSnapshot } from './useConversationAgentWorking';
 import { usePetSession, type PetSurfaceEpoch } from './usePetSession';
 import { usePetSetup } from './usePetSetup';
@@ -628,7 +628,18 @@ const PetSurface: React.FC = () => {
   const submit = async () => {
     const submitted = draft;
     // Dictated and sent as it was heard: the Agent is told it may hold recognition errors.
-    const metadata = petComposer.isDictated(submitted) ? VOICE_MESSAGE_METADATA : undefined;
+    const dictated = petComposer.isDictated(submitted);
+    const held = latestHeldBotRevision(data.messages, {
+      reviseLatestEnabled,
+      historicalWindow: false,
+    });
+    const metadata =
+      dictated || held
+        ? {
+            ...(dictated ? VOICE_MESSAGE_METADATA : {}),
+            ...(held ? { held_revision: held } : {}),
+          }
+        : undefined;
     if (!(await send(submitted, metadata)) || !epoch.isCurrent()) return;
     if (petComposer.clearDraftIf(submitted)) setComposing(false);
   };
@@ -901,8 +912,8 @@ const PetSurface: React.FC = () => {
   else if (watched.running !== data.serverRunning) {
     watched = { ...watched, running: data.serverRunning, endedFor: data.serverRunning ? watched.endedFor : inputId };
   }
-  const isTurnReply = (row: WorkbenchMessage) => row.author === 'agent' && row.type === 'result'
-    && !isDetachedCompletionMessage(row) && Boolean(row.text?.trim());
+  const isTurnReply = (row: WorkbenchMessage) => isAgentResult(row)
+    && !isDetachedCompletionMessage(row) && row.withdrawn !== true && Boolean(row.text?.trim());
   const inputAt = exchange.user ? data.messages.findIndex((row) => row.id === exchange.user!.id) : -1;
   const turnReply = watched.endedFor === inputId
     ? data.messages.slice(inputAt + 1).reverse().find(isTurnReply)
@@ -924,6 +935,7 @@ const PetSurface: React.FC = () => {
     && !data.running
     && !failure
     && exchange.results.length === 0
+    && exchange.unreadComplete
     && !uncertain
     && !queued
     && vaultRequests.length === 0
@@ -1002,7 +1014,7 @@ const PetSurface: React.FC = () => {
     if (turnReply) setReplyUnreadDotClearedFor(turnReply.id);
     setDetailOpen(false);
     void setPanel(false);
-    const lastUnread = exchange.results.at(-1);
+    const lastUnread = exchange.results.filter(isAgentResult).at(-1);
     if (binding && lastUnread?.read_at === null && exchange.unreadComplete) {
       void inbox.markRead(binding, lastUnread.id);
     }
@@ -1966,6 +1978,26 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
     || (seenResult?.epoch === props.epoch && seenResult.key === resultKey));
   usePetMarkRead(props.epoch, props.binding, props.exchange, props.markRead, props.onRead, resultVisible);
   const lastResult = props.exchange.results.at(-1);
+  const lastResultId = lastResult?.id ?? null;
+  const lastResultRev = lastResult ? revisionOf(lastResult) : null;
+  const [seenLastRev, setSeenLastRev] = useState<{ id: string | null; rev: number | null; raised: boolean }>(() => ({
+    id: lastResultId,
+    rev: lastResultRev,
+    raised: false,
+  }));
+  let lastRevisionRaised = seenLastRev.raised;
+  if (seenLastRev.id !== lastResultId) {
+    setSeenLastRev({ id: lastResultId, rev: lastResultRev, raised: false });
+    lastRevisionRaised = false;
+  } else if (seenLastRev.rev !== lastResultRev) {
+    const raised =
+      lastResultId !== null &&
+      lastResultRev !== null &&
+      lastResultRev > 1 &&
+      (seenLastRev.rev === null || lastResultRev > seenLastRev.rev);
+    setSeenLastRev({ id: lastResultId, rev: lastResultRev, raised });
+    lastRevisionRaised = raised;
+  }
   return (
     <div ref={innerRef} className="pet-mini-detail-inner">
       {props.running && <p className="pet-mini-detail-muted">{t('pet.thinking')}</p>}
@@ -1985,7 +2017,18 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
       {/* The pinned Open in Avibe button is where the rest of the tail lives. */}
       {!props.exchange.unreadComplete && <p className="pet-mini-detail-muted">{t('pet.moreInAvibe')}</p>}
       {props.vaultRequestIds.map((id) => <Button key={id} variant="outline" size="sm" className="h-auto max-w-full justify-start gap-2 whitespace-normal text-left" onClick={() => void petBridge.open(vaultRequestLink(id))}><KeyRound className="size-3.5" />{t('pet.vaultRequest')}</Button>)}
-      {props.canChat && !props.uncertain && props.quickReplies && <QuickReplies key={props.quickReplies.message.id} options={props.quickReplies.options} chosen={null} onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)} />}
+      {props.canChat && !props.uncertain && props.quickReplies && (
+        <QuickReplies
+          key={props.quickReplies.message.id}
+          messageId={props.quickReplies.message.id}
+          revision={revisionOf(props.quickReplies.message)}
+          surfaceVisible={props.visible}
+          initialHold={lastRevisionRaised && props.quickReplies.message.id === lastResultId}
+          options={props.quickReplies.options}
+          chosen={null}
+          onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)}
+        />
+      )}
       {props.uncertain && <div className="pet-mini-detail-notice" role="status"><p>{t('newSession.sendUncertain')}</p><Button variant="link" size="sm" className="px-0" onClick={props.onInspect}>{t('pet.openInAvibe')}</Button></div>}
     </div>
   );
@@ -1994,7 +2037,7 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
 function usePetMarkRead(epoch: PetSurfaceEpoch, binding: string, exchange: ReturnType<typeof latestExchange>, markRead: (sessionId: string, untilMessageId?: string) => Promise<boolean>, onRead: () => void, visible: boolean) {
   const active = usePageActive();
   const last = exchange.results.at(-1);
-  const unreadId = last && last.read_at === null ? last.id : null;
+  const unreadId = last && isAgentResult(last) && last.read_at === null ? last.id : null;
   const marker = useRef<string | null>(null);
   useEffect(() => { marker.current = null; }, [epoch]);
   useEffect(() => {

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { liveUpdateTarget } from './target.mjs';
+import { liveUpdatePlan, liveUpdateTarget } from './target.mjs';
 import {
   STABLE_CHECK_CONTROL,
   buildCheckClickExpression,
   buildPanelExpression,
   buildUpdateClickExpression,
+  buildWorkbenchExpression,
+  isExpectedWorkbenchOrigin,
+  isExpectedWorkbenchUrl,
   parseCliArgs,
   parsePanelVersion,
   runPanelSession,
@@ -497,4 +500,126 @@ test('Stable distinguishes stale receipt, channel/auto mismatch, check failure, 
     );
     assert.equal(dom.updateClicks, 0);
   }
+});
+
+test('liveUpdatePlan accepts parameterized stable and RC predecessors across all four channel transitions', () => {
+  const rc12Url = 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc12/Avibe_3.2.15-rc.12_x86_64-pc-windows-msvc.exe';
+  const v14Url = 'https://github.com/avibe-bot/avibe/releases/download/v3.2.14/Avibe_3.2.14_x86_64-pc-windows-msvc.exe';
+  const v15Url = 'https://github.com/avibe-bot/avibe/releases/download/v3.2.15/Avibe_3.2.15_x86_64-pc-windows-msvc.exe';
+  const rc11Url = 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc11/Avibe_3.2.15-rc.11_x86_64-pc-windows-msvc.exe';
+
+  assert.deepEqual(liveUpdatePlan('v3.2.15', v15Url, 'v3.2.14', v14Url), {
+    mode: 'stable', check_action: 'stable_explicit_check', target: '3.2.15', runtime: '3.2.15', url: v15Url,
+    previous_tag: 'v3.2.14', previous_mode: 'stable', previous_target: '3.2.14', previous_runtime: '3.2.14', previous_url: v14Url,
+  });
+  assert.deepEqual(liveUpdatePlan('gh-v3.2.15rc12', rc12Url, 'v3.2.14', v14Url), {
+    mode: 'rc', check_action: 'prerelease_opt_in', target: '3.2.15-rc.12', runtime: '3.2.15rc12', url: rc12Url,
+    previous_tag: 'v3.2.14', previous_mode: 'stable', previous_target: '3.2.14', previous_runtime: '3.2.14', previous_url: v14Url,
+  });
+  assert.deepEqual(liveUpdatePlan('gh-v3.2.15rc12', rc12Url, 'gh-v3.2.15rc11', rc11Url), {
+    mode: 'rc', check_action: 'rc_explicit_check', target: '3.2.15-rc.12', runtime: '3.2.15rc12', url: rc12Url,
+    previous_tag: 'gh-v3.2.15rc11', previous_mode: 'rc', previous_target: '3.2.15-rc.11', previous_runtime: '3.2.15rc11', previous_url: rc11Url,
+  });
+  assert.deepEqual(liveUpdatePlan('v3.2.15', v15Url, 'gh-v3.2.15rc12', rc12Url), {
+    mode: 'stable', check_action: 'rc_explicit_check', target: '3.2.15', runtime: '3.2.15', url: v15Url,
+    previous_tag: 'gh-v3.2.15rc12', previous_mode: 'rc', previous_target: '3.2.15-rc.12', previous_runtime: '3.2.15rc12', previous_url: rc12Url,
+  });
+  assert.throws(() => liveUpdatePlan('gh-v3.2.15rc11', rc11Url, 'gh-v3.2.15rc12', rc12Url), { message: 'target_not_forward_from_previous' });
+  assert.throws(() => liveUpdatePlan('gh-v3.2.15rc12', rc12Url, 'v3.2.15', v15Url), { message: 'target_not_forward_from_previous' });
+  assert.throws(() => liveUpdatePlan('gh-v3.2.15rc12', rc12Url, 'v3.2.14', rc11Url), { message: 'invalid_release_asset_input' });
+});
+
+test('CDP rc_explicit_check supports both RC->RC and RC->stable on Test channel', async () => {
+  const t0 = Date.parse('2026-12-23T02:00:00Z');
+  for (const [channel, offer] of [['rc', '3.2.15rc12'], ['stable', '3.2.15']]) {
+    const parsed = parseCliArgs([
+      '--port', '9222',
+      '--action', 'install',
+      '--channel', channel,
+      '--check-action', 'rc_explicit_check',
+      '--current-version', '3.2.15rc11',
+      '--target-version', offer,
+      '--seconds', '30',
+      `--previous-check=${t0}`,
+    ]);
+    const dom = createFakeDom({
+      currentText: '3.2.15rc11',
+      prereleases: 'true',
+      checkedAt: '2026-12-23T02:00:00Z',
+      onCheckClick: (s) => {
+        s.status = 'available';
+        s.offerText = offer;
+        s.checkedAt = '2026-12-23T02:00:04Z';
+      },
+    });
+    const clock = createClock(t0 + 2000);
+    const receipt = await runPanelSession(parsed, { evaluate: dom.evaluate, now: clock.now, sleep: clock.sleep });
+    assert.equal(receipt.ok, true);
+    assert.equal(receipt.channel, channel);
+    assert.equal(receipt.check_action, 'rc_explicit_check');
+    assert.equal(receipt.check_clicked, true);
+    assert.equal(receipt.prerelease_opt_in, false);
+    assert.equal(receipt.prereleases, true);
+    assert.equal(receipt.offered, offer);
+    assert.equal(receipt.update_clicked, true);
+    assert.equal(dom.checkClicks, 1);
+    assert.equal(dom.updateClicks, 1);
+  }
+});
+
+test('CDP workbench readiness validates loopback origin and waits past BootSkeleton and migrating gate', async () => {
+  assert.equal(isExpectedWorkbenchOrigin('http://127.0.0.1:5123'), true);
+  assert.equal(isExpectedWorkbenchOrigin('http://127.0.0.1:5123/'), false);
+  assert.equal(isExpectedWorkbenchOrigin('http://tauri.localhost'), false);
+  assert.equal(isExpectedWorkbenchOrigin('https://127.0.0.1:5123'), false);
+  assert.equal(isExpectedWorkbenchUrl('http://127.0.0.1:5123/', 'http://127.0.0.1:5123'), true);
+  assert.equal(isExpectedWorkbenchUrl('http://127.0.0.1:5123/setup', 'http://127.0.0.1:5123'), true);
+  assert.equal(isExpectedWorkbenchUrl('http://tauri.localhost/', 'http://127.0.0.1:5123'), false);
+
+  const parsed = parseCliArgs([
+    '--port', '9222',
+    '--action', 'workbench',
+    '--current-version', '3.2.15rc12',
+    '--seconds', '25',
+    '--origin', 'http://127.0.0.1:5123',
+  ]);
+  assert.equal(parsed.action, 'workbench');
+  assert.equal(parsed.origin, 'http://127.0.0.1:5123');
+  assert.throws(() => parseCliArgs([
+    '--port', '9222', '--action', 'workbench', '--current-version', '3.2.15rc12', '--seconds', '25',
+  ]), { message: 'cdp_invalid_action' });
+  assert.throws(() => parseCliArgs([
+    '--port', '9222', '--action', 'account', '--current-version', '3.2.15rc12', '--seconds', '25', '--origin', 'http://127.0.0.1:5123',
+  ]), { message: 'cdp_invalid_action' });
+
+  const expr = buildWorkbenchExpression('http://127.0.0.1:5123');
+  const states = [
+    { href: 'http://tauri.localhost/', ready: 'complete', ver: 1, busy: false, main: true },
+    { href: 'http://127.0.0.1:5123/', ready: 'interactive', ver: 1, busy: false, main: true },
+    { href: 'http://127.0.0.1:5123/', ready: 'complete', ver: 1, busy: true, main: true },
+    { href: 'http://127.0.0.1:5123/', ready: 'complete', ver: 1, busy: false, main: true },
+  ];
+  let idx = 0;
+  const evaluate = async (code) => {
+    assert.equal(code, expr);
+    const cur = states[Math.min(idx++, states.length - 1)];
+    const fn = new Function('location', 'document', 'window', `return ${code};`);
+    return fn(
+      { href: cur.href },
+      {
+        visibilityState: 'visible',
+        readyState: cur.ready,
+        querySelector: (sel) => {
+          if (sel.includes('aria-busy')) return cur.busy ? {} : null;
+          if (sel === 'main') return cur.main ? {} : null;
+          return null;
+        },
+      },
+      { __AVIBE_DESKTOP_CLIENT_VERSION__: cur.ver },
+    );
+  };
+  const clock = createClock(1000);
+  const receipt = await runPanelSession(parsed, { evaluate, now: clock.now, sleep: clock.sleep });
+  assert.deepEqual(receipt, { ok: true, workbench_ready: true });
+  assert.equal(idx, 4);
 });

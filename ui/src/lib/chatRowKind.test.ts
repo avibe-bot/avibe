@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { isBoundaryMessage, isTerminalAgentMessage } from './chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from './chatRowKind';
 import { messageTypeNames, specFor } from './messageTypes';
 
@@ -121,6 +122,28 @@ describe('chatRowKind', () => {
         annotation: { direction: 'agent', resolved: false },
       });
     }
+  });
+
+  it('draws a revision_successor output row as agent without changing ordinary outputs or lifecycle predicates', () => {
+    const successor = {
+      type: 'output',
+      author: 'agent',
+      source: 'agent',
+      revision_successor: true,
+    };
+    const ordinaryOutput = {
+      type: 'output',
+      author: 'agent',
+      source: 'agent',
+    };
+    expect(chatRowKind(successor)).toEqual({ kind: 'agent' });
+    expect(chatRowKind(ordinaryOutput)).toEqual({ kind: 'boundary' });
+    expect(chatRowKind({ ...ordinaryOutput, revision_successor: false })).toEqual({
+      kind: 'boundary',
+    });
+    // Lifecycle predicates remain `output` (not a terminal reply / result).
+    expect(isTerminalAgentMessage(successor)).toBe(false);
+    expect(isBoundaryMessage(successor)).toBe(true);
   });
 });
 

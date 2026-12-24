@@ -238,7 +238,7 @@ class ToolCallBlock:
         _require(self.arguments, dict, "arguments")
         require_json_value(self.arguments, "arguments")
         # Detach from the caller's object so later mutation of the input cannot reach this block.
-        object.__setattr__(self, "arguments", copy.deepcopy(self.arguments))
+        object.__setattr__(self, "arguments", clone_json(self.arguments, {}))
         _require(self.native_id, str, "native_id", optional=True)
         _require(self.signature, str, "signature", optional=True)
         if not self.id or not self.name:
@@ -247,6 +247,26 @@ class ToolCallBlock:
             raise ValueError("a native id, when present, must not be empty")
         if self.signature is not None and not self.signature:
             raise ValueError("a signature, when present, must not be empty")
+
+
+def clone_json(value: Any, memo: dict[int, Any]) -> Any:
+    """Copy ordinary JSON containers directly; preserve aliases and custom deepcopy behavior."""
+    kind = type(value)
+    if value is None or kind in (str, int, float, bool):
+        return value
+    if id(value) in memo:
+        return memo[id(value)]
+    if kind is dict:
+        result = memo[id(value)] = {}
+        for key, item in value.items():
+            result[key if type(key) is str else copy.deepcopy(key, memo)] = clone_json(item, memo)
+        return result
+    if kind is list:
+        items = memo[id(value)] = []
+        for item in value:
+            items.append(clone_json(item, memo))
+        return items
+    return copy.deepcopy(value, memo)
 
 
 def require_json_value(value: Any, what: str) -> None:

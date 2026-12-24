@@ -233,6 +233,31 @@ def test_render_activity_reports_an_edited_existing_comment() -> None:
     assert "Corrected text" in changed[0]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_push_does_not_reannounce_moved_inline_finding_but_keeps_a_concurrent_edit(legacy):
+    module = _load_module()
+    # avibe-bot/avibe#6154: GitHub moved lines 825–828 to 856–859 without an edit.
+    moved = json.loads((Path(__file__).parent / "fixtures/review_comment_5028005117.json").read_text(encoding="utf-8"))
+    before = {**moved, **{key: moved[f"original_{key}"] for key in ("commit_id", "start_line", "line")}}
+    baseline = _success_state(head=before["commit_id"], review_comments=[before])
+    fingerprints = module._fingerprint_map([before])
+    if legacy:  # Cursor saved before switching to original coordinates.
+        fingerprints = {"5028005117": "d9e1cfd6debc03d4cd283027516664ec86ca81947edc2472ab4c969b94b1c8fa"}
+
+    def push(comment):
+        return module._render_activity(
+            repo="avibe-bot/avibe", pr_number=153, review_cursor=0, review_comment_cursor=before["id"],
+            issue_comment_cursor=0, reaction_cursor=0, pr_status="open", event_limit=8,
+            state=_success_state(head=moved["commit_id"], review_comments=[comment]),
+            previous_head_sha=before["commit_id"], snapshot=module._normalized_pr_snapshot(baseline),
+            review_comment_fingerprints=dict(fingerprints), coalesce_success=True,
+        )[0]
+
+    report = push(moved)
+    assert "pr_head" in report and "review_comment #5028005117" not in report
+    assert "Corrected finding" in push(dict(moved, body="Corrected finding"))
+
+
 def test_render_activity_ignores_non_codex_or_non_plus_one_reactions() -> None:
     module = _load_module()
     state = {
@@ -4176,9 +4201,11 @@ def _run_managed(module, state_file, fetch, *, delivery: str = "", extra_args=()
             ],
         ),
         redirect_stdout(stdout),
-        patch("sys.stderr", io.StringIO()),
+        patch("sys.stderr", io.StringIO()) as stderr,
     ):
         rc = module.main()
+    if rc == 65:
+        assert "avibe-watch: done" in stderr.getvalue().splitlines()
     return rc, stdout.getvalue(), json.loads(state_file.read_text(encoding="utf-8"))
 
 
@@ -4500,6 +4527,37 @@ def test_queue_lifecycle_survives_filters_event_limit_restart_and_ack(tmp_path, 
     assert "ENQUEUED" not in output and "DEQUEUED" not in output
     rc, output, _ = _ci_cycle(module, path, [state], delivery="3", extra_args=options)
     assert rc == 124 and output == ""
+
+
+@pytest.mark.parametrize("terminal", ["closed", "merged"])
+def test_done_replays_terminal_report_until_delivery_then_retires_quietly(tmp_path, terminal):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending)
+    state = _ci_state(pending)
+    state["pull_request"]["state"] = "closed"
+    if terminal == "merged":
+        state["pull_request"]["merged_at"] = "2026-12-23T12:13:07Z"
+        state["merge_queue_events"] = [_queue_event(
+            "MergedEvent", "merge-3", mergeRefName="master", commit={"oid": "b" * 40},
+        )]
+    options = ("--coalesce-success", "--actionable-only")
+    with patch.dict("os.environ", {"AVIBE_WATCH_DONE_EXIT_CODE": "65"}):
+        rc, output, payload = _ci_cycle(module, path, [state], extra_args=options)
+        expected = 65 if terminal == "merged" else 0
+        assert rc == expected and f"open -> {terminal}" in output
+        if terminal == "merged":
+            assert "MERGED into master" in output and "b" * 40 in output
+        # Crash after waiter exit but before the outbox+retirement transaction.
+        replay = _ci_cycle(module, path, [state], extra_args=options)
+        assert replay == (expected, output, payload)
+        if terminal == "closed":
+            reopened = tmp_path / "reopened.json"
+            reopened.write_bytes(path.read_bytes())
+            assert _ci_cycle(module, reopened, [_ci_state(pending)], delivery="2", extra_args=options)[0] != 65
+        # A deliberate resume after delivery must not announce the same merge twice.
+        assert _ci_cycle(module, path, [state], delivery="2", extra_args=options)[:2] == (65, "")
 
 
 def test_fresh_seed_adopts_queue_history_and_missing_token_retains_it(tmp_path):
@@ -4848,6 +4906,53 @@ def _codex_review_state_summary(comment_id=640, *, head=COALESCED_HEAD, status="
     }
 
 
+def _details_summary(*args, **kwargs):
+    comment = _codex_review_state_summary(*args, **kwargs)
+    running = kwargs.get("status") == "running"
+    heading = "🔄 Running" if running else "✅ Completed"
+    comment["body"] = comment["body"].replace(
+        "## Codex Review Summary", f"<details>\n<summary><strong>Codex Review Summary</strong>: {heading}</summary>",
+    ).replace("**Running** <", "**Running** since <") + "\n\n</details>"
+    return comment
+
+
+@pytest.mark.parametrize(("comment_id", "head", "timestamp"), [
+    (7940997674, "0e69ac6c0250d95d49a29829fa0a2e1297ef7559", "2026-12-22T21:16:58.441121Z"),
+    (7980214443, "ee9f22fb4ab0f7dd7decb61dd3ccf8d2ce417541", "2026-12-23T09:49:03.342047Z"),
+])
+def test_details_summary_edits_wait_for_same_head_green_ci(tmp_path, comment_id, head, timestamp):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(head=head, status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending, head=head)
+    options = ("--coalesce-success", "--actionable-only")
+    running = _details_summary(comment_id, head=head, status="running", findings=None)
+    passed = _details_summary(comment_id, head=head, updated_at=timestamp)
+    for comment in (running, passed):
+        state = _success_state(pending, head=head, issue_comments=[comment])
+        assert _ci_cycle(module, path, [state], extra_args=options)[:2] == (124, "")
+    green = _success_state(_ci_run(head=head), head=head, issue_comments=[passed])
+    rc, output, _ = _ci_cycle(module, path, [green], extra_args=options)
+    assert rc == 0 and "CI + Codex review success candidate" in output
+    assert f"issue_comment #{comment_id}" in output
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("✅ Completed", "✅ Completed with advice"), ("Codex Review Summary", "Other"),
+    ("\n\n</details>", ""), ("\n\n</details>", "\nRead this finding\n</details>"),
+])
+def test_unrecognized_details_summary_still_wakes(tmp_path, old, new):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(head=COALESCED_HEAD, status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending, head=COALESCED_HEAD)
+    comment = _details_summary()
+    comment["body"] = new.join(comment["body"].rsplit(old, 1))
+    state = _success_state(pending, issue_comments=[comment])
+    rc, output, _ = _ci_cycle(module, path, [state], extra_args=("--coalesce-success",))
+    assert rc == 0 and "issue_comment #640" in output
+
+
 def test_a_pass_seen_with_its_head_change_still_pairs_with_the_later_green_ci(tmp_path):
     """avibe-bot/avibe#3040: a fix was pushed, and Codex passed it before the waiter's next poll. That poll saw the
     head change, the summary naming the new head as passed, and the +1 together; CI was still running. The +1 of a
@@ -4918,6 +5023,50 @@ def test_the_review_summary_state_is_a_pass_only_for_the_head_with_every_review_
     assert ("CI + Codex review success candidate" in output) is passes
     if passes:
         assert rc == 0
+
+
+@pytest.mark.parametrize("notify", [False, True])
+def test_actionable_coalescing_follows_pushes_and_resolutions_without_losing_findings(tmp_path, notify):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(head=COALESCED_HEAD, status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending, head=COALESCED_HEAD)
+    options = ("--coalesce-success", "--actionable-only") + (("--notify-head",) if notify else ())
+
+    def cycle(state, delivery):
+        return _ci_cycle(module, path, [state], delivery=str(delivery), extra_args=options)
+
+    thread = {"id": "T", "isResolved": False}
+    opened = _success_state(pending, review_threads=[thread])
+    assert "absent -> unresolved" in cycle(opened, 1)[1]
+    head = "b" * 40
+    moved = _success_state(_ci_run(head=head, status="in_progress", conclusion=None), head=head,
+                           review_threads=[dict(thread, isResolved=True)])
+    rc, output, cursor = cycle(moved, 2)
+    if notify:
+        assert rc == 0 and "pr_head" in output and "review_thread" not in output
+    else:
+        assert (rc, output) == (124, "")
+        assert cursor["head_sha"] == head and cursor["review_thread_states"] == {"T": True}
+    assert "resolved -> unresolved" in cycle({**moved, "review_threads": [thread]}, 3)[1]
+    assert cycle(moved, 4)[:2] == (124, "")
+    new = _success_state(pending, review_threads=moved["review_threads"], review_comments=[_review_comment(501)])
+    assert "review_comment #501" in cycle(new, 5)[1]
+    if not notify:
+        assert "pr_snapshot changed" in cycle(moved, 6)[1]  # concurrent comment deletion
+
+
+def test_quiet_last_resolution_can_complete_the_success_pair(tmp_path):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    green = _ci_run(head=COALESCED_HEAD)
+    _seed_ci_state(module, path, green, head=COALESCED_HEAD)
+    options = ("--coalesce-success", "--actionable-only")
+    state = _success_state(green, clean=True, review_threads=[{"id": "T", "isResolved": False}])
+    assert "absent -> unresolved" in _ci_cycle(module, path, [state], extra_args=options)[1]
+    state["review_threads"][0]["isResolved"] = True
+    rc, output, _ = _ci_cycle(module, path, [state], delivery="2", extra_args=options)
+    assert rc == 0 and "success candidate" in output and "review_thread" not in output
 
 
 def test_coalescing_resets_old_head_evidence_without_mixing_ci(tmp_path):
@@ -6764,6 +6913,78 @@ def test_a_codex_review_that_never_concludes_is_reported_as_stalled(comments, mi
     closed = _success_state(issue_comments=comments)
     closed["pull_request"]["state"] = "closed"
     assert stall(closed, minutes) is None
+
+
+@pytest.mark.parametrize("pickup", ["none", "failed", "check", "status", "other-workflow", "previous-codex", "review", "running"])
+def test_quiet_push_pickup_uses_exact_head_and_only_probes_missing_checks_at_deadline(tmp_path, pickup):
+    from datetime import datetime, timedelta, timezone
+
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    _seed_ci_state(module, path, head="a" * 40)
+    head = "b" * 40
+    state = _success_state(head=head)
+    if pickup == "other-workflow":
+        state["actions"] = [dict(_ci_run(head=head, conclusion="skipped"), workflow_id=123456)]
+    if pickup in {"previous-codex", "running"}:
+        state["issue_comments"] = [_details_summary(head=head if pickup == "running" else "a" * 40, status="running")]
+    if pickup == "review":
+        state["reviews"] = [{"id": 1, "commit_id": head, "user": {"login": "chatgpt-codex-connector[bot]"}}]
+    options = ("--coalesce-success", "--actionable-only", "--review-stall-minutes", "0")
+    start = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+
+    def cycle(minutes, delivery="1"):
+        with patch.object(module, "_utc_now", return_value=start + timedelta(minutes=minutes)):
+            return _ci_cycle(module, path, [state], delivery=delivery, extra_args=options)[:2]
+
+    def get(url, token):
+        assert f"/commits/{head}/" in url
+        if "check-runs" in url:
+            return {"check_runs": [{"conclusion": "skipped"}] if pickup in {"check", "previous-codex"} else []}
+        assert "/statuses" in url
+        return [{"state": "pending"}] if pickup == "status" else []
+
+    with patch.object(module, "github_get", side_effect=get) as probe:
+        assert cycle(0) == cycle(44) == (124, "")
+        probe.assert_not_called()
+        if pickup == "failed":
+            with patch.object(module, "github_get", side_effect=OSError("offline")):
+                assert cycle(45) == (124, "")
+        rc, output = cycle(46)
+        if pickup in {"check", "status", "other-workflow", "review", "running"}:
+            assert (rc, output) == (124, "")
+            assert probe.call_count == {"check": 1, "status": 2}.get(pickup, 0)
+        else:
+            assert rc == 0 and head[:12] in output and "2026-12-23T12:00:00" in output
+            assert ("no Codex review" if pickup == "previous-codex" else "no check or review") in output
+            assert cycle(47) == (rc, output)  # lost before delivery
+        probe.reset_mock()
+        assert cycle(95, "2") == (124, "")
+        probe.assert_not_called()
+
+
+def test_pickup_notice_is_not_reissued_when_same_head_becomes_ready_again(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    _seed_ci_state(module, path, head="a" * 40)
+    state = _success_state(head="b" * 40)
+    options = ("--coalesce-success", "--actionable-only")
+    start = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+
+    def cycle(minute, delivery, draft):
+        state["pull_request"]["draft"] = draft
+        with patch.object(module, "_utc_now", return_value=start + timedelta(minutes=minute)):
+            return _ci_cycle(module, path, [state], delivery=str(delivery), extra_args=options)[1]
+
+    with patch.object(module, "github_get", side_effect=[{"check_runs": []}, []]) as probe:
+        assert cycle(0, 1, False) == ""
+        assert "no check or review" in cycle(45, 1, False)
+        cycle(46, 2, True)
+        cycle(47, 3, False)
+        assert cycle(95, 4, False) == ""
+        assert probe.call_count == 2
 
 
 def test_a_managed_watch_reports_a_stalled_review_once_per_window(tmp_path):

@@ -2909,6 +2909,43 @@ def test_model_hub_finalization_fences_native_start_after_durable_terminal(manag
     asyncio.run(exercise())
 
 
+def test_idle_turn_state_uses_one_read_connection(managers) -> None:
+    manager, _, engine, _, _ = managers
+    with (
+        patch.object(engine, "connect", wraps=engine.connect) as connect,
+        patch.object(engine, "begin", wraps=engine.begin) as begin,
+        patch.object(manager, "_repair_ownerless_running_projection") as repair,
+    ):
+        assert manager.turn_state("ses_fsm")["foreground"] == "idle"
+    connect.assert_called_once_with()
+    begin.assert_not_called()
+    repair.assert_not_called()
+
+
+def test_count_queued_matches_operational_queue_without_decoding_snapshots(managers) -> None:
+    _, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        assert delivery_store.count_queued(conn, "ses_fsm") == 0
+        for i, (key, priority, state, snapshot) in enumerate([
+            (None, "p1", "queued", None),
+            ("quota:ses_fsm", "p3", "queued", "{}"),
+            ("quota-member:wait", "p3", "queued", "{}"),
+            ("Quota-member:wait", "p3", "queued", "broken"),
+            ("quota:other", "p3", "queued", "[]"),
+            (None, "p3", "retired", None),
+        ]):
+            conn.execute(message_deliveries.insert().values(
+                id=f"d{i}", session_id="ses_fsm", dedupe_key=key, priority=priority, state=state,
+                snapshot_json=snapshot, snapshot_sha256="snapshot", dispatch_sha256="dispatch",
+                submitted_at="2026-08-01", updated_at="2026-08-01",
+            ))
+        queued = delivery_store.list_queued(conn, "ses_fsm")
+        assert [row["id"] for row in queued] == ["d0", "d3", "d4"]
+        with patch.object(delivery_store, "delivery_payload", side_effect=AssertionError):
+            assert delivery_store.count_queued(conn, "ses_fsm") == len(queued)
+            assert delivery_store.count_queued(conn, "other") == 0
+
+
 def test_turn_state_repairs_only_an_exact_ownerless_running_projection(managers) -> None:
     manager, _other, engine, _engine_b, _starts = managers
     with engine.begin() as conn:
@@ -9919,12 +9956,14 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", False)
             assert not hasattr(manager, "browser_channel")
         else:
-            channel, connection = await browser_wait(old_turn)
             if case == "account-channel-only":
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", False)
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+            channel, connection = await browser_wait(old_turn)
+            if case == "account-channel-only":
                 monkeypatch.setattr(browser_channel.registry, "get_cached_sqlite_engine", lambda **_: engine)
                 monkeypatch.setattr(browser_channel, "_grant_authority", lambda *_: ("owner", "personal"))
+                monkeypatch.setattr(browser_channel.receipts, "_owner_subject", lambda *_: "owner")
                 link = connection.admission.link
                 hold = connection.hold
                 with engine.begin() as conn:

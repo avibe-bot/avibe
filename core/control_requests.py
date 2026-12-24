@@ -22,6 +22,8 @@ ADMISSION_SECONDS = 30.0
 #: own parser leaf; no other command, path or query is reachable.
 OPERATIONS: dict[str, tuple[str, ...]] = {
     "agent.run": ("agent", "run"),
+    "room.rewrite": ("room", "rewrite"),
+    "room.withdraw": ("room", "withdraw"),
     **{f"topic.{verb}": ("topic", verb) for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
     "mail.send": ("mail", "send"),
     "mail.list": ("mail", "list"),
@@ -57,6 +59,8 @@ OPERATION_WAIT_SECONDS: dict[str, float | None] = {
     "runs.cancel": LIVE_OWNER_SECONDS,
     "session.send-now": LIVE_OWNER_SECONDS,
     "session.reset": LIVE_OWNER_SECONDS,
+    "mail.send": 90.0,
+    "mail.reply": 90.0,
 }
 #: Response allowance for an admitted operation's own store work.
 EXECUTION_SECONDS = 30.0

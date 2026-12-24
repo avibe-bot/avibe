@@ -37,6 +37,7 @@ from vibe.runtime import (
     consume_shutdown_intent,
     record_service_start_failure,
     release_service_instance_lock,
+    service_instance_lock_attached_to_process,
     service_start_failure,
     shutdown_intent_required,
 )
@@ -122,7 +123,22 @@ def _shipping_preparation():
     with ordinary_missing_registry(registry) if missing else nullcontext():
         def prepare(config):
             report = prepare_sqlite_state(config)
-            state = prepare_device_storage(previous=previous, missing_main=missing)
+            # Device staging must finish before controller or credential imports.
+            # Warm only the independent ASGI libraries on the main thread while
+            # the bounded child is running. No app, routes, listener or server
+            # task here; Controller.run still owns scheduling and failure policy.
+            from concurrent.futures import ThreadPoolExecutor
+            from contextvars import copy_context
+
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='device-preparation') as worker:
+                pending = worker.submit(copy_context().run, prepare_device_storage,
+                                        previous=previous, missing_main=missing)
+                try:
+                    import fastapi  # noqa: F401
+                    import uvicorn  # noqa: F401
+                except Exception:
+                    logging.getLogger(__name__).debug('ASGI preload deferred', exc_info=True)
+                state = pending.result()
             prepare.device_storage = state
             if state.state == 'ready':
                 from uuid import uuid4
@@ -308,12 +324,18 @@ def _load_controller(config: Any, logger: logging.Logger):
 
 def main():
     """Main entry point"""
+    # A previous embedded invocation may have retained this process's service
+    # lock after an unsafe shutdown. A second invocation cannot borrow it.
+    if service_instance_lock_attached_to_process():
+        logging.error("Failed to start: this process still owns a prior service lifetime")
+        sys.exit(2)
     process_started_at = time.monotonic()
     observe_service_startup()
     configure_service_gc()
     lock_acquired = False
     macos_session_diagnostics = None
     controller = None
+    browser_controller = None
     shutdown_intent = None
     shutdown_diagnostics = ShutdownDiagnostics(get_logs_dir())
     try:
@@ -365,12 +387,21 @@ def main():
             except Exception as exc:
                 _record_database_disk_full(exc, logger)
                 raise
+            device_channel_release.configure_browser_channel_at_startup()
+            if isinstance(device_channel_release.browser_account_loaded_generation(), str):
+                from vibe.browser_channel_setting import STORAGE_ERRORS
+
+                try:
+                    browser_controller = device_channel_release.start_browser_controller()
+                except STORAGE_ERRORS:
+                    logger.warning("Browser Controller startup unavailable", exc_info=True)
             _relocate_home_stores(config)
         logger.info(
-            "SQLite state ready: imported=%s db_path=%s backup_path=%s",
+            "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",
             report.imported,
             report.db_path,
             report.backup_path,
+            getattr(report, "schema_check", "unknown"),
         )
         logger.info(
             "Startup phase=sqlite_state duration_ms=%d elapsed_ms=%d",
@@ -383,6 +414,7 @@ def main():
         controller_started_at = time.monotonic()
         Controller, app_config = _load_controller(config, logger)
         controller = Controller(app_config)
+        controller.browser_controller = browser_controller
         controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         controller._startup_started_at = process_started_at
@@ -421,7 +453,14 @@ def main():
         # `running` in that window read a release dying in its own startup as an
         # upgrade that worked.
         try:
-            controller.run()
+            browser_listener = nullcontext()
+            if browser_controller is not None:
+                from vibe.browser_loopback import serving_browser_loopback
+
+                browser_listener = serving_browser_loopback(controller=browser_controller)
+            with browser_listener as stop_browser_listener:
+                controller.stop_browser_listener = stop_browser_listener
+                controller.run()
         finally:
             shutdown_diagnostics.phase("controller_run_return")
             if _should_reap_desktop_runtime_ui(shutdown_intent):
@@ -436,6 +475,11 @@ def main():
         sys.exit(1)
     finally:
         try:
+            if browser_controller is not None:
+                try:
+                    device_channel_release.stop_browser_controller(browser_controller)
+                except Exception:
+                    logging.getLogger(__name__).warning("Browser Controller stop could not be recorded", exc_info=True)
             _stop_macos_session_diagnostics(macos_session_diagnostics, shutdown_diagnostics)
         finally:
             try:

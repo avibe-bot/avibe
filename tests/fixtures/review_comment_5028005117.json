@@ -1,0 +1,18 @@
+{
+  "id": 5028005117,
+  "body": "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Normalize highlighted text before comparing block signatures**\n\nWith revise-latest enabled, opening Find after a message mounts and then receiving a rewrite can remount unchanged paragraphs and discard their interactive state, including an open SecretRequestCard draft. Unwrapping `<mark>` does not normalize the text segmentation: an original string such as `\"prefix match suffix\"` becomes an array of three strings after highlighting, and `signatureOfReactNode` produces different signatures for those representations. Because `blockState.elements` retains the pre-Find elements until the text changes, the next rewrite compares those incompatible signatures and assigns fresh keys even to unchanged start/end blocks. Coalesce adjacent text when building signatures, or derive signatures independently of Find highlighting.\n\nUseful? React with 👍 / 👎.\n\n<!-- codex-code-review-finding:v1 -->",
+  "user": {
+    "login": "chatgpt-codex-connector[bot]"
+  },
+  "created_at": "2026-12-23T05:09:15Z",
+  "updated_at": "2026-12-23T05:09:15Z",
+  "path": "ui/src/components/ui/markdown.tsx",
+  "original_commit_id": "63c6038108d3e39cebd9d1f01b6d83648a11cdfb",
+  "original_line": 828,
+  "original_start_line": 825,
+  "side": "RIGHT",
+  "start_side": "RIGHT",
+  "commit_id": "ee9f22fb4ab0f7dd7decb61dd3ccf8d2ce417541",
+  "line": 859,
+  "start_line": 856
+}

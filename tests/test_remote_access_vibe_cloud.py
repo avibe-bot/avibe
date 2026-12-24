@@ -349,7 +349,7 @@ def test_session_cookie_roundtrip() -> None:
 
 def test_background_push_inbox_read_does_not_renew_remote_cookie(monkeypatch):
     config = _config()
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: config)
+    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda **_: config)
     renewed_cookie = remote_access._encode_session_cookie(
         config.remote_access.vibe_cloud.session_secret,
         {"exp": int(time.time()) + 60},
@@ -369,7 +369,7 @@ def test_background_push_inbox_read_does_not_renew_remote_cookie(monkeypatch):
 
 def test_conversation_prefetch_does_not_renew_remote_cookie(monkeypatch):
     config = _config()
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: config)
+    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda **_: config)
     renewed_cookie = remote_access._encode_session_cookie(
         config.remote_access.vibe_cloud.session_secret,
         {"exp": int(time.time()) + 60},

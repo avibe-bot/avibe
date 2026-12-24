@@ -38,7 +38,7 @@ vi.mock('../../lib/workbenchUpload', async (importOriginal) => ({
   uploadWorkbenchAttachment,
 }));
 
-type Phase = 'idle' | 'pressing' | 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
+type Phase = 'idle' | 'pressing' | 'starting' | 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
 const hookMock = vi.hoisted(() => ({
   options: null as HoldToTalkOptions | null,
   state: {} as Record<string, unknown>,
@@ -82,6 +82,7 @@ vi.mock('../voice/useHoldToTalk', async (importOriginal) => ({
       available: true,
       holdable: true,
       canRetry: false,
+      micStarting: false,
       bind: { ...hookMock.bind, style: undefined },
       sendInterrupted: hookMock.sendInterrupted,
       sendLocked: hookMock.sendLocked,
@@ -490,6 +491,15 @@ describe('what the composer shows', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: en.chat.compose.voice })).toHaveProperty('disabled', true));
   });
 
+  it('shows the starting words, starting meter, and slide arc on the composer while starting', async () => {
+    hookMock.state = { phase: 'starting', micStarting: true };
+    renderComposer();
+    expect(await screen.findByText('Starting the microphone…')).toBeTruthy();
+    expect(document.querySelector('[data-voice-meter="starting"]')).toBeTruthy();
+    expect(document.querySelector('[data-voice-target="lock"]')).toBeTruthy();
+    expect(document.querySelector('[data-voice-target="cancel"]')).toBeTruthy();
+  });
+
   it.each([
     ['no-device', en.voice.noDevice],
     ['mic-failed', en.voice.micFailed],
@@ -630,5 +640,53 @@ describe('locked voice surface GPU glow', () => {
       expect(surface!.className).toContain('shadow-glow-sm-mint');
       expect(surface!.className).not.toContain('shadow-glow-md-mint');
     });
+  });
+});
+
+describe('readHeldRevision wiring into hold-to-talk', () => {
+  it('forwards readHeldRevision through useHoldToTalk.sendMetadata and omits it when readHeldRevision is unset', async () => {
+    const onSend = vi.fn(() => true);
+    const { rerender } = renderComposer({ onSend });
+    await asrAvailable();
+    expect(hookMock.options!.sendMetadata).toBeUndefined();
+
+    let held: { message_id: string; revision: number } | null = { message_id: 'm1', revision: 1 };
+    rerender(view({ onSend, readHeldRevision: () => held }));
+    expect(hookMock.options!.sendMetadata?.()).toEqual({
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+
+    held = null;
+    expect(hookMock.options!.sendMetadata?.()).toBeUndefined();
+
+    // Metadata passed by useHoldToTalk rides untouched onto onSend.
+    await expect(
+      hookMock.options!.send('spoken', {
+        input: 'voice',
+        held_revision: { message_id: 'm1', revision: 1 },
+      }),
+    ).resolves.toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('spoken', [], undefined, {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+  });
+
+  it('swallows a throwing readHeldRevision so a hold press still sends its words without held_revision', async () => {
+    const onSend = vi.fn(() => true);
+    renderComposer({
+      onSend,
+      readHeldRevision: () => {
+        throw new Error('boom');
+      },
+    });
+    await asrAvailable();
+
+    expect(hookMock.options!.sendMetadata?.()).toBeUndefined();
+    await expect(hookMock.options!.send('spoken safely', VOICE_MESSAGE_METADATA)).resolves.toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('spoken safely', [], undefined, {
+      input: 'voice',
+    });
+    expect('held_revision' in (onSend.mock.calls[0][3] as Record<string, unknown>)).toBe(false);
   });
 });

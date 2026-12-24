@@ -59,7 +59,7 @@ def test_schedule_restart_spawns_supervisor_and_records_status(monkeypatch, tmp_
         def __exit__(self, *_args):
             events.append("lock-exit")
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -134,7 +134,7 @@ def test_schedule_restart_can_use_candidate_python_without_launcher_lock(monkeyp
     assert calls["command"][:4] == [
         str(python),
         "-c",
-        "from vibe.cli import main; main()",
+        "from vibe._fast_cli import main; main()",
         "__restart-supervisor",
     ]
 
@@ -174,7 +174,7 @@ def test_schedule_restart_can_prepare_show_runtime_after_restart(monkeypatch, tm
     paths.ensure_data_dirs()
     calls = {}
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -201,7 +201,7 @@ def test_the_argv_the_job_builds_is_the_argv_the_entry_point_accepts(monkeypatch
     paths.ensure_data_dirs()
     spawned = {}
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -286,7 +286,7 @@ def test_schedule_restart_marks_status_failed_when_spawn_fails(monkeypatch, tmp_
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -512,6 +512,119 @@ def test_restart_releases_recorded_ui_listener_before_replacement(monkeypatch, t
     assert clock >= (5 if frozen_ui else 30)
     assert runtime.read_json(runtime.get_restart_status_path())["state"] == "succeeded"
     assert runtime.read_status()["ui_pid"] == new_ui_pid
+
+
+@pytest.fixture
+def desktop_restart(tmp_path, monkeypatch):
+    import psutil
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    paths.ensure_data_dirs()
+    root = tmp_path / "runtime" / "tree"
+    name = "vibe.cmd" if os.name == "nt" else "vibe"
+    old = home / "runtime" / "install-generations" / "old" / "uv" / "tools" / "avibe-os" / "bin" / "vibe"
+    stable = tmp_path / "custom bin" / name
+    bundled = root / "bin" / name
+    for executable in (stable, old, bundled):
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch(mode=0o755)
+    if os.name == "nt":
+        stable.write_bytes(b"@echo off\r\nrem AVIBE_DESKTOP_TRAMPOLINE_V1\r\n")
+        original = stable.with_suffix(".exe")
+    else:
+        stable.write_bytes(b"#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\n")
+        original = stable
+    (tmp_path / "desktop-migration.json").write_text(json.dumps({
+        "schema_version": 1, "homes": {str(home.resolve()): {"original_launcher": str(original)}},
+    }), encoding="utf-8")
+    service = {
+        "AVIBE_DESKTOP_MANAGED_RUNTIME": "1", "AVIBE_DESKTOP_RUNTIME_ID": "a" * 64,
+        "AVIBE_DESKTOP_RUNTIME_ROOT": str(root), "AVIBE_DESKTOP_BACKENDS_ROOT": str(tmp_path / "backends"),
+    }
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", os.getpid)
+    monkeypatch.setattr(psutil.Process, "environ", lambda self: service)
+    monkeypatch.setattr(sys, "argv", [str(old), "restart"])
+    monkeypatch.delenv("VIBE_CURRENT_EXECUTABLE", raising=False)
+    return service, stable, bundled, old
+
+
+@pytest.mark.parametrize("case", ["delayed", "agent", "script", "gone", "unknown"])
+def test_cli_restart_checks_the_selected_launcher_before_scheduling(desktop_restart, case, monkeypatch, capsys):
+    from vibe import cli
+
+    service, stable, _, old = desktop_restart
+    selected = old
+    if case == "agent":
+        selected = stable
+        monkeypatch.setenv("VIBE_CURRENT_EXECUTABLE", str(stable))
+    elif case == "script":
+        service.clear()
+    elif case == "gone":
+        service["AVIBE_DESKTOP_APP_BUNDLE_DIR"] = str(stable.parent / "removed.app")
+    elif case == "unknown":
+        def unreadable(self):
+            raise PermissionError
+
+        monkeypatch.setattr(runtime.psutil.Process, "environ", unreadable)
+    scheduled = []
+    monkeypatch.setattr(restart_supervisor, "schedule_restart", lambda **kw: scheduled.append(kw) or {"job_id": "j"})
+    delay = 30 if case == "delayed" else 0
+    rc = cli._cmd_restart_with_delay(delay)
+    if case == "delayed":
+        assert scheduled == []
+        assert rc == 3
+        assert "Nothing was restarted." in capsys.readouterr().err
+    else:
+        assert rc == 0
+        assert scheduled == [{"trigger": "cli", "delay_seconds": delay, "vibe_path": str(selected)}]
+
+
+@pytest.mark.parametrize("reinstalled", [False, True])
+def test_the_named_command_is_not_refused_itself(desktop_restart, reinstalled, monkeypatch, capsys):
+    from vibe import cli
+
+    _, stable, bundled, _ = desktop_restart
+    if reinstalled:
+        stable.write_bytes(b"#!/bin/sh\n# a script installation put back by install.sh\n")
+    scheduled = []
+    monkeypatch.setattr(restart_supervisor, "schedule_restart", lambda **kw: scheduled.append(kw) or {"job_id": "j"})
+    monkeypatch.setenv("PATH", str(stable.parent))
+    assert cli.cmd_restart() == 3
+    assert not scheduled
+    retry = bundled if reinstalled else stable
+    assert str(retry) in capsys.readouterr().err.split("Use ")[1].split(" restart.")[0]
+
+    # Both wrappers run the bundle's python -m vibe, but only the trampoline prepends bin to PATH.
+    monkeypatch.delenv("VIBE_CURRENT_EXECUTABLE", raising=False)
+    monkeypatch.setattr(sys, "argv", ["__main__.py", "restart"])
+    monkeypatch.setattr(sys, "executable", str(bundled.parent.parent / "python" / "bin" / "python3"))
+    if not reinstalled:
+        monkeypatch.setenv("PATH", str(bundled.parent), prepend=os.pathsep)
+    assert cli.cmd_restart() == 0
+    assert [job["vibe_path"] for job in scheduled] == [str(bundled)]
+
+
+def test_windows_restart_path_needs_no_shell_specific_syntax_for_plain_paths(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    plain = r"C:\Users\Alice\.local\bin\vibe.cmd"
+    assert restart_supervisor._restart_command_path(plain) == plain
+    assert restart_supervisor._restart_command_path(r"C:\A B\vibe.cmd") == r"& 'C:\A B\vibe.cmd'"
+
+
+def test_cli_restart_rechecks_the_interpreter_after_desktop_takeover(desktop_restart, monkeypatch):
+    service, stable, _, old = desktop_restart
+    desktop = service.copy()
+    service.clear()
+    monkeypatch.setattr(restart_supervisor.time, "sleep", lambda delay: service.update(desktop))
+    monkeypatch.setattr(sys, "executable", str(old.parent / "python"))
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_environment_prewarm", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda **kw: pytest.fail("stopped after takeover"))
+    # The stable path now belongs to Desktop, but this job was already running from the old install.
+    rc = restart_supervisor._run_restart_job(job_id="switch", delay_seconds=30, vibe_path=str(stable), trigger="cli")
+    assert rc == 3
+    status = runtime.read_json(runtime.get_restart_status_path())
+    assert status["state"] == "failed" and str(stable) in status["error"]
 
 
 _DESKTOP_IDENTITY = (
@@ -1119,7 +1232,7 @@ def test_schedule_restart_service_scope_adds_flag(monkeypatch, tmp_path):
     paths.ensure_data_dirs()
 
     commands: list[list[str]] = []
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -1223,7 +1336,7 @@ def test_terminal_restart_failure_does_not_block_a_subsequent_attempt(monkeypatc
     )
     spawned = []
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -1494,7 +1607,7 @@ def test_schedule_restart_wires_offline_action_arg(monkeypatch, tmp_path):
         def __exit__(self, *_args):
             return None
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -1774,7 +1887,7 @@ def test_hand_over_to_service_never_spawns_duplicate_supervisor_for_offline_acti
     monkeypatch.setattr(restart_supervisor, "atomic_upgrade_lock", Lock)
     monkeypatch.setattr(restart_supervisor, "outside_desktop_session", lambda: True)
     monkeypatch.setattr(restart_supervisor, "_job_generation", lambda *args: "generation-2")
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)

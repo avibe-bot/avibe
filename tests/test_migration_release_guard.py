@@ -21,6 +21,7 @@ import io
 import itertools
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -2256,11 +2257,25 @@ def test_documented_pretag_command_refuses_unselected_candidate(tmp_path):
         list(pool.map(clone_checkout, checkouts.values()))
     _scratch_git(origin, '-c', 'tag.gpgsign=false', 'tag', 'v9.0.0', 'refs/heads/main')
     command = textwrap.dedent(guard.__doc__.split('dependencies installed:\n\n', 1)[1].split('\n\n', 1)[0])
+    real_mktemp = shutil.which('mktemp')
+    assert real_mktemp is not None
 
-    def run_pretag(index_tag: tuple[int, str]) -> tuple[str, subprocess.CompletedProcess[str]]:
+    def run_pretag(index_tag: tuple[int, str]) -> tuple[str, Path, list[Path], subprocess.CompletedProcess[str]]:
         index, tag = index_tag
         run_tmp = tmp_path / f'tmp-{index}'
         run_tmp.mkdir()
+        wrapper_dir = tmp_path / f'bin-{index}'
+        wrapper_dir.mkdir()
+        mktemp_log = tmp_path / f'mktemp-{index}.log'
+        mktemp_wrapper = wrapper_dir / 'mktemp'
+        mktemp_wrapper.write_text(
+            '#!/bin/sh\n'
+            f'out=$({shlex.quote(real_mktemp)} "$@") || exit $?\n'
+            f'printf "%s\\n" "$out" >> {shlex.quote(str(mktemp_log))}\n'
+            'printf "%s\\n" "$out"\n',
+            encoding='utf-8',
+        )
+        mktemp_wrapper.chmod(0o700)
         proc = subprocess.run(
             ['sh', '-ec', command],
             cwd=checkouts[tag],
@@ -2270,18 +2285,33 @@ def test_documented_pretag_command_refuses_unselected_candidate(tmp_path):
                 **os.environ,
                 'CANDIDATE_TAG': tag,
                 'TMPDIR': str(run_tmp),
-                'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
+                'PATH': (
+                    str(wrapper_dir)
+                    + os.pathsep
+                    + str(Path(sys.executable).parent)
+                    + os.pathsep
+                    + os.environ['PATH']
+                ),
             },
         )
-        return tag, proc
+        created = [
+            Path(line)
+            for line in (mktemp_log.read_text(encoding='utf-8').splitlines() if mktemp_log.exists() else [])
+            if line
+        ]
+        return tag, run_tmp, created, proc
 
     with ThreadPoolExecutor(max_workers=len(tags)) as pool:
         results = list(pool.map(run_pretag, enumerate(tags)))
 
-    for tag, proc in results:
-        assert proc.returncode != 0, proc.stdout
+    for tag, run_tmp, created, proc in results:
+        assert proc.returncode == 1, proc.stdout
         assert 'migration release guard passed (baseline v9.0.0)' in proc.stdout, proc.stderr
         assert f'{tag} is not the selected latest release (v9.0.0)' in proc.stderr
+        assert len(created) == 1, created
+        assert created[0].parent.resolve() == run_tmp.resolve(), f'created outside TMPDIR: {created[0]}'
+        assert not created[0].exists(), f'scratch dir was not removed: {created[0]}'
+        assert list(run_tmp.iterdir()) == []
 
 
 def test_unpublished_tag_in_a_scratch_clone_reaches_head(tmp_path, monkeypatch):

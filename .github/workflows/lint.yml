@@ -127,6 +127,9 @@ jobs:
         run: python3 scripts/ci_desktop_i18n_contract.py
       - name: Verify desktop sources do not reference mobile-only UI
         run: python3 scripts/ci_scope.py --check-desktop-mobile-boundary
+      - name: Verify native probe source assembly without building
+        if: fromJSON(steps.scope.outputs.dispatch_jobs)['desktop-shell'] == 'run'
+        run: python3 desktop/src-tauri/tests/instance_chain/test_probe_assembly.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: steps.scope.outputs.docs_only == 'true'
         with:
@@ -322,6 +325,7 @@ jobs:
 
   master-full-backstop:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [changes, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, rehearsal-contract, model-hub-hosted-wire, model-hub-lifecycle-native, macos-native-checks, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, desktop-shell, install-upgrade-shards, web-fetch-runtime, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
     steps:
@@ -338,6 +342,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['ruff'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -367,6 +372,7 @@ jobs:
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-checks'] == 'run'
     name: ui-checks (static)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -450,6 +456,7 @@ jobs:
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-tests'] == 'run'
     name: ui-checks (tests ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -708,6 +715,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['show-router-integration'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -747,6 +755,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['build-linux-artifacts'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -1330,6 +1339,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, macos-native-checks, manifest-consistency, python-smoke, desktop-shell, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, rehearsal-contract]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
@@ -1397,6 +1407,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['migration-release-guard'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
@@ -1479,6 +1490,7 @@ jobs:
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['npm-wrapper'] == 'run'
     # Fork PR code must never execute on a persistent self-hosted machine.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -1497,6 +1509,7 @@ jobs:
   install-upgrade-shards:
     name: install-upgrade-regression (${{ matrix.suite }}, ${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     needs: [changes, build-linux-artifacts]
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['install-upgrade-shards'] == 'run'
     strategy:
@@ -1601,6 +1614,7 @@ jobs:
 
   install-upgrade-regression:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [changes, install-upgrade-shards, macos-native-checks]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
@@ -1613,6 +1627,7 @@ jobs:
   windows-install-smoke-runners:
     name: windows-install-smoke (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     needs: [changes, build-linux-artifacts]
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] == 'run'
     # Relevant PRs and full master both cover x64 and ARM; MG_THIN skips both.
@@ -1647,11 +1662,19 @@ jobs:
           }
 
           # One replacement exercises retirement through the real Windows
-          # hardlink/copy launcher. Repeating the identical wheel three times
-          # asserts the same selected-generation transition at installation cost.
+          # hardlink/copy launcher. Verify the second install retires the first
+          # generation, leaves one generation, and points the launcher marker at the new one.
+          $root = Join-Path $env:USERPROFILE ".avibe\runtime\install-generations"
+          $marker = Join-Path $env:USERPROFILE ".local\bin\.vibe.exe.avibe-generation"
+          $firstGenerations = @(Get-ChildItem -LiteralPath $root -Directory)
+          if ($firstGenerations.Count -ne 1) {
+            throw "Expected one initial generation, found $($firstGenerations.Count)"
+          }
+          $firstGeneration = $firstGenerations[0].Name
+
           & .\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "Replacement installer failed" }
-          $generations = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations" -Directory)
+          $generations = @(Get-ChildItem -LiteralPath $root -Directory)
           if ($generations.Count -ne 1) {
             $names = ($generations | ForEach-Object { $_.Name }) -join ", "
             $logPath = Join-Path $env:USERPROFILE ".avibe\logs\vibe_remote.log"
@@ -1660,6 +1683,26 @@ jobs:
               Get-Content -LiteralPath $logPath -Tail 120
             }
             throw "Expected one selected generation, found $($generations.Count): $names"
+          }
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw "Launcher generation marker missing at $marker"
+          }
+          $selected = (Get-Content -LiteralPath $marker -Raw).Trim()
+          if (-not (Test-Path -LiteralPath $selected -PathType Container)) {
+            throw "Launcher marker does not point to an installed generation: $selected"
+          }
+          $selectedParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $selected)).TrimEnd('\')
+          $expectedRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+          if (-not $selectedParent.Equals($expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Launcher marker points outside ${root}: $selected"
+          }
+          $selectedName = Split-Path -Leaf $selected
+          $genNames = @($generations | ForEach-Object { $_.Name })
+          if ($genNames -notcontains $selectedName) {
+            throw "Launcher marker '$selectedName' is not among installed generations: $($genNames -join ', ')"
+          }
+          if ($selectedName -eq $firstGeneration) {
+            throw "Launcher marker still points at the first generation: $selected"
           }
 
       - name: Verify vibe in fresh PowerShell session
@@ -1684,7 +1727,9 @@ jobs:
       - name: Verify the installed Python is x64
         shell: pwsh
         run: |
-          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          $selected = (Get-Content -LiteralPath "$env:USERPROFILE\.local\bin\.vibe.exe.avibe-generation" -Raw).Trim()
+          $python = Join-Path $selected "uv\tools\avibe-os\Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Selected generation python missing: $python" }
           $platform = & $python -c "import sysconfig; print(sysconfig.get_platform())"
           if ($platform -ne "win-amd64") {
             throw "The installed Python reports $platform, expected win-amd64"
@@ -1694,10 +1739,19 @@ jobs:
         shell: pwsh
         run: |
           $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
-          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          $selected = (Get-Content -LiteralPath "$env:USERPROFILE\.local\bin\.vibe.exe.avibe-generation" -Raw).Trim()
+          $python = Join-Path $selected "uv\tools\avibe-os\Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Selected generation python missing: $python" }
           $wheel = (Get-ChildItem dist\avibe_os-*.whl | Select-Object -First 1).FullName
           & $python -m scripts.windows_launcher_upgrade_regression --wheel $wheel
           if ($LASTEXITCODE -ne 0) { throw "Native vibe.exe self-upgrade acceptance failed" }
+
+      - name: Verify install.ps1 release preparation, heartbeat, password hiding, and Ctrl+C
+        shell: pwsh
+        run: |
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+          uv run --no-project --python 3.12 --with pytest python -m pytest --noconftest -v -s tests/test_windows_install_release.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer tests failed" }
 
       # Windows on Arm deliberately remains on its x64 3.12 runtime policy.
       # Verify the no-minor-pin 3.15 path on native x64, including the old client.
@@ -1723,7 +1777,9 @@ jobs:
       - name: Verify the Model Hub engine targets the native architecture
         shell: pwsh
         run: |
-          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          $selected = (Get-Content -LiteralPath "$env:USERPROFILE\.local\bin\.vibe.exe.avibe-generation" -Raw).Trim()
+          $python = Join-Path $selected "uv\tools\avibe-os\Scripts\python.exe"
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Selected generation python missing: $python" }
           $expected = if ("${{ matrix.runner }}" -eq "windows-11-arm") { "windows-arm64" } else { "windows-amd64" }
           $platform = & $python -c "from vibe.model_hub_runtime.installer import EngineRuntimeManager; print(EngineRuntimeManager(offline=True).host_platform())"
           if ($platform -ne $expected) {
@@ -1768,9 +1824,27 @@ jobs:
           }
 
           function Add-LauncherPeers {
+            param([int]$ExpectedCount = 1)
             $generations = @(Get-ChildItem -LiteralPath $root -Directory)
-            if ($generations.Count -ne 1) { throw "Expected the selected installed generation" }
-            $generation = $generations[0].FullName
+            if ($generations.Count -ne $ExpectedCount) {
+              throw "Expected $ExpectedCount installed generation(s), found $($generations.Count)"
+            }
+            if (-not (Test-Path -LiteralPath $markers[1] -PathType Leaf)) {
+              throw "The installer did not record its launcher marker"
+            }
+            $generation = (Get-Content -LiteralPath $markers[1] -Raw).Trim()
+            if (-not (Test-Path -LiteralPath $generation -PathType Container)) {
+              throw "Launcher marker does not point to an installed generation: $generation"
+            }
+            $selectedParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $generation)).TrimEnd('\')
+            $expectedRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+            if (-not $selectedParent.Equals($expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "Launcher marker points outside ${root}: $generation"
+            }
+            $genNames = @($generations | ForEach-Object { $_.Name })
+            if ($genNames -notcontains (Split-Path -Leaf $generation)) {
+              throw "Launcher marker generation is not under ${root}: $generation"
+            }
             # A second managed launcher: the cross-volume copy and its marker.
             New-Item -ItemType Directory -Force -Path $peerBin, $foreignBin | Out-Null
             Copy-Item -LiteralPath (Join-Path $generation "bin\vibe.exe") -Destination $peer -Force
@@ -1781,8 +1855,7 @@ jobs:
           }
 
           # Reuse the real installation already verified in the prior steps.
-          Add-LauncherPeers
-          if (-not (Test-Path -LiteralPath $markers[1])) { throw "The installer did not record its launcher marker" }
+          Add-LauncherPeers -ExpectedCount 1
 
           $status = Invoke-Uninstall -Log uninstall.log
           if ($status -ne 0) { throw "Uninstall exited with $status" }
@@ -1799,7 +1872,7 @@ jobs:
           # both the refused purge and the subsequent explicitly confirmed purge.
           & .\install.ps1 *> reinstall.log
           if ($LASTEXITCODE -ne 0) { Get-Content reinstall.log; throw "Reinstall failed" }
-          Add-LauncherPeers
+          Add-LauncherPeers -ExpectedCount 1
           $status = Invoke-Uninstall -Log purge-refused.log -Options @("-Purge")
           if ($status -ne 1) { throw "A purge that could not prompt exited with $status" }
           foreach ($path in @($stable, $peer, $root, $userData)) {
@@ -1817,6 +1890,7 @@ jobs:
 
   windows-install-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [changes, windows-install-smoke-runners, web-fetch-runtime, macos-native-checks, windows-agent, windows-model-hub, windows-control-ipc]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
@@ -1982,6 +2056,7 @@ jobs:
 
   windows-control-ipc:
     runs-on: windows-latest
+    timeout-minutes: 12
     needs: [changes, build-linux-artifacts]
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-control-ipc'] == 'run'
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
@@ -2059,6 +2134,9 @@ jobs:
       - name: Verify owner-private Model Hub state
         run: python -m pytest tests/test_private_fs.py tests/test_model_hub_state_private.py -q -ra
 
+      - name: Verify mail custody pipes and owner-private mail identity on Windows
+        run: python -m pytest tests/test_mail_custody.py tests/test_mail_identity.py -q -ra
+
       - uses: ./.github/actions/device-test-seed
       - name: Verify shared publication leases on native Windows
         shell: pwsh
@@ -2075,6 +2153,12 @@ jobs:
       # all, and it needs neither a packaged Runtime nor an installer.
       - name: Verify the Windows service lock keeps its record readable
         run: python -m pytest tests/test_service_lock_record.py -q
+
+      # Startup overlaps controller imports with runtime config resolution on a
+      # worker thread; Windows takes the CLI unseal and DACL/windows_files
+      # preload branch that Linux cannot exercise.
+      - name: Verify startup overlap and worker preload boundaries on Windows
+        run: python -m pytest tests/test_restart_startup_exit.py -q -ra
 
       - name: Verify inactive Windows Computer Use admission foundation
         timeout-minutes: 5

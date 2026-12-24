@@ -444,7 +444,7 @@ async def test_show_store_lifetime_stays_on_one_worker(monkeypatch, route, reads
         return instance_owner_context()
 
     monkeypatch.setattr(show_pages, 'ShowPageStore', Store)
-    monkeypatch.setattr(ui_server, '_load_remote_access_config', V2Config.default)
+    monkeypatch.setattr(ui_server, '_load_remote_access_config', lambda **_: V2Config.default())
     with ui_server.app.test_request_context('/p/share/'):
         if route == 'prewarm':
             _enable_show_prewarm(monkeypatch)
@@ -522,7 +522,7 @@ async def test_show_event_store_lifetime_stays_on_one_worker(monkeypatch, route)
         def close(self):
             self.record('close')
 
-    monkeypatch.setattr(ui_server, '_load_remote_access_config', V2Config.default)
+    monkeypatch.setattr(ui_server, '_load_remote_access_config', lambda **_: V2Config.default())
     monkeypatch.setattr(show_session_events, 'ShowSessionEventStore', Store)
     if route in ('retire', 'settle'):
         monkeypatch.setattr(internal_client, 'dispatch_async', AsyncMock(return_value={

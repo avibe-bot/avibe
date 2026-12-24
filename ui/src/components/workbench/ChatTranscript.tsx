@@ -10,6 +10,7 @@ import { useBots } from '../../context/BotsContext';
 import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
+import { isRetryInput } from '../../lib/chatTrigger';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
 import { isEditableFile, isEditableMeta, previewOverlayKind } from '../../lib/filePreview';
 import { recentPathLabel } from '../../lib/editorRecents';
@@ -50,6 +51,7 @@ import { ActivityCard, ActivityChip } from './AgentActivityGroup';
 import { shouldShowRunningCard, type ActivityGroup, type ActivityRow } from '../../lib/agentActivity';
 import { messageAuthorAgent } from './sessionAgentName';
 import { revisionOf, type VisitRevisionTracker } from '../../lib/messageRevision';
+import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
@@ -248,6 +250,10 @@ interface TranscriptProps {
   // it here): only such rows enter with motion (lib/transcriptMotion). Without
   // it, every row new to the transcript counts as live.
   isLiveMessage?: (id: string) => boolean;
+  /** True when `(id, revision)` was raised by a live `message.updated` event (never a read). */
+  isLiveRevision?: (id: string, revision: number) => boolean;
+  /** Snapshot of pending live `(messageId -> revision)` raises for pre-commit motion capture. */
+  getPendingLiveRevisions?: () => ReadonlyMap<string, number>;
   // The transcript is known only in part (a chat opened on what its lists say):
   // the rest of it is a skeleton until the live window lands, and the rows that
   // replace it fade in where it was.
@@ -348,6 +354,8 @@ export const Transcript = memo(function Transcript({
   pendingIds = NO_PENDING_ROWS,
   sentRowFollow = 0,
   isLiveMessage = EVERY_ROW_LIVE,
+  isLiveRevision,
+  getPendingLiveRevisions,
   skeleton = false,
   activity: activityProp,
   footer,
@@ -367,6 +375,7 @@ export const Transcript = memo(function Transcript({
 }: TranscriptProps) {
   const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
+  const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
   const { botForSession, displayName: botDisplayName } = useBots();
@@ -578,7 +587,15 @@ export const Transcript = memo(function Transcript({
   // where the conversation was on screen before a commit (BeforeCommit,
   // rendered below), and moves what the commit brought in or took away after the
   // restore, without touching either.
-  const motion = useTranscriptMotion({ scrollRef, columnRef: contentRef, pinnedRef, sessionId: session.id });
+  const motion = useTranscriptMotion({
+    scrollRef,
+    columnRef: contentRef,
+    pinnedRef,
+    sessionId: session.id,
+    reviseLatestEnabled,
+    surfaceVisible,
+    getPendingLiveRevisions,
+  });
   const loadOlderRef = useRef(onLoadOlder);
   const reloadLatestRef = useRef(onReloadLatest);
   // Read by the glide to the latest message as it lands: rows that came in
@@ -914,6 +931,16 @@ export const Transcript = memo(function Transcript({
     pinnedIds: offloadPinnedIds,
     ineligibleIds: offloadIneligibleIds,
   });
+  // Index of the newest user message in the loaded transcript, or -1 if none.
+  // Any revised Bot row before this index has already been answered by the
+  // owner, so it must never show the since-line (even if latched earlier in
+  // this visit).
+  const lastUserMessageIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (chatRowKind(messages[i]).kind === 'user') return i;
+    }
+    return -1;
+  }, [messages]);
   // One transcript row with the Activity chips positioned relative to it: 'before'
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
@@ -929,6 +956,16 @@ export const Transcript = memo(function Transcript({
     const after = activity?.enabled ? activity.afterAnchor.get(message.id) : undefined;
     const showDividerHere = !options?.omitUnreadDivider && unreadDividerMessageId === message.id;
     const authorMeta = rowAuthorMetaById.get(message.id);
+    if (isRetryInput(message)) {
+      // The notice's button says "Retried"; the input it admitted draws no row of its own.
+      return (
+        <>
+          {showDividerHere && <UnreadDivider />}
+          {before?.map((group) => renderActivityChip(group))}
+          {after?.map((group) => renderActivityChip(group))}
+        </>
+      );
+    }
     const rowOffloadedHeight =
       options?.disableOffload || offloadPinnedIds.has(message.id) || offloadIneligibleIds.has(message.id)
         ? null
@@ -980,6 +1017,8 @@ export const Transcript = memo(function Transcript({
           transcriptScrollRef={scrollRef}
           transcriptHydrated={unreadHydrated}
           surfaceVisible={(revisionOf(message) ?? 0) > 1 ? surfaceVisible : true}
+          answeredByLaterUser={(revisionOf(message) ?? 0) > 1 && index < lastUserMessageIndex}
+          followingTailRef={pinnedRef}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>
@@ -1972,8 +2011,8 @@ export const Transcript = memo(function Transcript({
   const { afterCommit } = motion;
   const motionStill = Boolean(jumpTarget) || Boolean(unreadJumpTarget) || skeleton || rowHandover !== undefined;
   useLayoutEffect(() => {
-    afterCommit(isLiveMessage, motionStill);
-  }, [contentCommitToken, afterCommit, isLiveMessage, motionStill]);
+    afterCommit(isLiveMessage, motionStill, isLiveRevision);
+  }, [contentCommitToken, afterCommit, isLiveMessage, motionStill, isLiveRevision]);
 
   useLayoutEffect(() => {
     if (!pinnedRef.current) restoreScrollPosition();

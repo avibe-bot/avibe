@@ -69,6 +69,7 @@ function renderRow(
     onRevisionShown?: (messageId: string, revision: number) => void;
     transcriptHydrated?: boolean;
     surfaceVisible?: boolean;
+    answeredByLaterUser?: boolean;
   } = {},
 ) {
   const {
@@ -80,6 +81,7 @@ function renderRow(
     onRevisionShown,
     transcriptHydrated = true,
     surfaceVisible = true,
+    answeredByLaterUser = false,
   } = options;
   const i18n = makeI18n(lng);
   const session = normalizeSessionInfo({ remote: false, revise_latest: reviseLatest });
@@ -90,6 +92,7 @@ function renderRow(
       visitRevisions?: VisitRevisionTracker;
       transcriptHydrated?: boolean;
       surfaceVisible?: boolean;
+      answeredByLaterUser?: boolean;
     } = {},
   ) => (
     <I18nextProvider i18n={i18n}>
@@ -105,6 +108,7 @@ function renderRow(
               onRevisionShown={onRevisionShown}
               transcriptHydrated={overrides.transcriptHydrated ?? transcriptHydrated}
               surfaceVisible={overrides.surfaceVisible ?? surfaceVisible}
+              answeredByLaterUser={overrides.answeredByLaterUser ?? answeredByLaterUser}
             />
           </InstanceAuthorizationProvider>
         </MemoryRouter>
@@ -122,6 +126,7 @@ function renderRow(
         visitRevisions?: VisitRevisionTracker;
         transcriptHydrated?: boolean;
         surfaceVisible?: boolean;
+        answeredByLaterUser?: boolean;
       } = {},
     ) => result.rerender(ui(nextMessage, overrides)),
   };
@@ -524,5 +529,216 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     });
     expect(onRevisionShown).toHaveBeenCalledExactlyOnceWith('msg_watched', 3);
     expect(observed[0].disconnected).toBe(true);
+  });
+
+  it('draws revision_successor rows as mint Bot replies (switch on & off), withdrawn successors head-only (with time when on, without time when off), keeps buttons-only/text-only non-empty, and keeps ordinary output grey', () => {
+    const revisedAt = new Date(2026, 11, 22, 15, 48, 0).toISOString();
+    const successorWithButtons = makeBotMessage({
+      id: 'msg_succ_1',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '复验提前做完了，通过。清单上没有剩下的事，整个流程周一就能上。\n\n周一上午十点发布，可以吗？',
+      content: { quick_replies: ['可以，周一十点', '还是周三'] },
+    });
+    const ordinaryOutput = makeBotMessage({
+      id: 'msg_plain_output',
+      type: 'output',
+      revision: undefined,
+      text: '普通中间输出（非改写续行）',
+    });
+
+    // 1. Switch ON: successor draws mint bubble + live buttons; ordinary output stays grey.
+    const onQuickReplyOn = vi.fn();
+    const vSuccOn = renderRow(successorWithButtons, {
+      lng: 'zh',
+      reviseLatest: true,
+      onQuickReply: onQuickReplyOn,
+    });
+    const succBubbleOn = vSuccOn.container.querySelector('[data-message-bubble]') as HTMLElement;
+    expect(succBubbleOn).not.toBeNull();
+    expect(succBubbleOn.className).toContain('bg-mint');
+    expect(vSuccOn.container.querySelector('[data-head-stamp]')).toBeNull();
+    expect(vSuccOn.container.querySelector('[data-since-line]')).toBeNull();
+    fireEvent.click(vSuccOn.getByRole('button', { name: '可以，周一十点' }));
+    expect(onQuickReplyOn).toHaveBeenCalledExactlyOnceWith('msg_succ_1', '可以，周一十点', null);
+    vSuccOn.unmount();
+
+    const vPlainOut = renderRow(ordinaryOutput, { lng: 'zh', reviseLatest: true });
+    const plainBubble = vPlainOut.container.querySelector('[data-message-bubble]') as HTMLElement;
+    expect(plainBubble).not.toBeNull();
+    expect(plainBubble.className).not.toContain('bg-mint');
+    expect(plainBubble.className).toContain('bg-foreground/[0.03]');
+    vPlainOut.unmount();
+
+    // 2. Switch OFF: successor STILL draws mint bubble + live buttons (and 2-arg callback parity).
+    const onQuickReplyOff = vi.fn();
+    const vSuccOff = renderRow(successorWithButtons, {
+      lng: 'zh',
+      reviseLatest: false,
+      onQuickReply: onQuickReplyOff,
+    });
+    const succBubbleOff = vSuccOff.container.querySelector('[data-message-bubble]') as HTMLElement;
+    expect(succBubbleOff).not.toBeNull();
+    expect(succBubbleOff.className).toContain('bg-mint');
+    fireEvent.click(vSuccOff.getByRole('button', { name: '还是周三' }));
+    expect(onQuickReplyOff).toHaveBeenCalledExactlyOnceWith('msg_succ_1', '还是周三');
+    vSuccOff.unmount();
+
+    // 3. Withdrawn successor with switch ON -> head-only with 「hh:mm 撤回」, no bubble, no dash.
+    const withdrawnSuccOn = makeBotMessage({
+      id: 'msg_succ_withdrawn_on',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      withdrawn: true,
+      revised_at: revisedAt,
+      text: '',
+      content: {},
+    });
+    const vWithdrawnOn = renderRow(withdrawnSuccOn, { lng: 'zh', reviseLatest: true });
+    expect(vWithdrawnOn.container.querySelector('[data-message-withdrawn]')).not.toBeNull();
+    expect(vWithdrawnOn.container.querySelector('[data-message-bubble]')).toBeNull();
+    expect(vWithdrawnOn.container.querySelector('[data-head-stamp]')?.textContent).toBe('15:48 撤回');
+    expect(vWithdrawnOn.container.textContent).not.toContain('—');
+    vWithdrawnOn.unmount();
+
+    // 4. Withdrawn successor with switch OFF (no `withdrawn`, no `revised_at`, empty text & buttons) ->
+    //    head-only with `chat.withdrawnStampNoTime` (no time, no dash).
+    const withdrawnSuccOff = makeBotMessage({
+      id: 'msg_succ_withdrawn_off',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      withdrawn: undefined,
+      revised_at: undefined,
+      text: '',
+      content: {},
+    });
+    const vWithdrawnOff = renderRow(withdrawnSuccOff, { lng: 'zh', reviseLatest: false });
+    expect(vWithdrawnOff.container.querySelector('[data-message-withdrawn]')).not.toBeNull();
+    expect(vWithdrawnOff.container.querySelector('[data-message-bubble]')).toBeNull();
+    expect(vWithdrawnOff.container.querySelector('[data-head-stamp]')?.textContent).toBe('撤回');
+    expect(vWithdrawnOff.container.textContent).not.toContain('—');
+    vWithdrawnOff.unmount();
+
+    // 5. Switch OFF: a successor with ONLY buttons or ONLY text is NOT empty / NOT withdrawn.
+    const buttonsOnlySucc = makeBotMessage({
+      id: 'msg_succ_btns_only',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '',
+      content: { quick_replies: ['可以，周一十点', '还是周三'] },
+    });
+    const vBtnsOnly = renderRow(buttonsOnlySucc, {
+      lng: 'zh',
+      reviseLatest: false,
+      onQuickReply: vi.fn(),
+    });
+    expect(vBtnsOnly.container.querySelector('[data-message-withdrawn]')).toBeNull();
+    expect(vBtnsOnly.getByRole('button', { name: '可以，周一十点' })).toBeTruthy();
+    vBtnsOnly.unmount();
+
+    const textOnlySucc = makeBotMessage({
+      id: 'msg_succ_text_only',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '复验提前做完了，通过。',
+      content: {},
+    });
+    const vTextOnly = renderRow(textOnlySucc, { lng: 'zh', reviseLatest: false });
+    expect(vTextOnly.container.querySelector('[data-message-withdrawn]')).toBeNull();
+    expect(vTextOnly.container.querySelector('[data-message-bubble]')?.className).toContain('bg-mint');
+    expect(vTextOnly.container.textContent).toContain('复验提前做完了，通过。');
+    vTextOnly.unmount();
+
+    const attachmentOnlySucc = makeBotMessage({
+      id: 'msg_succ_att_only',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '',
+      content: {
+        attachments: [
+          {
+            token: 'att_1',
+            url: '/api/media/att_1',
+            name: 'release-checklist.pdf',
+            mime: 'application/pdf',
+            kind: 'file',
+          },
+        ],
+      },
+    });
+    const vAttOnly = renderRow(attachmentOnlySucc, { lng: 'zh', reviseLatest: false });
+    expect(vAttOnly.container.querySelector('[data-message-withdrawn]')).toBeNull();
+    expect(vAttOnly.container.querySelector('[data-message-bubble]')?.className).toContain('bg-mint');
+    expect(vAttOnly.container.textContent).toContain('release-checklist.pdf');
+    vAttOnly.unmount();
+  });
+
+  it('suppresses since-line when answeredByLaterUser is true (even if already latched) while still observing and reporting shown revision', () => {
+    vi.useFakeTimers();
+    const observed: Array<{ target: Element; callback: IntersectionObserverCallback }> = [];
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '';
+      readonly thresholds = [0];
+      private readonly cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        observed.push({ target, callback: this.cb });
+      }
+      unobserve() {}
+      disconnect() {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+
+    const onRevisionShown = vi.fn();
+    const visit = createVisitRevisionTracker();
+    const msg = makeBotMessage({
+      id: 'msg_answered_rev',
+      revision: 3,
+      revised_at: new Date(2026, 11, 23, 4, 13, 0).toISOString(),
+      read_at: new Date(2026, 11, 23, 4, 12, 0).toISOString(),
+      seen_revision: 1,
+    });
+
+    // Initially unanswered -> since-line renders and latches `true` in visit tracker.
+    const view = renderRow(msg, {
+      lng: 'zh',
+      visitRevisions: visit,
+      onRevisionShown,
+      answeredByLaterUser: false,
+    });
+    expect(view.container.querySelector('[data-since-line]')?.textContent).toBe('你上次看过之后改写过');
+
+    // User's reply arrives below it -> latched since-line disappears immediately,
+    // while sentinel still observes and reports shown revision after 500 ms dwell.
+    observed.length = 0;
+    view.rerenderMessage(msg, {
+      visitRevisions: visit,
+      onRevisionShown,
+      answeredByLaterUser: true,
+    });
+    expect(view.container.querySelector('[data-since-line]')).toBeNull();
+    expect(observed).toHaveLength(1);
+    expect(observed[0].target.hasAttribute('data-revision-end-sentinel')).toBe(true);
+
+    act(() => {
+      observed[0].callback(
+        [{ isIntersecting: true, target: observed[0].target } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      vi.advanceTimersByTime(REVISION_SHOWN_DWELL_MS);
+    });
+    expect(onRevisionShown).toHaveBeenCalledExactlyOnceWith('msg_answered_rev', 3);
   });
 });

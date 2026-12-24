@@ -62,6 +62,54 @@ def _seed_avibe_scope(conn, workdir: str | None = None) -> str:
     return scope_id
 
 
+def test_all_status_pages_merge_in_index_order(isolated_state):
+    owner = AuthorizationContext(instance_role="owner")
+    with create_sqlite_engine().begin() as conn:
+        scope = _seed_avibe_scope(conn, str(isolated_state))
+        rows = [dict(
+            id=f"s{i:04}", session_anchor=str(i), native_session_id=str(i), scope_id=scope if i % 5 else None,
+            title="find_%" if i % 4 else "find12", agent_backend="codex", agent_variant="default",
+            status="active" if i % 2 else "archived", pinned=int(i % 3 == 0), metadata_json="{}",
+            visibility="foreground" if i % 7 else "background", created_at="01", updated_at="01",
+            last_active_at=f"{i // 10:03}",
+        ) for i in range(400)]
+        conn.execute(agent_sessions.insert(), rows)
+        calls = []
+
+        @event.listens_for(conn, "before_cursor_execute")
+        def capture(_conn, _cursor, sql, params, *_):
+            if sql.startswith("SELECT") and "FROM agent_sessions" in sql and "ORDER BY" in sql:
+                calls.append((sql, params))
+
+        for analyzed in (False, True):
+            if analyzed:
+                conn.exec_driver_sql("ANALYZE")
+            for sid in (None, scope):
+                for title in (None, "_%"):
+                    expected = sorted((row for row in rows if row["visibility"] == "foreground"
+                                       and (not sid or row["scope_id"] == sid) and (not title or title in row["title"])),
+                                      key=lambda r: (sid and r["pinned"], r["last_active_at"], r["id"]), reverse=True)
+                    seen, cursor = [], None
+                    while True:
+                        calls.clear()
+                        page = storage_sessions.list_sessions(conn, scope_id=sid, status="all", title_query=title,
+                                                              limit=32, before_id=cursor, authorization_context=owner)
+                        sql, params = next((q, p) for q, p in calls if "agent_sessions.last_active_at" in q)
+                        plan = [r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()]
+                        index = "scope_status_pinned_activity" if sid else "status_visibility_activity"
+                        assert sum(index in p for p in plan) == 2 and any("MERGE" in p for p in plan), plan
+                        assert not any("TEMP B-TREE" in p for p in plan), plan
+                        seen.extend(row["id"] for row in page["sessions"])
+                        cursor = page["next_before_id"]
+                        if cursor is None:
+                            break
+                        assert len(seen) <= len(expected) and seen[-1] == cursor
+                    assert seen == [row["id"] for row in expected]
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == "s0399").values(status="imported", visibility="foreground"))
+        page = storage_sessions.list_sessions(conn, status="all", authorization_context=owner)
+        assert page["sessions"][0]["status"] == "imported"
+
+
 def test_session_list_plan_is_indexed_and_page_bounded(isolated_state):
     """Pin scoped Run seeks and page-only digest/reply reads, not elapsed time."""
 
@@ -539,7 +587,7 @@ def test_update_session_scope_move_drops_stale_legacy_mapping(isolated_state):
     assert moved["scope_id"] == target_scope_id
     assert moved["metadata"]["kept"] is True
     assert "legacy_scope_key" not in moved["metadata"]
-    assert moved["session_anchor"] == f"avibe_proj_moved:session_{session['id']}"
+    assert moved["session_anchor"] == session["id"]
 
     target = resolve_session_id_target(session["id"])
     assert target.scope_id == target_scope_id

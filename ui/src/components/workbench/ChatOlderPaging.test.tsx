@@ -54,7 +54,7 @@ const flushFrames = () => {
 
 class TestResizeObserver {
   static live = new Set<TestResizeObserver>();
-  constructor(private callback: ResizeObserverCallback) { TestResizeObserver.live.add(this); }
+  constructor(readonly callback: ResizeObserverCallback) { TestResizeObserver.live.add(this); }
   observe() {}
   unobserve() {}
   disconnect() { TestResizeObserver.live.delete(this); }

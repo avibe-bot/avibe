@@ -66,6 +66,7 @@ import {
 } from '../../lib/voiceRuntimeLoader';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from '../../lib/voiceContext';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
+import type { HeldRevision } from '../../lib/messageRevision';
 import { readDraftInputSurface, writeDraftInputSurface, type DraftInputSurface } from '../../lib/draftInputSurface';
 import {
   ComposerHoldCard,
@@ -486,7 +487,7 @@ export interface ComposerProps {
     text: string,
     attachments?: ComposerAttachment[],
     references?: MentionReference[],
-    /** Set on a message spoken by holding the composer (``{ input: 'voice' }``). */
+    /** Set on spoken messages (``{ input: 'voice' }`` plus optional ``held_revision`` when supplied). */
     metadata?: Record<string, unknown>,
   ) => boolean | void | Promise<boolean | void>;
   /** A turn is running — the send button becomes a Stop button. Ignored while
@@ -546,6 +547,10 @@ export interface ComposerProps {
    *  message), read when a dictation starts (a tap, ⌥Z, or a hold) and sent to recognition.
    *  Surfaces without a conversation leave it unset. */
   readVoiceContext?: () => VoiceContextSource;
+  /** The newest Bot message revision this surface holds right now: read at the press for
+   *  hold-to-talk and at the Send tap for a kept voice take. Surfaces showing no messages
+   *  (such as the main-Bot home) leave it unset. */
+  readHeldRevision?: () => HeldRevision | null;
 }
 
 /** A message given back to the composer: what it held when it was sent. */
@@ -644,6 +649,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   onSearchAgents,
   onSearchSessions,
   readVoiceContext,
+  readHeldRevision,
 }, ref) {
   const { t } = useTranslation();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
@@ -1867,7 +1873,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const canHoldNow = (pointerType: string) => (
     holdOpen && !pendingRef.current && (pointerType === 'mouse' || !editorFocused())
   );
+  const readHoldSendMetadata = (): Record<string, unknown> | undefined => {
+    try {
+      const held = readHeldRevision?.();
+      return held ? { held_revision: held } : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const hold = useHoldToTalk({
+    sendMetadata: readHeldRevision ? readHoldSendMetadata : undefined,
     send: async (text: string, metadata: VoiceMessageMetadata) => {
       // One send at a time, typed or spoken: the staged files go with exactly one message.
       if (pendingRef.current) return false;
@@ -1991,12 +2006,18 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     appendToDraft(words);
     return true;
   };
-  const sendKeptVoiceText = async (words: string): Promise<boolean> => {
+  const sendKeptVoiceText = async (
+    words: string,
+    extraMetadata?: Record<string, unknown> | null,
+  ): Promise<boolean> => {
     // A send whose outcome is still unknown (`sendDisabled`) holds every other send back, this one too.
     if (pendingRef.current || disabledRef.current || sendDisabled) return false;
     pendingRef.current = true;
     try {
-      return (await onSend(words, [], undefined, VOICE_MESSAGE_METADATA)) !== false;
+      const metadata = extraMetadata && Object.keys(extraMetadata).length > 0
+        ? { ...extraMetadata, ...VOICE_MESSAGE_METADATA }
+        : VOICE_MESSAGE_METADATA;
+      return (await onSend(words, [], undefined, metadata)) !== false;
     } catch {
       return false;
     } finally {
@@ -2800,14 +2821,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // While the microphone is open, locked, interrupted, or settling, the box stays above the shield
   // and halo so the live recorder bar and its Send button remain bright and interactive.
   const holdRaised = (
-    hold.phase === 'listening'
+    hold.phase === 'starting'
+    || hold.phase === 'listening'
     || hold.phase === 'recording'
     || hold.phase === 'armed'
     || hold.phase === 'locked'
     || hold.phase === 'interrupted'
     || hold.phase === 'settling'
   );
-  const holdLiveScale = hold.phase === 'listening' || hold.phase === 'recording' || hold.phase === 'armed' || hold.phase === 'locked';
+  const holdLiveScale = hold.phase === 'starting' || hold.phase === 'listening' || hold.phase === 'recording' || hold.phase === 'armed' || hold.phase === 'locked';
   const holdLayer = mediaEnabled && (
     <ComposerHoldCard
       hold={hold}
@@ -2815,7 +2837,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       to={holdTarget}
       attachments={readyAttachments.map((attachment) => attachment.name)}
       onEditFirst={putHeardInDraft}
-      pending={{ target: voiceKeepTarget, onInsert: insertKeptVoiceText, onSend: sendKeptVoiceText }}
+      pending={{
+        target: voiceKeepTarget,
+        onInsert: insertKeptVoiceText,
+        onSend: sendKeptVoiceText,
+        ...(readHeldRevision ? { readSendMetadata: readHoldSendMetadata } : {}),
+      }}
     />
   );
   const holdSurface = mediaEnabled && (
@@ -2828,6 +2855,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       over={hold.over}
       seconds={hold.seconds}
       level={hold.level}
+      starting={hold.micStarting}
       canSend={Boolean(hold.text.trim())}
       onSendLocked={hold.sendLocked ?? hold.sendInterrupted}
       onOverlayError={hold.discard}

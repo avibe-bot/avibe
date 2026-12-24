@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import threading
+import weakref
 from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
@@ -147,6 +148,38 @@ async def test_a_refused_request_keeps_the_exact_bytes_sent_with_typed_facts_onl
     assert SECRET not in text and PROMPT not in text and "?" not in meta["request"]["url"]
     for path in (store.root, directory, *(directory / name for name in (REQUEST_FILE, RESPONSE_FILE, META_FILE))):
         assert private_fs.is_private(path, os.lstat(path).st_mode), path
+
+
+@pytest.mark.parametrize("protocol", ENDPOINTS)
+async def test_wire_tree_released_before_stream_failure_keeps_exact_artifact(store, protocol, monkeypatch):
+    import importlib
+
+    module = importlib.import_module(f"core.agent_core.ai.{protocol}")
+    render = module.wire_request
+    trees = []
+    alive = []
+
+    class Body(dict):
+        pass
+
+    def tracked(*args, **kwargs):
+        wire = render(*args, **kwargs)
+        body = Body(wire.body)
+        trees.append(weakref.ref(body))
+        return replace(wire, body=body)
+
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": keep-alive\n\n"
+            alive.extend(ref() is not None for ref in trees)
+            raise httpx.ReadError("fixture disconnect")
+
+    monkeypatch.setattr(module, "wire_request", tracked)
+    sent, events = await _run(_direct_request(protocol), lambda _: httpx.Response(200, stream=BrokenStream()), store)
+    assert alive == [False]
+    assert isinstance(events[-1], ProviderError)
+    meta, = _kept(store)
+    _assert_request(store, meta, sent[0])
 
 
 async def test_a_request_that_never_got_a_response_is_kept_as_a_network_error(store):

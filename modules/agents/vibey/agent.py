@@ -105,7 +105,7 @@ from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
-from core.message_dispatcher import should_retry_silent_reply, turn_owes_direct_reply
+from core.message_dispatcher import turn_owes_direct_reply
 from core.reply_enhancer import process_reply, strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
@@ -878,38 +878,41 @@ class VibeyAgent(BaseAgent):
                 WHERE terminal_outcome = 'canceled'
                   AND backend = 'vibey'
                   AND state = 'terminal'
-            ), latest AS (
-                SELECT interrupted_sessions.session_id AS session_id,
-                       (
-                           SELECT messages.context_seq
-                           FROM messages
-                           WHERE messages.session_id = interrupted_sessions.session_id
-                             AND messages.context_seq IS NOT NULL
-                             AND messages.type IN ('assistant', 'output', 'result', 'error')
-                           ORDER BY messages.context_seq DESC
-                           LIMIT 1
-                       ) AS seq
-                FROM interrupted_sessions
             )
-            SELECT latest.session_id
-            FROM latest
-            JOIN messages
-              ON messages.session_id = latest.session_id
-             AND messages.context_seq = latest.seq
-            WHERE (
-                SELECT count(*)
-                FROM json_each(
-                    CASE WHEN json_valid(messages.content_json) = 1
-                         THEN messages.content_json ELSE '{{}}' END,
-                    '$.model.message.content'
-                ) AS blocks
-                WHERE json_extract(blocks.value, '$.type') = 'tool_call'
-            ) > (
-                SELECT count(*)
-                FROM agent_events
-                WHERE agent_events.session_id = messages.session_id
-                  AND agent_events.event_type = 'tool_result'
-                  AND agent_events.context_seq > messages.context_seq
+            SELECT interrupted_sessions.session_id
+            FROM interrupted_sessions
+            WHERE EXISTS (
+                -- Read the payload once. Select the latest response BEFORE
+                -- filtering: a later error/result can replace an open call.
+                SELECT 1 FROM (
+                    SELECT context_seq, content_json
+                    FROM messages
+                    WHERE messages.session_id = interrupted_sessions.session_id
+                      AND context_seq IS NOT NULL
+                      AND type IN ('assistant', 'output', 'result', 'error')
+                    ORDER BY context_seq DESC
+                    LIMIT 1
+                ) AS tail
+                -- Most responses contain one text block. SQLite can reuse
+                -- the parsed document without materializing that block via
+                -- json_each and then parsing its (possibly large) value again.
+                WHERE CASE
+                    WHEN NOT json_valid(tail.content_json) THEN 0
+                    WHEN json_array_length(tail.content_json, '$.model.message.content') = 1
+                         AND json_type(tail.content_json, '$.model.message.content[0]') = 'object'
+                        THEN json_extract(tail.content_json, '$.model.message.content[0].type') = 'tool_call'
+                    ELSE (
+                        SELECT count(*)
+                        FROM json_each(tail.content_json, '$.model.message.content') AS blocks
+                        WHERE json_extract(blocks.value, '$.type') = 'tool_call'
+                    )
+                END > (
+                    SELECT count(*)
+                    FROM agent_events
+                    WHERE agent_events.session_id = interrupted_sessions.session_id
+                      AND agent_events.event_type = 'tool_result'
+                      AND agent_events.context_seq > tail.context_seq
+                )
             )
             """
         )
@@ -1403,15 +1406,13 @@ class VibeyAgent(BaseAgent):
         """
         suite = self._tools()
 
-        async def retry_silent_reply(message: AssistantMessage) -> bool:
+        async def discard_blank_final() -> bool:
             turn_id = (request.context.platform_specific or {}).get("turn_token")
-            return bool(turn_id) and await should_retry_silent_reply(
-                request.context, self._engine, turn_id, render_text(message),
-            )
+            return bool(turn_id) and await turn_owes_direct_reply(request.context, self._engine, turn_id)
 
         agent = Agent(
             session_id=session_id,
-            retry_silent_reply=retry_silent_reply,
+            discard_blank_final=discard_blank_final,
             models=router,
             tools=(),
             hooks=(),

@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MethodType
 from typing import Any, Awaitable, Callable, Collection, Final, Iterable, Literal, Mapping, NamedTuple, Optional, Protocol, Sequence, cast
 from urllib.parse import urlsplit
 
@@ -80,6 +81,7 @@ from vibe.model_hub_runtime.client import RESPONSE_TOO_LARGE
 from vibe.model_hub_runtime.api_key_vendors import (
     api_key_vendor_catalog,
     catalog_api_key_vendor_label,
+    official_api_key_hosts,
     pinned_api_key_protocol,
     search_service,
 )
@@ -237,6 +239,7 @@ from .pricing import (
 )
 from . import card_action
 from .card_fences import CardFences
+from .balance import BalanceBook
 from .quota import QuotaSourceRef, SubscriptionQuotaCache, SubscriptionQuotaError
 from .provenance import (
     PROVENANCE_WRITE_COALESCE_SECONDS,
@@ -407,7 +410,7 @@ def _storable_backend_model_metadata(
 def _cached_models_dev_catalog() -> Mapping[str, Any]:
     from vibe.models_dev_catalog import load_models_dev_catalog_with_date
 
-    return load_models_dev_catalog_with_date()[0]
+    return load_models_dev_catalog_with_date(projected=True)[0]
 
 
 def _with_text_only_models(
@@ -439,7 +442,7 @@ def _with_text_only_models(
                 model_ids.setdefault(provider, []).extend((*binding.model_ids, *binding.route_model_ids))
         if not model_ids:
             return bindings
-        catalog = cached_models_dev_catalog()
+        catalog = cached_models_dev_catalog(projected=True)
         text_only = {
             provider: text_only_model_ids(provider, ids, catalog) for provider, ids in model_ids.items()
         }
@@ -508,6 +511,7 @@ _SOURCE_PROBE_TIMEOUT_SECONDS = 60
 _BACKGROUND_DISCOVERY_INTERVAL = timedelta(hours=6)
 _BACKGROUND_DISCOVERY_JITTER = 0.2
 _BACKGROUND_DISCOVERY_TICK = timedelta(minutes=5)
+_BALANCE_TICK = timedelta(minutes=5)
 _BACKGROUND_DISCOVERY_RETRY_BASE = timedelta(minutes=15)
 _BACKGROUND_DISCOVERY_RETRY_CAP = timedelta(hours=6)
 # A viewer of Source inventory asks for listings at most this old.
@@ -1112,7 +1116,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._runtime_install_reconcile_lock = asyncio.Lock()
         self._runtime_install_reconciled = False
         self._runtime_lifecycle_lock = asyncio.Lock()
-        self._runtime_resume_task: asyncio.Task[None] | None = None
+        self._runtime_resume_task: asyncio.Task[bool | None] | None = None
+        self._startup_wait_deadline: float | None = None
+        self._startup_wait_stopped = asyncio.Event()
         self._runtime_resume_authorized = False
         self._runtime_resume_failed = False
         self._runtime_resume_deferred = False
@@ -1147,6 +1153,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             monotonic=lambda: self.monotonic(),
             cache_path=events.path.parent / "model_hub_quota_cache.json",
         )
+        self.balance = BalanceBook(
+            recognize=self._recognize_relay,
+            fetch=self._fetch_balance,
+            now=lambda: self.now(),
+            official_hosts=official_api_key_hosts,
+            cache_path=events.path.parent / "model_hub_balances.json",
+        )
+        self._balance_task: asyncio.Task[None] | None = None
         # A cached copy only: the picker read must not wait on the network.
         self.models_dev_catalog: Callable[[], Mapping[str, Any]] = models_dev_catalog or (
             lambda: _cached_models_dev_catalog()
@@ -1860,7 +1874,36 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # but that durable ownership does not permit another credential.
             raise ModelHubError("engine_down", status=503)
 
-    async def _prepare_engine_for_demand(self, *, already_synced: bool = False) -> None:
+    async def _wait_for_startup(self, resume: asyncio.Task[bool | None]) -> None:
+        stopped = self._startup_wait_stopped
+        withdrawn = getattr(self.adapter, "withdrawn", None)
+        if stopped.is_set() or (withdrawn is not None and withdrawn.is_set()) or not self.store.load().enabled:
+            return
+        clock = asyncio.get_running_loop().time
+        start = clock()
+        self._startup_wait_deadline = self._startup_wait_deadline or start + 10.0
+        remaining = self._startup_wait_deadline - start
+        if remaining <= 0:
+            return
+        interrupts = [asyncio.create_task(event.wait()) for event in (stopped, withdrawn) if event is not None]
+        outcome = "stopped"
+        try:
+            done, _ = await asyncio.wait([resume, *interrupts], timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if stopped.is_set() or (withdrawn is not None and withdrawn.is_set()):
+                raise ModelHubError("engine_down" if stopped.is_set() else "engine_withdrawn", status=503)
+            if resume not in done:
+                outcome = "timed_out"
+            elif not resume.cancelled():
+                outcome = "ready" if resume.exception() is None and resume.result() else "failed"
+        finally:
+            for waiter in interrupts:
+                waiter.cancel()
+            logger.info("Model Hub startup wait outcome=%s elapsed_ms=%d", outcome, round((clock() - start) * 1000))
+
+    async def _prepare_engine_for_demand(self, *, already_synced: bool = False, wait_for_resume: bool = True) -> None:
+        resume = self._runtime_resume_task
+        if wait_for_resume and resume is not None and not resume.done() and self._runtime_resume_authorized:
+            await self._wait_for_startup(resume)
         try:
             await self._ensure_runtime_dependency()
             repaired = await self._repair_stored_model_ids()
@@ -1874,6 +1917,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._engine_preparation_failed = False
 
     async def stop(self) -> None:
+        self._startup_wait_stopped.set()
         task = self._migration_task
         if task is not None and not task.done():
             try:
@@ -1895,18 +1939,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             await await_owned_task(resume)
         discovery, self._background_discovery_task = self._background_discovery_task, None
         viewed, self._viewed_discovery_task = self._viewed_discovery_task, None
+        balance, self._balance_task = self._balance_task, None
         if self._background_discovery_stop is not None:
             self._background_discovery_stop.set()
         # Background listings never start the engine, and an upstream listing
         # is cancelled outright. An engine listing's worker is owned and
         # bounded, so these return only once nothing still uses the engine
         # that `adapter.stop()` retires.
-        retiring = [task for task in (discovery, viewed, *self._search_reenable_checks.values())
+        retiring = [task for task in (discovery, viewed, balance, *self._search_reenable_checks.values())
                     if task is not None and not task.done()]
         for task in retiring:
             task.cancel()
         await asyncio.gather(*retiring, return_exceptions=True)
         await self.quota.close()
+        await self.balance.close()
         close_provenance = getattr(self.provenance, "close", None)
         if callable(close_provenance):
             await asyncio.to_thread(close_provenance)
@@ -5758,8 +5804,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         from vibe.models_dev_catalog import cached_models_dev_catalog, models_dev_metadata_matches
 
         try:
-            catalog = self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog()
-            return models_dev_metadata_matches(model_ids, dict(catalog))
+            catalog = self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog(projected=True)
+            return models_dev_metadata_matches(model_ids, catalog)
         except Exception as exc:  # noqa: BLE001 - optional metadata never fails a read
             logger.info("Model Hub candidates have no models.dev metadata: %s", type(exc).__name__)
             return {}
@@ -8020,10 +8066,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 to_source=source_id, to_label=source.display_name, now=self.now(),
             )
 
-    async def _publish_verified_route_inference(self, backend: str, model_id: str) -> None:
+    async def _publish_verified_route_inference(
+        self, backend: str, model_id: str, observed_at: datetime | None = None,
+    ) -> None:
         if self.on_verified_route_inference is not None:
             try:
-                await self.on_verified_route_inference(backend, model_id, self.now())
+                await self.on_verified_route_inference(backend, model_id, observed_at or self.now())
             except Exception:
                 logger.exception("Could not record qualifying Model Hub recovery for held Harness inputs")
 
@@ -8041,11 +8089,44 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             "Model Hub route verification skipped: reason=%s route=%s generation=%s", reason, route, generation,
         )
 
+    async def _probe_route_verification(self, backend: str, model_id: str) -> tuple[bool, datetime | None]:
+        """Return whether to verify and the pre-probe time for the Harness observation fence."""
+        callback = self.on_verified_route_inference
+        if callback is None:
+            return False, None
+        from core.session_turns import SessionTurnManager
+
+        # Only the Harness recorder has a known no-op condition. Wrappers,
+        # mocks and other consumers must still receive every qualifying proof.
+        if type(callback) is not MethodType or callback.__func__ is not SessionTurnManager.record_verified_outage_recovery:
+            return True, None
+        observed_at = self.now()
+        try:
+            waiting = await callback.__self__.has_waiting_outage_route(backend, model_id)
+        except Exception:
+            return True, observed_at  # The normal publication path owns failure handling.
+        return waiting is not False or callback is not self.on_verified_route_inference, observed_at
+
     async def _record_recovery_success(
         self, source_id: str, generation: int | None, *, backend: EventAgent, model_id: str,
         tested_source: ModelHubSourceConfig | None = None, target_model_id: str | None = None,
     ) -> None:
         target = target_model_id or model_id
+        observed_at = None
+        self.balance.served(source_id)
+        if tested_source is None and generation is not None and not self.recovery.has_pending_state(source_id, target):
+            # A probe may yield. Never let its latency qualify an observation
+            # for a newer hold, and check live and persisted health after it.
+            needs_verification, observed_at = await self._probe_route_verification(backend, model_id)
+            if not needs_verification:
+                # The production store serves a stat-validated, immutable snapshot.
+                source = next((item for item in self.store.load().sources if item.id == source_id), None)
+                if (
+                    source is not None and source.supply_channel == "hub"
+                    and source.state.status in {"active", "standby"} and target not in source.model_states
+                    and not self.recovery.has_pending_state(source_id, target)
+                ):
+                    return
         async with self._mutation_lock:
             config = self.store.load()
             source = next((item for item in config.sources if item.id == source_id), None)
@@ -8087,7 +8168,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 if source.state_for(target).status in {"needs_action", "error"}:
                     self._log_skipped_route_verification("source_blocked", backend, model_id, generation)
                     return
-                await self._publish_verified_route_inference(backend, model_id)
+                await self._publish_verified_route_inference(backend, model_id, observed_at)
                 recovered = self.recovery.succeeded(source, target)
                 if recovered and target in source.model_states:
                     updated = self._replace_source(config, source.with_model_state(target, None))

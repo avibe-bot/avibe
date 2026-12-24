@@ -11,6 +11,7 @@ import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizatio
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
+import { invalidateEffortMenus } from '../../lib/modelLabelMemory';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { modelsApi } from '../settings/models/modelsApi';
 import { AgentsPage } from './AgentsPage';
@@ -62,6 +63,21 @@ afterEach(() => {
   vi.restoreAllMocks();
   showToast.mockReset();
   modelCatalog = { models: [] };
+  invalidateEffortMenus();
+});
+
+// AgentDetailPanel loads its backend catalog in a passive useEffect; until that
+// effect commits (`effortsAnswered === true`), `[data-effort-field]` already
+// exists in the DOM with the backend's disabled fallback ladder. Wait for the
+// catalog-backed buttons to become enabled before asserting localized choices,
+// aliases, or refusal badges.
+const findReadyEffortField = () => waitFor(() => {
+  const node = document.querySelector('[data-effort-field]') as HTMLElement | null;
+  expect(node).not.toBeNull();
+  const buttons = within(node as HTMLElement).getAllByRole('button') as HTMLButtonElement[];
+  expect(buttons.length).toBeGreaterThan(0);
+  expect(buttons.every((button) => !button.disabled)).toBe(true);
+  return node as HTMLElement;
 });
 
 function mountAgentsPage(agent: VibeAgentBrief, updateVibeAgent = vi.fn().mockResolvedValue({ ok: true })) {
@@ -153,11 +169,7 @@ describe('AgentsPage reasoning-effort labels', () => {
 
       const { updateVibeAgent } = mountAgentsPage(sampleAgent);
 
-      const effortField = await waitFor(() => {
-        const node = document.querySelector('[data-effort-field]') as HTMLElement | null;
-        expect(node).not.toBeNull();
-        return node as HTMLElement;
-      });
+      const effortField = await findReadyEffortField();
 
       expect(within(effortField).getAllByRole('button').map((button) => button.textContent)).toEqual(expectedButtons);
       // List row stays a monospace id line (`model · raw_effort`), not localized prose.
@@ -169,12 +181,9 @@ describe('AgentsPage reasoning-effort labels', () => {
 
       // A refused saved effort uses the same localized label.
       cleanup();
+      invalidateEffortMenus();
       mountAgentsPage({ ...sampleAgent, reasoning_effort: 'minimal' });
-      const refusedField = await waitFor(() => {
-        const node = document.querySelector('[data-effort-field]') as HTMLElement | null;
-        expect(node).not.toBeNull();
-        return node as HTMLElement;
-      });
+      const refusedField = await findReadyEffortField();
       expect(within(refusedField).getByText(refusedLabel, { exact: true }).getAttribute('title')).toBeTruthy();
     },
   );
@@ -195,17 +204,14 @@ describe('AgentsPage reasoning-effort labels', () => {
       };
 
       mountAgentsPage({ ...sampleAgent, reasoning_effort: 'xhigh' });
-      const effortField = await waitFor(() => {
-        const node = document.querySelector('[data-effort-field]') as HTMLElement | null;
-        expect(node).not.toBeNull();
-        return node as HTMLElement;
-      });
+      const effortField = await findReadyEffortField();
       expect(within(effortField).getByRole('button', { name: activeLabel, exact: true }).className).toContain('bg-mint-soft');
       expect(within(effortField).queryByRole('button', { name: aliasLabel, exact: true })).toBeNull();
       expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
 
       // When both alias and target are omitted, the refused badge uses the localized saved alias label.
       cleanup();
+      invalidateEffortMenus();
       modelCatalog = {
         models: ['gemini-4-carbon'],
         reasoningOptions: {
@@ -214,11 +220,7 @@ describe('AgentsPage reasoning-effort labels', () => {
         effortMenus: { 'gemini-4-carbon': { omitted: ['high', 'xhigh'], not_on: {}, aliases: { xhigh: 'high' } } },
       };
       mountAgentsPage({ ...sampleAgent, reasoning_effort: 'xhigh' });
-      const refusedField = await waitFor(() => {
-        const node = document.querySelector('[data-effort-field]') as HTMLElement | null;
-        expect(node).not.toBeNull();
-        return node as HTMLElement;
-      });
+      const refusedField = await findReadyEffortField();
       expect(within(refusedField).getByText(aliasLabel, { exact: true }).getAttribute('title')).toBeTruthy();
       expect(screen.getByText('gemini-4-carbon · xhigh')).toBeTruthy();
     },

@@ -13,6 +13,8 @@ positive or assume that an existing head is still live.
 
 ## Invariants
 
+- A message under which a person has written can no longer be changed, whoever wrote it. Only the owner's reply freezes the version his device had and can split it. In a Bot shared with another member, that member's answer can therefore still end up under an older version than the one they read, when the owner's first stale reply restores it; no words are lost.
+
 - A newly queryable Vibey result reserves a non-editable pending head before
   its Web receipt. Its matching delivery keeps a concurrent freeze. Real
   outward speech supersedes earlier speech, even if the new display cannot
@@ -74,6 +76,7 @@ onto eligible messages. Edits are atomic; no operation in progress is exposed.
 Server snapshots and attempt details are not display data. A revision never
 orders the conversation. Clients discard strictly older revisions and accept
 equal-revision updates such as a button choice.
+Only a split's successor `output` carries top-level `revision_successor: true`, for every reader even with editing disabled.
 
 The first served revision and `mark_read: false` ship together. Only literal
 false on the existing mark-read POST observes without clearing unread messages.
@@ -93,11 +96,37 @@ use the existing event stream. An accepted split emits its new, already-read
 output immediately after the owner input. No second result, push or badge.
 Reload after a dropped event; publishing is not a condition of committing.
 
-## Dependent work
+## Command transaction
 
-Expose changes only through authorized, attempt-bound operations with receipt
-replay. Check route, generation, root, author and freeze again. Consume unread
-once on withdrawal and pass that fact to the post-commit publisher.
+`room.rewrite` and `room.withdraw` address `message_id@revision`. The reference
+is not a credential. The existing verified CLI invocation supplies the caller
+Session; local processes running as the same owner are trusted. There is no
+per-process or per-attempt fence. A remaining process in that Session can use
+a matching reference during another eligible Turn.
+
+Decode the complete input before taking the SQLite writer. Under it require
+owner, chat and Agent access, visible Bot and same author in that Session.
+An exact Session, message, base, verb and body replay returns only its original
+receipt, even after disabling, a freeze or Turn end. Otherwise check the
+enabled switch, active Turn, IM provenance, freeze, generation, branch, head
+and revision. The controller's current reply-enhancements setting determines
+whether trailing buttons are parsed.
+One conditional replacement writes snapshot, receipt, display and head. An
+unread withdrawal consumes unread once. Defer publication until commit; a
+lost response is recoverable by repeating the same operation.
+
+The execution copy of a scheduled Harness batch can receive one current
+reference at start or steer, never beside an unscheduled Show action or
+in a Turn that has accepted a person's input. It grants nothing. Receipt,
+offer and command check the same
+stored route, including accepted and in-flight steers. A quota continuation
+inherits all its cuts, not just its Harness label. A Retry or carried input
+keeps the route of its source. Follow at most eight predecessor Turns in the
+same Session; unreadable, missing or excessive ancestry prevents editing.
+A refused steer still carries its original snapshot when it is queued.
+Work that an IM Turn started itself, a delegated run, a Task or a Watch, comes back as an ordinary Harness input without a stored link to its origin; the Bot can change its message in that later Turn.
+
+## Before enabling
 
 Before enabling editing, exercise a queued stale button answer across lost
 acknowledgement and restart. Require one input, one successor and no second

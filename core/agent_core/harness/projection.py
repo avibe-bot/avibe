@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
 from core.agent_core.ai.provider import OPAQUE_PAYLOADS
+from core.agent_core.cloning import clone_message, clone_messages
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import (
     AssistantMessage,
@@ -341,7 +342,18 @@ def context_view(entries: Sequence[ContextEntry], *, fork_point: Optional[int] =
     row retains its existing borrowed ownership.
     """
     view = _borrowed_context_view(entries, fork_point=fork_point)
-    return replace(view, units=deepcopy(view.units), state=deepcopy(view.state))
+
+    def detach(row: ContextEntry | None, shown: Message) -> tuple[ContextEntry | None, Message]:
+        message = clone_message(shown)
+        if row is None:
+            return None, message
+        # Preserve the row/message alias, except for edited results whose row still holds the original.
+        assert row.message is not None
+        original = message if row.message is shown else clone_message(row.message)
+        return replace(row, message=original, payload=deepcopy(row.payload)), message
+
+    units = tuple(replace(unit, entries=tuple(detach(*pair) for pair in unit.entries)) for unit in view.units)
+    return replace(view, units=units, state=deepcopy(view.state))
 
 
 def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optional[int] = None) -> ContextView:
@@ -454,7 +466,7 @@ def project(
     detached objects can change persisted rows.
     """
     view = context_view(entries, fork_point=fork_point)
-    messages = (*deepcopy(tuple(rehydrated)), *view.messages)
+    messages = (*clone_messages(rehydrated), *view.messages)
     return Projection(system, messages, view.context_seq, view.state, view.opaque_refused)
 
 

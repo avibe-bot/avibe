@@ -225,10 +225,13 @@ export function PendingVoiceTakes({
   target,
   onInsert,
   onSend,
+  readSendMetadata,
 }: {
   target: string | null;
   onInsert: (text: string) => boolean;
-  onSend?: (text: string) => Promise<boolean>;
+  onSend?: (text: string, extraMetadata?: Record<string, unknown> | null) => Promise<boolean>;
+  /** Extra metadata captured synchronously inside the Send click, before the async take claim. */
+  readSendMetadata?: () => Record<string, unknown> | null | undefined;
 }) {
   const takes = useKeptVoiceTakes(target);
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
@@ -267,7 +270,13 @@ export function PendingVoiceTakes({
             }}
             onSend={onSend && take.intent === 'send'
               ? () => {
-                  if (desktopVoiceLock.allowed() && text) void landVoiceTake(take.id, () => desktopVoiceLock.allowed() ? onSend(text) : Promise.resolve(false));
+                  if (!desktopVoiceLock.allowed() || !text) return;
+                  const extraMetadata = readSendMetadata?.() ?? null;
+                  void landVoiceTake(take.id, () =>
+                    desktopVoiceLock.allowed()
+                      ? (extraMetadata ? onSend(text, extraMetadata) : onSend(text))
+                      : Promise.resolve(false),
+                  );
                 }
               : undefined}
           />

@@ -39,7 +39,7 @@ import { canMarkConversationRead, usePageActive, usePagePresented } from '../../
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
-import { needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
+import { isRetryInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
 import { RestorePointsPanel } from './RestorePointsPanel';
@@ -71,6 +71,10 @@ import {
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
+import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
+import type { TopicPlace } from '../../lib/topicList/types';
+import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
+import { isMovableTopicSession } from './topics/topicMenuPolicy';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -627,6 +631,8 @@ export const ChatPage: React.FC = () => {
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
   const reviseLatestEnabled = useReviseLatestEnabled();
+  const topicListEnabled = useTopicListEnabled();
+  const [moveDialogSessionId, setMoveDialogSessionId] = useState<string | null>(null);
   const chatSurfaceVisible =
     pagePresented &&
     routeSurfaceActive &&
@@ -798,6 +804,18 @@ export const ChatPage: React.FC = () => {
     if (!historicalWindowRef.current) return voiceContextFromMessages(messagesRef.current);
     return sessionId ? loadVoiceContext(api.listSessionMessages, sessionId) : undefined;
   }, [api, sessionId]);
+  // Held-revision witness for this chat's composer (hold-to-talk press and
+  // kept voice take Send click): the newest Bot message revision held right
+  // now, or null when the switch is off, the window is historical, or the
+  // newest Bot message carries no revision.
+  const readHeldRevision = useCallback(
+    (): HeldRevision | null =>
+      latestHeldBotRevision(messagesRef.current, {
+        reviseLatestEnabled,
+        historicalWindow: historicalWindowRef.current,
+      }),
+    [reviseLatestEnabled],
+  );
   const oldestLoadedIdRef = useRef<string | null>(null);
   const newestLoadedIdRef = useRef<string | null>(null);
   // Owned here but driven by the Transcript scroller (which reads/writes it in
@@ -1303,11 +1321,7 @@ export const ChatPage: React.FC = () => {
     // A run the list already shows opens as running: the dots and Stop are in
     // place at once, and the bootstrap's turn state corrects them. The list's
     // live row wins over the snapshot's; a Session it shows idle opens idle.
-    const projectsTree = getProjectsTree();
-    const projectId = snapshot.session.project_id;
-    const listed = projectId
-      ? projectsTree?.sessionsOf(projectId).sessions?.find((row) => row.id === snapshot.session.id)
-      : undefined;
+    const listed = listedSession(getProjectsTree(), snapshot.session.id, snapshot.session.project_id);
     if (!turnKnownRef.current && (listed ?? snapshot.session).agent_status === 'running') {
       workingSeededRef.current = true;
       // Not a send: no registration grace holds back an idle answer.
@@ -1449,11 +1463,26 @@ export const ChatPage: React.FC = () => {
   // before a render is in what that render shows unless it was dropped.
   const liveMessageIdsRef = useRef(new Set<string>());
   const isLiveMessage = useCallback((id: string) => liveMessageIdsRef.current.has(id), []);
+  // Revisions raised by a LIVE `message.updated` SSE event (never reads/bootstrap/catch-up).
+  // Cleared in `useLayoutEffect` below, which runs right after Transcript's `afterCommit`.
+  const liveRevisionsRef = useRef(new Map<string, number>());
+  const isLiveRevision = useCallback(
+    (id: string, revision: number) => liveRevisionsRef.current.get(id) === revision,
+    [],
+  );
+  const getPendingLiveRevisions = useCallback(
+    (): ReadonlyMap<string, number> => liveRevisionsRef.current,
+    [],
+  );
   useLayoutEffect(() => {
     const live = liveMessageIdsRef.current;
-    if (live.size === 0) return;
-    const shown = new Set(transcriptRows.map((row) => row.id));
-    for (const id of live) if (!shown.has(id)) live.delete(id);
+    if (live.size > 0) {
+      const shown = new Set(transcriptRows.map((row) => row.id));
+      for (const id of live) if (!shown.has(id)) live.delete(id);
+    }
+    if (liveRevisionsRef.current.size > 0) {
+      liveRevisionsRef.current.clear();
+    }
   }, [transcriptRows]);
   const appendMessage = useCallback((msg: WorkbenchMessage) => {
     liveMessageIdsRef.current.add(msg.id);
@@ -2597,6 +2626,7 @@ export const ChatPage: React.FC = () => {
     liveRowRouteRef.current = null;
     setSessionCanChat(false);
     liveMessageIdsRef.current = new Set();
+    liveRevisionsRef.current.clear();
     pendingUnheldRevisionsRef.current.clear();
     setMessages([]);
     setHydratedTranscriptSessionId(null);
@@ -2723,22 +2753,21 @@ export const ChatPage: React.FC = () => {
         } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
-          if (
-            nextRev !== null &&
-            nextRev > 1 &&
-            msg.withdrawn !== true &&
-            (heldRev === null || nextRev > heldRev)
-          ) {
-            const scroller = transcriptScrollRef.current;
-            const bubble =
-              cb.chatSurfaceVisible && scroller
-                ? scroller.querySelector(
-                    `[data-message-id="${CSS.escape(msg.id)}"] [data-message-bubble]`,
-                  )
-                : null;
-            if (isElementPartlyInScrollViewport(bubble, scroller)) {
-              if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
-                scheduleSeenRevisionsFlushRef.current();
+          if (nextRev !== null && nextRev > 1 && (heldRev === null || nextRev > heldRev)) {
+            liveRevisionsRef.current.set(msg.id, nextRev);
+            if (msg.withdrawn !== true) {
+              const scroller = transcriptScrollRef.current;
+              const rowEl =
+                cb.chatSurfaceVisible && scroller
+                  ? scroller.querySelector(`[data-message-id="${CSS.escape(msg.id)}"]`)
+                  : null;
+              // Withdrawn rows render head-only with no bubble; fall back to the
+              // row itself so a restore after withdrawal counts as watched.
+              const target = rowEl?.querySelector('[data-message-bubble]') ?? rowEl;
+              if (isElementPartlyInScrollViewport(target, scroller)) {
+                if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
+                  scheduleSeenRevisionsFlushRef.current();
+                }
               }
             }
           }
@@ -3030,10 +3059,13 @@ export const ChatPage: React.FC = () => {
       // brings it (usePendingSends). Quick-reply clicks tag the row with the
       // agent message they answer, so the choice can be derived on reload.
       const clientId = newClientMessageId();
-      // Held-revision witness: set in two places only — quick-reply taps
-      // (`metadata.held_revision`) and typed composer sends (newest Bot message
-      // revision held at this click; omitted for voice, historical windows,
-      // switch off, or when that row has no revision).
+      // Held-revision witness: quick-reply taps, hold-to-talk presses, and kept
+      // voice sends carry explicit `metadata.held_revision` captured when the
+      // user began to answer (voice sends without one — e.g. nothing captured
+      // at press — omit it and never fall back to newest at send time); typed
+      // composer sends read the newest Bot message held at this click. Omitted
+      // when `revise_latest` is off, in a historical window, or when that row
+      // carries no revision.
       let heldRevision: HeldRevision | null = null;
       if (reviseLatestEnabled) {
         const explicitHeld = parseHeldRevision(metadata?.held_revision);
@@ -4247,6 +4279,18 @@ export const ChatPage: React.FC = () => {
     // keep any newly materialized route in the header.
     void refreshSessionRowRef.current();
   }, [installServerSession, refreshSessionRowRef]);
+  const canMoveTopic = topicListEnabled && metadataWritable && isMovableTopicSession(session, botConversation);
+  const handleSessionMoveStart = useCallback(() => {
+    const id = sessionIdRef.current;
+    if (id) setMoveDialogSessionId(id);
+  }, []);
+  const handleTopicMoved = useCallback(
+    (movedSessionId: string, to: TopicPlace) => {
+      handleSessionPatched({ project_id: to }, movedSessionId);
+    },
+    [handleSessionPatched],
+  );
+  const moveDialogOpen = canMoveTopic && session != null && moveDialogSessionId === session.id;
   const {
     actions: sessionActions,
     archiveDialog: sessionArchiveDialog,
@@ -4260,6 +4304,7 @@ export const ChatPage: React.FC = () => {
     // Rename focuses the header's existing click-to-edit title instead of adding
     // a second editor for the same field.
     onRenameStart: handleSessionRenameStart,
+    onMoveStart: canMoveTopic ? handleSessionMoveStart : undefined,
     onOpenSession: handleSessionOpen,
     onArchived: handleSessionArchived,
     // The provider cache feeds the sidebar, not this page's own session copy. The
@@ -4476,10 +4521,14 @@ export const ChatPage: React.FC = () => {
   }, [setSearchParams]);
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
   // what the user sent, and anything else, stays in the strip. Only the rows drawn
-  // change: Send now still acts on the real queue head.
+  // change: Send now still acts on the real queue head, and a hidden row that is held
+  // still makes the strip say why (QueueStrip).
   const shownQueueRows = useMemo(() => {
     if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
-    const strip = stripRows.filter((row) => !isSendingRow(row));
+    // A Retry input stays out of the strip unless it is held, when it carries the hold's reason.
+    const strip = stripRows.filter(
+      (row) => !isSendingRow(row) && !(isRetryInput(row) && row.requires_explicit_retry !== true),
+    );
     const visible = details.harnessMessages
       ? strip
       : strip.filter((row) => chatRowKind(row).kind !== 'harness');
@@ -4950,6 +4999,8 @@ export const ChatPage: React.FC = () => {
           findOverlay={transcriptFindOverlay}
           messages={transcriptRows}
           isLiveMessage={isLiveMessage}
+          isLiveRevision={isLiveRevision}
+          getPendingLiveRevisions={getPendingLiveRevisions}
           skeleton={Boolean(chatSnapshotView?.partial)}
           pendingIds={pendingRowIds}
           sentRowFollow={sentRowFollow}
@@ -5033,6 +5084,7 @@ export const ChatPage: React.FC = () => {
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
+          readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
           onStop={isBotTarget && !canManageBots ? undefined : stopMessage}
           busy={working}
@@ -5075,6 +5127,13 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
+      {moveDialogOpen && session && (
+        <ChatTopicMoveHost
+          session={session}
+          onClose={() => setMoveDialogSessionId(null)}
+          onMoved={handleTopicMoved}
+        />
+      )}
       {conversationBotName && (
         <ResetConversationDialog
           open={resetDialogOpen}

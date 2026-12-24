@@ -495,14 +495,20 @@ async def test_read_stats_stay_behind_control_ipc_auth():
         assert "operations" in response.json()
 
 
-def test_health_endpoint(monkeypatch):
+@pytest.mark.parametrize("channel_active", [False, True])
+def test_health_endpoint(monkeypatch, channel_active):
+    from core import device_channel_release
+
     monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    monkeypatch.setattr(device_channel_release, "browser_account_channel_state", lambda *, generation: channel_active)
     resp = asyncio.run(_health_round_trip())
     assert resp.status_code == 200
     assert resp.json() == {
         "ok": True,
         "service": "vibe-remote-internal",
         "version": 1,
+        "browser_account_channel_active": channel_active,
+        "browser_account_loaded_generation": None,
         "supported_offline_actions": ["storage_compact"],
     }
 
@@ -517,6 +523,7 @@ def test_health_endpoint_reports_the_controller_runtime_identity(monkeypatch):
         "ok": True,
         "service": "vibe-remote-internal",
         "version": 1,
+        "browser_account_loaded_generation": None,
         "desktop_runtime_id": "a" * 64,
         "supported_offline_actions": ["storage_compact"],
     }
@@ -830,13 +837,10 @@ async def _publish_event_round_trip():
                     "data": {},
                 },
             )
+            mailbox = await client.post("/internal/events", json={"type": "mail.mailboxes.updated", "data": {}})
+            assert mailbox.status_code == 200
             bad_resp = await client.post("/internal/events", json={"type": "unsupported", "data": {}})
-        events = [
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-            await asyncio.wait_for(queue.get(), timeout=1.0),
-        ]
+        events = [await asyncio.wait_for(queue.get(), timeout=1.0) for _ in range(5)]
         return resp, queue_resp, definitions_resp, device_req_resp, bad_resp, events
     finally:
         inbox_events.bus.unsubscribe(sub_id)
@@ -863,6 +867,7 @@ def test_publish_event_endpoint_emits_allowlisted_bus_event():
         ("queue.updated", {"session_id": "ses_queue"}),
         ("definitions.updated", {"definition_type": "scheduled"}),
         ("device_requests.updated", {}),
+        ("mail.mailboxes.updated", {}),
     ]
 
 
@@ -3155,6 +3160,66 @@ def test_turn_state_reflects_in_flight():
     assert busy["backend"] == "opencode"
 
 
+@pytest.mark.parametrize("transition", ["start", "finish"])
+async def test_turn_state_yields_during_sqlite_and_rechecks_loop_owner(tmp_path, monkeypatch, transition):
+    from storage.models import agent_sessions
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine, session = _create_test_session(tmp_path, native_id="turn-state-transition")
+    sid = session["id"]
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid).values(agent_status="running"))
+    controller = _build_controller_double()
+    controller.agent_service.runtime_turn_started.return_value = True
+    app = internal_server.create_app(controller)
+    manager = controller.session_turns
+    manager._engine = engine
+    repair = Mock(wraps=manager._repair_ownerless_running_projection)
+    monkeypatch.setattr(manager, "_repair_ownerless_running_projection", repair)
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered, release = asyncio.Event(), threading.Event()
+    derive = session_turns.derive_session_harness_activities
+    read_threads = []
+
+    def paused_read(conn, session_id):
+        read_threads.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered.set)
+        if threading.get_ident() != loop_thread:
+            release.wait(5)
+        return derive(conn, session_id)
+
+    monkeypatch.setattr(session_turns, "derive_session_harness_activities", paused_read)
+    task = loop.create_future()
+    turn = session_turns.Turn(
+        task=task,
+        context=MessageContext(
+            user_id="U", channel_id="C", platform="avibe", platform_specific={"task_execution_id": "new-owner"}
+        ),
+    )
+    if transition == "finish":
+        manager.in_flight[sid] = turn
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        request = asyncio.create_task(client.get(f"/internal/turn-state/{sid}"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert loop_thread not in read_threads and not request.done(), "SQLite read blocked the controller loop"
+            if transition == "start":
+                manager.in_flight[sid] = turn
+            else:
+                task.set_result(None)
+        finally:
+            release.set()
+        state = (await request).json()
+    if transition == "start":
+        repair.assert_not_called()
+        assert state["owner"]["run_id"] == "new-owner"
+        assert state["in_flight"] and not state["recovered_agent_status"]
+    else:
+        assert not state["in_flight"] and state["recovered_agent_status"]
+        assert "owner" not in state
+
+
 def test_turn_state_repairs_a_stale_running_projection_without_waiting_for_the_writer(tmp_path, monkeypatch):
     """#2706: ``/internal/turn-state`` clears a stale ``running`` projection only after rechecking, under SQLite's
     writer, that no turn owns the session. The endpoint runs on the controller loop, and another process may hold that
@@ -3207,7 +3272,12 @@ def test_turn_state_repairs_a_stale_running_projection_without_waiting_for_the_w
             repaired = (await client.get(f"/internal/turn-state/{session_id}")).json()
         return answered_in, contended, status_while_held, repaired
 
+    from core.inbox_events import bus
+
+    published = []
+    monkeypatch.setattr(bus, "publish", lambda *args: published.append((threading.get_ident(), *args)))
     answered_in, contended, status_while_held, repaired = asyncio.run(_go())
+    assert published == [(threading.get_ident(), "session.status", {"session_id": session_id, "agent_status": "idle"})]
     assert answered_in < 0.5, f"the turn-state read waited {answered_in:.2f}s for SQLite's writer on the loop"
     assert contended["in_flight"] is False and contended["recovered_agent_status"] is False
     assert status_while_held == "running"
@@ -8477,7 +8547,7 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
             "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
             # Where the result goes, once per distinct target (docs/plans/bots.md D4).
             ["[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-             "not for progress. Open with which of the three it is. Report to #<sescaller01> with "
+             "not for progress. Report to #<sescaller01> with "
              "`vibe agent run --session-id sescaller01 --message-file - <<'MSG_END'`.]"],
             id="agent-runs-from-one-caller",
         ),

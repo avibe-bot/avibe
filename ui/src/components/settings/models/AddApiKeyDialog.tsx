@@ -128,7 +128,10 @@ export const AddApiKeyDialog: React.FC<AddApiKeyDialogProps> = (props) => {
       setReplacePhase({ kind: 'edit' });
       setGuard(null);
     }
-    return () => continuation.invalidate();
+    return () => {
+      continuation.invalidate();
+      if (open) setReplacePhase({ kind: 'edit' });
+    };
   }, [continuation, open, replaceSourceId]);
 
   const publishReplacementEvidence = React.useCallback((

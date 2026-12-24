@@ -7,6 +7,7 @@ import vibe.upgrade
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -1842,3 +1843,137 @@ def test_real_uv_installations_are_identified_and_retired(installation, tmp_path
         result = subprocess.run([str(launcher)], env=env, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "isolated current install"
+
+
+class _WindowsOsProxy:
+    name = "nt"
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
+def test_windows_collection_skips_open_files_and_caps_retirements_at_two(
+    installation, monkeypatch,
+):
+    root, launcher = installation
+    old1 = candidate(root, "old-1")
+    old2 = candidate(root, "old-2")
+    old3 = candidate(root, "old-3")
+    current = candidate(root, "current")
+    launcher.symlink_to(current)
+
+    me = os.getpid()
+
+    class FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def status(self):
+            return psutil.STATUS_RUNNING
+
+        def is_running(self):
+            return True
+
+        def parents(self):
+            return []
+
+        def exe(self):
+            if self.pid in {0, 4}:
+                raise psutil.AccessDenied(self.pid)
+            if self.pid == 100:
+                return r"C:\Windows\System32\svchost.exe"
+            return r"C:\Python312\python.exe"
+
+        def cwd(self):
+            if self.pid in {0, 4, 100}:
+                raise psutil.AccessDenied(self.pid)
+            return str(root.parent)
+
+        def cmdline(self):
+            if self.pid in {0, 4, 100}:
+                raise psutil.AccessDenied(self.pid)
+            return [str(current), "status"]
+
+        def open_files(self):
+            raise AssertionError("open_files() must never be called on Windows")
+
+    monkeypatch.setattr(retention, "os", _WindowsOsProxy())
+    monkeypatch.setattr(retention, "_runtime_pids", lambda: set())
+    monkeypatch.setattr(retention, "_connector_pids", lambda: set())
+    monkeypatch.setattr(retention.psutil, "pids", lambda: [0, 4, 100, me])
+    monkeypatch.setattr(retention.psutil, "Process", lambda pid=None: FakeProc(me if pid is None else pid))
+
+    first_pass = retention.collect_install_generations(launcher)
+    assert [p.name for p in first_pass] == ["old-1", "old-2"]
+    assert not old1.parent.parent.exists()
+    assert not old2.parent.parent.exists()
+    assert old3.parent.parent.is_dir()
+    assert current.parent.parent.is_dir()
+
+    second_pass = retention.collect_install_generations(launcher)
+    assert [p.name for p in second_pass] == ["old-3"]
+    assert not old3.parent.parent.exists()
+    assert current.parent.parent.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("pid", "exe_path", "deny_cmdline"),
+    [
+        (500, r"C:\Python312\python.exe", True),
+        (501, r"C:\Python312\pythonw.exe", True),
+        (502, r"C:\Python312\python3.12.exe", True),
+        (503, r"C:\Program Files\nodejs\node.exe", True),
+        (504, r"C:\Users\u\.local\bin\vibe.exe", True),
+        (505, r"C:\Users\u\.avibe\runtime\cloudflared\cloudflared.exe", True),
+        (506, None, False),
+    ],
+)
+def test_windows_collection_defers_when_watched_cmdline_or_non_system_exe_denied(
+    installation, monkeypatch, pid, exe_path, deny_cmdline,
+):
+    root, launcher = installation
+    old = candidate(root, "old-one")
+    current = candidate(root, "current")
+    launcher.symlink_to(current)
+    me = os.getpid()
+
+    class FakeProc:
+        def __init__(self, p):
+            self.pid = p
+
+        def status(self):
+            return psutil.STATUS_RUNNING
+
+        def is_running(self):
+            return True
+
+        def parents(self):
+            return []
+
+        def exe(self):
+            if self.pid == pid:
+                if exe_path is None:
+                    raise psutil.AccessDenied(self.pid)
+                return exe_path
+            return r"C:\Python312\python.exe"
+
+        def cwd(self):
+            return str(root.parent)
+
+        def cmdline(self):
+            if self.pid == pid and deny_cmdline:
+                raise psutil.AccessDenied(self.pid)
+            return [str(current), "status"]
+
+        def open_files(self):
+            raise AssertionError("open_files() must never be called on Windows")
+
+    monkeypatch.setattr(retention, "os", _WindowsOsProxy())
+    monkeypatch.setattr(retention, "_runtime_pids", lambda: set())
+    monkeypatch.setattr(retention, "_connector_pids", lambda: set())
+    monkeypatch.setattr(retention.psutil, "pids", lambda: [pid, me])
+    monkeypatch.setattr(retention.psutil, "Process", lambda p=None: FakeProc(me if p is None else p))
+
+    assert retention.collect_install_generations(launcher) == []
+    assert old.parent.parent.is_dir()
+    assert current.parent.parent.is_dir()

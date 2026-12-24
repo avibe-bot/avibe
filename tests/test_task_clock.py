@@ -12,7 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from storage import migrations, task_clock as clock
 from storage.background import SQLiteBackgroundTaskStore
-from storage.models import agent_runs, run_definitions, task_clock
+from storage.models import agent_runs, run_definitions, state_meta, task_clock
 from storage.session_reclaim import reclaim_bound_definitions
 
 
@@ -49,7 +49,7 @@ def armed(tmp_path, sqlite_db_factory, monkeypatch):
 @pytest.mark.no_sqlite_template
 def test_empty_additive_clock_survives_predecessor_writes_and_downgrade(tmp_path):
     path = tmp_path / "clock.sqlite"
-    previous, revision = "20261222_0137", "20261223_0138"
+    previous, revision = "20261224_0139", "20261225_0141"
     migrations.run_migrations(path, revision=previous)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("INSERT INTO run_definitions(id,definition_type,enabled,created_at,updated_at,metadata_json) "
@@ -192,6 +192,11 @@ def _fault(store, operation="UPDATE", action="ABORT"):
 
 @pytest.mark.parametrize("fault", [True, False])
 def test_same_generation_skip_extends_only_the_blocker(armed, fault):
+    # Exercise the quota sample and clock extension in the same metadata write.
+    with armed.engine.begin() as conn:
+        conn.execute(state_meta.insert().values(
+            key="experimental.quota_auto_continue", value_json='{"enabled":true}', updated_at=BASE,
+        ))
     assert _fire(armed, 0)
     if fault:
         _fault(armed)

@@ -138,6 +138,7 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
         value = block.text or ""
         if not (
             (value.startswith("<environment>\n") and value.endswith("\n</environment>"))
+            or (value.startswith("<instructions_notice>\n") and value.endswith("\n</instructions_notice>"))
             or (value.startswith("<fork>\n") and value.endswith("\n</fork>"))
         ):
             return None

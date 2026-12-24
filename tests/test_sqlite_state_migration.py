@@ -4082,11 +4082,10 @@ def test_ensure_sqlite_state_blocks_source_checkout_default_user_state_before_di
 
 
 @pytest.mark.usefixtures('historical_parent_graph')
-def test_off_same_inode_memo_precedes_source_checkout_guard(monkeypatch, tmp_path: Path) -> None:
+def test_off_same_inode_memo_respects_source_checkout_guard(monkeypatch, tmp_path: Path) -> None:
     from core import device_channel_release
 
-    # The Show router revisits an already-prepared registry from a checkout.
-    # Use a test-owned default home; a cold caller must still hit the real guard.
+    # A prepared registry can reuse the memo only while the override is active.
     home = tmp_path / 'home'
     instance = home / '.avibe'
     db = instance / 'state' / 'vibe.sqlite'
@@ -4096,13 +4095,10 @@ def test_off_same_inode_memo_precedes_source_checkout_guard(monkeypatch, tmp_pat
     monkeypatch.setattr(device_channel_release, 'SHIPS_V1', False)
     monkeypatch.setenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV, '1')
     report = ensure_sqlite_state(db_path=db, state_dir=db.parent)
-    monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV)
-    with pytest.raises(UnsafeDefaultStateMigrationError):
-        migrations.guard_source_checkout_default_state_migration(db)
     with monkeypatch.context() as warm:
         warm.setattr(importer.sqlite3, 'connect', lambda *_a, **_kw: pytest.fail('same-inode memo opened SQLite'))
         assert ensure_sqlite_state(db_path=db, state_dir=db.parent) is report
-    importer.reset_ensured_sqlite_state()
+    monkeypatch.delenv(migrations.ALLOW_DEV_STATE_MIGRATION_ENV)
     with pytest.raises(UnsafeDefaultStateMigrationError):
         ensure_sqlite_state(db_path=db, state_dir=db.parent)
 

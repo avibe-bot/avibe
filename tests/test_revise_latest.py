@@ -165,6 +165,68 @@ async def test_unsupported_speech_closes_without_falling_back_or_editing_an_im_r
         assert not conn.exec_driver_sql('SELECT 1 FROM message_revisions').first()
 
 
+@pytest.mark.parametrize('path', ['append', 'committed', 'promote'])
+@pytest.mark.parametrize('enabled', [False, True])
+async def test_mirror_never_announces_a_lost_write_at_any_later_statement(bot, monkeypatch, path, enabled):
+    """An optional read can lose the entire transaction before a later statement starts another."""
+    from itertools import count
+    import sqlite3
+    from core.inbox_events import bus
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, enabled)
+    options = {}
+    if path == 'committed':
+        item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('model'), final=True)
+        options['existing_row_id'] = item.row_id
+    elif path == 'promote':
+        options['native_message_id'] = 'receipt'
+        bot.platform_specific['suppress_delivery'] = True
+        assert await persist_agent_message_async(bot, 'result', 'local', metadata={'delivery_suppressed': True}, **options)
+        del bot.platform_specific['suppress_delivery']
+
+    effects = []
+    monkeypatch.setattr(bus, 'publish', lambda topic, data: effects.append(topic))
+    monkeypatch.setattr('core.web_push_notifications.maybe_notify_inbox_message', lambda *_: effects.append('push'))
+    text = 'outward reply'
+
+    def arm(conn, cursor, sql, params, *_):
+        nonlocal writer
+        if writer is None and sql.lstrip().upper().startswith(('INSERT INTO MESSAGES ', 'UPDATE MESSAGES ')) and text in params:
+            writer = conn
+
+    def fail(conn, cursor, sql, params, *_):
+        nonlocal position, hit
+        if conn is writer and not hit:
+            position += 1
+            if position == target:
+                hit = ' '.join(sql.split())[:100]
+                conn.connection.driver_connection.rollback()
+                raise sqlite3.OperationalError('disk I/O error')
+
+    event.listen(engine, 'after_cursor_execute', arm)
+    event.listen(engine, 'before_cursor_execute', fail)
+    try:
+        # Each rollback leaves the same input for the next attempt. The first
+        # target past the last statement must really commit, publish and push.
+        for target in count(1):
+            writer, position, hit, errors = None, 0, None, []
+            _put(engine, enabled)  # reset the disabled cache between attempts
+            row = await persist_agent_message_async(bot, 'result', text, final_reply=True, quick_replies=['Yes'],
+                metadata={'turn_id': 'turn-x'}, error_sink=errors, **options)
+            with engine.connect() as conn:
+                stored = conn.exec_driver_sql('SELECT id FROM messages WHERE content_text=?', (text,)).scalar_one_or_none()
+            assert writer is not None and position
+            if not hit:
+                assert not errors and stored == row['id']
+                assert 'message.new' in effects and 'inbox.session.updated' in effects and 'push' in effects
+                break
+            assert stored is None and row is None and errors and not effects, (target, hit, effects)
+    finally:
+        event.remove(engine, 'after_cursor_execute', arm)
+        event.remove(engine, 'before_cursor_execute', fail)
+
+
 async def test_native_promotion_and_retries_do_not_replace_a_newer_head_or_reset_buttons(bot):
     engine = get_cached_sqlite_engine()
     _put(engine, True)

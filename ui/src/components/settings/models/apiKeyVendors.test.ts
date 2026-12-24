@@ -84,14 +84,27 @@ describe('the provider picker per UI language', () => {
     );
   });
 
-  it('lists OpenAI and Anthropic, then mainland vendors, then the rest in Chinese', () => {
+  it('places OpenAI, Anthropic, and Gemini first in both English and Chinese', () => {
+    expect(localizedApiKeyVendorOptions('en').slice(0, 3).map((option) => option.value)).toEqual([
+      'openai',
+      'anthropic',
+      'gemini',
+    ]);
+    expect(localizedApiKeyVendorOptions('zh-CN').slice(0, 3).map((option) => option.value)).toEqual([
+      'openai',
+      'anthropic',
+      'gemini',
+    ]);
+  });
+
+  it('lists OpenAI, Anthropic, and Gemini, then mainland vendors, then the rest in Chinese', () => {
     const ids = localizedApiKeyVendorOptions('zh-CN').map((option) => option.value);
     const mainland = API_KEY_VENDOR_PRESETS.filter((preset) => preset.region === 'cn').map((preset) => preset.id);
     const rest = API_KEY_VENDOR_PRESETS
-      .filter((preset) => preset.region !== 'cn' && !['openai', 'anthropic'].includes(preset.id))
+      .filter((preset) => preset.region !== 'cn' && !['openai', 'anthropic', 'gemini'].includes(preset.id))
       .map((preset) => preset.id);
     expect(mainland.length).toBeGreaterThan(0);
-    expect(ids).toEqual(['openai', 'anthropic', ...mainland, ...rest]);
+    expect(ids).toEqual(['openai', 'anthropic', 'gemini', ...mainland, ...rest]);
   });
 
   it('puts a mainland vendor\'s Chinese name before its English one, in Chinese only', () => {

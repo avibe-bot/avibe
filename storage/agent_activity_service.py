@@ -795,12 +795,12 @@ def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, An
 
     Produces the exact same group chronology, identities, step counts, anchors,
     and timestamps as ``_timeline(..., include_text=True)`` while projecting only
-    the columns and responses inside the retained window (typically 4 SQL queries).
+    the columns and responses inside the retained window.
     """
     effective_limit = min(max(int(MESSAGE_SCAN_LIMIT), 1), 500)
-    order_value = messages_service.transcript_order_value()
-    msg_stmt = (
-        select(
+
+    def summary_columns(messages):
+        return select(
             messages.c.id,
             messages.c.type,
             messages.c.author,
@@ -838,13 +838,10 @@ def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, An
                 else_=None,
             ).label("model_message_json"),
         )
-        .where(messages.c.session_id == session_id)
-        .where(messages_service.activity_message_filter(_RELEVANT_MESSAGE_TYPES))
-        .where(*context_visibility.visible_activity(_mask, messages))
-        .order_by(order_value.desc(), messages.c.id.desc())
-        .limit(effective_limit)
+
+    msg_rows = messages_service.activity_rows(
+        conn, session_id, _RELEVANT_MESSAGE_TYPES, effective_limit, _mask, summary_columns,
     )
-    msg_rows = list(conn.execute(msg_stmt).mappings().all())
     msg_rows.reverse()
 
     message_ids = tuple(str(row["id"]) for row in msg_rows if row["id"] is not None)

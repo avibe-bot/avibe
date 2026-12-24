@@ -163,6 +163,8 @@ impl Credentials for Private {
 #[derive(Default)]
 struct View {
     settlement_failure: AtomicBool,
+    settlement_calls: std::sync::atomic::AtomicUsize,
+    abort_uses_settle: AtomicBool,
     settlement: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
     signout_reached_view: Notify,
     states: Mutex<Vec<ClientState>>,
@@ -185,6 +187,7 @@ type ChangeHandler = Box<dyn FnMut(&ClientState) -> bool + Send>;
 #[async_trait]
 impl ClientView for View {
     async fn settle_retired(&self) -> Result<(), ClientError> {
+        self.settlement_calls.fetch_add(1, Ordering::SeqCst);
         let held = self.settlement.lock().unwrap().take();
         if let Some((entered, release)) = held {
             entered.notify_one();
@@ -228,6 +231,14 @@ impl ClientView for View {
     }
     fn terminal_commit(&self, _: &Epoch) -> bool {
         self.open_failure.load(Ordering::SeqCst)
+    }
+    async fn abort_commit(&self, _: Epoch) -> Result<(), ClientError> {
+        if self.abort_uses_settle.load(Ordering::SeqCst) {
+            self.settle_retired()
+                .await
+                .map_err(|_| ClientError::new("window_unavailable"))?;
+        }
+        Ok(())
     }
     async fn commit(
         &self,
@@ -2623,6 +2634,265 @@ async fn an_expired_instance_jar_recovers_from_the_webview_store() {
     assert_eq!(f.view.cookie_reads.load(Ordering::SeqCst), 1);
 }
 
+// When POST /api/upgrade ends without an answer from Avibe (15-min timeout or
+// non-JSON gateway 524 cut), read the version once: follow a running install
+// or mark done when the new version is already running; explicit failures stay failed.
+#[tokio::test]
+async fn a_cut_upgrade_request_follows_running_install_or_reports_new_version() {
+    let html_524 = || {
+        Reply::Ready(Response {
+            status: 524,
+            body: b"<html>524 A Timeout Occurred</html>".to_vec(),
+            headers: HeaderMap::new(),
+        })
+    };
+    for (case, cut_reply) in [
+        ("transport timeout/cut", Reply::Failure),
+        ("gateway 524 HTML", html_524()),
+    ] {
+        let f = selected_for_update().await;
+        update_reads(&f, true, offer());
+        assert!(refresh(&f).await.ok);
+        let mut running = offer();
+        running["install"] = json!({"phase": "installing", "target": "3.2.8rc4", "started_at": "2026-12-23T00:00:00Z"});
+        f.http.replies.lock().unwrap().push_back(("/api/upgrade", cut_reply));
+        update_reads(&f, true, running);
+        let reply = action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await;
+        assert!(reply.ok, "{case}: {:?}", reply.error);
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{case}");
+        assert_eq!(st["request"]["following"], true, "{case}");
+        assert!(st["snapshot"]["install"].is_object(), "{case}");
+        // Once the install finishes and the new version answers, it settles as accepted (not failed).
+        let mut done = offer();
+        done["current"] = json!("3.2.8-rc.4");
+        done["has_update"] = json!(false);
+        update_reads(&f, true, done);
+        f.client.poll_instance_update(false).await;
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{case}");
+        assert_eq!(st["request"]["following"], false, "{case}");
+        assert_eq!(st["snapshot"]["current"], "3.2.8-rc.4", "{case}");
+    }
+
+    // Cut request where the new version is already running on the single version read -> done immediately.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    let mut done = offer();
+    done["current"] = json!("3.2.8-rc.4");
+    done["has_update"] = json!(false);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", Reply::Failure));
+    update_reads(&f, true, done);
+    let reply = action(
+        &f.client,
+        ClientAction::InstanceUpdateInstall {
+            target_version: "3.2.8rc4".into(),
+        },
+    )
+    .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let st = update(&f);
+    assert_eq!(st["request"]["phase"], "accepted");
+    assert_eq!(st["request"]["following"], false);
+    assert_eq!(st["snapshot"]["current"], "3.2.8-rc.4");
+
+    // Explicit failure from Avibe stays failed without reading /api/version.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    let calls_before = f.http.calls.lock().unwrap().len();
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", ok(json!({"ok": false, "code": "install_failed"}))));
+    let reply = action(
+        &f.client,
+        ClientAction::InstanceUpdateInstall {
+            target_version: "3.2.8rc4".into(),
+        },
+    )
+    .await;
+    assert_eq!(reply.error.unwrap().code, "install_failed");
+    assert_eq!(update(&f)["request"]["phase"], "failed");
+    assert_eq!(f.http.calls.lock().unwrap()[calls_before..], ["/api/upgrade"]);
+
+    // Cut request where version read shows old version and no running install -> stays failed.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", Reply::Failure));
+    update_reads(&f, true, offer());
+    let reply = action(
+        &f.client,
+        ClientAction::InstanceUpdateInstall {
+            target_version: "3.2.8rc4".into(),
+        },
+    )
+    .await;
+    assert_eq!(reply.error.unwrap().code, "instance_unreachable");
+    assert_eq!(update(&f)["request"]["phase"], "failed");
+
+    // Followed install after a cut that later fails (real server reports install: null
+    // on the old version): 1st clear read holds the installing snapshot (never shows
+    // "updated / restarting"); 2nd consecutive clear read ends following so UI shows failed.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    let mut running = offer();
+    running["install"] = json!({"phase": "installing", "target": "3.2.8rc4", "started_at": "2026-12-23T00:00:00Z"});
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", Reply::Failure));
+    update_reads(&f, true, running);
+    assert!(
+        action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await
+        .ok
+    );
+    // 1st clear read on old version: still following and snapshot still reports install (not "updated").
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    let st1 = update(&f);
+    assert_eq!(st1["request"]["following"], true);
+    assert!(st1["snapshot"]["install"].is_object());
+    // An unreachable read in between resets the consecutive clear-read count (restart gap).
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/session", Reply::Failure));
+    f.client.poll_instance_update(false).await;
+    assert_eq!(update(&f)["request"]["following"], true);
+    // Next single clear read is count 1 again -> still following.
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    assert_eq!(update(&f)["request"]["following"], true);
+    assert!(update(&f)["snapshot"]["install"].is_object());
+    // 2nd consecutive clear read on old version -> ends following while receipt stays accepted
+    // (so the panel shows "didn't finish" now, and auto-corrects to "updated" if a later update succeeds).
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    let st2 = update(&f);
+    assert_eq!(st2["request"]["phase"], "accepted");
+    assert_eq!(st2["request"]["following"], false);
+    assert!(st2["snapshot"]["install"].is_null());
+    assert_eq!(st2["snapshot"]["current"], "3.2.7rc1");
+    // A subsequent unreachable read + good clear read never revives following.
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/session", Reply::Failure));
+    f.client.poll_instance_update(true).await;
+    assert_eq!(update(&f)["request"]["following"], false);
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(true).await;
+    assert_eq!(update(&f)["request"]["following"], false);
+    // Later, another way (auto-update / CLI / tab) installs the new version -> snapshot updates cleanly.
+    let mut later_done = offer();
+    later_done["current"] = json!("3.2.8-rc.4");
+    later_done["has_update"] = json!(false);
+    update_reads(&f, true, later_done);
+    f.client.poll_instance_update(true).await;
+    let st3 = update(&f);
+    assert_eq!(st3["request"]["phase"], "accepted");
+    assert_eq!(st3["request"]["following"], false);
+    assert_eq!(st3["snapshot"]["current"], "3.2.8-rc.4");
+}
+
+// When POST /api/upgrade answers ok: false with install_locked, restart_pending,
+// or activation_superseded, follow the active update on /api/version; if the
+// recovery read also fails (e.g. mid-restart), preserve the exact code instead
+// of collapsing it to request_failed so the UI settles as updated on the new version.
+#[tokio::test]
+async fn an_in_progress_upgrade_code_follows_active_update_and_preserves_code_on_unreachable_read() {
+    for code in ["install_locked", "restart_pending", "activation_superseded"] {
+        // Case 1: recovery read sees a live install/restart -> accepted + following -> settles cleanly.
+        let f = selected_for_update().await;
+        update_reads(&f, true, offer());
+        assert!(refresh(&f).await.ok);
+        let mut restarting = offer();
+        restarting["install"] =
+            json!({"phase": "restarting", "target": "3.2.8rc4", "started_at": "2026-12-23T00:00:00Z"});
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/upgrade", ok(json!({"ok": false, "code": code}))));
+        update_reads(&f, true, restarting);
+        let reply = action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await;
+        assert!(reply.ok, "{code}: {:?}", reply.error);
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{code}");
+        assert_eq!(st["request"]["following"], true, "{code}");
+
+        let mut done = offer();
+        done["current"] = json!("3.2.8-rc.4");
+        done["has_update"] = json!(false);
+        update_reads(&f, true, done);
+        f.client.poll_instance_update(false).await;
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{code}");
+        assert_eq!(st["request"]["following"], false, "{code}");
+        assert_eq!(st["snapshot"]["current"], "3.2.8-rc.4", "{code}");
+
+        // Case 2: recovery read fails mid-restart -> receipt preserves exact code (never request_failed).
+        let f = selected_for_update().await;
+        update_reads(&f, true, offer());
+        assert!(refresh(&f).await.ok);
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/upgrade", ok(json!({"ok": false, "code": code}))));
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/session", Reply::Failure));
+        let reply = action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await;
+        assert_eq!(reply.error.unwrap().code, code, "{code}");
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "failed", "{code}");
+        assert_eq!(st["request"]["error_code"], code, "{code}");
+    }
+}
+
 // Desktop lists the current remote, then instances this account opened as the
 // selected runtime on this device, newest first, then avibe.bot's order. Only
 // a published selection counts: a failed or fenced one leaves order and file.
@@ -4010,5 +4280,183 @@ async fn show_intent_joins_complete_remote_startup_instead_of_competing_after_si
     assert!(
         f.http.replies.lock().unwrap().is_empty(),
         "startup made exactly one selection"
+    );
+}
+
+#[tokio::test]
+async fn sign_out_failed_retirement_then_retry_settles_and_allows_next_sign_in() {
+    let session = catalog("account-a", &["one"]);
+    let f = quit_on_instance_one(&session).await;
+    f.view.retirement_failure.store(true, Ordering::SeqCst);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+
+    let first = action(&f.client, ClientAction::SignOut { intent_id: None }).await;
+    assert!(!first.ok);
+    assert_eq!(first.error.as_ref().unwrap().code, "window_unavailable");
+    assert_eq!(
+        action(&f.client, ClientAction::GetState).await.error.unwrap().code,
+        "window_unavailable"
+    );
+    let blocked = action(
+        &f.client,
+        ClientAction::RequestOtp {
+            email: "next@example.test".into(),
+        },
+    )
+    .await;
+    assert!(!blocked.ok);
+    assert_eq!(blocked.error.unwrap().code, "window_unavailable");
+
+    // Once the retired view and directory are gone, retrying SignOut settles
+    // both `cleanup_error` and Show retirement state and unlocks sign-in.
+    f.view.retirement_failure.store(false, Ordering::SeqCst);
+    f.view.settlement_failure.store(false, Ordering::SeqCst);
+    let second = action(&f.client, ClientAction::SignOut { intent_id: None }).await;
+    assert!(second.ok, "{:?}", second.error);
+    assert!(action(&f.client, ClientAction::GetState).await.ok);
+
+    f.http.replies.lock().unwrap().extend([
+        (
+            "/api/config/auth",
+            ok(json!({"supabase_url":"https://provider.test","supabase_anon_key":"fixture"})),
+        ),
+        ("/auth/v1/otp", ok(json!({}))),
+    ]);
+    let next_signin = action(
+        &f.client,
+        ClientAction::RequestOtp {
+            email: "next@example.test".into(),
+        },
+    )
+    .await;
+    assert!(next_signin.ok, "{:?}", next_signin.error);
+    assert_eq!(next_signin.state.account.status, AccountStatus::Verifying);
+}
+
+#[tokio::test]
+async fn switch_commit_failure_recovers_via_abort_commit_retry_and_accepts_next_choice() {
+    let session = catalog("account-a", &["one", "two"]);
+    let f = quit_on_instance_one(&session).await;
+    f.view.abort_uses_settle.store(true, Ordering::SeqCst);
+
+    // 1. Slow switch fails past terminal retirement, and `abort_commit`'s
+    // retry settles cleanly: `recover_commit` does not wedge `cleanup_error`,
+    // so the user's next choice is accepted.
+    f.view.open_failure.store(true, Ordering::SeqCst);
+    f.view.settlement_failure.store(false, Ordering::SeqCst);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "two", Reply::Ready(ready("account-a", "two"))));
+    let failed_switch = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "two".into(),
+        },
+    )
+    .await;
+    assert!(!failed_switch.ok);
+    assert_eq!(failed_switch.error.unwrap().code, "window_unavailable");
+    assert!(action(&f.client, ClientAction::GetState).await.ok);
+
+    f.view.open_failure.store(false, Ordering::SeqCst);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&session, "two", Reply::Ready(ready("account-a", "two"))));
+    let next_choice = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "two".into(),
+        },
+    )
+    .await;
+    assert!(next_choice.ok, "{:?}", next_choice.error);
+    assert!(on_instance(&f.client, "two"));
+
+    // 2. If `abort_commit`'s retry STILL fails, `recover_commit` keeps failing
+    // closed and blocks new choices until a clean SignOut settles.
+    f.view.open_failure.store(true, Ordering::SeqCst);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+    f.http.replies.lock().unwrap().extend([
+        ("/api/mobile/session", ok(session.clone())),
+        ("/api/session", Reply::Ready(ready("account-a", "one"))),
+    ]);
+    let stuck_switch = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "one".into(),
+        },
+    )
+    .await;
+    assert!(!stuck_switch.ok);
+    f.view.open_failure.store(false, Ordering::SeqCst);
+    let refused = action(
+        &f.client,
+        ClientAction::SelectInstance {
+            instance_id: "one".into(),
+        },
+    )
+    .await;
+    assert!(!refused.ok);
+    assert_eq!(refused.error.unwrap().code, "window_unavailable");
+}
+
+#[tokio::test]
+async fn show_intent_prepare_show_retries_retirement_and_clean_settle_clears_retirement_error() {
+    use avibe_runtime_host::instance_client::coordinator::ShowReady;
+
+    let f = fixture(vec![]);
+    f.view.settlement_failure.store(true, Ordering::SeqCst);
+    f.client.restore_account().await.unwrap();
+    f.client.receive_show(show_intent_entry("a")).unwrap();
+
+    // While retirement still fails, `prepare_show` tries one settle and keeps
+    // failing closed with `entry_retirement_failed`.
+    let before = f.view.settlement_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        f.client.prepare_show().await.err().unwrap().code,
+        "entry_retirement_failed"
+    );
+    assert_eq!(f.view.settlement_calls.load(Ordering::SeqCst), before + 1);
+    assert_eq!(f.client.accept_show().err().unwrap().code, "entry_retirement_failed");
+
+    // Once retirement settles, `prepare_show` retries once, clears
+    // `entry_retirement_failed`, and delivers the waiting Show entry.
+    f.view.settlement_failure.store(false, Ordering::SeqCst);
+    let ShowReady::Runtime(delivery) = f.client.prepare_show().await.unwrap() else {
+        panic!("expected ShowReady::Runtime after retry settled")
+    };
+    assert_eq!(delivery.entry.session_id, "a");
+    f.client.finish_show(delivery.receipt);
+
+    // A later clean settle via an ordinary operation also clears
+    // `entry_retirement_failed`.
+    f.client.show_retirement_failed();
+    assert_eq!(f.client.accept_show().err().unwrap().code, "entry_retirement_failed");
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    f.client.receive_show(show_intent_entry("b")).unwrap();
+    assert_eq!(f.client.accept_show().unwrap().unwrap().entry.session_id, "b");
+
+    // A non-retirement settlement error (`entry_operation_interrupted`) is NOT
+    // cleared by a later clean settle.
+    let settled = Arc::new(Notify::new());
+    let (_never, cleanup) = oneshot::channel();
+    *f.view.settlement.lock().unwrap() = Some((settled.clone(), cleanup));
+    let client = f.client.clone();
+    let aborted = tokio::spawn(async move { action(&client, ClientAction::ReturnLocal).await });
+    settled.notified().await;
+    aborted.abort();
+    assert!(aborted.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        f.client.accept_show().err().unwrap().code,
+        "entry_operation_interrupted"
+    );
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    assert_eq!(
+        f.client.prepare_show().await.err().unwrap().code,
+        "entry_operation_interrupted"
     );
 }

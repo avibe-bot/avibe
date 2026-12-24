@@ -1679,13 +1679,7 @@ final class DeviceRequestLoop {
             guard links.isCurrentForConfirmation(link) else { return (nil, true, false) }
             switch verifyListedOrigin(for: link) {
             case .matches:
-                if !Task.isCancelled {
-                    if (error as? HealthSyncError)?.code == "secure_connection_required" {
-                        raiseFloor(link.instanceID, to: now().addingTimeInterval(1))
-                    } else {
-                        backOff(link)
-                    }
-                }
+                if !Task.isCancelled { backOff(link) }
             case .unconfirmed:
                 if poll?.link == link { fencePoll() }
                 log(DeviceOriginGuardEvent.listUnconfirmed.logLine)
@@ -1720,9 +1714,15 @@ final class DeviceRequestLoop {
         case 426:
             stopped[link.instanceID] = (link.bearer, .updateRequired)
             if poll?.link == link { fencePoll() }
-        case 429, 503:
+        case 429:
             let delay = response.retryAfter.flatMap { $0.isFinite ? $0 : nil } ?? 30
             raiseFloor(link.instanceID, to: now().addingTimeInterval(min(max(1, delay), Self.maxWait)))
+        case 503:
+            if let delay = response.retryAfter, delay.isFinite {
+                raiseFloor(link.instanceID, to: now().addingTimeInterval(min(max(1, delay), Self.maxWait)))
+            } else {
+                backOff(link)
+            }
         default:
             // A refusal that may lift (bare, ineligible, not the instance's)
             // or any other failure: kept, unused for a while.

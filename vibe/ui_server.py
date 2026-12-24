@@ -57,6 +57,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import CONFIG_LOCK, V2Config
 from core.read_attribution import requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
@@ -79,6 +80,7 @@ from core.show_pages import (
     show_event_write_token,
     show_public_event_write_token,
 )
+from vibe.mail_ring import MailRing, PATH as MAIL_RING_PATH
 from core.show_session_events import (
     HUMAN_EVENT_TYPES,
     ShowSessionEventError,
@@ -98,7 +100,7 @@ from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_assistant_routes import register_assistant_routes
 from vibe.ui_connection_routes import register_connection_routes
@@ -328,7 +330,15 @@ _API_CACHE_DEFAULT = "private, no-store"
 class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
+    mail_ring: MailRing | None = None
+
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == MAIL_RING_PATH:
+            ring = self.mail_ring
+            if ring is not None and await ring.accept(scope):
+                await send({"type": "http.response.start", "status": 204, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
         if scope["type"] == "websocket":
             from vibe.ui_browser_channel_routes import refuse_upgrade
 
@@ -353,12 +363,29 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
-    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+
+
+def _register_browser_routes(ui_app):
+    if not device_channel_release.SHIPS_V1:
+        return
+    routes = ui_app.router.routes
+    start = len(routes)
+    if device_channel_release.browser_account_channel_enabled():
         from vibe.ui_browser_account_channel import register_browser_account_channel
-        register_browser_account_channel(app)
+
+        register_browser_account_channel(ui_app)
     elif device_channel_release.SHIPS_BROWSER_CONNECTION:
         from vibe.ui_browser_channel_routes import register_browser_channel_routes
-        register_browser_channel_routes(app)
+
+        register_browser_channel_routes(ui_app)
+    # These routes are selected at process start, after module import and the
+    # SPA fallback registration. Put them ahead of that catch-all.
+    fallback = next((i for i, route in enumerate(routes[:start]) if getattr(route, "path", None) == "/{path:path}"), start)
+    browser_routes = routes[start:]
+    del routes[start:]
+    routes[fallback:fallback] = browser_routes
+
+
 register_mobile_routes(app)
 register_connection_routes(app)
 register_assistant_routes(app)
@@ -680,7 +707,7 @@ def _current_origin() -> str:
     scheme = parsed.scheme
     netloc = parsed.netloc
 
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     trusted_forwarded_origin = _trusted_forwarded_origin(default_scheme=scheme)
     if trusted_forwarded_origin and _trusted_public_origin_local_request(config):
         return trusted_forwarded_origin
@@ -997,8 +1024,13 @@ def _ensure_csrf_cookie(response: Response) -> Response:
     return response
 
 
-def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
+_DEFAULT_CONFIG_LOAD = V2Config.load
+
+
+def _load_remote_access_config(*, recover: bool = True, network_only: bool = False):
     try:
+        if network_only and V2Config.load == _DEFAULT_CONFIG_LOAD:
+            return V2Config.read_network(recover=recover)
         if not recover:
             config_path = paths.get_config_path()
             if not config_path.exists():
@@ -2778,28 +2810,28 @@ def _auth_rate_limit_response():
 
 
 @app.before_request
-def start_api_request_timer():
+async def start_api_request_timer():
     if request.path.startswith("/api/"):
         g.api_request_started_at = time.perf_counter()
     return None
 
 
 @app.before_request
-def reject_disabled_model_hub_api():
+async def reject_disabled_model_hub_api():
     """Keep the unreleased Model Hub REST surface dormant by default."""
 
     from config.v2_config import is_model_hub_enabled
-    from core.handlers.model_hub.service import CONTRACT_VERSION
 
     if request.path.startswith("/api/models/") and not is_model_hub_enabled():
-        return jsonify(
-            {
-                "ok": False,
-                "contract_version": CONTRACT_VERSION,
-                "error": "feature_disabled",
-            }
-        ), 404
+        # The lazy service import can be cold on the first disabled request.
+        return await asyncio.to_thread(_disabled_model_hub_response)
     return None
+
+
+def _disabled_model_hub_response():
+    from core.handlers.model_hub.service import CONTRACT_VERSION
+
+    return jsonify({"ok": False, "contract_version": CONTRACT_VERSION, "error": "feature_disabled"}), 404
 
 
 def _migration_refusal():
@@ -2831,12 +2863,13 @@ def enforce_remote_access_cookie():
 
         g.authorization_context = instance_owner_context()
         return None
+    from vibe import remote_access
+
+    # Authorization refresh may update instance_kind. Keep its detached config;
+    # host checks without a session need only immutable network inputs.
+    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     non_recovering_status_read = request.method == "GET" and request.path == "/api/vault/agent/status"
-    config = (
-        _load_remote_access_config(recover=False)
-        if non_recovering_status_read
-        else _load_remote_access_config()
-    )
+    config = _load_remote_access_config(recover=not non_recovering_status_read, network_only=not cookie)
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
         from vibe.personal_claim_client import local_origin
@@ -2857,13 +2890,13 @@ def enforce_remote_access_cookie():
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
         from vibe.ui_browser_channel_routes import TICKET_ROUTE
         route = (request.method, request.path)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if device_channel_release.browser_account_channel_enabled():
             from vibe.ui_browser_account_channel import CONNECTION_METHODS, CONNECTION_PATH
 
             browser_account_route = request.path == CONNECTION_PATH and request.method in CONNECTION_METHODS
         channel_route = browser_account_route or route in CHANNEL_NATIVE_ROUTES or (
             device_channel_release.SHIPS_BROWSER_CONNECTION
-            and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+            and not device_channel_release.browser_account_channel_enabled()
             and route == TICKET_ROUTE
         )
     if channel_route or is_device_route(request.method, request.path):
@@ -2914,13 +2947,11 @@ def enforce_remote_access_cookie():
         return None
     if _remote_auth_exempt_path():
         return None
-    from vibe import remote_access
 
     if not config.remote_access.vibe_cloud.enabled:
         return jsonify({"ok": False, "error": "remote_access_disabled"}), 503
     if not config.remote_access.vibe_cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
-    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     if not storage_route and cookie and runtime.database_migration_in_progress():
         # The public SPA requires no principal. Do not grant access to private
         # readiness/progress on the strength of an unverified cookie.
@@ -2955,7 +2986,7 @@ def enforce_remote_access_cookie():
                 return None
             if markdown_show_request:
                 return _show_page_markdown_error_response("forbidden", 403)
-            return jsonify({"ok": False, "error": "remote_access_revoked"}), 403
+            return _browser_compatible_guard_refusal("error", "remote_access_revoked")
         if resolution.state == "unavailable":
             if _is_ui_static_request():
                 g.remote_session_identity = identity
@@ -2998,7 +3029,7 @@ def enforce_remote_access_cookie():
     if request.method == "GET" and "text/html" in request.headers.get("Accept", ""):
         target = request.full_path if request.query_string else request.path
         return redirect(f"/auth/login?{urlencode({'next': _safe_remote_redirect_target(target)})}")
-    return jsonify({"ok": False, "error": "remote_access_login_required"}), 401
+    return _browser_compatible_guard_refusal("error", "remote_access_login_required", status=401)
 
 
 def _request_authorization_context(context: Any = None):
@@ -3163,7 +3194,7 @@ def _require_runtime_record(context: Any, record: Any, *, not_found: tuple[dict[
 
 
 @app.before_request
-def enforce_instance_role_capabilities():
+async def enforce_instance_role_capabilities():
     if getattr(g, "mobile_device_route", False):
         return None
     if _remote_auth_exempt_path():
@@ -3553,6 +3584,22 @@ async def resolve_public_show_server_api():
     return None
 
 
+_BROWSER_SAFE_GUARD_REFUSALS = {
+    (401, "error", "remote_access_login_required"),
+    (403, "error", "remote_access_revoked"),
+    (403, "message", "Forbidden: missing origin header"),
+    (403, "message", "Forbidden: invalid origin"),
+    (403, "message", "Forbidden: invalid csrf token"),
+}
+
+
+def _browser_compatible_guard_refusal(field: str, code: str, *, status: int = 403):
+    projection = request._request.scope.get(browser_channel_runtime.ACCOUNT_PROJECTION)
+    if projection is not None and (status, field, code) in _BROWSER_SAFE_GUARD_REFUSALS:
+        return projection.reject(code, status, field=field)
+    return jsonify({"ok": False, field: code}), status
+
+
 @app.before_request
 def protect_mutating_ui_requests():
     if request.method not in MUTATING_METHODS:
@@ -3562,10 +3609,10 @@ def protect_mutating_ui_requests():
 
     source = _request_origin(request.headers.get("Origin")) or _request_origin(request.headers.get("Referer"))
     if not source:
-        return jsonify({"ok": False, "message": "Forbidden: missing origin header"}), 403
+        return _browser_compatible_guard_refusal("message", "Forbidden: missing origin header")
 
     if not _same_origin(source, _current_origin()):
-        return jsonify({"ok": False, "message": "Forbidden: invalid origin"}), 403
+        return _browser_compatible_guard_refusal("message", "Forbidden: invalid origin")
 
     if _is_show_api_mutation():
         return None
@@ -3573,13 +3620,13 @@ def protect_mutating_ui_requests():
     csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
     csrf_header = request.headers.get(CSRF_HEADER_NAME, "")
     if not csrf_cookie or not csrf_header or not hmac.compare_digest(csrf_cookie, csrf_header):
-        return jsonify({"ok": False, "message": "Forbidden: invalid csrf token"}), 403
+        return _browser_compatible_guard_refusal("message", "Forbidden: invalid csrf token")
 
     return None
 
 
 @app.after_request
-def prevent_desktop_enrollment_caching(response: Response) -> Response:
+async def prevent_desktop_enrollment_caching(response: Response) -> Response:
     if request.path == "/remote/claim/callback" or request.path.startswith(("/api/remote-access/claims", "/api/remote-access/rebind")):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -3597,7 +3644,7 @@ def compress_materialized_api_response(response: Response) -> Response:
 
 
 @app.after_request
-def add_public_show_representation_vary(response: Response) -> Response:
+async def add_public_show_representation_vary(response: Response) -> Response:
     if not getattr(request._request.state, "public_show_representation_varies", False):
         return response
     for header in _PUBLIC_SHOW_REPRESENTATION_HEADERS:
@@ -3647,7 +3694,7 @@ def _answer_is_never_stored(response: Response) -> bool:
 
 
 @app.after_request
-def add_request_via_header(response: Response) -> Response:
+async def add_request_via_header(response: Response) -> Response:
     via = getattr(g, "remote_request_via", None)
     if via is not None and _answer_is_never_stored(response):
         response.headers[REQUEST_VIA_HEADER] = via
@@ -3655,7 +3702,7 @@ def add_request_via_header(response: Response) -> Response:
 
 
 @app.after_request
-def apply_api_cache_default(response: Response) -> Response:
+async def apply_api_cache_default(response: Response) -> Response:
     # Hooks run in reverse registration order: let the arrival-word hook see
     # the policy that will actually go to the client.
     if request.path.startswith("/api/"):
@@ -3664,7 +3711,7 @@ def apply_api_cache_default(response: Response) -> Response:
 
 
 @app.after_request
-def add_api_timing_headers(response: Response) -> Response:
+async def add_api_timing_headers(response: Response) -> Response:
     started_at = getattr(g, "api_request_started_at", None)
     if started_at is None:
         return response
@@ -3686,7 +3733,8 @@ def add_api_timing_headers(response: Response) -> Response:
         history_spans = getattr(g, "graph_history_spans", None)
         if history_spans is not None:
             stages_text += " history_statements=" + json.dumps(history_spans.log_fields(), separators=(",", ":"))
-        logger.warning(
+        await asyncio.to_thread(
+            logger.warning,
             "slow api request path=%s method=%s status=%s duration_ms=%.1f size=%s%s",
             request.path,
             request.method,
@@ -3699,7 +3747,7 @@ def add_api_timing_headers(response: Response) -> Response:
 
 
 @app.after_request
-def add_csrf_cookie(response: Response) -> Response:
+async def add_csrf_cookie(response: Response) -> Response:
     if getattr(g, "mobile_device_route", False):
         return response
     return _ensure_csrf_cookie(response)
@@ -4380,7 +4428,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # authenticated action.
     if response.status_code >= 400:
         return response
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     if config is None or not config.remote_access.vibe_cloud.session_secret:
         return response
     from vibe import remote_access
@@ -5897,8 +5945,13 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
 
     from vibe import api
 
+    return _filter_client_config(api.client_config_payload(config), authorization_context)
+
+
+def _filter_client_config(result, authorization_context):
+    from vibe import api
+
     if authorization_context is None or authorization_context.can_manage_instance:
-        result = api.client_config_payload(config)
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):
                 result["remote_access"]["vibe_cloud"].pop(key, None)
@@ -5909,7 +5962,7 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
             web_search.pop("source_filter_policy", None)
             web_search.pop("source_filter", None)
         return result
-    return api.non_owner_config_payload(config)
+    return api.non_owner_client_payload(result)
 
 
 def _routing_name_for_backend(backend: str) -> str:
@@ -5933,7 +5986,14 @@ def _config_api_payload_for_context(config: Any, authorization_context: Any) -> 
     payload = _config_payload_for_context(config, authorization_context)
     payload["capabilities"] = {
         "model_hub": {"enabled": is_model_hub_enabled()},
-        "browser_lan": bool(config.remote_access.vibe_cloud.instance_id and local_browser_channel_enabled()),
+        "browser_channel_settings": bool(
+            device_channel_release.SHIPS_V1 and authorization_context
+            and authorization_context.can_change_owner_machine_settings
+        ),
+        "browser_lan": bool(config.remote_access.vibe_cloud.instance_id and local_browser_channel_enabled()
+                            and device_channel_release.browser_account_channel_available(
+                                generation=device_channel_release.browser_account_loaded_generation(),
+                            )),
     }
     # Read-only, like ``capabilities``: why the Model Hub leaves a backend no model to run on.
     payload["agent_supply_blocks"] = {
@@ -5949,10 +6009,12 @@ _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
 _REVISE_LATEST_SETTING = "/api/settings/experimental/revise-latest"
+_TOPIC_LIST_SETTING = "/api/settings/experimental/topic-list"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 _DESKTOP_CONTROL_SETTING = "/api/settings/computer-use/full-desktop"
+_BROWSER_EXTENSION_SETTING = "/api/settings/browser-extension"
 
 
 @app.get(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
@@ -6002,6 +6064,98 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+def _browser_extension_repair_response():
+    response = jsonify({"ok": False, "code": "browser_channel_config_recovery_required"})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 409
+
+
+async def _browser_extension_setting_response(choice):
+    from vibe import internal_client
+
+    enabled = choice.enabled
+    transition = choice.transition
+    activation = "off" if not enabled else "unknown"
+    if enabled and choice.blocked is None:
+        from storage.browser_channel_lifecycle import valid_id
+
+        controller = await internal_client.health_identity() or {}
+        expected = transition.id
+        controller_loaded = controller.get("browser_account_loaded_generation")
+        ui_loaded = device_channel_release.browser_account_loaded_generation()
+        known = tuple(value if value is False or valid_id(value) else None
+                      for value in (ui_loaded, controller_loaded))
+        if any(state is not None and state != expected for state in known):
+            activation = "restart_required"
+        elif known == (expected, expected):
+            activation = "applied"
+    response = jsonify({
+        "enabled": enabled, "activation": activation,
+        "can_enable": choice.can_enable,
+        **({"decision_id": transition.id} if enabled else {}),
+        **({"blocked": choice.blocked} if choice.blocked else {}),
+        **({"closure": "closed"} if choice.closed else {}),
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
+@app.put(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
+async def browser_extension_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import browser_channel_setting as setting
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.can_change_owner_machine_settings:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        if request.method == "GET":
+            try:
+                choice = await asyncio.to_thread(setting.read_settings)
+            except setting.STORAGE_ERRORS:
+                response = jsonify({"code": "browser_channel_settings_unavailable"})
+                response.headers["Cache-Control"] = "no-store"
+                return response, 503
+            return await _browser_extension_setting_response(choice)
+        body = request.json
+        if (not isinstance(body, dict) or type(body.get("enabled")) is not bool
+                or not body.keys() <= ({"enabled"} if body["enabled"] else {"enabled", "decision_id"})):
+            return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        expected = body.get("decision_id")
+        if expected is not None and not isinstance(expected, str):
+            return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        identity = getattr(g, "remote_session_identity", None) or {}
+        try:
+            choice = await asyncio.to_thread(
+                setting.save_choice, body["enabled"], authority, expected_binding=identity.get("_device_binding"),
+                expected_decision=expected,
+            )
+        except setting.ConfigRepairRequired:
+            return _browser_extension_repair_response()
+        except setting.PairingUnavailable:
+            return jsonify({"ok": False, "code": "browser_channel_pairing_unavailable"}), 409
+        except setting.DecisionChanged:
+            return jsonify({"ok": False, "code": "browser_channel_decision_changed"}), 409
+        except setting.ReleaseNotReady:
+            return jsonify({"ok": False, "code": "browser_channel_release_not_ready"}), 409
+        except setting.OwnerRequired:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        except setting.STORAGE_ERRORS:
+            return jsonify({"ok": False, "code": "browser_channel_settings_unavailable"}), 503
+        if not choice.enabled and setting.release_ready():
+            from dataclasses import replace
+
+            try:
+                display = await asyncio.to_thread(setting.read_settings)
+                choice = replace(display, closed=choice.closed and display.transition == choice.transition)
+            except setting.STORAGE_ERRORS:
+                # A failed presentation read cannot undo a successful Off.
+                pass
+        return await _browser_extension_setting_response(choice)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 # Fixed English guidance for Agents using the Web API. The UI localizes by code.
 _EDITOR_OFF = {
     _EDIT_SETTING: "Context rewrite is off. It is turned on in Settings › Experimental › Context rewrite. "
@@ -6037,9 +6191,35 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING, _TOPIC_LIST_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
+
+
+@app.get(_TOPIC_LIST_SETTING, include_in_schema=False)
+@app.put(_TOPIC_LIST_SETTING, include_in_schema=False)
+async def topic_list_setting_route(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage import topic_list_setting
+        from vibe.sse_broker import broker
+
+        context = _request_authorization_context()
+        if not context or not context.is_instance_owner:
+            return jsonify({"code": "not_owner"}), 403
+        try:
+            if request.method == "GET":
+                value = await _session_db(lambda: _projects_engine().connect(), topic_list_setting.enabled)
+                return jsonify({"enabled": value})
+            result = await asyncio.to_thread(topic_list_setting.apply, _projects_engine(), request.json)
+        except topic_list_setting.InvalidSetting:
+            return jsonify({"code": "invalid_payload"}), 400
+        except Exception:
+            logger.warning("Topic list setting unavailable", exc_info=True)
+            return jsonify({"code": "unavailable"}), 503
+        broker.publish("experiments.changed", {"topic_list": result["enabled"]})
+        return jsonify(result)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_REVISE_LATEST_SETTING, include_in_schema=False)
@@ -6492,6 +6672,55 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
+def _mail_owner(context) -> None:
+    from vibe.mailboxes import authorize
+
+    authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+
+
+@app.get("/api/mail/mailboxes", include_in_schema=False)
+@app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
+@app.post("/api/mail/mailboxes/open", include_in_schema=False)
+@app.post("/api/mail/mailboxes/add", include_in_schema=False)
+@app.post("/api/mail/mailboxes/change", include_in_schema=False)
+@app.post("/api/mail/mailboxes/close", include_in_schema=False)
+async def mailboxes_endpoint(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mailboxes import request_mailbox
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_owner, context)
+            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            query = starlette_request.query_params
+            if action == "suggest":
+                if len(query.multi_items()) != 1 or "bot" not in query:
+                    raise InstanceAuthorizationError("owner")
+            elif query:
+                raise InstanceAuthorizationError("owner")
+            if request.method == "GET":
+                if await starlette_request.body():
+                    raise InstanceAuthorizationError("owner")
+                data = dict(query)
+                if action != "suggest":
+                    action = "list"
+            else:
+                data = await request.load_json()
+                if isinstance(data, dict) and any("session" in k.lower() for k in data):
+                    raise InstanceAuthorizationError("owner")
+            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+        except InstanceAuthorizationError as exc:
+            result, status = {"error": exc.code}, 403
+        except StarletteHTTPException as exc:
+            result, status = {"error": "invalid_request"}, exc.status_code
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+
+    return await app.dispatch_native_request(starlette_request, handler, parse_json=False)
+
+
 async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
     async def handler():
         from core.handlers.topics import Refused, retired_send, topic_request
@@ -6559,63 +6788,6 @@ async def topic_update(starlette_request: FastAPIRequest, topic_id: str):
 @app.post("/api/topics/{topic_id}/read", include_in_schema=False)
 async def topic_read(starlette_request: FastAPIRequest, topic_id: str):
     return await _topic_endpoint(starlette_request, "read", topic_id)
-
-
-async def _room_endpoint(starlette_request: FastAPIRequest, action: str, room_id: str = ""):
-    async def handler():
-        from core.handlers.avibe_rooms import Refused, room_request
-        from vibe import internal_client
-        from vibe.authorization import InstanceAuthorizationError
-        from vibe.sse_broker import broker
-
-        principal = getattr(g, "remote_session_payload", None) or {}
-        try:
-            data = await asyncio.to_thread(
-                room_request, _projects_engine(), _request_authorization_context(), action,
-                room_id=room_id, params=dict(request.args), body=request.json if action == "post" else None,
-                display_name=principal.get("display_name") or principal.get("name"),
-            )
-        except InstanceAuthorizationError:
-            return jsonify({"error": "instance_access_forbidden"}), 403
-        except Refused as exc:
-            code = str(exc)
-            status = 409 if code in {"bot_mismatch", "not_bound", "bot_unavailable", "rooms_disabled", "room_limit"} else 400
-            return jsonify({"code": code}), status
-        if dispatch := data.pop("dispatch", None):
-            # Once admitted, recovery owns delivery even if the controller is restarting.
-            broker.publish("room.message", {**data, "direction": "in"})
-            try:
-                result = await internal_client.dispatch_async(dispatch)
-                if result["body"].get("delivery_state") == "retired" or result["status_code"] == 409:
-                    return jsonify({"code": "bot_unavailable"}), 409
-            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
-                logger.debug("Room delivery pending controller recovery")
-        response = jsonify(data)
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.get("/api/rooms/capability", include_in_schema=False)
-async def room_capability(starlette_request: FastAPIRequest):
-    return await _room_endpoint(starlette_request, "capability")
-
-
-@app.get("/api/rooms/summary", include_in_schema=False)
-async def rooms_summary(starlette_request: FastAPIRequest):
-    return await _room_endpoint(starlette_request, "summary")
-
-
-@app.get("/api/rooms/{room_id}/messages", include_in_schema=False)
-@app.post("/api/rooms/{room_id}/messages", include_in_schema=False)
-async def room_messages(starlette_request: FastAPIRequest, room_id: str):
-    return await _room_endpoint(starlette_request, "post" if starlette_request.method == "POST" else "messages", room_id)
-
-
-@app.delete("/api/rooms/{room_id}", include_in_schema=False)
-async def room_close(starlette_request: FastAPIRequest, room_id: str):
-    return await _room_endpoint(starlette_request, "close", room_id)
 
 
 @app.get("/api/platforms/connected-accounts", include_in_schema=False)
@@ -7845,6 +8017,47 @@ def _coded_error_response(code: str, message: str, status: int, **extra: Any):
         jsonify({"ok": False, "error": {"code": code, "message": message}, "code": code, "message": message, **extra}),
         status,
     )
+
+
+def _topic_list_copy_enabled_sync(*, conn=None, engine=None) -> bool:
+    """Read the topic-list switch for a Web error response; fail back to False."""
+    from storage import topic_list_setting
+
+    try:
+        if conn is not None:
+            return topic_list_setting.enabled(conn)
+        target_engine = _projects_engine() if engine is None else engine
+        with target_engine.connect() as read_conn:
+            return topic_list_setting.enabled(read_conn)
+    except Exception:
+        return False
+
+
+async def _topic_list_copy_enabled(*, engine=None, session_id: str | None = None) -> bool:
+    """Read the topic-list switch off the event loop for async Web error responses.
+
+    When ``session_id`` is given, Bot sessions (including ones whose Agent was
+    deleted) always stay on shipped copy because a partner's chat is not a topic.
+    """
+    from storage import topic_list_setting
+
+    try:
+        if session_id is not None and await asyncio.to_thread(_is_bot_session, session_id):
+            return False
+        scope = (lambda: _projects_engine().connect()) if engine is None else engine.connect
+        return await _session_db(scope, topic_list_setting.enabled)
+    except Exception:
+        return False
+
+
+def _topic_list_web_t(key: str, lang: str, *, topic_list: bool = False, **kwargs: Any) -> str:
+    """Resolve ``topicList.<key>`` when the topic-list switch is on, else ``<key>``."""
+    if topic_list:
+        overridden_key = f"topicList.{key}"
+        translated = t(overridden_key, lang, **kwargs)
+        if translated != overridden_key:
+            return translated
+    return t(key, lang, **kwargs)
 
 
 def _settings_conflict_response(exc):
@@ -10672,7 +10885,7 @@ async def device_list():
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and row['kind'] == 'browser_extension':
+        if row['kind'] == 'browser_extension':
             name = row['display_name']
             if name in {None, '', 'Browser extension'}:
                 name = t('remote_access.browser_extension_device_name', _request_ui_language())
@@ -11182,15 +11395,26 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
-    from storage import message_revisions, session_digest
+    from storage import message_revisions, topic_list_setting
+    from vibe import mailboxes
+    from vibe.authorization import InstanceAuthorizationError
 
-    flags = {'session_whiteboard': False, 'revise_latest': False}
-    if not context.has_role('member'):
+    flags = {'revise_latest': False}
+    if not context.can_read_instance:
         return flags
+    if mailboxes.LETTERS_RELEASED:
+        try:
+            _mail_owner(context)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            flags['letters'] = True
     try:
         with _projects_engine().connect() as conn:
-            flags['session_whiteboard'] = session_digest.enabled(conn)
-            flags['revise_latest'] = message_revisions.enabled(conn)
+            if context.has_role('member'):
+                flags['revise_latest'] = message_revisions.enabled(conn)
+            if topic_list_setting.enabled(conn):
+                flags['topic_list'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -12277,6 +12501,38 @@ def _project_to_scope_id(project_id: str) -> str:
     return f"avibe::project::{project_id}"
 
 
+@app.get("/api/topic-list", include_in_schema=False)
+@app.get("/api/topic-list/page", include_in_schema=False)
+@app.get("/api/topic-list/row/{session_id}", include_in_schema=False)
+async def topic_list_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+        sid = starlette_request.path_params.get("session_id")
+
+        def read(conn):
+            # SQLite's legacy transaction mode doesn't BEGIN on SELECT. Pin
+            # permission checks, sort keys, counts and message bodies together.
+            conn.exec_driver_sql("BEGIN")
+            if sid is not None:
+                return topic_list.read_row(conn, context, sid)
+            if starlette_request.url.path.endswith("/page"):
+                return topic_list.snapshot(conn, context, place=args.get("place", ""),
+                                           limit=args.get("limit", "30"), cursor=args.get("cursor"))
+            return topic_list.snapshot(conn, context, opened=args.getlist("open"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions", methods=["GET"])
 def sessions_list():
     from core.services import sessions as workbench_sessions_service
@@ -12410,12 +12666,24 @@ def sessions_create():
         return jsonify({"error": str(err)}), 400
     except workbench_sessions_service.ProjectAccessDeniedError as err:
         code = err.code
-        message = t("error.projectAccessDenied", _request_ui_language())
+        message = _topic_list_web_t(
+            "error.projectAccessDenied",
+            _request_ui_language(),
+            topic_list=_topic_list_copy_enabled_sync(engine=engine),
+        )
         return _coded_error_response(code, message, 403)
     except workbench_sessions_service.ProjectArchivedError as err:
         # 409 like ``session_archived``: the project is there and the caller may use
         # it, but its archived state refuses the write. 403 stays for access.
-        return _coded_error_response(err.code, t("error.projectArchived", _request_ui_language()), 409)
+        return _coded_error_response(
+            err.code,
+            _topic_list_web_t(
+                "error.projectArchived",
+                _request_ui_language(),
+                topic_list=_topic_list_copy_enabled_sync(engine=engine),
+            ),
+            409,
+        )
     except PermissionError as err:
         return jsonify({"error": str(err)}), 403
     broker.publish("session.activity", {"session_id": session["id"], "scope_id": session["scope_id"], "event": "created"})
@@ -12456,7 +12724,15 @@ def desktop_mini_session_ensure():
     except NoChatProjectError:
         return _coded_error_response(NoChatProjectError.code, t("desktopMini.noChatProject", lang), 409)
     except (VibeAgentAccessError, workbench_sessions_service.ProjectAccessDeniedError):
-        return _coded_error_response("project_access_denied", t("error.projectAccessDenied", lang), 403)
+        return _coded_error_response(
+            "project_access_denied",
+            _topic_list_web_t(
+                "error.projectAccessDenied",
+                lang,
+                topic_list=_topic_list_copy_enabled_sync(engine=engine),
+            ),
+            403,
+        )
     broker.publish("session.activity", {"session_id": session["id"], "scope_id": session["scope_id"], "event": "created"})
     return jsonify({**session, "capabilities": {"can_chat": can_chat}})
 
@@ -12531,7 +12807,7 @@ def _bot_owner_context():
     return require_instance_role(getattr(g, "authorization_context", None), "owner")
 
 
-def _session_fork_error_response(err: Exception):
+def _session_fork_error_response(err: Exception, *, topic_list: bool = False):
     """Map a ``SessionForkError`` to its machine code, in the STRUCTURED body.
 
     ``session_archived`` here is the same terminal fact the PATCH route answers, so it
@@ -12553,7 +12829,7 @@ def _session_fork_error_response(err: Exception):
         key = SESSION_AGENT_UNAVAILABLE_I18N_KEY
         return _coded_error_response(
             SESSION_AGENT_UNAVAILABLE_CODE,
-            t(f"{key}.message", lang),
+            _topic_list_web_t(f"{key}.message", lang, topic_list=topic_list),
             409,
             hint=t(f"{key}.hint", lang),
             **getattr(err, "details", {}),
@@ -12640,7 +12916,14 @@ async def sessions_fork(session_id: str):
             authorization_context=authorization_context,
         )
     except SessionForkError as err:
-        return _session_fork_error_response(err)
+        from core.services.session_fork import SESSION_AGENT_UNAVAILABLE_CODE
+
+        topic_list = (
+            await _topic_list_copy_enabled()
+            if getattr(err, "code", None) == SESSION_AGENT_UNAVAILABLE_CODE
+            else False
+        )
+        return _session_fork_error_response(err, topic_list=topic_list)
     except LookupError as err:
         # Same coded shape as the branch above: this is the same route answering the
         # same ``session_not_found`` code from a different exception type.
@@ -12819,46 +13102,107 @@ async def sessions_bootstrap(session_id: str):
     from vibe import internal_client
 
     authorization_context = getattr(g, "authorization_context", None)
-    payload = await asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context)
-    if not isinstance(payload, dict):
-        return payload  # session not found
+    # turn_state can repair a running projection. Even for owners, resolve
+    # existence and access before dispatching any controller work.
     try:
-        turn_result = await internal_client.turn_state(session_id)
-        turn_body = turn_result.get("body") or {}
-        controller_available = True
-    except internal_client.InternalServerUnavailable:
-        turn_body, controller_available = None, False
-    except internal_client.InternalServerTimeout:
-        turn_body, controller_available = None, None
-    authorization_context = getattr(g, "authorization_context", None)
+        session = await asyncio.to_thread(_bootstrap_session, session_id, authorization_context)
+    except LookupError as err:
+        return jsonify({"error": str(err)}), 404
+
+    async def runtime():
+        try:
+            turn_result = await internal_client.turn_state(session_id)
+            return turn_result.get("body") or {}, True
+        except internal_client.InternalServerUnavailable:
+            return None, False
+        except internal_client.InternalServerTimeout:
+            return None, None
+
+    turn_task = asyncio.create_task(runtime())
+    read_task = asyncio.create_task(asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context, session))
+    try:
+        (payload, shared_bot), (turn_body, controller_available) = await asyncio.gather(
+            asyncio.shield(read_task), asyncio.shield(turn_task),
+        )
+    except BaseException:
+        # Cancelling to_thread would discard our handle without stopping SQLite.
+        # Cancel only IPC and drain both, even across repeated disconnects.
+        turn_task.cancel()
+        drain = asyncio.gather(read_task, turn_task, return_exceptions=True)
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                continue
+        raise
     payload["turn_state"] = _session_runtime_projection(
         turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
-        shared_bot=bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id)),
+        shared_bot=shared_bot,
     )
     return jsonify(payload)
 
 
-@track_read_op("ui_messages_tail")
-def _read_session_bootstrap(session_id, authorization_context):
+def _bootstrap_session(session_id, authorization_context):
     from core.services import sessions as workbench_sessions_service
-    from core.services import settings as settings_service
+
+    with _projects_engine().connect() as conn:
+        return workbench_sessions_service.get_session(
+            conn, session_id, authorization_context=authorization_context, bot_conversation=True,
+        )
+
+
+_bootstrap_config_cache = None
+
+
+def _bootstrap_config(authorization_context):
+    """Detach the private client template before applying any role redactions."""
+    from copy import deepcopy
+    from config.platform_registry import platform_descriptors
+    from core.services import settings
+    from modules.agents import catalog
+    from vibe import api
+
+    global _bootstrap_config_cache
+    if settings.load_config_or_default is not _default_config_reader or V2Config.load != _DEFAULT_CONFIG_LOAD:
+        return _config_payload_for_context(settings.load_config_or_default(), authorization_context)
+    try:
+        token = V2Config.read_revision_token()
+    except FileNotFoundError:
+        return _config_payload_for_context(settings.load_config_or_default(), authorization_context)
+
+    # Setup and pairing are presence checks over this config and the static
+    # registries. The machine name is live, independent of the file revision.
+    hostname = api._system_hostname()
+    key = (
+        token, hostname, tuple(platform_descriptors()), tuple(catalog.agent_backend_descriptors()),
+        api.client_config_payload, V2Config.setup_state, V2Config.platform_catalog, catalog.agent_backend_catalog_payload,
+    )
+    cached = _bootstrap_config_cache
+    if cached is not None and cached[0] == key:
+        return _filter_client_config(deepcopy(cached[1]), authorization_context)
+    config = settings.load_config_or_default()
+    payload = api.client_config_payload(config)
+    # Never certify a load racing replacement/deletion as the earlier revision.
+    if not config.load_warnings and payload.get("ui", {}).get("system_hostname") == hostname:
+        try:
+            if V2Config.read_revision_token() is token:
+                _bootstrap_config_cache = key, deepcopy(payload)
+        except OSError:
+            pass
+    return _filter_client_config(payload, authorization_context)
+
+
+@track_read_op("ui_messages_tail")
+def _read_session_bootstrap(session_id, authorization_context, session):
     from storage import messages_service
+    from storage.agent_session_rows import is_bot_session
     from vibe import api as vibe_api
 
     engine = _projects_engine()
     with engine.connect() as conn:
-        try:
-            session = workbench_sessions_service.get_session(
-                conn,
-                session_id,
-                authorization_context=authorization_context,
-                bot_conversation=True,
-            )
-        except LookupError as err:
-            return jsonify({"error": str(err)}), 404
         can_chat = _session_can_chat(conn, authorization_context, session_id)
-        shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id))
+        shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and is_bot_session(conn, session_id))
         if can_chat:
             accessible_scope_ids = _accessible_project_scope_ids_for_context(conn, authorization_context)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
@@ -12934,8 +13278,7 @@ def _read_session_bootstrap(session_id, authorization_context):
             logger.exception("sessions_bootstrap: failed to load Vibe Agents")
 
     try:
-        config = settings_service.load_config_or_default()
-        config_payload = _config_payload_for_context(config, authorization_context)
+        config_payload = _bootstrap_config(authorization_context)
     except Exception:
         logger.exception("sessions_bootstrap: failed to load config")
         config_payload = None
@@ -12955,10 +13298,10 @@ def _read_session_bootstrap(session_id, authorization_context):
         "first_unread_message_id": unread_summary["first_unread_message_id"],
         **({"restore_points": restore_points_payload} if restore_points_payload is not None else {}),
         **({"context_rewrite": context_rewrite_payload} if context_rewrite_payload is not None else {}),
-    }
+    }, shared_bot
 
 
-def _session_archived_response():
+def _session_archived_response(*, topic_list: bool = False):
     """Shared 409 payload for a write refused because the session is archived.
 
     The shared ``_coded_error_response`` shape: the code MUST survive the Web UI's
@@ -12971,7 +13314,17 @@ def _session_archived_response():
     """
     from core.services import sessions as workbench_sessions_service
 
-    return _coded_error_response("session_archived", workbench_sessions_service.session_archived_message(), 409)
+    if topic_list:
+        from config.v2_config import V2Config
+
+        try:
+            lang = V2Config.load().language
+        except Exception:
+            lang = "en"
+        message = _topic_list_web_t(workbench_sessions_service.SESSION_ARCHIVED_I18N_KEY, lang, topic_list=True)
+    else:
+        message = workbench_sessions_service.session_archived_message()
+    return _coded_error_response("session_archived", message, 409)
 
 
 #: The archive/edit refusal's copy: the row exists to receive notices and cannot be
@@ -13119,6 +13472,7 @@ async def _backend_switch_preflight(engine, session_id: str, requested_backend, 
         return _backend_busy_response(
             current_backend=current.get("agent_backend"),
             requested_backend=requested_backend,
+            topic_list=await _topic_list_copy_enabled(engine=engine),
         ), None
     return None, runtime_idle_through_turn
 
@@ -13139,14 +13493,14 @@ def _backend_runtime_busy(turn_state: dict) -> bool:
         return True
 
 
-def _backend_busy_response(*, current_backend, requested_backend):
+def _backend_busy_response(*, current_backend, requested_backend, topic_list: bool = False):
     """Retryable 409 for a backend switch the old runtime's background work blocks."""
     from core.services import settings as settings_service
 
     lang = settings_service.load_config_or_default().language
     return _coded_error_response(
         "backend_busy",
-        t("errors.sessionBackendBusy", lang),
+        _topic_list_web_t("errors.sessionBackendBusy", lang, topic_list=topic_list),
         409,
         current_backend=current_backend,
         requested_backend=requested_backend,
@@ -13177,6 +13531,18 @@ def _publish_session_update_activity(
 
     previous_scope_id = previous_session.get("scope_id")
     current_scope_id = session.get("scope_id")
+    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") == "foreground":
+        from storage import project_access_service as access, topic_list_setting
+
+        if topic_list_setting.events_enabled(_projects_engine()) and all(
+            scope is None or access.project_id_from_scope_id(scope) for scope in (previous_scope_id, current_scope_id)
+        ):
+            broker.publish("session.activity", {
+                "event": "moved", "session_id": session_id,
+                "project_id": access.project_id_from_scope_id(current_scope_id),
+                "previous_project_id": access.project_id_from_scope_id(previous_scope_id),
+            })
+            return
     placement_changed = (
         previous_scope_id != current_scope_id
         or previous_session.get("visibility") != session.get("visibility")
@@ -13216,11 +13582,27 @@ def _publish_session_update_activity(
 async def sessions_update(session_id: str):
     from core.services import sessions as workbench_sessions_service
     from core.vibe_agents import AgentIsBotError
+    from storage import topic_list, topic_list_setting
     from storage.workbench_sessions_service import BOT_SESSION_UPDATABLE_FIELDS
     from vibe import internal_client
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    if isinstance(payload, dict) and "project_id" in payload:
+        context = _request_authorization_context()
+
+        def move():
+            binding = position_snapshot()
+            with _projects_engine().begin() as conn:
+                return topic_list.move(conn, context, session_id, payload, binding)
+
+        try:
+            result, event = await asyncio.to_thread(move)
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+        if event is not None:
+            broker.publish("session.activity", event)
+        return jsonify(result)
     updatable = {
         key: payload[key]
         for key in (
@@ -13261,7 +13643,7 @@ async def sessions_update(session_id: str):
     # ``False``, so the 404s below are unchanged, and every non-archived PATCH pays
     # only one indexed read and keeps its existing preflight ordering.
     if await _session_db(engine.connect, workbench_sessions_service.is_session_archived, session_id):
-        return _session_archived_response()
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     should_check_backend_lock = "agent_backend" in updatable
     requested_backend = updatable.get("agent_backend")
     identity_requested = "agent_id" in updatable or "agent_name" in updatable
@@ -13300,6 +13682,10 @@ async def sessions_update(session_id: str):
             from storage.agent_session_rows import reserve_write_lock
 
             reserve_write_lock(conn)
+            if "scope_id" in updatable and topic_list_setting.enabled(conn):
+                # The old raw scope edit must not bypass shared confirmation.
+                # CLI scope moves use the storage service, not this web route.
+                raise topic_list.ListError(400, "invalid_payload")
             if identity_requested and (updatable.get("agent_id") or updatable.get("agent_name")):
                 identity = workbench_sessions_service.require_enabled_agent_identity(
                     conn,
@@ -13326,6 +13712,8 @@ async def sessions_update(session_id: str):
 
     try:
         session, previous_session = await asyncio.to_thread(commit_update)
+    except topic_list.ListError as exc:
+        return jsonify({"code": exc.code}), exc.status
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
     except workbench_sessions_service.SessionArchivedError:
@@ -13333,7 +13721,7 @@ async def sessions_update(session_id: str):
         # short-circuit above already answers the common case; this catches a
         # session archived BETWEEN that read and this write, and keeps the service
         # guard authoritative rather than trusting the route's preflight.
-        return _session_archived_response()
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     except workbench_sessions_service.ReservedSessionError as err:
         # The reserved workspace-notifications session refuses modification the
         # same way it refuses archive: a flipped visibility or title would
@@ -13475,7 +13863,7 @@ async def _archive_cancel_turn(session_id: str) -> None:
         logger.debug("archive: cancel in-flight turn failed for %s", session_id, exc_info=True)
 
 
-def _session_archive_unavailable_response():
+def _session_archive_unavailable_response(*, topic_list: bool = False):
     """Fail closed when the controller cannot own the archive lifecycle."""
 
     from core.services import settings as settings_service
@@ -13483,7 +13871,7 @@ def _session_archive_unavailable_response():
     lang = settings_service.load_config_or_default().language
     return _coded_error_response(
         "session_archive_unavailable",
-        t("error.sessionArchiveUnavailable", lang),
+        _topic_list_web_t("error.sessionArchiveUnavailable", lang, topic_list=topic_list),
         503,
     )
 
@@ -13634,14 +14022,14 @@ async def sessions_archive(session_id: str):
             internal_client.InternalServerUnavailable,
             internal_client.InternalServerTimeout,
         ):
-            return _session_archive_unavailable_response()
+            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
         except Exception:
             logger.debug(
                 "archive: controller lifecycle failed for %s",
                 session_id,
                 exc_info=True,
             )
-            return _session_archive_unavailable_response()
+            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
 
         status_code = archive_result.get("status_code")
         body = archive_result.get("body")
@@ -13663,7 +14051,7 @@ async def sessions_archive(session_id: str):
             or candidate.get("id") != session_id
             or candidate.get("status") != "archived"
         ):
-            return _session_archive_unavailable_response()
+            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
         session = candidate
 
     revoked_vault_scopes = session.pop("revoked_vault_grant_scopes", [])
@@ -14530,7 +14918,7 @@ def _publish_visible_input_message(
     return row
 
 
-def _publish_inbox_session_update(session_id: str, *, activity_fallback: bool = False) -> None:
+def _publish_inbox_session_update(session_id: str) -> None:
     from storage import messages_service
     from vibe.sse_broker import broker
 
@@ -14539,9 +14927,6 @@ def _publish_inbox_session_update(session_id: str, *, activity_fallback: bool = 
             inbox_row = messages_service.get_inbox_session(conn, session_id, platform="avibe")
         if inbox_row is not None:
             broker.publish("inbox.session.updated", inbox_row)
-        elif activity_fallback:
-            # Background Sessions can have open asks but no Inbox card.
-            broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "updated"})
     except Exception:
         logger.debug("inbox.session.updated publish failed", exc_info=True)
 
@@ -14667,7 +15052,7 @@ async def sessions_messages_create(session_id: str):
     from modules.im.message_facts import workbench_message_kind
     from storage import messages_service, resource_access_service
     from storage.agent_session_rows import session_is_runtime_owned
-    from vibe import board_cache, internal_client
+    from vibe import internal_client
 
     from core import message_answers
 
@@ -14739,7 +15124,7 @@ async def sessions_messages_create(session_id: str):
     if session.get("status") == "archived":
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
-        return _session_archived_response()
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     if session_is_runtime_owned(session_id=session_id, visibility=session.get("visibility")):
         return _reserved_session_response(RESERVED_SESSION_READ_ONLY_I18N_KEY)
 
@@ -14757,7 +15142,12 @@ async def sessions_messages_create(session_id: str):
         if continue_agent is None or await asyncio.to_thread(_backend_supply_blocked, continue_on_backend):
             return _coded_error_response(
                 "continue_agent_unavailable",
-                t("errors.sessionContinueAgentUnavailable", _request_ui_language(), backend=display_name_for_backend(continue_on_backend)),
+                _topic_list_web_t(
+                    "errors.sessionContinueAgentUnavailable",
+                    _request_ui_language(),
+                    topic_list=await _topic_list_copy_enabled(engine=engine),
+                    backend=display_name_for_backend(continue_on_backend),
+                ),
                 409,
             )
         try:
@@ -15051,7 +15441,7 @@ async def sessions_messages_create(session_id: str):
     except RetryUnavailable as error:
         return _coded_error_response(error.code, error.code, 409)
     except workbench_sessions_service.SessionArchivedError:
-        return _session_archived_response()
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     except workbench_sessions_service.SessionBackendLockedError as err:
         return _backend_locked_response(err)
     except (ValueError, LookupError) as err:
@@ -15079,7 +15469,7 @@ async def sessions_messages_create(session_id: str):
         # Archived between the pre-flight check and the reservation — stay terminal.
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
-        return _session_archived_response()
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     if switched.get("session") is not None:
         from vibe.sse_broker import broker
 
@@ -15284,43 +15674,75 @@ async def sessions_messages_create(session_id: str):
     ), 502
 
 
+def _is_browser_handover_response(path):
+    return re.fullmatch(r"/api/sessions/[^/]+/browser-handovers(?:/[^/]+/take-back)?", path) is not None
+
+
+async def _browser_handover_refusal_code(scope):
+    from core import browser_channel_runtime
+    from vibe.browser_channel_setting import chat_access_refusal
+
+    projection = scope.get(browser_channel_runtime.ACCOUNT_PROJECTION)
+    if projection is None or projection.audience is None:
+        return None
+    return await asyncio.to_thread(chat_access_refusal, *projection.audience)
+
+
+app.add_middleware(browser_channel_runtime.AccountOutput, path="/api/sessions/",
+                   path_filter=_is_browser_handover_response, refusal_code=_browser_handover_refusal_code)
+app.add_middleware(browser_channel_runtime.AccountOutput, path=browser_channel_runtime.RELAY_CONNECTION_PATH,
+                   path_filter=lambda path: path == browser_channel_runtime.RELAY_CONNECTION_PATH, relay=True)
+
+
 @app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])
 @app.route("/api/sessions/<session_id>/browser-handovers/<hold_id>/take-back", methods=["POST"])
 async def sessions_browser_handovers(session_id: str, hold_id: str | None = None):
     import httpx
 
-    from core import device_channel_release
+    from core import browser_channel_runtime, device_channel_release
     from core.mobile_health_contract import MobileError
     from vibe import internal_client
 
+    scope = request._request.scope
+    projection = scope[browser_channel_runtime.ACCOUNT_PROJECTION]
     authority = _request_authorization_context()
-    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
-        return jsonify({"code": "not_found"}), 404
     if authority is None or not authority.can_chat:
-        return jsonify({"code": "forbidden"}), 403
+        return projection.reject("forbidden", 403)
     payload = {"session_id": session_id}
     if authority.is_remote:
         if not authority.subject or not authority.instance_id:
-            return jsonify({"code": "forbidden"}), 403
+            return projection.reject("forbidden", 403)
         payload.update(subject=authority.subject, instance_id=authority.instance_id)
     elif (not authority.is_instance_owner or authority.subject is not None or authority.instance_id is not None
           or not _is_direct_loopback_connection()):
-        return jsonify({"code": "forbidden"}), 403
+        return projection.reject("forbidden", 403)
     else:
         # Only the gateway can assert a direct local owner. The controller
         # resolves the paired Personal owner from the grant and local registry.
         payload["local_owner"] = True
     allowed = await _session_db(_projects_engine().connect, _session_can_chat, authority, session_id)
     if not allowed:
-        return jsonify({"code": "not_found"}), 404
+        return projection.reject("not_found", 404)
+    # The outer output fence uses this only to distinguish a proven Off from
+    # a temporary unavailable response for this authorized projection.
+    identity = getattr(g, "remote_session_identity", None) or {}
+    projection.audience = authority.instance_id, identity.get("_device_binding")
     if hold_id is not None:
         payload["hold_id"] = hold_id
     try:
-        result = await internal_client.browser_channel_request("chat", payload)
+        projection.generation = await asyncio.to_thread(
+            device_channel_release.select_browser_controller, projection.generation,
+        )
+        result = await internal_client.browser_channel_request("chat", payload, generation=projection.generation)
     except MobileError as exc:
-        return jsonify({"code": exc.code}), exc.status
+        code = await _browser_handover_refusal_code(scope) if exc.status == 503 else None
+        if code == "not_found":
+            return projection.reject(code, 404)
+        if code == "browser_access_disabled":
+            return projection.reject(code, 503)
+        return projection.reject(exc.code, exc.status)
     except (internal_client.InternalServerUnavailable, httpx.TransportError):
-        return jsonify({"code": "internal_unavailable"}), 503
+        return projection.reject("internal_unavailable", 503)
     response = jsonify(result)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -15348,7 +15770,7 @@ async def sessions_reset(session_id: str):
     except PermissionError as err:
         return _coded_error_response("agent_access_forbidden", str(err), 403)
     if session.get("status") == "archived":
-        return _session_archived_response()
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
     try:
         result = await internal_client.reset_bot_conversation(session_id, language=_request_ui_language())
     except internal_client.InternalServerUnavailable:
@@ -15367,7 +15789,7 @@ async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
     from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
-    if not quota_auto_continue_enabled(_projects_engine()):
+    if not await asyncio.to_thread(lambda: quota_auto_continue_enabled(_projects_engine())):
         return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
     try:
         result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
@@ -15676,11 +16098,14 @@ async def sessions_queue_send_now(session_id: str, message_id: str):
 
     context = getattr(g, "authorization_context", None)
     if context is not None and not context.is_instance_owner:
-        with _projects_engine().connect() as conn:
-            if is_bot_session(conn, session_id):
-                row = message_deliveries.get_delivery(conn, message_id)
-                if not _queue_item_for_context(conn, session_id, row, context):
-                    return jsonify({"ok": False, "code": "not_found"}), 404
+        def allowed(conn):
+            if not is_bot_session(conn, session_id):
+                return True
+            row = message_deliveries.get_delivery(conn, message_id)
+            return _queue_item_for_context(conn, session_id, row, context)
+
+        if not await _session_db(lambda: _projects_engine().connect(), allowed):
+            return jsonify({"ok": False, "code": "not_found"}), 404
     try:
         result = await internal_client.send_now(
             session_id,
@@ -15864,7 +16289,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
             data is not None
             and data.get("user_key") == _notification_user_key_for_context(context)
         )
-    if event_type == "bots.changed":
+    if event_type in {"bots.changed", "experiments.changed"}:
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
@@ -16134,6 +16559,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             unread_by_session,
             bot_session_ids=current_bot_session_ids(conn),
         )
+        from storage import topic_list, topic_list_setting
+
+        if topic_list_setting.events_enabled(engine):
+            try:
+                data["unread_projects"] = topic_list.unread_places(conn, unread_by_session)
+            except Exception:
+                logger.debug("Topic unread projection unavailable", exc_info=True)
         current_badge_total = notification_badge_total(
             unread_by_category,
             get_notification_preferences(_notification_user_key_for_context(context)),
@@ -16158,9 +16590,52 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
+    from storage import topic_list, topic_list_setting
+
+    # A transient read error at stream startup must not disable projection
+    # until reconnect. Retry on the worker only, never on the publisher loop.
+    if event_type in {"session.activity", "inbox.session.updated", "inbox.unread.changed"}:
+        try:
+            topic_list_setting.subscribe(_projects_engine())
+        except Exception:
+            logger.debug("Topic list setting unavailable at delivery", exc_info=True)
+    if event_type == "session.activity":
+        data = _workbench_event_data(payload)
+        if data and data.get("event") == "moved":
+            from storage import project_access_service
+
+            if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
+                return None
+            moved = {"event": "moved", "session_id": data["session_id"]}
+            with _projects_engine().connect() as conn:
+                for key in ("previous_project_id", "project_id"):
+                    pid = data.get(key)
+                    if context.can_manage_instance or (pid and project_access_service.can_read_project(conn, context, pid)):
+                        moved[key] = pid
+            if len(moved) == 2:
+                return None
+            return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
-    return _workbench_event_payload_for_context(context, event_type, payload)
+    projected = _workbench_event_payload_for_context(context, event_type, payload)
+    if (not projected or not context or event_type not in {"session.activity", "inbox.session.updated"}
+            or not topic_list_setting.events_enabled(_projects_engine())):
+        return projected
+    data = _workbench_event_data(projected)
+    if not data:
+        return projected
+    try:
+        with _projects_engine().connect() as conn:
+            fields = topic_list.activity_fields(
+                conn, context, data.get("session_id"), answer=event_type == "inbox.session.updated",
+                archived=data.get("event") == "archived",
+            )
+    except Exception:
+        logger.debug("Topic projection unavailable", exc_info=True)
+        return projected
+    if not fields:
+        return projected
+    return json.dumps({**json.loads(projected), "data": {**data, **fields}}, separators=(",", ":"))
 
 
 @app.route("/api/events", methods=["GET"])
@@ -16192,6 +16667,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     from vibe.authorization import can_receive_workbench_event
     from vibe.inbox_bridge import is_bridge_connected
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
+
+    from storage import topic_list_setting
+    try:
+        await asyncio.to_thread(lambda: topic_list_setting.subscribe(_projects_engine()))
+    except Exception:
+        logger.debug("Topic list setting unavailable at subscription", exc_info=True)
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
     authorization_context = getattr(g, "authorization_context", None)
@@ -16390,120 +16871,6 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
         },
     )
     return response
-
-
-@app.get("/api/board", include_in_schema=False)
-async def board_get(starlette_request: FastAPIRequest):
-    return await _board_read(starlette_request, None)
-
-
-@app.get("/api/board/sessions/{session_id}/dispatches", include_in_schema=False)
-async def board_dispatches_get(starlette_request: FastAPIRequest, session_id: str):
-    return await _board_read(starlette_request, session_id)
-
-
-async def _board_read(starlette_request, session_id):
-    from vibe import board_cache
-
-    async def handler():
-        context = getattr(g, "authorization_context", None)
-        if context is None or not context.has_role("member"):
-            return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
-        result = await _session_db(
-            lambda: _projects_engine().connect(), board_cache.read, context, _request_ui_language(),
-            dispatches_for=session_id,
-        )
-        response = jsonify(result if result is not None else {"ok": False, "error": "session_not_found"})
-        response.headers["Cache-Control"] = "private, no-store"
-        return response if result is not None else (response, 404)
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.get("/api/inbox/questions", include_in_schema=False)
-async def inbox_questions_get(starlette_request: FastAPIRequest):
-    async def handler():
-        from storage.inbox_questions import list_questions
-
-        context = getattr(g, "authorization_context", None)
-        if context is None or not context.has_role("member"):
-            return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
-        response = jsonify(await _session_db(lambda: _projects_engine().connect(), list_questions, context))
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.get('/api/inbox/envelopes', include_in_schema=False)
-async def inbox_envelopes_get(starlette_request: FastAPIRequest):
-    from vibe import board_cache
-
-    async def handler():
-        context = getattr(g, 'authorization_context', None)
-        if context is None or not context.has_role('member'):
-            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
-        response = jsonify(await _session_db(
-            lambda: _projects_engine().connect(), board_cache.read, context, _request_ui_language(), inbox=True,
-        ))
-        response.headers['Cache-Control'] = 'private, no-store'
-        return response
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-async def _change_envelope(starlette_request, message_id, *, reopen):
-    async def handler():
-        from core.services import sessions as workbench_sessions_service
-        from core.vibe_agents import ensure_agent_selection_access, ensure_session_agent_access
-        from storage.configured_assistants import configured_id
-        from storage.envelopes import change
-        from vibe import board_cache
-
-        context = getattr(g, 'authorization_context', None)
-        if context is None or not context.has_role('member'):
-            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
-
-        def apply():
-            _, _, user_context = _remote_resource_access_context()
-
-            def check_target(conn, sid):
-                session = workbench_sessions_service.get_session(
-                    conn, sid, authorization_context=context, bot_conversation=True,
-                )
-                # Dismiss and undo use the pinned resource, not a runnable backend
-                # or a default Agent that would only be selected for a new Turn.
-                if session.get('agent_id') or session.get('agent_name'):
-                    ensure_session_agent_access(conn, session, user_context=user_context, bot_conversation=True)
-                elif configured_id(session.get('agent_backend')):
-                    ensure_agent_selection_access(conn, agent_id=session['agent_backend'], user_context=user_context)
-
-            with _projects_engine().begin() as conn:
-                result, changed_sid = change(conn, context, message_id, reopen=reopen, check_target=check_target)
-            if changed_sid:
-                board_cache.invalidate()
-                _publish_inbox_session_update(changed_sid, activity_fallback=True)
-            return result
-
-        try:
-            result = await asyncio.to_thread(apply)
-        except (LookupError, PermissionError):
-            result = 'not_found'
-        if result == 'ok':
-            return jsonify({'ok': True})
-        return jsonify({'error': {'code': result}}), 409 if result == 'author_closed' else 404
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.post('/api/inbox/envelopes/{message_id}/dismiss', include_in_schema=False)
-async def inbox_envelope_dismiss(starlette_request: FastAPIRequest, message_id: str):
-    return await _change_envelope(starlette_request, message_id, reopen=False)
-
-
-@app.post('/api/inbox/envelopes/{message_id}/reopen', include_in_schema=False)
-async def inbox_envelope_reopen(starlette_request: FastAPIRequest, message_id: str):
-    return await _change_envelope(starlette_request, message_id, reopen=True)
 
 
 @app.route("/api/inbox", methods=["GET"])
@@ -20710,6 +21077,21 @@ async def _stop_account_signout_worker():
             pass
 
 
+async def _start_mail_ring() -> None:
+    if app.mail_ring is None:
+        ring = MailRing()
+        ring.start()
+        app.mail_ring = ring
+
+
+async def _stop_mail_ring() -> None:
+    ring, app.mail_ring = app.mail_ring, None
+    if ring is not None:
+        ring.stop()
+
+
+app.add_event_handler("startup", _start_mail_ring)
+app.add_event_handler("shutdown", _stop_mail_ring)
 app.add_event_handler('startup', _start_account_signout_worker)
 app.add_event_handler('shutdown', _stop_account_signout_worker)
 app.add_event_handler("startup", _start_direct_lifecycle)
@@ -20787,12 +21169,16 @@ async def _stop_voicebox_listener_reconcile() -> None:
             logger.debug("voice hardware listener reconcile shutdown raised", exc_info=True)
 
 
-async def _reconcile_startup_dependencies_task() -> None:
+async def _reconcile_startup_dependencies_task(*, warm_feeds: bool = False) -> None:
     start = time.monotonic()
     try:
         await _wait_for_ui_host_ready()
         from vibe import api
 
+        if warm_feeds:
+            from vibe.upgrade import warm_version_feeds
+
+            warm_version_feeds()
         result = await asyncio.to_thread(api.reconcile_startup_dependencies)
         show_runtime = result.get("show_runtime") if isinstance(result.get("show_runtime"), dict) else {}
         policy = show_runtime.get("policy") if isinstance(show_runtime.get("policy"), dict) else {}
@@ -20880,7 +21266,9 @@ async def _start_startup_dependency_reconcile() -> None:
     global _startup_dependency_reconcile_task
     if _startup_dependency_reconcile_task is None or _startup_dependency_reconcile_task.done():
         _startup_dependency_reconcile_task = asyncio.create_task(
-            _reconcile_startup_dependencies_task(),
+            # Only the serving runtime should initiate remote update discovery,
+            # never a standalone ASGI client or dependency reconciliation.
+            _reconcile_startup_dependencies_task(warm_feeds=_UI_RUNTIME_ACTIVE),
             name="startup-dependency-reconcile",
         )
 
@@ -21028,6 +21416,8 @@ def run_ui_server(host: str, port: int) -> None:
     except Exception as exc:
         config_load_error = exc
 
+    device_channel_release.configure_browser_channel_at_startup()
+    _register_browser_routes(app)
     _configure_ui_logging(getattr(getattr(config, "runtime", None), "log_level", "INFO"))
     monitors_started = time.monotonic()
     try:
@@ -21091,9 +21481,7 @@ def run_ui_server(host: str, port: int) -> None:
                     name="remote-access-reconcile-on-start",
                 ).start()
                 from storage.web_push_cutover import serving_listener
-                from vibe.browser_loopback import serving_browser_loopback
-
-                with serving_listener(), serving_device_listener(), serving_browser_loopback():
+                with serving_listener(), serving_device_listener():
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):

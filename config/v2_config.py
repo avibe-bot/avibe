@@ -2183,6 +2183,15 @@ class AgentsConfig:
     avault: AVaultConfig = field(default_factory=AVaultConfig)
 
 
+def enabled_agent_backends(config: object) -> list[str]:
+    """Read backend switches from V2 or its flat AppCompatConfig projection, not runtime registration."""
+    agents = getattr(config, "agents", config)
+    return [
+        name for name in AGENT_BACKENDS
+        if (backend := getattr(agents, name, None)) is not None and getattr(backend, "enabled", True)
+    ]
+
+
 def _recovery_agents() -> AgentsConfig:
     """The backend switches for an installation whose ``agents`` could not be read.
 
@@ -4414,6 +4423,7 @@ class _ConfigRevision(NamedTuple):
     template: "V2Config"  # Private: only detached copies may escape.
     network: NetworkConfigSnapshot
     windows_bytes: bytes | None
+    token: object  # Identity only; readers can compare revisions without retaining the template.
 
 
 def _file_revision(info: os.stat_result, fd: int | None = None) -> tuple[int, ...]:
@@ -4554,6 +4564,17 @@ class V2Config:
         return cls._read_revision(config_path, network_only=True, recover=recover).network
 
     @classmethod
+    def read_revision_token(cls) -> object:
+        """Compare read-only projections without exposing the mutable template."""
+        return cls._read_revision(None).token
+
+    @classmethod
+    def read_builtin_agent_inputs(cls) -> tuple[object, tuple[str, ...]]:
+        """Opaque config revision and enabled backend names, never the shared AgentsConfig."""
+        revision = cls._read_revision(None)
+        return revision.token, tuple(enabled_agent_backends(revision.template))
+
+    @classmethod
     def _read_revision(
         cls, config_path: Optional[Path], *, network_only: bool = False, recover: bool = True,
     ) -> _ConfigRevision:
@@ -4592,7 +4613,9 @@ class V2Config:
             config = cls._parse_bytes(path, raw, False, 0, recover=recover)
         finally:
             _MENU_INPUTS.reset(token)
-        revision = _ConfigRevision(config, NetworkConfigSnapshot.from_config(config), raw if os.name == "nt" else None)
+        revision = _ConfigRevision(
+            config, NetworkConfigSnapshot.from_config(config), raw if os.name == "nt" else None, object(),
+        )
         guard = _active_recovery_guard(config)
         # If only an unrelated section was recovered and evidence is secured,
         # these network fields still come from a successful read. Mutable loads

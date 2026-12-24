@@ -1922,3 +1922,176 @@ def test_install_script_ignores_arch_tokens_in_uv_path_prefix(tmp_path):
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert "Found x86_64 uv on Apple Silicon" in install_result.stdout
     _assert_staged_uv_bin(uv_log, home_dir)
+
+
+def test_install_script_heartbeat_slow_notice_and_ctrlc_silence(tmp_path):
+    """Verify heartbeat across prepare/CDN retry, one-time 5-min notice, finish banner, and Ctrl+C."""
+    import signal
+    import time
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    path_dir = tmp_path / "path-bin"
+    path_dir.mkdir()
+    tool_bin = tmp_path / "tool-bin"
+    tool_bin.mkdir()
+    uv_log = tmp_path / "uv.log"
+    attempt_file = tmp_path / "attempt.count"
+    _write_fake_uname(path_dir / "uname")
+    _write_fake_sysctl(path_dir / "sysctl", arm64=True)
+    # Keep choose_tool_bin_dir() strictly inside tmp_path whether running as root or non-root.
+    _write_executable(
+        path_dir / "id",
+        """\
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "-u" ]; then echo 0; exit 0; fi
+        exec /usr/bin/id "$@"
+        """,
+    )
+    _write_executable(
+        path_dir / "node",
+        """\
+        #!/usr/bin/env bash
+        echo "v22.23.4"
+        """,
+    )
+    script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    assert "interval=30 slow_after=300" in script_text
+    assert 'ROOT_TOOL_BIN_DIR="/usr/local/bin"' in script_text
+    isolated_script = script_text.replace('ROOT_TOOL_BIN_DIR="/usr/local/bin"', f'ROOT_TOOL_BIN_DIR="{tool_bin}"', 1)
+    fast_install = tmp_path / "install-fast.sh"
+    fast_install.write_text(
+        isolated_script.replace("interval=30 slow_after=300", "interval=1 slow_after=2", 1),
+        encoding="utf-8",
+    )
+    # Part 1: uv 0.10.7 triggers CDN mirror + retry. First attempt is slow during
+    # prepare (uv run) and fails in uv tool install after the slow notice; retry
+    # succeeds after another slow step without repeating the notice or printing "Killed".
+    _write_executable(
+        path_dir / "uv",
+        f"""\
+        #!/usr/bin/env bash
+        if [ "${{1:-}}" = "--version" ]; then echo "uv 0.10.7"; exit 0; fi
+        if [ "${{1:-}}" = "run" ]; then
+            sleep 1.2
+            printf '%s\\n' "git+https://example.invalid/avibe.git" > package-spec
+            : > constraints-path
+            echo "run:$PWD" >> "{uv_log}"
+            exit 0
+        fi
+        if [ "${{1:-}}" = "tool" ] && [ "${{2:-}}" = "install" ]; then
+            for arg in "$@"; do
+                if [ "$arg" = "--show-settings" ]; then exit 0; fi
+            done
+            count=0
+            [ -f "{attempt_file}" ] && count="$(cat "{attempt_file}")"
+            count=$((count + 1))
+            printf '%s' "$count" > "{attempt_file}"
+            sleep 1.4
+            if [ "$count" -eq 1 ]; then
+                echo "simulated transient failure" >&2
+                exit 1
+            fi
+            mkdir -p "$UV_TOOL_BIN_DIR" "$UV_TOOL_DIR/avibe-os"
+            cat > "$UV_TOOL_BIN_DIR/vibe" <<'VIBE'
+#!/usr/bin/env bash
+if [ "${{1:-}}" = "__activate-install" ] && [ "${{2:-}}" = "--protocol-version" ]; then echo "0"; exit 0; fi
+if [ "${{1:-}}" = "--help" ]; then echo "usage: vibe"; exit 0; fi
+exit 0
+VIBE
+            chmod +x "$UV_TOOL_BIN_DIR/vibe"
+            echo "install:$UV_TOOL_BIN_DIR" >> "{uv_log}"
+            exit 0
+        fi
+        exit 0
+        """,
+    )
+    # Also check exact elapsed formatting for 30 s, 1 min, 1 min 30 s.
+    fmt_out = subprocess.check_output(
+        [
+            "bash", "-c",
+            'eval "$(sed -n "/^format_install_elapsed()/,/^}/p" "$1")"; '
+            'printf "%s|%s|%s" "$(format_install_elapsed 30)" "$(format_install_elapsed 60)" "$(format_install_elapsed 90)"',
+            "_", str(INSTALL_SCRIPT),
+        ],
+        text=True,
+    )
+    assert fmt_out == "30 s|1 min|1 min 30 s"
+
+    env = os.environ.copy()
+    env.update({
+        "HOME": str(home_dir),
+        "AVIBE_HOME": str(home_dir / ".avibe"),
+        "PATH": os.pathsep.join([str(path_dir), str(tool_bin), "/usr/bin", "/bin"]),
+        "UV_TOOL_BIN_DIR": str(tool_bin),
+        "VIBE_INSTALL_SKIP_NODE": "1",
+        "VIBE_INSTALL_SKIP_SHOW_RUNTIME": "1",
+        "AVIBE_INSTALL_PACKAGE_SPEC": "git+https://example.invalid/avibe.git",
+    })
+    res = _run(f'bash "{fast_install}"', cwd=tmp_path, env=env)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert (tool_bin / "vibe").exists()
+    start_msg = "Downloading and installing Avibe. This can take a few minutes."
+    slow_msg = (
+        "This is taking longer than usual. If your network is slow or blocked, "
+        "you can keep waiting, or press Ctrl+C and run the installer again."
+    )
+    finish_msg = "Finishing the installation..."
+    assert out.count(start_msg) == 1
+    assert "Retrying without Astral's CDN for the Python download..." in out
+    assert "Still installing... (1 s)" in out
+    assert out.count(slow_msg) == 1
+    assert "export HTTPS_PROXY=" in out and "export UV_DEFAULT_INDEX=" in out
+    assert finish_msg in out
+    assert "Killed" not in out
+    assert out.index(start_msg) < out.index("Still installing... (1 s)") < out.index(slow_msg) < out.index(finish_msg)
+
+    # Part 2: Ctrl+C stops heartbeat cleanly — zero further "Still installing" lines.
+    ctrlc_install = tmp_path / "install-ctrlc.sh"
+    ctrlc_install.write_text(
+        isolated_script.replace("interval=30 slow_after=300", "interval=1 slow_after=60", 1),
+        encoding="utf-8",
+    )
+    _write_executable(
+        path_dir / "uv",
+        """\
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "--version" ]; then echo "uv 0.10.12"; exit 0; fi
+        if [ "${1:-}" = "run" ]; then
+            exec sleep 30
+        fi
+        exit 0
+        """,
+    )
+    out_file = tmp_path / "ctrlc.out"
+    with out_file.open("wb") as fh:
+        proc = subprocess.Popen(
+            ["bash", str(ctrlc_install)],
+            cwd=tmp_path,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            # A background shell lane (release_ai.yml) starts pytest with SIGINT ignored, and
+            # bash cannot undo an inherited ignore. A person's terminal has the default.
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        )
+        try:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline and proc.poll() is None:
+                if "Still installing..." in out_file.read_text(encoding="utf-8", errors="replace"):
+                    break
+                time.sleep(0.1)
+            assert "Still installing..." in out_file.read_text(encoding="utf-8", errors="replace")
+            os.killpg(proc.pid, signal.SIGINT)
+            proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+    count_at_exit = out_file.read_text(encoding="utf-8", errors="replace").count("Still installing...")
+    time.sleep(2.4)
+    count_later = out_file.read_text(encoding="utf-8", errors="replace").count("Still installing...")
+    assert count_later == count_at_exit, out_file.read_text(encoding="utf-8", errors="replace")

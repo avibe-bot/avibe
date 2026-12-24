@@ -22,7 +22,7 @@ from modules.im import MessageContext
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
 from storage.models import message_deliveries, messages, scope_settings, scopes
-from storage.rooms_setting import rooms_enabled, topics_enabled
+from storage.rooms_setting import topics_enabled
 from storage.settings_service import make_scope_id, room_handles
 
 
@@ -109,6 +109,28 @@ _ROOM_KEYS = (
 )
 
 
+def _bound_rooms(handles):
+    row = scope_settings.c
+    settings = case((func.json_valid(row.settings_json), row.settings_json))
+    handle = func.json_extract(settings, "$.routing.bot_handle")
+    return select(row.scope_id, handle).where(
+        or_(*(row.scope_id.op("GLOB")(key) for key in _ROOM_KEYS)),
+        row.enabled == 1,
+        or_(row.agent_name.is_(None), row.agent_name == ""),
+        handle.in_(handles),
+    )
+
+
+def bound_room_counts(conn: Connection, handles: list[str]) -> dict[str, dict[str, int]]:
+    """Count explicit settings, including those retained after a Bot is removed."""
+    if not handles:
+        return {}
+    result = {handle: {"groups": 0, "direct": 0} for handle in handles}
+    for scope_id, handle in conn.execute(_bound_rooms(handles)):
+        result[handle]["direct" if scope_id.split("::", 2)[1] == "user" else "groups"] += 1
+    return result
+
+
 def has_bound_room(engine: Engine, session_id: str) -> bool:
     """Turn-start offer only. Transport readiness and exact send authorization stay live."""
     handle = bot_handle_for_session_id(session_id)
@@ -117,35 +139,14 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
     with engine.connect() as conn:
         if not visible_bot_session_agent_id(conn, session_id):
             return False
-        if rooms_enabled(conn) or topics_enabled(conn):
-            return True  # A first card or topic may steer this Turn. The offer is not authority to send.
-        row = scope_settings.c
-        settings = case((func.json_valid(row.settings_json), row.settings_json))
-        return conn.scalar(select(row.scope_id).where(
-            or_(*(row.scope_id.op("GLOB")(key) for key in _ROOM_KEYS)),
-            row.enabled == 1,
-            or_(row.agent_name.is_(None), row.agent_name == ""),
-            func.json_extract(settings, "$.routing.bot_handle") == handle,
-        ).limit(1)) is not None
+        if topics_enabled(conn):
+            return True  # A first topic may steer this Turn. The offer is not authority to send.
+        return conn.scalar(_bound_rooms([handle]).limit(1)) is not None
 
 
 def room_message_id(seq: int = 0) -> str:
     # Sortable across both directions. The sequence is only a lookup hint, not a witness.
     return f"rmsg_{time.time_ns():019d}_{seq}_{uuid.uuid4().hex}"
-
-
-def _sent_here(conn: Connection, session_id: str, room: str, message_id: str) -> bool:
-    match = re.fullmatch(r"rmsg_[0-9]{19}_([1-9][0-9]{0,17})_[a-f0-9]{32}", message_id)
-    if not match:
-        return False
-    metadata = conn.scalar(select(messages.c.metadata_json).where(
-        messages.c.session_id == session_id, messages.c.context_seq == int(match[1]), messages.c.author == "agent"))
-    for key, value in json.loads(metadata or "{}").items():
-        if key.startswith("im_send_"):
-            saved = json.loads(value)
-            if saved.get("ok") is True and saved.get("message_id") == message_id and saved.get("room") == room:
-                return True
-    return False
 
 
 def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None,
@@ -161,7 +162,7 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
         if topic:
             if not topics_enabled(conn):
                 raise Refused("topics_disabled")
-        elif platform == "avibe" and not rooms_enabled(conn):
+        elif platform == "avibe":
             raise Refused("rooms_disabled")
         handle = bot_handle_for_session_id(session_id)
         if not handle or not visible_bot_session_agent_id(conn, session_id):
@@ -177,9 +178,6 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
             from core.topics import check_topic_destination
 
             check_topic_destination(conn, room.scope_id, handle, reply_to)
-        elif platform == "avibe" and reply_to and not _witness(conn, room, reply_to):
-            if not _sent_here(conn, session_id, room.to_key(), reply_to):
-                raise Refused("unknown_reply_to")
         channel = settings.get("dm_chat_id") if room.is_dm else room.scope_id
         # WeChat QR pairing stores no separate chat id: the DM channel is the user.
         if room.is_dm and channel in (None, ""):

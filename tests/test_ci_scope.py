@@ -1893,7 +1893,6 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
     #    windows-model-hub without misrouting unrelated Windows jobs.
     install_producers = {"install-upgrade-shards", "macos-native-checks", "windows-install-smoke-runners"}
     pure_service_start = (
-        "main.py",
         "vibe/cli.py",
         "vibe/device_storage_state.py",
         "vibe/ui_device_channel_routes.py",
@@ -1920,6 +1919,10 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
         "scripts/sqlite_predecessor_contract.py",
     )
     overlapping_service_start = {
+        "main.py": (
+            {"windows-service-start", "windows-startup-preload"},
+            LINUX | {"windows-model-hub", "windows-control-ipc"},
+        ),
         "vibe/runtime.py": (
             {"identity", "install", "windows-service-start"},
             LINUX | IDENTITY_PRODUCERS | install_producers | {"windows-model-hub"},
@@ -2001,7 +2004,8 @@ def test_windows_service_start_paths_dispatch_real_installed_service_acceptance_
         dispatch = json.loads(outputs["dispatch_jobs"])
         assert outputs["portfolio"] == "true" and outputs["sensitive"] == "true" and outputs["docs_only"] == "false"
         ran = {job for job, route in dispatch.items() if route == "run"}
-        assert ran - LINUX == {"windows-model-hub"}
+        expected_extra = {"windows-model-hub", "windows-control-ipc"} if target_path == "main.py" else {"windows-model-hub"}
+        assert ran - LINUX == expected_extra
         assert {"ruff", "unit-test-shards", "migration-release-guard", "build-linux-artifacts"} <= ran
 
         sens_needs = {job: {"result": "success" if dispatch.get(job) == "run" else "skipped"} for job in sens_gate["needs"]}
@@ -2106,16 +2110,16 @@ def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(
     # Mixed diffs union cleanly without dropping or over-expanding existing proofs.
     for paths, exp_groups, exp_extra in (
         (("storage/device_verified_image.py", "core/controller.py", "docs/guide.md"), {"windows-device-start"}, {"windows-model-hub"}),
-        (("storage/device_verified_image.py", "main.py"), {"windows-device-start", "windows-service-start"}, {"windows-model-hub"}),
-        (("main.py", "desktop/src-tauri/src/lib.rs"), {"desktop", "windows-service-start"}, {"desktop-shell", "windows-model-hub"}),
+        (("storage/device_verified_image.py", "main.py"), {"windows-device-start", "windows-service-start", "windows-startup-preload"}, {"windows-model-hub", "windows-control-ipc"}),
+        (("main.py", "desktop/src-tauri/src/lib.rs"), {"desktop", "windows-service-start", "windows-startup-preload"}, {"desktop-shell", "windows-model-hub", "windows-control-ipc"}),
         (("vibe/cli.py", "vibe/binding_admission.py"), {"identity", "windows-service-start"}, IDENTITY_PRODUCERS | {"windows-model-hub"}),
         (("config/paths.py", "core/live_database_files.py"), {"windows-service-start", "windows-file-kinds"}, {"windows-model-hub", "windows-agent"}),
-        (("main.py", "config/v2_config.py"), {"identity", "windows-config", "windows-service-start"}, IDENTITY_PRODUCERS | {"windows-model-hub"}),
+        (("main.py", "config/v2_config.py"), {"identity", "windows-config", "windows-service-start", "windows-startup-preload"}, IDENTITY_PRODUCERS | {"windows-model-hub"}),
     ):
         g_m, j_m = selected(scope(*paths))
         assert g_m == exp_groups and j_m - LINUX == exp_extra, paths
     assert selected(scope(".github/sensitive-requests/pr-123.md", "main.py")) == (
-        set(PROOFS) | {"windows-service-start"}, set(LINUX | EXTRA | {"windows-model-hub"}),
+        set(PROOFS) | {"windows-service-start", "windows-startup-preload"}, set(LINUX | EXTRA | {"windows-model-hub"}),
     )
 
     # Real Git delete and rename diffs preserve existing --no-renames semantics and gate windows-model-hub.
@@ -2143,7 +2147,7 @@ def test_windows_service_start_negative_controls_mixed_unions_and_rename_delete(
 
     cases = (
         ("delete-verified-image", "storage/device_verified_image.py", delete_file("storage/device_verified_image.py"), LINUX | {"windows-model-hub"}),
-        ("rename-main-to-doc", "main.py", moves("main.py", "docs/old_main.md"), LINUX | {"windows-model-hub"}),
+        ("rename-main-to-doc", "main.py", moves("main.py", "docs/old_main.md"), LINUX | {"windows-model-hub", "windows-control-ipc"}),
         ("rename-doc-to-target", "docs/guide.md", moves("docs/guide.md", "storage/device_migration_target.py"), LINUX | {"windows-model-hub"}),
         (
             "rename-alembic-to-doc",
@@ -3349,3 +3353,49 @@ def test_macos_native_checks_consolidation_routing_isolation_and_fail_closed_val
         mode="PR",
         dispatch=installer_plan["jobs"],
     )
+
+
+def test_mail_paths_select_native_windows_custody_without_browser_proofs():
+    from scripts.ci_fast_pr import LINUX, selected
+
+    steps = workflow()["jobs"]["windows-control-ipc"]["steps"]
+    command = "python -m pytest tests/test_mail_custody.py tests/test_mail_identity.py -q -ra"
+    assert any(step.get("run") == command and not step.get("if") and not step.get("continue-on-error")
+               for step in steps)
+    for path in ("vibe/mail_custody.py", "vibe/mail_identity.py", "tests/test_mail_custody.py",
+                 "tests/test_mail_identity.py", "tests/fixtures/avault/mail_v1.json"):
+        _, jobs = selected(scope(path))
+        assert jobs - LINUX == {"windows-control-ipc"}, path
+        assert "build-linux-artifacts" in jobs, path
+        assert make_plan("PR", scope(path))["jobs"]["windows-control-ipc"] == "run", path
+
+
+def test_windows_startup_preload_paths_dispatch_windows_control_ipc_and_run_guard():
+    """Startup preload guard runs in windows-control-ipc and is triggered by main/system_secrets/test edits."""
+    from scripts.ci_fast_pr import LINUX, WINDOWS_STARTUP_PRELOAD_PATHS, selected
+
+    ipc_steps = workflow()["jobs"]["windows-control-ipc"]["steps"]
+    guard_step = next(
+        step for step in ipc_steps
+        if step.get("name") == "Verify startup overlap and worker preload boundaries on Windows"
+    )
+    assert "tests/test_restart_startup_exit.py" in guard_step["run"]
+    assert not guard_step.get("if") and not guard_step.get("continue-on-error")
+
+    assert WINDOWS_STARTUP_PRELOAD_PATHS == frozenset({
+        "main.py",
+        "vibe/system_secrets.py",
+        "tests/test_restart_startup_exit.py",
+    })
+    for path in ("vibe/system_secrets.py", "tests/test_restart_startup_exit.py"):
+        assert (ROOT / path).is_file(), path
+        groups, jobs = selected(scope(path))
+        assert groups == {"windows-startup-preload"}, path
+        assert jobs - LINUX == {"windows-control-ipc"}, path
+        assert {"ruff", "unit-test-shards", "build-linux-artifacts"} <= jobs, path
+        assert make_plan("PR", scope(path))["jobs"]["windows-control-ipc"] == "run", path
+
+    main_groups, main_jobs = selected(scope("main.py"))
+    assert "windows-startup-preload" in main_groups
+    assert "windows-control-ipc" in main_jobs
+    assert make_plan("PR", scope("main.py"))["jobs"]["windows-control-ipc"] == "run"

@@ -179,7 +179,14 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
         { handleError: false },
       );
       if (!res.ok && payloadJson?.error !== 'confirmation_required') {
-        throw new ApiError('Upgrade request failed', res.status, payloadJson?.error ?? null);
+        const code = typeof payloadJson?.error === 'string'
+          ? payloadJson.error
+          : typeof payloadJson?.code === 'string'
+            ? payloadJson.code
+            : payloadJson?.ok === false
+              ? 'upgrade_failed'
+              : null;
+        throw new ApiError('Upgrade request failed', res.status, code);
       }
       return payloadJson as UpgradeResult;
     },

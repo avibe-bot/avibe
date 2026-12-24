@@ -430,14 +430,29 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       revision: 2,
     });
 
-    // 2. Voice send -> omits held_revision.
+    // 2. Voice send without captured held_revision (nothing captured at press) -> omits held_revision (never falls back to newest).
     mocks.apiFetch.mockClear();
     await act(async () => {
-      await mocks.composer!.onSend('Spoken reply', [], [], { input: 'voice' });
+      await mocks.composer!.onSend('Spoken reply without press held', [], [], { input: 'voice' });
     });
     const voiceBody = postedMessagesBody(0);
     expect((voiceBody.metadata as Record<string, unknown>).input).toBe('voice');
     expect('held_revision' in (voiceBody.metadata as Record<string, unknown>)).toBe(false);
+
+    // 2b. Voice send carrying press-captured held_revision -> keeps that version even when a newer revision is loaded.
+    mocks.apiFetch.mockClear();
+    await act(async () => {
+      await mocks.composer!.onSend('Spoken reply with press held', [], [], {
+        input: 'voice',
+        held_revision: { message_id: 'm1', revision: 1 },
+      });
+    });
+    const voiceHeldBody = postedMessagesBody(0);
+    expect((voiceHeldBody.metadata as Record<string, unknown>).input).toBe('voice');
+    expect((voiceHeldBody.metadata as Record<string, unknown>).held_revision).toEqual({
+      message_id: 'm1',
+      revision: 1,
+    });
 
     // 3. Newest Bot message withdrawn -> still sends its revision like any other.
     mocks.apiFetch.mockClear();
@@ -1084,5 +1099,353 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       },
       { handleError: false },
     );
+  });
+
+  it('counts a restore over a withdrawn row (no bubble) as watched via the row element, suppressing since-line and reporting seen_revisions', async () => {
+    vi.useFakeTimers();
+    const withdrawnRow = makeMsg('m_w', {
+      text: '',
+      revision: 4,
+      revised_at: '2026-12-23T04:13:00Z',
+      withdrawn: true,
+      read_at: '2026-12-23T04:12:00Z',
+      seen_revision: 1,
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([withdrawnRow]));
+    const view = mountChat();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Give the scroller and withdrawn row (which has NO [data-message-bubble]) visible rects.
+    const scroller = view.container.querySelector('[data-testid="chat-transcript"]') as HTMLElement;
+    const rowEl = view.container.querySelector('[data-message-id="m_w"]') as HTMLElement;
+    expect(rowEl).not.toBeNull();
+    expect(rowEl.querySelector('[data-message-bubble]')).toBeNull();
+    scroller.getBoundingClientRect = () => new DOMRect(0, 0, 390, 700);
+    rowEl.getBoundingClientRect = () => new DOMRect(0, 120, 350, 40);
+
+    // Live restore lands (rev 5, non-withdrawn, read_at < revised_at, seen_revision: 1).
+    act(() => {
+      mocks.events?.onMessageUpdated?.(
+        makeMsg('m_w', {
+          text: 'Restored v3 words',
+          revision: 5,
+          revised_at: '2026-12-23T04:13:36Z',
+          withdrawn: false,
+          read_at: '2026-12-23T04:12:00Z',
+          seen_revision: 1,
+        }),
+      );
+    });
+
+    // No since-line because the withdrawn row itself was in the viewport when the restore landed.
+    expect(view.container.querySelector('[data-message-id="m_w"] [data-since-line]')).toBeNull();
+    // And standalone seen_revisions still flushes rev 5 with mark_read: false after coalesce.
+    await act(async () => {
+      vi.advanceTimersByTime(1_050);
+      await Promise.resolve();
+    });
+    expect(mocks.api.markSessionRead).toHaveBeenCalledWith(BOT_SESSION, undefined, {
+      handleError: false,
+      seenRevisions: [{ message_id: 'm_w', revision: 5 }],
+      markRead: false,
+    });
+  });
+
+  it('omits held_revision on a typed reply below a revision_successor row (newest Bot row has no revision)', async () => {
+    const restoredBot = makeMsg('m1', {
+      text: 'Restored v3',
+      revision: 3,
+      revised_at: '2026-12-23T03:58:00Z',
+      seen_revision: 3,
+    });
+    const userReply = makeMsg('u1', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      text: '先上一半',
+      revision: undefined,
+    });
+    const successor = makeMsg('m1_succ', {
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '复验提前做完了，通过。',
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([restoredBot, userReply, successor]),
+    );
+    mountChat();
+    await screen.findByText('复验提前做完了，通过。');
+
+    mocks.apiFetch.mockClear();
+    await act(async () => {
+      await mocks.composer!.onSend('Typed below successor', [], [], undefined);
+    });
+    const body = postedMessagesBody(0);
+    expect('held_revision' in (body.metadata as Record<string, unknown>)).toBe(false);
+  });
+
+  it('keeps the since-line when a user row is ABOVE and an ordinary output is BELOW (red for any-user or any-later-row)', async () => {
+    const userAbove = makeMsg('u0', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      text: 'Question above',
+      created_at: '2026-12-22T06:00:00Z',
+      delivered_at: '2026-12-22T06:00:00Z',
+    });
+    const revMsg = makeMsg('m1', {
+      text: 'Rewritten words',
+      revision: 3,
+      revised_at: '2026-12-22T07:10:00Z',
+      seen_revision: 1,
+      content: { quick_replies: ['A', 'B'] },
+    });
+    const outputBelow = makeMsg('o1', {
+      type: 'output',
+      text: 'Aside below',
+      created_at: '2026-12-22T07:30:00Z',
+      delivered_at: '2026-12-22T07:30:00Z',
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([userAbove, revMsg, outputBelow]),
+    );
+    const view = mountChat();
+    await screen.findByText('Aside below');
+    expect(view.container.querySelectorAll('[data-message-id="m1"] [data-since-line]')).toHaveLength(1);
+  });
+
+  it('hides the since-line while a send is pending and restores it when the send is refused', async () => {
+    const revMsg = makeMsg('m1', {
+      text: 'Rewritten words',
+      revision: 3,
+      revised_at: '2026-12-22T07:10:00Z',
+      seen_revision: 1,
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([revMsg]));
+    const view = mountChat();
+    await screen.findByText('Rewritten words');
+    const lineCount = () =>
+      view.container.querySelectorAll('[data-message-id="m1"] [data-since-line]').length;
+    expect(lineCount()).toBe(1);
+
+    let refuse!: (r: Response) => void;
+    const defaultApiFetch = mocks.apiFetch.getMockImplementation()!;
+    mocks.apiFetch.mockImplementation((url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST' && String(url).includes('/messages')) {
+        return new Promise<Response>((resolve) => {
+          refuse = resolve;
+        });
+      }
+      return defaultApiFetch(url, init);
+    });
+    let sent!: Promise<unknown>;
+    act(() => {
+      sent = Promise.resolve(mocks.composer!.onSend('My reply', [], [], undefined));
+    });
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(lineCount()).toBe(0);
+
+    await act(async () => {
+      refuse(new Response(JSON.stringify({ error: 'temporary' }), { status: 503 }));
+      await sent;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(lineCount()).toBe(1);
+  });
+
+  it.each([true, false])(
+    'tap on a revision_successor (switch=%s) sends exact plain body without held_revision',
+    async (reviseOn) => {
+      mocks.reviseLatest = reviseOn;
+      const revMsg = makeMsg('m1', {
+        text: 'Restored v3',
+        revision: 3,
+        revised_at: '2026-12-22T07:10:00Z',
+        seen_revision: 1,
+      });
+      const userReply = makeMsg('u1', {
+        author: 'user',
+        type: 'user',
+        source: 'user',
+        text: 'First reply',
+        created_at: '2026-12-22T07:19:00Z',
+        delivered_at: '2026-12-22T07:19:00Z',
+      });
+      const successor = makeMsg('s1', {
+        type: 'output',
+        revision: undefined,
+        revision_successor: true,
+        text: 'Newer words',
+        content: { quick_replies: ['C', 'D'] },
+        created_at: '2026-12-22T07:20:00Z',
+        delivered_at: '2026-12-22T07:20:00Z',
+      });
+      mocks.api.getSessionBootstrap.mockResolvedValue(
+        makeBootstrap([revMsg, userReply, successor]),
+      );
+      mountChat();
+      const button = await screen.findByRole('button', { name: 'C' });
+      await act(async () => {
+        fireEvent.click(button);
+      });
+      expect(postedMessagesBody(0)).toEqual({
+        text: 'C',
+        metadata: {
+          quick_reply_for: 's1',
+          client_message_id: expect.any(String),
+        },
+      });
+    },
+  );
+
+  it('live revision_successor arriving in a running Turn keeps thinking dots and Stop, marks nothing read, and reflects later chosen lock', async () => {
+    const runningTurn: SessionRuntimeState = {
+      ...idleTurnState,
+      in_flight: true,
+      foreground: 'running',
+    };
+    mocks.api.getTurnState.mockResolvedValue(runningTurn);
+    const revMsg = makeMsg('m1', {
+      text: 'Restored v3',
+      revision: 3,
+      revised_at: '2026-12-22T07:10:00Z',
+      seen_revision: 1,
+    });
+    const userReply = makeMsg('u1', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      text: 'First reply',
+      created_at: '2026-12-22T07:19:00Z',
+      delivered_at: '2026-12-22T07:19:00Z',
+    });
+    const successor = makeMsg('s1', {
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: 'Newer words',
+      content: { quick_replies: ['C', 'D'] },
+      created_at: '2026-12-22T07:20:00Z',
+      delivered_at: '2026-12-22T07:20:00Z',
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([revMsg, userReply], { turn_state: runningTurn }),
+    );
+    const view = mountChat();
+    await screen.findByText('Restored v3');
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    const dotsBefore = view.container.querySelectorAll('.vr-typing-dot').length;
+    expect(dotsBefore).toBeGreaterThan(0);
+
+    act(() => {
+      mocks.events?.onMessageNew?.(successor);
+    });
+    await screen.findByText('Newer words');
+    expect(view.container.querySelectorAll('.vr-typing-dot').length).toBe(dotsBefore);
+    expect(mocks.composer!.busy).toBe(true);
+    expect(mocks.inbox.markRead).not.toHaveBeenCalled();
+
+    // Chosen lock updated elsewhere keeps mint bubble and disables buttons.
+    act(() => {
+      mocks.events?.onMessageUpdated?.({
+        ...successor,
+        content: { quick_replies: ['C', 'D'], quick_reply_chosen: 'D' },
+      });
+    });
+    expect((screen.getByRole('button', { name: 'C' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      view.container.querySelector('[data-message-id="s1"] [data-message-bubble]')!.className,
+    ).toContain('bg-mint');
+  });
+
+  it('wires live message.updated revision raises through ChatPage to trigger rewrite wash only when revise_latest is on and clears after commit', async () => {
+    const origAnimate = Element.prototype.animate;
+    const origGetAnimations = Element.prototype.getAnimations;
+    Element.prototype.animate = (() => ({
+      id: '',
+      playState: 'running',
+      currentTime: 0,
+      cancel() {},
+      finish() {},
+      finished: new Promise(() => {}),
+    })) as unknown as typeof Element.prototype.animate;
+    Element.prototype.getAnimations = () => [];
+    try {
+      const rev1 = makeMsg('m_live_rev', {
+        text: '初始段落。\n\n旧的第二段。',
+        revision: 1,
+        seen_revision: 1,
+      });
+      const rev2 = makeMsg('m_live_rev', {
+        text: '初始段落。\n\n新的第二段。',
+        revision: 2,
+        revised_at: '2026-12-23T05:00:00Z',
+        seen_revision: 1,
+      });
+      mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([rev1]));
+
+      const makeRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        width,
+        height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      });
+      // 1. Switch ON: live SSE message.updated raising revision triggers rewrite wash on changed block only.
+      mocks.reviseLatest = true;
+      const viewOn = mountChat();
+      await screen.findByText('旧的第二段。');
+      const scrollerOn = viewOn.container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      const rowOn = viewOn.container.querySelector<HTMLElement>('[data-message-id="m_live_rev"]')!;
+      scrollerOn.getBoundingClientRect = () => makeRect(0, 0, 390, 700);
+      rowOn.getBoundingClientRect = () => makeRect(0, 100, 350, 120);
+      act(() => {
+        mocks.events?.onMessageUpdated?.(rev2);
+      });
+      await screen.findByText('新的第二段。');
+      expect(
+        viewOn.container.querySelectorAll('[data-message-id="m_live_rev"] [data-rewrite-wash]'),
+      ).toHaveLength(1);
+      expect(viewOn.container.querySelectorAll('[data-rewrite-ghost="m_live_rev"]')).toHaveLength(1);
+      // After commit, liveRevisionsRef is cleared: a follow-up equal-revision update starts no new swap.
+      act(() => {
+        mocks.events?.onMessageUpdated?.({ ...rev2, seen_revision: 2 });
+      });
+      expect(viewOn.container.querySelectorAll('[data-rewrite-ghost="m_live_rev"]')).toHaveLength(1);
+      viewOn.unmount();
+
+      // 2. Switch OFF: same live SSE message.updated on an on-screen row triggers NO wash and NO ghost.
+      mocks.reviseLatest = false;
+      const viewOff = mountChat();
+      await screen.findByText('旧的第二段。');
+      const scrollerOff = viewOff.container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      const rowOff = viewOff.container.querySelector<HTMLElement>('[data-message-id="m_live_rev"]')!;
+      scrollerOff.getBoundingClientRect = () => makeRect(0, 0, 390, 700);
+      rowOff.getBoundingClientRect = () => makeRect(0, 100, 350, 120);
+      act(() => {
+        mocks.events?.onMessageUpdated?.(rev2);
+      });
+      await screen.findByText('新的第二段。');
+      expect(
+        viewOff.container.querySelectorAll('[data-message-id="m_live_rev"] [data-rewrite-wash]'),
+      ).toHaveLength(0);
+      expect(viewOff.container.querySelectorAll('[data-rewrite-ghost]')).toHaveLength(0);
+      viewOff.unmount();
+    } finally {
+      Element.prototype.animate = origAnimate;
+      Element.prototype.getAnimations = origGetAnimations;
+    }
   });
 });

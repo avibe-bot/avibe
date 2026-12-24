@@ -232,7 +232,8 @@ def transform_messages(
                     ToolCallBlock(
                         id=normalized,
                         name=block.name,
-                        arguments=dict(block.arguments),
+                        # Keep validating and detaching hook edits, without first copying an ordinary dict.
+                        arguments=block.arguments if type(block.arguments) is dict else dict(block.arguments),
                         native_id=block.native_id if same_origin else None,
                         signature=block.signature if same_origin else None,
                     )
