@@ -715,6 +715,26 @@ async def model_hub_source_evidence_clear(source_id: str, starlette_request: Fas
     return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
 
 
+async def model_hub_bots_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from config.v2_config import is_model_hub_enabled
+        from core.handlers.model_hub import ModelHubError
+
+        if not is_model_hub_enabled():
+            from core.handlers.model_hub.bot_supply import read_bot_supply
+
+            return _model_hub_success(bots=await asyncio.to_thread(read_bot_supply, None, None))
+        try:
+            return _model_hub_success(bots=await _ui_server()._model_hub_service().bot_supply())
+        except ModelHubError as exc:
+            # This read never relays provider or transport diagnostics.
+            from core.handlers.model_hub.service import CONTRACT_VERSION
+
+            return jsonify({"ok": False, "contract_version": CONTRACT_VERSION, "error": exc.code}), exc.status
+
+    return await _ui_server()._dispatch_native_ui_request(starlette_request, handler)
+
+
 def model_hub_agent_chains_get(backend):
     from core.handlers.model_hub import ModelHubError
 
@@ -986,6 +1006,7 @@ def register_model_hub_routes(app) -> None:
     app.post("/api/models/sources/{source_id}/evidence/clear", include_in_schema=False)(
         model_hub_source_evidence_clear
     )
+    app.get("/api/models/bots", include_in_schema=False)(model_hub_bots_get)
     app.route("/api/models/agents/<backend>/chains", methods=["GET"])(model_hub_agent_chains_get)
     app.route("/api/models/agents/<backend>/chain", methods=["GET"])(model_hub_agent_chain_get)
     app.route("/api/models/agents/<backend>/chain", methods=["PUT"])(model_hub_agent_chain_put)
