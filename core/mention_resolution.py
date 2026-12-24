@@ -33,7 +33,7 @@ from config.v2_config import V2Config
 from core.avibe_cloud import workbench_url
 from core.bots import bot_display_name, bot_handle_for_session_id, list_visible_bots_in
 from core.vibe_agents import normalize_agent_name
-from storage.agent_session_rows import is_bot_session, session_openable_in_chat
+from storage.agent_session_rows import is_bot_session, is_partner_topic, session_openable_in_chat
 from storage.db import sqlite_engine_scope
 from storage.models import agent_sessions, agents, scopes
 from vibe.authorization import AuthorizationContext, require_instance_role
@@ -456,7 +456,7 @@ def resolve_mentions_in_conn(
     config: V2Config | None = None,
 ) -> ResolvedMentions:
     """Batch-resolve openable Sessions, active Bots, and enabled Agents."""
-    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip()))
+    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip() and not is_partner_topic(sid)))
     unique_bots = list(dict.fromkeys(str(h).strip() for h in bot_handles if str(h or "").strip()))
     unique_agents = list(dict.fromkeys(str(a).strip() for a in agent_names if str(a or "").strip()))
     if not unique_sessions and not unique_bots and not unique_agents:

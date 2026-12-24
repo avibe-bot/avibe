@@ -1629,6 +1629,13 @@ class Controller:
             logger.error(f"Failed to start update checker: {e}", exc_info=True)
 
         try:
+            await self.scheduled_task_service.prepare_cron_clocks()
+        except Exception:
+            # Coverage is not a prerequisite for an ordinary scheduler firing.
+            logger.exception("Failed to prepare cron clocks")
+        try:
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                return
             self.scheduled_task_service.start()
         except Exception as e:
             logger.error("Failed to start scheduled task service: %s", e, exc_info=True)
@@ -1680,6 +1687,12 @@ class Controller:
                 e,
                 exc_info=True,
             )
+        try:
+            start_balances = getattr(getattr(self, "model_hub_service", None), "start_balance_readings", None)
+            if callable(start_balances):
+                start_balances()
+        except Exception as e:
+            logger.error("Failed to start Model Hub balance readings: %s", e, exc_info=True)
 
         try:
             # Off the readiness path: on a first start the seed may wait for a
@@ -2338,10 +2351,6 @@ class Controller:
                 raise workbench_sessions_service.ReservedSessionError(raw_session_id)
 
         async def retire_session_resources() -> None:
-            agents = getattr(getattr(self, "agent_service", None), "agents", {})
-            digests = getattr(agents.get("vibey"), "digests", None)
-            if digests is not None:
-                digests.forget(raw_session_id)
             js_kernels = getattr(self, "computer_js_kernels", None)
             if js_kernels is not None:
                 js_kernels.discard_session(raw_session_id)
@@ -3428,10 +3437,6 @@ class Controller:
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.
                 for backend, agent in list(getattr(self.agent_service, "agents", {}).items()):
-                    if backend == "vibey":
-                        sent = getattr(getattr(agent, "digests", None), "sent", None)
-                        if sent is not None:
-                            sent.prune_expired()
                     if configured_id(backend):
                         # A single ownership scan handles both idle and superseded transports.
                         try:

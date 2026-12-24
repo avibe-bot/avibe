@@ -7,7 +7,7 @@ import logging
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Mapping
@@ -361,6 +361,13 @@ class RecoveryPolicy:
                     self.monotonic() + max(0.0, (persisted - self.now()).total_seconds()),
                 )
         return state
+
+    def inspection_snapshot(self) -> RecoveryPolicy:
+        """Isolate annotations: reconciling a worker's config must not change live deadlines or wake waiters."""
+        snapshot = RecoveryPolicy(now=self.now, monotonic=self.monotonic)
+        snapshot._sources = {key: replace(state) for key, state in self._sources.items()}
+        snapshot._retired_cooldowns = self._retired_cooldowns.copy()
+        return snapshot
 
     def annotations(self, config: ModelHubConfig) -> dict[tuple[str, str], SourceRecoveryAnnotation]:
         self.reconcile(config)

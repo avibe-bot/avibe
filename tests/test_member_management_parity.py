@@ -202,6 +202,12 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/mail/mailboxes"),
+    ("GET", "/api/mail/mailboxes/suggest"),
+    ("POST", "/api/mail/mailboxes/open"),
+    ("POST", "/api/mail/mailboxes/add"),
+    ("POST", "/api/mail/mailboxes/change"),
+    ("POST", "/api/mail/mailboxes/close"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -508,7 +514,19 @@ def test_complete_registered_api_management_inventory():
     # + 7 direct Owner topic methods.
     # + 2 Owner-only revise-latest setting methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
-    assert len(endpoints) == 500
+    # Combined waits list, counts, and manual fire share the Harness namespace.
+    # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
+    # + 6 direct Owner mailbox methods.
+    # + 1 Member read of model supply for visible Bots.
+    assert len(endpoints) == 513
+    assert ("GET", "/api/bots/{handle}/card") in endpoints
+    assert ("GET", "/api/models/bots") in endpoints
+    assert http_authorization_policy("GET", "/api/models/bots").minimum_role == "member"
+    for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
+                         ("POST", "/api/harness/tasks/{task_id}/run"),
+                         ("GET", "/api/models/balance"), ("POST", "/api/models/balance/refresh")):
+        assert (method, path) in endpoints
+        assert http_authorization_policy(method, path).minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
@@ -657,6 +675,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.update({
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
+        "GET /api/bots/example/card": "viewer",
         "GET /api/antigravity/models": "editor",
         # Viewer reaches these handlers, not the operation: link checks the caller's
         # current installation SID, subject and binding; approval also checks the

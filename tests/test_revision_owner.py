@@ -104,8 +104,9 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     assert (head['freeze_delivery_id'], head['revision']) == (did, 4)
     with engine.connect() as conn:
         assert not conn.exec_driver_sql('SELECT 1 FROM messages WHERE id=?', (did,)).first()
-        display = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
-        assert display['text'] == 'held' and display['quick_replies'] == ['then']
+        plain, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        display = json.loads(raw)
+        assert plain == 'held' and 'text' not in display and display['quick_replies'] == ['then']
         assert display['revision'] == 4 and 'frozen_from' not in display
         assert conn.exec_driver_sql("SELECT json_extract(display_json,'$.frozen_from') FROM message_revisions "
                                     'WHERE message_id=? AND revision=4', (mid,)).scalar_one() == f'{mid}@2'
@@ -139,6 +140,61 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     fact, = recovered.replies
     assert (fact.case, fact.slots['split'], fact.slots['r'], fact.slots['k']) == ('tap' if tap else 'split', True, 2, 3)
     assert fact.slots['T'] == prepared.replies[0].slots['T'] and 'revision 4' not in lines[0]
+
+
+async def test_web_reply_freezes_held_revision_while_quota_wait_is_pending(question, queue):
+    from storage import quota_continuations as quota
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import _evidence
+
+    engine, mid = question
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, backend='vibey', evidence=_evidence(backend='vibey'))
+        wait = quota.pending(conn, SID)
+        assert wait and wait['state'] == 'queued'
+
+    assert (await asyncio.to_thread(_post, mid, held=2)).status_code == 202
+    did, = queue
+    head = _head(engine)
+    assert (head['message_id'], head['freeze_delivery_id'], head['revision']) == (mid, did, 4)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'held'
+        assert conn.exec_driver_sql('SELECT answered_revision,newer_revision,frozen_revision '
+                                    'FROM message_revision_splits WHERE delivery_id=?', (did,)).one() == (2, 3, 4)
+        assert did != wait['id'] and quota.pending(conn, SID) == wait
+
+
+async def test_quota_claim_after_reply_to_revised_bot_message(question, queue):
+    from core.session_turns import SessionTurnManager
+    from storage import quota_continuations as quota, revision_replies
+    from tests.test_quota_continuation import _claim, _cut
+    from tests.test_session_delivery_fsm import _Controller, _context
+
+    engine, mid = question
+    assert (await asyncio.to_thread(_post, mid, held=3)).status_code == 202
+    did, = queue
+    with engine.begin() as conn:
+        source = _accept(conn, queue)
+    head = _head(engine)
+    assert head['message_id'] == mid and head['revision'] == 3 and head['freeze_delivery_id'] == did
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    _cut(manager, source, backend='vibey')
+    with engine.connect() as conn:
+        original = deliveries.execution_delivery_payload(conn, deliveries.get_delivery(conn, did))
+        assert original['metadata'][revision_replies.FACTS] == [did]
+        wait = quota.pending(conn, SID)
+        assert wait['state'] == 'queued' and quota.current_cut(conn, wait)['turn_id'] == source
+        assert quota.cuts(wait)[0]['input_ids'] == [did]
+    rows, _ = manager.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    observed = next(row for row in rows if row.delivery_id == wait['id'])
+    assert _claim(manager, observed) and not _claim(manager, observed)
+    with engine.connect() as conn:
+        claimed = deliveries.get_delivery(conn, wait['id'])
+        assert claimed['state'] == 'claimed'
+        payload = deliveries.delivery_payload(claimed)
+        assert payload['source'] == 'harness' and revision_replies.FACTS not in payload['metadata']
+    assert _head(engine) == head
 
 
 @pytest.mark.parametrize('path', ['pending', 'receipt', 'clear'])
@@ -548,9 +604,10 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
     assert fact.case == 'stale_older' and not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, [did])
-        body = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
+        words, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        body = json.loads(raw)
         if plain or transcript:
-            assert (body['text'], body['revision']) == display
+            assert (words, body['revision']) == display
         elif intervene != 'speech_before_reclaim':
             assert body['quick_reply_chosen'] == ('then' if before else 'now')
         assert body['revision'] == (4 if before else 5)
@@ -587,8 +644,8 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
     with engine.begin() as conn:
         _accept(conn, queue)
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
-        raw = conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one()
-        assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
+        words, raw = conn.exec_driver_sql('SELECT content_text,content_json FROM messages WHERE id=?', (mid,)).one()
+        assert words == 'newer' and 'quick_reply_chosen' not in raw
 
 
 @pytest.mark.parametrize('author', ['harness', 'user'])
@@ -634,11 +691,11 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(b
     assert [(fact.case, fact.slots['split']) for fact in facts] == [('withdrawn', True), ('withdrawn', False)]
     with engine.begin() as conn:
         _accept(conn, queue)
-        raw, stamp = conn.exec_driver_sql('SELECT content_json,read_at FROM messages WHERE id=?', (mid,)).one()
+        raw, words, stamp = conn.exec_driver_sql('SELECT content_json,content_text,read_at FROM messages WHERE id=?', (mid,)).one()
         body = json.loads(raw)
-        assert (body['revision'], body['text'], body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
+        assert (body['revision'], words, body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
         extra_id, extra = conn.exec_driver_sql("SELECT id,content_json FROM messages WHERE type='output'").one()
-        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'text': '', 'revision_successor': True}
+        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'revision_successor': True}
         output = messages_service.get_message(conn, extra_id)
     assert output['revision_successor'] is True and output['withdrawn'] is True
     held_event = json.dumps({'type': 'message.new', 'data': output})

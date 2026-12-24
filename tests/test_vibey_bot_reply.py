@@ -14,7 +14,7 @@ from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock, UserMessage, text
 from core.agent_core.tools.base import CallInstance, ToolContext, ToolResult
 from core.bots import BotService
-from core.handlers.im_delivery import reserve_bot_input
+from core.handlers.im_delivery import RemovedBotNotice, reserve_bot_input
 from core.im_input import admit_bot_im_input
 from core.im_reply import Refused, destination, has_bound_room, parse_room
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
@@ -52,6 +52,128 @@ def bind(engine, room, *, handle="research", enabled=True, chat=""):
             settings_json=json.dumps(settings),
             agent_name=None if handle else "agent",
         ))
+
+
+def test_removed_bot_claim_uses_the_effective_binding_and_removal(engine, bot):
+    from modules.im.base import FileAttachment
+    from storage.models import media_objects, message_deliveries as deliveries, session_turns, state_meta
+
+    service = BotService(bot[1])
+    for room in ("telegram::channel::C", "telegram::thread::C/7", "telegram::user::A", "slack::channel::C"):
+        bind(engine, room)
+    service.remove_bot("research")
+
+    def claim(mid, thread=None, *, dm=False, platform="telegram"):
+        context = MessageContext("A", "D" if dm else "C", platform, thread, mid, {"is_dm": dm})
+        return reserve_bot_input(context, "research", "not retained", "Pat", [
+            FileAttachment("a", "text/plain", local_path="a"),
+        ])
+
+    first = claim("1", "8")
+    assert first == RemovedBotNotice("Research")
+    assert claim("2", "9") is claim("3") is None  # Both topics inherit the group.
+    assert claim("4", "7") == claim("5", dm=True) == claim("6", platform="slack") == first
+    assert claim("7", "7") is claim("8", dm=True) is claim("9", platform="slack") is None
+    service.set_bot("research", display_name="Scholar")
+    service.remove_bot("research")
+    assert claim("10") == RemovedBotNotice("Scholar")
+    assert claim("11") is None
+    with engine.connect() as conn:
+        for table in (deliveries, session_turns, media_objects):
+            assert conn.execute(select(table).limit(1)).first() is None
+        marks = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key.startswith("im_removed_bot:")))
+        values = [json.loads(mark) for mark in marks.scalars()]
+        assert len(values) == 4 and all(handle == "research" for handle, _ in values)
+        assert len({stamp for _, stamp in values}) == 2
+
+
+def test_removed_bot_claim_only_after_authorization(engine, bot):
+    bind(engine, "slack::channel::C")
+    with engine.begin() as conn:
+        conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "slack::channel::C").values(
+            settings_json=json.dumps({"routing": {"bot_handle": "research"}, "require_bind": True})))
+    BotService(bot[1]).remove_bot("research")
+    context = MessageContext("A", "C", "slack", None, "M")
+    assert reserve_bot_input(context, "research", "hello", "Pat", []) is None
+    bind(engine, "slack::user::A")
+    assert reserve_bot_input(context, "research", "hello", "Pat", []) is not None
+
+
+@pytest.mark.parametrize("state", ["disabled", "archived", "hidden", "missing_record", "rebound"])
+def test_removed_bot_claim_fails_closed(engine, bot, state):
+    from storage.models import agent_sessions
+
+    research, store = bot
+    bind(engine, "slack::channel::C", handle="other" if state == "rebound" else "research")
+    if state != "disabled":
+        BotService(store).remove_bot("research")
+    with engine.begin() as conn:
+        if state == "hidden":
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == research.session_id).values(
+                visibility="background"))
+        elif state != "rebound":
+            changes = {"disabled": {"enabled": False}, "archived": {"archived_at": "today"},
+                       "missing_record": {"metadata_json": "{}"}}
+            conn.execute(agents.update().where(agents.c.id == research.agent.id).values(**changes[state]))
+    context = MessageContext("A", "C", "slack", None, "M")
+    assert reserve_bot_input(context, "research", "hello", "Pat", []) is None
+
+
+def test_removed_bot_claim_rollback_cannot_escape_as_a_notice(engine, bot):
+    from sqlalchemy.exc import IntegrityError
+
+    bind(engine, "slack::channel::C")
+    BotService(bot[1]).remove_bot("research")
+    context = MessageContext("A", "C", "slack", None, "M")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER refuse_mark AFTER INSERT ON state_meta "
+                             "BEGIN SELECT RAISE(ABORT, 'mark refused'); END")
+    # The existing IM error boundary logs the failure without sending anything.
+    with pytest.raises(IntegrityError, match="mark refused"):
+        reserve_bot_input(context, "research", "hello", "Pat", [])
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER refuse_mark")
+    assert reserve_bot_input(context, "research", "again", "Pat", []) == RemovedBotNotice("Research")
+
+
+def test_removed_bot_claim_looks_up_only_the_retained_home(engine, bot, monkeypatch):
+    bind(engine, "slack::channel::C")
+    monkeypatch.setattr("core.handlers.im_delivery.get_cached_sqlite_engine", lambda: engine)
+    lookups = []
+
+    def capture(conn, cursor, sql, args, *rest):
+        if sql.startswith("SELECT agents.metadata_json"):
+            lookups.append((sql, args))
+
+    context = MessageContext("A", "C", "slack", None, "M")
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert isinstance(reserve_bot_input(context, "research", "hello", "Pat", []), dict)
+        assert not lookups
+        BotService(bot[1]).remove_bot("research")
+        lookups.clear()
+        context.message_id = "M2"
+        assert reserve_bot_input(context, "research", "again", "Pat", []) == RemovedBotNotice("Research")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    [(sql, args)] = lookups
+    with engine.connect() as conn:
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+    for table in ("agent_sessions", "agents"):
+        assert any(f"SEARCH {table} " in step and "(id=?)" in step for step in plan), plan
+
+
+def test_removed_bot_claim_single_winner(engine, bot):
+    from concurrent.futures import ThreadPoolExecutor
+
+    bind(engine, "slack::channel::C")
+    BotService(bot[1]).remove_bot("research")
+
+    def claim(mid):
+        return reserve_bot_input(MessageContext("A", "C", "slack", None, mid), "research", "hello", "Pat", [])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(result is not None for result in pool.map(claim, ["M1", "M2"])) == 1
 
 
 def test_authorization_uses_exact_live_scope(engine, bot):
@@ -465,9 +587,20 @@ def test_reply_offer_checks_the_live_bot_and_only_its_enabled_settings(engine, b
     bind(engine, "wechat::user::B", chat=None)
     BotService(store).update_bot("research", display_name="Renamed")
     assert has_bound_room(engine, sid)
+    from core.im_reply import bound_room_counts
+
+    bind(engine, "telegram::channel::G")
+    bind(engine, "telegram::thread::G/3")
+    def counts():
+        with engine.connect() as conn:
+            return bound_room_counts(conn, ["research"])["research"]
+
+    # Only an explicit enabled topic counts separately from its group.
+    assert counts() == {"groups": 2, "direct": 1}
     with engine.begin() as conn:
         conn.execute(agents.update().where(agents.c.id == research.agent.id).values(archived_at="today"))
     assert not has_bound_room(engine, sid)
+    assert counts() == {"groups": 2, "direct": 1}
 
 
 def test_reply_offer_searches_settings_by_room_key(engine, bot):

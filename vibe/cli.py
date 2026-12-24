@@ -547,6 +547,10 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
         return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
                 "error": str(exc), "execution": "not_executed"}
 
+    from storage.agent_session_rows import TOPIC_NOT_RUNNABLE
+
+    if isinstance(exc, UnresolvableSessionTarget) and exc.reason == TOPIC_NOT_RUNNABLE:
+        exc = TaskCliError(str(exc), code=TOPIC_NOT_RUNNABLE, help_command=help_command)
     if isinstance(exc, UnresolvableSessionTarget) and exc.reason == "reserved":
         exc = _reserved_session_cli_error(exc)
     session_code = _login_session_code(exc)
@@ -4680,30 +4684,6 @@ def cmd_who(args) -> int:
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
-        if args.who_command == 'refresh':
-            from core.handlers.request_preview import ipc_caller
-            from core.services.digest_question import COPY
-            from vibe import internal_client
-
-            help_command = 'vibe who refresh --help'
-            caller = _default_session_id_from_caller(caller_context_from_env())
-            sid = caller if args.session_id is None else args.session_id
-            if sid is None:
-                result = dict(ok=False, code='need_session_id', message=COPY['refresh.need_session_id'])
-            else:
-                result = asyncio.run(internal_client.session_digest({
-                    'authority': ipc_caller(None, 'member'), 'session_id': sid, 'caller': caller, 'wait': args.wait,
-                }))
-            if args.json:
-                _print_cli_payload('who_refresh', **result)
-            else:
-                print(result['message'])
-                if digest := result.get('digest'):
-                    sid = result['session_id']
-                    print(COPY['digest.frame_head'].format(sid=sid, when=digest['finished_at']))
-                    print(digest['text'])
-                    print(COPY['digest.frame_foot'].format(sid=sid))
-            return 0 if result['ok'] else 1
         if not setting:
             is_json, data = _who_read_result(args)
             if is_json:
@@ -4728,10 +4708,25 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
+        from core.bots import bot_handle_for_session_id
+        from core.inbox_events import publish_bots_changed
+        from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+
         engine = _open_session_engine(read_only=False)
         try:
+            handle = bot_handle_for_session_id(target)
+            changed = False
             with engine.begin() as conn:
+                if handle:
+                    reserve_write_lock(conn)
+                    if visible_bot_session_agent_id(conn, target):
+                        previous = conn.exec_driver_sql(
+                            "SELECT line FROM session_who_lines WHERE session_id=?", (target,)
+                        ).scalar()
+                        changed = previous != (line.strip() if line is not None else None)
                 set_line(conn, target, line, now)
+            if changed:
+                publish_bots_changed(handle)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
@@ -17147,7 +17142,7 @@ def build_parser(*, account_browser: bool = False):
         description=(
             "Inspect Model Hub, or generate and edit images through it. 'list' shows the models you can use; "
             "'sources', 'routes', 'tools', 'quota', 'usage' and 'status' show where they come from, how "
-            "requests are routed, hosted tool settings, subscription quota, token usage and engine status, "
+            "requests are routed, hosted tool settings, subscription quota and balances, token usage and engine status, "
             "and change nothing (use the Web UI to change settings). 'image' creates or edits images with an "
             "image model from 'vibe models list --type image' and saves them to disk."
         ),
@@ -17236,10 +17231,11 @@ def build_parser(*, account_browser: bool = False):
     tools = models_read_parser("tools", "Show hosted tool (web_search, x_search, web_fetch, image_generate) settings and status")
     tools.add_argument("--tool", choices=MODEL_HUB_TOOL_NAMES, help="Only this tool")
 
-    quota = models_read_parser("quota", "Show subscription quota windows")
-    quota.add_argument("--source", metavar="ID", help="Only print this source (does not limit --refresh)")
+    quota = models_read_parser("quota", "Show subscription quota windows and the balances of API-key sources")
+    quota.add_argument("--source", metavar="ID", help="Only print this source and the account it spends (does not limit --refresh)")
     quota.add_argument(
-        "--refresh", action="store_true", help="Fetch fresh quota from all subscriptions instead of the cached reading",
+        "--refresh", action="store_true",
+        help="Fetch fresh quota from all subscriptions instead of the cached reading (balances keep their own schedule)",
     )
 
     usage = models_read_parser("usage", "Show token usage and API-equivalent USD cost")
@@ -17303,16 +17299,9 @@ def build_parser(*, account_browser: bool = False):
     who.add_argument('--all', action='store_true', help='Also list the Bots and every other Session live or active in the last 24 hours (at most 100)')
     lookup = who.add_mutually_exclusive_group()
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
-    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field (and its digest when the session-whiteboard switch is on)')
+    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
     _add_json_flag(who)
-    from core.services.digest_question import COPY as digest_copy
     who_commands = who.add_subparsers(dest='who_command')
-    refresh = who_commands.add_parser('refresh', help=digest_copy['refresh.help.short'],
-                                      description=digest_copy['refresh.help.command'],
-                                      error_help_command='vibe who refresh --help')
-    refresh.add_argument('--session-id', default=argparse.SUPPRESS, help=digest_copy['refresh.help.session_id'])
-    refresh.add_argument('--wait', action='store_true', help=digest_copy['refresh.help.wait'])
-    refresh.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help=digest_copy['refresh.help.json'])
     who_set = who_commands.add_parser('set', help="Write this Session's own line",
                                                                 error_help_command='vibe who set --help')
     own = who_set.add_mutually_exclusive_group()
@@ -19111,7 +19100,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
-    ("who", "refresh"): "member",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",

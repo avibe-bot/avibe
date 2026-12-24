@@ -1,11 +1,16 @@
 """Live decision fences for protected browser responses."""
 
+from __future__ import annotations
+
 import asyncio
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
-from storage.browser_channel_lifecycle import ControllerLifetime
+
+if TYPE_CHECKING:
+    from storage.browser_channel_lifecycle import ControllerLifetime
 
 
 class ProtectedOutput:

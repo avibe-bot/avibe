@@ -222,7 +222,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         controller.session_handler = SimpleNamespace(
             _t=lambda key, **kwargs: (
                 f"process terminated: {kwargs['reason']}"
-                if key == "error.claudeProcessTerminated"
+                if key == "error.claudeProcessTerminatedUnproved"
                 else f"{kwargs['signal']} (signal {kwargs['number']})"
                 if key == "error.claudeProcessSignal"
                 else key
@@ -248,7 +248,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         assert agent._format_error_notify(
             RuntimeError("Cannot write to terminated process (exit code: -6)"),
             composite_key=runtime_key,
-        ) == "❌ Claude Code 进程已终止（SIGABRT（信号 6））；会话已重置，请重试。"
+        ) == "❌ Claude Code 意外退出了（SIGABRT（信号 6））。它可能不记得前面说过的话，请再发一次消息。"
 
     async def test_handle_message_serializes_queries_for_same_runtime_session(self):
         controller = _StubController()
@@ -2787,7 +2787,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settlement_order, ["record", "handle"])
         agent.session_handler.cleanup_session.assert_not_awaited()
         persist.assert_called_once()
-        self.assertIn("Claude Code process terminated", persist.call_args.args[2])
+        self.assertIn("Claude Code quit unexpectedly", persist.call_args.args[2])
         terminal_call = controller.emit_agent_message.await_args
         self.assertIn("SIGABRT", terminal_call.kwargs["terminal_error"])
         self.assertFalse(agent._pending_requests.get(composite_key))
@@ -5164,7 +5164,7 @@ class ClaudeRuntimeFailureAuthClassificationTests(unittest.IsolatedAsyncioTestCa
 
                 notices = await self._run(agent, client, context)
 
-                termination = t("error.claudeProcessTerminated", "en", reason=reason)
+                termination = t("error.claudeProcessTerminatedUnproved", "en", reason=reason)
                 self.assertEqual(im.sent_button_messages, [])
                 self.assertEqual(im.sent_messages, [termination])
                 self.assertEqual(notices, [f"\u274c {termination}"])

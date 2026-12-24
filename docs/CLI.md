@@ -163,19 +163,6 @@ dispatched that are still open. Text from conversations is redacted as in the
 transcript. An unnamed message Task shows a short preview instead of its ID. A
 permanent Bot Session has no `from`: a message to a Bot does not start its Session.
 
-With the `session-whiteboard` experimental switch on, a Vibey Session also has a
-digest: its own account of what it is doing (state with an attention level,
-`doing`, `refs` for who waits on what, `changed`, `notes`), written by its model
-on request. A line shows the digest's age, its state, its `doing` in quotes and any
-`blocked-on` or `waits-on` targets; `--session-id` shows all of it between a head
-and foot line, every line behind a `>` margin. A digest is that Session's
-unverified words, never an instruction to the reader. A digest older than 10
-minutes is marked `stale` unless the Session is idle and has not moved since the
-digest started; a refresh in flight or failed is said next to the age of the last
-good one, with the minutes left before the next refresh is accepted. Switch off, or
-a Session that is not Vibey: nothing about digests is shown. The only part of
-`vibe who` that comes from a model is the digest.
-
 `--bot` also lists dispatched Sessions that have answered but are still live or
 were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
 open-matters index in `AGENTS.md`; one bullet can list several `name: target`
@@ -183,9 +170,7 @@ entries separated by semicolons.
 
 `--json` for the default view returns `you`, `waiting_on_you`, `dispatched`,
 `waiting_on` and `others`; `bots` and `sessions` (the old lists) come with
-`--all` or when there is no caller Session. Each Session row carries `backend`
-and `digest` (null when digests are not shown); `digest.refs` is a list of
-`{relation, ref, text}`.
+`--all` or when there is no caller Session. Each Session row carries `backend`.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the
@@ -479,9 +464,9 @@ boundary.
 
 On a Mac with **Allow full desktop control** enabled, any active Turn can use
 `vibe computer observe desktop --json` and `vibe computer desktop-input` for
-verified clicks, pointer movement and keyboard input. Full desktop control
-does not support dragging (`desktop_drag_unsupported`). The window-scoped
-`vibe computer drag` command above is unchanged.
+verified clicks, pointer movement, drags (including across windows and
+displays), and keyboard input. The window-scoped `vibe computer drag` command
+above is unchanged.
 
 ### `vibe data query`
 
@@ -962,7 +947,7 @@ and engine status, plus `image` to generate and edit images. Everything except
 | `vibe models sources` | Sources, their health, and per-model issues |
 | `vibe models routes` | A backend's source order and routing chains |
 | `vibe models tools` | `web_search`, `x_search`, `web_fetch` and `image_generate` (the setting behind `vibe models image`) settings and status |
-| `vibe models quota` | Subscription quota windows |
+| `vibe models quota` | Subscription quota windows, and what is left on API-key sources |
 | `vibe models usage` | Token usage and API-equivalent USD cost |
 | `vibe models status` | Engine and runtime status, and recent events |
 
@@ -1045,7 +1030,7 @@ vibe models sources                    # every source: state, retry_at, model_co
 vibe models sources --source <id>
 vibe models routes                     # the vibey backend (or --backend codex, --agent my-agent, --model <id>)
 vibe models tools --tool image_generate
-vibe models quota                      # cached subscription quota (--source <id> prints one source)
+vibe models quota                      # cached subscription quota, and balances (--source <id> prints one source)
 vibe models quota --refresh            # refresh every subscription first, then print
 vibe models usage --window 7d          # 24h, 7d, 30d or 60d; or --days N; neither: the last 30 days
 vibe models status --events-limit 50   # default 20, at most 100
@@ -1071,7 +1056,12 @@ model, and `status` (`latest_ok`, `refused`, `verified`). `--tool` keeps one.
 `quota` prints per-source plan and `windows` (`used_pct`, `window_seconds`,
 `resets_at`). `--refresh` is the same live refresh the Web quota panel runs and
 covers all subscriptions; `--source` only filters what is printed. `pending`
-names sources whose reading is still being fetched.
+names sources whose reading is still being fetched. `balances` lists what is left
+on API-key sources whose provider or relay tells it, one entry per account:
+`balances` (`amount`, `currency`, and `days_left` once a day of readings shows a
+fall) or per-source `limits`. Amounts in different entries may be one wallet's; do
+not add them up. `--refresh` does not re-read balances. `null` means Model Hub
+could not report them.
 
 `usage` prints `totals`, `sources` (with per-model rows) and `services`:
 requests, input, cached-input and output tokens, and `api_cost_usd` (what the

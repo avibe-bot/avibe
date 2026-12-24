@@ -9,20 +9,11 @@ from functools import partial
 from sqlite3 import DatabaseError as SQLiteError
 
 from fastapi import Request
-from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, Response
 
 from core import device_channel_release
 from core.mobile_health_contract import HeldPollStillLocked, MobileError, object_fields
 from vibe.health_refusal_log import log_device_503, log_refusal
-from storage import device_channel_registry as registry
-from storage.compatibility import CompatibilityEpochError
-from storage.db import get_cached_sqlite_engine
-from storage.migrations import (
-    DatabaseDiskFullError,
-    IncompatibleDatabaseRevisionError,
-    UnsafeDefaultStateMigrationError,
-)
 
 PREFIX = "/api/device/v1"
 LINK_PATH = PREFIX + "/link"
@@ -47,6 +38,8 @@ NO_STORE = {"Cache-Control": "no-store"}
 
 
 def credential(request: Request) -> str:
+    from storage import device_channel_registry as registry
+
     values = request.headers.getlist("authorization")
     if len(values) != 1 or not values[0].startswith("Bearer ") or not registry.TOKEN.fullmatch(values[0][7:]):
         # Not a typed authoritative registry lookup.
@@ -92,6 +85,9 @@ async def body(request, *, optional=False, limit=16384):
 def _close(token, code):
     if not device_channel_release.SHIPS_V1:
         raise MobileError('not_found', 404)
+    from storage import device_channel_registry as registry
+    from storage.db import get_cached_sqlite_engine
+
     # Complete the commit before emitting an ACK; an uncertain commit is retryable.
     with get_cached_sqlite_engine().begin() as main:
         main.exec_driver_sql("BEGIN IMMEDIATE")
@@ -154,7 +150,15 @@ def register_device_channel_routes(app):
     async def dispatch(request: Request):
         async def handler():
             started = time.monotonic()
+            from sqlalchemy.exc import SQLAlchemyError
+            from storage.compatibility import CompatibilityEpochError
+            from storage.migrations import (
+                DatabaseDiskFullError,
+                IncompatibleDatabaseRevisionError,
+                UnsafeDefaultStateMigrationError,
+            )
             from vibe.ui_server import device_listener_ticket
+
             path = request.scope['path']
             native = (request.method, path) in CHANNEL_NATIVE_ROUTES
             proved = False
@@ -225,6 +229,8 @@ def register_device_channel_routes(app):
                     else:
                         result = await asyncio.to_thread(operation, token, data, open_source=open_paired_source)
                 elif path == LINK_PATH:
+                    from storage import device_channel_registry as registry
+
                     token = credential(request)
                     data = await body(request, optional=True, limit=4096)
                     object_fields(data, set(), {'code'})

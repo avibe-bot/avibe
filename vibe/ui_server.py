@@ -80,6 +80,7 @@ from core.show_pages import (
     show_event_write_token,
     show_public_event_write_token,
 )
+from vibe.mail_ring import MailRing, PATH as MAIL_RING_PATH
 from core.show_session_events import (
     HUMAN_EVENT_TYPES,
     ShowSessionEventError,
@@ -157,7 +158,7 @@ from vibe import (
     ui_asset_archive,
     ui_static_compression,
 )
-from storage.agent_session_rows import is_bot_session_id
+from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_bot_session_id, is_partner_topic
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
 from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS
 
@@ -331,7 +332,15 @@ _API_CACHE_DEFAULT = "private, no-store"
 class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
+    mail_ring: MailRing | None = None
+
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == MAIL_RING_PATH:
+            ring = self.mail_ring
+            if ring is not None and await ring.accept(scope):
+                await send({"type": "http.response.start", "status": 204, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
         if scope["type"] == "websocket":
             from vibe.ui_browser_channel_routes import refuse_upgrade
 
@@ -2815,6 +2824,8 @@ async def reject_disabled_model_hub_api():
 
     from config.v2_config import is_model_hub_enabled
 
+    if request.method == "GET" and request.path == "/api/models/bots":
+        return None  # The roster still reports why there is no supply. Normal authorization follows.
     if request.path.startswith("/api/models/") and not is_model_hub_enabled():
         # The lazy service import can be cold on the first disabled request.
         return await asyncio.to_thread(_disabled_model_hub_response)
@@ -3499,6 +3510,21 @@ def enforce_project_role_capabilities():
     from storage import project_access_service
     from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
+    if resource and resource[0] in {"session", "show_page"} and is_partner_topic(resource[1]):
+        with _projects_engine().connect() as conn:
+            if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
+                return jsonify({"ok": False, "error": "not_found"}), 404
+        if resource[0] == "show_page":
+            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
+        if _is_cli_session_activity_request():
+            return None
+        # No controller, Agent, upload or draft writes on this history surface.
+        suffix = request.path.split("/", 4)
+        if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
+            "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
+        })) or (len(suffix) == 4 and request.method in {"PATCH", "DELETE"}):
+            return None
+        return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
         session_id = resource[1]
         suffix = request.path.split("/", 4)
@@ -6222,6 +6248,7 @@ async def revise_latest_setting(starlette_request: FastAPIRequest):
         from core.handlers.request_preview import preview_caller
         from storage import message_revisions
         from vibe import internal_client
+        from vibe.sse_broker import broker
 
         authority = getattr(g, 'authorization_context', None)
         if not authority or not authority.is_instance_owner:
@@ -6235,8 +6262,12 @@ async def revise_latest_setting(starlette_request: FastAPIRequest):
             })
         except Exception as exc:
             logger.warning('Revise-latest setting unavailable: %s', type(exc).__name__)
+            if request.method == 'PUT':
+                broker.publish('experiments.changed', {})
             return jsonify({'ok': False, 'code': 'unavailable'}), 503
         status = 200 if 'enabled' in result else {'invalid_payload': 400, 'not_owner': 403}.get(result.get('code'), 503)
+        if status in (200, 503):
+            broker.publish('experiments.changed', {})
         return jsonify(result), status
 
     return await _dispatch_native_ui_request(starlette_request, handler)
@@ -6663,6 +6694,55 @@ def platforms_get():
     from vibe import api
 
     return jsonify(api.get_platform_catalog())
+
+
+def _mail_owner(context) -> None:
+    from vibe.mailboxes import authorize
+
+    authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+
+
+@app.get("/api/mail/mailboxes", include_in_schema=False)
+@app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
+@app.post("/api/mail/mailboxes/open", include_in_schema=False)
+@app.post("/api/mail/mailboxes/add", include_in_schema=False)
+@app.post("/api/mail/mailboxes/change", include_in_schema=False)
+@app.post("/api/mail/mailboxes/close", include_in_schema=False)
+async def mailboxes_endpoint(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mailboxes import request_mailbox
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_owner, context)
+            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            query = starlette_request.query_params
+            if action == "suggest":
+                if len(query.multi_items()) != 1 or "bot" not in query:
+                    raise InstanceAuthorizationError("owner")
+            elif query:
+                raise InstanceAuthorizationError("owner")
+            if request.method == "GET":
+                if await starlette_request.body():
+                    raise InstanceAuthorizationError("owner")
+                data = dict(query)
+                if action != "suggest":
+                    action = "list"
+            else:
+                data = await request.load_json()
+                if isinstance(data, dict) and any("session" in k.lower() for k in data):
+                    raise InstanceAuthorizationError("owner")
+            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+        except InstanceAuthorizationError as exc:
+            result, status = {"error": exc.code}, 403
+        except StarletteHTTPException as exc:
+            result, status = {"error": "invalid_request"}, exc.status_code
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+
+    return await app.dispatch_native_request(starlette_request, handler, parse_json=False)
 
 
 async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
@@ -11340,10 +11420,19 @@ def instance_address_change():
 
 def _session_experiments(context) -> dict[str, bool]:
     from storage import message_revisions, topic_list_setting
+    from vibe import mailboxes
+    from vibe.authorization import InstanceAuthorizationError
 
     flags = {'revise_latest': False}
     if not context.can_read_instance:
         return flags
+    if mailboxes.LETTERS_RELEASED:
+        try:
+            _mail_owner(context)
+        except InstanceAuthorizationError:
+            pass
+        else:
+            flags['letters'] = True
     try:
         with _projects_engine().connect() as conn:
             if context.has_role('member'):
@@ -13466,7 +13555,7 @@ def _publish_session_update_activity(
 
     previous_scope_id = previous_session.get("scope_id")
     current_scope_id = session.get("scope_id")
-    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") == "foreground":
+    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") in {"foreground", "topic"}:
         from storage import project_access_service as access, topic_list_setting
 
         if topic_list_setting.events_enabled(_projects_engine()) and all(
@@ -13523,6 +13612,11 @@ async def sessions_update(session_id: str):
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    if is_partner_topic(session_id):
+        if payload == {"status": "active"}:
+            return await _partner_topic_archive(session_id, False)
+        if not isinstance(payload, dict) or set(payload) - {"title", "pinned", "project_id", "confirm_shared"}:
+            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
     if isinstance(payload, dict) and "project_id" in payload:
         context = _request_authorization_context()
 
@@ -13696,7 +13790,6 @@ async def sessions_update(session_id: str):
 async def _wake_quota_after_selection(session_id: str) -> None:
     """An update is a hint, not admission. A missed hint is covered by the delivery scan."""
     from storage.quota_continuations import pending
-    from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
     def parked_id():
@@ -13706,8 +13799,6 @@ async def _wake_quota_after_selection(session_id: str) -> None:
 
     try:
         engine = _projects_engine()
-        if not quota_auto_continue_enabled(engine):
-            return
         if delivery_id := await asyncio.to_thread(parked_id):
             await internal_client.dispatch_async({"session_id": session_id, "user_message_id": delivery_id}, timeout=1)
     except Exception:
@@ -13732,7 +13823,8 @@ async def sessions_cli_activity(session_id: str):
         broker.publish("queue.updated", {"session_id": session_id})
         return jsonify({"ok": True})
 
-    await _wake_quota_after_selection(session_id)
+    if not is_partner_topic(session_id):
+        await _wake_quota_after_selection(session_id)
     previous_session = None
     if "previous_scope_id" in payload and "previous_visibility" in payload:
         previous_session = {
@@ -13872,6 +13964,25 @@ async def _archive_publish_run_updates(
         )
 
 
+async def _partner_topic_archive(session_id: str, archived: bool):
+    from storage.workbench_sessions_service import set_partner_topic_archived
+    from vibe.sse_broker import broker
+
+    context = _request_authorization_context()
+
+    def commit():
+        with _projects_engine().begin() as conn:
+            return set_partner_topic_archived(conn, session_id, archived, authorization_context=context)
+
+    try:
+        session = await asyncio.to_thread(commit)
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    broker.publish("session.activity", {"session_id": session_id, "scope_id": session["scope_id"],
+                                        "event": "archived" if archived else "created"})
+    return jsonify(session)
+
+
 @app.route("/api/sessions/<session_id>", methods=["DELETE"])
 async def sessions_archive(session_id: str):
     """Permanently archive a session and reclaim its bound resources.
@@ -13892,6 +14003,8 @@ async def sessions_archive(session_id: str):
     from storage.models import show_pages
     from vibe.sse_broker import broker
 
+    if is_partner_topic(session_id):
+        return await _partner_topic_archive(session_id, True)
     engine = await asyncio.to_thread(_projects_engine)
     if str(session_id) == WORKSPACE_NOTICE_SESSION_ID:
         return _reserved_session_response(
@@ -14463,7 +14576,7 @@ def _request_can_read_media_row(conn, token: str, row: dict[str, Any]) -> bool:
         from vibe.authorization import instance_owner_context
 
         return any(
-            (privileged and not is_bot_session(conn, session_id))
+            (privileged and not is_partner_topic(session_id) and not is_bot_session(conn, session_id))
             or project_access_service.role_allows(
                 project_access_service.get_effective_session_role(
                     conn, context or instance_owner_context(), session_id, bot_conversation=True,
@@ -15337,7 +15450,7 @@ async def sessions_messages_create(session_id: str):
                     language=retry_language,
                     allow_retained_input=allow_retained_input,
                 )
-                # Only the live, flag-gated Retry lookup can supply this owner.
+                # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
             else:
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
@@ -15721,19 +15834,14 @@ async def sessions_reset(session_id: str):
 @app.route("/api/sessions/<session_id>/quota-continuations/<delivery_id>/cancel", methods=["POST"])
 async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
     """Same Session-control authorization as Stop, but never interrupt a running Turn."""
-    from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
-    if not await asyncio.to_thread(lambda: quota_auto_continue_enabled(_projects_engine())):
-        return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
     try:
         result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
     except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
         return jsonify({"ok": False, "code": "internal_unavailable"}), 503
     if result.get("ok"):
         return jsonify(result), 200
-    if result.get("code") == "quota_auto_continue_disabled":
-        return jsonify(result), 404
     if result.get("code") == "stale_quota_continuation":
         return jsonify(result), 409
     return jsonify({"ok": False, "code": "internal_unavailable"}), 503
@@ -15751,15 +15859,10 @@ async def sessions_cancel(session_id: str):
 
     from vibe import internal_client
 
-    from storage.state_switches import quota_auto_continue_enabled
-
     logger.info("Workbench Stop requested for session=%s", session_id)
 
     try:
-        if await asyncio.to_thread(quota_auto_continue_enabled, _projects_engine()):
-            result = await internal_client.cancel_dispatch(session_id, person_stop=True)
-        else:
-            result = await internal_client.cancel_dispatch(session_id)
+        result = await internal_client.cancel_dispatch(session_id, person_stop=True)
     except internal_client.InternalServerUnavailable as exc:
         return jsonify({"ok": False, "code": "internal_unavailable", "detail": str(exc)}), 503
     status = result.get("status_code", 500)
@@ -16229,6 +16332,8 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
+    if is_partner_topic(session_id):
+        return event_type == "session.activity" and _partner_topic_event_allowed(context)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
 
@@ -16530,12 +16635,13 @@ def _local_owner_event_passes_through(context, event_type: str, payload: str, to
         return False  # an omitted context still gets bare refetch signals
     if event_type == "bots.changed":
         return True
-    # Even an owner cannot see a removed Bot. Any topic can carry a Bot
-    # session; leave its catalog lookup (and large envelope parsing) off-loop.
+    # Even an owner cannot see a removed Bot, and partner topics check
+    # per-context visibility on the worker. Any topic can carry a Bot session;
+    # leave catalog lookups and large envelope parsing off-loop.
     if len(payload) > 64 * 1024:
         return False
     data = _workbench_event_data(payload)
-    if data is None or is_bot_session_id(data.get("session_id")):
+    if data is None or is_bot_session_id(data.get("session_id")) or is_partner_topic(data.get("session_id")):
         return False
     if event_type == "session.activity":
         from storage import topic_list_setting
@@ -16547,6 +16653,13 @@ def _local_owner_event_passes_through(context, event_type: str, payload: str, to
         if context is not None and topic_list_setting.events_enabled(topic_engine):
             return False
     return True
+
+
+def _partner_topic_event_allowed(context):
+    from storage import project_access_service
+
+    with _projects_engine().connect() as conn:
+        return project_access_service.can_read_partner_topic(conn, context)
 
 
 @track_read_op("ui_sse_enrichment")
@@ -16568,6 +16681,8 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             from storage import project_access_service
 
             if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
+                return None
+            if is_partner_topic(data["session_id"]) and not _partner_topic_event_allowed(context):
                 return None
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
@@ -21059,6 +21174,21 @@ async def _stop_account_signout_worker():
             pass
 
 
+async def _start_mail_ring() -> None:
+    if app.mail_ring is None:
+        ring = MailRing()
+        ring.start()
+        app.mail_ring = ring
+
+
+async def _stop_mail_ring() -> None:
+    ring, app.mail_ring = app.mail_ring, None
+    if ring is not None:
+        ring.stop()
+
+
+app.add_event_handler("startup", _start_mail_ring)
+app.add_event_handler("shutdown", _stop_mail_ring)
 app.add_event_handler('startup', _start_account_signout_worker)
 app.add_event_handler('shutdown', _stop_account_signout_worker)
 app.add_event_handler("startup", _start_direct_lifecycle)

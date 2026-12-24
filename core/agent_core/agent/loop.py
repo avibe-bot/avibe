@@ -19,7 +19,7 @@ import os
 import secrets
 import time
 from collections import deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
@@ -701,7 +701,7 @@ class Agent:
 
         # Bounded delivery applies backpressure to provider streaming. No emit
         # awaits this queue while holding the input-admission lock.
-        events: asyncio.Queue[AgentEvent] = asyncio.Queue(maxsize=64)
+        events: asyncio.Queue[AgentEvent | None] = asyncio.Queue(maxsize=64)
         # Concurrent tool calls emit too, and a put can overtake one that waits for room in the full queue: events
         # enter it one at a time, in ``seq`` order.
         ordered = asyncio.Lock()
@@ -715,33 +715,27 @@ class Agent:
                 await events.put(event)
                 return event
 
+        def wake_consumer(_: asyncio.Task) -> None:
+            # Only an empty queue can have a sleeping consumer. Otherwise
+            # draining it will expose worker.done(), even when all 64 slots are full.
+            if events.empty():
+                events.put_nowait(None)
+
         worker = asyncio.create_task(drive(emit))
-        receive: Optional[asyncio.Task] = None
+        worker.add_done_callback(wake_consumer)
         try:
             while True:
-                if worker.done() and events.empty():
-                    await worker
+                try:
+                    event = events.get_nowait()
+                except asyncio.QueueEmpty:
+                    if worker.done():
+                        break
+                    event = await events.get()
+                if event is None:
                     break
-                receive = asyncio.create_task(events.get())
-                ready, _ = await asyncio.wait({worker, receive}, return_when=asyncio.FIRST_COMPLETED)
-                if receive in ready:
-                    yield receive.result()
-                    receive = None
-                elif worker.done() and events.empty():
-                    receive.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await receive
-                    receive = None
-                    await worker
-                    break
-                else:
-                    yield await receive
-                    receive = None
+                yield event
+            await worker
         finally:
-            if receive is not None:
-                receive.cancel()
-                with suppress(asyncio.CancelledError):
-                    await receive
             if not worker.done():
                 self._consumer_closed = True
                 self.abort("event consumer closed")
@@ -1215,21 +1209,18 @@ class Agent:
                 relieve = False
                 model_stream_opened()
                 try:
-                    while True:
-                        try:
-                            event = await self._scope.call(lambda: anext(stream))
-                        except StopAsyncIteration:
-                            break
-                        if isinstance(event, (Done, ProviderError)):
-                            terminal = event
-                            break
-                        streamed = True
-                        if isinstance(event, TextDelta):
-                            if event.delta and event.delta.strip():
-                                streamed_text = True
-                            await emit(AssistantTextDelta, delta=event.delta)
-                        elif isinstance(event, ThinkingDelta):
-                            await emit(AssistantThinkingDelta, delta=event.delta)
+                    async with aclosing(self._scope.iter_stream(stream)) as events:
+                        async for event in events:
+                            if isinstance(event, (Done, ProviderError)):
+                                terminal = event
+                                break
+                            streamed = True
+                            if isinstance(event, TextDelta):
+                                if event.delta and event.delta.strip():
+                                    streamed_text = True
+                                await emit(AssistantTextDelta, delta=event.delta)
+                            elif isinstance(event, ThinkingDelta):
+                                await emit(AssistantThinkingDelta, delta=event.delta)
                     if terminal is None:
                         terminal = ProviderError("unknown", "Provider stream ended without a terminal event.", False)
                     if isinstance(terminal, UnsupportedResume):

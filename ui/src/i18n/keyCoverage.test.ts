@@ -966,6 +966,8 @@ const NON_KEY_LITERALS = [
   'turn.start',
   'vaults.updated',
   'device_requests.updated',
+  'mail.mailboxes.updated',
+  'mail.friends.updated',
   'workbench.events.bridge.status',
   'voice.consent.updated',
   // Event-channel names on the vault sandbox bridge and the permissions surface.

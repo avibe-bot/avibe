@@ -585,6 +585,14 @@ def test_quota_refresh_is_explicit_and_filter_does_not_expose_other_accounts(mon
 
     async def rpc(operation, payload):
         calls.append((operation, payload))
+        if operation == "balance_summary":
+            return {**_PRIVATE, "accounts": [
+                {"id": "bal_1", "kind": "relay", "state": "ok", "host": "private-marker", **_PRIVATE,
+                 "balances": [{"currency": "USD", "amount": 12.5, "days_left": 3.0, "source_ids": ["two"], **_PRIVATE}],
+                 "sources": [{"source_id": "two", "basis": "balance", "limits": [], **_PRIVATE}]},
+                {"id": "bal_2", "kind": "direct", "state": "ok", "balances": [],
+                 "sources": [{"source_id": "three", "limits": [{"period": "7d", "used": 1, **_PRIVATE}]}]},
+            ]}
         return {**_PRIVATE, "refresh_interval_seconds": 300, "pending": ["one", "two"], "sources": [
             {"source_id": sid, "account_label": "private-marker", "state": "ok", "plan": "pro", **_PRIVATE,
              "windows": [{"kind": "weekly", "used_pct": 80, "label": "private-marker", **_PRIVATE}]}
@@ -597,7 +605,25 @@ def test_quota_refresh_is_explicit_and_filter_does_not_expose_other_accounts(mon
     assert result["quota"]["sources"] == [{"source_id": "two", "state": "ok", "plan": "pro",
                                            "windows": [{"kind": "weekly", "used_pct": 80}]}]
     assert result["quota"]["pending"] == ["two"]
-    assert calls == [("quota_summary", {"force": False}), ("quota_summary", {"force": True})]
+    # The provider and relay behind an API key are asked on the server's schedule, never by --refresh.
+    assert calls == [("quota_summary", {"force": False}), ("balance_summary", {"force": False}),
+                     ("quota_summary", {"force": True}), ("balance_summary", {"force": False})]
+    assert result["balances"] == [{
+        "id": "bal_1", "kind": "relay", "state": "ok",
+        "balances": [{"currency": "USD", "amount": 12.5, "days_left": 3.0, "source_ids": ["two"]}],
+        "sources": [{"source_id": "two", "basis": "balance", "limits": []}],
+    }]
+
+
+def test_quota_still_prints_when_balances_cannot_be_read(monkeypatch, capsys):
+    async def rpc(operation, payload):
+        if operation == "balance_summary":
+            raise model_hub_client.ModelHubError("source_not_found", status=404)
+        return {"refresh_interval_seconds": 300, "sources": []}
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+    result = _run(monkeypatch, capsys, "models", "quota")
+    assert result["quota"]["sources"] == [] and result["balances"] is None
 
 
 @pytest.mark.parametrize(("flags", "expected"), [

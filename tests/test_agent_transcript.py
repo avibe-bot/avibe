@@ -251,11 +251,15 @@ async def test_every_kind_round_trips_in_one_order_attributed_to_the_turn(engine
             row["id"]: row
             for row in conn.execute(select(messages).where(messages.c.session_id == "ses_main")).mappings()
         }
+        accepted = message_deliveries.get_delivery(conn, "dlv_turn_main")
+        dispatched = message_deliveries.execution_delivery_payload(conn, accepted)
+        assert dispatched["content"]["text"] == dispatched["text"] == "看一下目录"
         events = conn.execute(
             select(agent_events).where(agent_events.c.session_id == "ses_main").order_by(agent_events.c.context_seq)
         ).mappings().all()
     assert rows[first]["content_text"] == "看一下目录"
-    assert json.loads(rows[first]["content_json"])["text"] == "看一下目录"
+    for row in rows.values():
+        assert "text" not in json.loads(row["content_json"])
     for entry, row_type, display in ((written[1], "assistant", "Listing."), (written[7], "result", "两个文件。")):
         row = rows[entry.row_id]
         assert (row["type"], row["content_text"], row["author"]) == (row_type, display, "agent")
@@ -615,13 +619,19 @@ async def test_an_audit_row_is_kept_outside_the_context(engine, kind, event_type
     entry = await store.consume_input("ses_main", consumed, _user("go"))
     payload = {"version": 1, "usage": {"input_tokens": 9, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0}, "error": "rate_limit: busy"}
 
-    row_id = await store.append_audit("ses_main", kind, payload, agent_name="vibey")
+    if kind == "fork_turn":
+        payload.update(cache_attempts=[{"cache": {"model": "side"}}], checkpoint_lengths={"action": "retry"})
+    submitted = {**payload, "messages": [{"role": "assistant", "content": ["side turn"]}]}
+    row_id = await store.append_audit("ses_main", kind, submitted, agent_name="vibey")
+    assert submitted["messages"]  # The loop owns the in-memory ledger.
 
     assert list(await store.load("ses_main")) == [entry]
     with engine.connect() as conn:
         row = conn.execute(select(agent_events).where(agent_events.c.id == row_id)).mappings().one()
     assert (row["event_type"], row["visibility"], row["context_seq"]) == (event_type, "audit", None)
-    assert json.loads(row["content_json"]) == payload
+    assert json.loads(row["content_json"]) == (payload if kind == "fork_turn" else submitted)
+    if kind == "fork_turn":
+        assert json.loads(row["metadata_json"])["checkpoint_lengths"] == {"action": "retry"}
 
 
 async def test_an_input_enters_the_context_once(engine) -> None:

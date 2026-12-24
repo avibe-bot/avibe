@@ -36,6 +36,7 @@ from .adapter import (
     SignInRequired,
 )
 from .async_owner import await_owned_task, run_owned_in_thread
+from .balance import BalanceError, BalanceSourceRef
 from .classification import ResolutionDecision
 from .config_store import (
     EngineUnavailableError,
@@ -898,6 +899,66 @@ class _ModelHubUsageAndProbeMixin:
                 source.pop("value", None)
         return summary
 
+    async def _recognize_relay(self, root: str) -> Optional[str]:
+        reader = getattr(self.adapter, "recognize_relay", None)
+        if not callable(reader):
+            raise BalanceError("unavailable", host_wide=True)
+        return await reader(root)
+
+    async def _fetch_balance(self, ref: BalanceSourceRef, site: str, root: str) -> Mapping[str, Any]:
+        reader = getattr(self.adapter, "api_key_balance", None)
+        if not callable(reader):
+            raise BalanceError("unavailable", host_wide=True)
+        return await reader(ref.credential_ref, site, root)
+
+    def _balance_sources(self) -> list[BalanceSourceRef]:
+        from vibe.model_hub_runtime.api_key_vendors import official_api_key_base_url
+
+        return [
+            BalanceSourceRef(
+                source_id=source.id,
+                vendor=source.vendor.strip().lower(),
+                display_name=source.display_name,
+                credential_ref=source.credential_ref,
+                credential_generation=source.credential_generation,
+                base_url=source.base_url or official_api_key_base_url(source.vendor),
+            )
+            for source in self.store.load().sources
+            if source.kind == "api_key" and source.supply_channel == "hub"
+            and source.protocol != "search" and source.credential_ref
+        ]
+
+    async def balance_summary(self, *, force: bool = False) -> dict:
+        """Report what is left on every API-key Source whose host tells its ordinary key.
+
+        Kept apart from ``quota_summary`` on purpose: that report's forced read
+        resumes paused Sources, and a balance must never do so.
+        """
+
+        return await self.balance.summary(await asyncio.to_thread(self._balance_sources), force=force)
+
+    def exhausted_balance_sources(self) -> dict[str, Optional[str]]:
+        """Sources with nothing left at their last reading, each with its reset time or None; asks no vendor."""
+
+        return self.balance.exhausted_sources()
+
+    def start_balance_readings(self) -> None:
+        """Read each balance once an hour, so its fall can be told, until `stop()`."""
+
+        if self._balance_task is None or self._balance_task.done():
+            self._balance_task = asyncio.create_task(self._balance_loop(), name="model-hub-balance-readings")
+
+    async def _balance_loop(self) -> None:
+        while True:
+            # A short tick, not an hour's sleep: a laptop that slept is read soon after it wakes.
+            await asyncio.sleep(_service()._BALANCE_TICK.total_seconds())
+            try:
+                config = await asyncio.to_thread(self.store.load)
+                if config.enabled:
+                    await self.balance.sample(await asyncio.to_thread(self._balance_sources))
+            except Exception as exc:  # noqa: BLE001 - the next tick tries again
+                logger.warning("Model Hub balance reading failed: %s", type(exc).__name__)
+
     async def _resume_accounts_with_quota(self, summary: Mapping[str, Any]) -> None:
         """Lift the quota or rate pause of each account the vendor no longer reports as used up.
 
@@ -1188,6 +1249,13 @@ class _ModelHubUsageAndProbeMixin:
             raise ModelHubError("mapping_target_unavailable", status=409)
         config = self.store.load()
         return self._agent_chain(config, backend, model_id, live_recovery=self.recovery.annotations(config))
+
+    async def bot_supply(self) -> list[dict]:
+        from .bot_supply import read_bot_supply
+
+        return await asyncio.to_thread(
+            read_bot_supply, self, self.recovery.inspection_snapshot(), self.exhausted_balance_sources(),
+        )
 
     def agent_chains(self, backend: str) -> list[dict]:
         if backend not in MODEL_HUB_BACKENDS:

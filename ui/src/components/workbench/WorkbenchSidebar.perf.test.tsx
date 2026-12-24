@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { useSyncExternalStore } from 'react';
 import { createInstance } from 'i18next';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -12,6 +13,7 @@ import type { ProjectSessionsState } from '../../context/WorkbenchProjectsContex
 const counters = vi.hoisted(() => ({
   pinActionRendersBySession: new Map<string, number>(),
   totalPinActionRenders: 0,
+  sidebarRenders: 0,
   useSessionActionsCalls: 0,
 }));
 
@@ -25,15 +27,33 @@ const store = vi.hoisted(() => ({
   lastOnReorder: null as null | ((order: string[], expected: string[]) => Promise<void>),
 }));
 
+const inboxSub = vi.hoisted(() => ({
+  version: 0,
+  listeners: new Set<() => void>(),
+}));
+const notifyInbox = () => {
+  inboxSub.version += 1;
+  for (const listener of inboxSub.listeners) listener();
+};
+
 vi.mock('../../context/WorkbenchInboxContext', () => ({
-  useWorkbenchInbox: () => ({
-    totalUnread: Object.values(store.unreadBySession).reduce((a, b) => a + b, 0),
-    badgeTotal: 0,
-    unreadSessions: 0,
-    inboxSessions: [],
-    unreadBySession: store.unreadBySession,
-    markRead: vi.fn(),
-  }),
+  useWorkbenchInbox: () => {
+    useSyncExternalStore(
+      (listener) => {
+        inboxSub.listeners.add(listener);
+        return () => inboxSub.listeners.delete(listener);
+      },
+      () => inboxSub.version,
+    );
+    return {
+      totalUnread: Object.values(store.unreadBySession).reduce((a, b) => a + b, 0),
+      badgeTotal: 0,
+      unreadSessions: 0,
+      inboxSessions: [],
+      unreadBySession: store.unreadBySession,
+      markRead: vi.fn(),
+    };
+  },
 }));
 
 const capabilities = vi.hoisted(() => ({
@@ -70,12 +90,15 @@ const stableTreeFns = vi.hoisted(() => ({
 }));
 
 vi.mock('../../context/WorkbenchProjectsContext', () => ({
-  useWorkbenchProjectsTree: () => ({
-    projects: store.projects,
-    projectsError: null,
-    ...stableTreeFns,
-    isReorderingProjects: false,
-  }),
+  useWorkbenchProjectsTree: () => {
+    counters.sidebarRenders += 1;
+    return {
+      projects: store.projects,
+      projectsError: null,
+      ...stableTreeFns,
+      isReorderingProjects: false,
+    };
+  },
   useWorkbenchProjectsActions: () => stableActions,
 }));
 
@@ -172,6 +195,7 @@ beforeEach(() => {
   window.localStorage.clear();
   counters.pinActionRendersBySession.clear();
   counters.totalPinActionRenders = 0;
+  counters.sidebarRenders = 0;
   counters.useSessionActionsCalls = 0;
   store.loadMore.mockClear();
   store.reorderProjects.mockClear();
@@ -201,6 +225,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  inboxSub.listeners.clear();
   vi.clearAllMocks();
 });
 
@@ -243,10 +268,19 @@ describe('WorkbenchSidebar scale & render isolation', () => {
     const view = render(renderSidebar('/chat/proj_0_ses_1'));
     expect(counters.totalPinActionRenders).toBe(60);
 
+    // 0. React.memo skips unrelated parent re-renders when props are unchanged.
+    counters.sidebarRenders = 0;
+    counters.totalPinActionRenders = 0;
+    view.rerender(renderSidebar('/chat/proj_0_ses_1'));
+    expect(counters.sidebarRenders).toBe(0);
+    expect(counters.totalPinActionRenders).toBe(0);
+
     // 1. Unread tick on 1 session in proj_0 must re-render ONLY that 1 row (0 in proj_1, 0 siblings).
     counters.totalPinActionRenders = 0;
-    store.unreadBySession = { proj_0_ses_2: 3 };
-    view.rerender(renderSidebar('/chat/proj_0_ses_1'));
+    act(() => {
+      store.unreadBySession = { proj_0_ses_2: 3 };
+      notifyInbox();
+    });
     expect(counters.totalPinActionRenders).toBe(1);
 
     // 2. Switching active session from proj_0_ses_1 → proj_0_ses_2 re-renders ONLY those 2 rows (30× fewer than 60).

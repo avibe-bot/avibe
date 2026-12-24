@@ -746,8 +746,6 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("viewer", ["session", "reset", "--session-id", "ses_main", "--yes"], ("session", "reset"), False),
         ("member", ["who", "--bot", "main"], ("who",), True),
         ("viewer", ["who"], ("who",), True),
-        ("member", ["who", "refresh", "--session-id", "probe", "--wait", "--json"], ("who", "refresh"), True),
-        ("viewer", ["who", "refresh"], ("who", "refresh"), False),
         ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), True),
         ("owner", ["who"], ("who",), True),
         ("member", ["who", "set", "working"], ("who", "set"), True),
@@ -825,7 +823,7 @@ def test_permissions_026_each_namespace_admits_at_its_own_floor(
     ("sources", ["/api/models/sources"]),
     ("routes", ["/api/models/agents/vibey/sources", "/api/models/agents/vibey/chains"]),
     ("tools", ["/api/models/hosted-tools"]),
-    ("quota", ["/api/models/quota", "/api/models/quota/refresh"]),
+    ("quota", ["/api/models/quota", "/api/models/quota/refresh", "/api/models/balance", "/api/models/balance/refresh"]),
     ("usage", ["/api/models/usage"]),
     ("status", ["/api/dependencies", "/api/models/runtime/status", "/api/models/events"]),
 ])

@@ -145,10 +145,31 @@ _CARRY_SQL = """
     AND json_extract(e.value,'$.reason') IN ('failed','failed_user')
     AND json_extract(e.value,'$.source_turn_id')=d.turn_id
 """
-_CARRY_EDGES = text(_CARRY_SQL)
+# A quota continuation has no carry child: the next admission renders new
+# facts instead of replaying its prompt. Drop the spent facts (not their
+# response, host handoff or tools) on the very same checkpoint/fork boundary.
+_QUOTA_EDGES = """
+    SELECT d.id, d.message_id, m.context_seq, t.terminal_at AS created
+    FROM session_turns AS t INDEXED BY ix_session_turns_session_outcome
+    CROSS JOIN message_deliveries AS d INDEXED BY ix_message_deliveries_turn ON d.turn_id=t.id AND d.session_id=t.session_id
+    CROSS JOIN messages AS m ON m.id=d.message_id AND m.session_id=d.session_id
+    WHERE t.session_id=:member AND t.terminal_outcome='failed' AND t.initial_delivery_id GLOB '~quota_*'
+    AND d.state='accepted' AND d.turn_role='initial' AND m.id=t.initial_delivery_id
+    AND m.context_seq IS NOT NULL AND (:bound IS NULL OR m.context_seq<=:bound)
+    AND json_extract(t.terminal_evidence_json, '$.ending.cause')='quota_cut'
+    AND json_extract(t.terminal_evidence_json, '$.ending.quota_delivery_id') IS NOT NULL
+    -- A checkpoint already stamped against this input must keep its identity.
+    -- A different Turn's checkpoint was stamped against the spent projection.
+    AND NOT EXISTS (
+        SELECT 1 FROM agent_events AS e INDEXED BY ix_agent_events_turn_sequence_id
+        WHERE e.turn_id=t.id AND e.session_id=t.session_id
+        AND e.event_type='context_compaction' AND e.context_seq>m.context_seq
+    )
+"""
+_CARRY_EDGES = text(_CARRY_SQL + " UNION ALL " + _QUOTA_EDGES)
 # The message join precedes json_each. A fork mask, unlike a projection,
 # freezes all edges at its upper bound, even before the current boundary.
-_PROJECTED_EDGES = text(_CARRY_SQL + " AND m.context_seq > :floor")
+_PROJECTED_EDGES = text(" UNION ALL ".join(sql + " AND m.context_seq > :floor" for sql in (_CARRY_SQL, _QUOTA_EDGES)))
 
 
 def fork_mask(conn: Connection, member: str, bound: int) -> list[str]:
