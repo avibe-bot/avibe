@@ -109,6 +109,26 @@ _ROOM_KEYS = (
 )
 
 
+def _bound_rooms(handles):
+    row = scope_settings.c
+    settings = case((func.json_valid(row.settings_json), row.settings_json))
+    handle = func.json_extract(settings, "$.routing.bot_handle")
+    return select(row.scope_id, handle).where(
+        or_(*(row.scope_id.op("GLOB")(key) for key in _ROOM_KEYS)),
+        row.enabled == 1,
+        or_(row.agent_name.is_(None), row.agent_name == ""),
+        handle.in_(handles),
+    )
+
+
+def bound_room_counts(conn: Connection, handles: list[str]) -> dict[str, dict[str, int]]:
+    """Count explicit settings, including those retained after a Bot is removed."""
+    result = {handle: {"groups": 0, "direct": 0} for handle in handles}
+    for scope_id, handle in conn.execute(_bound_rooms(handles)):
+        result[handle]["direct" if scope_id.split("::", 2)[1] == "user" else "groups"] += 1
+    return result
+
+
 def has_bound_room(engine: Engine, session_id: str) -> bool:
     """Turn-start offer only. Transport readiness and exact send authorization stay live."""
     handle = bot_handle_for_session_id(session_id)
@@ -119,14 +139,7 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
             return False
         if topics_enabled(conn):
             return True  # A first topic may steer this Turn. The offer is not authority to send.
-        row = scope_settings.c
-        settings = case((func.json_valid(row.settings_json), row.settings_json))
-        return conn.scalar(select(row.scope_id).where(
-            or_(*(row.scope_id.op("GLOB")(key) for key in _ROOM_KEYS)),
-            row.enabled == 1,
-            or_(row.agent_name.is_(None), row.agent_name == ""),
-            func.json_extract(settings, "$.routing.bot_handle") == handle,
-        ).limit(1)) is not None
+        return conn.scalar(_bound_rooms([handle]).limit(1)) is not None
 
 
 def room_message_id(seq: int = 0) -> str:

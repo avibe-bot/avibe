@@ -509,7 +509,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only revise-latest setting methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
     # Combined waits list, counts, and manual fire share the Harness namespace.
-    assert len(endpoints) == 503
+    assert len(endpoints) == 504
+    assert ("GET", "/api/bots/{handle}/card") in endpoints
     for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
                          ("POST", "/api/harness/tasks/{task_id}/run")):
         assert (method, path) in endpoints
@@ -662,6 +663,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.update({
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
+        "GET /api/bots/example/card": "viewer",
         "GET /api/antigravity/models": "editor",
         # Viewer reaches these handlers, not the operation: link checks the caller's
         # current installation SID, subject and binding; approval also checks the

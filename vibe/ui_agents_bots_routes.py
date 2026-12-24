@@ -232,6 +232,9 @@ def bots_list():
                 rows = [{**bot.roster_payload(), "agent_status": statuses.get(bot.session_id) or "idle"} for bot in bots]
             else:
                 rows = [bot.to_payload() for bot in bots]
+            from vibe.ui_bot_card import add_roster_facts
+
+            add_roster_facts(conn, rows)
             for bot, row in zip(bots, rows, strict=True):
                 if wait := holds.get(bot.session_id):
                     row.update(agent_status="waiting_for_quota", waiting_for_quota=wait)
@@ -405,7 +408,10 @@ def register_agents_bots_routes(app) -> None:
     app.route("/api/agents/<name>", methods=["PATCH"])(vibe_agent_patch)
     app.route("/api/agents/<name>", methods=["DELETE"])(vibe_agent_delete)
 
+    from vibe.ui_bot_card import bot_card
+
     app.route("/api/bots", methods=["GET"])(bots_list)
+    app.route("/api/bots/<handle>/card", methods=["GET"])(bot_card)
     app.route("/api/bots", methods=["POST"])(bots_create)
     app.route("/api/bots/set", methods=["POST"])(bots_set)
     app.route("/api/bots/handle-suggestion", methods=["POST"])(bots_handle_suggestion)

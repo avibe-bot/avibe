@@ -101,7 +101,8 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert [row["handle"] for row in data["bots"]] == ["main", "visible"]
     if role != "owner":
         assert set(data) == {"ok", "bots"}
-        assert all(set(row) == {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status"}
+        assert all(set(row) == {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status",
+                                "line", "line_set_at", "last_turn_failed", "last_turn_error", "rooms"}
                    for row in data["bots"])
         assert all(row["agent_status"] == "idle" for row in data["bots"])
     else:
@@ -189,6 +190,51 @@ def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
     with create_sqlite_engine().connect() as conn:
         assert conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main")) is None
     assert not (tmp_path / "bots" / "main").exists()
+
+
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
+def test_card_returns_only_current_visible_bot_facts(installed_state, role, monkeypatch):
+    """Roster access alone must not disclose a directory, another Bot, or Harness data."""
+    from datetime import datetime, timezone
+    from core.services.who import set_line
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from vibe import internal_client
+
+    async def unavailable():
+        assert role != "viewer"
+        raise internal_client.InternalServerUnavailable("offline")
+
+    monkeypatch.setattr(internal_client, "list_running_agents", unavailable)
+    client = signed_client(installed_state, role)
+    with create_sqlite_engine().begin() as conn:
+        set_line(conn, "ses_visible", "preparing", datetime.now(timezone.utc))
+        _, turn, _ = seed_failed_notice(conn, session_id="ses_visible")
+    for hidden in ("ops", "removed", "missing"):
+        assert call(client, "GET", f"/api/bots/{hidden}/card").status_code == 404
+    card = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
+    rows = call(client, "GET", "/api/bots").get_json()["bots"]
+    for row in (card, next(r for r in rows if r["handle"] == "visible")):
+        assert row["line"] == "preparing" and row["line_set_at"]
+        assert row["last_turn_failed"] is True
+        assert row["last_turn_error"] == {"text": "Backend interrupted", "at": turn["terminal_at"]}
+    assert ("directory" in card) == (role == "owner")
+    assert ("waits" in card) == (role != "viewer")
+    assert card.get("running_count") is None
+    with create_sqlite_engine().begin() as conn:
+        from storage.models import session_turns
+        _, later, _ = seed_failed_notice(conn, session_id="ses_visible")
+        turn_key = session_turns.c.id == later["id"]
+        conn.execute(update(session_turns).where(turn_key).values(
+            state="active", terminal_at=None, terminal_outcome=None))
+    during = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
+    assert during["last_turn_error"] == card["last_turn_error"]
+    # A stopped Turn is idle, not a second failure.
+    with create_sqlite_engine().begin() as conn:
+        conn.execute(update(session_turns).where(turn_key).values(
+            state="terminal", terminal_at=later["terminal_at"],
+            terminal_outcome="canceled" if role == "viewer" else "completed"))
+    after = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
+    assert after["last_turn_failed"] is False and after["last_turn_error"] is None
 
 
 def test_mentions_live_frames_and_push_use_one_roster(installed_state):
