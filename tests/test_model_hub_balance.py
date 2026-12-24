@@ -16,7 +16,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from jsonschema import Draft7Validator, FormatChecker
 
-from core.handlers.model_hub import balance as balance_module
 from core.handlers.model_hub import service as service_module
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.balance import (
@@ -35,6 +34,7 @@ from core.handlers.model_hub.service import ModelHubError
 from tests.test_model_hub_account_refresh import SOURCE_ID, _capped, _request
 from tests.test_model_hub_l3 import _outcome, _source
 from tests.test_model_hub_retry_policy import clock_service
+from vibe.model_hub_runtime import adapter as runtime_adapter_module
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.api_key_vendors import official_api_key_hosts
 from vibe.model_hub_runtime.state import EngineStateStore
@@ -127,6 +127,16 @@ def _checked(summary: dict) -> dict:
     ("https://api.deepseek.com/v1", ("direct", "https://api.deepseek.com", "deepseek")),
     ("https://api.openai.com/v1", None),
     ("https://api.x.ai/v1", None),
+    # Another spelling of an official host is still that host, and never a relay.
+    ("https://api.openai.com./v1", None),
+    ("https://\uff41\uff50\uff49.openai.com/v1", None),
+    ("https://API.deepseek.com.:443", ("direct", "https://api.deepseek.com", "deepseek")),
+    # The key is used elsewhere on that host, so it is not taken to the official address.
+    ("http://api.deepseek.com/v1", None),
+    ("https://api.deepseek.com:8443/v1", None),
+    ("https://user:secret@relay.example.com", None),
+    ("https://relay.example.com\\@evil.example/v1", None),
+    ("https://relay.example.com:0", None),
     ("ftp://relay.example.com", None),
     (None, None),
 ])
@@ -176,6 +186,8 @@ def test_sub2api_plan_reports_each_period_and_marks_the_unlimited_one():
     # The relay clears a finished week at the next request only; until then its figure is last week's.
     assert parse_sub2api(json.dumps(PLAN), now=NOW + timedelta(days=5))["limits"][1]["used"] == 0
     assert parse_sub2api(json.dumps({**PLAN, "subscription": None}), now=NOW)["limits"] == []
+    far = {**PLAN["subscription"], "weekly_window_start": "9999-12-30T00:00:00Z"}
+    assert parse_sub2api(json.dumps({**PLAN, "subscription": far}), now=NOW)["limits"][1]["resets_at"] is None
 
 
 def test_deepseek_reports_each_currency():
@@ -345,6 +357,7 @@ async def test_a_replaced_key_keeps_nothing_of_the_old_wallet(tmp_path):
     assert account["balances"][0]["amount"] == 5.0 and account["balances"][0]["daily_fall"] is None
     assert (await book.summary([]))["accounts"] == []
     assert json.loads(path.read_text(encoding="utf-8"))["accounts"] == {}
+    assert "relay.example.com" not in path.read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
@@ -360,7 +373,58 @@ async def test_a_key_that_is_new_on_a_relay_is_read_at_once():
     assert [item["source_ids"] for item in account["balances"]] == [["a", "b"]]
 
 
+@pytest.mark.asyncio
+async def test_a_round_still_out_for_a_replaced_key_files_nothing():
+    host = _Host()
+    host.wallets = {"a": 9.0}
+    book, release, fetch = host.book(), asyncio.Event(), host.fetch
+
+    async def slow(ref, site, root):
+        reading = await fetch(ref, site, root)
+        if ref.credential_generation is None:
+            await release.wait()
+        return reading
+
+    book._fetch = slow
+    old = asyncio.create_task(book.summary([_ref("a")]))
+    while not host.asked:
+        await asyncio.sleep(0)
+    host.wallets["a"] = 1.0
+    [account] = (await book.summary([_ref("a", generation="new")]))["accounts"]
+    release.set()
+    await old
+    assert account["balances"][0]["amount"] == 1.0
+    assert book.exhausted_sources() == {}
+    [account] = (await book.summary([_ref("a", generation="new")]))["accounts"]
+    assert account["balances"][0]["amount"] == 1.0 and account["state"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_clock_set_back_ends_no_reading_for_good():
+    host = _Host()
+    host.answers = {"a": BalanceError("rate_limited", host_wide=True)}
+    book, refs = host.book(), [_ref("a")]
+    await book.summary(refs)
+    host.now -= timedelta(days=30)
+    host.answers = {"a": WALLET}
+    [account] = (await book.summary(refs))["accounts"]
+    assert account["state"] == "ok"
+
+    plain = _Host(site=None)
+    book = plain.book()
+    await book.summary(refs)
+    plain.now -= timedelta(days=30)
+    await book.summary(refs)
+    assert len(plain.recognized) == 2
+
+
 @pytest.mark.parametrize("content", [
+    '{"version":true,"accounts":{},"sites":{}}',
+    *(json.dumps({"version": 1, "sites": {}, "accounts": {"x": {"balances": [], "readings": {"a": {
+        "grant": ["cred_a", None], "fetched_at": "2026-12-24T11:59:00Z",
+        "figures": {"basis": "balance", "balances": balances, "limits": limits, "expires_at": None, "expiry_known": False,
+                    "currency": "USD", "today_spend": None, "month_spend": None},
+    }}}}}) for balances, limits in ((None, []), ([{"amount": float("nan")}], []), ([], "bad"), ([], [{"used": "\ud800"}]))),
     "", "{}", '{"version":2,"accounts":{},"sites":{}}', '{"version":1,"accounts":{"x":{"readings":{"a":1}}},"sites":{}}',
     "[" * 200_000,
 ])
@@ -449,7 +513,7 @@ async def test_the_key_goes_only_to_its_own_host(adapter, store, host):
     # A credential stored for one address is never sent to another, whoever asks.
     elsewhere = store.store_api_key(KEY, vendor="openai", protocol="openai_responses", base_url="https://api.openai.com/v1")
     other_relay = store.store_api_key(KEY, vendor="openai", protocol="openai_responses", base_url=RELAY)
-    for bad, site in ((elsewhere, "sub2api"), (other_relay, "sub2api"), (ref, "deepseek "), ("cred_" + "0" * 32, "sub2api")):
+    for bad, site in ((elsewhere, "sub2api"), (other_relay, "sub2api"), (ref, "deepseek"), ("cred_" + "0" * 32, "sub2api")):
         with pytest.raises(BalanceError) as caught:
             await adapter.api_key_balance(bad, site, host.root)
         assert caught.value.reason == "unavailable"
@@ -457,13 +521,18 @@ async def test_the_key_goes_only_to_its_own_host(adapter, store, host):
 
 
 @pytest.mark.asyncio
-async def test_deepseek_is_asked_at_its_balance_address(adapter, store, host, monkeypatch):
-    monkeypatch.setattr(balance_module, "DIRECT_BALANCE_ROOTS", {"127.0.0.1": ("deepseek", host.root)})
-    host.body = json.dumps({"balance_infos": [{"currency": "CNY", "total_balance": "86.40"}]})
-    ref = store.store_api_key(KEY, vendor="deepseek", protocol="openai_chat", base_url=host.root)
-    reading = await adapter.api_key_balance(ref, "deepseek", host.root)
+async def test_deepseek_is_asked_at_its_balance_address(adapter, store, monkeypatch):
+    asked = []
+
+    async def get(url, key):
+        asked.append((url, key))
+        return 200, {}, b'{"balance_infos":[{"currency":"CNY","total_balance":"86.40"}]}'
+
+    monkeypatch.setattr(runtime_adapter_module, "_balance_get", get)
+    ref = store.store_api_key(KEY, vendor="deepseek", protocol="openai_chat", base_url=None)
+    reading = await adapter.api_key_balance(ref, "deepseek", "https://api.deepseek.com")
     assert reading["balances"] == [{"currency": "CNY", "amount": 86.4, "topped_up": None, "granted": None}]
-    assert host.seen == [("/user/balance", f"Bearer {KEY}")]
+    assert asked == [("https://api.deepseek.com/user/balance", KEY)]
 
 
 @pytest.mark.parametrize(("status", "body", "headers", "reason", "host_wide"), [
