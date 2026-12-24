@@ -20,7 +20,7 @@ import type { TopicPlace, TopicRowData } from './types';
 
 const KEY = 'topics:list';
 const SCHEMA = 1;
-/** Rows kept per place: the first page. */
+/** Rows kept per place at most: the first page. */
 export const STORED_ROWS = 8;
 /** Places kept, the root and the open Projects before others. */
 export const STORED_PLACES = 24;
