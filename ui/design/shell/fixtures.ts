@@ -166,7 +166,7 @@ export function apiResponses(fixtures: WorkbenchFixtures = {}): Record<string, u
       card: {
         handle,
         session_id: sessionId,
-        ...(isOwner ? { directory: `~/.avibe/bots/${handle}/` } : {}),
+        ...(isOwner ? { directory: `/Users/lin/.avibe/bots/${handle}` } : {}),
         rooms: bot.rooms ?? { groups: 0, direct: 0 },
         running_count: 0,
         wait_count: 0,

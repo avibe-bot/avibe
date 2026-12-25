@@ -660,9 +660,30 @@ export const UserList: React.FC = () => {
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
-  const { botForHandle, displayName: botDisplayName } = useBots();
+  const { botForHandle, displayName: botDisplayName, refresh: refreshBots } = useBots();
   const navigate = useNavigate();
   const location = useLocation();
+  const [pinnedBotFilterUsers, setPinnedBotFilterUsers] = useState<{
+    bot: string;
+    keys: ReadonlySet<string>;
+  }>({ bot: '', keys: new Set() });
+  const [usersLoaded, setUsersLoaded] = useState(false);
+
+  const pinBotFilterUserKeys = (targetBot: string | null, keys: string[]) => {
+    if (!targetBot || keys.length === 0) return;
+    setPinnedBotFilterUsers((prev) => {
+      const base = prev.bot === targetBot ? prev.keys : new Set<string>();
+      let changed = prev.bot !== targetBot;
+      const next = new Set(base);
+      for (const key of keys) {
+        if (!next.has(key)) {
+          next.add(key);
+          changed = true;
+        }
+      }
+      return changed ? { bot: targetBot, keys: next } : prev;
+    });
+  };
   const { showToast } = useToast();
   const [savingRows, setSavingRows] = useState<Record<string, number>>({});
   const [newSessionRows, setNewSessionRows] = useState<Record<string, boolean>>({});
@@ -713,8 +734,22 @@ export const UserList: React.FC = () => {
       })
     );
     const next: Record<string, Record<string, UserConfig>> = {};
-    for (const [p, u] of results) next[p] = u as Record<string, UserConfig>;
+    const activeBotFilter = searchParams.get('bot')?.trim() || null;
+    const matchedKeys: string[] = [];
+    for (const [p, u] of results) {
+      const map = u as Record<string, UserConfig>;
+      next[p] = map;
+      if (activeBotFilter) {
+        for (const [userId, cfg] of Object.entries(map)) {
+          if (!cfg?.routing?.agent_name && cfg?.routing?.bot_handle === activeBotFilter) {
+            matchedKeys.push(`${p}::${userId}`);
+          }
+        }
+      }
+    }
     setUsersByPlatform(next);
+    setUsersLoaded(true);
+    pinBotFilterUserKeys(activeBotFilter, matchedKeys);
     openLinkedUser(next);
   };
 
@@ -794,12 +829,29 @@ export const UserList: React.FC = () => {
     setSearchParams(next, { replace: true });
   };
 
+  useEffect(() => {
+    if (botFilter) {
+      void refreshBots();
+    }
+  }, [botFilter, refreshBots]);
+
+  const activePinnedUsers = botFilter && pinnedBotFilterUsers.bot === botFilter
+    ? pinnedBotFilterUsers.keys
+    : null;
+
   // Filtered and search-applied list
   const visibleUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return aggregated.filter((u) => {
-      if (!showDisabled && !u.config.enabled) return false;
-      if (botFilter && u.config.routing?.bot_handle !== botFilter) return false;
+      const isPinnedOrExpanded = Boolean(activePinnedUsers?.has(u.key) || expandedKey === u.key);
+      if (!showDisabled && !u.config.enabled && !(botFilter && isPinnedOrExpanded)) return false;
+      if (
+        botFilter &&
+        !isPinnedOrExpanded &&
+        !(!u.config.routing?.agent_name && u.config.routing?.bot_handle === botFilter)
+      ) {
+        return false;
+      }
       if (!q) return true;
       const real = (realDisplayName(u.config.display_name, u.userId) || '').toLowerCase();
       const title = displayNameForUser(u, t, unnamedOrdinalByKey).toLowerCase();
@@ -807,7 +859,7 @@ export const UserList: React.FC = () => {
       const id = u.userId.toLowerCase();
       return real.includes(q) || title.includes(q) || platformTitle.includes(q) || id.includes(q);
     });
-  }, [aggregated, botFilter, searchQuery, showDisabled, t, unnamedOrdinalByKey]);
+  }, [activePinnedUsers, aggregated, botFilter, expandedKey, searchQuery, showDisabled, t, unnamedOrdinalByKey]);
 
   // Each edit sends only what it changed on one user; the stored row it gets
   // back replaces the local one unless a newer edit of that user is in flight.
@@ -831,6 +883,11 @@ export const UserList: React.FC = () => {
       const stored = result.settings as UserConfig | undefined;
       if (userSaveVersionRef.current[rowKey] !== version) return;
       if (stored) {
+        const prevBot = base.routing?.bot_handle ?? null;
+        const nextBot = stored.routing?.bot_handle ?? null;
+        if (prevBot !== nextBot || (base.enabled !== stored.enabled && Boolean(prevBot || nextBot))) {
+          void refreshBots();
+        }
         setUsersByPlatform((prev) => {
           const current = prev[platform]?.[userId];
           const remarkChanged =
@@ -872,6 +929,9 @@ export const UserList: React.FC = () => {
 
   const updateUser = (platform: string, userId: string, patch: Partial<UserConfig>) => {
     const base = (usersByPlatform[platform] || {})[userId] || defaultUserConfig();
+    if (botFilter && !base.routing?.agent_name && base.routing?.bot_handle === botFilter) {
+      pinBotFilterUserKeys(botFilter, [`${platform}::${userId}`]);
+    }
     const next = { ...base, ...patch };
     if (!next.routing || typeof next.routing !== 'object') {
       next.routing = { agent_name: null };
@@ -1041,7 +1101,18 @@ export const UserList: React.FC = () => {
   const availableMessageTypes = (platform: string): string[] =>
     platformSupportsToolcallDelivery(config, platform) ? ['assistant', 'toolcall'] : ['assistant'];
 
-  const totalCount = aggregated.length;
+  const readableBoundDirect = botFilter
+    ? aggregated.filter(
+        (u) => u.config.enabled === true && !u.config.routing?.agent_name && u.config.routing?.bot_handle === botFilter,
+      ).length
+    : 0;
+  const countedBoundDirect = filteredBot?.rooms?.direct ?? 0;
+  const unreadableDirectCount =
+    botFilter && usersLoaded && countedBoundDirect > readableBoundDirect
+      ? countedBoundDirect - readableBoundDirect
+      : 0;
+
+  const totalCount = botFilter ? visibleUsers.length : aggregated.length;
 
   return (
     <>
@@ -1096,6 +1167,11 @@ export const UserList: React.FC = () => {
             <Button type="button" variant="ghost" size="xs" onClick={clearBotFilter}>
               {t('userList.clearBotFilter')}
             </Button>
+            {unreadableDirectCount > 0 && (
+              <p data-bot-filter-unreadable="" className="w-full text-[11px] text-muted">
+                {t('userList.unreadableRooms', { count: unreadableDirectCount })}
+              </p>
+            )}
           </div>
         )}
 
@@ -1126,7 +1202,11 @@ export const UserList: React.FC = () => {
         <div className="flex-1 space-y-3 overflow-y-auto p-px">
           {visibleUsers.length === 0 ? (
             <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-[13px] text-muted">
-              {searchQuery ? t('userList.noUsersForSearch') : t('userList.noUsers')}
+              {searchQuery
+                ? t('userList.noUsersForSearch')
+                : botFilter
+                  ? t('userList.noUsersForBot', { name: botFilterName })
+                  : t('userList.noUsers')}
             </div>
           ) : (
             visibleUsers.map((u) => {

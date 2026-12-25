@@ -15,6 +15,21 @@ export interface PartnerSettingsRowsProps {
   memoryFolder: PartnerMemoryFolderModel;
   chatApps: PartnerChatAppsModel;
   onNavigate?: (href: string) => void;
+  /** Optional handler for plain clicks on 记忆文件夹 (e.g. desktop Files window launch). */
+  onOpenMemoryFolder?: (path: string, href: string) => void;
+}
+
+/** Splits a full filesystem path into a truncatable prefix and a fixed trailing `/<handle>`
+ *  segment so middle truncation always keeps the partner's handle visible at the end without
+ *  relying on RTL BiDi hacks or inventing `~/`. */
+function splitPathForMiddleEllipsis(fullPath: string): { head: string; tail: string } | null {
+  const trimmed = fullPath.replace(/[/\\]+$/, '');
+  const sepIndex = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (sepIndex <= 0) return null;
+  const head = fullPath.slice(0, sepIndex);
+  const tail = fullPath.slice(sepIndex);
+  if (!head || !tail) return null;
+  return { head, tail };
 }
 
 function PartnerDoorRow({
@@ -79,11 +94,16 @@ export function PartnerSettingsRows({
   memoryFolder,
   chatApps,
   onNavigate,
+  onOpenMemoryFolder,
 }: PartnerSettingsRowsProps) {
   const { t } = useTranslation();
   const showMemory = memoryFolder.kind !== 'hidden';
   const showChatApps = chatApps.kind !== 'hidden';
   if (!showMemory && !showChatApps) return null;
+
+  const pathParts = memoryFolder.kind === 'ready'
+    ? splitPathForMiddleEllipsis(memoryFolder.path)
+    : null;
 
   return (
     <ContactsGroup>
@@ -93,15 +113,29 @@ export function PartnerSettingsRows({
           label={t('bots.settings.memoryFolder')}
           loading={memoryFolder.kind === 'loading'}
           href={memoryFolder.kind === 'ready' ? memoryFolder.href : null}
-          onNavigate={onNavigate}
+          onNavigate={
+            memoryFolder.kind === 'ready' && onOpenMemoryFolder
+              ? (href) => onOpenMemoryFolder(memoryFolder.path, href)
+              : onNavigate
+          }
           value={
             memoryFolder.kind === 'ready' ? (
-              <span
-                title={memoryFolder.path}
-                className="min-w-0 truncate font-mono text-xs text-muted"
-              >
-                {memoryFolder.path}
-              </span>
+              pathParts ? (
+                <span
+                  title={memoryFolder.path}
+                  className="flex min-w-0 max-w-full items-baseline justify-end font-mono text-xs text-muted"
+                >
+                  <span className="min-w-0 truncate">{pathParts.head}</span>
+                  <span className="shrink-0">{pathParts.tail}</span>
+                </span>
+              ) : (
+                <span
+                  title={memoryFolder.path}
+                  className="min-w-0 truncate font-mono text-xs text-muted"
+                >
+                  {memoryFolder.path}
+                </span>
+              )
             ) : memoryFolder.kind === 'unavailable' ? (
               <span className="truncate text-xs text-muted">{memoryFolder.text}</span>
             ) : null

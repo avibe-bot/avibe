@@ -110,6 +110,8 @@ const makeFixtures = ({
     '/api/config': {
       platform: enabledPlatforms[0] ?? 'avibe',
       platforms: { enabled: enabledPlatforms },
+      ...(enabledPlatforms.includes('slack') ? { slack: { has_bot_token: true } } : {}),
+      ...(enabledPlatforms.includes('lark') ? { lark: { app_id: 'cli_demo', has_app_secret: true } } : {}),
     },
     ...Object.fromEntries(
       demoBots.map((bot) => [
@@ -119,7 +121,7 @@ const makeFixtures = ({
           card: {
             handle: bot.handle,
             session_id: bot.session_id,
-            directory: `~/.avibe/bots/${bot.handle}/`,
+            directory: `/Users/lin/.avibe/bots/${bot.handle}`,
             rooms: roomsByHandle[bot.handle] ?? { groups: 0, direct: 0 },
             running_count: 0,
             wait_count: 0,

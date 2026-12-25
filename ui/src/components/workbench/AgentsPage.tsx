@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
@@ -33,7 +33,12 @@ import { useBots } from '../../context/BotsContext';
 import { BotAvatar } from '../ui/bot-avatar';
 import { botRole, botSessionPath, eligibleForBot, liveBotAgentNames } from '../../lib/bots';
 import { BotLimitReason } from './bots/BotLimitReason';
+import { useAppLaunch } from '../../apps/useAppLaunch';
+import { WindowManagerContext } from '../../context/WindowManagerContext';
+import { isDesktopViewport } from '../../lib/useIsDesktop';
+import { isNativeAppWindow } from '../../lib/desktopShell';
 import { PartnerSettingsRows } from './bots/PartnerSettingsRows';
+import type { PartnerChatAppsModel, PartnerMemoryFolderModel } from './bots/partnerSettingsModel';
 import { RemoveBotDialog } from './bots/RemoveBotDialog';
 import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
@@ -1899,6 +1904,48 @@ const snapshotFromAgent = (value: VibeAgentFull) => ({
   systemPrompt: value.system_prompt ?? '',
 });
 
+function PartnerSettingsWithWindowLaunch({
+  memoryFolder,
+  chatApps,
+  agentName,
+}: {
+  memoryFolder: PartnerMemoryFolderModel;
+  chatApps: PartnerChatAppsModel;
+  agentName: string;
+}) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const launchApp = useAppLaunch('deep-link');
+
+  const navigateKeepingAgent = (href: string) => {
+    const nextSearch = new URLSearchParams(location.search);
+    nextSearch.set('agent', agentName);
+    navigate(`${location.pathname}?${nextSearch.toString()}`, { replace: true });
+    navigate(href);
+  };
+
+  return (
+    <PartnerSettingsRows
+      memoryFolder={memoryFolder}
+      chatApps={chatApps}
+      onOpenMemoryFolder={(path, href) => {
+        if (isDesktopViewport() || isNativeAppWindow()) {
+          void launchApp({ appId: 'files', params: { path } });
+        } else {
+          navigateKeepingAgent(href);
+        }
+      }}
+      onNavigate={(href) => {
+        if (href.startsWith('/settings/')) {
+          navigate(href, { state: settingsOverlayContinuationState(location) });
+        } else {
+          navigateKeepingAgent(href);
+        }
+      }}
+    />
+  );
+}
+
 export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canEdit, canRun, onChange, onSetDefault, onRename, onDelete, onClose }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -1908,6 +1955,7 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const system = isSystemAgent(agent);
   const navigate = useNavigate();
   const location = useLocation();
+  const hasWindowManager = useContext(WindowManagerContext) !== null;
   const bots = useBots();
   // A Bot's Agent is drawn as the Bot (docs/plans/bots.md D1): the live Bot list
   // decides once it has answered, so a Bot removed here turns back into an Agent.
@@ -2627,17 +2675,28 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
       )}
 
       {isBot && (
-        <PartnerSettingsRows
-          memoryFolder={partnerMeta.memoryFolder}
-          chatApps={partnerMeta.chatApps}
-          onNavigate={(href) => {
-            if (href.startsWith('/settings/')) {
-              navigate(href, { state: settingsOverlayContinuationState(location) });
-            } else {
-              navigate(href);
-            }
-          }}
-        />
+        hasWindowManager ? (
+          <PartnerSettingsWithWindowLaunch
+            memoryFolder={partnerMeta.memoryFolder}
+            chatApps={partnerMeta.chatApps}
+            agentName={agent.name}
+          />
+        ) : (
+          <PartnerSettingsRows
+            memoryFolder={partnerMeta.memoryFolder}
+            chatApps={partnerMeta.chatApps}
+            onNavigate={(href) => {
+              if (href.startsWith('/settings/')) {
+                navigate(href, { state: settingsOverlayContinuationState(location) });
+              } else {
+                const nextSearch = new URLSearchParams(location.search);
+                nextSearch.set('agent', agent.name);
+                navigate(`${location.pathname}?${nextSearch.toString()}`, { replace: true });
+                navigate(href);
+              }
+            }}
+          />
+        )
       )}
 
       {/* System prompt: collapsed by default. Token

@@ -5896,9 +5896,11 @@
     "discordNeedsGuild": "Pick a Discord guild from the Discord tab to see channels here.",
     "platformDisabled": "Platform disabled — enable it in Settings to see groups.",
     "filteredByBot": "Showing groups bound to {{name}}",
-    "clearBotFilter": "Show all",
-    "moreDirectChats_one": "{{count}} direct chat more",
-    "moreDirectChats_other": "{{count}} direct chats more"
+    "clearBotFilter": "Clear filter",
+    "moreDirectChats_one": "{{count}} more direct chat",
+    "moreDirectChats_other": "{{count}} more direct chats",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noChannelsForBot": "No groups are bound to {{name}}."
   },
   "summary": {
     "eyebrow": "Summary",
@@ -6179,9 +6181,11 @@
     "remarkClear": "Clear remark name",
     "remarkSaveFailed": "Failed to save remark name",
     "filteredByBot": "Showing direct chats bound to {{name}}",
-    "clearBotFilter": "Show all",
-    "moreGroups_one": "{{count}} group more",
-    "moreGroups_other": "{{count}} groups more"
+    "clearBotFilter": "Clear filter",
+    "moreGroups_one": "{{count}} more group",
+    "moreGroups_other": "{{count}} more groups",
+    "unreadableRooms": "{{count}} more can't be read right now",
+    "noUsersForBot": "No direct chats are bound to {{name}}."
   },
   "bindCode": {
     "title": "Bind Codes",
@@ -6523,6 +6527,8 @@
       "handleEdit": "Edit handle",
       "handleInvalid": "Use 2 to 24 lowercase letters, digits, or hyphens, starting with a letter and not ending with a hyphen.",
       "advancedFollows": "Advanced: same model {{name}} uses now ({{model}})",
+      "advancedInherited": "Advanced: model {{model}}",
+      "advancedPlain": "Advanced",
       "advancedModel": "Advanced: model {{model}}",
       "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",

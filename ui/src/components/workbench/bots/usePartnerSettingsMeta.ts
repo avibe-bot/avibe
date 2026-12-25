@@ -1,6 +1,6 @@
 // Fetches a partner's card (`GET /api/bots/<handle>/card`, which owns `directory` and fresh
-// `rooms`) and instance config (`GET /api/config`, which says whether any IM platform is enabled),
-// guarding against all four stale/disagreement faults:
+// `rooms`) and instance config (`GET /api/config`, which says whether any runnable IM platform
+// is connected), guarding against all four stale/disagreement faults:
 //   1. Retry failure never wipes the last known good directory, rooms, or platform state.
 //   2. Unknown / failed first load never draws "没有" or "还没有接入聊天应用".
 //   3. Late answers for a partner the user has left are dropped and never paint onto the next one.
@@ -16,6 +16,7 @@ import { nextBotActivityReadOrder, type BotRooms } from '@/lib/bots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 
 import {
+  hasConnectedGroupImPlatform,
   hasConnectedImPlatform,
   resolveNewerPartnerRooms,
   resolvePartnerChatAppsModel,
@@ -36,6 +37,7 @@ type CardSnapshot = {
 
 type ConfigSnapshot = {
   hasConnectedPlatform: boolean | null;
+  hasConnectedGroupPlatform: boolean;
   settled: boolean;
 };
 
@@ -49,9 +51,12 @@ export function usePartnerSettingsMeta(handle: string | null): {
   const { capabilities } = useInstanceAuthorization();
   const surfaceActive = useRouteSurfaceActive();
 
+  const isOwner = capabilities.is_instance_owner === true;
   const canOpenFiles = isAppAllowedForCapabilities('files', capabilities);
   const canManagePlatforms = capabilities.can_manage_instance === true;
-  const canReadCard = Boolean(handle && (capabilities.can_read_instance === true || capabilities.is_instance_owner === true));
+  // Server returns `directory` only to the owner and `rooms` only to instance managers
+  // (vibe/ui_bot_card.py). Anyone else sees neither row and fires neither read.
+  const canReadCard = Boolean(handle && (isOwner || canManagePlatforms));
   const hasGetBotCard = typeof api.getBotCard === 'function';
   const hasGetConfig = typeof api.getConfig === 'function';
   const bot = handle ? bots.botForHandle(handle) : undefined;
@@ -61,6 +66,7 @@ export function usePartnerSettingsMeta(handle: string | null): {
   const [cardState, setCardState] = useState<CardSnapshot | null>(null);
   const [configState, setConfigState] = useState<ConfigSnapshot>({
     hasConnectedPlatform: null,
+    hasConnectedGroupPlatform: true,
     settled: false,
   });
 
@@ -72,7 +78,9 @@ export function usePartnerSettingsMeta(handle: string | null): {
     activeHandleRef.current = handle;
   }, [handle]);
 
-  // Read `GET /api/bots/<handle>/card` on mount, handle switch, roster refresh, and surface return.
+  // Read `GET /api/bots/<handle>/card` on mount, handle switch, and surface return —
+  // NOT on every roster refresh (a newer roster already wins for `rooms` via read order,
+  // and `directory` does not change).
   useEffect(() => {
     if (!canReadCard || !handle || !surfaceActive || !hasGetBotCard) return;
     const targetHandle = handle;
@@ -118,17 +126,22 @@ export function usePartnerSettingsMeta(handle: string | null): {
     return () => {
       live = false;
     };
-  }, [api, canReadCard, handle, hasGetBotCard, rosterReadOrder, surfaceActive]);
+  }, [api, canReadCard, handle, hasGetBotCard, surfaceActive]);
 
-  // Read `GET /api/config` so zero bound rooms can distinguish "none connected" from "none bound".
+  // Read `GET /api/config` on mount, handle switch, and surface return so we know whether
+  // any runnable IM platform is connected before showing bound rooms or "没有".
   useEffect(() => {
-    if (!canReadCard || !handle || !surfaceActive || !hasGetConfig) return;
+    if (!canManagePlatforms || !handle || !surfaceActive || !hasGetConfig) return;
     const seq = ++configSeqRef.current;
     let live = true;
     api.getConfig().then(
       (cfg) => {
         if (!live || seq !== configSeqRef.current) return;
-        setConfigState({ hasConnectedPlatform: hasConnectedImPlatform(cfg), settled: true });
+        setConfigState({
+          hasConnectedPlatform: hasConnectedImPlatform(cfg),
+          hasConnectedGroupPlatform: hasConnectedGroupImPlatform(cfg),
+          settled: true,
+        });
       },
       () => {
         if (!live || seq !== configSeqRef.current) return;
@@ -139,7 +152,7 @@ export function usePartnerSettingsMeta(handle: string | null): {
     return () => {
       live = false;
     };
-  }, [api, canReadCard, handle, hasGetConfig, rosterReadOrder, surfaceActive]);
+  }, [api, canManagePlatforms, handle, hasGetConfig, surfaceActive]);
 
   if (!handle) {
     return {
@@ -158,9 +171,10 @@ export function usePartnerSettingsMeta(handle: string | null): {
     activeCard?.readOrder ?? 0,
   );
 
+  // `directory` is owner-only on the server: hide at once for non-owners (no shimmer or error).
   const memoryFolder = resolvePartnerMemoryFolderModel(t, {
-    directory: activeCard?.directory,
-    directoryOmitted: !hasGetBotCard || (activeCard?.directoryOmitted ?? false),
+    directory: isOwner ? activeCard?.directory : null,
+    directoryOmitted: !isOwner || !hasGetBotCard || (activeCard?.directoryOmitted ?? false),
     cardLoading,
     canOpenFiles,
   });
@@ -168,8 +182,9 @@ export function usePartnerSettingsMeta(handle: string | null): {
   const chatApps = resolvePartnerChatAppsModel(t, {
     handle,
     rooms,
-    roomsOmitted: activeCard?.roomsOmitted ?? (!canManagePlatforms && rosterRooms === undefined),
+    roomsOmitted: !canManagePlatforms && (activeCard?.roomsOmitted ?? rosterRooms === undefined),
     hasConnectedPlatform: configState.hasConnectedPlatform,
+    hasConnectedGroupPlatform: configState.hasConnectedGroupPlatform,
     cardLoading,
     configLoading,
     canManagePlatforms,

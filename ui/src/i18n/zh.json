@@ -5896,9 +5896,11 @@
     "discordNeedsGuild": "请在 Discord 标签页选择一个服务器来查看其群组。",
     "platformDisabled": "平台未启用 — 请在设置中启用后再查看群组。",
     "filteredByBot": "仅看 {{name}} 绑定的群",
-    "clearBotFilter": "查看全部",
+    "clearBotFilter": "清除筛选",
     "moreDirectChats_one": "还有 {{count}} 个私聊",
-    "moreDirectChats_other": "还有 {{count}} 个私聊"
+    "moreDirectChats_other": "还有 {{count}} 个私聊",
+    "unreadableRooms": "还有 {{count}} 个现在读不到",
+    "noChannelsForBot": "没有绑定{{name}}的群。"
   },
   "summary": {
     "eyebrow": "概览",
@@ -6179,9 +6181,11 @@
     "remarkClear": "清空备注名",
     "remarkSaveFailed": "保存备注名失败",
     "filteredByBot": "仅看 {{name}} 绑定的私聊",
-    "clearBotFilter": "查看全部",
+    "clearBotFilter": "清除筛选",
     "moreGroups_one": "还有 {{count}} 个群",
-    "moreGroups_other": "还有 {{count}} 个群"
+    "moreGroups_other": "还有 {{count}} 个群",
+    "unreadableRooms": "还有 {{count}} 个现在读不到",
+    "noUsersForBot": "没有绑定{{name}}的私聊。"
   },
   "bindCode": {
     "title": "绑定码",
@@ -6523,6 +6527,8 @@
       "handleEdit": "修改代号",
       "handleInvalid": "请使用 2 到 24 个小写字母、数字或连字符，以字母开头，且不以连字符结尾。",
       "advancedFollows": "高级：模型和{{name}}现在用的一样（{{model}}）",
+      "advancedInherited": "高级：模型用{{model}}",
+      "advancedPlain": "高级",
       "advancedModel": "高级：模型 {{model}}",
       "followMain": "改回和{{name}}一样",
       "chatHint": "也可以直接跟{{name}}说「帮我加一个负责安全的伙伴」。",

@@ -3,7 +3,13 @@
 import type { TFunction } from 'i18next';
 
 import type { BotRooms } from '@/lib/bots';
-import { getEnabledPlatforms, getImPlatforms, isWorkbenchPlatform } from '@/lib/platforms';
+import {
+  getEnabledPlatforms,
+  getImPlatforms,
+  isWorkbenchPlatform,
+  platformHasRunnableConfig,
+  platformSupportsChannels,
+} from '@/lib/platforms';
 
 /** Formats bound IM rooms using the shared Bot room copy: 「2 个群和 1 个私聊」,
  *  one half alone when the other is 0, or empty string when both are 0. */
@@ -31,14 +37,26 @@ export function resolveNewerPartnerRooms(
   return cardRooms ?? rosterRooms ?? null;
 }
 
-/** True when at least one real IM platform (excluding the in-process workbench) is enabled. */
-export function hasConnectedImPlatform(config: unknown): boolean {
+/** Enabled real IM platforms (excluding the workbench) that have a runnable configuration. */
+export function connectedImPlatforms(config: unknown): string[] {
   const imIds = new Set(getImPlatforms(config).map((platform) => platform.id));
   const rawEnabled = (config as { platforms?: { enabled?: unknown } } | null)?.platforms?.enabled;
-  if (Array.isArray(rawEnabled)) {
-    return rawEnabled.some((id): id is string => typeof id === 'string' && !isWorkbenchPlatform(id) && imIds.has(id));
-  }
-  return getEnabledPlatforms(config).some((id) => !isWorkbenchPlatform(id) && imIds.has(id));
+  const enabled = Array.isArray(rawEnabled)
+    ? rawEnabled.filter((id): id is string => typeof id === 'string')
+    : getEnabledPlatforms(config);
+  return enabled.filter(
+    (id) => !isWorkbenchPlatform(id) && imIds.has(id) && platformHasRunnableConfig(config, id),
+  );
+}
+
+/** True when at least one real IM platform is enabled with runnable credentials/config. */
+export function hasConnectedImPlatform(config: unknown): boolean {
+  return connectedImPlatforms(config).length > 0;
+}
+
+/** True when at least one connected IM platform supports group channels. */
+export function hasConnectedGroupImPlatform(config: unknown): boolean {
+  return connectedImPlatforms(config).some((id) => platformSupportsChannels(config, id));
 }
 
 export type PartnerMemoryFolderModel =
@@ -57,7 +75,7 @@ export function resolvePartnerMemoryFolderModel(
   }: {
     /** Server-supplied directory path (`GET /api/bots/<handle>/card`), never assembled on the client. */
     directory: string | null | undefined;
-    /** True when the card read succeeded without `directory` (e.g. non-owner). */
+    /** True when the reader is not entitled to `directory` (non-owner) or the card omitted it. */
     directoryOmitted?: boolean;
     cardLoading: boolean;
     canOpenFiles: boolean;
@@ -90,22 +108,45 @@ export function resolvePartnerChatAppsModel(
     rooms,
     roomsOmitted = false,
     hasConnectedPlatform,
+    hasConnectedGroupPlatform = true,
     cardLoading,
     configLoading,
     canManagePlatforms,
   }: {
     handle: string;
     rooms: BotRooms | null;
-    /** True when the reader is not permitted to read rooms (e.g. viewer). */
+    /** True when the reader is not permitted to read rooms (e.g. viewer / member). */
     roomsOmitted?: boolean;
     /** `null` until `getConfig()` succeeds (or when it failed with no prior answer). */
     hasConnectedPlatform: boolean | null;
+    /** True when at least one connected IM platform supports group channels (false for WeChat-only). */
+    hasConnectedGroupPlatform?: boolean;
     cardLoading: boolean;
     configLoading: boolean;
     canManagePlatforms: boolean;
   },
 ): PartnerChatAppsModel {
   if (roomsOmitted && rooms === null) return { kind: 'hidden' };
+
+  // Platform first: with no runnable IM platform connected, report "none connected"
+  // even when stale bindings from a switched-off platform remain on disk.
+  if (hasConnectedPlatform === false) {
+    return {
+      kind: 'none-connected',
+      text: t('bots.settings.noChatAppsConnected'),
+      href: canManagePlatforms ? '/settings/platforms' : null,
+    };
+  }
+
+  if (hasConnectedPlatform === null) {
+    if (configLoading) return { kind: 'loading' };
+    return {
+      kind: 'unavailable',
+      text: t('bots.settings.readFailed'),
+      href: null,
+    };
+  }
+
   if (rooms !== null) {
     const bound = formatBoundRooms(t, rooms);
     if (bound) {
@@ -114,28 +155,18 @@ export function resolvePartnerChatAppsModel(
         : `/settings/platforms/groups?bot=${encodeURIComponent(handle)}`;
       return { kind: 'bound', text: bound, href: canManagePlatforms ? target : null };
     }
-    // Zero bound rooms: distinguish "none connected" from "none bound" only once config answered.
-    if (hasConnectedPlatform === false) {
-      return {
-        kind: 'none-connected',
-        text: t('bots.settings.noChatAppsConnected'),
-        href: canManagePlatforms ? '/settings/platforms' : null,
-      };
-    }
-    if (hasConnectedPlatform === true) {
-      return {
-        kind: 'none-bound',
-        text: t('bots.settings.noBoundRooms'),
-        href: canManagePlatforms ? `/settings/platforms/groups?bot=${encodeURIComponent(handle)}` : null,
-      };
-    }
-    if (configLoading) return { kind: 'loading' };
+    // None bound: link without `?bot=` so the user sees rooms to bind; route to users
+    // when no connected platform supports groups (e.g. WeChat-only).
+    const noneBoundTarget = hasConnectedGroupPlatform
+      ? '/settings/platforms/groups'
+      : '/settings/platforms/users';
     return {
-      kind: 'unavailable',
-      text: t('bots.settings.readFailed'),
-      href: null,
+      kind: 'none-bound',
+      text: t('bots.settings.noBoundRooms'),
+      href: canManagePlatforms ? noneBoundTarget : null,
     };
   }
+
   if (cardLoading) return { kind: 'loading' };
   return {
     kind: 'unavailable',

@@ -116,9 +116,37 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
-  const { botForHandle, displayName: botDisplayName } = useBots();
+  const { botForHandle, displayName: botDisplayName, refresh: refreshBots } = useBots();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
+  const botFilter = searchParams.get('bot')?.trim() || null;
+  const [pinnedBotFilterRows, setPinnedBotFilterRows] = useState<{
+    bot: string;
+    keys: ReadonlySet<string>;
+  }>({ bot: '', keys: new Set() });
+  const [allPlatformsLoaded, setAllPlatformsLoaded] = useState(false);
+
+  const pinBotFilterKeys = (targetBot: string | null, keys: string[]) => {
+    if (!targetBot || keys.length === 0) return;
+    setPinnedBotFilterRows((prev) => {
+      const base = prev.bot === targetBot ? prev.keys : new Set<string>();
+      let changed = prev.bot !== targetBot;
+      const next = new Set(base);
+      for (const key of keys) {
+        if (!next.has(key)) {
+          next.add(key);
+          changed = true;
+        }
+      }
+      return changed ? { bot: targetBot, keys: next } : prev;
+    });
+  };
+
+  useEffect(() => {
+    if (isPage && botFilter) {
+      void refreshBots();
+    }
+  }, [botFilter, isPage, refreshBots]);
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
   const [channels, setChannels] = useState<any[]>([]);
@@ -285,6 +313,17 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
           setConfig((current: any) => ({ ...current, agent_catalog: s.agent_catalog || current.agent_catalog }));
           setConfigs(s.channels || {});
           if (defaultPlatform === 'telegram') setThreadConfigs(s.threads || {});
+          if (botFilter) {
+            const matched: string[] = [];
+            for (const [cid, cfg] of Object.entries((s.channels || {}) as Record<string, ChannelConfig>)) {
+              const directMatch = !cfg?.routing?.agent_name && cfg?.routing?.bot_handle === botFilter;
+              const topicMatch = defaultPlatform === 'telegram' && Object.values((s.threads || {})[cid] || {}).some(
+                (tc: any) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
+              );
+              if (directMatch || topicMatch) matched.push(scopeRowKey(defaultPlatform, cid));
+            }
+            pinBotFilterKeys(botFilter, matched);
+          }
           if (defaultPlatform === 'discord') {
             const allowlist = getDiscordGuildAllowlist(s);
             confirmedGuildAllowlistRef.current = allowlist;
@@ -330,6 +369,17 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     api.getSettings(platform).then((settings) => {
       setConfigs(settings.channels || {});
       if (platform === 'telegram') setThreadConfigs(settings.threads || {});
+      if (botFilter) {
+        const matched: string[] = [];
+        for (const [cid, cfg] of Object.entries((settings.channels || {}) as Record<string, ChannelConfig>)) {
+          const directMatch = !cfg?.routing?.agent_name && cfg?.routing?.bot_handle === botFilter;
+          const topicMatch = platform === 'telegram' && Object.values((settings.threads || {})[cid] || {}).some(
+            (tc: any) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
+          );
+          if (directMatch || topicMatch) matched.push(scopeRowKey(platform, cid));
+        }
+        pinBotFilterKeys(botFilter, matched);
+      }
       if (platform === 'discord') {
         const allowlist = getDiscordGuildAllowlist(settings);
         confirmedGuildAllowlistRef.current = allowlist;
@@ -756,6 +806,14 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       }
       if (scopeSaveVersionRef.current[rowKey] !== version) return null;
       const stored = result.settings as ChannelConfig;
+      const prevBotHandle = base.routing?.bot_handle ?? null;
+      const nextBotHandle = stored.routing?.bot_handle ?? null;
+      if (
+        prevBotHandle !== nextBotHandle ||
+        (base.enabled !== stored.enabled && Boolean(prevBotHandle || nextBotHandle))
+      ) {
+        void refreshBots();
+      }
       setBindTurnedOnRows((prev) => {
         const wasBot = base.routing?.bot_handle ?? null;
         const nowBot = stored.routing?.bot_handle ?? null;
@@ -815,6 +873,17 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       ChannelConfig
     >;
     const base = platformConfigs[channelId] || defaultConfig();
+    if (botFilter) {
+      const rowMatched =
+        (!base.routing?.agent_name && base.routing?.bot_handle === botFilter) ||
+        (platformId === 'telegram' &&
+          Object.values(threadConfigs[channelId] || {}).some(
+            (tc) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
+          ));
+      if (rowMatched) {
+        pinBotFilterKeys(botFilter, [scopeRowKey(platformId, channelId)]);
+      }
+    }
     const next = { ...base, ...patch };
     if (!next.show_message_types) {
       next.show_message_types = defaultConfig().show_message_types;
@@ -852,6 +921,18 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   ) => {
     const existing = threadConfigs[channelId]?.[topicId];
     const base = existing || inherited || defaultConfig();
+    if (botFilter) {
+      const channelCfg = allConfigsByPlatform.telegram?.[channelId] || configs[channelId];
+      const rowMatched =
+        (!channelCfg?.routing?.agent_name && channelCfg?.routing?.bot_handle === botFilter) ||
+        (!base.routing?.agent_name && base.routing?.bot_handle === botFilter) ||
+        Object.values(threadConfigs[channelId] || {}).some(
+          (tc) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
+        );
+      if (rowMatched) {
+        pinBotFilterKeys(botFilter, [scopeRowKey('telegram', channelId)]);
+      }
+    }
     const next = { ...base, ...patch };
     const setTopic = (config: ChannelConfig) => setThreadConfigs((current) => ({
       ...current,
@@ -881,6 +962,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   };
 
   const resetTelegramTopicConfig = async (channelId: string, topicId: string) => {
+    const previousTopic = threadConfigs[channelId]?.[topicId];
+    if (botFilter && !previousTopic?.routing?.agent_name && previousTopic?.routing?.bot_handle === botFilter) {
+      pinBotFilterKeys(botFilter, [scopeRowKey('telegram', channelId)]);
+    }
     try {
       await api.deleteThreadSettings('telegram', channelId, topicId);
       setThreadConfigs((current) => {
@@ -888,6 +973,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         delete nextChannel[topicId];
         return { ...current, [channelId]: nextChannel };
       });
+      if (previousTopic?.routing?.bot_handle) {
+        void refreshBots();
+      }
       setExpandedTopicKey((current) => current === `${channelId}::${topicId}` ? null : current);
       const topicRowKey = scopeRowKey('telegram', channelId, topicId);
       setBindTurnedOnRows((prev) => {
@@ -979,6 +1067,23 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       setAllConfigsByPlatform(configsByPlatform);
       const telegramResult = results.find((result) => result.platform === 'telegram');
       if (telegramResult) setThreadConfigs(telegramResult.threadConfigs);
+      if (botFilter) {
+        const matched: string[] = [];
+        for (const r of results) {
+          for (const ch of r.channels) {
+            const cfg = r.configs[ch.id];
+            const directMatch = !cfg?.routing?.agent_name && cfg?.routing?.bot_handle === botFilter;
+            const topicMatch =
+              r.platform === 'telegram' &&
+              Object.values(r.threadConfigs[ch.id] || {}).some(
+                (tc) => !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter,
+              );
+            if (directMatch || topicMatch) matched.push(scopeRowKey(r.platform, ch.id));
+          }
+        }
+        pinBotFilterKeys(botFilter, matched);
+      }
+      setAllPlatformsLoaded(true);
       if (results.some((r) => r.refreshing)) scheduleAllPlatformsRefreshFollowup();
     } finally {
       endAllPlatformsLoading();
@@ -1145,7 +1250,14 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
             type="button"
             variant="brand"
             size="default"
-            onClick={() => navigate('/settings/platforms/users')}
+            onClick={() =>
+              navigate(
+                botFilter
+                  ? `/settings/platforms/users?bot=${encodeURIComponent(botFilter)}`
+                  : '/settings/platforms/users',
+                { state: location.state },
+              )
+            }
           >
             <Users size={18} />
             {t('wechat.manageUserSettings')}
@@ -1246,11 +1358,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       }));
     };
 
+    const allPlatformRows: AggregatedRow[] = tabPlatforms.flatMap(buildRowsForPlatform);
     const rawRows: AggregatedRow[] = pageTab === 'all'
-      ? tabPlatforms.flatMap(buildRowsForPlatform)
+      ? allPlatformRows
       : buildRowsForPlatform(pageTab);
 
-    const botFilter = searchParams.get('bot')?.trim() || null;
     const filteredBot = botFilter ? botForHandle(botFilter) : undefined;
     const botFilterName = filteredBot ? botDisplayName(filteredBot) : botFilter ? `@${botFilter}` : '';
     const otherDirectCount = filteredBot?.rooms?.direct ?? 0;
@@ -1260,23 +1372,51 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       setSearchParams(next, { replace: true });
     };
 
+    const activePinnedKeys = botFilter && pinnedBotFilterRows.bot === botFilter
+      ? pinnedBotFilterRows.keys
+      : null;
+
+    const rowHasMatchingTopic = (r: AggregatedRow, includeInactive: boolean): boolean => {
+      if (!botFilter || r.platform !== 'telegram') return false;
+      return Object.values(threadConfigs[r.channel.id] || {}).some(
+        (tc) =>
+          !tc?.routing?.agent_name &&
+          tc?.routing?.bot_handle === botFilter &&
+          (includeInactive || tc?.enabled === true),
+      );
+    };
+
+    const rowMatchesBotFilter = (r: AggregatedRow): boolean => {
+      if (!botFilter) return true;
+      const rowKey = scopeRowKey(r.platform, r.channel.id);
+      if (activePinnedKeys?.has(rowKey) || expandedChannelId === rowKey) return true;
+      if (!r.config.routing?.agent_name && r.config.routing?.bot_handle === botFilter) return true;
+      return rowHasMatchingTopic(r, showInactive);
+    };
+
+    const rowIsActiveForDisplay = (r: AggregatedRow): boolean =>
+      r.config.enabled === true || rowHasMatchingTopic(r, false);
+
     const lowerQuery = searchQuery.trim().toLowerCase();
     const visibleRows = rawRows
       .filter((r) => {
-        const enabled = r.config.enabled === true;
+        const rowKey = scopeRowKey(r.platform, r.channel.id);
+        const isPinnedOrExpanded = Boolean(activePinnedKeys?.has(rowKey) || expandedChannelId === rowKey);
+        const enabled = rowIsActiveForDisplay(r);
         const isUnavailable = r.channel.visibility_status === 'not_returned';
         // "Show inactive" hides unconfigured rows, but never the unavailable
-        // rows the user explicitly opted to review via "Show unavailable".
-        if (!showInactive && !enabled && !isUnavailable) return false;
-        if (botFilter && r.config.routing?.bot_handle !== botFilter) return false;
+        // rows the user explicitly opted to review via "Show unavailable", nor
+        // rows pinned/expanded under an active `?bot=` filter.
+        if (!showInactive && !enabled && !isUnavailable && !(botFilter && isPinnedOrExpanded)) return false;
+        if (!rowMatchesBotFilter(r)) return false;
         if (!lowerQuery) return true;
         const name = String(r.channel.name || r.channel.id || '').toLowerCase();
         const id = String(r.channel.id || '').toLowerCase();
         return name.includes(lowerQuery) || id.includes(lowerQuery);
       })
       .sort((a, b) => {
-        const aOn = a.config.enabled === true;
-        const bOn = b.config.enabled === true;
+        const aOn = rowIsActiveForDisplay(a);
+        const bOn = rowIsActiveForDisplay(b);
         if (aOn !== bOn) return aOn ? -1 : 1;
         return String(a.channel.name || a.channel.id).localeCompare(String(b.channel.name || b.channel.id));
       });
@@ -1289,11 +1429,55 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       }
     };
 
-    const summary = pageTab === 'all'
-      ? { active: allTabCounts.active, total: allTabCounts.total }
-      : platformChannelCounts[pageTab] || { active: 0, total: 0 };
-
     const isRescanLoading = pageTab === 'all' ? allLoading : (loading || loadingAll);
+
+    const displayedPlatformCounts: Record<string, { total: number; active: number }> = botFilter
+      ? Object.fromEntries(
+          tabPlatforms.map((p) => {
+            const matched = buildRowsForPlatform(p).filter(rowMatchesBotFilter);
+            return [
+              p,
+              {
+                total: matched.length,
+                active: matched.filter(rowIsActiveForDisplay).length,
+              },
+            ];
+          }),
+        )
+      : platformChannelCounts;
+
+    const displayedAllTabCounts = botFilter
+      ? Object.values(displayedPlatformCounts).reduce(
+          (acc, c) => ({ total: acc.total + c.total, active: acc.active + c.active }),
+          { total: 0, active: 0 },
+        )
+      : allTabCounts;
+
+    const summary = pageTab === 'all'
+      ? { active: displayedAllTabCounts.active, total: displayedAllTabCounts.total }
+      : displayedPlatformCounts[pageTab] || { active: 0, total: 0 };
+
+    const readableBoundGroups = botFilter
+      ? allPlatformRows.reduce((sum, r) => {
+          let n = 0;
+          if (r.config.enabled === true && !r.config.routing?.agent_name && r.config.routing?.bot_handle === botFilter) {
+            n += 1;
+          }
+          if (r.platform === 'telegram') {
+            for (const tc of Object.values(threadConfigs[r.channel.id] || {})) {
+              if (tc?.enabled === true && !tc?.routing?.agent_name && tc?.routing?.bot_handle === botFilter) {
+                n += 1;
+              }
+            }
+          }
+          return sum + n;
+        }, 0)
+      : 0;
+    const countedBoundGroups = filteredBot?.rooms?.groups ?? 0;
+    const unreadableGroupsCount =
+      botFilter && allPlatformsLoaded && !isRescanLoading && countedBoundGroups > readableBoundGroups
+        ? countedBoundGroups - readableBoundGroups
+        : 0;
 
     return (
       <>
@@ -1351,6 +1535,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               <Button type="button" variant="ghost" size="xs" onClick={clearBotFilter}>
                 {t('channelList.clearBotFilter')}
               </Button>
+              {unreadableGroupsCount > 0 && (
+                <p data-bot-filter-unreadable="" className="w-full text-[11px] text-muted">
+                  {t('channelList.unreadableRooms', { count: unreadableGroupsCount })}
+                </p>
+              )}
             </div>
           )}
 
@@ -1374,11 +1563,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                   pageTab === 'all' ? 'bg-mint-soft text-mint-ink' : 'bg-foreground/[0.06] text-muted'
                 )}
               >
-                {allTabCounts.active}
+                {displayedAllTabCounts.active}
               </span>
             </button>
             {tabPlatforms.map((p) => {
-              const counts = platformChannelCounts[p] || { active: 0, total: 0 };
+              const counts = displayedPlatformCounts[p] || { active: 0, total: 0 };
               const active = pageTab === p;
               return (
                 <button
@@ -1578,9 +1767,11 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               <div className="rounded-xl border border-dashed border-border bg-surface-3/60 p-8 text-center text-muted">
                 {searchQuery
                   ? t('channelList.noChannelsForSearch')
-                  : pageTab === 'discord' && !selectedGuild
-                    ? t('channelList.discordNeedsGuild')
-                    : t('channelList.noChannelsLoaded')}
+                  : botFilter
+                    ? t('channelList.noChannelsForBot', { name: botFilterName })
+                    : pageTab === 'discord' && !selectedGuild
+                      ? t('channelList.discordNeedsGuild')
+                      : t('channelList.noChannelsLoaded')}
               </div>
             )}
             {visibleRows.map((row) => {
