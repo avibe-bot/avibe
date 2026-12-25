@@ -620,6 +620,7 @@ _UNCHANGED = {
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
     "not_yours": "{ref} is not a message of yours to the user.",
+    "room_archived": ROOM_REFUSALS["room_archived_restorable"],
     "frozen": "the user has written below it.",
     "superseded": "it is not your latest message there any more.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
@@ -701,7 +702,9 @@ def _change(args: argparse.Namespace) -> int:
     if sentence is None:
         return _error(f"{refused}: {payload.get('error') or code or 'the request failed.'}")
     anew = " Say it in a new message." if args.edit and code in _SAY_ANEW else ""
-    return _error(f"{refused}: " + sentence.format(ref=_safe(ref), count=payload.get("count"), limit=payload.get("limit")) + anew)
+    return _error(f"{refused}: " + sentence.format(
+        ref=_safe(ref), address=_safe(name), archived=archived_fact({**payload, "address": name}),
+        count=payload.get("count"), limit=payload.get("limit")) + anew)
 
 
 def add_retired_room_parser(subparsers: Any) -> None:

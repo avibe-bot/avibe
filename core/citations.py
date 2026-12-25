@@ -905,6 +905,12 @@ def has_citation_markers(text: Optional[str]) -> bool:
     return bool(text) and _START in text and bool(CITATION_MARKER_RE.search(text))
 
 
+def without_citation_markers(text: str) -> str:
+    """For words an Agent sends with a command. The sources stay with the response that searched, so a marker names
+    nothing there, and a reader would see its raw signs."""
+    return CITATION_MARKER_RE.sub("", text)
+
+
 def citation_ref_ids(text: Optional[str]) -> list[str]:
     """The refs a message asks to have attributed, in first-appearance order.
 

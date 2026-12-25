@@ -9,6 +9,7 @@ import unicodedata
 
 from core.bots import bot_handle_for_session_id
 from core.caller_context import caller_context_from_env
+from core.citations import without_citation_markers
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
 from core.send_address import AddressError, parse_address
@@ -17,6 +18,8 @@ from storage import message_deliveries, message_revisions as revisions
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
+from storage.rooms import person_of
+from storage.topic_list import put_away_for
 from storage.workbench_sessions_service import require_session_turn_authority
 from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_room_owner
 
@@ -39,7 +42,7 @@ def _replacement(text, quick_replies):
         text.encode('utf-8')
     except UnicodeEncodeError:
         return _refused('invalid_text', reason='not_utf8')
-    parsed = process_reply(text, include_quick_replies=quick_replies)
+    parsed = process_reply(without_citation_markers(text), include_quick_replies=quick_replies)
     # Removing a silent block can leave the separator at the very start,
     # where the ordinary button grammar lacks its required preceding LF.
     if quick_replies and parsed.text.startswith('---') and not parsed.buttons:
@@ -85,6 +88,9 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         sid = bot_sid if address.name == handle else address.name
         if address.name != handle and not is_partner_topic(sid):
             return _refused('not_yours', ref=ref)
+        if sid != bot_sid and person_of(conn, sid) == bot_sid and (
+                away := put_away_for(conn, default_authorization_context(), [sid])):
+            return _refused('room_archived', ref=ref, **away[0])
         mid = conn.exec_driver_sql('''SELECT room_message_id FROM agent_messages
             WHERE number=? AND receiver_session_id=? AND sender_session_id=? AND held_state='room' ''',
             (address.answers, sid, bot_sid)).scalar_one_or_none()

@@ -145,7 +145,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert f'"Two" in {name}; your words' in opened and '. Others who can read that Project can read it too. `#<' in opened
     assert await vibe('topic', 'move', speaking, '--no-project') == f'{speaking} "Voice cards" is now outside of every Project.'
 
-    await vibe('send', speaking, words='not seen')
+    last = (await vibe('send', speaking, words='not seen')).split()[2].rstrip('.')
     assert await vibe('topic', 'archive', speaking) == (
         f'Archived {speaking} "Voice cards". 1 of your messages there was not seen yet. '
         f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
@@ -164,6 +164,9 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
                             await vibe('send', speaking, words='late'))
         assert re.fullmatch(rf'Not changed: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                             await vibe('topic', 'title', speaking, 'x'))
+        for verb, begins in (('--edit', 'Not changed'), ('--withdraw', 'Not withdrawn')):
+            assert re.fullmatch(rf'{begins}: {fact}\. `vibe topic restore {speaking}` brings it back\.',
+                                await vibe('send', verb, last, words='seen'))
         said = await vibe('send', 'main', words=f'It stands in #<{speaking}>.')
         assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}\.', said)
         assert re.fullmatch(rf'Changed main/\d+\..*\n{fact}\.', await vibe(
@@ -337,6 +340,21 @@ async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, 
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'See #<{speaking}>.'))
     if why != 'no answer':
         assert await vibe('send', speaking, words='late') == f'Not sent: {speaking} is archived.'
+
+
+@pytest.mark.asyncio
+async def test_the_marks_of_a_web_search_never_reach_him(talk, vibe, speaking):  # noqa: F811
+    """GPT cites with private signs. Sent by a command they name no source any more, and he would see them raw."""
+    _, owner, _ = talk
+    mark = '\ue200cite\ue202turn531818search1\ue202turn531818search4\ue201'
+    words = lambda room: owner('GET', f'/api/sessions/{room}/messages').get_json()['messages'][-1]['text']
+    said = (await vibe('send', speaking, words=f'八大处更平缓。{mark}\n')).split()[2].rstrip('.')
+    assert words(speaking) == '八大处更平缓。'
+    assert (await vibe('send', '--edit', said, words=f'香山更高。{mark}')).startswith(f'Changed {said}.')
+    assert words(speaking) == '香山更高。'
+    topic = (await vibe('topic', 'new', '--title', '爬山', words=f'先看路线{mark}？')).split()[1]
+    assert words(topic) == '先看路线？'
+    assert await vibe('send', speaking, words=mark) == f'Not sent: {(await vibe("send", speaking, words=" ")).partition(": ")[2]}'
 
 
 @pytest.mark.asyncio
