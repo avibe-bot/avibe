@@ -277,15 +277,6 @@ to {
   background:color-mix(in srgb,var(--pet-ink) 10%,transparent);
   color:color-mix(in srgb,var(--pet-ink) 80%,transparent);
   cursor:pointer}
-.pet-mini-stop.is-confirm {
-  width:auto;
-  padding:0 12px;
-  border-radius:999px;
-  background:#f43f5e;
-  color:var(--pet-ink);
-  font-size:12px;
-  font-weight:600;
-  animation:pet-mini-stop-in 180ms var(--settle)}
 .pet-mini-stop:disabled {
   cursor:default;
   opacity:.6}
@@ -300,15 +291,6 @@ to {
   to {
   transform:rotate(360deg)}
 }
-@keyframes pet-mini-stop-in {
-  from {
-  opacity:0;
-  transform:scale(.85)}
-to {
-  opacity:1;
-  transform:scale(1)}
-}
-
 .pet-mini-detail {
   display:grid;
   grid-template-columns:minmax(0,1fr);
@@ -660,14 +642,6 @@ to {
    background: color-mix(in srgb,var(--pet-ink) 16%,transparent);
    }
 
-.pet-mini-stop.is-confirm  {
-   color: #fff;
-   }
-
-.pet-mini-stop.is-confirm:hover  {
-   background: #fb7185;
-   }
-
 .pet-mini-send  {
    color: #000;
    }
@@ -955,6 +929,18 @@ to {
   background:color-mix(in srgb,var(--pet-ink) 8%,var(--pet-card))}
 .pet-mini-history-open:hover {
   background:color-mix(in srgb,var(--pet-ink) 14%,var(--pet-card))}
+/* Stop, beside it while the partner works. */
+.pet-mini-history-stop {
+  position:absolute;
+  z-index:3;
+  top:7px;
+  right:41px;
+  width:28px;
+  height:28px;
+  margin:0;
+  background:color-mix(in srgb,var(--pet-ink) 8%,var(--pet-card))}
+.pet-mini-history-stop:not(:disabled):hover {
+  background:color-mix(in srgb,var(--pet-ink) 14%,var(--pet-card))}
 /* Pet-styled tooltip for the Open in Avibe buttons (PetOpenButton), placed in
    viewport coordinates by the component. No shadow: the transparent window
    would clip it (§3.2), so the ink border defines the edge. */
@@ -1031,7 +1017,7 @@ to {
   border-radius:0 0 21px 21px}
 .pet-mini-stage[data-edge=top] .pet-mini-bubble-history .pet-mini-detail-inner {
   padding:8px 14px 40px}
-.pet-mini-stage[data-edge=top] .pet-mini-history-open {
+.pet-mini-stage[data-edge=top] :is(.pet-mini-history-open,.pet-mini-history-stop) {
   top:auto;
   bottom:7px}
 /* The history opens below the toggle row, so the chevrons point the other way. */

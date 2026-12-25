@@ -130,7 +130,7 @@ vi.mock('../../lib/usePendingVaultRequests', () => ({
 // The session actions menu lists what the page says is writable.
 vi.mock('./useSessionActions', () => ({
   useSessionActions: ({ writable }: { writable: boolean }) => (mocks.sessionActionsWritable.push(writable), {
-    actions: writable ? [{ id: 'pin', group: 'organize', label: 'pin', onSelect: () => {} }] : [],
+    actions: writable ? [{ id: 'pin', group: 'organize', icon: () => null, label: 'pin', onSelect: () => {} }] : [],
     archiveDialog: null,
     requestArchive: () => {},
     canArchive: false,
@@ -792,6 +792,12 @@ describe('ChatPage conversation snapshot', () => {
   });
 });
 
+/** 「急停」 stands in the ⋯ beside the title. */
+const pressStop = () => {
+  fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+  fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' }));
+};
+
 describe('ChatPage working state on entry', () => {
   const running = { project_id: PROJECT, agent_status: 'running' as const };
   const idle = { project_id: PROJECT, agent_status: 'idle' as const };
@@ -899,9 +905,8 @@ describe('ChatPage working state on entry', () => {
     mount(listed('running'));
     await screen.findByText('question');
 
-    await act(async () => {
-      await mocks.composer!.onStop?.();
-    });
+    pressStop();
+    await act(async () => {});
     expect(mocks.api.cancelSession).toHaveBeenCalledWith(SESSION);
     expect(busy()).toBe('false');
   });

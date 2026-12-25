@@ -153,7 +153,7 @@ vi.mock('./Composer', () => ({
   Composer: (props: ComposerProps) => {
     mocks.composer = props;
     return (
-      <div data-testid="composer" data-has-stop={String(Boolean(props.onStop))}>
+      <div data-testid="composer">
         {props.actions}
       </div>
     );
@@ -448,16 +448,16 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
     await screen.findByText('依赖审计已完成，无高危项。');
     const composer = screen.getByTestId('composer');
     expect(composer).toBeTruthy();
-    // Stop/cancel and PATCH route are owner-only for Bot sessions.
-    expect(composer.getAttribute('data-has-stop')).toBe('false');
+    // PATCH route is owner-only for Bot sessions.
     expect(screen.queryByTestId('route-picker')).toBeNull();
 
-    // Header keeps Find only — no Edit profile, Hide details, or Reset.
+    // Header keeps Find only — no Edit profile, Hide details, Reset, or Stop.
     fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
     expect(await screen.findByText('chat.find.menuAction')).toBeTruthy();
     expect(screen.queryByText('bots.conversation.editProfile')).toBeNull();
     expect(screen.queryByText('bots.conversation.hideDetails')).toBeNull();
     expect(screen.queryByText('bots.conversation.reset')).toBeNull();
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
 
     // @ candidates include visible Bots from the readable roster.
     const candidates = await mocks.composer!.onSearchAgents!('');
@@ -469,8 +469,6 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
     renderBotChat();
 
     await screen.findByText('依赖审计已完成，无高危项。');
-    const composer = screen.getByTestId('composer');
-    expect(composer.getAttribute('data-has-stop')).toBe('true');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
 
     fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
@@ -478,5 +476,8 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
     expect(screen.getByText('bots.conversation.editProfile')).toBeTruthy();
     expect(screen.getByText('bots.conversation.hideDetails')).toBeTruthy();
     expect(screen.getByText('bots.conversation.reset')).toBeTruthy();
+    // Last of all, below its own line.
+    const entries = screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button');
+    expect(entries[entries.length - 1].textContent).toBe('chat.stopNow');
   });
 });

@@ -479,7 +479,7 @@ for (const theme of ['light'] as const) {
 
     await composer.click();
     await page.keyboard.type('先看 avault-core，别的放一放。');
-    // With a draft, the send button beside Stop sends it into the Turn: it says Send.
+    // With a draft, the send button sends it into the Turn: it says Send.
     const send = main.getByRole('button', { name: '发送', exact: true });
     await expect(send).toHaveAttribute('title', '发送');
     expect(await queueWords(page)).toEqual([]);

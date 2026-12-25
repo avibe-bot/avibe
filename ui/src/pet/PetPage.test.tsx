@@ -1455,7 +1455,7 @@ describe('desktop mini v2 interaction contract', () => {
     mainSession('S'); render(<PetPage />); await showCards();
     const stop = await screen.findByLabelText('pet.stop.stop');
     vi.useFakeTimers();
-    fireEvent.click(stop); fireEvent.click(stop);
+    fireEvent.click(stop);
     expect(screen.getByText('pet.stop.stopping')).toBeTruthy();
     turn([]);
     await emit((h) => h.onAuthorizationChanged?.({}));
@@ -1467,13 +1467,11 @@ describe('desktop mini v2 interaction contract', () => {
     expect(screen.getByText('Allowed replacement')).toBeTruthy();
     const freshStop = screen.getByLabelText('pet.stop.stop');
     expect(freshStop.hasAttribute('disabled')).toBe(false);
-    fireEvent.click(freshStop);
-    expect(freshStop.classList.contains('is-confirm')).toBe(true);
     await act(async () => {
       if (outcome === 'success') pending.resolve({ ok: true });
       else pending.reject(new Error('old pause failed'));
     });
-    expect(freshStop.classList.contains('is-confirm')).toBe(true);
+    expect(freshStop.hasAttribute('disabled')).toBe(false);
     expect(screen.queryByText('pet.stop.stopped')).toBeNull();
     expect(screen.queryByText('pet.stop.failed')).toBeNull();
     await act(async () => vi.advanceTimersByTime(4000));
@@ -1513,7 +1511,7 @@ describe('desktop mini v2 interaction contract', () => {
     api.cancelSession.mockImplementationOnce(() => pending.promise);
     mainSession('S'); render(<PetPage />); await showCards();
     const stop = await screen.findByLabelText('pet.stop.stop');
-    fireEvent.click(stop); fireEvent.click(stop);
+    fireEvent.click(stop);
     turn([]);
     await resolveMainAs('B');
     await emit((h) => h.onRunsUpdated?.({}));
@@ -2438,6 +2436,33 @@ describe('desktop mini v2 interaction contract', () => {
     v3.unmount();
   });
 
+  it('stops the main partner from its opened history, only while it works, and says when that fails', async () => {
+    canUseAgents = true;
+    let running = true;
+    api.getTurnState.mockImplementation(async () =>
+      running ? { ...idleTurn, in_flight: true, foreground: 'running' as const } : idleTurn,
+    );
+    api.cancelSession.mockReset().mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ ok: true });
+    tails.S = [message('r0', 'S', { text: 'Earlier reply' })];
+    mainSession('S');
+    render(<PetPage />);
+    const summary = () => document.querySelector('.pet-mini-reply-summary')?.textContent;
+    await waitFor(() => expect(summary()).toBe('pet.thinking'));
+    expect(screen.queryByLabelText('pet.stop.stop')).toBeNull();
+    fireEvent.click(document.querySelector('.pet-mini-reply-toggle')!);
+    const stop = await screen.findByLabelText('pet.stop.stop');
+    await act(async () => { fireEvent.click(stop); });
+    expect(summary()).toBe('pet.stop.failed');
+    // What waited behind it may run at once: the button is ready for that too.
+    await act(async () => { fireEvent.click(stop); });
+    expect(api.cancelSession.mock.calls).toEqual([['S'], ['S']]);
+    expect(summary()).toBe('pet.thinking');
+    expect(stop.hasAttribute('disabled')).toBe(false);
+    running = false;
+    await emit((h) => { h.onTurnEnd?.({ session_id: 'S' }); });
+    await waitFor(() => expect(screen.queryByLabelText('pet.stop.stop')).toBeNull());
+  });
+
   it('does not linger on a revision_successor when a turn ends without its own result', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
     reviseLatest = true;
@@ -2836,7 +2861,7 @@ describe('desktop mini v2 interaction contract', () => {
     }
   });
 
-  it('requires a second press, uses the native watch id, and retains the stopped row through linger and both exit beats', async () => {
+  it('stops at one press, uses the native watch id, and retains the stopped row through linger and both exit beats', async () => {
     turn([activity('watch:w1', 'watch'), activity('run:r1', 'agent_run')]);
     mainSession('S'); render(<PetPage />); await showCards();
     const stop = await screen.findByLabelText('pet.stop.stop');
@@ -2845,7 +2870,6 @@ describe('desktop mini v2 interaction contract', () => {
     api.cancelSession.mockImplementationOnce(() => pending.promise);
     vi.useFakeTimers();
     fireEvent.click(stop);
-    expect(api.cancelSession).not.toHaveBeenCalled();
     fireEvent.click(stop);
     expect(api.cancelSession).toHaveBeenCalledExactlyOnceWith('watch:w1');
     expect(stop.hasAttribute('disabled')).toBe(true);
@@ -2865,17 +2889,14 @@ describe('desktop mini v2 interaction contract', () => {
     expect(screen.queryByText('watch:w1')).toBeNull();
   });
 
-  it('expires confirmation at 3s and lets a failed pause be retried', async () => {
+  it('lets a failed pause be retried', async () => {
     turn([activity('task:t1', 'task')]); mainSession('S'); render(<PetPage />); await showCards();
     const stop = await screen.findByLabelText('pet.stop.stop');
-    vi.useFakeTimers(); fireEvent.click(stop);
-    await act(async () => vi.advanceTimersByTime(3000));
-    expect(stop.classList.contains('is-confirm')).toBe(false);
     api.cancelSession.mockRejectedValueOnce(new Error('offline'));
-    fireEvent.click(stop); fireEvent.click(stop);
+    fireEvent.click(stop);
     await act(async () => {});
     expect(screen.getByText('pet.stop.failed')).toBeTruthy();
-    fireEvent.click(stop); fireEvent.click(stop);
+    fireEvent.click(stop);
     await act(async () => {});
     expect(api.cancelSession).toHaveBeenNthCalledWith(2, 'task:t1');
     expect(screen.getByText('pet.stop.stopped')).toBeTruthy();
@@ -3379,7 +3400,7 @@ describe('Personal Agent review: history and lifecycle', () => {
     const stop = await screen.findByLabelText('pet.stop.stop');
     vi.useFakeTimers();
     try {
-      fireEvent.click(stop); fireEvent.click(stop);
+      fireEvent.click(stop);
       await act(async () => {});
       await act(async () => vi.advanceTimersByTime(2500));
       await act(async () => vi.advanceTimersByTime(500));
@@ -3510,32 +3531,6 @@ describe('Personal Agent breaker: readiness and turn generations', () => {
     expect(document.querySelector('[data-session-id="T"]')).toBeNull();
   });
 
-  it('requires two fresh stop presses after confirmation, manual exit and a new turn', async () => {
-    canUseAgents = true; runningAgents = workingIn('T');
-    api.getTurnState.mockImplementation(async (id) => ({ ...idleTurn, in_flight: id === 'T' }));
-    api.cancelSession.mockReset().mockResolvedValue({ ok: true });
-    render(<PetPage />); await showCards();
-    const stop = await screen.findByLabelText('pet.stop.stop');
-    vi.useFakeTimers();
-    try {
-      fireEvent.click(stop);
-      fireEvent.click(screen.getByLabelText('pet.dismiss'));
-      await act(async () => vi.advanceTimersByTime(500));
-      expect(document.querySelector('[data-session-id="T"]')).toBeNull();
-      await emit((h) => h.onTurnStart?.({ session_id: 'T' }));
-      const nextStop = screen.getByLabelText('pet.stop.stop');
-      fireEvent.click(nextStop);
-      expect(nextStop.getAttribute('aria-label')).toBe('pet.stop.confirmStop');
-      expect(api.cancelSession).not.toHaveBeenCalled();
-      // The old confirmation timer must not clear the new turn's confirmation.
-      await act(async () => vi.advanceTimersByTime(2500));
-      expect(nextStop.getAttribute('aria-label')).toBe('pet.stop.confirmStop');
-      fireEvent.click(nextStop);
-      expect(api.cancelSession).toHaveBeenCalledExactlyOnceWith('T');
-      await act(async () => {});
-    } finally { vi.useRealTimers(); }
-  });
-
   it.each([
     ['event', 'success'], ['event', 'failure'], ['reappearance', 'success'], ['reappearance', 'failure'],
   ] as const)('fences a pending cancel across %s before late %s', async (boundary, outcome) => {
@@ -3545,7 +3540,7 @@ describe('Personal Agent breaker: readiness and turn generations', () => {
     api.cancelSession.mockReset().mockImplementationOnce(() => pending.promise);
     render(<PetPage />); await showCards();
     const stop = await screen.findByLabelText('pet.stop.stop');
-    fireEvent.click(stop); fireEvent.click(stop);
+    fireEvent.click(stop);
     expect(screen.getByText('pet.stop.stopping')).toBeTruthy();
     if (boundary === 'event') await emit((h) => h.onTurnStart?.({ session_id: 'T' }));
     else {
@@ -3556,12 +3551,11 @@ describe('Personal Agent breaker: readiness and turn generations', () => {
     }
     const nextStop = await screen.findByLabelText('pet.stop.stop');
     expect(nextStop.hasAttribute('disabled')).toBe(false);
-    fireEvent.click(nextStop);
     await act(async () => {
       if (outcome === 'success') pending.resolve({ ok: true });
       else pending.reject(new Error('old cancellation failed'));
     });
-    expect(nextStop.getAttribute('aria-label')).toBe('pet.stop.confirmStop');
+    expect(nextStop.hasAttribute('disabled')).toBe(false);
     expect(screen.queryByText('pet.stop.stopped')).toBeNull();
     expect(screen.queryByText('pet.stop.failed')).toBeNull();
     expect(document.querySelector('.is-leaving')).toBeNull();

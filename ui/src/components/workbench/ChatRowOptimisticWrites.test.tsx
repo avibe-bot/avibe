@@ -47,7 +47,6 @@ const mocks = vi.hoisted(() => ({
   // both props ChatPage hands down, so driving them needs no DOM choreography.
   onPatch: null as null | ((patch: AgentRoutePatch) => void),
   onSend: null as null | ((text: string, attachments?: unknown[], references?: unknown[], metadata?: Record<string, unknown>) => void | Promise<unknown>),
-  onStop: null as null | (() => void | Promise<unknown>),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -131,15 +130,12 @@ vi.mock('./useShowPageAnnotation', () => ({
 vi.mock('./Composer', () => ({
   Composer: ({
     onSend,
-    onStop,
     actions,
   }: {
     onSend: (text: string, attachments?: unknown[], references?: unknown[], metadata?: Record<string, unknown>) => void | Promise<unknown>;
-    onStop: () => void | Promise<unknown>;
     actions?: React.ReactNode;
   }) => {
     mocks.onSend = onSend;
-    mocks.onStop = onStop;
     // The route picker lives in the composer's action row.
     return <>{actions}</>;
   },
@@ -275,7 +271,7 @@ async function mountChat() {
   await settle();
   // The live header and composer only render once the row is loaded, and the
   // composer's picker is where a route pick comes from.
-  if (!mocks.onPatch || !mocks.onSend || !mocks.onStop) {
+  if (!mocks.onPatch || !mocks.onSend) {
     throw new Error('ChatPage did not mount its header/composer');
   }
 }
@@ -294,7 +290,6 @@ describe('the chat row under an optimistic write', () => {
     }
     mocks.onPatch = null;
     mocks.onSend = null;
-    mocks.onStop = null;
     mocks.events = null;
     navigate = null;
     vi.clearAllMocks();

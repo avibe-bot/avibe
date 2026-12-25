@@ -53,7 +53,6 @@ const HOLD_MS = 320;
 const DRAG_SLOP = 4;
 const DOUBLE_CLICK_DETECTION_MS = 450;
 const DISMISS_EXIT_MS = 500;
-const STOP_CONFIRM_MS = 3000;
 const STOP_LINGER_MS = 2500;
 const STACK_HEIGHT = 304; // 292px scroll box + 6px panel padding on each side.
 /**
@@ -74,7 +73,7 @@ const EMPTY_INBOX: InboxSession[] = [];
 const REFUSED_SEND_STATUSES = new Set([400, 403, 404, 409, 422]);
 const sendRefused = (error: unknown) => error instanceof ApiError && REFUSED_SEND_STATUSES.has(error.status);
 
-type StopPhase = 'confirm' | 'stopping' | 'stopped' | 'exited' | 'failed';
+type StopPhase = 'stopping' | 'stopped' | 'exited' | 'failed';
 type PetCard = {
   id: string;
   sessionId: string;
@@ -687,13 +686,7 @@ const PetSurface: React.FC = () => {
       if (isCurrentCard(card)) updatePresentation(card.id, { phase });
     };
     const phase = presentationNow.current[card.id]?.phase;
-    if (!phase || phase === 'failed') {
-      updatePhase('confirm');
-      window.clearTimeout(stopTimers.current[card.id]);
-      stopTimers.current[card.id] = window.setTimeout(() => updatePhase(), STOP_CONFIRM_MS);
-      return;
-    }
-    if (phase !== 'confirm') return;
+    if (phase && phase !== 'failed') return;
     window.clearTimeout(stopTimers.current[card.id]);
     updatePresentation(card.id, { phase: 'stopping', retained: card });
     void api.cancelSession(card.sessionId).then((result) => {
@@ -706,6 +699,12 @@ const PetSurface: React.FC = () => {
       updatePresentation(card.id, { phase: 'failed', retained: undefined });
     });
   }, [api, dismiss, isCurrentCard, updatePresentation]);
+
+  const stopMain = useCallback(async () => {
+    if (!binding) return false;
+    const result = await api.cancelSession(binding);
+    return result.ok || result.code === 'not_in_flight' || result.code === 'successor_running';
+  }, [api, binding]);
 
   const clearVoiceError = voice.clearError;
   useEffect(() => { if (!composing) clearVoiceError(); }, [composing, clearVoiceError]);
@@ -1293,6 +1292,7 @@ const PetSurface: React.FC = () => {
               onChoose={choose}
               uncertain={uncertain}
               reducedMotion={reducedMotion}
+              onStop={capabilities.can_use_agents === true ? stopMain : undefined}
               onInspect={() => { void petBridge.open(sessionLink(binding)).then(() => { if (epoch.isCurrent()) setUncertain(binding, false); }).catch(() => undefined); }}
             />
             </div>
@@ -1763,7 +1763,7 @@ export const ExpandedCards: React.FC<{ natural?: boolean; cards: PetCard[]; leav
 const CardBody: React.FC<{ card: PetCard; expanded: boolean; t: (key: string, options?: Record<string, unknown>) => string; stackCount?: string; phase?: StopPhase; onDismiss?: () => void; onStop?: () => void; onClick?: () => void }> = ({ card, expanded, t, stackCount, phase, onDismiss, onStop, onClick }) => {
   const running = card.running && phase !== 'stopped' && phase !== 'stopping';
   const subtitle = phase === 'stopping' ? t('pet.stop.stopping') : phase === 'stopped' ? t('pet.stop.stopped') : phase === 'failed' ? t('pet.stop.failed') : card.status;
-  const stopText = phase === 'confirm' ? t('pet.stop.confirmStop') : t('pet.stop.stop', { title: card.title });
+  const stopText = t('pet.stop.stop', { title: card.title });
   const Reference = expanded ? 'button' : 'span';
   const unread = card.hasUnread && !card.running && !card.needsInput;
   return (
@@ -1787,8 +1787,8 @@ const CardBody: React.FC<{ card: PetCard; expanded: boolean; t: (key: string, op
           {card.needsInput && card.vaultRequestIds[0] ? (
             <button type="button" className="pet-mini-authorize" onClick={() => void petBridge.open(vaultRequestLink(card.vaultRequestIds[0]))}><KeyRound className="size-3.5" />{t('pet.authorize')}</button>
           ) : card.canStop && phase !== 'stopped' ? (
-            <button type="button" className={clsx('pet-mini-stop', phase === 'confirm' && 'is-confirm')} onClick={onStop} disabled={phase === 'stopping'} aria-label={stopText}>
-              {phase === 'confirm' ? stopText : phase === 'stopping' ? <span className="pet-mini-spinner" aria-hidden /> : <StopIcon />}
+            <button type="button" className="pet-mini-stop" onClick={onStop} disabled={phase === 'stopping'} aria-label={stopText}>
+              {phase === 'stopping' ? <span className="pet-mini-spinner" aria-hidden /> : <StopIcon />}
             </button>
           ) : null}
           {card.canOpen && <PetOpenButton link={sessionLink(card.sessionId)} placement="start" />}
@@ -1888,7 +1888,7 @@ function useWidthMorph(key: unknown, reducedMotion: boolean) {
   return ref;
 }
 
-export const MainReplyBubble: React.FC<Omit<MainDetailProps, 'visible'> & { open: boolean; onToggle: () => void; pinnedReply?: WorkbenchMessage | null; reducedMotion: boolean }> = ({ open, onToggle, pinnedReply, reducedMotion, ...props }) => {
+export const MainReplyBubble: React.FC<Omit<MainDetailProps, 'visible'> & { open: boolean; onToggle: () => void; pinnedReply?: WorkbenchMessage | null; reducedMotion: boolean; onStop?: () => Promise<boolean> }> = ({ open, onToggle, pinnedReply, reducedMotion, onStop, ...props }) => {
   const { t } = useTranslation();
   // The bubble speaks as the main Bot, by the name the user gave it (docs/plans/
   // bots.md D5); the mascot art stays Vibey's. Until the Bot list answers, and
@@ -1899,7 +1899,17 @@ export const MainReplyBubble: React.FC<Omit<MainDetailProps, 'visible'> & { open
   // completion) arrives while it lingers.
   const last = pinnedReply ?? props.exchange.results.at(-1);
   const reply = last?.text?.trim() ?? '';
-  const summary = props.running ? t('pet.thinking')
+  // Of the work running now: with the next one the button starts afresh.
+  const [stopPhase, setStopPhase] = useState<'stopping' | 'failed' | null>(null);
+  if (stopPhase && !props.running) setStopPhase(null);
+  const stop = async () => {
+    if (!onStop || stopPhase === 'stopping') return;
+    setStopPhase('stopping');
+    const stopped = await onStop().catch(() => false);
+    // What waited behind the stopped work may run at once: the button is ready again.
+    if (props.epoch.isCurrent()) setStopPhase(stopped ? null : 'failed');
+  };
+  const summary = props.running ? t(stopPhase ? `pet.stop.${stopPhase}` : 'pet.thinking')
     : props.failure ? `${t('pet.failedPrefix')} ${props.failure.text.trim()}`
         : reply ? markdownToPlainText(reply)
           : t('pet.waiting');
@@ -1923,6 +1933,11 @@ export const MainReplyBubble: React.FC<Omit<MainDetailProps, 'visible'> & { open
           {/* Pinned outside the scroll box, so it stays put while the history
               scrolls and is not faded by its edge mask. */}
           {open && <PetOpenButton link={sessionLink(props.binding)} placement="below-end" className="pet-mini-history-open" />}
+          {open && props.running && onStop && (
+            <button type="button" className="pet-mini-stop pet-mini-history-stop" onClick={() => void stop()} disabled={stopPhase === 'stopping'} aria-label={t('pet.stop.stop', { title: speaker })}>
+              {stopPhase === 'stopping' ? <span className="pet-mini-spinner" aria-hidden /> : <StopIcon />}
+            </button>
+          )}
           <div ref={fadeRef} onScroll={measureFade} className="pet-mini-bubble-history" style={fadeStyle}><MainDetail {...props} visible={open} /></div>
         </div>
       </div>

@@ -27,10 +27,9 @@ for (const theme of ['light', 'dark']) {
       await expect(page.locator('.pet-mini-reply-toggle')).toContainText('我会帮你');
       await page.locator('.pet-mini-collapsed').click();
       const stop = page.locator('.pet-mini-stop').first();
-      await expect(stop).toHaveAttribute('aria-label', lang === 'zh' ? /^停止：.+/ : /^Stop: .+/);
+      await expect(stop).toHaveAttribute('aria-label', lang === 'zh' ? /^急停：.+/ : /^Stop now: .+/);
       await stop.click();
-      await expect(stop).toHaveAttribute('aria-label', lang === 'zh' ? '停止？' : 'Stop?');
-      expect(await page.evaluate(() => window.petFixtureStops)).toEqual([]);
+      await expect.poll(() => page.evaluate(() => window.petFixtureStops.length)).toBe(1);
     });
   }
 }
@@ -863,8 +862,7 @@ for (const theme of ['light', 'dark']) {
     await open.click();
     await expect.poll(() => page.evaluate(() => window.petFixtureOpens)).toEqual(['avibe://session/ses_fixture_0']);
     await stop.click();
-    await expect(stop).toHaveAttribute('aria-label', 'Stop?');
-    await dismiss.click();
+    await expect.poll(() => page.evaluate(() => window.petFixtureStops)).toEqual(['ses_fixture_0']);
     await expect(card).toHaveCount(0);
   });
 
