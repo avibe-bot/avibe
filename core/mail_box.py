@@ -299,7 +299,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     selected = {}
     if len(items) < 100 and budget > 0:
         page = query.add_columns(c.size_bytes).order_by(c.date, numbers.c.number).limit(100 - len(items))
-        for row in conn.execute(page):
+        for row in conn.execute(page).all():
             if (items or selected) and row.size_bytes > budget:
                 break
             selected[row.id] = _item(row, "read")
