@@ -878,9 +878,13 @@ describe('SourceDetailPanel', () => {
     },
   );
 
-  it('omits native refetch because that channel has no stored discovery credential', () => {
+  it('offers refetch for a native source, whose own CLI answers it', async () => {
+    const refresh = vi.spyOn(modelsApi, 'refreshSource').mockReturnValue(new Promise(() => {}));
     render(<I18nextProvider i18n={i18n}><CommittedPanel source={{ ...source, kind: 'subscription', supply_channel: 'native_cli' }} trackMutation={immediateTrack} onReauth={noReauth} /></I18nextProvider>);
-    expect(screen.queryByRole('button', { name: /^Refetch$|^重新拉取$/i })).toBeNull();
+    const refetch = screen.getByRole('button', { name: /^Refetch$|^重新拉取$/i });
+    await userEvent.click(refetch);
+    expect(refetch.getAttribute('aria-busy')).toBe('true');
+    expect(refresh.mock.calls[0][0]).toBe(source.id);
   });
 
   it('opens the manual model draft in the table and keeps Add disabled while blank', async () => {

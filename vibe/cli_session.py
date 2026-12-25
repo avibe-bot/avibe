@@ -489,7 +489,7 @@ def _session_queue_remove(args, invocation: _ServiceInvocation):
     return notify_live_ui
 
 
-#: The one model family each single-vendor native CLI runs; Vibey and OpenCode run every family on their menus.
+#: The one model family a Direct Claude Code or Codex Session runs. A Hub menu may offer it others.
 _NATIVE_BACKEND_VENDORS = {"claude": "anthropic", "codex": "openai"}
 _VENDOR_FAMILY_LABELS = {"anthropic": "Claude", "openai": "GPT"}
 
@@ -649,34 +649,18 @@ def _check_session_route(
 
     Mirrors the Web route picker: a model whose efforts no longer include the current one clears the effort
     (the Session then uses its Agent's default), and fast stays on across a model without a fast tier, which
-    then runs at the standard tier. A Hub menu and Vibey's are authoritative; a Direct Claude Code or Codex
-    catalog may lag a release, so a same-family value it does not list is a warning.
+    then runs at the standard tier. The menu decides what the Session can run. A Hub menu and Vibey's are
+    authoritative; a Direct Claude Code or Codex catalog may lag a release, so a value it does not list is a
+    warning, unless it is known to be another vendor's family.
     """
     from vibe import cli
+    from vibe.models_dev_catalog import model_vendor
 
     authoritative = bool(menu.get("authoritative"))
     notes: list[str] = []
     writes: dict = {}
     target_model = current.get("model")
     if model:
-        expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
-        if expected_vendor:
-            from vibe.models_dev_catalog import model_vendor
-
-            vendor = model_vendor(model)
-            if vendor and vendor != expected_vendor:
-                backend_label = cli.display_name_for_backend(backend)
-                family = _VENDOR_FAMILY_LABELS[expected_vendor]
-                raise cli.TaskCliError(
-                    f"a {backend_label} Session runs only {family} models, not '{model}'",
-                    code="model_family_unsupported",
-                    hint=(
-                        f"To use '{model}', start a new Session on an Agent that runs it (a Vibey Agent runs every "
-                        "family) with a brief of the work so far, or switch this Session's Agent in the Web UI."
-                    ),
-                    details={"backend": backend, "model": model},
-                    help_command=help_command,
-                )
         if cli._menu_entry(menu, model) is None:
             message = f"model '{model}' is not on this Session's {backend} menu"
             if authoritative:
@@ -684,6 +668,19 @@ def _check_session_route(
                     message,
                     code="session_model_unavailable",
                     hint=f"Run `{menu_command}` to list the models it can switch to.",
+                    details={"backend": backend, "model": model},
+                    help_command=help_command,
+                )
+            expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
+            if expected_vendor and model_vendor(model) not in (None, expected_vendor):
+                raise cli.TaskCliError(
+                    f"a {cli.display_name_for_backend(backend)} Session runs only "
+                    f"{_VENDOR_FAMILY_LABELS[expected_vendor]} models, not '{model}'",
+                    code="model_family_unsupported",
+                    hint=(
+                        f"To use '{model}', start a new Session on an Agent that runs it (a Vibey Agent runs every "
+                        "family) with a brief of the work so far, or switch this Session's Agent in the Web UI."
+                    ),
                     details={"backend": backend, "model": model},
                     help_command=help_command,
                 )
@@ -762,14 +759,13 @@ def cmd_session_models(args):
             if _route_applies_from(backend) == "next_request"
             else "Changes apply from the next Turn; a running Turn keeps its model, effort, and speed."
         ]
-        expected_vendor = _NATIVE_BACKEND_VENDORS.get(backend)
-        if expected_vendor:
-            notes.append(
-                f"A {cli.display_name_for_backend(backend)} Session runs only {_VENDOR_FAMILY_LABELS[expected_vendor]} "
-                "models; another family needs a new Session."
-            )
         if not menu.get("authoritative"):
             notes.append("This catalog may lag a release; a same-family model it does not list is accepted with a warning.")
+            if expected_vendor := _NATIVE_BACKEND_VENDORS.get(backend):
+                notes.append(
+                    f"A {cli.display_name_for_backend(backend)} Session runs only "
+                    f"{_VENDOR_FAMILY_LABELS[expected_vendor]} models; another family needs a new Session."
+                )
         result = cli.page_sequence(menu.get("models") or [], cli._page_request_from_args(args, help_command=help_command))
         command = ["vibe", "session", "models"]
         cli._add_optional_arg(command, "--session-id", getattr(args, "session_id", None))

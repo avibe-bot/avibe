@@ -15,6 +15,11 @@ def _key(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+# The scope of a Hub ``native_cli`` Source. It names the Source, not an account: the Source holds no credential and
+# its turns run on whatever sign-in its CLI has, so the same CLI's answer is that account's.
+SOURCE_SIGN_IN = "source-sign-in"
+
+
 @dataclass(frozen=True)
 class NativeScope:
     identity: str  # Stable across a token refresh of a named account.
@@ -115,7 +120,12 @@ def _claude_scope(settings):
 
 def claude_account_matches(scope: NativeScope, info: dict) -> bool:
     account = info.get("account") or {}
-    if account.get("apiProvider") != "firstParty" or scope.mode != "api":
+    if account.get("apiProvider") != "firstParty":
+        return False
+    if scope.mode == SOURCE_SIGN_IN:
+        # Not a key's or an injected token's answer: the CLI reports either beside or instead of its sign-in.
+        return bool(account.get("subscriptionType")) and not (account.get("tokenSource") or account.get("apiKeySource"))
+    if scope.mode != "api":
         # The SDK does not attest an OAuth organization's stable identity.
         return False
     return (

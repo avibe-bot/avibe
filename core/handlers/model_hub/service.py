@@ -744,11 +744,11 @@ def _validated_source_name(value: object) -> str:
 
 
 def _builtin_model_ids(backend: str) -> tuple[str, ...]:
-    """Real built-in model ids for a fixed-menu backend, from the bundled catalog.
+    """Built-in model ids for a fixed-menu backend, from the bundled catalog.
 
-    Single source of truth for both the native-subscription supply list
-    (_native_model_ids) and the agents endpoint's read-only builtin_models
-    projection (agent-supply.schema.json v1.2), so the two never diverge.
+    What this release knew, for the agents endpoint's read-only builtin_models
+    projection (agent-supply.schema.json v1.2) and as the undated guess a
+    native Source starts from. Never evidence that a model does not exist.
     """
     return model_hub_fixed_menu_ids(backend)
 
@@ -1082,6 +1082,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.native_source_ready: Callable[[BackendName, ModelHubSourceConfig], bool] = (
             lambda _backend, _source: True
         )
+        # Asks the CLI behind a native Source for its models; the controller, which may start that CLI, installs it.
+        self.ask_source_cli: Callable[[BackendName, str], Awaitable[list[str]]] | None = None
         self._mutation_lock = asyncio.Lock()
         # Which (Source, model) attempts offer a vendor's fast tier; read off the
         # loop when a fast request arrives, rebuilt only when models.dev changes.
@@ -2083,6 +2085,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     ) -> Collection[DiscoveredModel]:
         if source.protocol == "search":
             return []
+        if source.supply_channel == "native_cli":
+            return await self._discover_native(source)
         if not source.credential_ref:
             return [
                 DiscoveredModel(id=model.id)
@@ -2092,6 +2096,44 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         return await self._engine_call(self.adapter.discover_models(
             source.vendor, source.protocol, source.base_url, source.credential_ref, start_engine=start_engine,
         ))
+
+    async def _discover_native(self, source: ModelHubSourceConfig) -> list[DiscoveredModel]:
+        """Ask the CLI that runs this Source's turns, under the gate that admits those turns."""
+
+        backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS.get(source.vendor))
+        model_ids: list[str] = []
+        try:
+            if self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source):
+                model_ids = await self.ask_source_cli(backend, source.id)
+        except Exception as exc:
+            # A CLI error may carry account context.
+            logger.info("Native Source %s did not list its models (%s)", source.id, type(exc).__name__)
+        if not model_ids:
+            raise ModelHubError("discovery_failed", status=502)
+        return [DiscoveredModel(id=model_id) for model_id in model_ids]
+
+    async def _list_signed_in_native(
+        self, source: ModelHubSourceConfig,
+    ) -> list[tuple[str, Literal["upstream", "catalog"]]]:
+        """The inventory of a native Source that has just signed in.
+
+        Every row it had stays, and this release's own list joins them, all undated: until the CLI answers for this
+        sign-in they are guesses. A model the CLI leaves out is not refused; its list is what it recommends.
+        """
+
+        overrides = self._merge_discovered_models(
+            source, [DiscoveredModel(id=model_id) for model_id in _native_model_ids(source.vendor)],
+        )
+        source.last_discovered_at = None
+        self._background_discovery_checked.pop(source.id, None)
+        for model in source.models:
+            model.discovered_at = None
+        if source.state.status == "standby":
+            try:
+                overrides += self._merge_discovered_models(source, await self._discover(source))
+            except ModelHubError:
+                pass  # Never listed, so the background schedule asks again.
+        return overrides
 
     async def _check_api_key_models(
         self, source: ModelHubSourceConfig, *, secret: str | None = None,
@@ -3016,12 +3058,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                             detail_key="models.source.needs_action.oauth_expired",
                         )
                     )
-                    discovered = [
-                        DiscoveredModel(id=model_id)
-                        for model_id in _native_model_ids(vendor)
-                    ]
-                if channel == "native_cli" and not discovered:
-                    raise ModelHubError("discovery_failed")
+                    discovered = None
                 source_payload: dict[str, Any] = {
                     "id": source_id,
                     "created_at": created_at,
@@ -3058,12 +3095,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                             raise
                         # Inventory is optional and never verifies the login.
                         discovered = None
-                if discovered is not None:
+                if channel == "native_cli":
+                    await self._list_signed_in_native(source)
+                elif discovered is not None:
                     self._apply_discovered_models(
                         source,
                         manual_models,
                         discovered,
-                        allow_empty=channel == "hub",
+                        allow_empty=True,
                     )
                 else:
                     catalog_efforts_by_model = (
@@ -3310,31 +3349,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         detail_key="models.source.needs_action.oauth_expired",
                     )
                 )
-                manual = [
-                    model for model in source.models if model.provenance == "manual"
-                ]
-                discovered = [
-                    DiscoveredModel(id=model_id)
-                    for model_id in _native_model_ids(binding.vendor)
-                ]
-                if not discovered:
-                    source.models = [
-                        model
-                        for model in source.models
-                        if model.provenance == "manual" or model.retired
-                    ]
-                    source.state = ModelHubSourceStateConfig(
-                        status="error",
-                        detail_key="models.source.error.unclassified",
-                    )
-                    await self._commit_synced(previous, config)
-                    interrupted_pairs = self._would_interrupt(config)
-                    raise ModelHubError(
-                        "discovery_failed",
-                        status=502,
-                        data={"interrupted_pairs": interrupted_pairs},
-                    )
-                overrides = self._apply_discovered_models(source, manual, discovered)
+                overrides = await self._list_signed_in_native(source)
                 await self._commit_synced(previous, config)
                 self._record_reasoning_tier_overrides(source, overrides)
                 interrupted_pairs = self._would_interrupt(config)
@@ -5134,11 +5149,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         confirmed_remove_hops: object = None,
         confirmed_interruptions: object = None,
     ) -> dict:
+        if (asked := self._source(self.store.load(), source_id)).supply_channel == "native_cli":
+            return await self._refresh_native_source(asked)
         async with self._mutation_lock:
             previous = self.store.load()
             config = self._clone_config(previous)
             source = self._source(config, source_id)
-            if source.supply_channel == "native_cli" or source.protocol == "search":
+            if source.protocol == "search":
                 raise ModelHubError("discovery_failed")
             try:
                 model_ids = await self._discover(source)
@@ -5176,6 +5193,21 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 "interrupted": would_interrupt,
             }
 
+    async def _refresh_native_source(self, asked: ModelHubSourceConfig) -> dict:
+        """Add what its CLI lists. An answer says nothing about the sign-in's health, so the Source's state stays."""
+
+        discovered = await self._discover(asked)  # Starting a CLI takes seconds, so not under the lock.
+        async with self._mutation_lock:
+            previous = self.store.load()
+            config = self._clone_config(previous)
+            source = self._source(config, asked.id)
+            if source_identity(source) != source_identity(asked):
+                raise ModelHubError("discovery_failed", status=502)  # Signed in again since: another account's answer.
+            overrides = self._merge_discovered_models(source, discovered)
+            await self._commit_synced(previous, config)
+            self._record_reasoning_tier_overrides(source, overrides)
+            return {"source": self._source_payload(source), "removed_hops": [], "interrupted": []}
+
     def _merge_discovered_models(
         self,
         source: ModelHubSourceConfig,
@@ -5202,9 +5234,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     @staticmethod
     def _inventory_fingerprint(source: ModelHubSourceConfig) -> list[dict]:
-        # When a model was last listed is not inventory.
+        # When a model was last listed is not inventory; that it was listed at all is.
         return [
-            {key: value for key, value in model.to_payload().items() if key != "discovered_at"}
+            {**model.to_payload(), "discovered_at": model.discovered_at is not None}
             for model in source.models
         ]
 
@@ -6447,7 +6479,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 await self._refresh_backend_catalog(backend)
             return changed
 
-    def _unadded_subscription_models(self, config: ModelHubConfig) -> Iterable[tuple[BackendName, str]]:
+    def _unadded_subscription_models(self, config: ModelHubConfig) -> Iterable[tuple[BackendName, str, bool]]:
+        """Each listed model its CLI's menu lacks, and whether it can only have come from that CLI itself."""
+
         sources = {source.id: source for source in config.sources if source.kind == "subscription"}
         for backend in _NATIVE_VENDOR_BACKENDS.values():
             agent = config.agents[backend]
@@ -6458,20 +6492,29 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 source = sources.get(source_id)
                 if source is None or not self._eligible_for_agent(source, backend):
                     continue
+                guessed = _native_model_ids(source.vendor) if source.supply_channel == "native_cli" else None
                 for model in source.models:
                     # Manual Source entries are user input, not part of the subscription's listing.
                     if model.provenance == "discovered" and not model.retired and model.id not in excluded:
-                        excluded.add(model.id)
-                        yield backend, model.id
+                        yield backend, model.id, guessed is not None and model.id not in guessed
 
     async def backfill_subscription_models(self) -> list[BackendName]:
-        """Append newly listed first-party models as ordinary provider rows; never remove one."""
-        wanted = {mid for _, mid in self._unadded_subscription_models(self.store.load())}
-        if not wanted:
+        """Append newly listed models as ordinary provider rows; never remove one.
+
+        An account's listing also names models no Agent can use, so models.dev has to describe one as first-party and
+        fit. What a CLI lists for itself needs no second opinion.
+        """
+        unadded = list(self._unadded_subscription_models(self.store.load()))
+        if not unadded:
             return []
-        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
-        matches = {mid: row for mid, row in descriptions.items() if _first_party_agent_model(row)}
-        if not matches:
+        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted({mid for _, mid, _ in unadded}))
+
+        def admitted(backend: BackendName, mid: str, own: bool) -> bool:
+            match = descriptions.get(mid)
+            return own or (match is not None and _first_party_agent_model(match)
+                           and _NATIVE_VENDOR_BACKENDS.get(match["provider_id"]) == backend)
+
+        if not any(admitted(*row) for row in unadded):
             return []
         async with self._mutation_lock:
             if not self._reconcile_store_writable():
@@ -6479,13 +6522,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
-            for backend, mid in self._unadded_subscription_models(config):
-                match = matches.get(mid)
-                if match is None or _NATIVE_VENDOR_BACKENDS.get(match["provider_id"]) != backend:
+            for backend, mid, own in self._unadded_subscription_models(config):
+                agent = config.agents[backend]
+                if not admitted(backend, mid, own) or any(model.id == mid for model in agent.models):
                     continue
-                candidate = self._provider_candidate(config, backend, mid, match)
+                candidate = self._provider_candidate(config, backend, mid, descriptions.get(mid))
                 if candidate is not None:
-                    config.agents[backend].models.append(candidate[0])
+                    agent.models.append(candidate[0])
                     if backend not in changed:
                         changed.append(backend)
             if changed:
@@ -7677,11 +7720,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         != affected_backend
                     ):
                         continue
-                    candidate.models = [
-                        model
-                        for model in candidate.models
-                        if model.provenance == "manual" or model.retired
-                    ]
+                    # The state alone stops its models; their names are the user's choices and outlast the sign-in.
                     candidate.account_label = None
                     candidate.state = ModelHubSourceStateConfig(
                         status="needs_action",

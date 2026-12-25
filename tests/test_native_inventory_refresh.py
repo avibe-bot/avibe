@@ -226,3 +226,28 @@ async def test_claude_preserves_aliases_even_when_they_resolve_to_one_id(monkeyp
         ("default", "claude-new", ("high",)),
         ("opus", "claude-new", ("high",)),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_source_is_listed_once_its_sign_in_lets_go_of_the_credential(tmp_path, monkeypatch):
+    from core import native_inventory_refresh as refresh
+    from core.backend_restart import NativeCredentialLease
+    from core.handlers.direct_model_menu import PickerModel
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    config = V2Config.default()
+    config.model_hub.agents["claude"].mode = "hub"  # The Source of a first sign-in is not saved yet.
+    config.save()
+    monkeypatch.setattr(refresh, "_binary", lambda *_: "/fixture/claude")
+    monkeypatch.setattr(refresh, "discover", AsyncMock(return_value=[
+        PickerModel("default", resolved_model="claude-new[1m]"), PickerModel("new", resolved_model="claude-new"),
+        PickerModel("future"),
+    ]))
+    controller = SimpleNamespace(agent_service=SimpleNamespace(wait_backend_ready=AsyncMock()))
+    with NativeCredentialLease(("claude",)):
+        asking = asyncio.create_task(refresh.ask_source_cli(controller, "claude", "src_firstlogin"))
+        await asyncio.sleep(0.1)
+        refresh.discover.assert_not_awaited()
+    assert await asking == ["claude-new", "future"]
+    with NativeCredentialLease(("claude",)):  # The question gave the credential back.
+        pass

@@ -18,7 +18,7 @@ Before you dispatch or continue work, pick the model, reasoning effort, and spee
 - `vibe models sources`, `vibe models routes`, and `vibe models quota` show live source health, routing chains, and subscription quota, for when a listed model is unavailable or cooling down. They are read-only.
 - `vibe session models --session-id <id>` shows a Session's current model, effort, and speed, and exactly what it can switch to. This is the menu the user sees in the Web.
 
-Choose from these chat-model lists. A Vibey or OpenCode Agent runs every family its list shows. A Claude Code Agent runs only Claude, a Codex Agent only GPT, and an Antigravity Agent runs the models configured on that account. If the family that fits is not configured, use the closest one and tell the user when it matters.
+Choose from these chat-model lists: an Agent runs what its own list shows, of any family. If the family that fits is not configured, use the closest one and tell the user when it matters.
 
 ## 2. Match the work to a family
 Judge by family, not version; a family keeps its character across releases. These profiles come from the Avibe team's daily use.
@@ -65,7 +65,7 @@ When the switch applies depends on the Session's backend, and the reply says whi
 Switching works in both directions. After a hard design phase, drop to lower effort for the mechanical follow-up.
 
 Start a new Session instead when:
-- the backend must change: a Claude Code Session cannot run GPT, and a Codex Session cannot run Claude;
+- the backend must change: the model you want is not on this Session's menu;
 - the context is very long and mostly spent. The first Turn on a new model re-reads all of it without the prompt cache, and a fresh brief can be cheaper;
 - the work is separate anyway.
 

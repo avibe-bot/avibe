@@ -13,8 +13,8 @@ import time
 
 from config.v2_compat import runtime_agent_cli_path
 from config.v2_config import V2Config, is_model_hub_enabled
-from core.backend_restart import NativeCredentialLease, finish_native_operation
-from core.handlers.direct_inventory_identity import NativeScope, inventory_scope
+from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError, finish_native_operation
+from core.handlers.direct_inventory_identity import SOURCE_SIGN_IN, NativeScope, inventory_scope
 from core.handlers.direct_model_menu import publish_inventory
 from modules.agents.catalog import NATIVE_CLI_BACKENDS, default_cli_for_backend
 from modules.agents.direct_inventory import InventoryNotReady, discover
@@ -22,6 +22,7 @@ from modules.agents.direct_inventory import InventoryNotReady, discover
 logger = logging.getLogger(__name__)
 _POLL = 60
 _INTERVAL = 3600
+_ANSWER_TIMEOUT = 18
 
 
 @dataclass(frozen=True)
@@ -36,14 +37,7 @@ class _Source:
         return self.scope.identity, self.binary, self.build, self.directory
 
 
-def _source(config, backend, directory):
-    mode = config.model_hub.agents.get(backend)
-    if is_model_hub_enabled() and getattr(mode, "mode", None) == "hub":
-        return None
-    cwd = str(Path(directory or config.runtime.default_cwd).expanduser().resolve())
-    scope = inventory_scope(backend, config, cwd=cwd)
-    if scope is None:
-        return None
+def _binary(config, backend):
     binary = runtime_agent_cli_path(
         getattr(config.agents, backend).cli_path, default_cli_for_backend(backend), resolve_agent_paths=True
     )
@@ -59,7 +53,50 @@ def _source(config, backend, directory):
         if os.path.dirname(binary):
             return None
         binary = shutil.which(binary)
-    if not binary or not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+    return binary if binary and os.path.isfile(binary) and os.access(binary, os.X_OK) else None
+
+
+async def ask_source_cli(controller, backend, source_id) -> list[str]:
+    """The model IDs the CLI behind a Hub ``native_cli`` Source offers its sign-in now."""
+
+    async def answer():
+        # A sign-in reports success a moment before it lets go of the credential and its backend is back.
+        await controller.agent_service.wait_backend_ready(backend)
+        lease = NativeCredentialLease((backend,))
+        while True:
+            try:
+                lease.acquire()
+                break
+            except NativeMigrationBlockedError as error:
+                if error.reason != "native_auth_in_progress":
+                    raise
+                await asyncio.sleep(0.5)
+        try:
+            # ``new_source``: a sign-in asks before its Source is saved.
+            await asyncio.to_thread(lease.assert_auth_custody, backend, source_id=source_id, new_source=True)
+            config = await asyncio.to_thread(V2Config.load, persist_migrations=False)
+            binary = await asyncio.to_thread(_binary, config, backend)
+            if binary is None:
+                raise InventoryNotReady(backend)
+            scope = NativeScope(source_id, source_id, SOURCE_SIGN_IN)
+            return await discover(backend, getattr(config.agents, backend), binary, "", scope, controller)
+        finally:
+            lease.release()
+
+    rows = await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT)
+    # Claude Code lists selectors (``opus``) with the model each stands for; ``[1m]`` is a context choice, not a model.
+    return list(dict.fromkeys((row.resolved_model or row.id).removesuffix("[1m]") for row in rows
+                              if row.resolved_model or row.id != "default"))
+
+
+def _source(config, backend, directory):
+    mode = config.model_hub.agents.get(backend)
+    if is_model_hub_enabled() and getattr(mode, "mode", None) == "hub":
+        return None
+    cwd = str(Path(directory or config.runtime.default_cwd).expanduser().resolve())
+    scope = inventory_scope(backend, config, cwd=cwd)
+    binary = _binary(config, backend) if scope is not None else None
+    if binary is None:
         return None
     path = Path(binary).resolve()
     stat = path.stat()
@@ -145,7 +182,7 @@ class NativeInventoryRefresh:
                         source.scope,
                         self.controller,
                     ),
-                    timeout=18,
+                    timeout=_ANSWER_TIMEOUT,
                 )
                 # Follow withdrawals too, but never replace a working Codex menu
                 # with a reply that has no visible, eligible models.

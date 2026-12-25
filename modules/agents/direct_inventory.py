@@ -96,6 +96,7 @@ async def _claude(settings, binary: str, scope: NativeScope, controller) -> list
                     row["value"], row.get("displayName"), row.get("resolvedModel"), row.get("supportedEffortLevels")
                 )
                 for row in _rows(info, "models")
+                if not row.get("disabled")
             ]
         finally:
             # Keep the native-credential lease until bounded disconnect/reaping

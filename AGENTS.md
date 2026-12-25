@@ -135,6 +135,10 @@ Agent routing model:
 
 - Avibe owns model selection for every backend. Never read or delegate to a
   backend-native default model; see `docs/plans/avibe-owned-model-selection.md`.
+- Which models exist is their source's to say; what one can do, the source's, the
+  engine's or models.dev's. A list, prefix or version rule in our code may guess
+  until one of them answers, never refuse, hide or drop a name.
+  `tests/test_new_model_names.py` holds this for every kind of source.
 
 - global default: the enabled Vibe Agent recorded in SQLite `state_meta.default_agent_name`
 - backend availability and CLI path: `agents.<backend>.enabled` and `agents.<backend>.cli_path`

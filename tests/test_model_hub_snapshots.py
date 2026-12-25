@@ -188,7 +188,7 @@ async def test_native_reauth_commits_and_restores_without_mutating_readers(tmp_p
         assert current.state.status == "needs_action"
         assert current.state.detail_key == "models.source.needs_action.oauth_expired"
         assert current.account_label is None
-        assert [model.id for model in current.models] == ["manual-model"]
+        assert [model.id for model in current.models] == [model["id"] for model in before["sources"][0]["models"]]
         assert reader.to_payload() == before
         if restore:
             rollback()
@@ -202,4 +202,4 @@ async def test_native_reauth_commits_and_restores_without_mutating_readers(tmp_p
         assert current.to_payload() == before
     else:
         assert current.sources[0].state.status == "needs_action"
-        assert [model.id for model in current.sources[0].models] == ["manual-model"]
+        assert [model.to_payload() for model in current.sources[0].models] == before["sources"][0]["models"]

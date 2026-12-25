@@ -6,6 +6,7 @@ import asyncio
 import copy
 import logging
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -293,26 +294,33 @@ def test_listing_for_a_source_changed_during_discovery_is_dropped(tmp_path, chan
     assert adapter.synced == []
 
 
-@pytest.mark.parametrize(("enabled", "listed"), [(True, {"cred_src_apikey1", "cred_src_oauth01"}), (False, set())])
-def test_schedule_covers_hub_sources_and_skips_native_and_waiting_credentials(tmp_path, enabled, listed):
+@pytest.mark.parametrize(("enabled", "listed"), [(True, {"cred_src_apikey01", "cred_src_oauth001"}), (False, set())])
+def test_schedule_covers_hub_and_native_sources_and_skips_waiting_credentials(tmp_path, enabled, listed):
     clock = Clock()
-    api_key = _listed(_hub_source("src_apikey1"), clock, hours_ago=7)
-    oauth = _listed(_hub_source("src_oauth01", ("gpt-5.5",), kind="subscription", vendor="openai"), clock, hours_ago=7)
-    expired = _listed(_hub_source("src_expired", ("gpt-5.5",), kind="subscription", vendor="openai"), clock, hours_ago=7)
+    api_key = _listed(_hub_source("src_apikey01"), clock, hours_ago=7)
+    oauth = _listed(_hub_source("src_oauth001", ("gpt-5.5",), kind="subscription", vendor="openai"), clock, hours_ago=7)
+    expired = _listed(_hub_source("src_expired1", ("gpt-5.5",), kind="subscription", vendor="openai"), clock, hours_ago=7)
     expired.state = ModelHubSourceStateConfig(
         status="needs_action",
         detail_key="models.source.needs_action.oauth_expired",
     )
     native = _source("src_native01", (MENU_MODEL,), kind="subscription", channel="native_cli", credential_ref=None)
-    service, store, adapter, _ = _background(
+    service, store, adapter, clock = _background(
         tmp_path, [api_key, oauth, expired, native], ListingAdapter((MENU_MODEL, "gpt-5.5")),
     )
+    service.ask_source_cli = AsyncMock(return_value=["claude-new-model"])
     store.load().enabled = enabled
 
     _refresh(service)
 
     assert set(adapter.listed) == listed
     assert len(adapter.listed) == len(listed)
+    # A native Source is listed by its own CLI, which adds to what the Source had.
+    assert [call.args for call in service.ask_source_cli.await_args_list] == ([("claude", "src_native01")] if enabled else [])
+    assert _model_ids(store, 3) == [MENU_MODEL, *(["claude-new-model"] if enabled else [])]
+    clock.advance(3600)
+    _refresh(service)
+    assert service.ask_source_cli.await_count == int(enabled)
 
 
 def test_stale_sources_catch_up_together_then_refresh_at_different_times(tmp_path):
