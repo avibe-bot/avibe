@@ -1,8 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const apiFetchMock = vi.hoisted(() => vi.fn<(path: string, init?: RequestInit) => Promise<Response>>());
+vi.mock('@/lib/apiFetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiFetch')>();
+  return {
+    ...actual,
+    apiFetch: (path: string, init?: RequestInit) => apiFetchMock(path, init),
+  };
+});
 
 import { normalizeSessionInfo } from '@/lib/sessionInfo';
 
 import {
+  createPartnerMailboxClient,
   formatMailboxHeldUntil,
   hasAnyOpenMailbox,
   isLastOpenMailbox,
@@ -11,6 +21,10 @@ import {
   validateMailboxName,
   type PartnerMailboxesSnapshot,
 } from './partnerMailboxApi';
+
+afterEach(() => {
+  apiFetchMock.mockReset();
+});
 
 describe('letters flag in sessionInfo', () => {
   it('defaults letters off when absent and preserves true on local and authorized remote sessions', () => {
@@ -218,5 +232,36 @@ describe('partnerMailboxApi parsing and validation', () => {
     const localMidday = new Date(2027, 0, 23, 12, 0, 0).toISOString();
     expect(formatMailboxHeldUntil(localMidday, 'zh')).toBe('1 月 23 日');
     expect(formatMailboxHeldUntil(localMidday, 'en')).toBe('Jan 23');
+  });
+
+  it('marks unstructured non-403 errors (502 HTML, bare 503, broken 200) as noServerAnswer, while keeping structured refusals as server answers', async () => {
+    const client = createPartnerMailboxClient();
+
+    apiFetchMock.mockResolvedValueOnce(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
+    await expect(client.openMailbox({ bot: 'main', name: 'main' })).rejects.toMatchObject({
+      name: 'PartnerMailboxApiError',
+      noServerAnswer: true,
+    });
+
+    apiFetchMock.mockResolvedValueOnce(new Response('', { status: 503 }));
+    await expect(client.closeMailbox({ bot: 'main' })).rejects.toMatchObject({
+      name: 'PartnerMailboxApiError',
+      noServerAnswer: true,
+    });
+
+    apiFetchMock.mockResolvedValueOnce(new Response('not-json', { status: 200 }));
+    await expect(client.changeName({ bot: 'main', name: 'main', writes_from: true })).rejects.toMatchObject({
+      name: 'PartnerMailboxApiError',
+      noServerAnswer: true,
+    });
+
+    apiFetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'later' }), { status: 503 }),
+    );
+    await expect(client.openMailbox({ bot: 'main', name: 'main' })).rejects.toMatchObject({
+      name: 'PartnerMailboxApiError',
+      refusal: { error: 'later' },
+      noServerAnswer: false,
+    });
   });
 });
