@@ -268,6 +268,10 @@ def _advance(record, *, open_source=None):
         with mail.transaction(get_cached_sqlite_engine()) as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
+            # A session may have expired (and been pruned) before this whole-root reset.
+            # After the first write: an optional step needs the transaction it must not lose.
+            from storage import device_proofs
+            device_proofs.end(conn, int(time.time()))
             conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.

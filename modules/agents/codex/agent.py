@@ -605,13 +605,15 @@ class CodexAgent(BaseAgent):
                     if binding is not None:
                         await binding.release()
 
-    async def _record_model_hub_native_failure(self, context: Any, diagnostic: str) -> bool:
+    async def _record_model_hub_native_failure(
+        self, context: Any, diagnostic: str, *, error_kind: str | None = None,
+    ) -> bool:
         router = getattr(self.controller, "model_hub_runtime", None)
         recorder = getattr(router, "record_native_failure", None)
         if not callable(recorder):
             return False
         try:
-            return bool(await recorder(context, diagnostic))
+            return bool(await recorder(context, diagnostic, error_kind=error_kind))
         except Exception:
             logger.warning("Failed to record Model Hub native cooldown", exc_info=True)
             return False

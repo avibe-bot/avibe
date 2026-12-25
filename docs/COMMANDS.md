@@ -1076,7 +1076,7 @@ the reply. A terminal Run can still be waiting for its Turn or a late steer:
 `--sync` waits for that to settle until the same one-minute limit or its own
 wait timeout, whichever comes first. If the Run already ended but its inputs
 are still uncertain, the CLI sets `run.result_withheld: true` and returns the
-status without the reply or a claim that the Turn replied to the user.
+status without the reply or a claim that the Turn held a message from the user.
 
 Use `--no-reply` on an existing `--session-id` or `--bot` message for
 informational work: it creates no delegation or receipt, does not re-arm an

@@ -2101,6 +2101,7 @@ def _end_sessions(binding: Binding, previous: str) -> None:
         host_epoch=None,
         receipt_scope=pairing_epoch(config),
         prepare=snapshot,
+        address_change=True,
     )
     for session_id in ids:
         remote_access.publish_browser_session_revoked(session_id)
