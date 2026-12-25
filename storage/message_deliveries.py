@@ -4198,7 +4198,7 @@ def retire_reserved(
 
 def retire_not_written(
     conn: Connection, session_id: str, delivery_id: str, *, reason: str, inline_return: str | None = None,
-    stopped_by: str | None = None,
+    stopped_by: str | None = None, withdrawn: bool = False,
 ) -> bool:
     delivery = get_delivery(conn, delivery_id)
     if (
@@ -4225,6 +4225,7 @@ def retire_not_written(
             "current_receipt_outcome": None,
             "current_receipt_json": "{}",
             "current_attempt_opened_at": None,
+            **({"snapshot_json": None, "dispatch_text": None} if withdrawn else {}),
         },
         history_event={"kind": "retire", "reason": reason},
         inline_return=inline_return,
