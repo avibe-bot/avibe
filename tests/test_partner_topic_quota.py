@@ -11,7 +11,7 @@ from storage import message_deliveries as store, messages_service, quota_continu
 from storage.background import run_update_event_transaction
 from storage.models import agent_sessions, messages
 from tests.test_partner_topic_talk import (  # noqa: F401
-    _start_topic, accept, create, main_delivery, send, start, status, talk,
+    _start_topic, accept, accept_with_topic_steer, create, main_delivery, send, start, status, talk,
 )
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quota_continuation import _evidence
@@ -172,9 +172,7 @@ def test_quota_trial_keeps_the_private_retry_boundary(talk, management_http):
     with engine.begin() as conn:
         turn_speech.set_enabled(conn, main, True)
     send(owner, sid)
-    tid = start(engine, [main_delivery(engine), wakes[0]])
-    with engine.begin() as conn:
-        assert len(accept(conn, tid)) == 2
+    tid = accept_with_topic_steer(engine, main_delivery(engine), wakes[0])
     assert _finish(engine, tid)
     with engine.connect() as conn:
         trial = quota_continuations.pending(conn, main)

@@ -103,9 +103,11 @@ def test_transcript_types_match_current_constant() -> None:
     assert messages_service.TRANSCRIPT_TYPES == expected
 
 
-def test_searchable_types_match_current_default_query() -> None:
+@pytest.mark.parametrize('owner', [False, True])
+def test_searchable_types_match_current_default_query(owner) -> None:
     from sqlalchemy import create_engine, event
     from storage.models import metadata
+    from vibe.authorization import instance_owner_context
 
     engine = create_engine("sqlite://")
     metadata.create_all(engine)
@@ -118,13 +120,15 @@ def test_searchable_types_match_current_default_query() -> None:
     event.listen(engine, "before_execute", capture)
     try:
         with engine.connect() as connection:
-            messages_service.search_messages(connection, query="catalog-probe")
+            messages_service.search_messages(connection, query="catalog-probe",
+                                              authorization_context=instance_owner_context() if owner else None)
     finally:
         engine.dispose()
 
     expected = ("user", "harness", "annotation", "output", "result", "vault", "interim")
     assert types_with("searchable") == expected
-    assert _message_type_sequences(statements[-1]) == {expected}
+    # Without owner authority the same query also excludes marked private triggers.
+    assert _message_type_sequences(statements[-1]) == ({expected} if owner else {expected, ('harness', 'annotation')})
 
 
 def test_inbox_activity_types_match_current_constant() -> None:

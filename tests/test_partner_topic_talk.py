@@ -421,6 +421,19 @@ async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, pa
         assert turn_speech.private_retry(conn, again)
 
 
+def accept_with_topic_steer(engine, starter, topic):
+    # Different Message identities cannot share a batch; the second input steers the active Turn.
+    tid = start(engine, [starter])
+    with run_update_event_transaction(engine) as conn:
+        assert accept(conn, tid)
+        assert store.open_steer_attempt(conn, topic['id'], expected_version=topic['version'], turn_id=tid,
+                                        attempt_id='topic_steer', expected_native_turn_id='native')
+        assert store.materialize_steer_acceptance(conn, leader_delivery_id=topic['id'],
+            expected_attempt_id='topic_steer', turn_id=tid, evidence={'kind': 'accepted'})
+        assert len([row for row in store.deliveries_for_turn(conn, tid) if row['state'] == 'accepted']) == 2
+    return tid
+
+
 def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
     from core.backend_failure_retry import admission_denial
     from storage import messages_service, turn_speech
@@ -433,9 +446,8 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
             dispatch_text='letter', snapshot=store.message_snapshot(scope_id=None, session_id=main, platform='avibe',
                 author='harness', source='harness', message_type='harness', text='letter'))
     send(owner, create(owner, 'main'))
-    tid = start(engine, [letter, wakes[0]])
+    tid = accept_with_topic_steer(engine, letter, wakes[0])
     with run_update_event_transaction(engine) as conn:
-        assert len(accept(conn, tid)) == 2
         store.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result', evidence_kind='terminal_result',
             evidence={'output_provenance': {'unprocessed_model_route_failure': True, 'outage_route': ['vibey', 'old']}})
         notice = messages_service.append(conn, session_id=main, scope_id=None, platform='avibe', author='agent',
