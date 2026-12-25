@@ -26,7 +26,7 @@ def tree(db, **kinds):
 def test_dispatched_rows_keep_null_digest_in_json_and_show_no_digest_text(db):
     tree(db, a="vibey", b="vibey")
     payload = Roster(db, "lead", NOW).snapshot()
-    assert all(r["digest"] is None for r in payload["dispatched"])
+    assert all(r["digest"] is None for r in (*payload["dispatched"], *payload["recent_dispatched"]))
     assert "digest" not in render(payload).lower()
     assert "digest" not in render(Roster(db, "lead", NOW).snapshot(session_id="a")).lower()
 
@@ -65,11 +65,11 @@ def test_all_adds_the_old_lists_after_the_tree_without_repeating_it(db):
     session(db, "stranger")
     run(db, "rs", "stranger", "agent_run", "running", "elsewhere")
     payload = Roster(db, "lead", NOW).snapshot(all_rows=True)
-    assert [r["session_id"] for r in payload["dispatched"]] == ["kid"]
+    assert [r["session_id"] for r in payload["recent_dispatched"]] == ["kid"]
     listed = {r["session_id"] for rows in payload["sessions"].values() for r in rows}
     assert "stranger" in listed and "kid" not in listed and "lead" not in listed
     out = render(payload)
-    assert out.index("You dispatched") < out.index("Bots") if payload["bots"] else True
+    assert out.index("Active in the last 24 hours") < out.index("Bots") if payload["bots"] else True
     default = Roster(db, "lead", NOW).snapshot()
     assert "sessions" not in default and "bots" not in default and default["others"] == 1
 

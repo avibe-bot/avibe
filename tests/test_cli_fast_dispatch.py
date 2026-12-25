@@ -364,7 +364,6 @@ def test_fast_cli_import_is_stdlib_only():
         (["who", "--session-id", "ses_fast_a", "--json"], True),
         (["who", "--session-id", "missing_session"], True),
         (["who", "--all", "--session-id", "ses_fast_a"], True),
-        (["who", "--bad-flag"], False),
         (["watch", "list", "--global"], False),
         (["watch", "list"], True),
         (["watch", "list"], False),
@@ -407,6 +406,18 @@ def test_fast_dispatch_matches_direct_cli_parity(live_fast_daemon, monkeypatch, 
     actual_code, actual_out, actual_err = _invoke_entry(monkeypatch, capsys, _fast_cli.main, argv, env)
 
     assert actual_code == expected_code
+    assert actual_out == expected_out
+    assert actual_err == expected_err
+
+
+def test_who_bad_flag_falls_back_with_identical_output(live_fast_daemon, monkeypatch, capsys):
+    """`vibe who` exit code 2 falls back to the local parser for older-service compatibility, with identical output."""
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.delenv("TZ", raising=False)
+    argv = ["who", "--bad-flag"]
+    expected_code, expected_out, expected_err = _invoke_entry(monkeypatch, capsys, cli.main, argv, {})
+    actual_code, actual_out, actual_err = _invoke_entry(monkeypatch, capsys, _fast_cli.main, argv, {})
+    assert actual_code == expected_code == 2
     assert actual_out == expected_out
     assert actual_err == expected_err
 

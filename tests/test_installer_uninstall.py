@@ -909,6 +909,23 @@ def test_powershell_purge_removes_links_and_never_what_they_name(layout, shell, 
     assert (layout.home / "keep.txt").read_text(encoding="utf-8") == "the user's own file"
 
 
+def _wait_for_cim_processes(*pids: int, timeout_seconds: int = 10) -> str:
+    """PowerShell prelude: wait until Win32_Process shows each pid with ExecutablePath and CommandLine."""
+    if not pids:
+        return ""
+    return "".join(
+        f"$deadline = [DateTime]::UtcNow.AddSeconds({timeout_seconds}); "
+        "$seen = @(); "
+        "while ($true) { "
+        f'$seen = @(Get-CimInstance Win32_Process -Filter "ProcessId = {pid}" -ErrorAction Stop '
+        "| Where-Object { $_.ExecutablePath -and $_.CommandLine }); "
+        "if ($seen.Count -gt 0 -or [DateTime]::UtcNow -ge $deadline) { break }; "
+        "Start-Sleep -Milliseconds 50 }; "
+        f'if ($seen.Count -eq 0) {{ throw "process {pid} not visible with ExecutablePath and CommandLine in Win32_Process within {timeout_seconds}s" }}; '
+        for pid in pids
+    )
+
+
 @pytest.mark.skipif(not WINDOWS, reason="Windows process table")
 @pytest.mark.parametrize("shell", _rule_implementations())
 def test_powershell_waits_for_a_process_using_what_it_deletes(layout, shell):
@@ -918,7 +935,8 @@ def test_powershell_waits_for_a_process_using_what_it_deletes(layout, shell):
     mentioning = subprocess.Popen([sys.executable, "-c", sleeper, f"--config={unrelated}"])
     try:
         root = str(layout.root).replace("'", "''")
-        blocking = _powershell(layout, shell, f"Get-BlockingProcesses -Paths @('{root}')")
+        wait_for_children = _wait_for_cim_processes(using.pid, mentioning.pid)
+        blocking = _powershell(layout, shell, f"{wait_for_children}Get-BlockingProcesses -Paths @('{root}')")
     finally:
         for process in (using, mentioning):
             process.kill()
@@ -1238,10 +1256,15 @@ def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_ove
     if blocker == "argv0":
         popen["executable"] = sys.executable
     process = subprocess.Popen(command, **popen) if command else None
+    wait_for_blocker = _wait_for_cim_processes(process.pid) if process is not None else ""
     options = "$Purge = $true; $Yes = $true; " if purge else ""
     try:
         output = _powershell(
-            layout, shell, f'{options}"status=$(Uninstall-Avibe | Select-Object -Last 1)"', strip=False, PATH=path
+            layout,
+            shell,
+            f'{wait_for_blocker}{options}"status=$(Uninstall-Avibe | Select-Object -Last 1)"',
+            strip=False,
+            PATH=path,
         )
         still_running = process is None or process.poll() is None
     finally:
