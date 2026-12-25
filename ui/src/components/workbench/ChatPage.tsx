@@ -364,7 +364,7 @@ export const ChatPage: React.FC = () => {
   // before the Bot list has answered; the list supplies the face.
   const botsState = useBots();
   const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
-  const botConversation = isBotSessionId(sessionId);
+  const mainChat = isBotSessionId(sessionId);
   const [sessionCanChat, setSessionCanChat] = useState(false);
   const canChat = capabilities.can_chat && sessionCanChat;
   const canUseShowPages = capabilities.can_use_show_pages;
@@ -432,10 +432,12 @@ export const ChatPage: React.FC = () => {
   const readOnly = isSessionReadOnly(session);
   const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
   const writable = canChat && !readOnly;
-  // A topic with a partner: the partner answers here and works in its own main chat, so
-  // this chat has nothing of its own to retry, fork or route, and no page of its own.
-  const topicPartner = session?.visibility === 'topic' ? session.partner ?? null : null;
+  // A partner is one person with many rooms: its main chat, and its topics. A conversation with it is the
+  // same in each, by the same code. A topic only differs as a room: it has a title of its own, can be moved
+  // and archived, and has no Show Page or cards yet.
   const partnerTopic = session?.visibility === 'topic';
+  const topicPartner = partnerTopic ? session.partner ?? null : null;
+  const botConversation = mainChat || partnerTopic;
   const metadataWritable = sessionCanChat && !readOnly;
   const sessionStatusRef = useLatestRef(session?.status ?? null);
   // The shared Messaging settings use this same capability boundary: Editors
@@ -642,13 +644,13 @@ export const ChatPage: React.FC = () => {
   // the Show Page iframe hasn't replaced the composer. Otherwise an insert would
   // silently no-op against a null composerRef. An archived (read-only) chat is
   // also not insertable — its composer is disabled, so the insert would land in a
-  // box that can never be sent. Neither is a partner's topic, which takes no references.
+  // box that can never be sent.
   const composerTarget = useMemo<ComposerInsertTarget | null>(
     () =>
-      sessionId && session != null && !showPageActive && writable && !partnerTopic
+      sessionId && session != null && !showPageActive && writable
         ? { sessionId, insertSessionReference }
         : null,
-    [sessionId, session, showPageActive, writable, partnerTopic, insertSessionReference],
+    [sessionId, session, showPageActive, writable, insertSessionReference],
   );
 
   // Pending vault requests for this session. Provision requests are attached to
@@ -1466,7 +1468,7 @@ export const ChatPage: React.FC = () => {
     add: addPendingSend,
     move: movePendingSend,
     settle: settlePendingSend,
-  } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || partnerTopic || steerSetting, waiting: waitingRows });
+  } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation || steerSetting, waiting: waitingRows });
   // What became of a message to a partner may be known before this page holds its row (the answer to
   // the send, or the first load, came later): that row still says it waits, and does not.
   const [settledEarly, setSettledEarly] = useState<ReadonlyMap<string, 'received' | 'unsent'>>(() => new Map());
@@ -3372,7 +3374,7 @@ export const ChatPage: React.FC = () => {
       //    a neutral sending line by the composer until the answer places it.
       // A turn ending in the same instant is the one remaining misprediction.
       const turnStateKnown = turnKnownRef.current && !workingSeededRef.current;
-      const place: PendingSendPlace = metadata?.quick_reply_for || botConversation || partnerTopic || steerSetting
+      const place: PendingSendPlace = metadata?.quick_reply_for || botConversation || steerSetting
         ? 'transcript'
         : !turnStateKnown
           ? 'undecided'
@@ -3508,10 +3510,8 @@ export const ChatPage: React.FC = () => {
             const localized = parseServerLocalizedRejection(body);
             if (localized) {
               setError(localized.message);
-            } else if (partnerTopic) {
-              // A topic's refusals are bare codes: a person reads what became of his words.
-              const gone = body?.code === 'bot_unavailable' || body?.code === 'unknown_bot';
-              setError(t(gone ? 'topics.partnerGoneUnsent' : 'chat.compose.sendFailed'));
+            } else if (body?.code === 'bot_unavailable') {
+              setError(t('topics.partnerGoneUnsent'));
             } else {
               const parsed = body ? selectApiErrorFields(body, `HTTP ${response.status}`) : null;
               setError(
@@ -3655,7 +3655,6 @@ export const ChatPage: React.FC = () => {
       movePendingSend,
       settlePendingSend,
       botConversation,
-      partnerTopic,
       steerSetting,
       readerPrincipal,
       refreshQueue,
@@ -3929,14 +3928,11 @@ export const ChatPage: React.FC = () => {
     flushSync(() => setMessages((current) => applyMessageUpdateById(current, fresh)));
   }, [sessionId, api]);
 
-  // 「急停」 ends the running Turn of the Session behind this chat, whatever room it works for: from a
-  // topic that is the partner's own Session.
-  const topicPartnerSessionId = topicPartner ? botForHandle(topicPartner)?.session_id ?? null : null;
+  // 「急停」 ends the running Turn of whoever answers here, whatever room it works for.
   const stopMessage = useCallback(async () => {
-    const target = partnerTopic ? topicPartnerSessionId : sessionId;
-    if (!sessionId || !target) return;
+    if (!sessionId) return;
     try {
-      const res = await api.cancelSession(target);
+      const res = await api.cancelSession(sessionId);
       // Drop a stale response after a chat switch — it must not clear B's
       // working or stamp A's error on B (Codex P2).
       if (sessionId !== sessionIdRef.current) return;
@@ -3964,7 +3960,7 @@ export const ChatPage: React.FC = () => {
       // The cancel request itself threw (network) — surface it; keep Stop.
       if (sessionId === sessionIdRef.current) setError(errorMessage(err) ?? String(err));
     }
-  }, [api, sessionId, partnerTopic, topicPartnerSessionId, t, syncTurnState]);
+  }, [api, sessionId, t, syncTurnState]);
 
   const removeQueued = useCallback(
     async (messageId: string) => {
@@ -4669,7 +4665,7 @@ export const ChatPage: React.FC = () => {
     // keep any newly materialized route in the header.
     void refreshSessionRowRef.current();
   }, [installServerSession, refreshSessionRowRef]);
-  const canMoveTopic = topicListEnabled && metadataWritable && isMovableTopicSession(session, botConversation);
+  const canMoveTopic = topicListEnabled && metadataWritable && isMovableTopicSession(session, mainChat);
   const handleSessionMoveStart = useCallback(() => {
     const id = sessionIdRef.current;
     if (id) setMoveDialogSessionId(id);
@@ -4690,7 +4686,7 @@ export const ChatPage: React.FC = () => {
     session,
     writable: metadataWritable,
     lifecycleWritable: writable,
-    botSession: botConversation,
+    botSession: mainChat,
     // Rename focuses the header's existing click-to-edit title instead of adding
     // a second editor for the same field.
     onRenameStart: handleSessionRenameStart,
@@ -4820,14 +4816,14 @@ export const ChatPage: React.FC = () => {
     failedBootstrapSessionId,
     snapshotSessionId: chatSnapshotView?.sessionId ?? null,
   });
-  const topicBot = topicPartner ? botForHandle(topicPartner) ?? null : null;
-  const topicPartnerName = topicPartner ? (topicBot ? botDisplayName(topicBot) : topicPartner) : null;
+  const conversationBot = topicPartner ? botForHandle(topicPartner) : mainChat ? botForSession(sessionId) : undefined;
+  // A removed partner leaves its topics to read, under the handle it had.
+  const topicPartnerName = topicPartner ? (conversationBot ? botDisplayName(conversationBot) : topicPartner) : null;
   const agentDisplayName = topicPartnerName
     ?? (session ? sessionAgentDisplayName(session, agents, t('common.removedAssistant')) : '');
-  const conversationBot = botConversation ? botForSession(sessionId) : undefined;
   const isBotTarget = Boolean(
     conversationBot
-    || (botConversation
+    || (mainChat
       && !session?.project_id
       && (session?.metadata?.kind === 'bot' || session?.metadata?.kind === 'main')),
   );
@@ -4878,7 +4874,7 @@ export const ChatPage: React.FC = () => {
   }, [chatFind.clearSavedReadingPosition]);
   const conversationBotName = conversationBot
     ? botDisplayName(conversationBot)
-    : botConversation ? session?.title?.trim() || t('bots.mainDefaultName') : null;
+    : topicPartnerName ?? (mainChat ? session?.title?.trim() || t('bots.mainDefaultName') : null);
   const [resetDialogSessionId, setResetDialogSessionId] = useState<string | null>(null);
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState<{ sessionId: string; message: string } | null>(null);
@@ -4888,6 +4884,7 @@ export const ChatPage: React.FC = () => {
   const canResetConversation = Boolean(
     session
     && conversationBot
+    && !partnerTopic // Until its question says that the partner forgets all its topics.
     && writable
     && canManageBots
     && isBotResetSupported(session, agents, unsupportedResetSessionIds),
@@ -5045,8 +5042,8 @@ export const ChatPage: React.FC = () => {
     [canShowTranscriptFooter, footerVaultRequests, refreshVaultRequests],
   );
   // Who hears what is written or said here, by name: a Bot's main chat, or a topic with it.
-  const heardByName = conversationBotName ?? topicPartnerName;
-  const heardByAvatar = conversationBot?.avatar ?? topicBot?.avatar ?? null;
+  const heardByName = conversationBotName;
+  const heardByAvatar = conversationBot?.avatar ?? null;
   const sessionTitle = session?.title ?? null;
   const composeVoiceTarget = useMemo<VoiceTarget>(
     () =>
@@ -5059,14 +5056,9 @@ export const ChatPage: React.FC = () => {
     [heardByName, heardByAvatar, sessionTitle, t],
   );
   const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
-  // A partner is stopped by who manages it. In a topic it also works for its other rooms, which this
-  // chat only knows from the partner's own status. Read here alone: whoever reads it redraws with
-  // every partner that starts or ends.
-  const canStop = writable && offlineSessionId !== sessionId && (partnerTopic
-    ? canManageBots && topicPartnerSessionId !== null
-      && (working || botsState.statusBySession?.[topicPartnerSessionId] === 'running')
-    : working && !(isBotTarget && !canManageBots));
-  const canShowRoutePicker = Boolean(writable && !partnerTopic && !(isBotTarget && !canManageBots));
+  // A partner is stopped, and given its model, by who manages it.
+  const canStop = writable && offlineSessionId !== sessionId && working && !(isBotTarget && !canManageBots);
+  const canShowRoutePicker = Boolean(writable && !(isBotTarget && !canManageBots) && !(partnerTopic && !conversationBot));
   const composeActions = useMemo(
     () =>
       !canShowRoutePicker || !session ? null : showRoutePickerSkeleton ? (
@@ -5168,7 +5160,7 @@ export const ChatPage: React.FC = () => {
   useLiveActivityObservation(routeSurfaceActive && observationAgentName && session && session.id === sessionId && viewState !== 'loading' && viewState !== 'failed' ? {
     sessionId: session.id,
     agentName: observationAgentName,
-    sessionTitle: botConversation ? null : session.title || t('chat.untitled'),
+    sessionTitle: mainChat ? null : session.title || t('chat.untitled'),
     running: runtimeState.foreground === 'running',
   } : { sessionId: null });
   if (!sessionId) return <ChatMissing onBack={goBack} />;
@@ -5208,7 +5200,6 @@ export const ChatPage: React.FC = () => {
     capabilities.is_instance_owner
     && !readerProvisional
     && restorePointsStatus.enabled
-    && !partnerTopic
     && agentBackend === 'vibey'
     && writable
     && session,
@@ -5217,7 +5208,6 @@ export const ChatPage: React.FC = () => {
     capabilities.is_instance_owner
     && !readerProvisional
     && contextRewriteEnabled
-    && !partnerTopic
     && agentBackend === 'vibey'
     && writable
     && session,
@@ -5249,7 +5239,7 @@ export const ChatPage: React.FC = () => {
   const restorePointsTitle = resolveSessionDisplayTitle({
     sessionId: session.id,
     title: session.title,
-    botForSession: (id) => (botConversation ? botForSession(id) : undefined),
+    botForSession: (id) => (mainChat ? botForSession(id) : undefined),
     botDisplayName,
     fallback: t('chat.untitled'),
   });
@@ -5326,7 +5316,7 @@ export const ChatPage: React.FC = () => {
           writable={writable}
           showPageAccess={showPageAccess}
           canOpenShowPage={canOpenShowPage && !partnerTopic}
-          topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: topicBot?.avatar ?? null } : null}
+          topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: conversationBot?.avatar ?? null } : null}
           canManageShowPage={canManageShowPage}
           canReadShowPageDetail={canCreateShowPage}
           canManageInstance={capabilities.can_manage_instance}
@@ -5436,7 +5426,7 @@ export const ChatPage: React.FC = () => {
           highlightedId={highlightedId}
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
-          onFailureRetry={partnerTopic ? undefined : handleFailureRetry}
+          onFailureRetry={handleFailureRetry}
           onSendUnsentAgain={canSettleUnsent ? sendUnsentAgain : undefined}
           onRemoveUnsent={canSettleUnsent ? removeUnsent : undefined}
           onQuotaContinuationSettled={handleQuotaContinuationSettled}
@@ -5448,7 +5438,7 @@ export const ChatPage: React.FC = () => {
           readOnly={!writable}
           followingTailRef={followingTailRef}
           showHarnessMessages={details.harnessMessages}
-            activity={partnerTopic ? undefined : transcriptActivity}
+            activity={transcriptActivity}
             footer={transcriptFooter}
             visitRevisions={visitRevisions}
             onRevisionShown={handleRevisionShown}
@@ -5511,9 +5501,8 @@ export const ChatPage: React.FC = () => {
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
-          // A mention would be refused in a partner's topic.
-          onSearchAgents={partnerTopic ? undefined : searchAgents}
-          onSearchSessions={partnerTopic ? undefined : searchSessions}
+          onSearchAgents={searchAgents}
+          onSearchSessions={searchSessions}
           readOnlyReason={readOnlyReason}
           botName={heardByName}
           sendsNow={steerSetting}

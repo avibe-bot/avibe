@@ -300,22 +300,20 @@ const openMenu = () => fireEvent.click(screen.getAllByRole('button', { name: 'wo
 
 describe('a topic with a partner', () => {
   it('stops the partner from its menu while it works, here or in another room', async () => {
-    mocks.partnerStatus = { ses_cso: 'running' };
     mocks.api.cancelSession.mockResolvedValue({ ok: true });
-    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
     openMenu();
     const entries = [...screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button')];
     expect(entries.map((entry) => entry.textContent)).toEqual([expect.stringContaining('chat.find.menuAction'), 'chat.stopNow']);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
-    // The partner's own Session, which is the one that works.
-    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('ses_cso');
+    // The server knows who works for this room.
+    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith(TOPIC);
     // The menu closes: there was no question to answer.
     expect(screen.queryByText('chat.stopNow')).toBeNull();
   });
 
   it('has no 急停 while the partner rests, nor for somebody who does not manage it', async () => {
-    mocks.partnerStatus = { ses_cso: 'idle' };
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     openMenu();
@@ -329,14 +327,14 @@ describe('a topic with a partner', () => {
     expect(screen.queryByText('chat.stopNow')).toBeNull();
   });
 
-  it('names the partner, and offers no Agent to choose, also while it works', async () => {
+  it('names the partner and offers its model to who manages it, also while it works', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
     expect(screen.getByRole('img', { name: 'Security' })).toBeTruthy();
     expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
-    expect(screen.queryByTestId('route-picker')).toBeNull();
+    expect(screen.getByTestId('route-picker')).toBeTruthy();
     expect(screen.queryByTestId('show-page-launch')).toBeNull();
     // Nothing asks this chat for the browser it does not drive.
     expect(mocks.apiFetch.mock.calls.filter(([url]) => String(url).includes('browser-handovers'))).toEqual([]);
@@ -354,17 +352,16 @@ describe('a topic with a partner', () => {
     expect(JSON.parse((init as { body: string }).body).text).toBe('And the old tokens?');
   });
 
-  it('takes a file dropped anywhere on the page, and is no place for a reference to another chat', async () => {
+  it('takes a file dropped anywhere on the page, and a reference to another chat', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     await waitFor(() => expect(mocks.dropDisabled).toBe(false));
-    expect(mocks.insertTarget).toBeNull();
+    expect(mocks.insertTarget).toMatchObject({ sessionId: TOPIC });
   });
 
   it.each([
     ['bot_unavailable', 'topics.partnerGoneUnsent'],
-    ['unknown_bot', 'topics.partnerGoneUnsent'],
-    ['unsupported_content', 'chat.compose.sendFailed'],
+    ['unsupported_content', 'errors.unsupported_content'],
   ])('says in words, not in the code %s, that nothing was sent', async (code, sentence) => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
@@ -590,11 +587,11 @@ describe('a topic with a partner', () => {
     await waitFor(() => expect(mocks.composer!.busy).toBe(false));
   });
 
-  it('offers no mention, which a partner could not be sent', async () => {
+  it('offers people, partners and chats to mention', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
-    expect(mocks.composer!.onSearchAgents).toBeUndefined();
-    expect(mocks.composer!.onSearchSessions).toBeUndefined();
+    expect(mocks.composer!.onSearchAgents).toBeTypeOf('function');
+    expect(mocks.composer!.onSearchSessions).toBeTypeOf('function');
   });
 
   it('keeps the answer buttons', async () => {
