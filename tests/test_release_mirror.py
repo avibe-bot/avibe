@@ -778,6 +778,12 @@ def mirror_cycle(monkeypatch):
                 self.writes.append(key)
                 blobs[key], digests[key] = body, metadata["sha256"]
 
+        def copy(self, source, key, **metadata):
+            with self._lock:
+                self.writes.append(key)
+                self.copies.append((source, metadata))
+                blobs[key], digests[key] = blobs[source], metadata["sha256"]
+
         def delete(self, key):
             with self._lock:
                 self.writes.append(key)
@@ -804,6 +810,7 @@ def test_unsupported_avibe_tags_are_reported_before_looking_at_assets(mirror_cyc
         "install-stable", "other", "v01.2.3", "v1.2.3rc1", "gh-v1.2.3", "gh-v1.2.3rc01",
         "model-hub-engine-v8.1.12-3x", "model-hub-engine-v8.1.12-0",
         "git-runtime-v02.55.0-1", "direct-transport-v0.1.0-01", "iroh-apple-v1.2.0-1",
+        "android-v0.1.0", "android-v0.1.0-0", "android-v0.1.0-01", "android-v01.0.0-1",
     )
     items.extend({"tag_name": tag, "draft": False} for tag in denied)  # No assets or usable release metadata.
     legacy = f"releases/{denied[-1]}/archive.tgz"
@@ -1454,3 +1461,226 @@ def test_parallel_mirror_achieves_major_speedup_with_bounded_concurrency(monkeyp
     assert parallel_lists == 1
     assert 2 <= parallel_max <= 8
     assert parallel_elapsed < serial_elapsed / 3.0
+
+
+def test_android_release_mirrors_as_object_only_and_updates_latest_android_aliases(monkeypatch):
+    tag = "android-v0.1.0-1"
+    apk = "Avibe_0.1.0-1_android.apk"
+    sha = "Avibe_0.1.0-1_android.apk.sha256"
+    desktop_installers = (
+        "Avibe_1.0.0_aarch64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-apple-darwin.dmg",
+        "Avibe_1.0.0_x86_64-pc-windows-msvc.exe",
+    )
+    items = [
+        github_release("v1.0.0", published_at="2026-01-01T00:00:00Z", assets=desktop_installers),
+        github_release("gh-v1.0.1rc1", published_at="2026-01-02T00:00:00Z", prerelease=True),
+        github_release(
+            tag,
+            published_at="2026-01-03T00:00:00Z",
+            prerelease=True,
+            assets=(apk, sha, "Avibe_0.1.0-1_android-debug.apk"),
+            body="<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n",
+        ),
+    ]
+    puts = {}
+    copies = {}
+    desktop_pins = {
+        f"releases/v1.0.0/{a['name']}": a["digest"][7:]
+        for a in items[0]["assets"]
+    }
+    retired_bytes = json.dumps(desktop_pins).encode()
+
+    def s3api(*args):
+        op = args[0]
+        if op == "list-objects-v2":
+            return json.dumps({"Contents": [{"Key": mirror.RETIRED_KEY, "Size": len(retired_bytes)}]})
+        if op == "get-object":
+            dest = mirror.Path(args[args.index("--key") + 2])
+            dest.write_bytes(retired_bytes)
+            return ""
+        if op == "put-object":
+            key = args[args.index("--key") + 1]
+            puts[key] = args
+            return ""
+        if op == "copy-object":
+            key = args[args.index("--key") + 1]
+            copies[key] = args
+            return ""
+        raise AssertionError(f"unexpected s3api call: {args}")
+
+    monkeypatch.setattr(mirror, "github_releases", lambda repo: items)
+    monkeypatch.setattr(mirror, "tag_commits", lambda repo: {item["tag_name"]: "0" * 40 for item in items})
+    monkeypatch.setattr(mirror, "download", lambda asset, dest: dest.write_bytes(asset.name.encode()))
+
+    bucket = mirror.Bucket("avibe", "https://r2.invalid")
+    monkeypatch.setattr(bucket, "_s3api", s3api)
+    # keep_prereleases=1: the Android prerelease must not evict gh-v1.0.1rc1.
+    assert mirror.reconcile(REPOSITORY, bucket, keep_prereleases=1, dry_run=False) == 0
+
+    apk_put = puts[f"releases/{tag}/{apk}"]
+    assert apk_put[apk_put.index("--content-type") + 1] == "application/vnd.android.package-archive"
+    assert apk_put[apk_put.index("--cache-control") + 1] == mirror.IMMUTABLE_CACHE_CONTROL
+    assert apk_put[apk_put.index("--content-disposition") + 1] == "attachment"
+
+    sha_put = puts[f"releases/{tag}/{sha}"]
+    assert sha_put[sha_put.index("--content-type") + 1] == "text/plain"
+    assert sha_put[sha_put.index("--cache-control") + 1] == mirror.IMMUTABLE_CACHE_CONTROL
+
+    # Only exact APK + .sha256 receive latest/ aliases; extra APK-like names do not.
+    assert set(copies) == {
+        "latest/Avibe_aarch64-apple-darwin.dmg",
+        "latest/Avibe_x86_64-apple-darwin.dmg",
+        "latest/Avibe_x86_64-pc-windows-msvc.exe",
+        "latest/Avibe_android.apk",
+        "latest/Avibe_android.apk.sha256",
+    }
+    apk_copy = copies["latest/Avibe_android.apk"]
+    assert apk_copy[apk_copy.index("--copy-source") + 1] == f"avibe/releases/{tag}/{apk}"
+    assert apk_copy[apk_copy.index("--content-type") + 1] == "application/vnd.android.package-archive"
+    assert apk_copy[apk_copy.index("--cache-control") + 1] == mirror.MUTABLE_CACHE_CONTROL
+    assert apk_copy[apk_copy.index("--content-disposition") + 1] == f'attachment; filename="{apk}"'
+
+    sha_copy = copies["latest/Avibe_android.apk.sha256"]
+    assert sha_copy[sha_copy.index("--copy-source") + 1] == f"avibe/releases/{tag}/{sha}"
+    assert sha_copy[sha_copy.index("--content-type") + 1] == "text/plain"
+    assert sha_copy[sha_copy.index("--cache-control") + 1] == mirror.MUTABLE_CACHE_CONTROL
+    assert sha_copy[sha_copy.index("--content-disposition") + 1] == f'attachment; filename="{sha}"'
+
+    # Android releases never enter index/releases.json; gh-v1.0.1rc1 stays in its RC slot.
+    parsed = releases(*items)
+    selected = mirror.select(parsed, keep_prereleases=1)
+    assert [r["tag"] for r in json.loads(mirror.render_index(REPOSITORY, selected))["releases"]] == [
+        "gh-v1.0.1rc1", "v1.0.0",
+    ]
+
+
+def test_latest_android_selects_highest_semver_then_version_code_independently_of_desktop():
+    desktop_targets = ("aarch64-apple-darwin.dmg", "x86_64-apple-darwin.dmg", "x86_64-pc-windows-msvc.exe")
+    selected = releases(
+        github_release(
+            "v3.2.15", published_at="2026-12-20T00:00:00Z",
+            assets=(*(f"Avibe_3.2.15_{t}" for t in desktop_targets), *updater_assets("3.2.15")),
+        ),
+        github_release(
+            "android-v0.1.0-2", published_at="2026-12-24T00:00:00Z", prerelease=True,
+            assets=("Avibe_0.1.0-2_android.apk", "Avibe_0.1.0-2_android.apk.sha256"),
+        ),
+        # Integer versionCode 10 > 2, even if published earlier.
+        github_release(
+            "android-v0.1.0-10", published_at="2026-12-21T00:00:00Z", prerelease=True,
+            assets=("Avibe_0.1.0-10_android.apk", "Avibe_0.1.0-10_android.apk.sha256"),
+        ),
+        # Incomplete newer Android release (missing .sha256) must not split the latest pair.
+        github_release(
+            "android-v0.2.0-11", published_at="2026-12-25T00:00:00Z", prerelease=True,
+            assets=("Avibe_0.2.0-11_android.apk",),
+        ),
+    )
+
+    aliases = mirror.latest_installers(selected)
+    assert aliases["latest/Avibe_android.apk"][0] == "releases/android-v0.1.0-10/Avibe_0.1.0-10_android.apk"
+    assert aliases["latest/Avibe_android.apk.sha256"][0] == "releases/android-v0.1.0-10/Avibe_0.1.0-10_android.apk.sha256"
+    assert aliases["latest/Avibe_aarch64-apple-darwin.dmg"][0] == "releases/v3.2.15/Avibe_3.2.15_aarch64-apple-darwin.dmg"
+
+    # Once 0.2.0-11 ships both assets, SemVer 0.2.0 > 0.1.0 wins.
+    complete_020 = releases(
+        *[],
+        github_release(
+            "android-v0.1.0-10", published_at="2026-12-21T00:00:00Z", prerelease=True,
+            assets=("Avibe_0.1.0-10_android.apk", "Avibe_0.1.0-10_android.apk.sha256"),
+        ),
+        github_release(
+            "android-v0.2.0-11", published_at="2026-12-25T00:00:00Z", prerelease=True,
+            assets=("Avibe_0.2.0-11_android.apk", "Avibe_0.2.0-11_android.apk.sha256"),
+        ),
+    )
+    aliases_020 = mirror.latest_installers(complete_020)
+    assert set(aliases_020) == {"latest/Avibe_android.apk", "latest/Avibe_android.apk.sha256"}
+    assert aliases_020["latest/Avibe_android.apk"][0] == "releases/android-v0.2.0-11/Avibe_0.2.0-11_android.apk"
+    assert aliases_020["latest/Avibe_android.apk.sha256"][0] == "releases/android-v0.2.0-11/Avibe_0.2.0-11_android.apk.sha256"
+
+
+def test_android_release_objects_are_immutable_and_idempotent_across_reconciles(mirror_cycle, capsys):
+    run, items, writes, blobs, digests = mirror_cycle
+    apk = "Avibe_0.1.0-1_android.apk"
+    sha = "Avibe_0.1.0-1_android.apk.sha256"
+    android = github_release(
+        "android-v0.1.0-1", published_at="2026-12-25T00:00:00Z", prerelease=True,
+        assets=(apk, sha),
+        body="<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n",
+    )
+    items.extend([github_release("v1.0.0", published_at="2026-01-01T00:00:00Z"), android])
+    assert run() == 0
+    assert {f"releases/android-v0.1.0-1/{apk}", f"releases/android-v0.1.0-1/{sha}"} <= set(writes)
+    assert {"latest/Avibe_android.apk", "latest/Avibe_android.apk.sha256"} <= set(writes)
+    assert [r["tag"] for r in json.loads(blobs[mirror.INDEX_KEY])["releases"]] == ["v1.0.0"]
+    # Second reconcile with unchanged GitHub state is a complete no-op.
+    assert run() == 0 and writes == []
+    assert blobs["latest/Avibe_android.apk"] == apk.encode()
+    assert blobs["latest/Avibe_android.apk.sha256"] == sha.encode()
+
+    # Mutating an already-mirrored Android APK upstream must fail closed without writing.
+    android["assets"][0]["digest"] = "sha256:" + "1" * 64
+    assert run() == 1 and writes == []
+    assert f"AssetDigestMismatch: android-v0.1.0-1/{apk}" in capsys.readouterr().err
+    assert blobs[f"releases/android-v0.1.0-1/{apk}"] == apk.encode()
+
+    # Removing the Android release retires its digests and clears the stale Android latest/ aliases.
+    items.remove(android)
+    assert run() == 0
+    assert mirror.RETIRED_KEY in writes
+    assert "latest/Avibe_android.apk" not in blobs
+    assert "latest/Avibe_android.apk.sha256" not in blobs
+    # Recreating the same tag with different APK bytes is still rejected via retired digests.
+    items.append(android)
+    assert run() == 1 and writes == []
+    assert f"AssetDigestMismatch: android-v0.1.0-1/{apk}" in capsys.readouterr().err
+
+
+def test_release_mirror_workflow_triggers_only_for_successful_android_dispatches():
+    from tests.test_release_verification import _workflow_value
+
+    wf = workflow("release-mirror.yml")
+    triggers = wf[True]["workflow_run"]["workflows"]
+    assert "Android release APK" in triggers
+    condition = wf["jobs"]["mirror"]["if"]
+    base = {
+        "github.repository": "avibe-bot/avibe",
+        "github.event_name": "workflow_run",
+        "github.event.workflow.path": ".github/workflows/android-release.yml",
+        "github.event.workflow_run.display_title": "Android release APK",
+    }
+    assert _workflow_value(condition, {**base, "github.event.workflow_run.event": "workflow_dispatch",
+                                       "github.event.workflow_run.conclusion": "success"}) is True
+    assert _workflow_value(condition, {**base, "github.event.workflow_run.event": "pull_request",
+                                       "github.event.workflow_run.conclusion": "success"}) is False
+    assert _workflow_value(condition, {**base, "github.event.workflow_run.event": "workflow_dispatch",
+                                       "github.event.workflow_run.conclusion": "failure"}) is False
+    assert _workflow_value(condition, {**base, "github.event.workflow_run.event": "workflow_dispatch",
+                                       "github.event.workflow_run.conclusion": "cancelled"}) is False
+
+
+def test_android_release_tags_are_ignored_by_update_and_release_selectors():
+    from core import update_checker
+    from scripts import release_package_version
+    from vibe import upgrade
+
+    android_release = {
+        "tag_name": "android-v0.1.0-1",
+        "draft": False,
+        "prerelease": True,
+        "body": "<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n",
+    }
+    stable_release = {"tag_name": "v3.2.15", "draft": False, "prerelease": False, "body": "Notes"}
+    assert release_package_version.official_stable_version_key("android-v0.1.0-1") is None
+    assert release_package_version.latest_official_release([android_release, stable_release]) == stable_release
+    assert update_checker._parse_update_notification_policy(android_release["body"]) == (
+        update_checker.UPDATE_NOTIFICATION_POLICY_NONE
+    )
+    index = {
+        "schema_version": 1,
+        "repository": "avibe-bot/avibe",
+        "releases": [{"tag": "android-v0.1.0-1", "prerelease": True, "assets": []}],
+    }
+    assert upgrade.select_latest_prerelease(index, upgrade.DEFAULT_RELEASE_INDEX_URL) is None
