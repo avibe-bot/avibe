@@ -202,12 +202,17 @@ def prepare_rewrite_text(path: str, *, ref: str) -> str:
     return text
 
 
-def _refusal_template(payload: Mapping[str, Any]) -> str | None:
+def _refusal_template(payload: Mapping[str, Any], *, marked: bool = False) -> str | None:
     code = payload.get("code")
     if code == "invalid_text":
         reason = payload.get("reason")
         return REFUSED.get(f"invalid_text.{reason}") if isinstance(reason, str) else None
     if isinstance(code, str) and not code.startswith("invalid_text."):
+        if marked:
+            from core.speaking_texts import T08_ROOM_REFUSED
+
+            if code in T08_ROOM_REFUSED:
+                return T08_ROOM_REFUSED[code]
         return REFUSED.get(code)
     return None
 
@@ -248,13 +253,20 @@ def format_response(
             "kind": body.get("kind") or f"room.{verb}",
             **body,
         }
+        marked = out.pop("speaks_by_send", False) is True
         verb_key = "withdrawn" if out.get("withdrawn", verb == "withdraw") else "rewritten"
-        table = REPLAYED if out.get("replayed") is True else DONE
+        if marked:
+            from core.speaking_texts import T08_ROOM_DONE, T08_ROOM_REPLAYED
+
+            table = T08_ROOM_REPLAYED if out.get("replayed") is True else T08_ROOM_DONE
+        else:
+            table = REPLAYED if out.get("replayed") is True else DONE
         result_ref = out.get("ref")
         if isinstance(result_ref, str) and result_ref:
             out["message"] = table[verb_key].format(ref=result_ref)
         return out, 0
 
+    marked = body.get("speaks_by_send") is True
     code = body.get("code")
     if execution == "execution_unknown" or code == "execution_unknown":
         out = {
@@ -270,13 +282,18 @@ def format_response(
         return out, 1
 
     if code == "service_unavailable" or (code == "deadline_expired" and execution == "not_executed"):
+        service_msg = REFUSED["service_unavailable"]
+        if marked:
+            from core.speaking_texts import T08_ROOM_REFUSED
+
+            service_msg = T08_ROOM_REFUSED["service_unavailable"]
         out = {
             "schema_version": schema_version,
             "ok": False,
             "kind": "error",
             "changed": False,
             "code": "service_unavailable",
-            "message": REFUSED["service_unavailable"],
+            "message": service_msg,
         }
         if "ref" in body:
             out["ref"] = body["ref"]
@@ -301,7 +318,8 @@ def format_response(
         "kind": "error",
         **body,
     }
-    template = _refusal_template(out)
+    out.pop("speaks_by_send", None)
+    template = _refusal_template(out, marked=marked)
     if template is not None:
         try:
             out["message"] = template.format(**_refusal_slots(out, fallback_ref=ref))

@@ -2407,6 +2407,7 @@ async def prepare_messages(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    speaks_by_send: bool = False,
 ) -> PreparedMessages | ProviderError:
     """Transform history and resolve immutable media snapshots as one safe boundary."""
 
@@ -2419,6 +2420,7 @@ async def prepare_messages(
             supports_images=supports_images,
             protocol=protocol,
             endpoint=endpoint,
+            speaks_by_send=speaks_by_send,
         )
         loaded_images = await load_images(transformed.messages, media_loader, cancel)
     except _CancelledDependency:
