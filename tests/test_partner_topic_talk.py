@@ -466,14 +466,18 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
     assert history(engine, sid)[1][0] == 'error' and status(owner, sid) == 'idle'
 
 
-def test_person_stop_retires_unwritten_topic_privately(talk):
-    """MESSAGE-DELIVERY-022: settle the private topic without replay or a shared queue row."""
+def test_person_stop_retires_unwritten_topic_privately(talk, management_http, published):
+    """MESSAGE-DELIVERY-022: only the originating topic message carries the unsent fact."""
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
-    from vibe.i18n import t
+    from tests.test_partner_topic_media import upload
 
     engine, owner, wakes = talk
-    sid = create(owner)
-    send(owner, sid)
+    sid, other = create(owner), create(owner)
+    url = f'/api/sessions/{sid}'
+    card = upload(owner, sid)
+    quote = '> private quote\n\ncheck the file'
+    body = {'text': quote, 'content': {'attachments': [card]}, 'metadata': {'client_message_id': 'original'}}
+    original = owner('POST', url + '/messages', payload=body).get_json()
     start(engine, wakes)
     partner_id = wakes[0]['session_id']
     manager = SessionTurnManager(_Controller(), build_context=_context)
@@ -486,7 +490,75 @@ def test_person_stop_retires_unwritten_topic_privately(talk):
         assert store.get_delivery(conn, wakes[0]['id'])['state'] == 'retired'
         assert not store.list_queued(conn, partner_id, include_steering=True)
     assert status(owner, sid) == 'idle'
-    assert history(engine, sid)[1] == ('error', t('partnerTopic.personStopped', 'en'))
+    assert history(engine, sid) == [('user', quote)]  # also readable on downgrade
+    assert original['delivery_pending'] and 'unsent' not in original
+    assert ('queue.updated', {'session_id': sid}) not in published
+    item, = [data for event, data in published if event == 'message.updated' and data['id'] == original['id']]
+    duplicate = owner('POST', url + '/messages', payload=body).get_json()
+    for msg in (item, duplicate, *(owner('GET', url + suffix).get_json()['messages'][0]
+                                   for suffix in ('/messages', '/bootstrap'))):
+        assert msg['id'] == original['id'] and msg['unsent'] is True and not msg.get('delivery_pending')
+        assert msg['text'] == quote and msg['content']['attachments'] == [card]
+    for foreign in (partner_id, other, sid):
+        base = f'/api/sessions/{foreign}'
+        assert not owner('GET', base + '/queue').get_json()['queued']
+        if foreign != sid:
+            assert original['id'] not in owner('GET', base + '/messages').text
+    for denied in (management_http('member'), management_http('owner', access_source='organization_group')):
+        for suffix in ('/messages', '/bootstrap', '/messages/find?q=private'):
+            assert denied('GET', url + suffix).status_code == 404
+    body['metadata']['client_message_id'] = 'resend:' + item['id']
+    one, two = [page('POST', url + '/messages', payload=body).get_json() for page in (owner, management_http('owner'))]
+    assert original['id'] != one['id'] == two['id']
+    assert original['delivery_id'] != one['delivery_id'] == two['delivery_id']
+    assert one['session_id'] == sid and one['text'] == quote and one['content']['attachments'] == [card]
+    assert wakes[-1]['session_id'] == partner_id and len(history(engine, sid)) == 2
+    assert 'unsent' not in one and one['delivery_pending']
+    assert status(owner, sid) == 'running'
+
+
+@pytest.mark.parametrize('case', ['refused', 'forced', 'exhausted', 'unknown'])
+def test_topic_only_final_proven_no_write_is_unsent(talk, published, case):
+    from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+
+    engine, owner, wakes = talk
+    sid = create(owner)
+    question = send(owner, sid)
+    delivery, = wakes
+    did = delivery['id']
+    manager = SessionTurnManager(_Controller(), build_context=_context)
+    manager._engine = engine
+    if case == 'refused':
+        with run_update_event_transaction(engine) as conn:
+            assert store.retire_not_written(conn, delivery['session_id'], did, reason='invalid_input_before_fifo_claim')
+    else:
+        tid = start(engine, wakes)
+        if case == 'unknown':
+            with engine.begin() as conn:
+                assert store.mark_start_unknown(conn, tid, expected_version=store.get_turn(conn, tid)['version'],
+                                                receipt={'reason': 'lost_receipt'})
+            manager._active_identity = lambda *_: None
+            assert asyncio.run(manager.cancel(delivery['session_id'], person_stop=True))['ok']
+        elif case == 'forced':
+            manager._settle_durable_prewrite_failure(tid, outcome='invalid_input', failure_evidence={'retire_input': True})
+        else:
+            for attempt in range(3):
+                manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result')
+                if attempt < 2:
+                    assert status(owner, sid) == 'running'
+                    with engine.connect() as conn:
+                        retry = store.get_delivery(conn, did)
+                    assert retry['state'] == 'queued'
+                    tid = start(engine, [retry], tid=f'retry_{attempt}')
+    assert status(owner, sid) == 'idle'
+    row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'][0]
+    assert row['id'] == question['id'] and not row.get('delivery_pending')
+    assert bool(row.get('unsent')) == (case != 'unknown')
+    if case != 'unknown':
+        assert history(engine, sid) == [('user', 'A question')]
+        assert any(e == 'message.updated' and r.get('unsent') for e, r in published)
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, did)['state'] == 'retired'
 
 
 @pytest.mark.parametrize('claimed', [False, True])
