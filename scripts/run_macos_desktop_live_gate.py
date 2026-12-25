@@ -37,6 +37,7 @@ ROLLBACK_BACKUP_NAME = ".avibe-rollback-previous.app"
 # diagnostic branches may narrow to way-back rows alone.
 ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK = False
 POST_ROLLED_BACK_HANG_SECONDS = 90.0
+HARD_CASE_OBSERVE_SECONDS = 5.0
 SENTINEL_FILE_REL = Path("state/macgate-sentinel.json")
 _COMP = r"(?:0|[1-9][0-9]{0,3})"
 STABLE_TAG_RE = re.compile(rf"\Av({_COMP}\.{_COMP}\.{_COMP})\Z")
@@ -1140,6 +1141,55 @@ def _run_rollback_way_back_row(
         _cleanup_rollback_row(row_name, sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
+def _assert_unapproved_hard_case_occurred(
+    row_name: str,
+    sub_root: Path,
+    orig_app_pid: int,
+    target_app_pids: set[int],
+    *,
+    observe_seconds: float = HARD_CASE_OBSERVE_SECONDS,
+    poll_interval: float = 0.5,
+) -> dict[str, Any]:
+    """After the old target app exits, observe for `observe_seconds` and verify no
+    restored app comes up by itself. If macOS lets `/usr/bin/open` start the restored app
+    on this runner, fail as an `arrangement_failure` (not a product defect)."""
+    deadline = time.monotonic() + observe_seconds
+    open_pids: set[int] = set()
+    open_still_running = False
+    while True:
+        diag = _ps_diag(sub_root)
+        cur_open = [
+            r["pid"]
+            for r in diag
+            if r["role"] == "other" and r["runtime_slot"] is None and "/usr/bin/open " in r["command"]
+        ]
+        open_pids.update(cur_open)
+        open_still_running = bool(cur_open)
+        auto_restored = _select_restored_app_pid(_ps_case(sub_root), orig_app_pid, target_app_pids)
+        if auto_restored is not None:
+            raise GateError(
+                f"{row_name}_hard_case_did_not_occur",
+                "arrangement_failure",
+                {
+                    "reason": "restored_app_started_by_itself",
+                    "restored_app_pid": auto_restored,
+                    "open_still_running": open_still_running,
+                    "open_pids_observed": sorted(open_pids),
+                    "process_details": diag,
+                },
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+    return {
+        "observed_seconds": observe_seconds,
+        "auto_restored_app_detected": False,
+        "open_still_running": open_still_running,
+        "open_pids_observed": sorted(open_pids),
+    }
+
+
 def _run_rollback_unapproved_exits_cleanly_row(
     plan: dict[str, Any],
     ref: dict[str, Any],
@@ -1200,6 +1250,7 @@ def _run_rollback_unapproved_exits_cleanly_row(
             f"{row_name}_target_exit_within_30s",
             sub_root,
         )
+        hard_case_proof = _assert_unapproved_hard_case_occurred(row_name, sub_root, ps_before["app"], target_app_pids)
         intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
         if base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != orig["binary_sha256"]:
             raise GateError(f"{row_name}_restored_binary_sha256_mismatch", "product_failure")
@@ -1216,6 +1267,8 @@ def _run_rollback_unapproved_exits_cleanly_row(
             "initial_app_quarantine": orig["initial_app_quarantine"],
             "obstacle_path": obstacle_path,
             "target_app_pids": sorted(target_app_pids),
+            "hard_case_proof": hard_case_proof,
+            "reopened_via": "program file",
             "reopened_app_pid": reopened.pid,
             "skipped_version": target_spec.desktop_version,
             "rollback_record": cleanup_snap["record"],
@@ -1485,7 +1538,6 @@ def run_rollback(
     row_specs: list[tuple[str, Callable[[], dict[str, Any]]]] = [
         ("way_back_complete_no_quarantine", lambda: _run_rollback_way_back_row("way_back_complete_no_quarantine", plan, ref, case_root / "row-way-back-none", dl_dir, token=token, kill_target_service=False, quarantine_mode="none")),
         ("way_back_complete_approved", lambda: _run_rollback_way_back_row("way_back_complete_approved", plan, ref, case_root / "row-way-back-approved", dl_dir, token=token, kill_target_service=False, quarantine_mode="approved")),
-        ("way_back_unapproved_exits_cleanly", lambda: _run_rollback_unapproved_exits_cleanly_row(plan, ref, case_root / "row-way-back-unapproved", dl_dir, token=token)),
         ("way_back_launched_service_stopped", lambda: _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True, quarantine_mode="none")),
     ]
     if ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK:
@@ -1497,6 +1549,10 @@ def run_rollback(
             ("refused_port_occupied", lambda: _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token)),
             ("quit_during_30s_wait", lambda: _run_rollback_quit_during_wait_row(plan, ref, case_root / "row-quit-wait", dl_dir, token=token)),
         ])
+    # Run the unapproved-quarantine row last so an unclosed macOS prompt cannot sit over later rows.
+    row_specs.append(
+        ("way_back_unapproved_exits_cleanly", lambda: _run_rollback_unapproved_exits_cleanly_row(plan, ref, case_root / "row-way-back-unapproved", dl_dir, token=token))
+    )
     failed_rows: list[str] = []
     for name, fn in row_specs:
         row_started = time.monotonic()
@@ -1512,7 +1568,9 @@ def run_rollback(
         if on_row_done is not None:
             on_row_done(summary)
     if failed_rows:
-        raise GateError("rollback_rows_failed", "product_failure", {"failed_rows": failed_rows})
+        failed_classes = {rows[n].get("classification") for n in failed_rows}
+        top_class = "arrangement_failure" if failed_classes == {"arrangement_failure"} else "product_failure"
+        raise GateError("rollback_rows_failed", top_class, {"failed_rows": failed_rows})
     return summary
 
 
