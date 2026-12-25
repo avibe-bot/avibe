@@ -184,11 +184,13 @@ export async function claimUnacknowledgedSends(
     for (const send of storedSends(sessionId)) {
       const release = manager ? await take(manager, send.clientId) : () => {};
       if (!release) continue;
-      if (decide(send)) {
-        forgetUnacknowledgedSend(sessionId, send.clientId);
-        setTimeout(release, TAKEN_MS);
-      } else {
-        release();
+      let decided = false;
+      try {
+        decided = decide(send);
+        if (decided) forgetUnacknowledgedSend(sessionId, send.clientId);
+      } finally {
+        if (decided) setTimeout(release, TAKEN_MS);
+        else release();
       }
     }
   };

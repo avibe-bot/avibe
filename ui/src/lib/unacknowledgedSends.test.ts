@@ -157,8 +157,12 @@ describe('a send left by a page that is gone', () => {
     await vi.waitFor(() => expect(held.size).toBe(0));
   });
 
-  it('stays for the next page when this one could not take it', async () => {
-    await claimUnacknowledgedSends(SESSION, () => false);
+  it.each([
+    ['could not take it', () => false],
+    ['failed on it', () => { throw new Error('no composer'); }],
+  ])('stays for the next page when this one %s', async (_name, decide) => {
+    await claimUnacknowledgedSends(SESSION, decide).catch(() => undefined);
+    await vi.waitFor(() => expect(held.size).toBe(0));
     const next = vi.fn(() => true);
     await claimUnacknowledgedSends(SESSION, next);
     expect(next).toHaveBeenCalledTimes(1);
