@@ -210,7 +210,7 @@ def test_catalog_and_projection_keep_existing_global_diagnostics_floor(engine, r
     write(engine, event)
     with engine.begin() as conn:
         compact(conn, event)
-    remote = AuthorizationContext(is_remote=True, instance_role=role)
+    remote = AuthorizationContext(is_remote=True, instance_role=role, subject="user", instance_access_source=role)
     for query in (
         "SELECT entries_json FROM skill_catalogs",
         "SELECT content_json FROM skill_events",
@@ -218,7 +218,8 @@ def test_catalog_and_projection_keep_existing_global_diagnostics_floor(engine, r
         "SELECT skill_catalog_content(e.content_json,e.event_type,e.visibility,c.entries_json) "
         "FROM agent_events e JOIN skill_catalogs c ON 1=1",
     ):
-        if role in {"owner", "member"}:
+        # Raw events hold the steps of every chat: a Member reads them through ``skill_events``.
+        if role == "owner" or (role == "member" and "agent_events" not in query):
             assert len(run_read_only_query(query, page_request=None, user_context=remote).rows) == 1
         else:
             with pytest.raises(ReadOnlyQueryError):

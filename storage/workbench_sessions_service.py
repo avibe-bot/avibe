@@ -505,6 +505,22 @@ def list_project_sessions_for_cli(
     return _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
 
 
+def can_read_session(
+    conn: Connection, context: AuthorizationContext, session_id: str, *, bot_conversation: bool = False, bot: bool | None = None,
+) -> bool:
+    """Whether this person may read a chat. The page asks here, and so does SQL in a Turn that runs for him."""
+    if bot is None:
+        bot = is_bot_session(conn, session_id)
+    if bot and not context.is_instance_owner and not bot_conversation:
+        return False
+    if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
+        return project_access_service.role_allows(
+            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
+            "viewer",
+        )
+    return True
+
+
 def get_session(
     conn: Connection,
     session_id: str,
@@ -521,14 +537,8 @@ def get_session(
     if row is None:
         raise LookupError(f"Session not found: {session_id}")
     bot = is_bot_session(conn, session_id)
-    if bot and not context.is_instance_owner and not bot_conversation:
+    if not can_read_session(conn, context, session_id, bot_conversation=bot_conversation, bot=bot):
         raise LookupError(f"Session not found: {session_id}")
-    if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
-        if not project_access_service.role_allows(
-            project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
-            "viewer",
-        ):
-            raise LookupError(f"Session not found: {session_id}")
     if reply_admission is not None:
         row = dict(row)
         reply_admission.generation = message_revisions.web_generation(row.pop('_revision_setting'))

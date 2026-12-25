@@ -95,7 +95,9 @@ async def test_earlier_record_turn_dispatch_and_raw_ledger_share_membership(engi
     from vibe.authorization import AuthorizationContext, instance_owner_context
     viewer = AuthorizationContext(instance_role='viewer')
     for name in ('messages', 'transcript', 'turns'):
-        assert sql(engine, f'SELECT * FROM {name}', viewer) == sql(engine, f'SELECT * FROM {name}')
+        # The same cut for whoever may read the Session. He has its words, not what is stored beside them.
+        shown = 'id, content_text' if name == 'messages' else '*'
+        assert sql(engine, f'SELECT {shown} FROM {name}', viewer) == sql(engine, f'SELECT {shown} FROM {name}')
     with pytest.raises(ReadOnlyQueryError):
         sql(engine, 'SELECT * FROM agent_events', viewer)
     for creation_window in (False, True):
