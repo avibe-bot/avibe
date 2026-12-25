@@ -18,6 +18,7 @@ import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../l
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
 import { formatLocalClockTime, formatLocalDateTime } from '../../lib/relativeTime';
+import { formatQuotaNoticeBody } from '../../lib/quotaNotice';
 import { resultFooterParts } from '../../lib/resultFooter';
 import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKey, vaultCallbackStatusKey } from '../../lib/chatTrigger';
 import { AnnotationMessage } from './AnnotationMessage';
@@ -339,7 +340,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     );
   }
 
-  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
+  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness' && row.kind !== 'goesOn') {
     return (
       <div
         data-message-id={message.id}
@@ -400,7 +401,7 @@ const MessageRowInner = memo(function MessageRowInner({
   followingTailRef,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
@@ -696,6 +697,19 @@ const MessageRowInner = memo(function MessageRowInner({
     );
   }
 
+  // ----- The Session goes on by itself after a failed run: the same quiet line -----
+  if (row.kind === 'goesOn') {
+    const goesOnTime = formatLocalClockTime(message.created_at);
+    return (
+      <div data-message-id={message.id} data-goes-on="" className={rowClass('my-1 justify-center')}>
+        <span className="inline-flex max-w-[min(92%,640px)] flex-wrap items-center justify-center gap-x-2 text-center text-[11px] text-muted">
+          <span className="break-words">{t('chat.source.turnCarry.goesOn')}</span>
+          {goesOnTime && <time dateTime={message.created_at} className="shrink-0 tabular-nums">{goesOnTime}</time>}
+        </span>
+      </div>
+    );
+  }
+
   // ----- Partner profile change: quiet centered line with server-supplied text -----
   if (isBotProfileChangedNotice(message)) {
     const body = (message.text || resultPresentation.body).trim();
@@ -744,6 +758,9 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
+    const notifyBody = findQuery
+      ? resultPresentation.body
+      : (formatQuotaNoticeBody(message, t, i18n?.language ?? '') ?? resultPresentation.body);
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -755,11 +772,11 @@ const MessageRowInner = memo(function MessageRowInner({
                 {vaultStatusKey && (
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
-                {resultPresentation.body && (
+                {notifyBody && (
                   <span className="font-normal text-gold-ink/80">
                     {' · '}
                     {findQuery
-                      ? splitTextForFind(resultPresentation.body, findQuery, findActiveOccurrence).map((part, idx) =>
+                      ? splitTextForFind(notifyBody, findQuery, findActiveOccurrence).map((part, idx) =>
                           part.kind === 'plain' ? (
                             <Fragment key={idx}>{part.text}</Fragment>
                           ) : (
@@ -776,7 +793,7 @@ const MessageRowInner = memo(function MessageRowInner({
                             </mark>
                           ),
                         )
-                      : resultPresentation.body}
+                      : notifyBody}
                   </span>
                 )}
               </span>

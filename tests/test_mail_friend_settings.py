@@ -1,0 +1,616 @@
+"""PERMISSIONS-013: local entry IDs, proposal authority and the direct-owner API."""
+from argparse import Namespace
+from dataclasses import replace
+from datetime import datetime
+from math import nextafter
+from time import monotonic
+import json
+
+import pytest
+from sqlalchemy import event, select
+
+from config.v2_config import V2Config
+from core import inbox_events, mail_lines, mail_names
+from core.handlers.mail import execute_mail
+from core.mail_friends import Friends
+from core.runtime_work import RuntimeWorkLane, _EVENT_LANES
+from storage import models
+from tests.test_mail_exchange import homes as homes
+from tests.test_mail_friends import _ask, _next, _only, _rows, _two
+from tests.test_member_management_parity import management_http  # noqa: F401
+from tests.ui_server_test_helpers import csrf_headers
+from vibe import internal_client, ui_server
+from vibe.authorization import AuthorizationContext, can_receive_workbench_event, instance_owner_context
+from vibe.mail_friends import request_friends
+
+ROOT = "/api/mail/friends"
+VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "block", "unblock")
+
+
+def _api(homes, home, action="list", status=200, **kwargs):
+    engine = homes.use(home).engine
+    value, code = request_friends(lambda: engine, instance_owner_context(), action, kwargs)
+    assert code == status, value
+    return value
+
+
+def _propose(homes, address="bob@two", note="a reason", session="ses_alice", **extra):
+    args = Namespace(mail_command="propose", address=address, note=note, **extra)
+    return execute_mail(homes.use("One").engine, session, args)
+
+
+def _pause(book):
+    with book.store.engine.begin() as conn:
+        conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
+
+
+def _lines(book, bot):
+    with book.store.engine.connect() as conn:
+        c = models.mail_friend_work
+        return [json.loads(line) for line in conn.scalars(select(c.c.payload_json).filter_by(
+            backend_origin="", local_instance_id=bot, kind="notice").order_by(c.c.due_at))]
+
+
+def test_direct_owner_only_release_guard_and_no_store_on_both_reads_and_all_writes(management_http, monkeypatch):
+    for role, source in (("viewer", None), ("member", None), ("owner", "organization_group")):
+        call = management_http(role, access_source=source)
+        for path in (ROOT, ROOT + "/count", "/api/mail/quiet", "/api/mail/quiet/letter?id=local"):
+            assert call("GET", path).status_code == 403
+        assert call("POST", "/api/mail/quiet/hand_over", payload={"id": "local"}).status_code == 403
+        for verb in VERBS:
+            assert call("POST", ROOT + "/" + verb, payload={}).status_code == 403
+    client = ui_server.app.test_client()
+    headers = csrf_headers(client)
+    for path in (ROOT, ROOT + "/count"):
+        response = client.get(path)
+        assert response.status_code == 200 and response.get_json() == dict(available=False, reason="not_offered")
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert client.get(path + "?session=ses_main").status_code == 403
+        assert client.request("GET", path, headers={"X-Avibe-Session-Id": "ses_main"}).status_code == 403
+    for verb in VERBS:
+        path = ROOT + "/" + verb
+        response = client.request("POST", path, headers=headers, json={})
+        assert response.status_code == 409 and response.get_json() == {"error": "not_offered"}
+        assert client.request("POST", path, headers=headers, json={"session": "ses_main"}).status_code == 403
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_kind = "personal"
+    config.save()
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    assert client.get(ROOT + "/count").get_json() == {"waiting": 0}
+    assert client.get("/api/mail/quiet").get_json() == {"count": 0, "senders": []}
+    assert client.get("/api/mail/quiet/letter?id=a&id=b").status_code == 403
+    assert client.get("/api/mail/quiet/letter?id=missing").status_code == 409
+    assert client.request("POST", "/api/mail/quiet/hand_over", headers=headers, json={"id": "missing"}).status_code == 409
+    assert client.get(ROOT).get_json() == dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
+    for data, error in [({"address": "x"}, "invalid_address"), ({"address": "bob@two", "note": "n\nx"}, "invalid_request"),
+                        ({"address": "bob@two", "confirmed": 1}, "invalid_request"),
+                        ({"address": "bob@two", "note": "x" * 101}, "invalid_request")]:
+        response = client.request("POST", ROOT + "/add", headers=headers, json=data)
+        assert response.status_code == 422 and response.get_json() == {"error": error}
+
+
+def test_proposal_is_local_bound_to_the_actual_bot_and_does_not_grant_mail(homes):
+    one, _ = _two(homes)
+    calls = homes.relay.calls.copy()
+    for session in ("", "ses_disabled", "ses_missing"):
+        assert _propose(homes, session=session)["code"] == "not_a_bot"
+    assert _propose(homes, from_bot="bob")["code"] == "invalid_arguments"
+    assert _propose(homes, address="bob@one")["code"] == "self"
+    assert _propose(homes, address="main")["code"] == "invalid_address"
+    assert _propose(homes, note="why\nnot")["code"] == "too_long"
+    assert _propose(homes, note="x" * 101)["code"] == "too_long"
+    assert _propose(homes, address="Bob@TWO.avibe.email") == dict(schema_version=1, ok=True, kind="mail.propose", to="bob@two")
+    assert _propose(homes, address="else@two", session="ses_bob")["code"] == "already_asked"
+    assert _api(homes, "One", "count") == {"waiting": 1}
+    proposal, = _api(homes, "One")["proposals"]
+    assert proposal == dict(id=proposal["id"], bot="alice", name="alice", session="ses_alice", address="bob@two",
+                            reason="a reason", at=homes.relay.now.isoformat())
+    assert not one.current().dirty and not _rows(one, "request")
+    for i in range(19):
+        assert _propose(homes, address=f"desk@other{i}")["ok"]
+    assert _propose(homes, address="desk@extra")["code"] == "limit"
+    assert _api(homes, "One", "count") == {"waiting": 20} and homes.relay.calls == calls
+    assert _api(homes, "One", "answer", id=proposal["id"], answer="decline") == {}
+    assert _lines(one, "alice") == ["Your user did not add bob@two."] and not _lines(one, "bob")
+    assert _api(homes, "One", "answer", 409, id=proposal["id"], answer="agree") == {"error": "changed"}
+    homes.relay.advance(30 * 86400)
+    assert _api(homes, "One", "count") == {"waiting": 0}
+    Friends(homes.store("One")).expire()
+    one.expire()
+    assert len(_lines(one, "alice")) == 20 and homes.relay.calls == calls
+    with one.store.engine.begin() as conn:
+        mail_names.close_mailbox(conn, "alice", homes.relay.now)
+    assert _propose(homes)["code"] == "no_own_mailbox"
+    _pause(one)
+    assert _propose(homes)["code"] == "mailbox_disabled"
+
+
+def test_owner_approval_and_promotion_notify_once_then_private_removal_and_explicit_readd(homes, monkeypatch):
+    one, two = _two(homes)
+    events = []
+    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
+    monkeypatch.setattr(internal_client, "publish_event_sync", lambda topic, data, **kw: events.append((topic, data)))
+    assert _propose(homes)["ok"]
+    proposal, = _api(homes, "One")["proposals"]
+    sent = _api(homes, "One", "answer", id=proposal["id"], answer="agree")
+    assert sent == dict(id=sent["id"], address="bob@two", avibe="two", by=dict(kind="bot", bot="alice", name="alice"),
+                        name=None, named=False,
+                        at=homes.relay.now.isoformat(), note="a reason", state="waiting")
+    assert proposal["id"] != sent["id"] != _only(one).request
+    assert _api(homes, "One")["sent"] == [sent] and not _api(homes, "One")["proposals"]
+    assert not _lines(one, "alice")
+    assert _api(homes, "One", "remove", 409, id=sent["id"]) == {"error": "changed"}
+    _next(homes, "One")
+    _next(homes, "Two")
+    req, = _api(homes, "Two")["requests"]
+    assert req["id"] != _only(one).request and req["address"] == "alice@one" and req["wants"] == dict(bot="bob", name="bob")
+    assert req["note"] == "a reason" and req["warning"] is None and req["key_changed_on"] is None
+    assert _api(homes, "Two", "count") == {"waiting": 1}
+    friend = _api(homes, "Two", "answer", id=req["id"], answer="agree")
+    assert friend["added_by"] == dict(kind="them", bot=None, name=None) and friend["name"] is None
+    assert friend["state"] == "friend" and friend["id"] != req["id"]
+    assert _lines(two, "bob") == ["New friend: alice@one."]
+    _next(homes, "Two")
+    _next(homes, "One")
+    assert _lines(one, "alice") == ["Your friend request was accepted: bob@two."]
+    accepted, = _api(homes, "One")["friends"]
+    assert accepted["id"] == sent["id"]
+    assert _api(homes, "One", "withdraw", 409, id=sent["id"]) == {"error": "changed"}
+    assert len(events) == 5
+    topic = "mail.friends.updated"
+    assert all(name == topic and set(data) == {"_event_id"} for name, data in events)
+    assert set(_EVENT_LANES[topic]) == {RuntimeWorkLane.MAIL_EXCHANGE, RuntimeWorkLane.MAIL_NOTICES}
+    assert can_receive_workbench_event(instance_owner_context(), topic)
+    assert not can_receive_workbench_event(AuthorizationContext(is_remote=True, instance_role="member"), topic)
+    calls = homes.relay.calls.copy()
+    edited = _api(homes, "Two", "edit", id=friend["id"], name="Mine", remark="private")
+    assert edited["name"] == "Mine" and edited["remark"] == "private" and edited["named"]
+    assert edited["id"] == friend["id"]
+    assert _api(homes, "Two", "remove", id=friend["id"]) == {}
+    ended = _only(two)
+    assert ended.state == "ended" and not any((ended.request, ended.key_id, ended.seal_key, ended.sign_key, ended.label))
+    assert not _api(homes, "Two")["friends"] and homes.relay.calls == calls
+    homes.relay.advance(86400)
+    added = _api(homes, "Two", "add", address="alice@one")
+    assert added["state"] == "waiting" and added["named"] and added["name"] == "Mine"
+    assert added["id"] != friend["id"]
+    assert _api(homes, "Two", "withdraw", 409, id=friend["id"]) == {"error": "changed"}
+    assert _only(two).remark == "private"
+    with two.store.engine.connect() as conn:
+        assert conn.scalar(select(models.mail_pins.c.key_since)) == friend["key_since"]
+    _api(homes, "Two", "withdraw", id=added["id"])
+    homes.relay.advance(30 * 86400)
+    two.expire()
+    with two.store.engine.connect() as conn:
+        assert not conn.scalar(select(models.mail_friends.c.instance_id))
+
+
+def test_unanswered_resend_by_number_and_local_withdrawal(homes):
+    one, _ = _two(homes)
+    _propose(homes)
+    proposal, = _api(homes, "One")["proposals"]
+    sent = _api(homes, "One", "answer", id=proposal["id"], answer="agree")
+    assert _api(homes, "One", "again", 409, id=sent["id"]) == {"error": "changed"}
+    homes.relay.advance(30 * 86400)
+    one.expire()
+    assert _lines(one, "alice") == [
+        "The friend request to bob@two got no answer within 30 days. It is not sent again by itself."]
+    expired, = _api(homes, "One")["sent"]
+    assert expired["state"] == "no_answer" and expired["id"] == sent["id"]
+    homes.relay.keys["Two"] = replace(homes.relay.keys["Two"], label="renamed")
+    again = _api(homes, "One", "again", id=expired["id"])
+    assert again["id"] == sent["id"]
+    assert again["state"] == "waiting" and again["address"] == "bob@renamed" and again["by"] == sent["by"]
+    calls = homes.relay.calls.copy()
+    assert _api(homes, "One", "withdraw", id=again["id"]) == {}
+    assert not _api(homes, "One")["sent"] and homes.relay.calls == calls
+
+
+def test_request_block_and_unblock_are_local_and_never_make_a_friend(homes):
+    _, two, entry = _ask(homes)
+    calls = homes.relay.calls.copy()
+    assert _api(homes, "Two", "answer", id=entry, answer="block") == {}
+    blocked, = _api(homes, "Two")["blocked"]
+    assert blocked["address"] == "alice@one" and not _rows(two, "yes")
+    assert _api(homes, "Two", "unblock", id=blocked["id"]) == {}
+    assert not _api(homes, "Two")["friends"] and homes.relay.calls == calls
+    assert _api(homes, "Two", "unblock", 409, id=blocked["id"]) == {"error": "changed"}
+
+
+def test_original_alias_wins_before_lookup_and_warns_on_request(homes):
+    one, two = _two(homes)
+    peer = replace(homes.relay.keys["One"], instance_id="First")
+    two.add(peer, "desk")
+    with two.store.engine.begin() as conn:
+        conn.execute(models.mail_friends.update().filter_by(instance_id="First").values(state="friend", label="prior"))
+    calls = homes.relay.calls.copy()
+    assert _api(homes, "Two", "add", 409, address="alice@one")["error"] == "already_friend"
+    assert calls == homes.relay.calls
+    one.add(homes.relay.keys["Two"], "bob", proposer="alice")
+    _next(homes, "One")
+    _next(homes, "Two")
+    incoming, = _api(homes, "Two")["requests"]
+    assert incoming["warning"] == dict(kind="other_avibe", friend="desk@prior")
+    assert _api(homes, "Two", "answer", id=incoming["id"], answer="dismiss") == {}
+    assert not _api(homes, "Two")["requests"] and not _lines(two, "bob")
+
+
+def test_release_removed_during_directory_call_cannot_create_a_friend_or_publish(homes, monkeypatch):
+    one, _ = _two(homes)
+    events = []
+    monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: events.append(1))
+    homes.relay.after["lookup"] = lambda: _pause(one)
+    assert _api(homes, "One", "add", 409, address="bob@two") == {"error": "not_offered"}
+    assert _api(homes, "One") == _api(homes, "One", "count") == dict(available=False, reason="not_offered")
+    assert not _rows(one, "request") and not events
+
+
+def test_rollback_never_announces_a_friend_or_leaves_a_line(homes, monkeypatch):
+    _, two, entry = _ask(homes)
+    events = []
+    monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: events.append(1))
+    original = mail_lines.enqueue
+
+    def interrupted(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(mail_lines, "enqueue", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _api(homes, "Two", "answer", id=entry, answer="agree")
+    assert not events and not _lines(two, "bob")
+    assert _api(homes, "Two", "count")["waiting"] == 1 and not _api(homes, "Two")["friends"]
+
+
+def test_count_and_used_are_two_bounded_indexed_reads_not_one_per_name(homes):
+    homes.start()
+    for _ in range(2):
+        homes.send()
+        _next(homes, "Two")
+    engine = homes.use("Two").engine
+    plans = []
+
+    def capture(conn, cursor, sql, args, *rest):
+        if sql.startswith("SELECT") and ("mail_friend_work" in sql or "mail_letters" in sql):
+            plans.append([r[3] for r in cursor.connection.execute("EXPLAIN QUERY PLAN " + sql, args)])
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert _api(homes, "Two", "count") == {"waiting": 0}
+        with engine.connect() as conn:
+            boxes = mail_names.list_mailboxes(conn, "https://backend.test", "Two")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    count, sent, used = plans
+    assert any("SEARCH mail_outbox" in s for s in sent), sent
+    assert any("SEARCH mail_friend_work" in s and "ix_mail_friend_work_due" in s for s in count), count
+    assert any("SEARCH mail_letters" in s and "to_bot=" in s for s in used), used
+    assert not any("SCAN mail_" in s for s in count + used)
+    counts = {name["name"]: name["used"] for bot in boxes for name in bot["names"]}
+    assert counts["bob"] == 1 and counts["alice"] == 0
+    plans.clear()
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        friend, = _api(homes, "Two")["friends"]
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    history, = [plan for plan in plans if any("mail_letters" in step for step in plan)]
+    assert all(any("SEARCH mail_letters" in s and key in s for s in history) for key in ("to_bot=", "from_bot="))
+    assert not any("SCAN mail_letters" in s for s in history)
+    assert friend["with"] == [dict(bot="bob", name="bob", letters=2, last=friend["last"])] and friend["last"]
+
+
+def test_preview_bound_to_the_avibe_not_the_mailbox_and_add_reuses_only_a_recent_lookup(homes, monkeypatch):
+    from vibe import mail_friends
+
+    one, _ = _two(homes)
+    from types import SimpleNamespace
+    from core import mail_relay
+
+    # The relay compares the lookup deadline to its own clock. Keep the two
+    # on one time base without patching the process-wide clock.
+    clock = [1000.0]
+    monkeypatch.setattr(mail_friends, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mail_relay, "time", SimpleNamespace(monotonic=mail_friends.monotonic))
+    server = homes.relay
+    before = server.calls["lookup"]
+    assert _api(homes, "One", "find", address="bob@one") == {"result": "self"}
+    assert _api(homes, "One", "find", address="absent@two") == dict(result="found", avibe="two", same_owner=None)
+    clock[0] = 1059.0
+    assert _api(homes, "One", "find", address="bob@two")["result"] == "found"
+    assert server.calls["lookup"] == before + 1
+    clock[0] = 1061.0
+    server.override["lookup"] = 200, dict(**vars(server.keys["Two"]), same_owner=False)
+    assert _api(homes, "One", "find", address="desk@two")["same_owner"] is False
+    sent = _api(homes, "One", "add", address="bob@two", name="Mine")
+    assert sent["named"] and sent["name"] == "Mine" and _only(one).same_owner is False
+    assert _api(homes, "One", "find", address="desk@two") == dict(result="known", kind="sent", id=sent["id"], name="Mine")
+    assert server.calls["lookup"] == before + 2
+    assert _api(homes, "One", "edit", 422, id=sent["id"], remark="a" * 201) == {"error": "invalid_request"}
+    assert _api(homes, "One", "edit", id=sent["id"], name="")["name"] is None
+
+
+def test_owner_preview_budget_cannot_spend_a_letter_bucket_and_rejects_non_boolean_claim(homes, monkeypatch):
+    from vibe import mail_friends
+
+    _two(homes)
+    # Adding 60 crosses a precision boundary and rounds up before subtraction.
+    now = nextafter(2**32 - 30, 0)
+    monkeypatch.setattr(mail_friends, "monotonic", lambda: now)
+    server = homes.relay
+    server.override["lookup"] = 200, dict(**vars(server.keys["Two"]), same_owner=1)
+    assert _api(homes, "One", "find", 503, address="bob@two") == {"error": "later"}
+    del server.override["lookup"]
+    for i in range(19):
+        assert _api(homes, "One", "find", 409, address=f"desk@missing{i}") == {"error": "unknown_avibe"}
+    assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "limit", "retry_after": 60}
+    assert "lookup" not in homes.use("One").limits
+    assert _api(homes, "One", "add", address="bob@two")["state"] == "waiting"
+
+
+def test_confirmation_supplies_display_name_once_and_private_name_wins(homes):
+    one, two = _two(homes)
+    with two.store.engine.begin() as conn:
+        table = models.agents
+        conn.execute(table.update().where(table.c.metadata_json.contains('"handle": "bob"')).values(
+            metadata_json=json.dumps({"bot": {"handle": "bob", "display_name": "Bob Desk"}})))
+    _api(homes, "One", "add", address="bob@two", name="My desk")
+    _next(homes, "One")
+    _next(homes, "Two")
+    request, = _api(homes, "Two")["requests"]
+    assert request["wants"] == dict(bot="bob", name="Bob Desk")
+    _api(homes, "Two", "answer", id=request["id"], answer="agree")
+    _next(homes, "Two")
+    _next(homes, "One")
+    friend, = _api(homes, "One")["friends"]
+    assert friend["name"] == "My desk" and _only(one).display_name == "Bob Desk"
+    assert _api(homes, "One", "edit", id=friend["id"], name="")["name"] == "Bob Desk"
+    assert not one.store.log()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_owner_add_consumes_proposal_but_keeps_its_own_author_and_name(homes, retry):
+    one, two = _two(homes)
+    assert _propose(homes)["ok"]
+    proposal, = _api(homes, "One")["proposals"]
+    sent = _api(homes, "One", "add", address="bob@two")
+    assert sent["by"]["kind"] == "owner" and not sent["note"]
+    assert not _api(homes, "One")["proposals"] and not _lines(one, "alice")
+    assert _api(homes, "One", "answer", 409, id=proposal["id"], answer="decline") == {"error": "changed"}
+    if retry:
+        homes.relay.advance(30 * 86400)
+        one.expire()
+        expired, = _api(homes, "One")["sent"]
+        assert _api(homes, "One", "again", id=expired["id"])["by"] == sent["by"]
+    _next(homes, "One")
+    _next(homes, "Two")
+    incoming, = _api(homes, "Two")["requests"]
+    assert incoming["address"] == "main@one"
+    two.answer(incoming["id"], "agree")
+    _next(homes, "Two")
+    _next(homes, "One")
+    homes.relay.advance(30 * 86400)
+    one.expire()
+    earlier = [mail_lines.UNANSWERED.format(to="bob@two")] if retry else []
+    assert _lines(one, "alice") == [*earlier, "Your friend request was accepted: bob@two."]
+    assert not _lines(one, "main")
+    one.remove("Two", _only(one).request)
+    assert _lines(one, "alice") == earlier
+
+
+@pytest.mark.parametrize("recipient", ["alice", "carol"])
+def test_incoming_agreement_settles_proposal_and_names_both_partners(homes, recipient):
+    one, two = _two(homes)
+    assert _propose(homes)["ok"]
+    two.add(homes.relay.keys["One"], recipient, proposer="bob")
+    _next(homes, "Two")
+    _next(homes, "One")
+    request, = _api(homes, "One")["requests"]
+    _api(homes, "One", "answer", id=request["id"], answer="agree")
+    assert _api(homes, "One", "count") == {"waiting": 0}
+    homes.relay.advance(30 * 86400)
+    one.expire()
+    assert _lines(one, "alice") == ["Your friend request was accepted: bob@two."]
+    assert _lines(one, "carol") == (["New friend: bob@two."] if recipient == "carol" else [])
+    one.remove("Two", _only(one).request)
+    assert not _lines(one, "alice") and not _lines(one, "carol")
+
+
+def test_explicit_approval_can_reassign_a_retired_alias(homes):
+    from core.mail_friends import resolve
+
+    one, _ = _two(homes)
+    former = replace(homes.relay.keys["Two"], instance_id="Former")
+    request = one.add(former, "desk")
+    one.remove(former.instance_id, request)
+    assert _propose(homes)["ok"]
+    proposal, = _api(homes, "One")["proposals"]
+    _api(homes, "One", "answer", id=proposal["id"], answer="agree")
+    with one.store.engine.connect() as conn:
+        assert resolve(conn, one.binding, "two").instance_id == "Two"
+
+
+def test_find_skips_expired_claim_and_older_rows_need_no_bot_or_name(homes):
+    from core.mail_friends import _put
+
+    _, two, entry = _ask(homes)
+    old, = _rows(two, "incoming")
+    data = json.loads(old.payload_json)
+    del data["bot"]
+    work = models.mail_friend_work
+    with two.store.engine.begin() as conn:
+        conn.execute(work.update().filter_by(id=entry).values(slot="Former", due_at=old.created_at))
+        uid = _put(conn, two.scope, "incoming", "One", data, homes.relay.now,
+                   due=datetime.fromisoformat(old.due_at))
+    assert _api(homes, "Two", "find", address="alice@one")["id"] == uid
+    request, = _api(homes, "Two")["requests"]
+    assert request["wants"] == {"bot": "bob", "name": "bob"}
+    _api(homes, "Two", "answer", id=uid, answer="block")
+    blocked, = _api(homes, "Two")["blocked"]
+    assert blocked["name"] is None
+
+
+def test_web_lookup_slots_are_nonblocking_separate_from_ring_and_deadline_bound(homes, monkeypatch):
+    from core import mail_relay
+    from vibe import mail_friends
+
+    _two(homes)
+    seen = []
+    connect = mail_relay._connection
+
+    def observe(origin, deadline, stop, **kwargs):
+        seen.append((deadline - monotonic(), kwargs.get("slots")))
+        return connect(origin, deadline, stop, **kwargs)
+
+    monkeypatch.setattr(mail_relay, "_connection", observe)
+    with mail_relay._CONNECTING, mail_friends._lookups:
+        with mail_friends._lookups:
+            for action in ("find", "add"):
+                assert _api(homes, "One", action, 503, address="bob@two") == {"error": "later"}
+            assert not seen
+        assert _api(homes, "One", "find", address="bob@two")["result"] == "found"
+    (seconds, slots), = seen
+    assert 0 < seconds <= 5 and slots is not mail_relay._CONNECTING
+    with slots, slots:
+        # The ordinary resolver used to fetch the ring key is still free.
+        conn, _ = connect("https://backend.test", monotonic() + 5, mail_relay.RelayStop())
+        conn.close()
+
+
+def test_history_outside_config_lock_and_writes_commit_before_publication(homes, monkeypatch):
+    from contextlib import contextmanager
+    from vibe import mail_friends, mailboxes
+
+    _, two, uid = _ask(homes)
+    two.answer(uid, "agree")
+    engine = homes.use("Two").engine
+    held, log, checkouts = False, [], set()
+
+    @contextmanager
+    def lock():
+        nonlocal held
+        assert not held and not checkouts
+        held = True
+        try:
+            yield
+        finally:
+            held = False
+
+    def checkout(db, *args):
+        checkouts.add(id(db))
+
+    def checkin(db, *args):
+        checkouts.remove(id(db))
+
+    def sql(conn, cursor, statement, *args):
+        if "mail_letters" in statement:
+            log.append(("history", held))
+
+    def commit(conn):
+        log.append(("commit", held))
+
+    for module in (mail_friends, mailboxes):
+        monkeypatch.setattr(module, "config_file_lock", lock)
+    monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: log.append(("event", held)))
+    event.listen(engine, "before_cursor_execute", sql)
+    event.listen(engine, "commit", commit)
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    try:
+        friend, = _api(homes, "Two")["friends"]
+        assert ("history", False) in log and ("history", True) not in log
+        log.clear()
+        mailboxes.request_mailbox(lambda: engine, instance_owner_context(), "list", {})
+        assert ("history", False) in log and ("history", True) not in log
+        log.clear()
+        _api(homes, "Two", "edit", id=friend["id"], name="Desk")
+        assert log[-2:] == [("commit", True), ("event", False)] and ("history", True) not in log
+    finally:
+        event.remove(engine, "before_cursor_execute", sql)
+        event.remove(engine, "commit", commit)
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
+
+
+def test_friend_event_bypasses_the_exchange_deadline(homes, monkeypatch):
+    from unittest.mock import Mock
+    from core import mail_exchange_work
+    from core.runtime_work import RuntimeWorkSupervisor
+
+    supervisor = RuntimeWorkSupervisor()
+    work = mail_exchange_work.ExchangeWork(homes.use("One").engine, supervisor)
+    supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, work)
+    supervisor._active = True
+    supervisor._loop = Mock()
+    supervisor._loop.is_closed.return_value = False
+    supervisor._loop.call_soon_threadsafe.side_effect = lambda fn, *args: fn(*args)
+    monkeypatch.setattr(mail_exchange_work, "_links", lambda: None)
+    work.service = Mock(lane_busy=False)
+    work.service.friends_dirty.return_value = True
+    work.service.tick.return_value = 30
+    work._due = homes.elapsed + 30
+    work._tick()
+    work.service.tick.assert_not_called()
+    supervisor._on_bus_event("mail.friends.updated", {})
+    work._tick()
+    work.service.tick.assert_called_once_with(wake=True, links_back=False)
+
+
+def test_owner_edit_reserves_only_when_released(homes, monkeypatch):
+    from vibe import mailboxes
+
+    one, _ = _two(homes)
+    engine = one.store.engine
+    reservations = []
+    reserve = mailboxes.reserve_write_lock
+
+    def counted(conn):
+        reservations.append(True)
+        reserve(conn)
+
+    monkeypatch.setattr(mailboxes, "reserve_write_lock", counted)
+    homes.use("One")
+    _pause(one)
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", False)
+    with pytest.raises(mail_names.Refused) as exc:
+        with mailboxes.owner_access(engine, instance_owner_context(), write=True):
+            pytest.fail("disabled edit admitted")
+    assert exc.value.body["error"] == "not_offered" and not reservations
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    with mailboxes.owner_access(engine, instance_owner_context(), write=True):
+        assert len(reservations) == 1
+
+
+def test_card_identity_survives_confirmation_name_and_stopped_key_recovery(homes):
+    from core import mail, mail_friends
+
+    one, two, request = _ask(homes)
+    sent, = _api(homes, "One")["sent"]
+    uid = sent["id"]
+    asked = datetime.fromisoformat(sent["at"]).date()
+    homes.relay.advance(2 * 86400)
+    two.answer(request, "agree")
+    _next(homes, "Two")
+    _next(homes, "One")
+    agreed = homes.relay.now
+    assert (agreed.date() - asked).days == 2
+    promoted, = _api(homes, "One")["friends"]
+    assert (promoted["id"], promoted["since"]) == (uid, agreed.isoformat())
+    homes.relay.advance(86400)
+    assert _api(homes, "One", "edit", id=uid, name="Desk")["id"] == uid
+    saved = homes.relay.keys["Two"]
+    other = homes.relay.keys["One"]
+    for peer, state in ((replace(other, instance_id=saved.instance_id), "stopped"), (saved, "friend")):
+        with one.store.engine.begin() as conn:
+            prior = mail_friends._friend(conn, one.scope, saved.instance_id)
+            mail_friends.observed(conn, one.binding, peer, prior, mail._now())
+        row, = _api(homes, "One")["friends"]
+        assert (row["id"], row["name"], row["state"], row["since"]) == (uid, "Desk", state, agreed.isoformat())
+
+
+def test_find_without_own_mailbox_reports_setup_not_an_outage(homes):
+    _two(homes)
+    homes.switch_off("One")
+    before = homes.relay.calls.copy()
+    assert _api(homes, "One", "find", 409, address="bob@two") == {"error": "no_own_mailbox"}
+    assert homes.relay.calls == before

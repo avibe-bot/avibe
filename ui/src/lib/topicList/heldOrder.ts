@@ -437,7 +437,7 @@ export interface LiveTopicGroupSlice {
   /** Optional preview cap (e.g. 5 for root, 8 for an open Project). Freezing captures
    *  up to `limit` IDs while keeping the full `rows` available to refresh displaced rows. */
   limit?: number;
-  /** Whether the "All N ›" / "Load more" footer is visible for this slice. */
+  /** Whether 「加载更多」 stands at the end of this slice. */
   showAll: boolean;
 }
 
@@ -597,6 +597,25 @@ function projectFrozenRows(frozen: FrozenRows, live: LiveTopicGroupSlice): HeldT
     hasMore: frozen.hasMore,
     showAll: frozen.showAll,
   };
+}
+
+/** The user asked for more of this place: the rows that follow the last one he sees come behind it. What
+ *  arrived above them meanwhile waits for the hold to end. True once the wish is met or cannot be. */
+function appendAskedRows(frozen: FrozenRows, live: LiveTopicGroupSlice): boolean {
+  if (!live.rows || !frozen.ids || live.loadingMore) return false;
+  const shown = new Set(frozen.ids);
+  let last = -1;
+  live.rows.forEach((row, index) => { if (shown.has(row.id)) last = index; });
+  const next = live.rows.slice(last + 1, live.limit);
+  for (const row of next) {
+    frozen.ids.push(row.id);
+    frozen.rowCache.set(row.id, row);
+  }
+  if (next.length === 0 && live.hasMore) return false;
+  frozen.total = live.total;
+  frozen.hasMore = live.hasMore;
+  frozen.showAll = live.showAll;
+  return true;
 }
 
 function sameIdList(a: readonly string[], b: readonly string[]): boolean {
@@ -935,6 +954,9 @@ function createHeldTreeProjector() {
         appliedActionSeq = snapshot.actionSeq;
       }
 
+      if (controller.hasPendingExpand(null) && appendAskedRows(frozen.root, live.root)) {
+        controller.clearPendingExpand(null);
+      }
       const projectedRoot = projectFrozenRows(frozen.root, live.root);
       if (frozen.projectIds === null) {
         return { root: projectedRoot, projects: null };
@@ -964,22 +986,12 @@ function createHeldTreeProjector() {
           frozenGroup.rows = freezeRows(liveEntry.slice);
         } else if (liveEntry && frozenGroup.open && frozenGroup.rows.ids === null && liveEntry.slice.rows !== null) {
           frozenGroup.rows = freezeRows(liveEntry.slice);
-        } else if (liveEntry && !liveEntry.slice.loadingMore && controller.hasPendingExpand(projectId) && liveEntry.slice.rows && frozenGroup.rows.ids) {
-          const existing = new Set(frozenGroup.rows.ids);
-          let appended = false;
-          for (const row of liveEntry.slice.rows) {
-            if (!existing.has(row.id)) {
-              frozenGroup.rows.ids.push(row.id);
-              frozenGroup.rows.rowCache.set(row.id, row);
-              appended = true;
-            }
-          }
-          if (appended || !liveEntry.slice.hasMore) {
-            frozenGroup.rows.total = liveEntry.slice.total;
-            frozenGroup.rows.hasMore = liveEntry.slice.hasMore;
-            frozenGroup.rows.showAll = liveEntry.slice.showAll;
-            controller.clearPendingExpand(projectId);
-          }
+        } else if (
+          liveEntry
+          && controller.hasPendingExpand(projectId)
+          && appendAskedRows(frozenGroup.rows, liveEntry.slice)
+        ) {
+          controller.clearPendingExpand(projectId);
         }
 
         const projectedSlice = liveEntry

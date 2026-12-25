@@ -247,12 +247,14 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
     ev_dir = tmp_path / "ev"
     ref = {"dmg_sha256": "deadbeef", "manifest": {"runtime_version": "3.2.15rc18"}}
     flushed_snapshots: list[tuple[str, int]] = []
+    observed_order: list[str] = []
     real_write = gate._write_verdict
 
     def spy_write(evidence_dir: Path, verdict: dict[str, object]) -> str:
         res = verdict.get("result")
         rows = res["rows"] if isinstance(res, dict) and isinstance(res.get("rows"), dict) else {}
         flushed_snapshots.append((str(verdict.get("status")), len(rows)))
+        observed_order[:] = list(rows.keys())
         return real_write(evidence_dir, verdict)
 
     env = {
@@ -271,13 +273,27 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
     monkeypatch.setattr(gate.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(sys, "argv", ["prog", "--case", "rollback", "--evidence-dir", str(ev_dir)])
 
+    assert gate.ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK is False
     with (
         mock.patch.object(gate, "_write_verdict", side_effect=spy_write),
         mock.patch.object(gate, "_extract_signed_app", return_value=ref),
-        mock.patch.object(gate, "_run_rollback_way_back_row", side_effect=[gate.GateError("row1_boom", "product_failure"), {"row": "row2_ok"}]),
-        mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"row": "row3_ok"}),
-        mock.patch.object(gate, "_run_rollback_refused_occupied_row", side_effect=RuntimeError("row4_boom")),
-        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", return_value={"row": "row5_ok"}),
+        mock.patch.object(
+            gate,
+            "_run_rollback_way_back_row",
+            side_effect=[
+                {"row": "none_ok"},
+                {"row": "approved_ok"},
+                {"row": "row4_ok"},
+            ],
+        ),
+        mock.patch.object(
+            gate,
+            "_run_rollback_unapproved_exits_cleanly_row",
+            side_effect=gate.GateError("row3_boom", "product_failure"),
+        ),
+        mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"row": "row5_ok"}),
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row", side_effect=RuntimeError("row6_boom")),
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", return_value={"row": "row7_ok"}),
     ):
         assert gate.main() == 1
 
@@ -287,19 +303,340 @@ def test_run_rollback_runs_every_row_flushes_verdict_incrementally_and_fails_at_
         ("in_progress", 3),
         ("in_progress", 4),
         ("in_progress", 5),
-        ("fail", 5),
+        ("in_progress", 6),
+        ("in_progress", 7),
+        ("fail", 7),
     ]
     verdict = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
     assert verdict["status"] == "fail"
     assert verdict["error_code"] == "rollback_rows_failed"
-    assert verdict["error_detail"] == {"failed_rows": ["way_back_complete", "refused_port_occupied"]}
-    assert sorted(verdict["result"]["rows"].keys()) == [
-        "quit_during_30s_wait",
+    assert verdict["error_detail"] == {"failed_rows": ["refused_port_occupied", "way_back_unapproved_exits_cleanly"]}
+    assert observed_order == [
+        "way_back_complete_no_quarantine",
+        "way_back_complete_approved",
+        "way_back_launched_service_stopped",
         "refused_database_incompatible",
         "refused_port_occupied",
-        "way_back_complete",
-        "way_back_launched_service_stopped",
+        "quit_during_30s_wait",
+        "way_back_unapproved_exits_cleanly",
     ]
-    assert verdict["result"]["rows"]["way_back_complete"]["error_code"] == "row1_boom"
+    assert "omitted_rows" not in verdict["result"]
+    assert verdict["result"]["rows"]["way_back_unapproved_exits_cleanly"]["error_code"] == "row3_boom"
     assert verdict["result"]["rows"]["refused_port_occupied"]["error_code"] == "RuntimeError"
     assert verdict["result"]["rows"]["quit_during_30s_wait"]["status"] == "pass"
+
+
+def test_run_rollback_diagnostic_subset_orders_quarantine_controls_and_records_omissions(tmp_path: Path) -> None:
+    ref = {"dmg_sha256": "deadbeef", "manifest": {"runtime_version": "3.2.15rc19"}}
+    seen: list[tuple[str, bool, str]] = []
+
+    def fake_way_back(
+        row_name: str,
+        _plan: dict[str, object],
+        _ref: dict[str, object],
+        _sub_root: Path,
+        _dl_dir: Path,
+        *,
+        token: str | None,
+        kill_target_service: bool,
+        quarantine_mode: str = "unapproved",
+    ) -> dict[str, object]:
+        seen.append((row_name, kill_target_service, quarantine_mode))
+        return {"row": row_name, "quarantine_mode": quarantine_mode}
+
+    with (
+        mock.patch.object(gate, "ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK", True),
+        mock.patch.object(gate, "_extract_signed_app", return_value=ref),
+        mock.patch.object(gate, "_run_rollback_way_back_row", side_effect=fake_way_back),
+        mock.patch.object(gate, "_run_rollback_unapproved_exits_cleanly_row", return_value={"row": "way_back_unapproved_exits_cleanly"}) as unapp_row,
+        mock.patch.object(gate, "_run_rollback_refused_db_row") as db_row,
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row") as occ_row,
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row") as quit_row,
+    ):
+        summary = gate.run_rollback("gh-v3.2.15rc17", "gh-v3.2.15rc19", tmp_path / "case", tmp_path / "dl", token=None)
+
+    assert seen == [
+        ("way_back_complete_no_quarantine", False, "none"),
+        ("way_back_complete_approved", False, "approved"),
+        ("way_back_launched_service_stopped", True, "none"),
+    ]
+    assert unapp_row.call_count == 1
+    assert list(summary["rows"].keys()) == [
+        "way_back_complete_no_quarantine",
+        "way_back_complete_approved",
+        "way_back_launched_service_stopped",
+        "way_back_unapproved_exits_cleanly",
+    ]
+    assert summary["diagnostic_only_way_back"] is True
+    assert summary["omitted_rows"] == ["refused_database_incompatible", "refused_port_occupied", "quit_during_30s_wait"]
+    assert db_row.call_count == occ_row.call_count == quit_row.call_count == 0
+
+
+def test_extract_signed_app_supports_none_approved_and_unapproved_quarantine_modes(tmp_path: Path) -> None:
+    spec = gate.parse_release_tag("gh-v3.2.15rc17")
+    dmg = tmp_path / "Avibe.dmg"
+    dmg.write_bytes(b"dmg")
+    manifest = {"runtime_version": "3.2.15rc17", "archive_sha256": "a" * 64}
+    seen_attrs: list[str] = []
+
+    def fake_verify(_dmg: Path, _ver: str, attr: str, root: Path, _ev: object) -> tuple[Path, Path, dict[str, str]]:
+        seen_attrs.append(attr)
+        app = root / "Avibe.app"
+        binary = app / "Contents/MacOS/avibe-desktop"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"bin")
+        return app, binary, manifest
+
+    def fake_clean_extract(_dmg: Path, root: Path) -> Path:
+        app = root / "Avibe.app"
+        binary = app / "Contents/MacOS/avibe-desktop"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"bin")
+        return app
+
+    with (
+        mock.patch.object(gate.base, "signed_digest_for_tag", return_value="d" * 64),
+        mock.patch.object(gate.intel_smoke, "verified_dmg", return_value=dmg),
+        mock.patch.object(gate.base, "_verify_extracted_app", side_effect=fake_verify),
+        mock.patch.object(gate, "_extract_unquarantined_app_from_verified_dmg", side_effect=fake_clean_extract),
+        mock.patch.object(gate, "_read_quarantine_xattr", side_effect=["0081;1;Safari;", "01c1;1;Safari;", None]),
+    ):
+        unapp = gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "u", token=None, quarantine_mode="unapproved")
+        app_ok = gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "a", token=None, quarantine_mode="approved")
+        clean = gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "n", token=None, quarantine_mode="none")
+
+    assert seen_attrs[0].startswith("0081;")
+    assert seen_attrs[1].startswith("01c1;")
+    assert seen_attrs[2].startswith("0081;")
+    assert unapp["quarantine_mode"] == "unapproved" and unapp["initial_app_quarantine"] == "0081;1;Safari;"
+    assert app_ok["quarantine_mode"] == "approved" and app_ok["initial_app_quarantine"] == "01c1;1;Safari;"
+    assert clean["quarantine_mode"] == "none" and clean["initial_app_quarantine"] is None
+    assert not (tmp_path / ".verify-n").exists()
+
+    with pytest.raises(gate.GateError) as bad_mode:
+        gate._extract_signed_app(spec, tmp_path / "dl", tmp_path / "bad", token=None, quarantine_mode="bogus")
+    assert bad_mode.value.code == "invalid_quarantine_mode"
+
+
+def test_rollback_timeout_diagnostics_parse_ps_log_tail_and_quarantine(tmp_path: Path) -> None:
+    sub_root = tmp_path / "row-launched-stop"
+    app_dest = sub_root / "Applications/Avibe.app"
+    app_dest.mkdir(parents=True)
+    home = sub_root / "h"
+    log_path = home / gate.BOOTSTRAP_LOG_REL
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text("\n".join(f"line-{i} {sub_root}/Applications/Avibe.app" for i in range(60)) + "\n", encoding="utf-8")
+
+    ps_stdout = (
+        f"13645 1 13645 05:10 Fri Dec 25 06:34:20 2026 {sub_root}/Applications/Avibe.app/Contents/MacOS/avibe-desktop\n"
+        f"15503 13645 13645 04:40 Fri Dec 25 06:35:03 2026 /usr/bin/open -n -g {sub_root}/Applications/Avibe.app --args\n"
+        f"5165 1 5165 00:30 Fri Dec 25 06:35:04 2026 /private/var/folders/aa/bb/T/AppTranslocation/UUID/d/Avibe.app/Contents/MacOS/avibe-desktop\n"
+        f"99999 1 99999 00:01 Fri Dec 25 06:35:04 2026 /usr/bin/unrelated\n"
+    ).encode("utf-8")
+    ps_env_stdout = (
+        f"5165 /private/var/folders/aa/bb/T/AppTranslocation/UUID/d/Avibe.app/Contents/MacOS/avibe-desktop SECRET_TOKEN=redact AVIBE_HOME={sub_root}/h/.avibe HOME={sub_root}/h\n"
+        "8888 /private/var/folders/aa/bb/T/AppTranslocation/OTHER/d/Avibe.app/Contents/MacOS/avibe-desktop HOME=/other/row/h\n"
+    ).encode("utf-8")
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if cmd[0] == "/bin/ps" and "-axE" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, ps_env_stdout, b"")
+        if cmd[0] == "/bin/ps":
+            return subprocess.CompletedProcess(cmd, 0, ps_stdout, b"")
+        if cmd[0] == "/usr/bin/xattr":
+            return subprocess.CompletedProcess(cmd, 0, b"0081;694c8a10;Safari;\n", b"")
+        if cmd[0] == "/usr/bin/sample":
+            return subprocess.CompletedProcess(cmd, 0, b"Header\nCall graph:\n  1000 main\n", b"")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    with (
+        mock.patch.object(gate.subprocess, "run", side_effect=fake_run),
+        mock.patch.object(gate, "_window_snapshot", return_value="CoreServicesUIAgent(500):[Avibe];"),
+    ):
+        diag = gate._rollback_timeout_diag(sub_root, app_dest, home)
+
+    assert len(diag["process_details"]) == 3
+    app_row, open_row, translocated_row = diag["process_details"]
+    assert app_row == {
+        "pid": 13645,
+        "ppid": 1,
+        "etime": "05:10",
+        "lstart": "Fri Dec 25 06:34:20 2026",
+        "role": "desktop_app",
+        "runtime_slot": None,
+        "translocated": False,
+        "command": "<case_root>/Applications/Avibe.app/Contents/MacOS/avibe-desktop",
+    }
+    assert open_row["pid"] == 15503
+    assert open_row["ppid"] == 13645
+    assert open_row["role"] == "other"
+    assert open_row["runtime_slot"] is None
+    assert open_row["translocated"] is False
+    assert open_row["command"] == "/usr/bin/open -n -g <case_root>/Applications/Avibe.app --args"
+    assert translocated_row["pid"] == 5165
+    assert translocated_row["role"] == "desktop_app"
+    assert translocated_row["translocated"] is True
+    assert "SECRET_TOKEN" not in translocated_row["command"]
+    assert "/AppTranslocation/" in translocated_row["command"]
+    assert len(diag["bootstrap_log_tail"]) == 40
+    assert diag["bootstrap_log_tail"][0] == "line-20 <case_root>/Applications/Avibe.app"
+    assert diag["bootstrap_log_tail"][-1] == "line-59 <case_root>/Applications/Avibe.app"
+    assert diag["windows"] == "CoreServicesUIAgent(500):[Avibe];"
+    assert diag["app_quarantine"] == "0081;694c8a10;Safari;"
+    assert diag["backup_quarantine"] is None
+    assert diag["desktop_samples"]["13645"] == "Call graph:\n  1000 main"
+    assert diag["desktop_samples"]["5165"] == "Call graph:\n  1000 main"
+
+
+def test_cleanup_rollback_row_reaps_translocated_app_and_hung_open_children(tmp_path: Path) -> None:
+    sub_root = tmp_path / "row-cleanup"
+    home = sub_root / "h"
+    owned: set[int] = {100}
+    killed: list[tuple[int, int]] = []
+    ps_case_rows = [{"pid": 5165, "role": "desktop_app", "runtime_slot": None}]
+    ps_diag_rounds = [
+        [{"pid": 15503, "ppid": 100, "role": "other", "runtime_slot": None, "command": "/usr/bin/open -n -g <case_root>/Applications/Avibe.app"}],
+        [],
+    ]
+
+    with (
+        mock.patch.object(gate, "_ps_case", return_value=ps_case_rows),
+        mock.patch.object(gate, "_cleanup_case") as cleanup_case,
+        mock.patch.object(gate, "_ps_diag", side_effect=ps_diag_rounds),
+        mock.patch.object(gate, "_kill_quiet", side_effect=lambda p, s: killed.append((p, s))),
+        mock.patch.object(gate.time, "sleep"),
+        mock.patch.object(gate, "_wait_zero_case_processes") as wait_zero,
+        mock.patch.object(gate, "_wait_step") as wait_port,
+    ):
+        gate._cleanup_rollback_row("row_x", sub_root, home, [], {}, owned)
+
+    assert 5165 in owned
+    assert cleanup_case.call_count == 1
+    assert killed == [(15503, 15)]
+    assert wait_zero.call_count == 1
+    assert wait_port.call_count == 1
+
+
+def test_assert_unapproved_hard_case_occurred_reports_arrangement_failure_and_open_proof(tmp_path: Path) -> None:
+    sub_root = tmp_path / "row-hard-case"
+    # If a restored app starts by itself, fail as arrangement_failure (not product_failure).
+    diag_auto = [{"pid": 9001, "ppid": 1, "role": "desktop_app", "runtime_slot": None, "command": "<case_root>/Applications/Avibe.app/Contents/MacOS/avibe-desktop"}]
+    ps_auto = [{"pid": 9001, "role": "desktop_app", "runtime_slot": None}]
+    with (
+        mock.patch.object(gate, "_ps_diag", return_value=diag_auto),
+        mock.patch.object(gate, "_ps_case", return_value=ps_auto),
+        pytest.raises(gate.GateError) as err,
+    ):
+        gate._assert_unapproved_hard_case_occurred(
+            "way_back_unapproved_exits_cleanly",
+            sub_root,
+            100,
+            {200},
+            observe_seconds=0.05,
+            poll_interval=0.01,
+        )
+    assert err.value.code == "way_back_unapproved_exits_cleanly_hard_case_did_not_occur"
+    assert err.value.classification == "arrangement_failure"
+    assert err.value.detail["restored_app_pid"] == 9001
+
+    # When no restored app comes up and `/usr/bin/open` stays running, return observed proof.
+    diag_held = [{"pid": 15503, "ppid": 1, "role": "other", "runtime_slot": None, "command": "/usr/bin/open -n -g <case_root>/Applications/Avibe.app"}]
+    with (
+        mock.patch.object(gate, "_ps_diag", return_value=diag_held),
+        mock.patch.object(gate, "_ps_case", return_value=[]),
+        mock.patch.object(gate.time, "sleep"),
+    ):
+        proof = gate._assert_unapproved_hard_case_occurred(
+            "way_back_unapproved_exits_cleanly",
+            sub_root,
+            100,
+            {200},
+            observe_seconds=0.0,
+            poll_interval=0.01,
+        )
+    assert proof == {
+        "observed_seconds": 0.0,
+        "auto_restored_app_detected": False,
+        "open_still_running": True,
+        "open_pids_observed": [15503],
+    }
+
+    # Top-level run_rollback preserves arrangement_failure when only arrangement rows fail.
+    ref = {"dmg_sha256": "a" * 64, "manifest": {"runtime_version": "3.2.15rc19", "archive_sha256": "b" * 64}}
+    with (
+        mock.patch.object(gate, "_extract_signed_app", return_value=ref),
+        mock.patch.object(gate, "_run_rollback_way_back_row", return_value={"ok": True}),
+        mock.patch.object(gate, "_run_rollback_refused_db_row", return_value={"ok": True}),
+        mock.patch.object(gate, "_run_rollback_refused_occupied_row", return_value={"ok": True}),
+        mock.patch.object(gate, "_run_rollback_quit_during_wait_row", return_value={"ok": True}),
+        mock.patch.object(
+            gate,
+            "_run_rollback_unapproved_exits_cleanly_row",
+            side_effect=gate.GateError("way_back_unapproved_exits_cleanly_hard_case_did_not_occur", "arrangement_failure"),
+        ),
+        pytest.raises(gate.GateError) as top_err,
+    ):
+        gate.run_rollback("gh-v3.2.15rc17", "gh-v3.2.15rc19", tmp_path / "case", tmp_path / "dl", token=None)
+    assert top_err.value.code == "rollback_rows_failed"
+    assert top_err.value.classification == "arrangement_failure"
+
+
+def test_probe_manual_recovery_after_hang_records_normal_forced_quit_and_reopen(tmp_path: Path) -> None:
+    sub_root = tmp_path / "row"
+    app_dest = sub_root / "Applications/Avibe.app"
+    app_dest.mkdir(parents=True)
+    home = sub_root / "h"
+    avibe_home = home / ".avibe"
+    orig = {"app": app_dest, "binary": app_dest / "Contents/MacOS/avibe-desktop", "slot_prefix": "3.2.15rc17/abc", "runtime_id": "abc", "spec": gate.parse_release_tag("gh-v3.2.15rc17")}
+    details = [
+        {"pid": 13645, "ppid": 1, "role": "desktop_app", "runtime_slot": None},
+        {"pid": 15503, "ppid": 13645, "role": "other", "runtime_slot": None},
+    ]
+    alive = {13645, 15503}
+    killed: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        if sig == 9:
+            alive.discard(pid)
+
+    rec_proc = mock.Mock(pid=20001)
+    owned: set[int] = set()
+    with (
+        mock.patch.object(gate, "_osascript", return_value="keystroke_cmd_q"),
+        mock.patch.object(gate, "_kill_quiet", side_effect=fake_kill),
+        mock.patch.object(gate.base, "pid_alive", side_effect=lambda p: p in alive),
+        mock.patch.object(gate, "_wait_pid_exit", side_effect=lambda p, _t: p not in alive),
+        mock.patch.object(gate.time, "sleep"),
+        mock.patch.object(gate, "_probe_open_once", return_value={"result": "timeout", "windows_during_open": "CoreServicesUIAgent"}),
+        mock.patch.object(gate, "_ps_case", side_effect=[[], [{"pid": 20001, "role": "desktop_app", "runtime_slot": None}, {"pid": 20002, "role": "runtime_service", "runtime_slot": "3.2.15rc17/abc"}, {"pid": 20003, "role": "runtime_ui", "runtime_slot": "3.2.15rc17/abc"}]]),
+        mock.patch.object(gate, "_launch_and_hydrate", return_value=rec_proc),
+        mock.patch.object(gate, "assert_rollback_cleanup", return_value={"backup_exists": False, "staging_dirs": [], "record_exists": True, "record": {"state": "rolled_back"}}),
+        mock.patch.object(gate, "_verify_sentinel", return_value={"file_ok": True, "api_ok": True, "sqlite_ok": True}),
+    ):
+        probe = gate._probe_manual_recovery_after_hang(orig, sub_root, home, avibe_home, {}, {"session_id": "s1", "title": "t1", "file_sha256": "00"}, owned, details)
+
+    assert probe["normal_quit_exited"] is False
+    assert probe["sigterm_exited"] is False
+    assert probe["sigkill_exited"] is True
+    assert probe["child_other_still_alive_after_app_kill"] == [15503]
+    assert probe["open_untouched"]["result"] == "timeout"
+    assert probe["reopen_method"] == "direct_binary"
+    assert probe["reopen_rc17_ok"] is True
+    assert probe["service_running"] is True
+    assert probe["sentinel_preserved"] == {"file_ok": True, "api_ok": True, "sqlite_ok": True}
+    assert killed == [(13645, 15), (13645, 9), (15503, 9)]
+    assert owned == {20001, 20002, 20003}
+
+    # If SIGKILL somehow fails to terminate the hung PID, abort without misidentifying it as rc17.
+    with (
+        mock.patch.object(gate, "_osascript", return_value="keystroke_cmd_q"),
+        mock.patch.object(gate, "_kill_quiet"),
+        mock.patch.object(gate.base, "pid_alive", return_value=True),
+        mock.patch.object(gate, "_wait_pid_exit", return_value=False),
+        mock.patch.object(gate, "_probe_open_once") as open_mock,
+    ):
+        stuck = gate._probe_manual_recovery_after_hang(orig, sub_root, home, avibe_home, {}, {"session_id": "s1", "title": "t1", "file_sha256": "00"}, set(), details)
+    assert stuck["hung_pid_survived_sigkill"] is True
+    assert stuck["reopen_rc17_ok"] is False
+    assert open_mock.call_count == 0

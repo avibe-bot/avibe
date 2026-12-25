@@ -2404,17 +2404,13 @@ class ConsolidatedMessageDispatcher:
         log_kind = kind in {"system", "assistant", "toolcall"}
         narration = None
         can_copy = kind == "assistant" and level != "process" and not background and target_context.platform == "avibe"
-        if can_copy or (canonical_type == "assistant" and "<envelope" in (raw_text or "")):
-            # Parse once, even if the log is the only copy. Only a Web bubble
-            # interprets buttons; the envelope belongs to whichever row lands.
+        if can_copy:
             narration = process_reply(
                 raw_text,
                 include_quick_replies=can_copy and getattr(self.controller.config, "reply_enhancements", True),
                 allow_unseparated_quick_replies=can_copy and self._supports_quick_replies(target_context),
                 keep_file_links=True,
             )
-            if narration.envelope:
-                text = narration.visible_text
         presentation = PresentationInput(
             message_type=kind,
             row_type=communication_type,
@@ -2427,7 +2423,6 @@ class ConsolidatedMessageDispatcher:
             metadata=output_semantics.metadata,
             tools_deliverable=self._supports_toolcall_delivery(target_context) if kind == "toolcall" else True,
             log_editable=self._supports_message_editing(im_client, context) if log_kind else True,
-            # Read once at most, however often the policy and the envelope check ask.
             hidden=functools.cache(lambda: settings_manager.is_message_type_hidden(settings_key, kind)),
             progress_style=functools.cache(lambda: self._concise_progress_style(context)),
         )
@@ -3262,6 +3257,8 @@ class ConsolidatedMessageDispatcher:
                 ),
             )
             text = enhanced.visible_text
+        elif canonical_type in {"assistant", "result", "output"} and "<envelope" in (raw_text or ""):
+            text = process_reply(raw_text, include_quick_replies=False, keep_file_links=True).visible_text
         else:
             text = strip_silent_blocks(raw_text)
         quota_evidence = {}
@@ -3331,6 +3328,12 @@ class ConsolidatedMessageDispatcher:
                 raw_text.strip() and not strip_silent_blocks(raw_text).strip()
             ):
                 quota_evidence['intentional_silence'] = True
+            if enhanced and enhanced.files and context.platform == 'avibe':
+                from storage.agent_session_rows import is_bot_session_id
+
+                # A topic may also have joined a direct Bot Turn by steer.
+                if topic_private or is_bot_session_id((context.platform_specific or {}).get('agent_session_id')):
+                    quota_evidence['topic_media_text'] = materialize_citations(enhanced.visible_text, citations)
             if enhanced and enhanced.buttons:
                 quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
@@ -3354,8 +3357,9 @@ class ConsolidatedMessageDispatcher:
                     },
                 )
         if topic_private:
-            # Terminal evidence above belongs to the Turn, not the chat.
+            # Terminal evidence above belongs to the Turn, not the chat or the Run.
             enhanced, text, raw_text, level, result_footer = None, '', '', 'silent', None
+            turn_reply = terminal_error = None
         # How an output with content is shown is decided once, by the presentation
         # policy (``core.presentation``); every branch below executes that decision,
         # and a decision outside what they can execute is refused rather than half-run.
@@ -3373,11 +3377,6 @@ class ConsolidatedMessageDispatcher:
             output_semantics=output_semantics,
             background=bool((context.platform_specific or {}).get("suppress_delivery")),
         )
-        if narration and narration.envelope:
-            enhanced = narration
-            text = narration.visible_text
-        # Content-free replies run only their lifecycle, except for a structured
-        # envelope, which must land without a visible receipt or publication.
         if presentation.content_free:
             async with self._terminal_emit(
                 context,
@@ -3403,19 +3402,6 @@ class ConsolidatedMessageDispatcher:
                         "Activity output batch recovery is incomplete",
                         delivered=False,
                     )
-                if enhanced and enhanced.envelope:
-                    if self._is_current_runtime_turn(context) or (
-                        visible_output_type and output_semantics.detached
-                    ):
-                        await persist_agent_message(
-                            context, communication_type, "", envelope=enhanced.envelope,
-                            existing_row_id=output_semantics.persisted_row_id,
-                        )
-                    else:
-                        logger.info(
-                            "Dropping stale silent envelope for superseded runtime turn in %s",
-                            self._get_session_key(context),
-                        )
                 # This row is the IM turn's ONLY terminal boundary — an IM turn has
                 # no durable execution owner, and ``list_turn_groups`` /
                 # ``_latest_source_message_anchor`` both close a turn on it. So a
@@ -3722,7 +3708,6 @@ class ConsolidatedMessageDispatcher:
                                 )
                             ]
                             or None,
-                            envelope=background_enhanced.envelope,
                             result_footer=result_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -3736,7 +3721,6 @@ class ConsolidatedMessageDispatcher:
                             target_context,
                             communication_type,
                             recorded_text,
-                            envelope=enhanced.envelope if enhanced else None,
                             result_footer=result_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -3750,7 +3734,6 @@ class ConsolidatedMessageDispatcher:
                         target_context,
                         canonical_type,
                         recorded_text,
-                        envelope=enhanced.envelope if enhanced else None,
                         metadata=output_metadata,
                         native_message_id=native_output_id,
                         citations=citations,
@@ -3855,9 +3838,14 @@ class ConsolidatedMessageDispatcher:
                 )
                 if pending and pending.get("quota_staged"):
                     return None
+            send_text = im_notify_text
+            if not persists_without_delivery and isinstance(output_metadata, dict) and output_metadata.get("quota_notice"):
+                from storage import quota_notices
+
+                send_text = quota_notices.send_plain_text(output_metadata["quota_notice"]) or im_notify_text
             try:
                 message_id = await im_client.send_message(
-                    target_context, im_notify_text, parse_mode=parse_mode
+                    target_context, send_text, parse_mode=parse_mode
                 )
             except Exception as err:
                 logger.error("Failed to send notify message: %s", err, exc_info=True)
@@ -4199,7 +4187,6 @@ class ConsolidatedMessageDispatcher:
                                 for b in _written_buttons(avibe_enhanced.buttons, citations)
                             ]
                             or None,
-                            envelope=avibe_enhanced.envelope,
                             final_reply=(output_semantics.completes_turn and not output_semantics.detached
                                          and not output_semantics.requires_delivery_for_run_settlement),
                             has_files=bool(avibe_enhanced.files),
@@ -4217,7 +4204,6 @@ class ConsolidatedMessageDispatcher:
                             target_context,
                             communication_type,
                             persisted_result_text,
-                            envelope=enhanced.envelope if enhanced else None,
                             result_footer=folded_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -4460,7 +4446,6 @@ class ConsolidatedMessageDispatcher:
                 target_context,
                 "interim",
                 narration.text,
-                envelope=narration.envelope,
                 quick_replies=[b.text for b in _written_buttons(narration.buttons, citations)] or None,
                 citations=citations,
                 presentation=decision,
@@ -4473,7 +4458,6 @@ class ConsolidatedMessageDispatcher:
             target_context,
             canonical_type,
             persist_text,
-            envelope=enhanced.envelope if enhanced and not interim_row else None,
             citations=citations,
             metadata={**(output_metadata or {}), **({TRANSCRIPT_COPY_KEY: "interim"} if interim_row else {})} or None,
             existing_row_id=existing_row_id,

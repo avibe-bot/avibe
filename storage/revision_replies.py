@@ -266,6 +266,9 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
             created_at,updated_at,delivered_at,read_at) VALUES(?,?,'avibe','agent','output','agent',?,?,'{}',?,?,?,?)
     ''', (successor_id, sid, text, json.dumps(body), at, at, at, at)))
     stamp_message(conn, sid, successor_id)
+    from storage import room_numbers
+
+    room_numbers.promoted(conn, successor_id)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
     return successor_id
@@ -273,7 +276,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
 
 def _owns_unanswered_head(conn, split):
     from storage.message_deliveries import TOPIC_INPUT
-    from storage.messages_service import TRANSCRIPT_TYPES
+    from storage.messages_service import BOT_PROFILE_ID_PREFIX, TRANSCRIPT_TYPES
 
     # Accepted input from any route protects the display. A queued owner
     # reply shares the fence; disabled taps still need the choice/ACK guards.
@@ -291,8 +294,10 @@ def _owns_unanswered_head(conn, split):
                 AND coalesce(later.delivered_at,later.created_at) >= coalesce(m.delivered_at,m.created_at)
                 AND (coalesce(later.delivered_at,later.created_at),later.id) > (coalesce(m.delivered_at,m.created_at),m.id)
                 AND later.id NOT GLOB ? AND later.type IN ({','.join('?' for _ in TRANSCRIPT_TYPES)})
+                AND later.id NOT LIKE ?
           )
-    ''', (split['session_id'], split['message_id'], split['delivery_id'], TOPIC_INPUT + '*', *TRANSCRIPT_TYPES)).first() is not None
+    ''', (split['session_id'], split['message_id'], split['delivery_id'], TOPIC_INPUT + '*', *TRANSCRIPT_TYPES,
+          BOT_PROFILE_ID_PREFIX + '%')).first() is not None
 
 
 def _resume(conn, split):

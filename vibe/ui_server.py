@@ -3010,6 +3010,7 @@ def enforce_remote_access_cookie():
         if not identity.get('device_registered'):
             remote_access.register_device_session(config, identity, payload, request.headers)
         g.remote_session_payload = payload
+        g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
         if remote_access.session_needs_renewal(
@@ -3516,6 +3517,13 @@ def enforce_project_role_capabilities():
                 if request.method == 'POST' and request.path.endswith('/messages'):
                     return jsonify({'code': 'not_found'}), 404
                 return jsonify({"ok": False, "error": "not_found"}), 404
+        if not project_access_service.partner_topic_owner(context):
+            suffix = request.path.split('/', 4)[4:]
+            if resource[0] == 'session' and request.method in {'GET', 'HEAD'} and (not suffix or suffix[0] in {
+                'bootstrap', 'messages', 'messages/find', 'activity', 'turn-state',
+            }):
+                return None
+            return jsonify({'code': 'not_found'}), 404
         if resource[0] == "show_page":
             return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
         if _is_cli_session_activity_request():
@@ -3524,7 +3532,7 @@ def enforce_project_role_capabilities():
         suffix = request.path.split("/", 4)
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
-        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
@@ -4425,6 +4433,32 @@ def _is_conversation_prefetch_request() -> bool:
     )
 
 
+_UI_STARTED_AT = int(time.time())
+
+
+def _observe_device_proof(response, config, *, session_cookie=None, identity=None):
+    """Already authenticated. Never put proof bytes (or errors) on the auth path."""
+    try:
+        from storage import device_proofs
+        from vibe import remote_access
+
+        cloud = config.remote_access.vibe_cloud
+        if cloud.instance_kind != "personal":
+            return
+        if session_cookie is not None:
+            identity = remote_access.parse_session_identity(config, session_cookie, allow_revoked=True)
+        if identity is None or identity['_device_binding'] != remote_access.device_binding(config):
+            return
+        value = device_proofs.observe(cloud, identity, request.cookies.get(device_proofs.COOKIE), request.headers,
+                                      callback=session_cookie is not None, started=_UI_STARTED_AT,
+                                      claims=getattr(g, "remote_session_payload", None))
+        if value is not None:
+            response.set_cookie(device_proofs.COOKIE, value, httponly=True, secure=True, samesite="Lax",
+                                path="/", max_age=device_proofs.LIFETIME)
+    except Exception:
+        pass  # Optional. Even the diagnostics must not include a cookie or digest.
+
+
 @app.after_request
 def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
@@ -4441,6 +4475,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
         return response
     if _is_current_immutable_static_asset_request():
         return response
+    if response.status_code < 400 and getattr(g, "remote_session_payload", None) and _is_top_level_page_load():
+        _observe_device_proof(response, g.proof_config, identity=g.remote_session_identity)
     renew = getattr(g, "remote_session_renew", None)
     if not renew:
         return response
@@ -6675,6 +6711,20 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/quiet", include_in_schema=False)
+@app.get("/api/mail/quiet/letter", include_in_schema=False)
+@app.post("/api/mail/quiet/hand_over", include_in_schema=False)
+@app.post("/api/mail/friends/block", include_in_schema=False)
+@app.get("/api/mail/friends", include_in_schema=False)
+@app.get("/api/mail/friends/count", include_in_schema=False)
+@app.post("/api/mail/friends/add", include_in_schema=False)
+@app.post("/api/mail/friends/answer", include_in_schema=False)
+@app.post("/api/mail/friends/withdraw", include_in_schema=False)
+@app.post("/api/mail/friends/again", include_in_schema=False)
+@app.post("/api/mail/friends/remove", include_in_schema=False)
+@app.post("/api/mail/friends/find", include_in_schema=False)
+@app.post("/api/mail/friends/edit", include_in_schema=False)
+@app.post("/api/mail/friends/unblock", include_in_schema=False)
 @app.get("/api/mail/mailboxes", include_in_schema=False)
 @app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
 @app.post("/api/mail/mailboxes/open", include_in_schema=False)
@@ -6689,10 +6739,12 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
         context = _request_authorization_context()
         try:
             await asyncio.to_thread(_mail_owner, context)
-            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            path = starlette_request.url.path
+            action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
-            if action == "suggest":
-                if len(query.multi_items()) != 1 or "bot" not in query:
+            if action in ("suggest", "letter"):
+                field = "id" if action == "letter" else "bot"
+                if len(query.multi_items()) != 1 or field not in query:
                     raise InstanceAuthorizationError("owner")
             elif query:
                 raise InstanceAuthorizationError("owner")
@@ -6700,13 +6752,18 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action != "suggest":
+                if action not in ("suggest", "count", "quiet", "letter"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet")):
+                from vibe.mail_friends import request_friends
+                result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
+            else:
+                result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
+                                                         ring=app.mail_ring)
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
         except StarletteHTTPException as exc:
@@ -10270,6 +10327,7 @@ def remote_access_auth_callback():
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
     response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+    _observe_device_proof(response, config, session_cookie=session_cookie)
     return response
 
 
@@ -11610,9 +11668,11 @@ def _cloud_token_response(result: dict[str, Any]):
 
 @app.route("/auth/logout", methods=["POST"])
 def remote_access_logout():
+    from storage import device_proofs
     from vibe import remote_access
 
     config = _load_remote_access_config()
+    proof = device_proofs.logout_target(config, request.cookies.get(device_proofs.COOKIE))
     # Any validly signed, unexpired session cookie is signed out, even one the
     # sign-out lookup reports as revoked: that lookup also answers "revoked"
     # when it fails, and the sign-out must then be recorded or reported.
@@ -11631,7 +11691,11 @@ def remote_access_logout():
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
-        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(identity)
+        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
+            identity, logout=True, proof=proof,
+        )
+    elif proof:
+        device_proofs.forget_cookie(proof)
     if signed_in:
         body = request.json if isinstance(request.json, dict) else {}
         device_id = body.get("device_id")
@@ -11665,6 +11729,9 @@ def _clear_remote_browser_cookie(response):
 
     g.remote_session_renew = None
     g.remote_session_logout = True
+    from storage import device_proofs
+    if device_proofs.COOKIE in request.cookies:
+        response.delete_cookie(device_proofs.COOKIE, path="/", secure=True, httponly=True, samesite="Lax")
     response.delete_cookie(
         remote_access.SESSION_COOKIE_NAME,
         path="/",
@@ -12529,6 +12596,28 @@ async def topic_list_read(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.get("/api/archived-chats", include_in_schema=False)
+async def archived_chats_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+
+        def read(conn):
+            conn.exec_driver_sql("BEGIN")  # pin roles, count, keys and blockers together
+            return topic_list.archived_chats(conn, context, limit=args.get("limit", "30"), cursor=args.get("cursor"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions", methods=["GET"])
 def sessions_list():
     from core.services import sessions as workbench_sessions_service
@@ -13165,6 +13254,8 @@ async def sessions_bootstrap(session_id: str):
             except asyncio.CancelledError:
                 continue
         raise
+    if payload is None:
+        return jsonify({'code': 'not_found'}), 404
     payload["turn_state"] = _session_runtime_projection(
         turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
@@ -13231,6 +13322,11 @@ def _read_session_bootstrap(session_id, authorization_context, session):
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            from storage.project_access_service import can_read_partner_history
+            conn.exec_driver_sql('BEGIN')
+            if not can_read_partner_history(conn, authorization_context, session_id):
+                return None, False
         can_chat = _session_can_chat(conn, authorization_context, session_id)
         shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and is_bot_session(conn, session_id))
         if can_chat:
@@ -13788,6 +13884,13 @@ async def sessions_update(session_id: str):
     # out-of-process DB write.
     if "model" in updatable:
         await _wake_quota_after_selection(session_id)
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and updatable.keys() & {"model", "reasoning_effort", "speed"}:
+        if await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+            return jsonify(session)
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13850,6 +13953,12 @@ async def sessions_cli_activity(session_id: str):
         session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+        return jsonify({"ok": True})
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13859,11 +13968,37 @@ async def sessions_cli_activity(session_id: str):
     return jsonify({"ok": True})
 
 
+@app.route("/api/sessions/<session_id>/restore", methods=["POST"])
+async def sessions_restore(session_id: str):
+    from storage import workbench_sessions_service as sessions
+    from vibe.sse_broker import broker
+
+    engine = await asyncio.to_thread(_projects_engine)
+    try:
+        session = await _session_db(
+            engine.begin, sessions.restore_session, session_id,
+            authorization_context=getattr(g, "authorization_context", None),
+        )
+    except sessions.RestoreError as err:
+        return jsonify({"code": err.code}), err.status
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    except PermissionError:
+        return jsonify({"code": "forbidden"}), 403
+    if session.pop("restored", False):
+        broker.publish("session.activity", {
+            "session_id": session_id, "event": "restored", "visibility": session["visibility"],
+            "scope_id": session["scope_id"], "project_id": session["project_id"],
+        })
+    return jsonify({"session": session})
+
+
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
 def sessions_archive_preview(session_id: str):
-    """Counts of resources archiving this session will permanently reclaim
-    (bound tasks/watches + active runs) — powers the irreversible-confirm dialog."""
+    """Resources archiving reclaims and whether it takes a live Show Page offline."""
     from core.services import sessions as workbench_sessions_service
+    from sqlalchemy import select
+    from storage.models import show_pages
 
     engine = _projects_engine()
     try:
@@ -13874,9 +14009,12 @@ def sessions_archive_preview(session_id: str):
                 authorization_context=getattr(g, "authorization_context", None),
             )
             counts = workbench_sessions_service.count_bound_resources(conn, session_id)
+            online = conn.scalar(select(show_pages.c.session_id).where(
+                show_pages.c.session_id == session_id, show_pages.c.offline_at.is_(None),
+            )) is not None
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
-    return jsonify(counts)
+    return jsonify({**counts, "show_page_online": online})
 
 
 def _publish_session_archived(session_id: str) -> None:
@@ -13886,14 +14024,17 @@ def _publish_session_archived(session_id: str) -> None:
     broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "archived"})
 
 
-async def _archive_cancel_turn(session_id: str) -> None:
+async def _archive_cancel_turn(session_id: str, archive_turn_id: str | None = None) -> None:
     """Best-effort, background cancel of an in-flight turn for a just-archived
     session — kept off the archive request path so a slow/refused backend
     interrupt never delays the response or broadcast."""
     from vibe import internal_client
 
     try:
-        await internal_client.cancel_dispatch(session_id)
+        if archive_turn_id is None:
+            await internal_client.cancel_dispatch(session_id)
+        else:
+            await internal_client.cancel_dispatch(session_id, archive_turn_id=archive_turn_id)
     except internal_client.InternalServerUnavailable:
         pass
     except Exception:
@@ -14133,7 +14274,10 @@ async def sessions_archive(session_id: str):
     loop = asyncio.get_running_loop()
     if revoked_vault_scopes:
         loop.create_task(_archive_release_vault_scopes(session_id, revoked_vault_scopes))
-    loop.create_task(_archive_cancel_turn(session_id))
+    if "archive_turn_id" not in session:  # older controller: preserve its best-effort Stop
+        loop.create_task(_archive_cancel_turn(session_id))
+    elif archive_turn_id := session.pop("archive_turn_id"):
+        loop.create_task(_archive_cancel_turn(session_id, archive_turn_id))
 
     return jsonify(session)
 
@@ -14166,6 +14310,8 @@ def sessions_messages_list(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14226,6 +14372,8 @@ def sessions_messages_find(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14272,6 +14420,8 @@ def sessions_activity(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14328,8 +14478,10 @@ def search_messages_list():
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")  # Project grants and search hits must share a snapshot.
         result = messages_service.search_messages(
             conn,
+            authorization_context=g.authorization_context,
             query=query,
             limit=limit,
             include_archived=include_archived,
@@ -14817,21 +14969,10 @@ async def _workbench_attachment_error(code: str, status: int):
 
 
 def _workbench_attachment_response(result: Any):
-    return (
-        jsonify(
-            {
-                "token": result.token,
-                "name": result.name,
-                "mime": result.mime,
-                "size": result.size,
-                "kind": result.kind,
-                "url": f"/api/media/{result.token}",
-                "width": result.width,
-                "height": result.height,
-            }
-        ),
-        201 if result.created else 200,
-    )
+    from core.workbench_media import upload_card
+
+    card = upload_card(result.token, result.name, result.mime, result.size, result.kind, result.width, result.height)
+    return jsonify(card), 201 if result.created else 200
 
 
 @app.post("/api/sessions/{session_id}/attachments", include_in_schema=False)
@@ -15085,6 +15226,11 @@ def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = F
     return session, user_context
 
 
+def _taken_message(body: dict, *, pending: bool = True):
+    """An uncertain wake does not undo a durable send."""
+    return jsonify({**body, **({'dispatch_pending': True} if pending else {})}), 200
+
+
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
 async def sessions_messages_create(session_id: str):
     """Persist a user message and fire-and-forget the agent turn.
@@ -15136,18 +15282,30 @@ async def sessions_messages_create(session_id: str):
         if delivery['state'] not in ('accepted', 'retired'):
             row['delivery_pending'] = True
         draft = {'draft': _session_draft_payload(row.pop('_draft')), 'draft_advanced': row.pop('_draft_advanced', False)}
+        # The user row and its Delivery already committed. Neither a missed
+        # live event nor an uncertain controller reply is a reason to resend.
+        pending = False
         if not row.pop('duplicate', False):
-            if answered := row.pop('_answered', None):
-                broker.publish('message.updated', answered)
-            broker.publish('message.new', row)
-            broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
-            broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            answered = row.pop('_answered', None)
+            try:
+                if answered:
+                    broker.publish('message.updated', answered)
+                broker.publish('message.new', row)
+                broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
+                broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            except Exception as exc:
+                pending = True
+                logger.warning('Committed topic publication failed: %s', type(exc).__name__)
         if delivery['state'] in ('queued', 'reserved'):
             try:
-                await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
-            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
-                return jsonify({**row, **draft, 'dispatch_error': 'dispatch_pending'}), 503
-        return jsonify({**row, **draft, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']}), 200
+                wake = await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
+                if wake['status_code'] != 202 or wake['body'].get('ok') is not True:
+                    pending = True
+            except Exception as exc:
+                pending = True
+                logger.warning('Committed topic wake pending recovery: %s', type(exc).__name__)
+        return _taken_message({**row, **draft, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']},
+                              pending=pending)
     retry_for = payload.get("retry_for")
     # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
@@ -15301,7 +15459,7 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
 
         payload = message_deliveries.public_delivery_payload(row)
-        if row["state"] in ENQUEUED_SUBMISSION_STATES:
+        if row["state"] in ENQUEUED_SUBMISSION_STATES or row["state"] == "reserved":
             payload["queued"] = True
         if row["state"] == "queued":
             payload["type"] = "queued"
@@ -15325,9 +15483,13 @@ async def sessions_messages_create(session_id: str):
         )
         status = 200 if accepted else 202
         if state == "reserved":
-            body["dispatch_error"] = "dispatch_pending"
-            status = 503  # No controller acceptance yet; the sender must keep its input.
-        elif state == "retired":
+            if message_deliveries.last_history_event(existing).get("kind") != "web_replay":
+                message_deliveries.cas_delivery(
+                    conn, existing["id"], expected_version=existing["version"], expected_states=("reserved",),
+                    values={}, history_event={"kind": "web_replay"},
+                )
+            return {"_response": {"body": body, "pending": True}}
+        if state == "retired":
             body["dispatch_error"] = "dispatch_failed"
             status = 409
         return {"_response": {"body": body, "status": status}}
@@ -15377,6 +15539,13 @@ async def sessions_messages_create(session_id: str):
                         if reply is not None:
                             reply.hint = None
                 elif refused is not None:
+                    # A repeated operation has an answer receipt, not a second input.
+                    if refused['body'].get('dispatch_error') == 'dispatch_pending':
+                        prior = message_deliveries.get_delivery(conn, refused['body']['answer']['delivery_id'])
+                        if prior and prior['session_id'] == session_id and prior['state'] == 'reserved':
+                            replay = _replay(prior, conn)
+                            replay['_response']['body'].update(refused['body'])
+                            return replay
                     return {"_response": refused}
             # The notice action has its own durable identity. Ordinary sends take
             # their 24h key under the same write lock as the new reservation.
@@ -15553,8 +15722,13 @@ async def sessions_messages_create(session_id: str):
         return jsonify({"error": str(err)}), 403
     if message is not None and "_response" in message:
         result = message["_response"]
+        if result.get("pending"):
+            return _taken_message(result["body"])
         if result.get("publish_answer"):
-            await asyncio.to_thread(_publish_answered_message)
+            try:
+                await asyncio.to_thread(_publish_answered_message)
+            except Exception:
+                logger.warning("Could not publish replayed answer", exc_info=True)
         return jsonify(result["body"]), result["status"]
     if message is None:
         # Archived between the pre-flight check and the reservation — stay terminal.
@@ -15564,7 +15738,10 @@ async def sessions_messages_create(session_id: str):
     if switched.get("session") is not None:
         from vibe.sse_broker import broker
 
-        _publish_session_update_activity(broker, session_id=session_id, session=switched["session"])
+        try:
+            _publish_session_update_activity(broker, session_id=session_id, session=switched["session"])
+        except Exception:
+            logger.warning("Could not publish committed retry switch", exc_info=True)
     if retry_for:
         # Retained pre-write input comes from its immutable Delivery, including
         # attachments. The controller independently reconstructs the same input.
@@ -15623,6 +15800,14 @@ async def sessions_messages_create(session_id: str):
 
         with engine.connect() as conn:
             current = message_deliveries.get_delivery(conn, str(message["id"]))
+            if current is None:
+                return {**message, "state": "retired"}
+            held_retry = retry_for and current["state"] == "queued" and message_deliveries.failure_retry_state(current) == "reserved"
+            materialized_payload = (
+                message_deliveries.execution_delivery_payload(conn, current)
+                if current is not None and current.get("snapshot_json") is None and current.get("message_id")
+                else None
+            )
             # A workspace-addressed notice retries in the Session its failure names
             # (``core.backend_failure_retry``); its row stays in the workspace Session.
             retry_notice = (
@@ -15633,9 +15818,9 @@ async def sessions_messages_create(session_id: str):
                 session_id, WORKSPACE_NOTICE_SESSION_ID,
             }:
                 retry_notice = None
-        if current is None:
-            return dict(message)
-        payload = _delivery_response_payload(current)
+        payload = _delivery_response_payload(materialized_payload or current)
+        if held_retry:
+            payload["_held_retry"] = True
         payload["draft"] = message["draft"]
         payload["draft_advanced"] = message["draft_advanced"]
         if retry_notice is not None:
@@ -15651,64 +15836,85 @@ async def sessions_messages_create(session_id: str):
                 ),
             }
             # An upsert of an existing notice is not new user communication.
-            broker.publish("message.updated", retry_notice)
+            try:
+                broker.publish("message.updated", retry_notice)
+            except Exception:
+                logger.warning("Could not publish retry notice", exc_info=True)
         return payload
 
-    def _retire_unclaimed_delivery(reason: str) -> dict:
+    def _retire_unclaimed_delivery(reason: str) -> bool:
         from storage import message_deliveries
         from storage.agent_session_rows import reserve_write_lock
 
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            message_deliveries.retire_reserved(
+            retired = message_deliveries.retire_reserved(
                 conn,
                 session_id,
                 str(message["id"]),
                 reason=reason,
             )
-            if reserved_answer is not None:
+            if reserved_answer is not None and retired:
                 message_answers.failed(conn, session_id, web_push_user_key, reserved_answer, str(message["id"]), reason)
-        return _current_delivery_response()
+        return retired
 
     try:
         result = await internal_client.dispatch_async(dispatch_payload)
-    except internal_client.InternalServerTimeout as exc:
-        current = await asyncio.to_thread(_current_delivery_response)
-        return jsonify(
-            {
-                **current,
-                "dispatch_error": "dispatch_pending",
-                "detail": str(exc),
-            }
-        ), 504
-    except internal_client.InternalServerUnavailable as exc:
-        current = await asyncio.to_thread(_retire_unclaimed_delivery, "internal_dispatch_unavailable")
-        return jsonify(
-            {
-                **current,
-                "dispatch_error": "internal_unavailable",
-                "detail": str(exc),
-            }
-        ), 502
+        status = result.get("status_code")
+        body = result.get("body") or {}
+        if not isinstance(body, dict) or not isinstance(status, int):
+            raise ValueError("invalid dispatch response")
     except Exception as exc:
-        logger.warning(
-            "dispatch_async acceptance is unknown for session %s: %s",
-            session_id,
-            exc,
-            exc_info=True,
-        )
+        # Even a missing socket leaves a durable input for startup and periodic recovery.
+        logger.warning("Wake unconfirmed for Delivery %s: %s", message["id"], type(exc).__name__)
+        status, body = None, {}
+
+    rejected = status is not None and status >= 400 and (body.get("ok") is False or body.get("error") or body.get("code"))
+    retired = False
+    if rejected:
+        try:
+            retired = await asyncio.to_thread(_retire_unclaimed_delivery, f"internal_dispatch_rejected_{status}")
+        except Exception as exc:
+            # A rolled-back retirement still leaves the reservation recoverable.
+            logger.warning("Could not retire Delivery %s: %s", message["id"], type(exc).__name__)
+    try:
         current = await asyncio.to_thread(_current_delivery_response)
-        return jsonify(
-            {
-                **current,
-                "dispatch_error": "dispatch_pending",
-                "detail": str(exc),
-            }
-        ), 502
-    status = result.get("status_code", 500)
-    body = result.get("body") or {}
+    except Exception as exc:
+        logger.warning("Could not refresh Delivery %s: %s", message["id"], type(exc).__name__)
+        current = dict(message)
+        if retired:
+            current["state"] = "retired"
+        elif not rejected:
+            status = None
+        current["_held_retry"] = bool(retry_for and message["state"] == "queued")
+    held_retry = current.pop("_held_retry", False)
+    state = current["state"]
+    if state in ("reserved", "retired") and not retry_for:
+        from vibe.sse_broker import broker
+
+        try:
+            broker.publish("queue.updated", {"session_id": session_id})
+        except Exception:
+            logger.warning("Could not refresh the committed queue", exc_info=True)
+    if state == "retired":
+        if status == 202 and not retry_for:
+            # Stop may have won after admission. It is not a refused send.
+            return jsonify({**current, **body}), 202
+        if retry_for and status == 409:
+            return jsonify({**current, **body}), 409
+        if retry_for and not rejected:
+            return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
+        return jsonify({**current, "dispatch_error": "dispatch_failed", "detail": body}), 502 if rejected else 409
+
+    pending = status != 202 or body.get("delivery_state") == "reserved"
+    if pending and held_retry:
+        # The original hold predates this Retry click. Keep the action available.
+        if status == 409:
+            return jsonify({**current, **body}), 409
+        return jsonify({**current, "dispatch_error": "dispatch_failed" if rejected else "internal_unavailable"}), 502
+
     answer_receipt = None
-    if status == 202 and reserved_answer is not None:
+    if reserved_answer is not None and state in ADMITTED_DELIVERY_STATES:
         def acknowledge():
             from storage.agent_session_rows import reserve_write_lock
 
@@ -15719,50 +15925,36 @@ async def sessions_messages_create(session_id: str):
                 )
             return receipt, changed
 
-        answer_receipt, newly_acknowledged = await asyncio.to_thread(acknowledge)
-        if newly_acknowledged:
-            await asyncio.to_thread(_publish_answered_message)
-    if status == 202:
-        delivery_state = str(body.get("delivery_state") or "")
-        current = await asyncio.to_thread(_current_delivery_response)
-        if retry_for and current.get("state") == "retired":
-            return jsonify({**current, "code": "retry_stale", "error": "retry_stale"}), 409
-        if delivery_state == "accepted":
-            accepted_message_id = str(
-                body.get("message_id")
-                or current.get("message_id")
-                or message["id"]
-            )
-            accepted = await _session_db(engine.connect, messages_service.get_message, accepted_message_id)
-            if accepted is None:
-                return jsonify(
-                    {
-                        **current,
-                        **body,
-                        "dispatch_error": "dispatch_pending",
-                    }
-                ), 502
-            return jsonify(
-                {
-                    **accepted,
-                    **body,
-                    **({"answer": answer_receipt} if answer_receipt else {}),
-                    "draft": message["draft"],
-                    "draft_advanced": message["draft_advanced"],
-                    **({"retry_notice": current["retry_notice"]} if retry_for else {}),
-                }
-            ), 201
-        return jsonify({**current, **body, **({"answer": answer_receipt} if answer_receipt else {})}), 202
-    current = await asyncio.to_thread(_retire_unclaimed_delivery, f"internal_dispatch_rejected_{status}")
-    if retry_for and status == 409:
-        return jsonify({**current, **body}), 409
-    return jsonify(
-        {
-            **current,
-            "dispatch_error": "dispatch_failed",
-            "detail": body,
-        }
-    ), 502
+        try:
+            answer_receipt, newly_acknowledged = await asyncio.to_thread(acknowledge)
+            if newly_acknowledged:
+                await asyncio.to_thread(_publish_answered_message)
+        except Exception:
+            logger.warning("Answer receipt can be recovered by operation id", exc_info=True)
+            pending = True
+    if reserved_answer is not None:
+        current["answer"] = answer_receipt or reserved_answer.receipt(None, message["id"])
+        if not answer_receipt:
+            current["dispatch_error"] = "dispatch_pending"  # Native operation receipt contract.
+    if state == "accepted" or (status == 202 and body.get("delivery_state") == "accepted"):
+        accepted_id = current.get("message_id") or body.get("message_id") or message["id"]
+        try:
+            accepted = await _session_db(engine.connect, messages_service.get_message, accepted_id, session_id=session_id)
+        except Exception as exc:
+            logger.warning("Could not read accepted Message %s: %s", accepted_id, type(exc).__name__)
+            accepted = None
+        if accepted is not None:
+            response = {
+                **accepted, **(body if status == 202 else {}),
+                "delivery_id": message["id"], "state": "accepted", "delivery_state": "accepted",
+                "message_id": accepted_id, "queued": False,
+                **{key: current[key] for key in ("draft", "draft_advanced", "answer", "retry_notice") if key in current},
+            }
+            return _taken_message(response) if pending else (jsonify(response), 201)
+        pending = True
+    if pending:
+        return _taken_message({**current, "delivery_state": state, "queued": state == "reserved" or bool(current.get("queued"))})
+    return jsonify({**current, **body}), 202
 
 
 def _is_browser_handover_response(path):
@@ -15954,6 +16146,18 @@ def sessions_mark_read(session_id: str):
                 authorization_context=authorization_context,
                 bot_conversation=True,
             )
+            if payload.get('mark_read') is False and 'on_screen' in payload and not seen:
+                if not authorization_context.is_remote or (
+                    authorization_context.subject and user_key == f'remote:{authorization_context.subject}'
+                ):
+                    try:
+                        conn.rollback()  # A concurrent Turn commit can invalidate the access snapshot for writes.
+                        conn.exec_driver_sql('BEGIN IMMEDIATE')
+                        web_push_notifications.record_on_screen(conn, session_id, user_key, payload['on_screen'])
+                        conn.commit()
+                    except Exception:
+                        logger.warning('web push: could not record displayed messages')
+                return jsonify({'updated': 0})
             has_unread = payload.get('mark_read') is not False and messages_service.has_unread_for_mark_read(
                 conn, session_id, until_message_id=until_message_id
             )
@@ -16140,12 +16344,15 @@ def _web_pending_input_count(queued: list[dict]) -> int:
 
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
+    from storage.sender_identity import attach_sender_labels
 
-    return [
+    visible = [
         message_deliveries.public_delivery_payload(row)
         for row in message_deliveries.list_queued(conn, session_id, include_steering=True)
         if _queue_item_for_context(conn, session_id, row, context)
     ]
+    attach_sender_labels(conn, [row for row in visible if row["state"] == "reserved"])
+    return visible
 
 
 @app.route("/api/sessions/<session_id>/queue", methods=["GET"])
@@ -16173,6 +16380,8 @@ def sessions_queue_remove(session_id: str, message_id: str):
             return jsonify({"removed": False})
         if row["state"] == "retired":
             removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+        elif row["state"] == "reserved" and message_deliveries.is_web_composer_input(row):
+            removed = message_deliveries.retire_reserved(conn, session_id, message_id, reason="queue_remove")
         else:
             removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
     if removed:
@@ -16390,7 +16599,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
             return False
     if is_partner_topic(session_id):
         return event_type in {'session.activity', 'session.status', 'message.new', 'message.updated', 'inbox.session.updated',
-                              'inbox.unread.changed'} and _partner_topic_event_allowed(context)
+                              'inbox.unread.changed'} and _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 
@@ -16685,11 +16894,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
-def _partner_topic_event_allowed(context):
+def _partner_topic_event_allowed(context, sid):
     from storage import project_access_service
 
     with _projects_engine().connect() as conn:
-        return project_access_service.can_read_partner_topic(conn, context)
+        if sid is None:
+            return project_access_service.can_read_partner_topic(conn, context)
+        return project_access_service.can_read_partner_history(conn, context, sid)
 
 
 @track_read_op("ui_sse_enrichment")
@@ -16712,13 +16923,19 @@ def _workbench_payload_for_delivery(context, event_type, payload):
 
             if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
                 return None
-            if is_partner_topic(data["session_id"]) and not _partner_topic_event_allowed(context):
-                return None
+            topic = is_partner_topic(data["session_id"])
+            owner = project_access_service.partner_topic_owner(context) if topic else context.can_manage_instance
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
+                if topic and not topic_list_setting.enabled(conn):
+                    return None
                 for key in ("previous_project_id", "project_id"):
                     pid = data.get(key)
-                    if context.can_manage_instance or (pid and project_access_service.can_read_project(conn, context, pid)):
+                    if topic and not owner and (not pid or not project_access_service.is_active_project(conn, pid)):
+                        continue
+                    if topic and not owner and key == 'project_id' and pid != project_access_service.get_session_project_id(conn, data['session_id']):
+                        continue
+                    if owner or (pid and project_access_service.can_read_project(conn, context, pid)):
                         moved[key] = pid
             if len(moved) == 2:
                 return None

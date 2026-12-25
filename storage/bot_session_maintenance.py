@@ -9,15 +9,21 @@ from sqlalchemy import case, func, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from core.bots import bot_from_agent, bot_handle_for_session_id, is_valid_handle
-from core.vibe_agents import VibeAgentStore, is_builtin_default_agent
+from core.inbox_events import publish_bots_changed
+from core.vibe_agents import VibeAgentStore, _clean_optional, is_builtin_default_agent
+from storage.agent_session_rows import SYSTEM_BOT_HANDLES, decode_metadata_object
 from storage.bot_session_paths import BotSessionHome
-from storage.db import get_cached_sqlite_engine, try_admitted_sqlite_writer
+from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, try_admitted_sqlite_writer
 from storage.models import agents, agent_sessions
-from storage.workbench_sessions_service import MAIN_SESSION_ID, _apply_bot_session_repairs, _bot_session_repairs
+from storage.session_reclaim import explicit_override_names
+from storage.workbench_sessions_service import (
+    MAIN_SESSION_ID, _apply_bot_session_repairs, _bot_session_repairs, sync_bot_route,
+)
 from vibe.runtime import current_process_owns_service_instance
 
 logger = logging.getLogger(__name__)
 PASS_SECONDS = 0.25
+RETRY_SECONDS = 120
 PAGE_SIZE = 32  # The normal roster (main + eight custom Bots) fits on one page.
 
 
@@ -52,9 +58,15 @@ def _repairs(conn, agent_id, session_id, location):
             or bot.session_id != session_id or bot.builtin != (session_id == MAIN_SESSION_ID)):
         return {}
     old = catalog.get(row["agent_id"])
-    return _bot_session_repairs(row, session_id=session_id, agent={"id": agent.id, "name": agent.name},
-                                workdir=location.workdir, location=location,
-                                legacy_builtin=bool(old and old.backend == "vibey" and is_builtin_default_agent(old)))
+    repairs = _bot_session_repairs(row, session_id=session_id, agent={"id": agent.id, "name": agent.name},
+                                   workdir=location.workdir, location=location,
+                                   legacy_builtin=bool(old and old.backend == "vibey" and is_builtin_default_agent(old)))
+    pins = explicit_override_names(decode_metadata_object(row["metadata_json"]))
+    if ((row["model"], row["reasoning_effort"]) != (agent.model, agent.reasoning_effort)
+            or any(value != _clean_optional(value) for value in (agent.model, agent.reasoning_effort))
+            or "model" in pins or (row["model"] and not row["reasoning_effort"] and "reasoning_effort" not in pins)):
+        repairs["route"] = True
+    return repairs
 
 
 def _expired(cancel, deadline):
@@ -79,7 +91,7 @@ def _screen_page(engine, home, after, cancel, deadline):
                 if _stop(cancel, deadline):
                     break
                 handle = bot_handle_for_session_id(session_id)
-                if not is_valid_handle(handle):
+                if not is_valid_handle(handle) or handle in SYSTEM_BOT_HANDLES:
                     continue
                 try:
                     location = home.location(handle)  # lstat only the present Bot directory, before any writer.
@@ -95,33 +107,64 @@ def _screen_page(engine, home, after, cancel, deadline):
 
 
 def _repair_one(agent_id, session_id, location, cancel, deadline):
+    changed = False
     with try_admitted_sqlite_writer() as conn:
-        if not _expired(cancel, deadline):
-            repairs = _repairs(conn, agent_id, session_id, location)
-            if repairs and not _expired(cancel, deadline):
+        if _expired(cancel, deadline):
+            raise TimeoutError
+        repairs = _repairs(conn, agent_id, session_id, location)
+        if repairs:
+            if _expired(cancel, deadline):
+                raise TimeoutError
+            repairs.pop("route", None)
+            if repairs:
                 _apply_bot_session_repairs(conn, session_id, repairs)
+            changed = sync_bot_route(conn, session_id, agent_id=agent_id)
+    if changed:
+        publish_bots_changed(location.handle)
+    return changed
 
 
 def repair_existing_bot_sessions(cancel: Event) -> None:
-    """Read-only screening; only a candidate for correction attempts a zero-wait writer."""
-    deadline = monotonic() + PASS_SECONDS
+    """Screen once off-loop. Only a single zero-wait writer spends the short budget."""
+    until = monotonic() + RETRY_SECONDS
     after = None
+    aligned = 0
+    pending = {}
+    screened = False
     try:
-        if _stop(cancel, deadline):
+        if _stop(cancel, until):
             return
-        home = BotSessionHome.capture()
         engine = get_cached_sqlite_engine(read_only=True)
-        while not _stop(cancel, deadline):
-            candidates, pending = _screen_page(engine, home, after, cancel, deadline)
-            for agent_id, session_id, location in pending:
-                if _stop(cancel, deadline):
+        while not _stop(cancel, until):
+            home = BotSessionHome.capture()
+            while not screened and not _stop(cancel, until):
+                try:
+                    candidates, page = _screen_page(engine, home, after, cancel, until)
+                except SQLAlchemyError as exc:
+                    if not _is_sqlite_busy(exc):
+                        raise
+                    break  # Retry only this page, not the preceding ones.
+                pending.update({(aid, sid): location.handle for aid, sid, location in page})
+                if _stop(cancel, until):
+                    return
+                screened = len(candidates) < PAGE_SIZE
+                if not screened:
+                    after = candidates[-1]
+            for agent_id, session_id in list(pending):
+                if _stop(cancel, until):
                     return
                 try:
-                    _repair_one(agent_id, session_id, location, cancel, deadline)
+                    location = home.location(pending[agent_id, session_id])
+                    if _repair_one(agent_id, session_id, location, cancel, min(until, monotonic() + PASS_SECONDS)):
+                        aligned += 1
                 except Exception as exc:
+                    if isinstance(exc, TimeoutError) or _is_sqlite_busy(exc):
+                        continue
                     logger.warning("Bot Session maintenance skipped a row (%s)", type(exc).__name__)
-            if len(candidates) < PAGE_SIZE:
+                del pending[agent_id, session_id]
+            if (screened and not pending) or _stop(cancel, until) or cancel.wait(min(1, until - monotonic())):
                 return
-            after = candidates[-1]
     except Exception as exc:
         logger.warning("Bot Session maintenance skipped (%s)", type(exc).__name__)
+    finally:
+        logger.info("Bot Session maintenance aligned=%d left=%s", aligned, len(pending) if screened else "unknown")

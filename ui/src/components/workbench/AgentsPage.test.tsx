@@ -38,6 +38,7 @@ type FakeApi = {
   connectWorkbenchEvents: ReturnType<typeof vi.fn>;
   readModelHubAgentCatalogForModelPicker: ReturnType<typeof vi.fn>;
   removeBot: ReturnType<typeof vi.fn>;
+  getBotRemovalCounts: ReturnType<typeof vi.fn>;
 };
 
 const apiRef = vi.hoisted(() => ({ current: null as FakeApi | null }));
@@ -192,6 +193,7 @@ function makeApi(
     // No Model Hub record: the model field offers no Add model exit.
     readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(null),
     removeBot: vi.fn().mockResolvedValue(undefined),
+    getBotRemovalCounts: vi.fn().mockResolvedValue({ waits: 0, stoppedCommands: 0, groups: 0, direct: 0 }),
   };
 }
 
@@ -3642,7 +3644,9 @@ describe('AgentsPage Bots and Agents', () => {
     expect(within(dialog).getByText('bots.removeConfirm.title:{"name":"Security lead"}')).toBeTruthy();
     expect(within(dialog).getByText('bots.removeConfirm.body')).toBeTruthy();
     expect(api.removeBot).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'bots.menu.remove' }));
+    const confirm = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'bots.menu.remove' });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('cso'));
     expect(bots.afterWrite).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

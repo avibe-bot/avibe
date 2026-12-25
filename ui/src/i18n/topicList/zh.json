@@ -173,6 +173,11 @@
       "hint": "项目级指令（AGENTS.md），会在该项目的每个话题中提供给 Agent。"
     }
   },
+  "permissions": {
+    "projects": {
+      "reads": "能打开这个项目的人，能读到里面的所有话题，包括以前的，也包括你和伙伴的。"
+    }
+  },
   "chat": {
     "untitled": "未命名话题",
     "archived": {
@@ -353,5 +358,8 @@
     "topicRouteChangedElsewhere": "这个 Telegram 话题的设置已在别处变更，已重新加载，请再选一次。",
     "placeTopic": "这个 Telegram 话题",
     "showMessageTypesSublineTopic": "Telegram 话题里能看到的过程"
+  },
+  "waits": {
+    "subtitle": "伙伴和话题约好的事：到点叫醒，或等一件事发生。"
   }
 }

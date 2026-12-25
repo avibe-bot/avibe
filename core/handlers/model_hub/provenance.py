@@ -7,6 +7,7 @@ import atexit
 import copy
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -848,9 +849,33 @@ def project_turn_outcome_copy(
     )
 
 
+def quota_reset_duration(seconds: float, language: str) -> str | None:
+    """Relative duration for ``seconds``, always rounded up; None when not positive."""
+    if seconds <= 0:
+        return None
+    if seconds < 300:
+        return i18n_t("modelHub.recovery.quota_duration_few_minutes", language)
+    if seconds < 3600:
+        minutes = math.ceil(seconds / 300) * 5
+        if minutes < 60:
+            return i18n_t("modelHub.recovery.quota_duration_minutes", language, count=minutes)
+        return i18n_t("modelHub.recovery.quota_duration_hour", language)
+    hours = math.ceil(seconds / 3600)
+    if hours < 24:
+        if hours == 1:
+            return i18n_t("modelHub.recovery.quota_duration_hour", language)
+        return i18n_t("modelHub.recovery.quota_duration_hours", language, count=hours)
+    days = math.ceil(seconds / 86400)
+    if days == 1:
+        return i18n_t("modelHub.recovery.quota_duration_day", language)
+    return i18n_t("modelHub.recovery.quota_duration_days", language, count=days)
+
+
 def render_turn_outcome_copy(
     projection: TurnOutcomeProjectionInput,
     language: str,
+    *,
+    include_reset_time: bool = True,
 ) -> str | None:
     copy = project_turn_outcome_copy(projection)
     if copy is None:
@@ -858,13 +883,12 @@ def render_turn_outcome_copy(
     if projection.quota_notice is not None:
         # The notice replaces the entire ending, including any upstream diagnostic.
         quota = projection.quota_notice
-        if quota.reset_at is None:
-            return i18n_t(copy.key, language, source=quota.source)
-        local = quota.reset_at.astimezone()
-        return i18n_t(
-            copy.key, language, month=local.month if language == "zh" else local.strftime("%b"),
-            day=local.day, time=local.strftime("%H:%M"), source=quota.source,
-        )
+        if not include_reset_time or quota.reset_at is None or quota.reset_at.tzinfo is None:
+            return i18n_t("modelHub.recovery.quota", language, source=quota.source)
+        duration = quota_reset_duration((quota.reset_at - datetime.now(timezone.utc)).total_seconds(), language)
+        if duration is None:
+            return i18n_t("modelHub.recovery.quota", language, source=quota.source)
+        return i18n_t("modelHub.recovery.quota_reset", language, source=quota.source, duration=duration)
     rule = _turn_outcome_rule(projection)
     if projection.passthrough_model and rule.passthrough_model_key is not None:
         # The actionable summary stays short. Attempt statuses, source names and

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from contextlib import contextmanager
+import sys
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
@@ -126,6 +127,7 @@ class Envelope:
     verified: str = "instance"
     read_at: str | None = None
     read_by_session: str | None = None
+    quiet: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -136,7 +138,7 @@ class Letter(Envelope):
 RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
-def outbox_end(conn: Connection, where, reason: str | None, **values) -> None:
+def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, **values) -> None:
     """End one or many receipts and change the sender's unseen set under the same writer."""
     c = mail_outbox.c
     # Only crossing the failed boundary changes membership. In particular, a
@@ -145,10 +147,11 @@ def outbox_end(conn: Connection, where, reason: str | None, **values) -> None:
     affected = select(letters.c.from_bot, letters.c.id, letters.c.date).join(mail_outbox, c.row_id == letters.c.id).where(
         where, crossing, letters.c.route == "outgoing")
     mail_failures.reconcile(conn, affected, failed_at=_now().isoformat() if reason is not None else None)
-    state = "accepted" if reason is None else "failed"
+    state = "failed" if reason is not None else "taken" if taken else "accepted"
     if reason is not None and reason not in RELAY_NOTES:
         reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
-    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, **values))
+    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
+                                                         sealed_for=None, sealed_at=None, **values))
 
 
 @dataclass(frozen=True)
@@ -205,6 +208,10 @@ def _project(row) -> dict:
     return data
 
 
+def _unread():
+    return and_(letters.c.read_at.is_(None), letters.c.quiet.is_(None))
+
+
 def _inbox(bot: str):
     return and_(letters.c.to_bot == bot, letters.c.route.in_(("local", "incoming")))
 
@@ -234,14 +241,14 @@ def _inherited_hops(conn: Connection, session_id: str, now: datetime, *, peer_ma
 
 
 def _unread_count(conn: Connection, bot: str, *, local_only: bool = False) -> int:
-    query = select(func.count()).select_from(letters).where(_inbox(bot), letters.c.read_at.is_(None))
+    query = select(func.count()).select_from(letters).where(_inbox(bot), _unread())
     if local_only:
         query = query.where(letters.c.route == "local")
     return conn.scalar(query)
 
 
 def _has_unread(conn: Connection, bot: str) -> bool:
-    return bool(conn.scalar(select(letters.c.id).where(_inbox(bot), letters.c.read_at.is_(None)).limit(1)))
+    return bool(conn.scalar(select(letters.c.id).where(_inbox(bot), _unread()).limit(1)))
 
 
 NOTICE_WAITING = "mail_notice_waiting"
@@ -292,11 +299,33 @@ def _sender(conn: Connection, session_id: str) -> str:
 
 
 @contextmanager
-def transaction(engine: Engine) -> Iterator[Connection]:
-    """Coalesce failure hints per transaction and never publish one on rollback."""
-    with engine.begin() as conn:
-        yield conn
-        wake = conn.get_execution_options().get("mail_notice_wake") and mailbox_enabled(conn)
+def transaction(engine: Engine, *, durable: bool = False, outer=None) -> Iterator[Connection]:
+    """Coalesce change hints per transaction and never publish one on rollback."""
+    with outer or nullcontext(), engine.connect() as conn:
+        # The exchange already uses synchronous=FULL. On macOS ask SQLite for
+        # the stronger device flush only across this commit, never for the pool.
+        restore = False
+        try:
+            with conn.begin():
+                if durable and sys.platform == "darwin" and not conn.exec_driver_sql("PRAGMA fullfsync").scalar_one():
+                    restore = True
+                    conn.exec_driver_sql("PRAGMA fullfsync=ON")
+                yield conn
+                options = conn.get_execution_options()
+                wake = options.get("mail_notice_wake") and mailbox_enabled(conn)
+        finally:
+            if restore and not conn.invalidated:
+                try:
+                    conn.exec_driver_sql("PRAGMA fullfsync=OFF")
+                except BaseException:
+                    conn.invalidate()
+                    raise
+    if options.get("mail_friends_changed"):
+        from core.inbox_events import publish_mail_friends_updated
+        publish_mail_friends_updated()
+    if options.get("mailboxes_changed"):
+        from core.inbox_events import publish_mailboxes_updated
+        publish_mailboxes_updated()
     if wake:
         from core.mail_notice import wake_lane
         wake_lane()
@@ -310,14 +339,14 @@ class MailStore:
         self.config = config
 
     @contextmanager
-    def _connection(self, *, write: bool = False, history: bool = False) -> Iterator[Connection]:
+    def _connection(self, *, write: bool = False, history: bool = False, durable: bool = False) -> Iterator[Connection]:
         def check(conn: Connection) -> None:
             if not mail_names.letters_released(conn):
                 raise MailError("mailbox_disabled")
             if not history and mail_names.open_generation(conn) is None:
                 raise MailError("no_own_mailbox")
 
-        with transaction(self.engine) as conn:
+        with transaction(self.engine, durable=durable) as conn:
             check(conn)
             if write:
                 # Off takes no writer slot. Recheck under the reservation before
@@ -379,10 +408,12 @@ class MailStore:
             now = _now()
             parent = None
             if reply_to is not None:
-                parent = conn.execute(select(letters.c.message_id, letters.c.thread_id, letters.c.hops).where(
-                    letters.c.id == reply_to, letters.c.to_bot == sender, letters.c.route == "local",
+                parent = conn.execute(select(letters.c.message_id, letters.c.thread_id, letters.c.hops, letters.c.route).where(
+                    letters.c.id == reply_to, letters.c.to_bot == sender,
                 )).first()
-                if parent is None:
+                if parent and parent.route == "incoming":
+                    raise MailError("reply_address", to=to)
+                if parent is None or parent.route != "local":
                     raise LookupError(reply_to)
             # Replying to an older thread must not reset a recent read's hop floor.
             hops = max(parent.hops + 1 if parent else 0, _inherited_hops(conn, session_id, now))
@@ -419,7 +450,7 @@ class MailStore:
 
     def read_batch(self, bot: str, limit: int, session_id: str) -> tuple[list[Letter], int]:
         """Report the remaining count as of the same transaction that marked the batch."""
-        query = _envelopes(full=True).where(letters.c.read_at.is_(None)).order_by(letters.c.date, letters.c.id)
+        query = _envelopes(full=True).where(_unread()).order_by(letters.c.date, letters.c.id)
         return self._read(bot, session_id, query.limit(max(0, min(limit, READ_BATCH))))
 
     def read(self, bot: str, ids: Sequence[str], session_id: str) -> list[Letter]:
@@ -440,7 +471,7 @@ class MailStore:
             changed = conn.execute(letters.update().where(
                 letters.c.id.in_(rows.keys()), letters.c.read_at.is_(None),
             ).values(**mark))
-            if changed.rowcount:
+            if changed.rowcount and any(r["quiet"] is None and r["read_at"] is None for r in rows.values()):
                 conn.execute(runtime_records.delete().where(runtime_records.c.id == _notice_id(bot)))
             # Rereads refresh the hop floor but cannot cancel unrelated new mail.
             rereads = [key for key, row in rows.items() if row["read_at"] is not None]
@@ -461,7 +492,7 @@ class MailStore:
             if letter_id is not None:
                 query = query.where(letters.c.id == letter_id)
             if unread:
-                query = query.where(letters.c.read_at.is_(None))
+                query = query.where(_unread())
             # The notice points to these results, including failures that took
             # longer to arrive than the newest page took to fill.
             priority, stale = mail_failures.pending(conn, bot, limit) if acknowledge else ([], [])
@@ -514,7 +545,7 @@ class MailStore:
                 # Keep the receipt for 14 relay days plus seven for a failure note.
                 now = _now()
                 recent = (c.state == "accepted") & (c.accepted_at > (now - timedelta(days=21)).isoformat())
-                # A lost response can leave an equally live failure-note window.
+                # A lost response or a local expiry may still have news due.
                 deadlines = mail_open_limits.c
                 uncertain = select(deadlines.entry_id).where(
                     deadlines.backend_origin == c.backend_origin, deadlines.local_instance_id == c.local_instance_id,
@@ -526,6 +557,8 @@ class MailStore:
                 deletable = peers.where(~pending)
                 mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id, letters.c.date).where(
                     expired, letters.c.route == "outgoing"))
+                from core import mail_quiet
+                mail_quiet.forget(conn, deletable.where(letters.c.quiet.is_not(None)))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

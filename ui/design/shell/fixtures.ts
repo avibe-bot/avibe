@@ -5,10 +5,29 @@ import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
 import type { ServiceReadiness } from '@/lib/useServiceReadiness';
 import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
+import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
 
 import { DESIGN_NOW } from './clock';
 import type { DesignSocketMessage, DesignStreamEvent } from './network';
+
+/** Fixture data for `TopicListContext` and `TopicUnreadContext` in `DesignShell`. */
+export interface TopicListFixture {
+  /** Topics at the root (in no Project), in display order. */
+  root?: TopicRowData[];
+  /** Total open topics at the root (defaults to `root.length`; > `root.length` sets `hasMore: true`). */
+  rootTotal?: number;
+  /** Topics per Project id, in display order. */
+  byProject?: Record<string, TopicRowData[]>;
+  /** Total open topics per Project id (defaults to `byProject[id].length`; > loaded sets `hasMore: true`). */
+  totalByProject?: Record<string, number>;
+  /** Expanded Project ids (defaults to `fixtures.expandedProjects ?? []`). */
+  open?: string[];
+  /** Unloaded unread sessions mapped to their place (`null` = root, or Project id). */
+  unreadPlaces?: Record<string, TopicPlace>;
+  /** Project ids where moving a topic returns `'ask-shared'` until confirmed. */
+  sharedProjects?: string[];
+}
 
 /** What a frame can set. Everything is optional; omitted parts are empty, not loading. */
 export interface WorkbenchFixtures {
@@ -28,8 +47,10 @@ export interface WorkbenchFixtures {
   instanceRole?: InstanceRole | null;
   /** The principal the viewer's own Chat rows are written as (`local`, `remote:<sub>`). */
   readerPrincipal?: string;
-  /** `/api/session` says the one list of topics is on (`topic_list`); off when omitted. */
-  topicList?: boolean;
+  /** `/api/session` says the one list of topics is on (`topic_list`); off when omitted.
+   *  Pass `true` for the switch with empty groups on `fixtures.projects`, or a `TopicListFixture`
+   *  to populate `TopicListContext` and `TopicUnreadContext` in `DesignShell`. */
+  topicList?: boolean | TopicListFixture;
   /** `/api/session` says letters between friends are on (`letters`); off when omitted. */
   letters?: boolean;
   /** The reader the local snapshot store (and its in-memory view) is kept for, as the app names it once
@@ -156,10 +177,23 @@ export function apiResponses(fixtures: WorkbenchFixtures = {}): Record<string, u
     responses['/api/bots'] = { ok: true, bots: [] };
   }
   // Every Bot Session is read for its status dot; idle unless the frame says otherwise.
-  for (const { session_id: sessionId, builtin } of fixtures.bots ?? []) {
+  for (const bot of fixtures.bots ?? []) {
+    const { session_id: sessionId, builtin, handle } = bot;
     const status = fixtures.botStatus?.[sessionId] ?? 'idle';
     const row = session(sessionId, '', '', { scope_id: null, project_id: null, agent_status: status });
     responses[`/api/sessions/${sessionId}`] = row;
+    responses[`/api/bots/${handle}/card`] = {
+      ok: true,
+      card: {
+        handle,
+        session_id: sessionId,
+        ...(isOwner ? { directory: `/Users/lin/.avibe/bots/${handle}` } : {}),
+        rooms: bot.rooms ?? { groups: 0, direct: 0 },
+        running_count: 0,
+        wait_count: 0,
+        waits: [],
+      },
+    };
     // The main Bot's conversation is also read through `/api/sessions/main`, which is owner-only.
     if (builtin && isOwner && !fixtures.mainBotUnavailable) responses['/api/sessions/main'] = { session: row };
   }

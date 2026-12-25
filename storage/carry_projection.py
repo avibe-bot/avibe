@@ -105,7 +105,10 @@ class CarryProjection:
             )
         }
         hidden = set(self.occurrences[mid][1])
-        if hidden == owners.keys():
+        # A fact has no per-letter text to slice, even if only some owners continued.
+        if hidden == owners.keys() or self.conn.scalar(select(messages.c.author_name).where(
+            messages.c.id == mid,
+        )) == 'failure_continuation':
             legacy_dispatch = None
             if not row.payload.get("carry_render") and mid in owners:
                 # Seek the materialized leader's Turn, not an earlier unwritten attempt.
@@ -144,6 +147,28 @@ _CARRY_SQL = """
     AND json_extract(e.value,'$.kind')='turn_carry'
     AND json_extract(e.value,'$.reason') IN ('failed','failed_user')
     AND json_extract(e.value,'$.source_turn_id')=d.turn_id
+    -- Only new writes can attest to a later response. Cancellation wins,
+    -- even after parking and another replay. Follow this letter's exact
+    -- child keys only; neither read the transcript nor infer old markers.
+    AND CASE WHEN json_extract(e.value,'$.keep_request')=1 THEN EXISTS (
+        WITH RECURSIVE copies(id,state) AS (
+            SELECT c.id,c.state UNION ALL
+            SELECT n.id,n.state FROM copies AS p CROSS JOIN message_deliveries AS n
+            ON n.id=p.id||'~carry' AND +n.session_id=:member WHERE p.state='accepted'
+        ) SELECT 1 FROM copies WHERE state='retired'
+    ) ELSE (
+    -- At most three continuation facts before parking. A replay at any of
+    -- these four exact child keys replaces the original, not just the fact.
+    -- A letter called off while it waited is no longer open work either.
+    json_extract(e.value,'$.context_input[0]') IS NOT d.message_id OR EXISTS (
+        -- Unary + keeps the Session and state indexes out: seek the four keys, never all its inputs.
+        SELECT 1 FROM message_deliveries AS r
+        WHERE r.id IN (c.id, c.id||'~carry', c.id||'~carry~carry', c.id||'~carry~carry~carry')
+          AND +r.session_id=d.session_id AND (+r.state='retired' OR +r.state IN ('claimed','accepted') AND NOT EXISTS (
+              SELECT 1 FROM json_each(r.delivery_history_json,'$.events') AS a
+              WHERE json_extract(a.value,'$.turn_id')=r.turn_id AND json_extract(a.value,'$.continue_context')=1
+          ))
+    )) END
 """
 # A quota continuation has no carry child: the next admission renders new
 # facts instead of replaying its prompt. Drop the spent facts (not their

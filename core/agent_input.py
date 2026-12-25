@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import re
 import unicodedata
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 
 # Released wire titles must remain recognizable even if translations change.
@@ -74,10 +74,40 @@ def format_harness_time(current: datetime, *, compact: bool = False) -> str:
 
 HARNESS_MARKER = "[Harness:"
 RETRY_HARNESS_SOURCE = "retry"
+#: Harness inputs whose stored text the chat never shows, so no search finds it: a Retry press draws
+#: no row, and a Session that goes on after a failed Turn draws a sentence of the page's own.
+UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "Mailbox: {count} unread {noun}. `vibe mail read` prints them."
+#: Turn-start unread kept-message count line.
+UNREAD_COUNT_LINE = "[{total} unread that can wait: {senders}. `vibe inbox read` prints them.]"
+#: At most this many newest senders are named individually; the rest fold into ``others N``.
+UNREAD_NAMED_LIMIT = 5
+
+
+def unread_count_line(unread_senders: Sequence[tuple[str, int]], *, others: int = 0) -> str | None:
+    """Format the Turn-start unread-count line, or ``None`` when no positive counts exist."""
+    parts: list[str] = []
+    total = 0
+    extra = others if type(others) is int and others > 0 else 0
+    for sender, count in unread_senders:
+        if type(count) is not int or count <= 0:
+            continue
+        if len(parts) < UNREAD_NAMED_LIMIT:
+            label = _token(sender) if isinstance(sender, str) and sender.strip() else "(the CLI)"
+            parts.append(f"{label} {count}")
+        else:
+            extra += count
+        total += count
+    if others > 0 and type(others) is int:
+        total += others
+    if extra > 0:
+        parts.append(f"others {extra}")
+    if not parts:
+        return None
+    return UNREAD_COUNT_LINE.format(total=total, senders=", ".join(parts))
 
 
 def mail_notice_text(count: int) -> str:
@@ -156,6 +186,11 @@ HARNESS_SOURCE_FIELDS = (
     "no_reply",
     "suppress_report_hint",
     "im_origin",
+    "message_number",
+    "answers",
+    "message_sender",
+    "failed_message_number",
+    "failed_message_target",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -272,12 +307,26 @@ def harness_source(spec: Mapping[str, Any]) -> str:
         parts = ["Vault request", _token(actor[len("vault:") :])]
     elif trigger == "agent_run" and source_kind == "callback" and _NOTICE_ACTOR_MARKER in actor:
         # A run that asked for no callback still tells its sender when it did not complete.
-        parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
-        parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
+        failed = spec.get("failed_message_number")
+        if type(failed) is int and failed > 0:
+            target = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
+            parts = ["your message", str(failed), f"to {target}" if target else "", "did not complete"]
+        else:
+            parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
+            parts = ["agent run", parent, "did not complete", origin.replace("from ", "in ", 1)]
     elif trigger == "agent_run" and source_kind == "callback":
         # A terminal callback's actor is ``<run>:terminal:<status>``; the run is the parent.
         parent = _token(spec.get("parent_run_id")) or _token(actor.split(":", 1)[0])
         parts = ["callback of run", parent, origin]
+    elif trigger == "agent_run" and source_kind in {"agent", "cli"} and type(number := spec.get("message_number")) is int and number > 0:
+        if source_kind == "cli":
+            return f"message {number} from the CLI"
+        sender = _token(spec.get("message_sender")) or (bot.group(1) if bot else session)
+        if not sender:
+            return f"message {number}"
+        answers = spec.get("answers")
+        reply = f", answers your {answers}" if type(answers) is int and answers > 0 else ""
+        return f"message from {sender}/{number}{reply}"
     elif trigger == "agent_run":
         parts = ["agent run", run_id, origin or ("from the CLI" if source_kind == "cli" else "")]
     else:
@@ -416,6 +465,10 @@ class AgentInputMetadata:
     stop_fact: str | None = None
     #: Execution-only ``<message id>@<revision>`` offer for eligible Harness batches; never from sender metadata.
     room_ref: str | None = None
+    #: Unread kept-message counts ``(sender, count)`` attached only to new Turn starts (never steers).
+    unread_senders: tuple[tuple[str, int], ...] = ()
+    #: Total unread kept messages from additional senders beyond ``unread_senders``.
+    unread_others: int = 0
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
@@ -451,4 +504,8 @@ class AgentInputMetadata:
             lines.append(VOICE_INPUT_LINE)
         if self.source is not None and not self.im_origin:
             lines.append(f"[Source: {self.source}]")
+        if (self.unread_senders or self.unread_others) and (
+            unread_line := unread_count_line(self.unread_senders, others=self.unread_others)
+        ):
+            lines.append(unread_line)
         return "\n".join([*lines, text]) if lines else text

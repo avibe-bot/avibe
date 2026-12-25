@@ -9,6 +9,10 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { PermissionsApiError } from './api';
+import en from '@/i18n/en.json';
+import topicsEn from '@/i18n/topicList/en.json';
+import topicsZh from '@/i18n/topicList/zh.json';
+import zh from '@/i18n/zh.json';
 import { PermissionsPage } from './PermissionsPage';
 import { requiresAccessNarrowing } from './policy';
 import type {
@@ -133,6 +137,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Lists one more person for the Project whose dialog is open: a change that widens, so nothing asks. */
+function addProjectPerson(email: string) {
+  fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.addBinding' }));
+  fireEvent.change(screen.getAllByLabelText('permissions.fields.principal').at(-1)!, { target: { value: email } });
+}
+
 describe('PermissionsPage state model', () => {
   it('keeps permission controls from submitting an enclosing form', async () => {
     const onSubmit = vi.fn((event: FormEvent<HTMLFormElement>) => event.preventDefault());
@@ -254,6 +264,57 @@ describe('PermissionsPage state model', () => {
     expect(await screen.findByText('permissions.access.publicTitle')).toBeTruthy();
     expect(screen.getByText('permissions.access.publicBody')).toBeTruthy();
     expect(screen.queryByText('permissions.access.emptyBody')).toBeNull();
+  });
+
+  it('says what somebody let in can read, by the role that is chosen', async () => {
+    api.getPermissions.mockResolvedValue(response());
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.addAccess' }));
+    expect(screen.getByText('permissions.access.reads.viewer')).toBeTruthy();
+    expect(screen.queryByText('permissions.access.reads.member')).toBeNull();
+    // A Viewer only reads.
+    expect(screen.queryByText('permissions.access.memberDoes')).toBeNull();
+
+    fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
+    expect(screen.getByText('permissions.access.memberDoes')).toBeTruthy();
+    expect(screen.getByText('permissions.access.reads.member')).toBeTruthy();
+    expect(screen.queryByText('permissions.access.reads.viewer')).toBeNull();
+  });
+
+  it.each([
+    ['viewer', 'viewer'],
+    ['editor', 'member'],
+    ['member', 'member'],
+  ] as const)('an entry of today with the role %s is told what a %s reads', async (role, sentence) => {
+    const policy = response();
+    policy.projection.access.entries = [{ kind: 'email', value: 'sara@example.com', role }];
+    api.getPermissions.mockResolvedValue(policy);
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.editAccess' }));
+    expect(screen.getByText(`permissions.access.reads.${sentence}`)).toBeTruthy();
+  });
+
+  it('keeps each sentence with its role and its rule in both languages', () => {
+    // Only a Viewer is held back by a restricted Project; a Member reads that one too.
+    expect(en.permissions.access.reads.viewer).toContain("you haven't restricted");
+    expect(en.permissions.access.reads.member).not.toContain('restricted');
+    expect(zh.permissions.access.reads.viewer).toContain('没有单独限制');
+    expect(zh.permissions.access.reads.member).toContain('所有项目');
+    for (const help of [en.permissions.projects.modeHelp.restricted, en.permissions.projects.modeHelp.owner_only]) expect(help).toContain('Members');
+    for (const help of [zh.permissions.projects.modeHelp.restricted, zh.permissions.projects.modeHelp.owner_only]) expect(help).toContain('管理者');
+    expect(topicsEn.permissions.projects.reads).toContain('every topic');
+    expect(topicsZh.permissions.projects.reads).toContain('所有话题');
+  });
+
+  it('says in the Project rule that earlier chats are read too', async () => {
+    api.getPermissions.mockResolvedValue(response());
+    renderPage();
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
+    fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
+    expect(screen.getByText('permissions.projects.reads')).toBeTruthy();
   });
 
   it('keeps the public audience visible alongside explicit assignments', async () => {
@@ -440,8 +501,8 @@ describe('PermissionsPage state model', () => {
 
     fireEvent.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
-    expect((screen.getByLabelText('permissions.fields.role') as HTMLSelectElement).value).toBe(
-      'editor',
+    expect((screen.getByLabelText('permissions.fields.principal') as HTMLInputElement).value).toBe(
+      'instance-b@example.com',
     );
   });
 
@@ -698,9 +759,7 @@ describe('PermissionsPage state model', () => {
     } else if (flow === 'Project edit') {
       fireEvent.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
       fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
-      fireEvent.change(screen.getByLabelText('permissions.fields.role'), {
-        target: { value: 'editor' },
-      });
+      addProjectPerson('next@example.com');
       fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     } else {
       fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.removeAccess' }));
@@ -771,9 +830,7 @@ describe('PermissionsPage state model', () => {
     await act(async () => { await Promise.resolve(); });
     fireEvent.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
-    fireEvent.change(screen.getByLabelText('permissions.fields.role'), {
-      target: { value: 'editor' },
-    });
+    addProjectPerson('next@example.com');
     fireEvent.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
     await act(async () => { await Promise.resolve(); });
 
@@ -1682,7 +1739,7 @@ describe('PermissionsPage conflict handling', () => {
 
     await user.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
-    await user.selectOptions(screen.getByLabelText('permissions.fields.role'), 'editor');
+    addProjectPerson('next@example.com');
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
     const dialog = screen.getByRole('dialog');
@@ -1778,11 +1835,11 @@ describe('PermissionsPage conflict handling', () => {
 
     await user.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
-    await user.selectOptions(screen.getByLabelText('permissions.fields.role'), 'editor');
+    addProjectPerson('next@example.com');
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
     expect(await screen.findByText('permissions.states.conflictTitle')).toBeTruthy();
-    expect((screen.getByLabelText('permissions.fields.role') as HTMLSelectElement).value).toBe('editor');
+    expect((screen.getAllByLabelText('permissions.fields.principal')[1] as HTMLInputElement).value).toBe('next@example.com');
     const retry = screen.getByRole('button', { name: 'permissions.actions.retrySave' });
     await user.click(retry);
 
@@ -1798,11 +1855,10 @@ describe('PermissionsPage conflict handling', () => {
     expect(api.updateProjectAccess.mock.calls[1]).toEqual([
       expect.objectContaining({ project_id: 'project-1' }),
       'restricted',
-      [{
-        principal_kind: 'email',
-        principal_value: 'viewer@example.com',
-        access_role: 'editor',
-      }],
+      [
+        { principal_kind: 'email', principal_value: 'viewer@example.com', access_role: 'viewer' },
+        { principal_kind: 'email', principal_value: 'next@example.com', access_role: 'viewer' },
+      ],
       2,
       'inst-123',
     ]);
@@ -1823,19 +1879,19 @@ describe('PermissionsPage conflict handling', () => {
 
     await user.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
-    await user.selectOptions(screen.getByLabelText('permissions.fields.role'), 'editor');
+    addProjectPerson('next@example.com');
     await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
 
     expect(await screen.findByText('permissions.states.conflictRefreshBody')).toBeTruthy();
     expect(screen.getByText('permissions.errors.permissions_refresh_failed')).toBeTruthy();
-    expect((screen.getByLabelText('permissions.fields.role') as HTMLSelectElement).value).toBe(
-      'editor',
+    expect((screen.getAllByLabelText('permissions.fields.principal')[1] as HTMLInputElement).value).toBe(
+      'next@example.com',
     );
     expect(screen.getByText('Launch Plan')).toBeTruthy();
     expect(api.updateProjectAccess).toHaveBeenCalledOnce();
   });
 
-  it('omits editor from the instance picker, displays legacy editor rows as member, saves them as member, and keeps Project editor/viewer', async () => {
+  it('omits editor from the instance picker, displays legacy editor rows as member, saves them as member, and offers no role for a Project', async () => {
     const initial = response();
     initial.projection.access.entries = [
       { kind: 'email', value: 'legacy@example.com', role: 'editor' },
@@ -1871,10 +1927,34 @@ describe('PermissionsPage conflict handling', () => {
       'inst-123',
     );
 
-    // Project binding picker keeps editor and viewer untouched.
+    // Who is listed for a Project can view it: there is no role to choose.
     await user.click(screen.getByRole('tab', { name: 'permissions.tabs.projects' }));
     await user.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
-    const projectRoleSelect = screen.getByLabelText('permissions.fields.role') as HTMLSelectElement;
-    expect([...projectRoleSelect.options].map((option) => option.value)).toEqual(['viewer', 'editor']);
+    expect(screen.queryByLabelText('permissions.fields.role')).toBeNull();
+    expect(screen.getByText('permissions.projects.bindingsHelp')).toBeTruthy();
+  });
+
+  it('keeps the stored role of an entry it no longer offers, and lists a new one as a viewer', async () => {
+    const initial = response();
+    initial.projection.projects[0]!.access.bindings = [
+      { principal_kind: 'email', principal_value: 'old@example.com', access_role: 'editor' },
+    ];
+    api.getPermissions.mockResolvedValueOnce(initial);
+    api.updateProjectAccess.mockReturnValueOnce(new Promise(() => undefined));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole('tab', { name: 'permissions.tabs.projects' }));
+    await user.click(screen.getByRole('button', { name: 'permissions.actions.manage' }));
+    await user.click(screen.getByRole('button', { name: 'permissions.actions.addBinding' }));
+    const fields = screen.getAllByLabelText('permissions.fields.principal');
+    fireEvent.change(fields[1]!, { target: { value: 'new@example.com' } });
+    await user.click(screen.getByRole('button', { name: 'permissions.actions.save' }));
+
+    await waitFor(() => expect(api.updateProjectAccess).toHaveBeenCalledOnce());
+    expect(api.updateProjectAccess.mock.calls[0]![2]).toEqual([
+      { principal_kind: 'email', principal_value: 'old@example.com', access_role: 'editor' },
+      { principal_kind: 'email', principal_value: 'new@example.com', access_role: 'viewer' },
+    ]);
   });
 });

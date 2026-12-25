@@ -59,10 +59,6 @@ const MIXED_OR_NATIVE_APPROVED_KIT_FRAMES = new Map([
     'update/panel',
     'Draws the shipped update panel inside update/surfaces.tsx captions via kit/draft.ts with approved status (pre-existing outside #3445).',
   ],
-  [
-    'topics/one-list',
-    'First-step topic-list surfaces are shipping behind the experimental switch; partner-topic and desktop-drag frames remain approved in kit/topics.tsx until the stack lands.',
-  ],
 ]);
 
 /**
