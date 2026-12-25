@@ -190,6 +190,9 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
     if desktop and callback and headers.get("X-Avibe-Device-Proof") != "1":
         _count(conn, now, "desktop_without", "app_without")
         return None
+    # Desktop opted in at the callback. A later WebView page or a self-report
+    # never changes custody; an existing cookie can move into the app store.
+    app = callback and desktop
     proof, reason = _check(conn, cloud.session_secret, value, binding, generation, subject, role, now)
     if desktop and not callback and not proof:
         return None  # Only the callback can enroll Desktop.
@@ -207,8 +210,9 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
         renew = proof.renewed_at <= now - DAY
         if callback or renew or proof.last_used_at <= now - DAY:
             conn.exec_driver_sql(
-                "UPDATE remote_device_proofs SET last_used_at=max(last_used_at,?),renewed_at=?,kind=?,display_name=? "
-                "WHERE id=?", (now, now if renew else proof.renewed_at, kind, label, proof_id),
+                "UPDATE remote_device_proofs SET last_used_at=max(last_used_at,?),renewed_at=?,kind=?,display_name=?,"
+                "custody=CASE WHEN ? THEN 'app' ELSE custody END WHERE id=?",
+                (now, now if renew else proof.renewed_at, kind, label, app, proof_id),
             )
     else:
         _make_room(conn, binding, subject, generation, now)
@@ -216,9 +220,10 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
         conn.exec_driver_sql(
             "INSERT INTO remote_device_proofs(id,digest,binding,generation,subject,email,confirmed_role,access_source,"
             "kind,display_name,custody,first_used_at,last_used_at,renewed_at,preexisting) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,'cookie',?,?,?,?)",
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (proof_id, _digest(cloud.session_secret, value), binding, generation, subject, identity["email"], role,
-             source, kind, label, now, now, now, not callback and session.signed_in_at < first_start),
+             source, kind, label, "app" if app else "cookie", now, now, now,
+             not callback and session.signed_in_at < first_start),
         )
     if session.proof_id != proof_id:
         conn.exec_driver_sql("UPDATE remote_device_sessions SET proof_id=? WHERE session_id=?", (proof_id, sid))
@@ -227,6 +232,11 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
 
 def observe(cloud, identity, value, headers, *, callback, started, claims=None):
     """Only return a cookie *after* commit. No pool checkout or busy wait."""
+    from vibe.system_secrets import resolve_remote_access
+
+    cloud, status = resolve_remote_access(cloud)
+    if status.error or not cloud.session_secret:
+        return None
     if not callback and not _page_due(cloud, identity, claims, value, headers):
         return None
     with try_admitted_sqlite_writer() as conn:
@@ -236,8 +246,10 @@ def observe(cloud, identity, value, headers, *, callback, started, claims=None):
 def logout_target(config, value):
     """This pairing's presented cookie, even without a remaining session."""
     try:
-        cloud = config.remote_access.vibe_cloud
-        if cloud.instance_kind == "personal" and cloud.session_secret and value and re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+        from vibe.system_secrets import resolve_remote_access
+
+        cloud, status = resolve_remote_access(config)
+        if not status.error and cloud.instance_kind == "personal" and cloud.session_secret and value and re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
             return binding_key(cloud.instance_id, cloud.session_secret), _digest(cloud.session_secret, value)
     except Exception:
         pass

@@ -972,7 +972,7 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
     cloud = config.remote_access.vibe_cloud
     if not cloud.enabled:
         raise _WorkspaceSkip("workspace_remote_disabled")
-    if not cloud.session_secret:
+    if not cloud.has_credential('session_secret'):
         raise _WorkspaceSkip("workspace_missing_binding")
     try:
         subject = live_owner(config)["owner_subject"]

@@ -248,6 +248,9 @@ def test_sending_and_replying_answer_the_writer_without_revealing_private_state_
     row = _letter(homes)
     service = homes.use("Two")
     target = mail.Address("alice", "one")
+    denied = _deliver_remote(service, "ses_bob", None, str(target), "subject", "body", row.id, "reply")
+    assert denied["code"] == "unread_answer"
+    book.store.read("bob", [row.id], "ses_bob")
     for verb, address, parent in (("send", target, None), ("reply", None, row.id)):
         answer = _deliver_remote(service, "ses_bob", address, str(target), "subject", "body", parent, verb)
         assert answer["ok"] and answer["answers_quiet"] is True
@@ -275,6 +278,7 @@ def test_expiry_is_sparse_and_exact_with_no_late_release_or_lost_replay_evidence
     assert [letter.id for letter in book.store.log()] == [later.id]
     assert book.store.unread_count("bob") == 1
     with book.store.engine.connect() as conn:
+        assert conn.scalars(select(models.mail_numbers.c.row_id)).all() == [later.id]
         assert _count(conn, models.mail_peer_refs) == 1 and _count(conn, models.mail_decisions) == 2
         assert not conn.scalar(select(models.mail_friend_work.c.id).filter_by(kind="quiet"))
 

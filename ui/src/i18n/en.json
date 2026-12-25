@@ -1093,7 +1093,7 @@
           "desktopProfileUnavailable": "Avibe and Avibe Desktop are on different versions, so full desktop control is unavailable for now. Update both to the latest version and reopen.",
           "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
           "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
-          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
+          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this computer.",
           "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
           "screenRecording": "Screen & System Audio Recording permission is missing. Allow Avibe in System Settings, then return here.",
           "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
@@ -5144,6 +5144,9 @@
     },
     "openControlPanel": "Open Control Panel",
     "projectsLabel": "Projects",
+    "unscopedSessions": {
+      "title": "Not in a Project"
+    },
     "addProject": "Open project",
     "addSession": "New session in this project",
     "projectActions": "Project actions",
@@ -5169,17 +5172,33 @@
     "sessionShownToast": "Shown in foreground",
     "sessionArchive": "Archive session",
     "archiveSession": {
-      "title": "Archive this session permanently?",
-      "body": "“{{name}}” will be permanently archived and can't be restored.",
+      "title": "Archive \"{{name}}\"?",
+      "body": "You can bring it back later with everything in it.",
+      "bodyWithDetail": "You can bring it back later with everything in it. {{detail}}",
+      "endsTasks": "Its Tasks are deleted.",
+      "endsWatches": "Its Watches are deleted.",
+      "endsShowPage": "Its Show Page goes offline.",
+      "endsTasksWatches": "Its Tasks and Watches are deleted.",
+      "endsTasksShowPage": "Its Tasks are deleted and its Show Page goes offline.",
+      "endsWatchesShowPage": "Its Watches are deleted and its Show Page goes offline.",
+      "endsTasksWatchesShowPage": "Its Tasks and Watches are deleted and its Show Page goes offline.",
       "checking": "Checking linked resources…",
-      "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
-      "reclaimIntro": "These linked resources will be permanently deleted:",
+      "previewError": "Couldn't verify linked Tasks, Watches, Show Page, or running work — archiving will still end them.",
+      "reclaimIntro": "Will also end:",
       "reclaimTasks": "{{n}} scheduled task(s)",
       "reclaimWatches": "{{n}} watch(es)",
       "reclaimRuns": "{{n}} in-progress run(s)",
       "reclaimQueued": "{{n}} queued message(s)",
-      "noReclaim": "No scheduled tasks or watches are linked to this session.",
-      "confirm": "Archive permanently"
+      "noReclaim": "No running work or queued messages.",
+      "confirm": "Archive",
+      "permanent": {
+        "title": "Archive this session permanently?",
+        "body": "“{{name}}” will be permanently archived and can't be restored.",
+        "previewError": "Couldn't verify linked resources — they'll still be permanently deleted.",
+        "reclaimIntro": "These linked resources will be permanently deleted:",
+        "noReclaim": "No scheduled tasks or watches are linked to this session.",
+        "confirm": "Archive permanently"
+      }
     },
     "projectsEmpty": "Add a project to get started",
     "projectsLoading": "Loading projects…",
@@ -7075,8 +7094,17 @@
     "back": "Back",
     "untitled": "Untitled session",
     "archived": {
+      "label": "Archived",
+      "restore": "Bring back",
+      "archiveUnfinished": "It is still finishing up. Try again in a moment.",
+      "cannotRestore": "This Session can't be brought back.",
+      "notFound": "This Session is no longer here.",
+      "projectArchived": "Its project \"{{name}}\" is archived too. Reopen that project first, then bring this back.",
+      "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
+      "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",
       "sendBlocked": "This session is archived and read-only.",
-      "editBlocked": "This session is archived and can no longer be changed."
+      "editBlocked": "This session is archived and can no longer be changed.",
+      "editBlockedReversible": "This session is archived and can't be changed while archived."
     },
     "selection": {
       "quote": "Quote",
@@ -9758,6 +9786,7 @@
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
       "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
       "verifying": "Confirming the new version…",
+      "rolledBack": "Avibe {{version}} didn't start, so Avibe went back to this version. No data was deleted.",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
       "updatedNamed": "{{name}} updated",
@@ -10829,6 +10858,12 @@
         "failed": "Could not close the mailbox. Try again."
       }
     }
+  },
+  "archived": {
+    "title": "Archived",
+    "entry": "Archived · {{count}}",
+    "empty": "No archived sessions.",
+    "partnerInProject": "{{partner}} · {{project}}"
   },
   "contacts": {
     "title": "Contacts",

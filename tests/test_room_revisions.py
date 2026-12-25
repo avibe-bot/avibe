@@ -49,6 +49,17 @@ def _row(engine, mid):
     return {**row, 'content': json.loads(row['content_json'])}
 
 
+async def test_private_harness_wake_cannot_offer_or_change_main_chat(live):
+    """An old private wake lacks im_origin, unlike a human topic input."""
+    engine, mid = live
+    did = deliveries.TOPIC_INPUT + deliveries.new_delivery_id()
+    turn = _start(engine, did=did, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+    prepared = await _start_facts(engine, turn)
+    assert prepared.room_ref is None
+    assert _call(engine, f'{mid}@1', 'private')['code'] == 'inactive'
+    assert _row(engine, mid)['content_text'] == 'original'
+
+
 async def test_command_serializes_rewrites_and_replays_only_the_matching_receipt(live):
     """Two different replacements of the same base must not both win or notify twice."""
     engine, mid = live

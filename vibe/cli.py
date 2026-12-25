@@ -241,6 +241,7 @@ class _ParserCapture(NamedTuple):
     stderr: io.StringIO
     stderr_encoding: str
     terminal_columns: int | None
+    caller_env: Optional[Mapping[str, str]] = None
 
 
 _PARSER_CAPTURE: ContextVar[_ParserCapture | None] = ContextVar("avibe_cli_parser_capture", default=None)
@@ -251,6 +252,7 @@ def _capture_parser_io(
     *,
     stderr_encoding: str = "utf-8",
     terminal_columns: int | None = None,
+    caller_env: Optional[Mapping[str, str]] = None,
 ):
     """Capture argparse help/usage/error output for one request without touching process stdio."""
     capture = _ParserCapture(
@@ -258,12 +260,28 @@ def _capture_parser_io(
         stderr=io.StringIO(),
         stderr_encoding=stderr_encoding,
         terminal_columns=terminal_columns,
+        caller_env=caller_env,
     )
     token = _PARSER_CAPTURE.set(capture)
     try:
         yield capture.stdout, capture.stderr
     finally:
         _PARSER_CAPTURE.reset(token)
+
+
+def _visible_action(action):
+    if not isinstance(action, argparse._SubParsersAction):
+        return action
+    hidden = _hidden_subcommand_names(action, dynamic_only=True)
+    if not hidden:
+        return action
+    import copy
+
+    visible_choices = [a for a in action._choices_actions if a.dest not in hidden]
+    proxy = copy.copy(action)
+    proxy._choices_actions = visible_choices
+    proxy.metavar = "{" + ",".join(a.dest for a in visible_choices) + "}"
+    return proxy
 
 
 class VibeArgumentParser(argparse.ArgumentParser):
@@ -274,10 +292,58 @@ class VibeArgumentParser(argparse.ArgumentParser):
         self.plain_error = kwargs.pop("plain_error", None)
         super().__init__(*args, **kwargs)
 
+    def _has_dynamic_hidden_subcommands(self) -> bool:
+        return any(
+            isinstance(action, argparse._SubParsersAction)
+            and bool(_hidden_subcommand_names(action, dynamic_only=True))
+            for action in self._actions
+        )
+
+    def format_usage(self):
+        if not self._has_dynamic_hidden_subcommands():
+            return super().format_usage()
+        formatter = self._get_formatter()
+        formatter.add_usage(
+            self.usage,
+            [_visible_action(action) for action in self._actions],
+            self._mutually_exclusive_groups,
+        )
+        return formatter.format_help()
+
     def format_help(self):
         if self.exact_help is not None:
-            return self.exact_help
-        return super().format_help()
+            return self.exact_help() if callable(self.exact_help) else self.exact_help
+        if not self._has_dynamic_hidden_subcommands():
+            return super().format_help()
+        formatter = self._get_formatter()
+        formatter.add_usage(
+            self.usage,
+            [_visible_action(action) for action in self._actions],
+            self._mutually_exclusive_groups,
+        )
+        formatter.add_text(self.description)
+        for action_group in self._action_groups:
+            formatter.start_section(action_group.title)
+            formatter.add_text(action_group.description)
+            formatter.add_arguments([_visible_action(action) for action in action_group._group_actions])
+            formatter.end_section()
+        formatter.add_text(self.epilog)
+        return formatter.format_help()
+
+    def _check_value(self, action, value):
+        if action.choices is not None and value not in action.choices and (hidden := _hidden_subcommand_names(action)):
+            visible = [choice for choice in action.choices if choice not in hidden]
+            proxy = SimpleNamespace(
+                choices=visible,
+                option_strings=action.option_strings,
+                dest=action.dest,
+                metavar=action.metavar,
+            )
+            try:
+                super()._check_value(proxy, value)
+            except argparse.ArgumentError as exc:
+                raise argparse.ArgumentError(action, exc.message) from None
+        super()._check_value(action, value)
 
     def _get_formatter(self, *args, **kwargs):
         capture = _PARSER_CAPTURE.get()
@@ -2517,17 +2583,33 @@ def _agent_run_examples_text() -> str:
     ))
 
 
-def _hide_subcommands(subparsers, *names: str) -> None:
-    """Keep internal subcommands runnable while leaving them out of help and usage.
+def _hidden_subcommand_names(action, *, dynamic_only: bool = False) -> set[str]:
+    rules = getattr(action, "_hidden_subcommand_rules", ())
+    hidden: set[str] = set()
+    for names, when in rules:
+        if dynamic_only and when is None:
+            continue
+        if when is None or when():
+            hidden.update(names)
+    return hidden
+
+
+def _hide_subcommands(subparsers, *names: str, when: Callable[[], bool] | None = None) -> None:
+    """Keep internal subcommands runnable while leaving them out of help, usage, and error choices.
 
     ``help=argparse.SUPPRESS`` on a subcommand is not honored by the help listing,
     which prints a literal ``==SUPPRESS==`` row and still names it in the choices.
     """
-
-    subparsers._choices_actions = [  # type: ignore[attr-defined]
-        action for action in subparsers._choices_actions if action.dest not in names  # type: ignore[attr-defined]
-    ]
-    subparsers.metavar = "{" + ",".join(action.dest for action in subparsers._choices_actions) + "}"  # type: ignore[attr-defined]
+    rules = getattr(subparsers, "_hidden_subcommand_rules", None)
+    if rules is None:
+        rules = []
+        subparsers._hidden_subcommand_rules = rules  # type: ignore[attr-defined]
+    rules.append((tuple(names), when))
+    if when is None:
+        subparsers._choices_actions = [  # type: ignore[attr-defined]
+            action for action in subparsers._choices_actions if action.dest not in names  # type: ignore[attr-defined]
+        ]
+        subparsers.metavar = "{" + ",".join(action.dest for action in subparsers._choices_actions) + "}"  # type: ignore[attr-defined]
 
 
 def _write_json(path, payload):
@@ -4724,8 +4806,10 @@ def _who_not_found(exc: Exception, args) -> str | None:
 
 def cmd_who(args) -> int:
     from core.services.who import Roster, WhoNotFound, set_line
-    from vibe.who_output import render
+    from vibe.who_output import cmd_who_friend, render
 
+    if args.who_command in ('add', 'remove'):
+        return cmd_who_friend(args)
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
@@ -14760,9 +14844,9 @@ def cmd_remote_direct(args):
             return 1
         enabled = args.trial_state == "on"
         from vibe.connection_settings import ConnectionError, adopt_host_enrollment, enroll_from_host, journal as connection_journal
-        from config.v2_config import config_file_lock
+        from vibe.system_secrets import remote_config_lock
 
-        with config_file_lock():
+        with remote_config_lock():
             # Consume a released true *before* the first explicit off; neither
             # CLI off nor a Web write can revoke or establish enrollment.
             adopt_host_enrollment()
@@ -14795,7 +14879,7 @@ def cmd_remote_direct(args):
 
         from vibe.authorization import current_invocation_authority
         from vibe.connection_settings import ConnectionError, journal as connection_journal
-        from config.v2_config import config_file_lock
+        from vibe.system_secrets import remote_config_lock
 
         authority = current_invocation_authority()
         if authority is not None:
@@ -14813,7 +14897,7 @@ def cmd_remote_direct(args):
             else:
                 print('Direct setting accepted.' if result['accepted'] else 'Direct setting saved.')
             return 0
-        with config_file_lock():
+        with remote_config_lock():
             config = update_config_fields(apply)
             connection_journal.legacy_supersede(config, {"direct"})
         result = remote_access.status(config)
@@ -15384,6 +15468,11 @@ def cmd_upgrade():
         return 1
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
+    if runtime_was_running:
+        from vibe.restart_supervisor import remote_upgrade_refusal
+        if refusal := remote_upgrade_refusal(current_vibe_path):
+            print(refusal['message'], file=sys.stderr)
+            return 3
 
     # Use a stable directory as cwd to avoid issues when running from a
     # directory that uv may delete during upgrade (e.g. inside the uv tool venv).
@@ -15470,6 +15559,10 @@ def cmd_upgrade():
                         prepare_show_runtime=not should_skip_show_runtime_prepare(),
                         **({"python_executable": str(restart_python)} if restart_python else {}),
                     )
+                    if isinstance(restart, dict) and restart.get('ok') is False:
+                        message = restart['message']
+                        restart = None
+                        raise RuntimeError(message)
                 except Exception as exc:
                     restart_error = exc
                     record_install_blocked_locked()
@@ -15951,7 +16044,7 @@ def _ensure_cloudflared_during_prepare(offline: bool | None = None, force: bool 
     try:
         config = V2Config.load()
         cloud = config.remote_access.vibe_cloud
-        if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.tunnel_token):
+        if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.has_credential('tunnel_token')):
             return {"ok": True, "skipped": True, "reason": "remote_access_disabled"}
         from vibe import remote_access
 
@@ -16274,6 +16367,9 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
         return 3
 
     result = schedule_restart(delay_seconds=delay_seconds, vibe_path=launcher, trigger="cli")
+    if result.get('ok') is False:
+        print(result['message'], file=sys.stderr)
+        return 3
     print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}." if delay_seconds else "Restart scheduled.")
     _print_restart_job(result)
     if delay_seconds:
@@ -16556,7 +16652,7 @@ def build_parser(*, account_browser: bool = False):
         ),
         (
             "desktop",
-            "Observe every display and the window stack on an opted-in Mac",
+            "Observe every display and the window stack when full desktop control is on",
         ),
     ):
         leaf = computer_observe_subparsers.add_parser(
@@ -16576,7 +16672,7 @@ def build_parser(*, account_browser: bool = False):
         ("hotkey", "Press a key combination"),
         ("scroll", "Scroll an observed target"),
         ("drag", "Drag an observed target"),
-        ("desktop-input", "Send a typed action against a recent desktop frame on an opted-in Mac"),
+        ("desktop-input", "Send a typed action against a recent desktop frame when full desktop control is on"),
         ("set-value", "Set an observed control value"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),
@@ -17413,6 +17509,22 @@ def build_parser(*, account_browser: bool = False):
     own.add_argument('--clear', action='store_true', help='Remove the own line')
     own.add_argument('--when', metavar='LINE', default=None, help="When others should wake this Session and when a message can wait: one line, at most 200 characters; '-' reads from stdin, empty removes it")
     who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
+    who_add = who_commands.add_parser(
+        'add',
+        help='Propose a friend on another Avibe to your user.',
+        error_help_command='vibe who add --help',
+    )
+    who_add.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
+    who_add.add_argument('--say', required=True, metavar='TEXT', help='One sentence for your user and the other side, at most 100 characters.')
+    who_remove = who_commands.add_parser(
+        'remove',
+        help='Take back a friend request you proposed.',
+        error_help_command='vibe who remove --help',
+    )
+    who_remove.add_argument('address', metavar='ADDRESS', help='Address on another Avibe, for example qa@harbor')
+    from vibe import cli_send as _cli_send
+
+    _hide_subcommands(who_commands, 'add', 'remove', when=lambda: not _cli_send.caller_has_mailbox())
 
     who_read = VibeArgumentParser(
         prog='vibe who',
@@ -17447,7 +17559,7 @@ def build_parser(*, account_browser: bool = False):
                 continue
             first_pos = tok
             break
-        if first_pos == 'set':
+        if first_pos in {'set', 'add', 'remove'}:
             return _who_base_parse(tokens, namespace)
         return who_read.parse_known_args(tokens, namespace)
 
@@ -18203,7 +18315,7 @@ def build_parser(*, account_browser: bool = False):
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
             "    Session summary: latest Vibey checkpoint (mind, memo, now; text holds all three), else first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "  transcript(session_id, at, role, kind, text, turn_id, message_id)   role: user, agent, harness\n"
+            "  transcript(session_id, at, role, kind, text, turn_id, message_id, number)   role: user, agent, harness; number: 50431 in product/50431\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
             "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
@@ -18850,7 +18962,7 @@ def build_parser(*, account_browser: bool = False):
     )
     watch_remove_parser.add_argument("watch_id", help="Watch ID from 'vibe watch list'")
     _add_json_noop(watch_remove_parser)
-    _hide_subcommands(subparsers, "desktop")
+    _hide_subcommands(subparsers, "desktop", "mail")
     subparsers.metavar = "COMMAND"
     return parser
 
@@ -19248,6 +19360,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
+    ("who", "add"): "owner",
+    ("who", "remove"): "owner",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",
@@ -19476,6 +19590,9 @@ def _room_operation(args, invocation: _ServiceInvocation):
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
+    "letter.send": _mail_operation,
+    "letter.retract": _mail_operation,
+    "mail.propose": _mail_operation,
     "mail.addresses": _mail_operation,
     "mail.send": _mail_operation,
     "mail.list": _mail_operation,

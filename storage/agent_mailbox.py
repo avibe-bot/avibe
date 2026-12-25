@@ -56,6 +56,8 @@ def keep_message(conn: Connection, sender: str, receiver: str, body: str, *, ans
         INSERT INTO agent_messages(sender_session_id,receiver_session_id,wished,reply_wanted,answers,
                                    created_at,held_state,body_until) VALUES (?,?,'later',?,?,?,'waiting',?)
     """, (sender, receiver, not no_reply, answers, now.isoformat(), (now + _MONTH).isoformat())).lastrowid
+    from storage.agent_messages import speech_stamp
+    speech_stamp(conn, sender, number)
     try:
         conn.exec_driver_sql('INSERT INTO agent_message_bodies(number,body) VALUES (?,?)', (number, body))
     except SQLAlchemyError:

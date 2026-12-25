@@ -23,6 +23,9 @@ ADMISSION_SECONDS = 30.0
 OPERATIONS: dict[str, tuple[str, ...]] = {
     "agent.run": ("agent", "run"),
     "message.send": ("send",),
+    "letter.send": ("mail", "send"),  # Letters retain the owner floor, not send's member floor.
+    "letter.retract": ("who", "remove"),
+    "mail.propose": ("who", "add"),
     "inbox.list": ("inbox",),
     "inbox.read": ("inbox",),
     "outbox.list": ("outbox",),
@@ -66,6 +69,7 @@ OPERATION_WAIT_SECONDS: dict[str, float | None] = {
     "session.send-now": LIVE_OWNER_SECONDS,
     "session.reset": LIVE_OWNER_SECONDS,
     "mail.send": 90.0,
+    "letter.send": 90.0,
     "mail.reply": 90.0,
 }
 #: Response allowance for an admitted operation's own store work.

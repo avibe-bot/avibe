@@ -486,8 +486,8 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
         "message 50416 from the CLI]"
     )
     assert rendered.splitlines()[1] == (
-        "[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        "not for progress. Report to @<bot:product> with `vibe agent run --bot product --message-file - <<'MSG_END'`.]"
+        "[Write back with `vibe send product/50414 <<'MSG_END'` when the work is done, when you need a decision, "
+        "or when a problem changes the plan; not for progress.]"
     )
 
 

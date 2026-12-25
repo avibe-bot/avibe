@@ -18,7 +18,7 @@ from storage import migrations
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.db import create_sqlite_engine
 from storage.models import (
-    agent_sessions, agents, mail_friend_work, mail_letters, mail_names, mail_outbox, metadata, runtime_records, scopes,
+    agent_sessions, agents, mail_friend_work, mail_letters, mail_names, mail_numbers, mail_outbox, metadata, runtime_records, scopes,
     state_meta,
 )
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
@@ -55,7 +55,7 @@ def store(tmp_path, monkeypatch):
     engine = create_sqlite_engine(tmp_path / "mail.db")
     try:
         metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, mail_outbox,
-                                            mail_friend_work, runtime_records])
+                                            mail_friend_work, mail_numbers, runtime_records])
         with engine.begin() as conn:
             _seed(conn)
         yield MailStore(engine, V2Config.default())
@@ -178,7 +178,7 @@ def test_only_open_names_enable_mail_but_old_reads_survive_close(store, monkeypa
     sql = []
     event.listen(store.engine, "before_cursor_execute", lambda c, cur, stmt, *rest: sql.append(stmt))
     for call in (lambda: store.create("", "bob", "", ""), store.log, lambda: store.purge(1),
-                 lambda: store.unread_count("bob"), lambda: store.inherited_hops("ses_bob")):
+                 lambda: store.unread_count("bob")):
         with pytest.raises(MailError, match="mailbox_disabled"):
             call()
     assert sql and all("mail_letters" not in stmt for stmt in sql)
@@ -208,37 +208,21 @@ def test_size_is_utf8_bytes_but_subject_is_single_line_characters(store):
     assert store.unread_count("bob") == 1
 
 
-def test_reply_depth_and_recent_reads_are_both_hop_floors(store, monkeypatch):
+def test_only_an_explicit_answer_extends_the_chain(store):
     root = parent = store.create("ses_alice", "bob", "", "")
     for hop in range(1, 7):
         reply = store.create("ses_" + parent.to_bot, parent.from_bot, "", "", reply_to=parent.id)
         assert (reply.hops, reply.thread_id, reply.in_reply_to) == (hop, root.message_id, parent.message_id)
         parent = reply
-    assert store.inherited_hops("ses_bob") == 0
-    store.read_unread("bob", 5, "ses_bob")
+    store.read("bob", [parent.id], "ses_bob")
     store = MailStore(store.engine, store.config)
-    assert store.inherited_hops("ses_bob") == 7
-    assert store.inherited_hops("ses_alice") == 0
-    _at(monkeypatch, minutes=30, microseconds=-1)
-    for target, reply_to in (("alice", parent.id), ("alice", None), ("alice", root.id), ("carol", root.id)):
-        with pytest.raises(MailError, match="hop_limit"):
-            store.create("ses_bob", target, "", "", reply_to=reply_to)
-    _at(monkeypatch, minutes=30)
-    assert store.create("ses_bob", "alice", "", "").hops == 0
-    store.read("bob", [root.id], "ses_bob")
-    fresh = store.create("ses_bob", "carol", "", "")
-    assert fresh.hops == 1 and fresh.thread_id == fresh.message_id and fresh.in_reply_to is None
-
-
-def test_old_parent_cannot_reset_a_recent_read_even_across_recipients(store, monkeypatch):
-    root = store.create("ses_alice", "bob", "", "")
-    _at(monkeypatch, days=1)
-    reply = store.create("ses_bob", "alice", "", "", reply_to=root.id)
-    recent = store.create("ses_alice", "bob", "", "", reply_to=reply.id)
-    store.read("bob", [recent.id], "ses_bob")
-    for target in ("alice", "carol"):
-        sent = store.create("ses_bob", target, "", "", reply_to=root.id)
-        assert sent.hops == 3 and sent.in_reply_to == root.message_id
+    with pytest.raises(MailError, match="hop_limit"):
+        store.create("ses_bob", "alice", "", "", reply_to=parent.id)
+    for target in ("carol", "alice"):
+        fresh = store.create("ses_bob", target, "", "")
+        assert fresh.hops == 0 and fresh.thread_id == fresh.message_id and fresh.in_reply_to is None
+    older = store.create("ses_bob", "alice", "", "", reply_to=root.id)
+    assert older.hops == 1 and older.in_reply_to == root.message_id
 
 
 def test_scoped_reads_order_marking_and_envelope_only_views(store, monkeypatch):

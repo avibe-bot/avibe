@@ -150,6 +150,11 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
 
 
 def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[str, Any]) -> Namespace:
+    if operation in ('letter.send', 'letter.retract', 'mail.propose'):
+        required = {'letter.send': {'address', 'message'}, 'mail.propose': {'address', 'note'}, 'letter.retract': {'address'}}
+        if arguments.keys() != required[operation] or not all(isinstance(v, str) for v in arguments.values()):
+            raise ValueError('invalid_request')
+        return Namespace(mail_command=operation.split('.')[1] if operation != 'letter.send' else 'letter', **arguments)
     if path[0] in ('inbox', 'outbox'):
         return Namespace(**arguments)  # exact schema checked by execute_box
     if path[0] == 'room':
@@ -446,7 +451,12 @@ async def handle_control_request(
             args.send_address = address
             args.later = request.arguments.get('later', False)
         elif request.operation == "agent.run":
-            args = _agent_run_arguments(request.arguments)
+            arguments = dict(request.arguments)
+            if 'speech_call' in arguments:
+                token = arguments.pop('speech_call')
+                if not isinstance(token, str) or not 0 < len(token) <= 8192:
+                    raise ValueError('Invalid Agent Run arguments')
+            args = _agent_run_arguments(arguments)
     except ValueError as exc:
         return failure("invalid_control_request", str(exc))
     if request.expired:
@@ -481,6 +491,13 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
             with invocation_authority(authority):
                 try:
                     cli._require_command_path_admission(path)
+                    if request.operation in ("letter.send", "letter.retract", "mail.propose"):
+                        from core.mail_box import owner
+                        from vibe.authorization import InstanceAuthorizationError
+                        try:
+                            owner()
+                        except InstanceAuthorizationError as exc:
+                            raise cli.TaskCliError(str(exc), code=exc.code) from exc
                 except cli.TaskCliError as exc:
                     return result(cli._task_error_payload(exc), execution="not_executed"), None
                 if request.expired:
@@ -564,13 +581,28 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
                     return result(cli._task_error_payload(exc), execution="not_executed"), None
                 if request.expired:
                     return failure("deadline_expired", "Control request expired before execution"), None
+                if request.operation == 'message.send':
+                    from core.speech_route import send_room
+                    try:
+                        room = send_room(controller, request)
+                    except Exception:
+                        # A commit may already have landed. Never serialize SQL parameters or tool text.
+                        return failure('execution_unknown', 'execution_unknown', execution='execution_unknown'), None
+                    if room is not None:
+                        return result(room), None
                 agent_store = controller.vibe_agent_store
                 request_store = controller.scheduled_task_service.request_store
-                response, callback_session_id = cli._enqueue_agent_run(
-                    args, caller_env=request.caller_env, invocation_cwd=request.cwd,
-                    agent_store=agent_store, request_store=request_store, run_id=sync_run_id,
-                    hub_agent_reader=_bound_hub_agent_reader(controller, loop),
-                )
+                from storage.agent_messages import speech_call
+
+                token = speech_call.set(request.arguments.get('speech_call'))
+                try:
+                    response, callback_session_id = cli._enqueue_agent_run(
+                        args, caller_env=request.caller_env, invocation_cwd=request.cwd,
+                        agent_store=agent_store, request_store=request_store, run_id=sync_run_id,
+                        hub_agent_reader=_bound_hub_agent_reader(controller, loop),
+                    )
+                finally:
+                    speech_call.reset(token)
                 return result(response), (authority, request_store, callback_session_id)
         except SendConfirmationLost:
             return failure("execution_unknown", "Agent Run may have been enqueued; its result could not be confirmed",
@@ -701,12 +733,12 @@ def is_allowed_fast_cli_argv(argv: list[str]) -> bool:
             if expect_value:
                 expect_value = False
                 continue
-            if token in {"--bot", "--session-id"}:
+            if token in {"--bot", "--session-id", "--q"}:
                 expect_value = True
                 continue
-            if token.startswith(("--bot=", "--session-id=")):
+            if token.startswith(("--bot=", "--session-id=", "--q=")):
                 continue
-            if token in {"--", "set"}:
+            if token in {"--", "set", "add", "remove", "-h", "--help"}:
                 return False
         return True
     return len(argv) >= 2 and (first, argv[1]) in _FAST_CLI_TWO_TOKEN_COMMANDS
@@ -812,6 +844,7 @@ async def handle_fast_cli_dispatch(
         with cli._capture_parser_io(
             stderr_encoding=stderr_encoding,
             terminal_columns=terminal_columns,
+            caller_env=caller_env,
         ) as (out_buf, err_buf):
             try:
                 args = parser.parse_args(argv)

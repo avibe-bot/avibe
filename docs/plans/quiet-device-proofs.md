@@ -14,8 +14,12 @@ what an owner, member, viewer or guest sees, or to the ID of any device.
   Limit all records to 100 per person and pairing, reclaiming ended proofs
   before any live one. Old Desktop versions cannot keep a proof: count
   their callbacks instead of enrolling on each one.
-- Follow explicit sign-outs, pairing retirement, address and owner changes;
-  not expiry or provider retirement. Isolate optional writes from sign-out.
+- A Desktop callback with `X-Avibe-Device-Proof: 1` marks a new or reused
+  proof as app-held. A changed address ends only cookie-held proofs. At
+  logout the exact value `keep` retires a session, not the proof. Neither
+  header grants access or changes the sign-in's lifetime.
+- Follow explicit sign-outs, pairing retirement and owner changes; not
+  expiry or provider retirement. Isolate optional writes from sign-out.
   This failure policy is for measurement **only**, not future enforcement.
 - Verify: callback and navigation through HTTP, sign-out scopes including
   expired sessions, two subjects, rollback, model-based lifecycle and negative

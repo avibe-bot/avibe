@@ -869,7 +869,7 @@ def reconcile_instance_binding(
 
     if not hold_config_lock:
         return run()
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
 
     with config_file_lock():
         return run()

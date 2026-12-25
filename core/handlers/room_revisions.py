@@ -13,7 +13,8 @@ from core.reply_enhancer import process_reply
 from core.room_texts import OFFER
 from core.vibe_agents import VibeAgentAccessError
 from storage import message_deliveries, message_revisions as revisions
-from storage.agent_session_rows import reserve_write_lock
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, reserve_write_lock
+from storage.session_delegations import turn_took_person_input
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
 from storage.workbench_sessions_service import require_session_turn_authority
@@ -64,9 +65,12 @@ def _scope(conn, sid):
         return None
 
 
-def _locked(conn, sid, mid, base, ref, display, key):
-    author = _scope(conn, sid)
+def _locked(conn, bot_sid, mid, base, ref, display, key):
+    author = _scope(conn, bot_sid) if is_bot_session_id(bot_sid) else None
     if not author:
+        return _refused('inactive', ref=ref)
+    sid = conn.exec_driver_sql('SELECT session_id FROM messages WHERE id=?', (mid,)).scalar()
+    if sid != bot_sid and (not is_partner_topic(sid) or revisions.revision_author(conn, sid) != author):
         return _refused('inactive', ref=ref)
     target = revisions.display_target(conn, sid, mid)
     if not target or target.author_id != author or target.type != 'result':
@@ -74,16 +78,23 @@ def _locked(conn, sid, mid, base, ref, display, key):
     saved = conn.exec_driver_sql('''SELECT receipt_json FROM message_revisions
         WHERE op_key=? AND author_session_id=? AND author_agent_id=? AND message_id=?''',
         (key, sid, author, mid)).scalar()
+    # Preserve main chat's receipt retrieval after a Turn. Even a topic
+    # receipt stays private outside an eligible Turn of the bound partner.
+    if not saved or sid != bot_sid:
+        generation = revisions.writer_generation(conn)
+        if not generation:
+            return _refused('disabled')
+        turn = message_deliveries.active_turn(conn, bot_sid)
+        if not turn or turn['state'] != 'active':
+            return _refused('inactive', ref=ref)
+        if not revisions.web_only(conn, bot_sid, turn['id'], require_input=True):
+            return _refused('im_not_editable')
+        if sid == bot_sid and message_deliveries.topic_only(conn, turn['id']):
+            return _refused('inactive', ref=ref)
+        if sid != bot_sid and turn_took_person_input(conn, turn['id']):
+            return _refused('inactive', ref=ref)
     if saved:
         return {**json.loads(saved), 'changed': False, 'replayed': True}
-    generation = revisions.writer_generation(conn)
-    if not generation:
-        return _refused('disabled')
-    turn = message_deliveries.active_turn(conn, sid)
-    if not turn or turn['state'] != 'active':
-        return _refused('inactive', ref=ref)
-    if not revisions.web_only(conn, sid, turn['id'], require_input=True):
-        return _refused('im_not_editable')
     cut = latest(conn, [(sid, None)])
     number = revisions.visible_revision(target, author, cut)
     head = conn.exec_driver_sql('''SELECT state, revision, freeze_delivery_id, reason FROM message_revision_heads

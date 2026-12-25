@@ -424,6 +424,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_completion_releases_runtime_gate_without_result(self):
         agent = _StubAgent()
+        agent.controller.mark_turn_complete = Mock()
         release_runtime_turn = Mock()
         agent.controller.agent_service = SimpleNamespace(release_runtime_turn=release_runtime_turn)
         handler = CodexEventHandler(agent)
@@ -449,6 +450,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         agent.emit_result_message.assert_not_awaited()
         release_runtime_turn.assert_called_once_with(context)
         # Superseded by a newer turn, not stopped by the user: no receipt.
+        agent.controller.mark_turn_complete.assert_called_once_with(context)
         agent._remove_ack_reaction.assert_awaited_once_with(request, terminal_emoji=None)
 
     async def test_user_stopped_completion_stamps_the_receipt(self):

@@ -179,6 +179,12 @@ class AudioAsrService:
         base_url, instance_id, device_secret = credentials
         return AudioAsrRuntimeConfig(base_url=base_url, instance_id=instance_id, device_secret=device_secret)
 
+    async def runtime_config(self, *, require_asr: bool = True) -> AudioAsrRuntimeConfig | None:
+        """Resolve cold pairing credentials off-loop, including for non-ASR voice clients."""
+        if require_asr and not self._get_audio_asr_config().enabled:
+            return None
+        return await asyncio.to_thread(self._runtime_config)
+
     def _endpoint_url(self, runtime: AudioAsrRuntimeConfig) -> str:
         asr_config = self._get_audio_asr_config()
         endpoint_path = (asr_config.endpoint_path or "/v1/audio/transcriptions").strip()
@@ -238,7 +244,7 @@ class AudioAsrService:
         asr_config = self._get_audio_asr_config()
         if not asr_config.enabled:
             return []
-        runtime = self._runtime_config()
+        runtime = await self.runtime_config()
         if not runtime:
             logger.info("Skipping audio ASR: Avibe Cloud pairing credentials are unavailable")
             return []
@@ -299,8 +305,8 @@ class AudioAsrService:
         ``reply`` and ``user_previous`` are recognition context only: never log them. ``vocabulary``
         holds names to hear exactly (the reader's Bots' display names).
         """
-        runtime = self._runtime_config()
-        if not self._get_audio_asr_config().enabled or not runtime:
+        runtime = await self.runtime_config()
+        if not runtime:
             raise AudioAsrUnavailableError("audio ASR upstream unavailable")
 
         import aiohttp

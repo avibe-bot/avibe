@@ -113,7 +113,7 @@ def clients(tmp_path, monkeypatch):
         engines.append(engine)
         models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
                                                    models.mail_letters, models.runtime_records, models.mail_friends,
-                                                   models.mail_friend_work, *PRIVATE])
+                                                   models.agent_messages, models.mail_numbers, models.mail_friend_work, *PRIVATE])
         with engine.begin() as conn:
             _seed(conn)
             for other in (HOME, BOB, OTHER):
@@ -131,6 +131,23 @@ def clients(tmp_path, monkeypatch):
 @pytest.fixture
 def client(clients):
     return clients(HOME)
+
+
+def test_restored_pre_attempt_sender_retries_same_identity_after_an_answer(clients):
+    first, second = clients(HOME), clients(BOB)
+    sent = first.queue("ses_alice", BOB, "bob", "", "original")
+    data = first.prepare(sent.letter_id, BOB)
+    # The sender has only the pre-attempt snapshot. The recipient already read the letter.
+    received = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=data)
+    second.store.read("bob", [received.row_id], "ses_bob")
+    reply = second.queue("ses_bob", HOME, "alice", "", "answer", reply_to=received.row_id)
+    assert _receive(first, opened=_opened(BOB, reply.letter_id), content=second.prepare(reply.letter_id, HOME)).row_id
+    assert first.pending() == [(sent.letter_id, BOB)]
+    again = first.prepare(sent.letter_id, BOB)
+    assert again == data
+    replay = _receive(second, HOME, opened=_opened(HOME, sent.letter_id, BOB), content=again)
+    assert not replay.arrival and replay.receipt == received.receipt
+    assert [r.id for r in second.store.list_for("bob")] == [received.row_id]
 
 
 def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(clients):
@@ -151,6 +168,7 @@ def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(c
     reply = second.queue("ses_bob", HOME, "alice", "Re", "yes", reply_to=letter.id)
     data = second.prepare(reply.letter_id, HOME)
     header = json.loads(data[4:4 + int.from_bytes(data[:4], "big")])
+    assert "number" not in header and "answers" not in header
     assert header["in_reply_to"] == header["thread_id"] == sent.envelope.message_id
     assert header["hops"] == 1 and header["message_id"] == reply.envelope.message_id
     second.finish(reply.letter_id)
@@ -158,6 +176,7 @@ def test_round_trip_preserves_wire_references_but_each_side_owns_its_local_ids(c
     row, = first.store.list_for("alice", letter_id=answer.row_id)
     assert row.thread_id == row.in_reply_to == sent.envelope.message_id
     assert row.message_id not in (sent.envelope.message_id, reply.envelope.message_id)
+    first.store.read("alice", [row.id], "ses_alice")
     followup = first.queue("ses_alice", BOB, "bob", "Re", "ok", reply_to=row.id)
     data = first.prepare(followup.letter_id, BOB)
     _receive(second, HOME, opened=_opened(HOME, followup.letter_id, BOB), content=data)
@@ -221,8 +240,9 @@ def test_foreign_references_claimed_time_and_hops_cannot_escape_correspondence(c
     store.read("alice", [top.id], "ses_alice")
     assert store.create("ses_alice", "bob", "", "").hops == 0
     assert client.queue("ses_alice", OTHER, "bob", "", "letter").envelope.hops == 0
+    assert client.queue("ses_alice", BOB, "bob", "", "letter").envelope.hops == 0
     with pytest.raises(MailError, match="hop_limit"):
-        client.queue("ses_alice", BOB, "bob", "", "letter")
+        client.queue("ses_alice", BOB, "bob", "", "letter", reply_to=top.id)
     _at(monkeypatch, days=1, seconds=1)
     assert store.purge(1) == 1 and store.list_for("alice") == [replace(top, read_at=top.date, read_by_session="ses_alice"), middle]
     _at(monkeypatch, days=2)
@@ -241,6 +261,9 @@ def test_same_letter_concurrent_then_purged_replays_every_decision(client, monke
     changed, bad = _opened(ROTATED), _opened()
     assert _receive(client, ROTATED, opened=changed) == Decision("refused", "unreadable")
     assert _receive(client, opened=bad, content=b"?") == Decision("refused", "unreadable")
+    with client.store.engine.connect() as conn:
+        assert set(conn.scalars(select(models.mail_numbers.c.row_id))) == {a.row_id, other.row_id}
+        last = max(conn.scalars(select(models.mail_numbers.c.number)))
     _at(monkeypatch, days=2)
     assert client.store.purge(1) == 2
     restart = PeerMailStore(client.store, BINDING, HOME.label)
@@ -248,6 +271,12 @@ def test_same_letter_concurrent_then_purged_replays_every_decision(client, monke
     assert _receive(restart, ROTATED, opened=changed) == Decision("refused", "unreadable")
     assert _receive(restart, opened=bad) == Decision("refused", "unreadable")
     assert not restart.store.log(full=True)
+    with client.store.engine.connect() as conn:
+        assert not conn.execute(select(models.mail_numbers)).first()
+    fresh = restart.queue("ses_alice", BOB, "bob", "", "new")
+    with client.store.engine.connect() as conn:
+        number, row_id, end = conn.execute(select(models.mail_numbers)).one()
+        assert number > last and row_id == fresh.envelope.id and end is None
 
 
 def test_failed_decision_write_rolls_back_pin_letter_notice_and_hold(client):
@@ -266,7 +295,8 @@ def test_failed_decision_write_rolls_back_pin_letter_notice_and_hold(client):
         with engine.connect() as conn:
             assert not conn.execute(select(models.mail_held)).first()
             if peer == BOB:
-                for table in (models.mail_pins, models.mail_addresses, models.mail_letters, models.runtime_records):
+                assert conn.exec_driver_sql("SELECT seq FROM sqlite_sequence WHERE name='agent_messages'").scalar() is None
+                for table in (models.mail_pins, models.mail_addresses, models.mail_letters, models.mail_numbers, models.runtime_records):
                     assert not conn.execute(select(table)).first()
         if peer == BOB:
             assert _receive(client).action == "stored"
