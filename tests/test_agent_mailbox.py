@@ -757,7 +757,12 @@ def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
         assert store.expire_messages(conn, START) == 0
         assert len(statements) == before + 1 and statements[-1][0].strip().startswith('SELECT')
         assert sum('ORDER BY number DESC LIMIT' in sql for sql, _ in statements) == 5
-        assert len(conn.exec_driver_sql('PRAGMA index_list(agent_messages)').all()) <= 6
+        # An index is a write on every letter it covers: name them all, so that one more is a decision. The last three
+        # are partial on columns that only a partner's room messages fill (#6385); a letter writes nothing there.
+        names = {i.name for i in conn.exec_driver_sql('PRAGMA index_list(agent_messages)').all()}
+        assert {n.removeprefix('ix_agent_messages_') for n in names if not n.startswith('sqlite_autoindex')} == {
+            'in', 'out', 'pair', 'answer', 'expire', 'room', 'turn', 'operation'}
+        assert len(names) == 9
         assert not any(i.name == 'ix_agent_runs_sender_end' for i in conn.exec_driver_sql('PRAGMA index_list(agent_runs)'))
     plan = '\n'.join(plans)
     assert 'ix_who_runs_outgoing (source_kind=? AND source_actor=? AND status=? AND run_type=? AND session_id=?)' in plan, plan
