@@ -358,7 +358,7 @@ describe('a topic with a partner', () => {
     expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.getByTestId('route-picker')).toBeTruthy();
-    expect(screen.queryByTestId('show-page-launch')).toBeNull();
+    expect(screen.getByTestId('show-page-launch')).toBeTruthy();
   });
 
   it('shows what he sends in the transcript at once while the partner works, never in a queue', async () => {
@@ -396,7 +396,7 @@ describe('a topic with a partner', () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     const header = document.querySelector('[data-chat-header]')!;
-    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity', '', '']);
+    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity', '', 'show page', '']);
     fireEvent.click(screen.getByRole('button', { name: /Audit/ }));
     expect((header.querySelector('input') as HTMLInputElement).value).toBe('Audit');
   });

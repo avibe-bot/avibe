@@ -113,6 +113,8 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
     assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).get_json()['session_id'] == here
     assert owner('GET', f'/api/show-pages/{here}').status_code == 200
     assert owner('GET', '/api/sessions/' + here + '/bootstrap').status_code == 200
+    for command in ('path', 'status', 'marks'):
+        assert cli.build_parser().parse_args(['show', command, '--topic', here]).session_id == here
     # Nobody else learns of it.
     member = management_http('member')
     assert member('GET', f'/api/show-pages/{here}').status_code == 404 and member('GET', f'/show/{here}/').status_code == 404
