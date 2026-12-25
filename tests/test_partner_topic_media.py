@@ -247,7 +247,8 @@ async def test_voice_metadata_reaches_topic_and_partner_not_just_display(talk, m
 
 
 @pytest.mark.asyncio
-async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, management_http, tmp_path, monkeypatch):
+@pytest.mark.parametrize('declaration', ['', '\n<envelope subject="Ask"/>'])
+async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, management_http, tmp_path, monkeypatch, declaration):
     engine, owner, wakes = talk
     sid = create(owner, 'main')
     room = 'avibe::channel::' + sid
@@ -271,14 +272,18 @@ async def test_topic_tool_hosts_files_once_and_still_refuses_controls(talk, mana
         return probe(*args)
 
     monkeypatch.setattr(media_service, '_probe_image_dimensions', checked)
-    for bad in ('$<TOKEN>', '<envelope subject="Ask"/>'):
-        assert (await reply(engine, room, links + '\n' + bad, turn=tid))['code'] == 'unsupported'
+    assert (await reply(engine, room, links + '\n$<TOKEN>', turn=tid))['code'] == 'unsupported'
     assert (await reply(engine, 'avibe::channel::other', links, turn=tid))['code'] == 'unsupported'
-    assert (await reply(engine, room, links + '\n---\n[Yes] | [No]', turn=tid))['ok']
+    if declaration:
+        before = history(engine, sid)
+        assert (await reply(engine, room, declaration.strip(), turn=tid))['code'] == 'unsupported'
+        assert history(engine, sid) == before
+    answer = 'Report: ' + links + declaration + '\n---\n[Yes] | [No]'
+    assert (await reply(engine, room, answer, turn=tid))['ok']
     assert str(pic) in probes
     assert end(engine, tid, text=links)
     result, = history(engine, sid)[1:]
-    match = re.fullmatch(r'!\[plot\]\(/api/media/([^?]+)\?w=3&h=4\) \[notes\]\(/api/media/([^)]+)\)', result[1])
+    match = re.fullmatch(r'Report: !\[plot\]\(/api/media/([^?]+)\?w=3&h=4\) \[notes\]\(/api/media/([^)]+)\)', result[1])
     assert match, result
     with engine.connect() as conn:
         assert set(conn.scalars(select(media_objects.c.token))) == set(match.groups())

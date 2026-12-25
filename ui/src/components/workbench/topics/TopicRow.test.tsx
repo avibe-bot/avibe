@@ -142,6 +142,18 @@ describe('TopicRow (phone)', () => {
     expect(screen.queryByTestId('chat-page')).toBeNull();
   });
 
+  it('opens the same menu by the ⋯ at the end of the row, and has none where there is nothing to do', () => {
+    const onMenu = vi.fn();
+    const topic = makeTopic();
+    const view = renderRow({ topic, unread: 0, onMenu });
+    const trigger = screen.getByRole('button', { name: 'workbench.sessionActions' });
+    fireEvent.click(trigger);
+    expect(onMenu).toHaveBeenCalledWith(topic, trigger, 'sheet');
+    view.unmount();
+    renderRow({ topic: makeTopic({ capabilities: { can_chat: false, can_move: false, can_edit: false } }), unread: 0, onMenu });
+    expect(screen.queryByRole('button', { name: 'workbench.sessionActions' })).toBeNull();
+  });
+
   it('cancels long press on pointer move or scroll, and lets normal tap open the chat', () => {
     const onMenu = vi.fn();
     const onOpen = vi.fn();

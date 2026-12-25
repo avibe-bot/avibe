@@ -121,6 +121,10 @@ def send_arguments(arguments: dict) -> tuple[str, dict]:
     The service, not the invoking client, resolves the address under the
     caller's authority. Only the invoking client ever reads a text file.
     """
+    if 'later' in arguments:
+        if arguments['later'] is not True or 'queue' in arguments:
+            raise ValueError('Invalid Agent Run arguments')
+        arguments = {k: v for k, v in arguments.items() if k != 'later'} | {'queue': False}
     if (arguments.keys() != {"address", "message", "queue", "no_reply"}
             or not isinstance(arguments["address"], str) or not isinstance(arguments["message"], str)
             or type(arguments["queue"]) is not bool or type(arguments["no_reply"]) is not bool):

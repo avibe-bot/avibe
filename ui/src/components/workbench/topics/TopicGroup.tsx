@@ -29,13 +29,10 @@ import { ProjectAgentsMdDialog } from '../ProjectAgentsMdDialog';
 import { ProjectSettingsDialog } from '../ProjectSettingsDialog';
 import type { ProjectDragHandle } from '../SortableProjectList';
 import { SkeletonHandoverRows } from '../listSkeletons';
-import { TopicAllRow } from './TopicAllRow';
 import { TopicCount } from './TopicCount';
+import { TopicMoreRow } from './TopicMoreRow';
 import { TopicRow, TopicRowsSkeleton } from './TopicRow';
 import type { TopicMenuHandler } from './topicMenuTypes';
-
-/** How many rows an open Project shows on the phone before 「全部 N 个 ›」. */
-export const PHONE_PROJECT_PREVIEW_LIMIT = 8;
 
 const MenuItem: React.FC<{ icon: LucideIcon; onClick: () => void; danger?: boolean; children: ReactNode }> = ({
   icon: Icon,
@@ -63,14 +60,15 @@ export interface TopicGroupProps {
   open: boolean;
   /** Rows to render when open (already sliced / held by parent); null before first load. */
   rows: TopicRowData[] | null;
-  total: number;
   loading: boolean;
+  loadingMore: boolean;
   error: boolean;
-  showAll: boolean;
+  /** 「加载更多」 stands at the end. */
+  showMore: boolean;
   onToggle: (projectId: string) => void;
   onReload: (projectId: string) => void;
   onLeaveToChat: () => void;
-  onOpenAll: () => void;
+  onLoadMore: (projectId: string) => void;
   onTopicMenu?: TopicMenuHandler;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
@@ -84,20 +82,20 @@ export interface TopicGroupProps {
  * Keeps today's folder, name, ⋯ menu, ＋ button, and drag-by-header.
  * Unread rule (through `useTopicUnread` only):
  * - Closed: header carries `unread.total(project.id)`; nothing stands below it.
- * - Open: no number on header; topics carry `unread.of(id)`; 「全部 N 个 ›」 carries `unread.beyond(project.id, shownIds)`.
+ * - Open: no number on header; topics carry `unread.of(id)`.
  */
 export const TopicGroup = memo(function TopicGroup({
   project,
   open,
   rows,
-  total,
   loading,
+  loadingMore,
   error,
-  showAll,
+  showMore,
   onToggle,
   onReload,
   onLeaveToChat,
-  onOpenAll,
+  onLoadMore,
   onTopicMenu,
   renamingSessionId,
   onRenameDone,
@@ -180,11 +178,9 @@ export const TopicGroup = memo(function TopicGroup({
     setDraft(project.display_name);
   };
 
-  const shownRows = open ? (rows ?? []).slice(0, PHONE_PROJECT_PREVIEW_LIMIT) : [];
-  const shownIds = shownRows.map((row) => row.id);
+  const shownRows = open ? (rows ?? []) : [];
   // Keep total unread visible on the header whenever the Project is closed OR open without loaded rows (loading/error).
   const headerUnread = !open || rows === null || (error && shownRows.length === 0) ? unread.total(project.id) : 0;
-  const beyondUnread = open && showAll ? unread.beyond(project.id, shownIds) : 0;
   const rowsLoading = (loading || rows === null) && shownRows.length === 0 && !error;
 
   return (
@@ -349,15 +345,9 @@ export const TopicGroup = memo(function TopicGroup({
               />
             ))}
           </SkeletonHandoverRows>
-          {showAll && (
-            <TopicAllRow
-              to={`/topics/${encodeURIComponent(project.id)}`}
-              flipId={`more:${project.id}`}
-              total={Math.max(total, shownRows.length)}
-              unread={beyondUnread}
-              onOpen={onOpenAll}
-            />
-          )}
+          {showMore && (loadingMore
+            ? <TopicRowsSkeleton rows={2} />
+            : <TopicMoreRow label={t('projects.loadMore')} flipId={`more:${project.id}`} onMore={() => onLoadMore(project.id)} />)}
         </div>
       )}
 
