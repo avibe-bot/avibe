@@ -733,5 +733,10 @@ def test_a_newly_connected_source_states_its_lengths_at_once(tmp_path, monkeypat
     [source] = store.load().sources
     assert listed_context(source, "zephyr-1") == 32_000
     assert [path.stem for path in (tmp_path / "avibe").rglob("listed-context/*")] == [source.id]
+    adapter.revoke_error = True  # A removal that fails is taken back, with all that is known of the source.
+    with pytest.raises(ModelHubError):
+        asyncio.run(service.delete_source(source.id, force=True))
+    assert listed_context(store.load().sources[0], "zephyr-1") == 32_000
+    adapter.revoke_error = False
     asyncio.run(service.delete_source(source.id, force=True))
     assert not list((tmp_path / "avibe").rglob("listed-context/*"))

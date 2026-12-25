@@ -5132,7 +5132,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     self._drop_search_reenable_trial(source_id)
                     self.quota.forget(source_id)
             await self.quota.flush_persisted()
-            await run_owned_in_thread(record_context, source, ())
             try:
                 if source.credential_ref:
                     revoke = (
@@ -5163,6 +5162,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise
             if source.credential_ref:
                 self.revocations.remove(source.id, source.credential_ref)
+            await run_owned_in_thread(record_context, source, ())
             return {"removed_hops": removed_hops, "interrupted": would_interrupt}
 
     async def refresh_source(
