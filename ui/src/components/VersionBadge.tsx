@@ -122,6 +122,12 @@ export const VersionBadge: React.FC<{
   const standaloneManager = standalone && capabilities.can_manage_instance;
   const [desktopUpdateState, setDesktopUpdateState] = React.useState<DesktopUpdateState | null>(null);
   const [isPopupOpen, setIsPopupOpen] = React.useState(false);
+  const [dismissedRollbackFrom, setDismissedRollbackFrom] = React.useState<string | null>(null);
+  const autoOpenedRollbackRef = React.useRef<string | null>(null);
+  const closePopup = React.useCallback(() => {
+    setIsPopupOpen(false);
+    setDismissedRollbackFrom((prev) => desktopUpdateState?.rolledBackFrom ?? prev);
+  }, [desktopUpdateState?.rolledBackFrom]);
   const [checking, setChecking] = React.useState(false);
   const [upgrading, setUpgrading] = React.useState(false);
   const [installClickedAt, setInstallClickedAt] = React.useState<string | null>(null);
@@ -154,14 +160,14 @@ export const VersionBadge: React.FC<{
   React.useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (popupRef.current && !popupRef.current.contains(event.target as Node)) {
-        setIsPopupOpen(false);
+        closePopup();
       }
     };
     if (isPopupOpen && !isDesktop) {
       document.addEventListener('mousedown', handleClickOutside);
     }
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [isPopupOpen, isDesktop]);
+  }, [isPopupOpen, isDesktop, closePopup]);
 
   const loadAutoUpdateSetting = React.useCallback(async () => {
     try {
@@ -400,6 +406,10 @@ export const VersionBadge: React.FC<{
         setDesktopActions(shellActions);
         setDesktopUpdateState(state);
         if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
+        if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom) {
+          autoOpenedRollbackRef.current = state.rolledBackFrom;
+          setIsPopupOpen(true);
+        }
         setDesktopUpdaterStatus('available');
         return state;
       } catch (error) {
@@ -555,7 +565,7 @@ export const VersionBadge: React.FC<{
       setIsPopupOpen(true);
       void readDesktopUpdateState().then((state) => {
         if (!state || !probeOwner.current.admitted || !probeOwner.current.local || probeOwner.current.desktopManaged !== true) return;
-        if (!state.remoteRequest || TERMINAL_REMOTE_PHASES.includes(state.remoteRequest.phase)) {
+        if (!state.rolledBackFrom && (!state.remoteRequest || TERMINAL_REMOTE_PHASES.includes(state.remoteRequest.phase))) {
           void checkVersion(true);
         }
       }).catch(() => undefined);
@@ -580,6 +590,10 @@ export const VersionBadge: React.FC<{
       if (!active || !probeOwner.current.active || !probeOwner.current.local || !probeOwner.current.admitted || probeOwner.current.desktopManaged !== true) return;
       setDesktopUpdateState(state);
       if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
+      if (state.rolledBackFrom && autoOpenedRollbackRef.current !== state.rolledBackFrom) {
+        autoOpenedRollbackRef.current = state.rolledBackFrom;
+        setIsPopupOpen(true);
+      }
       setChecking(state.phase === 'checking');
       setUpgrading(['downloading', 'installing'].includes(state.phase));
     }).then((cleanup) => {
@@ -1042,6 +1056,7 @@ export const VersionBadge: React.FC<{
         checkedAt: versionInfo?.checked_at ?? null,
         installFailed: nativeInstall.failed,
         hidden: false,
+        rollbackNoticeDismissed: Boolean(nativeState.rolledBackFrom && dismissedRollbackFrom === nativeState.rolledBackFrom),
       })
       : isDesktopManaged && versionInfo
         ? modelFromDesktopRelay(versionInfo, {
@@ -1090,7 +1105,7 @@ export const VersionBadge: React.FC<{
   const hostInstallActive = Boolean(hostInstall) && !followTimedOut && !cutStoppedId;
   const settingsBusy = savingPrereleases || savingAutoUpdate || checking || upgrading || restarting
     || followingInstall || hostInstallActive || Boolean(followedControlId) || serviceMigrating;
-  const panelActions: UpdatePanelActions = { close: () => setIsPopupOpen(false), settingsBusy };
+  const panelActions: UpdatePanelActions = { close: closePopup, settingsBusy };
   const checkDisabled = checking || upgrading || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId) || serviceMigrating;
   if (nativeState) {
     // The desktop app's own updater, over its IPC.
@@ -1157,7 +1172,7 @@ export const VersionBadge: React.FC<{
     : upgrading || restarting || followingInstall || hostInstallActive || remoteRequesting || (!hostInstall && remoteRequestActive && !remoteUpdateTimedOut) || serviceMigrating;
 
   return (
-    <Popover open={isPopupOpen} onOpenChange={setIsPopupOpen}>
+    <Popover open={isPopupOpen} onOpenChange={(open) => { if (open) setIsPopupOpen(true); else closePopup(); }}>
       <div className="relative" ref={popupRef}>
         {/* Version Badge trigger */}
         <PopoverTrigger asChild>

@@ -2524,4 +2524,40 @@ describe('Windows pip self-update block contract', () => {
       vi.useRealTimers();
     }
   });
+
+  it('opens the update panel once after a rollback with the failed version line and hides it on reopen', async () => {
+    desktopInvoke.mockImplementation(async (command: string) => {
+      if (command === 'desktop_update_state') {
+        return {
+          phase: 'current',
+          latest: null,
+          channel: 'test',
+          prereleases: true,
+          skippedVersion: '3.2.15-rc.18',
+          interactive: false,
+          rolledBackFrom: '3.2.15-rc.18',
+        };
+      }
+      return undefined;
+    });
+    renderInShell('3.2.15-rc.17', '3.2.15rc17', null, true, {
+      current: '3.2.15rc17',
+      latest: null,
+      has_update: false,
+      managed_by: 'desktop',
+    });
+
+    const notice = i18n.t('update.status.rolledBack', { version: '3.2.15rc18' });
+    expect(await screen.findByText(notice)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(desktopInvoke).not.toHaveBeenCalledWith('desktop_update_check');
+
+    // Dismissing the popover shows the one-time notice no more when reopened.
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('common.close') }));
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(await screen.findByTitle('v3.2.15-rc.17'));
+    expect(await screen.findByText(i18n.t('update.status.current'))).toBeTruthy();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
 });

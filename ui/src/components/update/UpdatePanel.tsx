@@ -162,6 +162,8 @@ function useStatusCopy(
       return { tone: 'neutral', title: status.message, plain: true };
     case 'verifying':
       return { tone: 'info', spin: true, title: t('update.status.verifying') };
+    case 'rolled-back':
+      return { tone: 'warning', title: t('update.status.rolledBack', { version: status.version }), plain: true };
     case 'updated':
       return {
         tone: 'success',

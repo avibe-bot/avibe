@@ -324,6 +324,8 @@ export type DesktopUpdateState = {
   autoUpdate?: boolean;
   /** Updater commands this shell takes from the Workbench (`check`, `prereleases`, `auto_update`). */
   hostActions?: string[];
+  /** Version that did not start and was rolled back from; shown once after Ready. */
+  rolledBackFrom?: string | null;
   remoteInstallAllowed?: boolean;
   remoteRequest?: {
     requestId: string;

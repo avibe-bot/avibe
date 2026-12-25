@@ -36,6 +36,7 @@ export type UpdatePanelStatus =
   | { kind: 'restart-blocked' }
   | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
+  | { kind: 'rolled-back'; version: string }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
 
@@ -75,6 +76,7 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   checkedAt = null,
   installFailed = false,
   hidden = false,
+  rollbackNoticeDismissed = false,
 }: {
   subject?: UpdateSubject;
   current: string;
@@ -83,8 +85,13 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   installFailed?: boolean;
   /** The offer is a skipped version the desktop app would not prompt for. */
   hidden?: boolean;
+  /** The one-time post-rollback notice has already been dismissed in this view. */
+  rollbackNoticeDismissed?: boolean;
 }): UpdatePanelModel {
   const latest = state.latest ? normalizeVersion(state.latest) : null;
+  const rolledBackFrom = !rollbackNoticeDismissed && state.rolledBackFrom
+    ? normalizeVersion(state.rolledBackFrom)
+    : null;
   // An install a browser asked for carries its progress and outcome on the request.
   const remote = state.remoteRequest ?? null;
   const remoteFailed = remote?.phase === 'failed' && remote.errorCode !== 'check_failed';
@@ -101,8 +108,8 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
         return installFailed || remoteFailed
           ? { kind: 'update-failed', reason: remote?.errorCode === 'requires_host' ? 'requires-host' : 'install' }
           : { kind: 'check-failed' };
-      case 'current': return { kind: 'current' };
-      case 'idle': return { kind: 'not-checked' };
+      case 'current': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'current' };
+      case 'idle': return rolledBackFrom ? { kind: 'rolled-back', version: rolledBackFrom } : { kind: 'not-checked' };
     }
   })();
   const offered = ['available', 'downloading', 'installing', 'installed'].includes(status.kind) ? latest : null;
