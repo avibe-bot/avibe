@@ -200,6 +200,8 @@ def _incoming(conn, book, row, data, names):
     warning = None
     if known and known.instance_id != row.slot:
         warning = dict(kind="other_avibe", friend=f"{known.name}@{known.label}")
+    elif not known and grants.another(conn, book.scope, peer.label, row.slot):
+        warning = dict(kind="other_avibe", friend=f"{data['from']}@{peer.label}", former=True)
     pin = mail_pins._pin(conn, book.binding, row.slot)
     return dict(id=row.id, avibe=peer.label, address=f"{data['from']}@{peer.label}", name=data["subject"] or None,
                 wants=_bot(names, data.get("bot") or mail_names.recipient(conn, data["to"])),

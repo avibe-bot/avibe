@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 
 import type {
@@ -180,8 +180,10 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
+import { describeInRooms, testRoom } from './rooms.testkit';
 
-const BOT_SESSION = 'ses_pm';
+let room = testRoom('main', 'ses_pm');
+let BOT_SESSION = room.id;
 
 const idleTurnState: SessionRuntimeState = {
   in_flight: false,
@@ -218,6 +220,7 @@ function makeSession(id = BOT_SESSION): WorkbenchSession {
     updated_at: '2026-12-22T07:00:00Z',
     last_active_at: '2026-12-22T07:00:00Z',
     metadata: { kind: 'bot' },
+    ...room.fields,
   };
 }
 
@@ -331,7 +334,10 @@ function mountChat(route = `/chat/${BOT_SESSION}`) {
   );
 }
 
-describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => {
+describeInRooms('ChatPage revise-latest sends (held_revision + seen_revisions)', ['main', 'topic'], 'ses_pm', (entered) => {
+  room = entered;
+  BOT_SESSION = entered.id;
+}, () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.reviseLatest = true;

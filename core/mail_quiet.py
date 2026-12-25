@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import func, select, tuple_
 
-from core import mail
+from core import mail, mail_key_notices
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -136,6 +136,9 @@ def change(conn, book, action, uid):
         raise mail.MailError("changed")
     if action == "unblock":
         _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == row.instance_id)).all(), now)
+    else:
+        # Silence asked for before the notice of a changed key went out.
+        mail_key_notices.settle(conn, book.scope, row.instance_id)
     conn.execute(friends.update().filter_by(**book.scope, entry_id=uid).values(
         blocked_at=now.isoformat() if action == "block" else None))
     conn.execution_options(mail_friends_changed=True)

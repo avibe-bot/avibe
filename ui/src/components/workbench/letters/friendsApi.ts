@@ -95,6 +95,8 @@ export interface LetterFriend {
 export interface IncomingRequestWarning {
   kind: 'other_avibe';
   friend: string;
+  /** The name belonged to somebody who is not a friend any more. */
+  former?: boolean;
 }
 
 export interface LetterIncomingRequest {
@@ -148,7 +150,7 @@ export interface LetterBlockedEntry {
 }
 
 export type FriendFindResult =
-  | { result: 'found'; avibe: string; same_owner: boolean | null }
+  | { result: 'found'; avibe: string; same_owner: boolean | null; former?: boolean }
   | { result: 'known'; kind: FriendKnownKind; id: string; name: string | null }
   | { result: 'self' };
 
@@ -197,7 +199,8 @@ const FRIENDS_SIMPLE_SET: ReadonlySet<string> = new Set(FRIENDS_SIMPLE_REFUSAL_C
 export type FriendsRefusal =
   | SimpleRefusal<FriendsSimpleRefusalCode | 'forbidden' | 'unknown'>
   | { error: 'limit'; retry_after: number }
-  | { error: 'confirm'; key_changed_on: string };
+  /** One yes answers both, so whoever draws this says both. */
+  | { error: 'confirm'; key_changed_on: string | null; other_avibe?: string };
 
 export class FriendsApiError extends LettersApiError<FriendsRefusal> {
   constructor(status: number, refusal: FriendsRefusal, message?: string, noServerAnswer = false) {
@@ -306,7 +309,7 @@ export function parseLetterIncomingRequest(raw: unknown): LetterIncomingRequest 
     if (!isRecord(raw.warning) || raw.warning.kind !== 'other_avibe') return null;
     const friend = nonEmptyStr(raw.warning.friend);
     if (!friend) return null;
-    warning = { kind: 'other_avibe', friend };
+    warning = { kind: 'other_avibe', friend, ...(raw.warning.former === true ? { former: true } : {}) };
   }
   const wantsRef = parseBotRef(raw.wants);
   const wantsName = wantsRef.name ?? nullableStr(raw.wants_name);
@@ -396,6 +399,7 @@ export function parseFriendFindResult(raw: unknown): FriendFindResult | null {
       result: 'found',
       avibe,
       same_owner: typeof raw.same_owner === 'boolean' ? raw.same_owner : null,
+      ...(raw.former === true ? { former: true } : {}),
     };
   }
   if (raw.result === 'known') {
@@ -466,8 +470,10 @@ export function parseFriendsRefusal(status: number, body: unknown): FriendsRefus
           : 0,
     }),
     confirm: (data) => {
+      const other = nonEmptyStr(data.other_avibe);
       const date = nonEmptyStr(data.key_changed_on);
-      return date ? { error: 'confirm', key_changed_on: date } : { error: 'unknown' };
+      if (!other && !date) return { error: 'unknown' };
+      return { error: 'confirm', key_changed_on: date, ...(other ? { other_avibe: other } : {}) };
     },
   });
 }
