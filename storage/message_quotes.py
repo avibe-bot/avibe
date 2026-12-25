@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import json
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from storage import context_visibility, message_revisions
 from storage.agent_session_rows import is_partner_topic
@@ -32,7 +32,7 @@ def _sources(conn, targets):
     m = page.c
     stmt = select(m.id, m.session_id, m.context_seq, m.author, m.author_id, m.created_at,
                   m.content_text, m.content_json).where(
-        _in_chat(page), m.platform == 'avibe',
+        _in_chat(page), m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
         ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result'])))
     mask = context_visibility.Membership(conn.connection.driver_connection)
     try:
@@ -145,7 +145,7 @@ def project(conn, rows, context=None, *, editable=False):
     pending = []
     for row in rows:
         content = row.get('content') or {}
-        if KEY in content:
+        if isinstance(content, dict) and KEY in content:
             row['content'] = dict(content)
             ref = row['content'].pop(KEY)
             if ref is False:

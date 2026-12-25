@@ -1179,18 +1179,18 @@ def find_in_session(
                     authorization_context=authorization_context,
                 )
 
+            hits = []
             for entry in candidates:
                 normalized = normalize_transcript_text(entry["text"], entry["content"])
                 count = normalized.lower().count(needle)
-                if count <= 0:
-                    continue
-                if message_quotes.KEY in entry['content']:
-                    entry['session_id'] = session_id
-                    message_quotes.project(conn, [entry], authorization_context)
-                matched.append({'message_id': entry['id'], 'count': count,
+                if count > 0:
+                    entry.update(session_id=session_id, count=count)
+                    hits.append(entry)
+                    total += count
+            for entry in message_quotes.project(conn, hits, authorization_context):
+                matched.append({'message_id': entry['id'], 'count': entry['count'],
                                 **({'quote': entry['quote']} if 'quote' in entry else {}),
                                 **revisions.take(entry['content'], session_id, entry['type'])})
-                total += count
     finally:
         result.close()
 
@@ -1237,6 +1237,7 @@ def append(
     read_at: Optional[str] = None,
     read_on_insert: bool = False,
     private_topic: bool = False,
+    authorization_context=None,
     context_seq: Optional[int] = None,
     include_local_error_detail: bool = False,
 ) -> dict[str, Any]:
@@ -1305,7 +1306,7 @@ def append(
         include_local_error_detail=include_local_error_detail,
         conn=conn if linked_notice else None,
     )
-    return message_quotes.project(conn, [row])[0]
+    return message_quotes.project(conn, [row], authorization_context)[0]
 
 
 def get_message(
@@ -1358,6 +1359,7 @@ def get_native_message(
     scope_id: str | None,
     native_message_id: str,
     include_local_error_detail: bool = False,
+    authorization_context=None,
 ) -> Optional[dict[str, Any]]:
     """Load one accepted Message by its conversation-scoped native identity."""
 
@@ -1380,7 +1382,7 @@ def get_native_message(
     if row is None:
         return None
     payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
-    return assistant_history.present_message_authors(conn, message_quotes.project(conn, [payload]))[0]
+    return assistant_history.present_message_authors(conn, message_quotes.project(conn, [payload], authorization_context))[0]
 
 
 def reset_read_on_promotion(previous_type: str, message_type: str, session_id: str | None) -> bool:

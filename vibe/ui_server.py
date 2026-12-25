@@ -16256,11 +16256,9 @@ def _web_pending_input_count(queued: list[dict]) -> int:
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
 
-    return [
-        message_deliveries.public_delivery_payload(row, conn, context)
-        for row in message_deliveries.list_queued(conn, session_id, include_steering=True)
-        if _queue_item_for_context(conn, session_id, row, context)
-    ]
+    rows = message_deliveries.list_queued(conn, session_id, include_steering=True)
+    visible = [row for row in rows if _queue_item_for_context(conn, session_id, row, context)]
+    return message_deliveries.public_delivery_payloads(visible, conn, context)
 
 
 @app.route("/api/sessions/<session_id>/queue", methods=["GET"])

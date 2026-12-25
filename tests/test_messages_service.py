@@ -94,11 +94,20 @@ def test_quote_pointer_replays_the_right_revision_and_hides_withdrawn_text(isola
         assert message_deliveries.message_merge_identity(one) != message_deliveries.message_merge_identity(two)
         row = messages_service.append(conn, **base, author='user', text='Look here', **one)
         assert row['quote']['text'] == 'Original words'
-        assert messages_service.append(conn, **base, author='user', text='Second', **two)['quote']['text'] == 'Header'
+        assert messages_service.append(conn, **base, author='user', text='Look again', **two)['quote']['text'] == 'Header'
         update = messages.update().where(messages.c.id == mid)
-        conn.execute(update.values(content_text='Edited', content_json='{"revision":2}'))
+        conn.execute(update.values(metadata_json='{"delivery_suppressed":true}'))
+        assert message_quotes.capture(conn, sid, {'message_id': mid, 'text': None}) is False
+        hidden = messages_service.get_message(conn, row['id'])['quote']
+        assert hidden['state'] == 'withdrawn' and 'text' not in hidden
+        conn.execute(update.values(metadata_json='{}', content_text='Edited', content_json='{"revision":2}'))
         assert messages_service.get_message(conn, row['id'])['quote']['text'] == 'Original words'
-        assert messages_service.find_in_session(conn, session_id=sid, query='Look')['matches'][0]['quote']['text'] == 'Original words'
+        plans.clear()
+        event.listen(conn, 'before_cursor_execute', explain)
+        found = messages_service.find_in_session(conn, session_id=sid, query='Look')['matches']
+        event.remove(conn, 'before_cursor_execute', explain)
+        assert {r['quote']['text'] for r in found} == {'Original words', 'Header'}
+        assert sum('SEARCH messages USING INDEX sqlite_autoindex_messages_1' in step for step in plans) == 1
         hit = messages_service.search_messages(conn, query='Look here')['sessions'][0]['matches'][0]
         assert hit['quote']['text'] == 'Original words'
         assert not messages_service.search_messages(conn, query='Original words')['total']

@@ -961,6 +961,14 @@ def public_message_metadata(
 
 
 def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dict[str, Any]:
+    return public_delivery_payloads([row], conn, context)[0]
+
+
+def public_delivery_payloads(rows, conn, context):
+    return message_quotes.project(conn, [_public_delivery(row) for row in rows], context, editable=True)
+
+
+def _public_delivery(row):
     """Return a Delivery payload without server-owned identity metadata."""
 
     payload = (
@@ -971,7 +979,7 @@ def public_delivery_payload(row: dict[str, Any], conn=None, context=None) -> dic
     metadata = payload.get("metadata")
     if isinstance(metadata, dict):
         payload["metadata"] = public_message_metadata(metadata)
-    return message_quotes.project(conn, [payload], context, editable=True)[0]
+    return payload
 
 
 _MESSAGE_MERGE_IDENTITY_FIELDS = (

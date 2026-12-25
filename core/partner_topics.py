@@ -81,7 +81,8 @@ def send(engine, sid, context, payload, reader, author, language):
         mid = 'rmsg_' + key.rsplit(':', 1)[-1] if key else topics.room_message_id()
         native = deliveries.native_dedupe_key('avibe', mid, scope_id=room)
         if key and (old := deliveries.get_delivery_by_dedupe(conn, deliveries.native_dedupe_key('avibe', native))):
-            row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=mid)
+            row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=mid,
+                                                      authorization_context=context)
             if not row or row['session_id'] != sid:
                 raise Refused('message_unavailable')
             return dict(row, duplicate=True, _draft=deliveries.get_draft_state(conn, sid, context)), old
@@ -108,7 +109,7 @@ def send(engine, sid, context, payload, reader, author, language):
             display[message_quotes.KEY] = message_quotes.capture(conn, sid, payload['quote'])
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user',
                                       text=text, content=display,
-                                      author_id=author, metadata=facts, native_message_id=mid)
+                                      author_id=author, metadata=facts, native_message_id=mid, authorization_context=context)
         invite = not session['title'] and not session['metadata'].get('title_source')
         delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite,
                                             attachments=attachments, voice=voice)
