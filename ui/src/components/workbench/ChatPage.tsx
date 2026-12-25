@@ -1342,6 +1342,9 @@ export const ChatPage: React.FC = () => {
   // session's rows into the current one (Codex P2).
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
+  // A room of a partner shows its own words, but the work, the queue and the model are the partner's:
+  // their events carry the id of its Session.
+  const personIdRef = useLatestRef(session?.id === sessionId ? session?.person_id ?? sessionId : sessionId);
   // The last known window of this chat, shown while its bootstrap is out (see
   // useChatSnapshot). It seeds the same state the bootstrap fills (the Session
   // row, can_chat, Agents, font size), so the chat renders fully formed and
@@ -2874,7 +2877,6 @@ export const ChatPage: React.FC = () => {
     reviseLatestEnabled,
     visitRevisions,
     chatSurfaceVisible,
-    partnerTopic,
     canChat,
   });
 
@@ -2900,11 +2902,6 @@ export const ChatPage: React.FC = () => {
       void cb.refreshSessionRow();
     };
     const disconnect = api.connectWorkbenchEvents({
-      onSessionStatus: (data) => {
-        // A topic with a partner has no Turn of its own to start or end: its status says who works on it.
-        const cb = workbenchEventsCallbacksRef.current;
-        if (cb.partnerTopic && data.session_id === sessionIdRef.current) void cb.syncTurnState({ quiet: true });
-      },
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
         const cb = workbenchEventsCallbacksRef.current;
@@ -3007,7 +3004,7 @@ export const ChatPage: React.FC = () => {
       onTurnStart: (data) => {
         // markWorking (not setWorking): bump the epoch so a syncTurnState idle
         // reading already in flight can't clear this freshly-started turn.
-        if (data.session_id === sessionIdRef.current) {
+        if (data.session_id === personIdRef.current) {
           const cb = workbenchEventsCallbacksRef.current;
           setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [] }));
           // Agent Activity: a new turn begins → bump the generation (fresh empty
@@ -3021,7 +3018,7 @@ export const ChatPage: React.FC = () => {
         // The controller confirms the turn settled (terminal result, agent error,
         // or user cancel) — the authoritative end of the working state. There is
         // no turn-duration timeout, so this only fires on a REAL terminal signal.
-        if (data.session_id === sessionIdRef.current) {
+        if (data.session_id === personIdRef.current) {
           const cb = workbenchEventsCallbacksRef.current;
           cb.clearGraceResync();
           turnEpochRef.current += 1;
@@ -3042,8 +3039,8 @@ export const ChatPage: React.FC = () => {
           // Turn start can materialize an inherited route even on an already-
           // bound legacy session. Reload the authoritative row on every settle
           // so the header picks up both that route and a first native bind.
-          if (sessionStatusRef.current === 'archived') {
-            cb.markRestoreUnfinishedSettled(data.session_id);
+          if (sessionStatusRef.current === 'archived' && sessionIdRef.current) {
+            cb.markRestoreUnfinishedSettled(sessionIdRef.current);
           }
           void cb.refreshSessionRow();
           void cb.syncTurnState();
@@ -3052,11 +3049,11 @@ export const ChatPage: React.FC = () => {
       },
       onQueueUpdated: (data) => {
         // The send-while-busy queue changed (enqueue / flush / per-item delete).
-        if (data.session_id === sessionIdRef.current) void workbenchEventsCallbacksRef.current.refreshQueue();
+        if (data.session_id === personIdRef.current) void workbenchEventsCallbacksRef.current.refreshQueue();
       },
       onSessionActivity: (data) => {
         const cb = workbenchEventsCallbacksRef.current;
-        if (data.session_id === sessionIdRef.current && data.event === 'model_recovery') {
+        if (data.session_id === personIdRef.current && data.event === 'model_recovery') {
           void cb.syncTurnState({ quiet: true });
           return;
         }
@@ -3117,9 +3114,10 @@ export const ChatPage: React.FC = () => {
         // A rename or route/speed change broadcasts session.activity "updated";
         // keep this chat's header and picker in sync without a reload. Match the
         // CURRENT route via sessionIdRef like the handlers above.
-        if (data.session_id !== sessionIdRef.current || data.event !== 'updated') return;
+        if (data.session_id !== sessionIdRef.current && data.session_id !== personIdRef.current) return;
+        if (data.event !== 'updated') return;
         sessionRowRefreshGateRef.current.invalidate();
-        if (Object.prototype.hasOwnProperty.call(data, 'title')) {
+        if (data.session_id === sessionIdRef.current && Object.prototype.hasOwnProperty.call(data, 'title')) {
           const nextTitle = data.title ?? null;
           cb.installServerSession((prev) => {
             if (!prev || prev.id !== data.session_id || prev.title === nextTitle) return prev;

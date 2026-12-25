@@ -52,14 +52,13 @@ def _identity(token: str) -> CallInstance | None:
 
 
 def _denial(conn, sid, handle, *, stale=False):
+    from storage import turn_speech
     from storage.message_deliveries import active_turn
-    from storage.state_switches import enabled_switches
-    from storage.agent_session_rows import is_bot_session
 
     turn = active_turn(conn, sid)
     if turn and json.loads(turn['terminal_evidence_json'] or '{}').get('speaks_by_send') is True:
         return {'ok': False, 'code': 'room_background', 'handle': handle}
-    if stale or (not turn and enabled_switches(conn, {'experimental.speaks_by_send.' + sid}) and is_bot_session(conn, sid)):
+    if stale or (not turn and turn_speech.speaks(conn, sid)):
         return {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
     return None
 

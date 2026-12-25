@@ -6,7 +6,7 @@ import json
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_core.harness.projection import context_view, open_tool_calls
-from storage import agent_events_service, agent_transcript, message_revisions, restore_points
+from storage import agent_events_service, agent_transcript, message_revisions, restore_points, rooms
 from storage.context_boundary import Boundary
 from storage.context_versions import PointError, capture, decode, settled
 from storage.models import session_cache_state, session_digests
@@ -43,7 +43,8 @@ def activate(conn, session, seq, version_id, document, view):
     conn.execute(session_cache_state.delete().where(session_cache_state.c.session_id == sid))
     from storage.session_digest import invalidate
     invalidate(conn, sid)
-    message_revisions.clear_head(conn, sid)
+    for room in (sid, *rooms.topics_of(conn, sid)):
+        message_revisions.clear_head(conn, room)
     conn.execute(session_digests.delete().where(session_digests.c.session_id == sid))
     if view.compaction is not None:
         agent_transcript._record_digest(conn, sid, view.compaction.row_id, event["created_at"], view.compaction.payload)

@@ -4,12 +4,8 @@ Product owns every string; code only picks a key and fills the named slots. ``{r
 ``ADDRESS/NUMBER`` (or legacy ``<message id>@<revision>``).
 """
 
-OFFER = """\
-[The user has not replied to your last message ({ref}). A message you send now is added below it and can notify them. Rewriting replaces your last message in place and does not notify them:
-vibe room rewrite {ref} --text-file - <<'REWRITE_END'
-(the whole new text, buttons included)
-REWRITE_END
-vibe room withdraw {ref} takes its text off the chat.]"""
+#: The example body of an offer older versions put above an input. A partner may still find it in its memory.
+OFFERED_BODY = "(the whole new text, buttons included)"
 
 HELP = {
     "room": """\
