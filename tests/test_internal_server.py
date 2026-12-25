@@ -1156,6 +1156,23 @@ async def _dispatch_round_trip(body: dict) -> httpx.Response:
         return await client.post("/internal/dispatch_async", json=body)
 
 
+@pytest.mark.asyncio
+async def test_busy_dispatch_wakes_durable_recovery_early(monkeypatch):
+    """A failed wake must not leave committed input waiting for the periodic sweep."""
+    import sqlite3
+    from core.runtime_work import RuntimeWorkLane
+
+    controller = _build_controller_double()
+    app = internal_server.create_app(controller)
+    busy = sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(internal_server, 'get_cached_sqlite_engine', Mock(side_effect=busy))
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+        response = await client.post('/internal/dispatch_async', json={'session_id': 's1', 'user_message_id': 'd1'})
+    assert response.status_code == 500
+    controller.runtime_work_supervisor.notify_lane_after.assert_called_once_with(RuntimeWorkLane.SESSION_DELIVERIES, 1.0)
+
+
 def test_dispatch_rejects_missing_text():
     # Payload validation runs before any turn/queue work, so a bad request 400s
     # the same way on the fire-and-forget endpoint.

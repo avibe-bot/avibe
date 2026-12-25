@@ -1731,9 +1731,9 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
         if "key_since" not in _column_names(conn, "mail_pins"):
             return False
         if not {"name", "since", "added_by", "note", "key_changed", "same_owner", "entry_id", "nickname",
-                "display_name", "remark", "asked_us", "proposal_bot"}.issubset(_column_names(conn, "mail_friends")):
+                "display_name", "remark", "asked_us", "proposal_bot", "blocked_at"}.issubset(_column_names(conn, "mail_friends")):
             return False
-        if not {"peer_instance_id", "peer_message_id", "claimed_date"}.issubset(_column_names(conn, "mail_letters")):
+        if not {"peer_instance_id", "peer_message_id", "claimed_date", "quiet"}.issubset(_column_names(conn, "mail_letters")):
             return False
         if background_only:
             # The sealed schedule tables belong to the device boundary. Ordinary

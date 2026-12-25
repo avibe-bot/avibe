@@ -96,22 +96,22 @@ def test_preexisting_nonstandard_duplicate_room_rows_fail_without_rewriting(tmp_
     from sqlalchemy.exc import IntegrityError
 
     path = tmp_path / 'collision.sqlite'
-    migrations.run_migrations(path, revision='20261225_0143')
+    migrations.run_migrations(path, revision='20261225_0144')
     with closing(sqlite3.connect(path)) as db, db:
         db.execute('ALTER TABLE agent_messages ADD COLUMN room_message_id VARCHAR')
         db.executemany('INSERT INTO agent_messages(receiver_session_id,wished,reply_wanted,created_at,room_message_id) '
                        "VALUES('ses_main','room',0,'now',?)", [('msg_a',), ('msg_a',)])
     with pytest.raises(IntegrityError, match='UNIQUE'):
-        command.upgrade(migrations.alembic_config(path), '20261225_0144')
+        command.upgrade(migrations.alembic_config(path), '20261225_0145')
     with closing(sqlite3.connect(path)) as db:
         assert db.execute('SELECT number,room_message_id FROM agent_messages ORDER BY number').fetchall() == [
             (1, 'msg_a'), (2, 'msg_a')]
-        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('20261225_0143',)
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('20261225_0144',)
 
 
 def test_previous_writer_omits_room_columns_and_keeps_high_water(tmp_path):
     path = tmp_path / 'compat.sqlite'
-    previous, current = '20261225_0143', '20261225_0144'
+    previous, current = '20261225_0144', '20261225_0145'
     migrations.run_migrations(path, revision=previous)
 
     def old_writer():

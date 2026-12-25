@@ -60,6 +60,41 @@ def send(owner, sid, text='A question', key='one'):
     return row
 
 
+@pytest.mark.parametrize('fault', ['publish', 'decode', 'unavailable', 'timeout', 'status'])
+def test_committed_send_survives_publication_or_wake_failure(talk, monkeypatch, fault):
+    """The normal wake fixture always succeeds. Failure after commit must not invite a second send."""
+    from vibe.sse_broker import broker
+
+    engine, owner, wakes = talk
+    sid = create(owner)
+    wake = internal_client.dispatch_async
+
+    async def dispatch(payload):
+        result = await wake(payload)
+        if fault == 'decode':
+            raise json.JSONDecodeError('not JSON', 'Internal Server Error', 0)
+        if fault == 'unavailable':
+            raise internal_client.InternalServerUnavailable('offline')
+        if fault == 'timeout':
+            raise internal_client.InternalServerTimeout('timeout')
+        if fault == 'status':
+            return {'status_code': 500, 'body': {}}
+        return result
+
+    monkeypatch.setattr(internal_client, 'dispatch_async', dispatch)
+    if fault == 'publish':
+        monkeypatch.setattr(broker, 'publish', Mock(side_effect=RuntimeError('offline')))
+    response = owner('POST', f'/api/sessions/{sid}/messages', payload={
+        'text': 'A question', 'metadata': {'client_message_id': 'one'}})
+    assert response.status_code == 200, response.text
+    row = response.get_json()
+    assert row['delivery_pending'] and row['dispatch_pending'] and row['draft_advanced'] and not row['draft']['text']
+    assert row['metadata']['client_message_id'] == 'one' and row['delivery_id'] == wakes[0]['id']
+    assert send(owner, sid)['id'] == row['id']
+    assert history(engine, sid) == [('user', 'A question')]
+    assert len({w['id'] for w in wakes}) == 1
+
+
 def test_removed_partner_keeps_topic_history_and_restores_only_its_wakes(talk, partner, management_http):
     from storage.models import run_definitions as d
 
