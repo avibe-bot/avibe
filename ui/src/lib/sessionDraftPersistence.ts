@@ -329,6 +329,48 @@ export class SessionDraftPersistence {
     return server.text;
   }
 
+  /** Preserve any non-empty unsent local draft when a session is archived.
+   *  The server deletes its own draft row on archive, so rebase the retained
+   *  local copy onto ``serverUpdatedAt = null`` and flush it synchronously to
+   *  localStorage: it survives a reload in this browser and syncs cleanly
+   *  without a CAS conflict once the session is brought back. */
+  preserveForArchive(sessionId: string): void {
+    if (this.sealed) return;
+    this.flushSessionLocalCache(sessionId);
+    const current = this.entries.get(sessionId);
+    const cached = this.localCache.read(sessionId);
+    const text = current?.text ?? cached?.text ?? '';
+    if (!text) {
+      this.entries.delete(sessionId);
+      this.activeReads.delete(sessionId);
+      this.serverVersions.delete(sessionId);
+      this.observedServerVersions.delete(sessionId);
+      this.localCache.clear(sessionId);
+      return;
+    }
+    const local = this.localCache.writeDirty(sessionId, text, null, undefined, false);
+    this.cancelSessionLocalFlush(sessionId);
+    const nextEpoch = (this.serverEpochs.get(sessionId) ?? 0) + 1;
+    this.serverEpochs.set(sessionId, nextEpoch);
+    this.activeReads.delete(sessionId);
+    this.serverVersions.delete(sessionId);
+    this.observedServerVersions.delete(sessionId);
+    this.entries.set(sessionId, {
+      revision: (current?.revision ?? 0) + 1,
+      text,
+      localId: local.mutationId,
+      baseUpdatedAt: null,
+      pending: null,
+      pendingRevision: null,
+      dirty: true,
+      conflict: false,
+      localOwned: true,
+      localWritePending: false,
+      rebaseOnConflict: false,
+      serverEpoch: nextEpoch,
+    });
+  }
+
   clearSession(sessionId: string): void {
     this.cancelSessionLocalFlush(sessionId);
     const invalidation = this.localCache.invalidate(sessionId);

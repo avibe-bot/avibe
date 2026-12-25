@@ -5180,7 +5180,7 @@
       "endsWatchesShowPage": "Its Watches are deleted and its Show Page goes offline.",
       "endsTasksWatchesShowPage": "Its Tasks and Watches are deleted and its Show Page goes offline.",
       "checking": "Checking linked resources…",
-      "previewError": "Couldn't verify linked Tasks, Watches, or running work — archiving will still end them.",
+      "previewError": "Couldn't verify linked Tasks, Watches, Show Page, or running work — archiving will still end them.",
       "reclaimIntro": "Will also end:",
       "reclaimTasks": "{{n}} scheduled task(s)",
       "reclaimWatches": "{{n}} watch(es)",
@@ -7068,6 +7068,9 @@
     "archived": {
       "label": "Archived",
       "restore": "Bring back",
+      "archiveUnfinished": "It is still finishing up. Try again in a moment.",
+      "cannotRestore": "This Session can't be brought back.",
+      "notFound": "This Session is no longer here.",
       "projectArchived": "Its project \"{{name}}\" is archived too. Reopen that project first, then bring this back.",
       "projectArchivedUnnamed": "Its project is archived too. Reopen that project first, then bring this back.",
       "restoreFailed": "Couldn't bring this back right now. Try again in a moment.",

@@ -5180,7 +5180,7 @@
       "endsWatchesShowPage": "它的等待会删除，Show Page 会下线。",
       "endsTasksWatchesShowPage": "它的定时和等待会删除，Show Page 会下线。",
       "checking": "正在检查关联资源…",
-      "previewError": "无法确认关联的定时、等待或进行中的工作——归档时仍会结束它们。",
+      "previewError": "无法确认关联的定时、等待、Show Page 或进行中的工作——归档时仍会结束它们。",
       "reclaimIntro": "同时会结束：",
       "reclaimTasks": "{{n}} 个定时任务",
       "reclaimWatches": "{{n}} 个 Watch",
@@ -7068,6 +7068,9 @@
     "archived": {
       "label": "已归档",
       "restore": "找回",
+      "archiveUnfinished": "它还在收尾，过一会儿再点。",
+      "cannotRestore": "这个会话不能找回。",
+      "notFound": "这个会话已经不在了。",
       "projectArchived": "它原来的项目「{{name}}」也归档了。先重新打开那个项目，再找回它。",
       "projectArchivedUnnamed": "它原来的项目也归档了。先重新打开那个项目，再找回它。",
       "restoreFailed": "暂时无法找回，请稍后再试。",

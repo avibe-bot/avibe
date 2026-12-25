@@ -110,16 +110,18 @@ function StandaloneShowBody({ windowId, params }: { windowId: string; params: Re
   // flight: its answer may predate that rename.
   const [showTitle, setShowTitle] = useState<string | null | undefined>(undefined);
   const renames = useRef(0);
-  // The same lifecycle source as the Workbench's Show windows: archive is
-  // terminal for the frame and its controls, and every (re)connect re-reads
-  // the session to close the gap the event stream could not cover. A rename
-  // arrives on the same stream.
+  // The same lifecycle source as the Workbench's Show windows: withdraw the
+  // frame while the session is archived, revive it on `restored`, and re-read
+  // on every (re)connect to close any gap the stream missed.
   useEffect(() => api.connectWorkbenchEvents({
     onConnected: () => setRevalidateVersion((version) => version + 1),
     onSessionActivity: (data) => {
       if (data.session_id !== sessionId) return;
       if (data.event === 'archived') setArchived(true);
-      else if (data.event === 'updated' && Object.prototype.hasOwnProperty.call(data, 'title')) {
+      else if (data.event === 'restored') {
+        setArchived(false);
+        setRevalidateVersion((version) => version + 1);
+      } else if (data.event === 'updated' && Object.prototype.hasOwnProperty.call(data, 'title')) {
         renames.current += 1;
         setShowTitle(data.title ?? null);
       }

@@ -1720,13 +1720,14 @@ export const ChatPage: React.FC = () => {
       // identity too; this also skips the needless refresh).
       if (archivedSessionId !== sessionIdRef.current) return;
       if (draftPendingRef.current?.sessionId === archivedSessionId) {
+        const pendingText = draftPendingRef.current.text;
         if (draftTimerRef.current) {
           window.clearTimeout(draftTimerRef.current);
           draftTimerRef.current = null;
         }
         draftPendingRef.current = null;
+        if (pendingText) api.cacheSessionDraft(archivedSessionId, pendingText);
       }
-      setInitialDraft(null);
       showPageRequestRef.current += 1;
       setShowPageBusy(false);
       writeChatViewMode(archivedSessionId, 'chat');
@@ -1734,7 +1735,7 @@ export const ChatPage: React.FC = () => {
       installServerSession((prev) => markSessionArchived(prev, archivedSessionId));
       void refreshSessionRow();
     },
-    [refreshSessionRow, installServerSession],
+    [api, refreshSessionRow, installServerSession],
   );
 
   // Every write that goes through the shared JSON helpers (updateSession,
@@ -2755,9 +2756,14 @@ export const ChatPage: React.FC = () => {
     locationState: location.state,
     onRestored: (restored) => {
       cancelPendingDraftSave(restored.id);
-      setInitialDraft('');
+      const retainedDraft = api.getCachedSessionDraft(restored.id) ?? '';
+      setInitialDraft(retainedDraft);
+      setError(null);
       sessionRowRefreshGateRef.current.invalidate();
       installServerSession(restored);
+      if (retainedDraft && canChat) {
+        void api.setSessionDraft(restored.id, retainedDraft);
+      }
       void refreshQueue();
       void syncTurnState({ quiet: true });
     },
@@ -2786,6 +2792,7 @@ export const ChatPage: React.FC = () => {
     visitRevisions,
     chatSurfaceVisible,
     partnerTopic,
+    canChat,
   });
 
   useEffect(() => {
@@ -2963,10 +2970,12 @@ export const ChatPage: React.FC = () => {
         }
         if (data.session_id === sessionIdRef.current && data.event === 'archived') {
           // Stay on the chat when it is archived so the reader can keep reading
-          // or bring it back; cancel any pending draft save so pre-archive text
-          // cannot be re-cached after archive teardown.
+          // or bring it back; preserve any unsent draft locally in this browser
+          // (without firing a doomed PUT /draft to the archived server).
+          if (draftPendingRef.current?.sessionId === data.session_id && draftPendingRef.current.text) {
+            api.cacheSessionDraft(data.session_id, draftPendingRef.current.text);
+          }
           cb.cancelPendingDraftSave(data.session_id);
-          setInitialDraft(null);
           showPageRequestRef.current += 1;
           setShowPageBusy(false);
           writeChatViewMode(data.session_id, 'chat');
@@ -2978,19 +2987,23 @@ export const ChatPage: React.FC = () => {
         if (data.session_id === sessionIdRef.current && data.event === 'restored') {
           const wasArchived = sessionStatusRef.current === 'archived';
           cb.clearRestoreForSession(data.session_id);
+          setError(null);
           sessionRowRefreshGateRef.current.invalidate();
           cb.installServerSession((prev) => markSessionRestored(prev, data.session_id, data));
           if (wasArchived) {
             cb.cancelPendingDraftSave(data.session_id);
-            setInitialDraft('');
-            void api
-              .getSessionDraft(data.session_id)
-              .then((draft) => {
-                if (sessionIdRef.current === data.session_id && draft?.text) {
-                  setInitialDraft(draft.text);
-                }
-              })
-              .catch(() => undefined);
+            const retainedDraft = api.getCachedSessionDraft(data.session_id) ?? '';
+            setInitialDraft(retainedDraft);
+            if (cb.canChat) {
+              void api
+                .getSessionDraft(data.session_id)
+                .then((draft) => {
+                  if (sessionIdRef.current === data.session_id && draft?.text) {
+                    setInitialDraft(draft.text);
+                  }
+                })
+                .catch(() => undefined);
+            }
             void cb.refreshQueue();
             void cb.syncTurnState({ quiet: true });
           }
@@ -3297,16 +3310,20 @@ export const ChatPage: React.FC = () => {
         });
         const body = await response.json().catch(() => null);
         if (isSessionArchivedConflict(response.status, body)) {
-          // Archive is terminal. Clear the original session's draft even when
-          // this response settles after navigation, and do not return false:
-          // false tells Composer to restore a retryable submission.
+          // Archive is reversible: keep the user's unsent text in this browser's
+          // local draft cache so it stands in the input after Bring back (cancel
+          // any pending PUT /draft to the archived server, and return false so
+          // Composer does not discard the submission).
           cancelPendingDraftSave(sessionId);
+          if (!metadata?.quick_reply_for && text) {
+            api.cacheSessionDraft(sessionId, text);
+          }
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
             setWorking(false);
             setError(t('chat.archived.sendBlocked'));
           }
-          return;
+          return false;
         }
         if (!response.ok) {
           // The server committed this message but could not confirm its dispatch: it holds it, and
@@ -5205,6 +5222,8 @@ export const ChatPage: React.FC = () => {
             archiveUnfinished={archivedRestore.archiveUnfinished}
             projectArchived={archivedRestore.projectArchived}
             projectName={archivedRestore.projectName}
+            refused={archivedRestore.refused}
+            notFound={archivedRestore.notFound}
             error={archivedRestore.error}
             onRestore={() => void archivedRestore.restore()}
           />

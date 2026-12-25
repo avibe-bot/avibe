@@ -4,9 +4,11 @@ import { ApiContext } from '../context/apiContextInstance';
 
 /**
  * Live count of archived chats for the quiet "Archived · N" footer row.
- * Reads only ``GET /api/archived-chats?limit=0`` (never the full list) and
- * returns ``null`` while unknown, unavailable, or on error so the row stays
- * hidden until a real positive count is confirmed.
+ * Reads only ``GET /api/archived-chats?limit=0`` (never the full list).
+ * Returns ``null`` before the first valid answer so the row stays hidden while
+ * unknown; once a valid count is known, a transient failed re-read keeps the
+ * last known number instead of making the entry vanish (authorization changes
+ * still clear it immediately).
  */
 export function useArchivedChatsCount(): number | null {
   const api = useContext(ApiContext);
@@ -20,12 +22,13 @@ export function useArchivedChatsCount(): number | null {
       .listArchivedChats({ limit: 0, cache: false, handleError: false })
       .then((res) => {
         if (generation !== generationRef.current) return;
-        const total = typeof res?.total === 'number' && Number.isFinite(res.total) ? Math.max(0, res.total) : null;
-        setCount(total);
+        if (typeof res?.total === 'number' && Number.isFinite(res.total)) {
+          setCount(Math.max(0, res.total));
+        }
       })
       .catch(() => {
-        if (generation !== generationRef.current) return;
-        setCount(null);
+        // Keep the last confirmed count on a transient failure (remains null
+        // if no valid answer has landed yet).
       });
   }, [api]);
 

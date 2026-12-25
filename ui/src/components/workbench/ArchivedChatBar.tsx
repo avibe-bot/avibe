@@ -4,16 +4,23 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../ui/button';
 
 export interface ArchivedChatBarProps {
-  /** Whether this archived chat can be brought back (false for chat-app chats,
-   *  partners' main chats, or viewers without edit rights). */
+  /** Whether this archived chat can offer the Bring back button (false for
+   *  chat-app chats, partners' main chats, background/system rows, viewers
+   *  without edit rights, or after a terminal server refusal). */
   canRestore: boolean;
   restoring?: boolean;
   /** True while archive teardown is still settling (``409 archive_unfinished``):
    *  the Bring back button stays disabled for that moment without auto-retrying. */
   archiveUnfinished?: boolean;
-  /** True when the chat's owning Project is also archived (``409 project_archived``). */
+  /** True when the chat's owning Project is also archived (``409 project_archived``
+   *  or row hint). The button stays beside the sentence so the user can retry
+   *  right after reopening the Project. */
   projectArchived?: boolean;
   projectName?: string | null;
+  /** Server answered ``forbidden``, ``not_chat``, or ``reserved_session`` to a press. */
+  refused?: boolean;
+  /** Server answered ``404 not_found`` to a press. */
+  notFound?: boolean;
   error?: string | null;
   onRestore: () => void;
 }
@@ -21,8 +28,7 @@ export interface ArchivedChatBarProps {
 /**
  * Bottom bar shown in place of the composer for an archived chat
  * (ui/design: chat/archived/bar). Displays the quiet archived label alongside
- * an optional Bring back action, or the project-archived explanation when its
- * owning Project must be reopened first.
+ * an optional Bring back action and any refusal explanation.
  */
 export function ArchivedChatBar({
   canRestore,
@@ -30,12 +36,14 @@ export function ArchivedChatBar({
   archiveUnfinished = false,
   projectArchived = false,
   projectName,
+  refused = false,
+  notFound = false,
   error = null,
   onRestore,
 }: ArchivedChatBarProps) {
   const { t } = useTranslation();
   const trimmedProjectName = projectName?.trim() || null;
-  const showButton = canRestore && !projectArchived;
+  const showButton = canRestore && !refused && !notFound;
 
   return (
     <div
@@ -61,14 +69,29 @@ export function ArchivedChatBar({
             </Button>
           )}
         </div>
-        {projectArchived && (
+        {projectArchived && !refused && !notFound && (
           <p className="text-[13px] leading-relaxed text-muted">
             {trimmedProjectName
               ? t('chat.archived.projectArchived', { name: trimmedProjectName })
               : t('chat.archived.projectArchivedUnnamed')}
           </p>
         )}
-        {error && !projectArchived && (
+        {archiveUnfinished && !refused && !notFound && (
+          <p className="text-[13px] leading-relaxed text-muted">
+            {t('chat.archived.archiveUnfinished')}
+          </p>
+        )}
+        {refused && (
+          <p className="text-[13px] leading-relaxed text-muted">
+            {t('chat.archived.cannotRestore')}
+          </p>
+        )}
+        {notFound && (
+          <p className="text-[13px] leading-relaxed text-muted">
+            {t('chat.archived.notFound')}
+          </p>
+        )}
+        {error && !projectArchived && !archiveUnfinished && !refused && !notFound && (
           <p role="alert" className="text-[12px] leading-relaxed text-destructive-ink">
             {error}
           </p>

@@ -292,16 +292,20 @@ describe('ApiProvider session draft reconnect', () => {
     });
   });
 
-  it('clears and announces an archived session reported by a raw request path', () => {
+  it('preserves unsent draft text locally (rebased to null) and announces an archived session reported by a raw request path', () => {
     render(<ApiProvider><CaptureApi /></ApiProvider>);
-    capturedApi!.cacheSessionDraft('session-a', 'must be reclaimed');
+    capturedApi!.cacheSessionDraft('session-a', 'kept across archive');
     const archived = vi.fn();
     capturedApi!.onSessionArchived(archived);
 
     act(() => capturedApi!.convergeSessionArchived('session-a'));
 
     expect(archived).toHaveBeenCalledWith('session-a');
-    expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toBeNull();
-    expect(capturedApi!.getCachedSessionDraft('session-a')).toBeNull();
+    expect(new SessionDraftLocalCache(window.localStorage).read('session-a')).toMatchObject({
+      text: 'kept across archive',
+      serverUpdatedAt: null,
+      dirty: true,
+    });
+    expect(capturedApi!.getCachedSessionDraft('session-a')).toBe('kept across archive');
   });
 });

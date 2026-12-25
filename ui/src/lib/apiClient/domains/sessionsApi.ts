@@ -254,7 +254,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       void recordLocalStoreSession(beginLocalStoreRead(sessionId, Math.max(startedAt, Date.now())), restored);
       return { session: restored };
     },
-    listArchivedChats: (params?: {
+    listArchivedChats: async (params?: {
       limit?: number;
       cursor?: string | null;
       cache?: boolean;
@@ -265,9 +265,23 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (params?.cursor) search.set('cursor', params.cursor);
       const qs = search.toString();
       const path = qs ? `/api/archived-chats?${qs}` : '/api/archived-chats';
-      const opts = params?.handleError !== undefined ? { handleError: params.handleError } : undefined;
-      return params?.cache === false || params?.handleError === false
-        ? getJson<ArchivedChatsPage>(path, opts)
+      if (params?.handleError === false) {
+        // Silent reads still reject on non-2xx so callers never mistake a 503/500/403
+        // JSON error body for an empty list or end-of-pagination cursor.
+        const res = await apiFetch(path);
+        const payload = await res.json().catch(() => null);
+        if (!res.ok) {
+          const parsed = selectApiErrorFields(payload, `Request failed: ${path} (${res.status})`);
+          throw new ApiError(
+            parsed?.fallback ?? `Request failed: ${path} (${res.status})`,
+            res.status,
+            parsed?.code ?? null,
+          );
+        }
+        return payload as ArchivedChatsPage;
+      }
+      return params?.cache === false
+        ? getJson<ArchivedChatsPage>(path)
         : getCachedJson<ArchivedChatsPage>(path);
     },
     convergeSessionArchived,

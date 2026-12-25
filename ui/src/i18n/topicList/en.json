@@ -165,6 +165,8 @@
   "chat": {
     "untitled": "Untitled topic",
     "archived": {
+      "cannotRestore": "This conversation can't be brought back.",
+      "notFound": "This conversation is no longer here.",
       "sendBlocked": "This topic is archived and read-only.",
       "editBlocked": "This topic is archived and can't be changed while archived."
     },

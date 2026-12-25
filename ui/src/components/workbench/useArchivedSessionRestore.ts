@@ -17,8 +17,13 @@ type RestoreSessionState = {
   busy: boolean;
   archiveUnfinished: boolean;
   unfinishedCleared: boolean;
-  projectArchived: boolean;
-  forbidden: boolean;
+  /** ``null`` = fall back to route hint; ``true``/``false`` = server answered a press,
+   *  which always outranks a stale history-state hint. */
+  projectArchived: boolean | null;
+  /** ``true`` after the server refused a press with ``forbidden``/``not_chat``/``reserved_session``. */
+  refused: boolean;
+  /** ``true`` after the server answered ``404 not_found`` to a press. */
+  notFound: boolean;
   error: string | null;
 };
 
@@ -47,8 +52,10 @@ export interface UseArchivedSessionRestoreOptions {
 /**
  * Owns the archived-chat Bring back action, scoped by ``sessionId`` so route
  * changes across reused ChatPage instances never inherit a prior session's
- * state. Handles ``archive_unfinished`` (temporary disabled button, no
- * automatic retry loop) and ``project_archived`` (explanatory copy).
+ * state. Handles ``archive_unfinished`` (temporary disabled button + copy, no
+ * automatic retry loop), ``project_archived`` (explanatory copy with the button
+ * kept beside it so a press after reopening the Project outranks the row hint),
+ * and terminal refusals (``forbidden``/``not_chat``/``reserved_session``, ``not_found``).
  */
 export function useArchivedSessionRestore({
   sessionId,
@@ -90,8 +97,9 @@ export function useArchivedSessionRestore({
             busy: false,
             archiveUnfinished: false,
             unfinishedCleared: true,
-            projectArchived: prev?.projectArchived ?? false,
-            forbidden: prev?.forbidden ?? false,
+            projectArchived: prev?.projectArchived ?? null,
+            refused: prev?.refused ?? false,
+            notFound: prev?.notFound ?? false,
             error: prev?.error ?? null,
           };
         });
@@ -102,12 +110,16 @@ export function useArchivedSessionRestore({
 
   const hint = readArchivedRouteHint(locationState, sessionId);
   const active = state && state.sessionId === sessionId ? state : null;
-  const projectArchived = active?.projectArchived === true || hint?.code === 'project_archived';
+  const projectArchived =
+    active && active.projectArchived !== null
+      ? active.projectArchived
+      : hint?.code === 'project_archived';
   const archiveUnfinished =
     active?.archiveUnfinished === true ||
     (hint?.code === 'archive_unfinished' && active?.unfinishedCleared !== true);
-  const forbidden =
-    active?.forbidden === true ||
+  const refused = active?.refused === true;
+  const notFound = active?.notFound === true;
+  const hintBlocked =
     hint?.code === 'forbidden' ||
     hint?.code === 'not_chat' ||
     hint?.code === 'reserved_session' ||
@@ -123,14 +135,26 @@ export function useArchivedSessionRestore({
 
   useEffect(() => clearCooldown, [clearCooldown]);
 
+  // Settle an in-progress archive when turn.end arrives — works both when the
+  // grey state came from a 409 answer and when it came from the row hint (where
+  // ``state`` is still null).
   const markUnfinishedSettled = useCallback(
     (targetSessionId: string) => {
       clearCooldown();
-      setState((prev) =>
-        prev && prev.sessionId === targetSessionId && prev.archiveUnfinished
-          ? { ...prev, archiveUnfinished: false, unfinishedCleared: true }
-          : prev,
-      );
+      setState((prev) => {
+        if (prev && prev.sessionId !== targetSessionId) return prev;
+        if (prev && !prev.archiveUnfinished && prev.unfinishedCleared) return prev;
+        return {
+          sessionId: targetSessionId,
+          busy: prev?.busy ?? false,
+          archiveUnfinished: false,
+          unfinishedCleared: true,
+          projectArchived: prev?.projectArchived ?? null,
+          refused: prev?.refused ?? false,
+          notFound: prev?.notFound ?? false,
+          error: prev?.error ?? null,
+        };
+      });
     },
     [clearCooldown],
   );
@@ -148,23 +172,30 @@ export function useArchivedSessionRestore({
     if (!sid || inFlightRef.current === sid) return;
     inFlightRef.current = sid;
     clearCooldown();
-    setState({
+    setState((prev) => ({
       sessionId: sid,
       busy: true,
       archiveUnfinished: false,
-      unfinishedCleared: false,
-      projectArchived: false,
-      forbidden: false,
+      unfinishedCleared: true,
+      projectArchived: prev?.sessionId === sid ? prev.projectArchived : null,
+      refused: false,
+      notFound: false,
       error: null,
-    });
+    }));
     try {
       const { session: restored } = await api.restoreSession(sid);
+      // Always clear busy for ``sid`` even if the user switched away while the
+      // request was in flight, so returning to ``sid`` never shows a stuck spinner.
+      setState((prev) => (prev?.sessionId === sid ? null : prev));
       if (sid !== sessionIdRef.current) return;
-      setState(null);
       onRestoredRef.current(restored);
     } catch (err) {
-      if (sid !== sessionIdRef.current) return;
+      if (sid !== sessionIdRef.current) {
+        setState((prev) => (prev?.sessionId === sid ? null : prev));
+        return;
+      }
       const code = (err as { code?: unknown } | null | undefined)?.code;
+      const status = (err as { status?: unknown } | null | undefined)?.status;
       if (code === 'archive_unfinished') {
         setState({
           sessionId: sid,
@@ -172,7 +203,8 @@ export function useArchivedSessionRestore({
           archiveUnfinished: true,
           unfinishedCleared: false,
           projectArchived: false,
-          forbidden: false,
+          refused: false,
+          notFound: false,
           error: null,
         });
         scheduleUnfinishedCooldown(sid);
@@ -181,9 +213,10 @@ export function useArchivedSessionRestore({
           sessionId: sid,
           busy: false,
           archiveUnfinished: false,
-          unfinishedCleared: false,
+          unfinishedCleared: true,
           projectArchived: true,
-          forbidden: false,
+          refused: false,
+          notFound: false,
           error: null,
         });
       } else if (code === 'forbidden' || code === 'not_chat' || code === 'reserved_session') {
@@ -191,9 +224,21 @@ export function useArchivedSessionRestore({
           sessionId: sid,
           busy: false,
           archiveUnfinished: false,
-          unfinishedCleared: false,
+          unfinishedCleared: true,
           projectArchived: false,
-          forbidden: true,
+          refused: true,
+          notFound: false,
+          error: null,
+        });
+      } else if (code === 'not_found' || status === 404) {
+        setState({
+          sessionId: sid,
+          busy: false,
+          archiveUnfinished: false,
+          unfinishedCleared: true,
+          projectArchived: false,
+          refused: false,
+          notFound: true,
           error: null,
         });
       } else {
@@ -201,9 +246,10 @@ export function useArchivedSessionRestore({
           sessionId: sid,
           busy: false,
           archiveUnfinished: false,
-          unfinishedCleared: false,
+          unfinishedCleared: true,
           projectArchived: false,
-          forbidden: false,
+          refused: false,
+          notFound: false,
           error: t('chat.archived.restoreFailed'),
         });
       }
@@ -213,11 +259,13 @@ export function useArchivedSessionRestore({
   }, [api, clearCooldown, scheduleUnfinishedCooldown, t]);
 
   return {
-    canRestore: isArchived && isSessionRestorableShape(session) && canChat && !forbidden,
+    canRestore: isArchived && isSessionRestorableShape(session) && canChat && !hintBlocked && !refused && !notFound,
     restoring: active?.busy ?? false,
     archiveUnfinished,
     projectArchived,
     projectName: hint?.projectName ?? null,
+    refused,
+    notFound,
     error: active?.error ?? null,
     restore,
     markUnfinishedSettled,
