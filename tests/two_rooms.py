@@ -32,7 +32,7 @@ def open_topic(person: str, *, title: str = "语音卡片", project_id: str | No
         if not topic_list_setting.enabled(conn):
             topic_list_setting.update_settings(conn, {"enabled": True})
         return create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, person), title=title,
-                                    project_id=project_id, opened_from=None)
+                                    project_id=project_id, opened_from=None, title_source="agent")
 
 
 @pytest.fixture(params=["main", "topic"])

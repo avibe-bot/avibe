@@ -176,7 +176,7 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
     # Its main chat says so in one quiet line. The title is no part of it: not everybody who reads that chat may read the topic.
     line = messages_service.append(
         conn, scope_id=None, session_id=caller.session_id, platform='avibe', author='system', message_type='notify',
-        text=t('topicList.opened', language), content={'references': [{'kind': 'session', 'session_id': sid}]},
+        text=t('partnerTopic.opened', language), content={'references': [{'kind': 'session', 'session_id': sid}]},
         read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT, 'topic_id': sid})
     conn.info[SPOKEN].append(line)
     return speak(conn, caller, sid, None, text, key, **words)

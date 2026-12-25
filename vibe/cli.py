@@ -19333,8 +19333,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room",): None,
-    ("room", "rewrite"): "owner",
-    ("room", "withdraw"): "owner",
     ("bot", "list"): "owner",
     ("bot", "show"): "owner",
     ("bot", "create"): "owner",
