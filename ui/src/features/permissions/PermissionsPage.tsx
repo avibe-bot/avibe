@@ -591,6 +591,7 @@ function AccessEntryDialog({
               ]}
             />
             <p className="text-[12px] leading-5 text-muted">
+              {role === 'member' ? <span className="block">{t('permissions.access.memberDoes')}</span> : null}
               {t(role === 'member' ? 'permissions.access.reads.member' : 'permissions.access.reads.viewer')}
             </p>
           </div>

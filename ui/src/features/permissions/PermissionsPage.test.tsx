@@ -267,8 +267,11 @@ describe('PermissionsPage state model', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'permissions.actions.addAccess' }));
     expect(screen.getByText('permissions.access.reads.viewer')).toBeTruthy();
     expect(screen.queryByText('permissions.access.reads.member')).toBeNull();
+    // A Viewer only reads.
+    expect(screen.queryByText('permissions.access.memberDoes')).toBeNull();
 
     fireEvent.click(screen.getByRole('radio', { name: 'permissions.roles.member' }));
+    expect(screen.getByText('permissions.access.memberDoes')).toBeTruthy();
     expect(screen.getByText('permissions.access.reads.member')).toBeTruthy();
     expect(screen.queryByText('permissions.access.reads.viewer')).toBeNull();
   });
