@@ -223,7 +223,7 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
     return " ".join(fields)
 
 
-def harness_source(spec: Mapping[str, Any]) -> str:
+def harness_source(spec: Mapping[str, Any], *, wake: Mapping[str, Any] | None = None) -> str:
     """The label of the ``[Harness: ...]`` line for an input no person typed.
 
     Read from the dispatch provenance the scheduler writes (``task_trigger_kind`` and the
@@ -282,6 +282,9 @@ def harness_source(spec: Mapping[str, Any]) -> str:
         parts = ["agent run", run_id, origin or ("from the CLI" if source_kind == "cli" else "")]
     else:
         parts = [trigger or "background input", run_id, origin]
+    if wake:
+        parts.extend([f"room=avibe::channel::{wake['wake_topic_id']}",
+                      _TOPIC_FIELDS.format(title=im_name(wake.get('wake_topic_title')))])
     return " ".join(part for part in parts if part)
 
 

@@ -136,6 +136,9 @@ def _execute(
     send_executor: Any = None,
 ):
     verb = args.mail_command
+    if verb == "propose":
+        from vibe.mail_friends import propose
+        return propose(store, session_id, args)
     if verb == "addresses":
         return {"addresses": store.addresses(session_id)}
     if verb in ("send", "reply"):

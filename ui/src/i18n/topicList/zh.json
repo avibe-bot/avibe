@@ -175,6 +175,11 @@
       "hint": "项目级指令（AGENTS.md），会在该项目的每个话题中提供给 Agent。"
     }
   },
+  "permissions": {
+    "projects": {
+      "reads": "能打开这个项目的人，能读到里面的所有话题，包括以前的，也包括你和伙伴的。"
+    }
+  },
   "chat": {
     "untitled": "未命名话题",
     "archived": {

@@ -226,10 +226,10 @@ class Roster:
 
     def hidden(self, sid):
         if is_partner_topic(sid):
-            from storage.project_access_service import can_read_partner_topic
+            from storage.project_access_service import can_read_partner_history
             from vibe.authorization import default_authorization_context
 
-            return not can_read_partner_topic(self.conn, default_authorization_context())
+            return not can_read_partner_history(self.conn, default_authorization_context(), sid)
         # A retained Bot conversation is hidden, not an ordinary background lane.
         # Only Bot-namespace candidates outside the current catalog need this lookup.
         if not is_bot_session_id(sid) or sid in self.bots:
