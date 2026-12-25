@@ -17,6 +17,7 @@ from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_partner_topic, reserve_write_lock, visible_bot_session_agent_id,
 )
 from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
+from storage.rooms import person_of
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
 
@@ -78,12 +79,16 @@ def put_away_for(conn: Connection, context, topics: list[str]) -> list[dict]:
     return put_away(conn, topics) if access.can_read_partner_topic(conn, context) else []
 
 
-def named_put_away(conn: Connection, context, text: str) -> list[dict]:
-    """The archived topics a message links to. He may have put one away since its partner last looked."""
+def named_put_away(conn: Connection, context, sender: str | None, text: str) -> list[dict]:
+    """The archived topics a message links to. He may have put one away since its partner last looked.
+
+    ``yours``: a topic of the sender's own, which it can bring back.
+    """
     from core.mention_resolution import extract_mention_candidates
 
     named = extract_mention_candidates(text, include_bare_sessions=False)[0]
-    return put_away_for(conn, context, [sid for sid in named if is_partner_topic(sid)])
+    return [{**topic, "yours": bool(sender) and person_of(conn, topic["address"]) == sender}
+            for topic in put_away_for(conn, context, [sid for sid in named if is_partner_topic(sid)])]
 
 
 def title_from_first_words(conn: Connection, session: dict, text: str, files: list[dict]) -> bool:

@@ -168,8 +168,9 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
             assert re.fullmatch(rf'{begins}: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                                 await vibe('send', verb, last, words='seen'))
         said = await vibe('send', 'main', words=f'It stands in #<{speaking}>.')
-        assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}\.', said)
-        assert re.fullmatch(rf'Changed main/\d+\..*\n{fact}\.', await vibe(
+        link = rf'{fact}: {"he" if again else "the user"} can read it, not write in it\. `vibe topic restore {speaking}` brings it back\.'
+        assert re.fullmatch(rf'Sent as main/\d+\.\n{link}', said)
+        assert re.fullmatch(rf'Changed main/\d+\..*\n{link}', await vibe(
             'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'`echo "#<{speaking}>"` is code, no link.'))
     with engine.begin() as conn:  # Put away by a version that wrote no more down than that.
@@ -201,6 +202,10 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     assert (await vibe('topic', 'read', 'research')).startswith('research (its main topic)')
     assert await vibe('topic', 'read', 'topaaaaaaaaaa') == 'There is no topic topaaaaaaaaaa. `vibe topic` lists yours.'
     assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
+    # Archived, it can be brought back by its own partner alone, so nobody else is told how.
+    assert owner('DELETE', f'/api/sessions/{other}').status_code == 200
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was archived by the user on \S+ \S+: he can read it, not write in it\.',
+                        await vibe('send', 'main', words=f'See #<{other}>.'))
 
 
 @pytest.mark.asyncio

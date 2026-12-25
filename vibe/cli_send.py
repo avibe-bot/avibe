@@ -162,9 +162,11 @@ def archived_fact(topic: Mapping[str, Any]) -> str:
 
 
 def print_put_away(payload: Mapping[str, Any]) -> None:
-    """After words that were sent: which of the topics they link to are archived."""
+    """After words that were sent: which of the topics they link to are archived, and what whoever follows the link finds."""
     for topic in payload.get("put_away") or ():
-        print(f"{archived_fact(topic)}.")
+        reader = "he" if topic.get("by") == "user" and topic.get("at") else "the user"
+        back = f" `vibe topic restore {_safe(str(topic['address']))}` brings it back." if topic.get("yours") else ""
+        print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{back}")
 
 
 def _error(line: str) -> int:

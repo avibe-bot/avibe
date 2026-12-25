@@ -76,12 +76,12 @@ def test_speaking_texts_verbatim_constants_and_renderers():
     assert speaking_texts.speaking_section("product") == (
         "## Speaking\n"
         "You speak only with `vibe send`, in any room, whenever you have something to say. "
+        "Nobody sees your final message: an answer you write there is lost. "
         "The first line of an input shows where it came from; to write there:\n"
         "vibe send product/50433 <<'MSG_END'\n"
         "your words\n"
         "MSG_END\n"
-        "Your main chat is `product`: when an input has no address and you have something to say, send it there.\n"
-        "Nobody sees your final message; keep it to a few words."
+        "Your main chat is `product`: when an input has no address and you have something to say, send it there."
     )
     woodpecker = speaking_texts.speaking_section("woodpecker").splitlines()
     assert woodpecker[2] == "vibe send woodpecker/50433 <<'MSG_END'"
