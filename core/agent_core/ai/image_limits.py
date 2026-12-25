@@ -26,6 +26,7 @@ import io
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import NamedTuple, Optional
 
 from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
@@ -39,6 +40,7 @@ MAX_IMAGE_SIDE = 2000
 MAX_DECODE_PIXELS = 24_000_000
 #: The memory the kept results may hold: their base64 text and notes, plus ``_ENTRY_OVERHEAD`` each.
 DOWNSCALE_CACHE_BYTES = 64 * 1024 * 1024
+DOWNSCALE_CACHE_IDLE_TTL_SECONDS = 900.0
 #: Within-limit static PNGs smaller than this go out verbatim rather than paying lossless WebP encoding cost.
 LOSSLESS_WEBP_MIN_BYTES = 32 * 1024
 _ENTRY_OVERHEAD = 256
@@ -285,18 +287,49 @@ class _Downscales:
     A stored ``None`` marks a passthrough decision (keep original raw bytes) without caching the raw base64 payload.
     """
 
-    def __init__(self, budget: int) -> None:
+    def __init__(
+        self,
+        budget: int,
+        *,
+        ttl_seconds: float | None = DOWNSCALE_CACHE_IDLE_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._budget = budget
-        self._items: OrderedDict[bytes, Optional[LoadedImage]] = OrderedDict()
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._items: OrderedDict[bytes, tuple[LoadedImage | None, float]] = OrderedDict()
         self._size = 0
         self._lock = threading.Lock()
 
+    def _evict_oldest(self) -> None:
+        _, (value, _) = self._items.popitem(last=False)
+        self._size -= _entry_size(value)
+
+    def _prune_locked(self, now: float) -> None:
+        if self._ttl_seconds is None:
+            return
+        # Sample the clock under the lock so LRU order is also expiry order.
+        cutoff = now - self._ttl_seconds
+        while self._items and next(iter(self._items.values()))[1] <= cutoff:
+            self._evict_oldest()
+
+    def prune_expired(self) -> int:
+        with self._lock:
+            before = len(self._items)
+            self._prune_locked(self._clock())
+            return before - len(self._items)
+
     def lookup(self, key: bytes) -> tuple[bool, Optional[LoadedImage]]:
         with self._lock:
-            if key not in self._items:
+            now = self._clock()
+            self._prune_locked(now)
+            entry = self._items.get(key)
+            if entry is None:
                 return False, None
+            value, _ = entry
+            self._items[key] = (value, now)
             self._items.move_to_end(key)
-            return True, self._items[key]
+            return True, value
 
     def get(self, key: bytes) -> Optional[LoadedImage]:
         _, value = self.lookup(key)
@@ -305,15 +338,17 @@ class _Downscales:
     def put(self, key: bytes, value: Optional[LoadedImage]) -> Optional[LoadedImage]:
         size = _entry_size(value)
         with self._lock:
+            now = self._clock()
+            self._prune_locked(now)
             if key in self._items:
-                return self._items[key]
+                existing, _ = self._items[key]
+                return existing
             if size > self._budget:
                 return value
-            self._items[key] = value
+            self._items[key] = (value, now)
             self._size += size
             while self._size > self._budget:
-                _, evicted = self._items.popitem(last=False)
-                self._size -= _entry_size(evicted)
+                self._evict_oldest()
             return value
 
 
@@ -325,3 +360,8 @@ def _entry_size(value: Optional[LoadedImage]) -> int:
 
 _DOWNSCALES = _Downscales(DOWNSCALE_CACHE_BYTES)
 _DOWNSCALE_LOCK = threading.Lock()
+
+
+def prune_expired_downscales() -> int:
+    """Release idle results even when no further image requests arrive."""
+    return _DOWNSCALES.prune_expired()

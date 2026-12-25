@@ -39,6 +39,7 @@ from core.handlers import (
     MessageHandler,
 )
 from core.agent_auth_service import AgentAuthService
+from core.agent_core.ai.image_limits import prune_expired_downscales
 from core.audio_asr import AudioAsrService
 from core.citations import CitationBundle
 from core.message_context import build_context_session_key
@@ -3506,6 +3507,13 @@ class Controller:
                     await self.agent_service.retry_pending()
                 except Exception as e:
                     logger.error("Teardown retry sweep failed: %s", e, exc_info=True)
+
+                # Process-wide, even if Vibey was disabled after the last image.
+                # A large expired batch can hold the cache lock while it drains.
+                try:
+                    await asyncio.to_thread(prune_expired_downscales)
+                except Exception:
+                    logger.exception("Image cache sweep failed")
 
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.

@@ -160,8 +160,9 @@ from vibe import (
     ui_static_compression,
 )
 from storage.project_access_service import can_read_partner_topic
-from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_partner_topic
+from storage.agent_session_rows import TOPIC_NOT_RUNNABLE, is_bot_session_id, is_partner_topic
 from storage.delivery_states import ADMITTED_DELIVERY_STATES, ENQUEUED_SUBMISSION_STATES
+from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS
 
 if TYPE_CHECKING:
     from core.show_runtime import ShowRuntimeUnavailableError
@@ -16729,6 +16730,7 @@ def _workbench_event_heartbeat_frame() -> str:
     return f'event: heartbeat\ndata: {{"interval_ms":{interval_ms}}}\n\n'
 
 
+_ACCOUNT_EVENTS = frozenset({"notifications.preferences.updated", "voice.consent.updated"})
 _BOT_MESSAGE_EVENTS = frozenset({"message.new", "message.updated"})
 _BOT_CHAT_EVENTS = _BOT_MESSAGE_EVENTS | frozenset({
     "inbox.session.updated", "inbox.unread.changed",
@@ -16737,7 +16739,7 @@ _BOT_CHAT_EVENTS = _BOT_MESSAGE_EVENTS | frozenset({
 
 
 def _workbench_event_visible_to_context(context, event_type: str, payload: str) -> bool:
-    if event_type in {"notifications.preferences.updated", "voice.consent.updated"}:
+    if event_type in _ACCOUNT_EVENTS:
         data = _workbench_event_data(payload)
         return bool(
             data is not None
@@ -16755,7 +16757,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return event_type in {'session.activity', 'session.status', 'message.new', 'message.updated', 'inbox.session.updated',
                               'inbox.unread.changed'} and _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
     if event_type != "show.event":
-        from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
+        from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
 
         if is_bot_session_id(session_id):
             with _projects_engine().connect() as conn:
@@ -16802,8 +16804,6 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         return True
     if event_type in {"authorization.changed", "workbench.events.bridge.status"}:
         return True
-    from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS
-
     if event_type in INSTANCE_SCOPED_REFETCH_EVENTS:
         # Instance-wide invalidations: the recipient refetches an endpoint that
         # re-applies its own authority, so they bypass the session/scope filter
@@ -16843,12 +16843,10 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     Returns ``None`` when the event cannot be projected safely for this
     recipient, in which case the caller drops the frame.
     """
-    from vibe.authorization import INSTANCE_SCOPED_REFETCH_EVENTS
-
     if event_type == "bots.changed" and context is not None and not context.is_instance_owner:
         return json.dumps({"type": event_type, "data": {}}, separators=(",", ":"))
 
-    if event_type in {"message.new", "message.updated"}:
+    if event_type in _BOT_MESSAGE_EVENTS:
         from core.mention_resolution import (
             enrich_message_rows_in_conn,
             extract_mention_candidates,
@@ -17064,6 +17062,38 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
+def _local_owner_event_passes_through(context, event_type: str, payload: str, topic_engine) -> bool:
+    """Only after topic admission, and only for local owners. No I/O here."""
+    if event_type in _ACCOUNT_EVENTS or event_type in _BOT_MESSAGE_EVENTS:
+        return False
+    if event_type in {"inbox.session.updated", "inbox.unread.changed"}:
+        return False
+    if event_type == "show.event":
+        return context is None  # explicit contexts must check the Show session
+    if context is None and event_type in INSTANCE_SCOPED_REFETCH_EVENTS:
+        return False  # an omitted context still gets bare refetch signals
+    if event_type == "bots.changed":
+        return True
+    # Even an owner cannot see a removed Bot, and partner topics check
+    # per-context visibility on the worker. Any topic can carry a Bot session;
+    # leave catalog lookups and large envelope parsing off-loop.
+    if len(payload) > 64 * 1024:
+        return False
+    data = _workbench_event_data(payload)
+    if data is None or is_bot_session_id(data.get("session_id")) or is_partner_topic(data.get("session_id")):
+        return False
+    if event_type == "session.activity":
+        from storage import topic_list_setting
+
+        # Moves can be suppressed even with Topics off. Read the live in-memory
+        # flag, not a snapshot; a failed subscription must retry on the worker.
+        if data.get("event") == "moved" or topic_engine is None:
+            return False
+        if context is not None and topic_list_setting.events_enabled(topic_engine):
+            return False
+    return True
+
+
 def _partner_topic_event_allowed(context, sid):
     from storage import project_access_service
 
@@ -17159,14 +17189,21 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     from vibe.show_live_authority import ShowAccessEnded
 
     from core.inbox_events import WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT
-    from vibe.authorization import can_receive_workbench_event
+    from vibe.authorization import AuthorizationContext, can_receive_workbench_event, instance_owner_context
     from vibe.inbox_bridge import is_bridge_connected
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
 
     from storage import topic_list_setting
+
+    def subscribe_topics():
+        engine = _projects_engine()
+        topic_list_setting.subscribe(engine)
+        return engine
+
     try:
-        await asyncio.to_thread(lambda: topic_list_setting.subscribe(_projects_engine()))
+        topic_engine = await asyncio.to_thread(subscribe_topics)
     except Exception:
+        topic_engine = None
         logger.debug("Topic list setting unavailable at subscription", exc_info=True)
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
@@ -17174,6 +17211,15 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     remote_session_identity = getattr(g, "remote_session_identity", None)
     remote_session_payload = getattr(g, "remote_session_payload", None)
     fence = getattr(g, "workbench_stream_fence", None)
+    # The local HTTP and WebSocket admission hook installs an explicit Owner;
+    # standalone streams may omit it. Never infer local access from role alone.
+    local_owner = (
+        remote_session_payload is None and remote_session_identity is None and fence is None
+        and (
+            authorization_context is None
+            or (type(authorization_context) is AuthorizationContext and authorization_context == instance_owner_context())
+        )
+    )
     # The public name this stream was admitted under: its own Host, or the one a
     # trusted proxy forwards while it rewrites Host to a local address.
     stream_host = _effective_normalized_host()
@@ -17324,9 +17370,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
                         if event_type == "authorization.session-revoked":
                             await check()
                         continue
-                    payload = await asyncio.to_thread(
-                        _workbench_payload_for_delivery, authorization_context, event_type, payload,
-                    )
+                    if not local_owner or not _local_owner_event_passes_through(
+                        authorization_context, event_type, payload, topic_engine,
+                    ):
+                        payload = await asyncio.to_thread(
+                            _workbench_payload_for_delivery, authorization_context, event_type, payload,
+                        )
                     if payload is None:
                         continue
                     if (

@@ -1,6 +1,7 @@
 """Report controller-loop stalls with bounded, metadata-only loop attribution.
 
-The watchdog asks the loop to answer every second. After STALL_SECONDS without
+The watchdog normally asks the loop to answer every second (more frequently
+while building the startup index). After STALL_SECONDS without
 an answer it emits one structured warning per independent stall (not every
 poll of a prolonged stall), then logs recovery. Only the loop thread's innermost
 30 Python frames are inspected, and only code-identity labels are emitted:
@@ -70,6 +71,11 @@ _MAX_GC_REPORTS = 64
 _MAX_OWN_CODES = 200_000
 _OWN_MODULES_PER_POLL = 5
 _OWN_INDEX_BUDGET_SECONDS = 0.010
+# Five modules per second cannot cover ~1,000 startup modules in two minutes.
+# Shorten the wait, not the work budget: even one module per healthy tick can
+# cover that snapshot. Revert to the ordinary cadence once warm or drained.
+_OWN_STARTUP_POLL_SECONDS = 0.1
+_OWN_INDEX_GRACE_SECONDS = 30.0
 # Written only at Vibey stream boundaries on the controller loop; sampled without a lock by GC.
 _active_requests = 0
 
@@ -121,6 +127,7 @@ class EventLoopWatchdog:
         self._census_lock = threading.Lock()
         self._last_on_demand_census_at: float | None = None
         self._watchdog_birth = self._answered_at
+        self._own_startup_until = self._watchdog_birth + WARM_FREEZE_AFTER_SECONDS + _OWN_INDEX_GRACE_SECONDS
         self._warm_since = None
         self._trigger_candidates = -1
         self._freeze_state = "off"
@@ -132,8 +139,9 @@ class EventLoopWatchdog:
     def arm_warm_freeze(self) -> str:
         """Arm the one-shot freeze of the warmed heap; idempotent, never resets the warm-up.
 
-        It fires at the first natural full collection after WARM_FREEZE_AFTER_SECONDS
-        of uptime, whatever is running or streaming then: on the owner's machine moments with no
+        The first natural full collection after WARM_FREEZE_AFTER_SECONDS of
+        uptime triggers it. A pending startup index can delay application by at
+        most the startup grace period, never for a stream: on the owner's machine moments with no
         open model stream were 2 in 1,827 slow collections, so any such condition is
         no condition. Cost: objects frozen then are never collected by the cycle
         collector until unfreeze or restart. Reference counting still frees an
@@ -235,7 +243,7 @@ class EventLoopWatchdog:
                 self._trigger_uptime = self._monotonic() - self._watchdog_birth
                 self._census_due = True  # scalar signal only; no object enumeration in a collector callback
             if self._freeze_state == "armed" and info['generation'] == 2 and started_at >= self._freeze_since:
-                self._freeze_due = True  # scalar signal only; applied by the loop at its next answer
+                self._freeze_due = True  # scalar signal only; consumed by a loop answer
             duration = self._monotonic() - started_at
             if duration > GC_SLOW_SECONDS:
                 self._gc_reports.append((
@@ -286,9 +294,14 @@ class EventLoopWatchdog:
     def _answer(self) -> None:
         # No stack work on the loop, just scalar heartbeat state.
         self._loop_thread_id = threading.get_ident()
+        # Keep the original full-collection signal while the watchdog finishes
+        # its startup labels. Never wait or index here, or require another GC.
         if self._freeze_due:
-            self._freeze_due = False
-            self._apply_warm_freeze()
+            # Recovery after a long startup stall can precede even the first scan.
+            pending = self._own_queue or (self._thread is not None and self._own_seen_count == 0)
+            if not pending or self._monotonic() >= self._own_startup_until:
+                self._freeze_due = False
+                self._apply_warm_freeze()
         self._answered_at = self._monotonic()
         self._asking = False
 
@@ -296,8 +309,12 @@ class EventLoopWatchdog:
         silent_since = self._answered_at
         while True:
             # Start the deadline AFTER the previous report, not at its wake.
-            wake_due = self._monotonic() + self._poll_seconds
-            if self._stopped.wait(self._poll_seconds):
+            started = self._monotonic()
+            poll = self._poll_seconds
+            if self._own_queue and not self._stall_reported and started < self._own_startup_until:
+                poll = min(poll, _OWN_STARTUP_POLL_SECONDS)
+            wake_due = started + poll
+            if self._stopped.wait(poll):
                 break
             now = self._monotonic()
             wake_lateness = max(0.0, now - wake_due)
@@ -324,7 +341,7 @@ class EventLoopWatchdog:
                     self._census_due = False
                     census()
                     del census
-                if not self._stall_reported and now - answered_at < 2 * self._poll_seconds:
+                if not self._stall_reported and now - answered_at < 2 * poll:
                     self._index_own_step()  # healthy loop only
             except Exception:
                 # Diagnostics must not end the watchdog or echo exception text,
@@ -363,15 +380,20 @@ class EventLoopWatchdog:
         if not self._own_queue:
             count = len(sys.modules)
             if count != self._own_seen_count:
-                self._own_seen_count = count
                 self._own_queue = [
                     name for name in list(sys.modules)
                     if type(name) is str and name not in self._indexed_modules and name.partition(".")[0] in OWN_PACKAGES
                 ]
+                self._own_seen_count = count
             return
         deadline = self._monotonic() + _OWN_INDEX_BUDGET_SECONDS
         for _ in range(_OWN_MODULES_PER_POLL):
-            self._index_own_module(self._own_queue.pop())
+            # Keep the final entry visible to a concurrent heartbeat until its
+            # labels have actually been published, even across source I/O.
+            try:
+                self._index_own_module(self._own_queue[-1])
+            finally:
+                self._own_queue.pop()
             if not self._own_queue or self._monotonic() >= deadline:
                 break  # A single file can exceed the budget; never start another then.
 
