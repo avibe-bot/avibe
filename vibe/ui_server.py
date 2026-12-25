@@ -15182,6 +15182,11 @@ def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = F
     return session, user_context
 
 
+def _taken_message(body: dict, *, pending: bool = True):
+    """An uncertain wake does not undo a durable send."""
+    return jsonify({**body, **({'dispatch_pending': True} if pending else {})}), 200
+
+
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
 async def sessions_messages_create(session_id: str):
     """Persist a user message and fire-and-forget the agent turn.
