@@ -479,20 +479,51 @@ def _turn_outcome_rule(
 _PROVIDER_DETAIL_NONCONTENT_RE = re.compile(r"[\s\"'`()\[\]{},:]+")
 
 
-def has_readable_provider_detail(detail: str | None) -> bool:
-    """Whether provider error text holds something a person can read.
-
-    Empty JSON containers (``{}``, ``[]``), bare ``null``, quotes, brackets,
-    punctuation, or whitespace alone carry no explanation; a short word,
-    sentence, or code does.
-    """
-    if not isinstance(detail, str):
-        return False
+def _has_readable_detail_text(detail: str) -> bool:
     tokens = [tok for tok in _PROVIDER_DETAIL_NONCONTENT_RE.split(detail) if tok]
     return any(
         tok.lower() != "null" and any(ch.isalnum() for ch in tok)
         for tok in tokens
     )
+
+
+def has_readable_provider_detail(detail: str | None) -> bool:
+    """Whether provider error text holds something a person can read.
+
+    Empty JSON containers (``{}``, ``[]``), JSON objects/lists whose values
+    carry no readable text or number (e.g. ``{"error":{}}``, ``{"error":null}``,
+    ``{"error":{"message":""}}``), bare ``null``, quotes, brackets,
+    punctuation, or whitespace alone carry no explanation; a short word,
+    sentence, or code does. Unparseable/truncated JSON falls back to the plain
+    text check.
+    """
+    if not isinstance(detail, str):
+        return False
+    stripped = detail.strip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            stack: list[object] = [parsed]
+            while stack:
+                current = stack.pop()
+                if isinstance(current, dict):
+                    stack.extend(current.values())
+                elif isinstance(current, list):
+                    stack.extend(current)
+                elif current is None or isinstance(current, bool):
+                    continue
+                elif isinstance(current, (int, float)):
+                    if math.isfinite(current):
+                        return True
+                elif isinstance(current, str) and _has_readable_detail_text(current):
+                    return True
+            return False
+    return _has_readable_detail_text(stripped)
 
 
 def _turn_outcome_variant(

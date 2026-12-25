@@ -598,6 +598,11 @@ def test_request_nonfallback_renders_upstream_detail_verbatim() -> None:
         "{} []",
         '{"": ""}',
         '{"": null}',
+        '{"error":{}}',
+        '{"error":null}',
+        '{"error":{"message":""}}',
+        '{"detail":[]}',
+        '{"ok":false}',
         "...",
         "---",
     ],
@@ -636,6 +641,8 @@ def test_request_nonfallback_ignores_unreadable_provider_detail(empty_detail: st
         "field cannot be null",
         "额度不足",
         '{"code":"E42"}',
+        '{"code":400}',
+        '{"error":{"message":"request rejected because context exceeded the limit…',
     ],
 )
 def test_request_nonfallback_keeps_short_word_or_code_detail(short_detail: str) -> None:
