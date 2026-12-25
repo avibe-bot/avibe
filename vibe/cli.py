@@ -19546,6 +19546,9 @@ def _require_command_path_admission(path: tuple[str, ...]) -> None:
     try:
         require_instance_role(None, floor)
     except InstanceAuthorizationError as exc:
+        if path and path[0] == 'room':
+            from core.room_texts import REFUSED
+            raise TaskCliError(REFUSED['not_owner'], code='not_owner') from exc
         command = " ".join(("vibe", *path)).strip()
         raise TaskCliError(
             str(exc), code=exc.code,

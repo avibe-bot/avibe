@@ -156,6 +156,27 @@ def unanswered(conn: Connection, sid: str, target, cut) -> bool:
     return True
 
 
+def pending_person(conn: Connection, sid: str, after: str) -> bool:
+    """A member or Show action can still be waiting for its first transcript row."""
+    from sqlalchemy import select
+    from storage.delivery_states import DELIVERY_STATE_MATRIX
+    from storage.message_deliveries import TOPIC_INPUT
+    from storage.models import message_deliveries as d
+
+    waiting = [state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != 'terminal']
+    query = select(d.c.id, d.c.snapshot_json).where(
+        d.c.session_id == sid, d.c.state.in_(waiting), d.c.submitted_at >= after).limit(501)
+    with conn.execute(query) as rows:
+        for n, (did, snapshot) in enumerate(rows):
+            if n == 500:
+                return True
+            if not did.startswith(TOPIC_INPUT):
+                row = json.loads(snapshot)
+                if _person_row(row['author'], row.get('author_name'), row['metadata_json']):
+                    return True
+    return False
+
+
 def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = False) -> bool:
     """A continuation speaks for its inputs, not for the Harness fact that woke it.
 

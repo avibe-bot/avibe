@@ -115,9 +115,12 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         turn = message_deliveries.active_turn(conn, bot_sid)
         if not turn or turn['state'] != 'active':
             return _refused('not_running', ref=ref)
+        from core.speech import stopped
         from storage import turn_speech
 
         marked = turn_speech.marked(conn, turn['id'])
+        if not saved and stopped(conn, turn):
+            return _refused('stopped', marked=marked)
         # A topic is Web-only. A main-chat word may also stand in a chat app.
         if sid == bot_sid and not revisions.web_only(conn, bot_sid, turn['id'], require_input=True):
             return _refused('im_not_editable', marked=marked)
@@ -131,8 +134,6 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
     head = conn.exec_driver_sql('''SELECT state, revision, freeze_delivery_id, reason FROM message_revision_heads
         WHERE session_id=? AND message_id=? AND author_agent_id=? AND generation=? AND root_event_id IS ?''',
         (sid, mid, author, generation, cut.event_id if cut else None)).first()
-    if head and head.freeze_delivery_id:
-        return _refused('frozen', marked=marked)
     if head and head.state == 'unsupported' and head.reason:
         return _refused('unsupported_content', marked=marked)
     if not head or number is None or head.revision != number:
@@ -147,6 +148,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
                 and (json.loads(content).get('quick_replies') or []) == display.get('quick_replies', [])):
             replay = dict(ok=True, changed=False, replayed=True, ref=ref, withdrawn=withdrawn)
             return {**replay, 'speaks_by_send': True} if marked else replay
+    if head.freeze_delivery_id or (sid == bot_sid and revisions.pending_person(conn, sid, target.displayed_at)):
+        return _refused('frozen', marked=marked)
     if head.state != 'live':
         return _refused('superseded', ref=ref, marked=marked)
     if base > number:

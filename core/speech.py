@@ -68,17 +68,21 @@ def _reference(conn, sid, target, *, native):
     return row.id, number_for(conn, sid, row.id)
 
 
-def _live(conn, turn_id, call):
+def stopped(conn, turn):
     from core.restart_resume import stop_requested
+
+    # A lookup alone is not a request to interrupt. Keep explicit controls and Run cancellations.
+    if turn.get('control_state') == 'reconciling' and not turn.get('control_mode'):
+        turn = dict(turn, control_state=None)
+    return stop_requested(conn, turn)
+
+
+def _live(conn, turn_id, call):
     from storage import turn_speech
 
     turn = deliveries.active_turn(conn, call.session_id)
     if turn_id and turn and turn['id'] == turn_id and turn_speech.marked(conn, turn_id):
-        # A lookup alone is not a request to interrupt. Preserve explicit
-        # control modes and cancellation requests on the Turn's Runs.
-        if turn.get('control_state') == 'reconciling' and not turn.get('control_mode'):
-            turn = dict(turn, control_state=None)
-        if stop_requested(conn, turn):
+        if stopped(conn, turn):
             raise RoomRefused('room_stopped')
         if turn_speech.live_call(turn_id, call):
             return
