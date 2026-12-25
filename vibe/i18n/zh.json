@@ -684,7 +684,7 @@
       "session_reset_stop_failed": "当前轮次未能停止，对话没有重置。",
       "session_reset_unavailable": "暂时无法重置对话，请稍后再试。"
     },
-    "sessionArchived": "该会话已归档，无法再修改。",
+    "sessionArchived": "该会话已归档。",
     "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该会话。请稍后重试。",
     "configuredAssistant": {
       "agentRemoved": "{agent} 用的助手已被移除。请换一个 Agent。",
@@ -697,6 +697,8 @@
     "projectAccessDenied": "你没有权限在这个项目中创建会话。",
     "projectArchived": "这个项目已归档，无法在其中新建会话。",
     "projectNotFound": "找不到这个项目。",
+    "rootChatWorkdirUnavailable": "默认的工作文件夹用不了，对话没有开始。请看看它的权限和磁盘空间，或者在一个项目里开始。",
+    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到 Agents 里设一个。",
     "workbenchAttachment": {
       "session_not_found": "当前会话已不可用。",
       "file_required": "请选择要上传的文件。",
@@ -1334,7 +1336,7 @@
         "desktopTargetChanged": "桌面目标已变化。请查看最新观察，再决定如何操作。",
         "desktopTargetUnverified": "Avibe 无法确认桌面操作将发往哪个窗口。请重新观察桌面。",
         "desktopUnavailable": "Windows 桌面已锁定或不可用。请让用户解锁或重新连接后再试。",
-        "desktopSceneUnavailable": "Avibe 无法观察 Mac 桌面。请用户检查电脑操作所需的权限后再观察。",
+        "desktopSceneUnavailable": "Avibe 无法观察桌面。请让用户在 Avibe 设置中查看“电脑操作”的状态，然后重新观察。",
         "protectedWindow": "Avibe 无法操作这个受 Windows 保护的窗口。",
         "unverifiedWindow": "Avibe 无法确认这个 Windows 窗口属于哪个应用。请重新观察后再操作。",
         "administratorRuntimeRefused": "Avibe 正以管理员身份运行，电脑操作已关闭。请正常重新打开 Avibe。",
@@ -2408,14 +2410,14 @@
     "compactFailed": "离线压缩失败：{detail}"
   },
   "partnerTopic": {
-    "quota": "{source} 额度已用完。你的消息还没有得到回答，恢复后再发一次。",
-    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。"
+    "notSent": "话题里有消息没有发出。",
+    "startFailed": "没能启动，话题里有消息没有发出。"
   },
   "topicList": {
     "error": {
       "projectAccessDenied": "你没有权限在这个项目中创建话题。",
       "projectArchived": "这个项目已归档，无法在其中新建话题。",
-      "sessionArchived": "该话题已归档，无法再修改。",
+      "sessionArchived": "该话题已归档。",
       "sessionArchiveUnavailable": "Avibe 控制器当前不可用，暂时无法归档该话题。请稍后重试。",
       "sessionFork": {
         "agentUnavailable": {

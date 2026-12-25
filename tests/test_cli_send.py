@@ -248,10 +248,30 @@ def test_send_push_prints_waiting_snapshot_when_present(invoke):
     run, submit = invoke
     now = datetime.now().astimezone()
     t1 = now.isoformat()
-    submit.return_value = result({"ok": True, "run": {"number": 50416}, "waiting": [{"number": 50415, "at": t1}]})
+    submit.return_value = result({
+        "ok": True,
+        "run": {"number": 50416},
+        "when": "now if something is broken, else later",
+        "waiting": [{"number": 50415, "at": t1}],
+    })
     assert run("product", "--when", "next") == (
         0,
-        f"Sent as product/50416.\nStill waiting there: 50415 ({now.strftime('%H:%M')}). To take one back: vibe outbox withdraw NUMBER\n",
+        "Sent as product/50416.\n"
+        "product's when: now if something is broken, else later\n"
+        f"Still waiting there: 50415 ({now.strftime('%H:%M')}). To take one back: vibe outbox withdraw NUMBER\n",
+    )
+    submit.assert_called_once()
+
+
+def test_send_later_prints_when_card(invoke):
+    run, submit = invoke
+    submit.return_value = result({
+        "ok": True, "number": 50417, "kept": True, "when": "now if something is broken, else later",
+    })
+    assert run("product", "--when", "later") == (
+        0,
+        "Kept for product as 50417, until it reads its inbox.\n"
+        "product's when: now if something is broken, else later\n",
     )
     submit.assert_called_once()
 
@@ -466,8 +486,8 @@ def test_merged_numbered_headers_keep_fields_and_report_hint():
         "message 50416 from the CLI]"
     )
     assert rendered.splitlines()[1] == (
-        "[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        "not for progress. Report to @<bot:product> with `vibe agent run --bot product --message-file - <<'MSG_END'`.]"
+        "[Write back with `vibe send product/50414 <<'MSG_END'` when the work is done, when you need a decision, "
+        "or when a problem changes the plan; not for progress.]"
     )
 
 

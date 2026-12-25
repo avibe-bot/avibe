@@ -20,7 +20,7 @@ from core.handlers.delegation_safety_net import DelegationSafetyNet
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from storage import message_deliveries as deliveries
-from storage.models import agent_runs, agent_sessions, messages, run_definitions, session_delegations
+from storage.models import agent_runs, agent_sessions, agents, messages, run_definitions, session_delegations
 from storage.session_delegations import (
     _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query, dispatched_turn_query,
     has_dispatch_pair, pending_return_queries, pending_wake_queries,
@@ -620,7 +620,8 @@ def test_idle_notice_once_restart_and_new_message_rearms(harness, recipient):
     assert notice["prompt"].split("\n", 1)[1] == reply
     assert "Last reply:" not in notice["prompt"]
     assert "Which option do you prefer?" in notice["prompt"]
-    assert ("--bot main" if recipient == "ses_main" else "--session-id sesB") in notice["prompt"]
+    # No Bot record here: the exact Session, never a handle read off its id.
+    assert f"`vibe send {recipient} <<'MSG_END'`" in notice["prompt"]
     assert not DelegationSafetyNet(h.service)._notify(pair)
     assert len(_notices(h)) == 1
     from core.scheduled_tasks import TaskExecutionRequest
@@ -643,6 +644,31 @@ def test_receipt_preserves_full_reply_until_shared_cap_and_points_to_history(len
     else:
         assert body.startswith(reply[:30_000])
         assert "vibe data query" in body and "#<sesB>" in body
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_receipt_names_a_bot_by_its_handle_only_where_the_handle_reaches_it(harness, shadowed):
+    h = harness
+    with h.engine.begin() as conn:
+        conn.execute(agents.insert().values(
+            id="agent-product", name="product", normalized_name="product", backend="vibey", enabled=1, source="user",
+            metadata_json=json.dumps({"bot": {"handle": "product"}}), created_at=NOW, updated_at=NOW,
+        ))
+        # An existing Session of the handle's spelling, even an archived one, receives what is sent to it.
+        for session_id in ("ses_product", *(["product"] if shadowed else [])):
+            conn.execute(agent_sessions.insert().values(
+                id=session_id, session_anchor=session_id, native_session_id="", agent_backend="vibey",
+                agent_variant="vibey", agent_name="product", title=session_id, visibility="foreground",
+                status="active" if session_id == "ses_product" else "archived", agent_id="agent-product",
+                agent_status="idle", metadata_json='{"kind": "bot"}', created_at=NOW, updated_at=NOW,
+            ))
+    run = _send(h, recipient="ses_product")
+    turn = _accept(h, run, finish=False)
+    _turn_reply(h, turn, "Done.")
+    _finish(h, turn, [run])
+    assert h.lane._notify(_pair(h, recipient="ses_product"))
+    address = "ses_product" if shadowed else "product"
+    assert f"Follow up with `vibe send {address} <<'MSG_END'` only if" in _notices(h)[0]["prompt"]
 
 
 @pytest.mark.parametrize("state", [None, "open", "notified", "answered"])
@@ -764,8 +790,26 @@ async def test_silent_only_reply_is_not_forwarded(harness, mixed):
     assert notice["prompt"] == (
         "Read. The Turn also held a message from the user, so its text is not shown here."
         if mixed else "[The dispatched Turn ended without writing back. Follow up with "
-        "vibe agent run --session-id sesB --message-file - <<'MSG_END' only if you were waiting on it.]"
+        "`vibe send sesB <<'MSG_END'` only if you were waiting on it.]"
     )
+
+
+def test_marked_partner_success_sends_no_explicit_callback_even_with_a_person_input(harness):
+    h = harness
+    run = _send(h, callback_session_id='sesA')
+    turn = _accept(h, run, finish=False)
+    with h.engine.begin() as conn:
+        _steer_turn(conn, turn, [_person_input(conn, platform='avibe')])
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json=? WHERE id=?", ('{"speaks_by_send":true}', turn))
+        deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
+                                    evidence_kind='terminal_result', evidence={'settles_run': True})
+    h.service.settle_agent_runs_from_terminal_turn(
+        [run.id], turn_id=turn, outcome='completed', settled_by='terminal_result',
+        evidence_kind='terminal_result', evidence={'settles_run': True},
+    )
+    asyncio.run(h.service._drain_callbacks())
+    assert h.requests.get_run(run.id)['status'] == 'succeeded'
+    assert not [r for r in h.requests.list_runs() if r['source_kind'] == 'callback']
 
 
 def test_empty_last_reply_keeps_idle_receipt_without_placeholder(harness):
@@ -818,8 +862,8 @@ def test_no_reply_delivery_provenance_survives_queued_merge_and_acceptance(harne
         {k: v for k, v in provenance[run.id]["platform_specific"].items() if k in HARNESS_SOURCE_FIELDS and v is not None}
         for run in runs
     ]
-    assert harness_hint(sources[0], receiver="sesB") == "No reply needed."
-    assert "Report to #<sesD>" in harness_hint(sources[1], receiver="sesB")
+    assert harness_hint(sources[0], receiver="sesB") == "No reply needed. If you do not do it, tell the sender."
+    assert f"`vibe send sesD/{runs[1].metadata['message_number']} <<'MSG_END'`" in harness_hint(sources[1], receiver="sesB")
     assert _pair(h) is None and _pair(h, sender="sesD") is not None
 
 

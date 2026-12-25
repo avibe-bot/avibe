@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
 from core import mail, mail_names
 from core.inbox_events import publish_mailboxes_updated
 from core.mail import instance_label
@@ -16,6 +16,7 @@ from vibe.authorization import (
     AuthorizationContext, InstanceAuthorizationError, current_invocation_authority, require_room_owner,
 )
 from vibe.binding_admission import reset_in_progress
+from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
 
 
 def authorize(context: AuthorizationContext, local: bool, headers) -> None:
@@ -90,7 +91,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
             if action == "suggest":
                 return {"name": mail_names.suggest(conn, data["bot"])}
             if action == "list":
-                credentials = config.remote_access.vibe_cloud.runtime_credentials()
+                cloud, status = resolve_remote_access(config)
+                if status.error:
+                    raise mail_names.Refused("later", 503)
+                credentials = cloud.runtime_credentials()
                 if not credentials:
                     raise mail_names.Refused("not_paired")
                 bots = mail_names.list_mailboxes(conn, *credentials[:2])

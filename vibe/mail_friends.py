@@ -8,7 +8,7 @@ from threading import BoundedSemaphore, Lock
 from time import monotonic
 from weakref import WeakKeyDictionary
 
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
 from core import mail, mail_friend_settings as settings, mail_names, mail_quiet
 from core.mail import MailError, MailStore
 from core.mail_friends import Friends
@@ -19,9 +19,12 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from storage.device_registry import pairing_retired
 from vibe.account_session_revoke import pairing_epoch
-from vibe.authorization import AuthorizationContext, require_room_owner
+from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context, require_room_owner
 from vibe.mailboxes import availability, owner_access
 from vibe.remote_access import device_binding
+from vibe.system_secrets import (
+    RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access,
+)
 
 
 # The only caller is the owner Web process. Never retain credentials, share
@@ -72,19 +75,34 @@ def _directory(engine, identity, action, target, credentials, fence):
 
 
 def _book(conn, store, config):
-    cloud = config.remote_access.vibe_cloud
+    cloud, status = resolve_remote_access(config)
+    if status.error:
+        raise MailError("later")
     credentials = cloud.runtime_credentials()
     if not credentials or cloud.backend_url not in (credentials[0], credentials[0] + "/") or credentials[1] != cloud.instance_id:
         raise MailError("not_paired")
-    if pairing_retired(conn, binding=device_binding(config), epoch=pairing_epoch(config)):
+    try:
+        binding = device_binding(config)
+    except RemoteCredentialUnavailable:
+        raise MailError("later") from None
+    epoch = pairing_epoch(config)
+    if not epoch:
+        raise MailError("later")
+    if pairing_retired(conn, binding=binding, epoch=epoch):
         raise MailError("pair_again")
     return Friends(PeerMailStore(store, Binding(*credentials[:2]), mail.instance_label(config)))
 
 
 def propose(store: MailStore, session_id: str, args) -> dict:
-    store.require_writer(session_id)
-    if (vars(args).keys() != {"mail_command", "address", "note"} or not isinstance(args.address, str)
-            or not isinstance(args.note, str)):
+    authority = current_invocation_authority() or instance_owner_context()
+    require_room_owner(authority)
+    retract = args.mail_command == "retract"
+    if retract:
+        store.caller(session_id, history=True)
+    else:
+        store.require_writer(session_id)
+    required = {"mail_command", "address"} if retract else {"mail_command", "address", "note"}
+    if vars(args).keys() != required or not all(isinstance(v, str) for v in vars(args).values()):
         raise MailError("invalid_arguments")
     with mail.transaction(store.engine, outer=config_file_lock()) as conn:
         reserve_write_lock(conn)
@@ -94,9 +112,12 @@ def propose(store: MailStore, session_id: str, args) -> dict:
             config = V2Config.load(recover=False, persist_migrations=False)
         except (OSError, ValueError):
             raise MailError("not_paired") from None
-        if reason := availability(AuthorizationContext(), config):
+        if reason := availability(authority, config):
             raise MailError(reason)
-        return settings.propose(conn, _book(conn, store, config), session_id, args.address, args.note)
+        book = _book(conn, store, config)
+        if retract:
+            return settings.retract(conn, book, session_id, args.address)
+        return settings.propose(conn, book, session_id, args.address, args.note)
 
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
@@ -109,14 +130,19 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
         history = action in ("list", "quiet", "letter")
         with owner_access(engine, context, write=write, history=history) as (conn, config):
             book = _book(conn, MailStore(engine, config), config)
-            cloud = config.remote_access.vibe_cloud
+            cloud, status = resolve_remote_access(config)
+            if status.error:
+                raise MailError("later")
+            epoch = pairing_epoch(config)
+            if not epoch:
+                raise MailError("later")
             scope = (cloud.runtime_credentials(), cloud.session_secret, cloud.public_url, mail_names.open_generation(conn))
             if expected is not None and expected != scope:
                 raise MailError("changed")
-            yield conn, book, scope
+            yield conn, book, scope, epoch
 
     def run():
-        with admitted() as (conn, book, scope):
+        with admitted() as (conn, book, scope, epoch):
             if action in ("quiet", "letter"):
                 if action == "letter":
                     settings.validate(action, data)
@@ -130,10 +156,10 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                     return known
                 if not scope[3]:
                     raise MailError("no_own_mailbox")
-            identity = book.binding, pairing_epoch(book.store.config), book.label, scope[3]
+            identity = book.binding, epoch, book.label, scope[3]
 
         def fence():
-            with admitted(expected=scope) as (conn, book, _):
+            with admitted(expected=scope) as (conn, book, _, _):
                 if settings.target(conn, book, action, data) != target:
                     raise MailError("changed")
 
@@ -143,12 +169,12 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
             if peer.label == book.label or peer.instance_id == book.binding.local_instance_id:
                 raise MailError("self")
             if action == "find":
-                with admitted(expected=scope) as (conn, book, _):
+                with admitted(expected=scope) as (conn, book, _, _):
                     return settings.find(conn, book, target.label, peer.instance_id) or dict(
                         result="found", avibe=peer.label, same_owner=same_owner)
 
         def apply():
-            with admitted(write=True, expected=scope) as (conn, book, _):
+            with admitted(write=True, expected=scope) as (conn, book, _, _):
                 return settings.apply(conn, book, action, data, target, peer, same_owner)
 
         return retry_sqlite_write(apply)

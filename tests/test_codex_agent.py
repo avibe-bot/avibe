@@ -757,6 +757,10 @@ class CodexAgentStopTests(unittest.IsolatedAsyncioTestCase):
         transport.send_request = exit_during_interrupt
         self.assertFalse(await agent.handle_stop(request))
         self.assertEqual(request.stop_failure_reason, "interrupt_failed")
+        # A closed reader can strand the RPC while the child is still running.
+        transport._process = SimpleNamespace(returncode=None, wait=asyncio.Event().wait)
+        self.assertFalse(await asyncio.wait_for(agent.handle_stop(request), 2))
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
         agent._event_handler.clear_pending.assert_not_called()
         agent._remove_ack_reaction.assert_not_awaited()
         # Nothing was stopped, so no later ending may inherit a stopped receipt.
@@ -1813,7 +1817,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
         )
         agent._acquire_generation = acquire_returning(agent, transport)
         agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(
-            hub_config=hub_config,
+            hub_config=hub_config, identity={},
         )
         agent.ensure_agent_session_id = Mock(
             side_effect=lambda existing_request: events.append(
@@ -1867,6 +1871,35 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
             display,
             "❌ Codex 无法确认能否安全刷新此现有会话的 Avibe 指令。请检查或升级 Codex 后重试本回合。",
         )
+
+    async def test_a_failure_says_the_process_ended_only_when_its_exit_is_known(self):
+        for returncode in (None, 1):
+            with self.subTest(returncode=returncode):
+                agent = init_generation_state(object.__new__(CodexAgent))
+                request = SimpleNamespace(
+                    base_session_id="session-1", working_path="/tmp/work", session_key="settings-1",
+                    context=SimpleNamespace(platform_specific={}), ack_message_id=None,
+                )
+                transport = SimpleNamespace(stop=AsyncMock(), _process=SimpleNamespace(returncode=returncode))
+                agent.controller = SimpleNamespace(
+                    config=SimpleNamespace(language="en"), emit_agent_message=AsyncMock(),
+                )
+                agent.sessions = SimpleNamespace()
+                agent._session_locks = {}
+                agent._turn_registry = _HandleMessageTurnRegistry(active_turn=None)
+                agent._session_mgr = SimpleNamespace(
+                    set_session_key=Mock(), set_cwd=Mock(), get_thread_id=Mock(return_value=None),
+                )
+                agent._acquire_generation = acquire_returning(agent, transport)
+                agent._delete_ack = agent._remove_ack_reaction = AsyncMock()
+                agent._event_handler = SimpleNamespace(_release_stream_turn=Mock())
+                agent._build_thread_developer_instructions = AsyncMock(return_value="prompt")
+                agent._start_or_resume_thread = AsyncMock(side_effect=CodexForkBoundaryUnavailableError("gone"))
+
+                await agent.handle_message(request)
+
+                terminal = agent.controller.emit_agent_message.await_args_list[-1]
+                self.assertEqual(terminal.kwargs["output"].metadata.get("process_ended"), returncode is not None or None)
 
     async def test_handle_message_localizes_fork_boundary_failure(self):
         messages = {
@@ -2158,7 +2191,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     return bind_installed(agent, generation)
 
                 # Acquisition is stubbed, so the launch load it alone consumes is too.
-                agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config)
+                agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config, identity={})
                 agent._acquire_generation = AsyncMock(side_effect=acquire)
                 await agent.handle_message(request)
                 bad.stop.assert_awaited_once()

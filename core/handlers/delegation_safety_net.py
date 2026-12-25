@@ -28,27 +28,29 @@ if TYPE_CHECKING:
     from core.scheduled_tasks import ScheduledTaskService
 
 
-def notice_message(session_id: str, reply: str, *, took_user_input: bool = False, on_record: bool = True) -> str:
+def notice_message(
+    session_id: str, reply: str, *, address: str = "", took_user_input: bool = False, on_record: bool = True
+) -> str:
     """Render a receipt without quoting a Turn that also took a user's message.
 
     Otherwise keep the last reply's formatting up to the shared result cap, and
     give the sender a read-only query escape hatch when it exceeds the inline cap.
     """
-    from core.agent_input import _address
+    from core.agent_input import send_command
 
     if took_user_input:
         reason = "personInput" if on_record else "unknown"
         return f"Read. {i18n_t(f'harness.run.privateCallback.{reason}', 'en')}"
-    address = _address(session_id)[1]
+    command = send_command(address or session_id)
     body = str(reply or "")
     if not body:
         return (
             "[The dispatched Turn ended without writing back. "
-            f"Follow up with {address} only if you were waiting on it.]"
+            f"Follow up with {command} only if you were waiting on it.]"
         )
     header = (
         "[The dispatched Turn ended without writing back; its last reply is below. "
-        f"Follow up with {address} only if you were waiting on it.]"
+        f"Follow up with {command} only if you were waiting on it.]"
     )
     pointer = f"\n\n[Reply truncated; use `vibe data query` to read #<{session_id}>'s transcript in full.]"
     if len(body) > DEFAULT_RESULT_MAX_CHARS:
@@ -86,6 +88,7 @@ class DelegationSafetyNet:
     def _notify(self, observation: dict[str, Any]) -> bool:
         from core.message_priority import delivery_intent_for_trigger
         from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
+        from core.send_address import sender_address
 
         store = self.service.request_store.sqlite_backend
         if store is None:
@@ -133,6 +136,7 @@ class DelegationSafetyNet:
                 "prompt": notice_message(
                     recipient,
                     "" if took_user_input else dispatched_turn_reply(conn, str(pair["run_id"])),
+                    address=sender_address(conn, recipient),
                     took_user_input=took_user_input,
                     on_record=took_user_input and turn_took_person_input(conn, pair["turn_id"], own=True),
                 ),

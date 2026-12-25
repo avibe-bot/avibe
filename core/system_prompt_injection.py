@@ -356,6 +356,18 @@ def _format_project_catalog(projects: Iterable[Any]) -> str:
     return catalog.removesuffix("\n")
 
 
+_SILENT_REPLIES_RE = re.compile(r"## Silent replies\n.*?(?=\n\n## Send files)", re.DOTALL)
+
+
+def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str) -> RenderedPromptBlock:
+    from core.speaking_texts import speaking_section
+
+    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle), block.text, count=1)
+    if count != 1:
+        raise ValueError("base-capabilities-body missing expected '## Silent replies' section")
+    return RenderedPromptBlock(block.module_id, updated)
+
+
 def build_system_prompt_blocks(
     *,
     agent_instructions: str = "",
@@ -371,6 +383,7 @@ def build_system_prompt_blocks(
     bot: BotPromptInfo | None = None,
     projects: Optional[Iterable[Any]] = None,
     model: str = "",
+    speaks_by_send: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
 
@@ -411,7 +424,10 @@ def build_system_prompt_blocks(
         correction = build_forked_session_correction_prompt(context)
         if correction:
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
-    blocks.append(render_prompt_block("base-capabilities-body"))
+    capabilities_block = render_prompt_block("base-capabilities-body")
+    if speaks_by_send and bot is not None:
+        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, bot.handle)
+    blocks.append(capabilities_block)
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:
         blocks.append(render_prompt_block("quick-replies-prompt"))

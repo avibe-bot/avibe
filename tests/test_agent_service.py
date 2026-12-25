@@ -1735,9 +1735,11 @@ def test_agent_service_refresh_runtime_config_releases_backend_gates() -> None:
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", sorted(AGENT_BACKENDS))
 @pytest.mark.parametrize("reason", ["not_active", "runtime_unavailable"])
+@pytest.mark.parametrize("replaced", [False, True])
 def test_agent_service_releases_runtime_gate_for_stale_stop_without_terminal_evidence(
-    reason: str,
+    backend: str, reason: str, replaced: bool,
 ) -> None:
     async def _run():
         controller = _Controller()
@@ -1745,18 +1747,31 @@ def test_agent_service_releases_runtime_gate_for_stale_stop_without_terminal_evi
         controller.session_turns = SimpleNamespace(on_native_terminal=terminal_owner)
         service = AgentService(controller=controller)
         agent = _StopRuntimeAgent(reason)
+        agent.name = backend
         service.register(agent)
         request = _request("stop")
         gate = service._get_turn_gate("session:/repo")
         await gate.lock.acquire()
         gate.token = "stop-token"
-        gate.backend = "claude"
+        gate.backend = backend
         gate.runtime_started = True
+        if replaced:
+            stop = agent.handle_stop
 
-        handled = await service.handle_stop("claude", request)
+            async def late_stop(request):
+                service.release_runtime_turn_key("session:/repo", "stop-token")
+                await gate.lock.acquire()
+                gate.token = "next-token"
+                gate.runtime_started = True
+                return await stop(request)
 
-        assert handled is False
-        assert not gate.lock.locked()
+            agent.handle_stop = late_stop
+
+        handled = await service.handle_stop(backend, request)
+
+        assert handled is False and request.stop_failure_reason == reason
+        assert gate.lock.locked() is replaced
+        assert gate.token == ("next-token" if replaced else "")
         assert request.context.platform_specific["agent_runtime_turn_token"] == "stop-token"
         terminal_owner.assert_not_called()
 
@@ -1892,6 +1907,39 @@ def test_agent_service_schedules_terminal_tidy_on_cancellation() -> None:
         assert not service._turn_gates["session:/repo"].token
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", ["claude", "codex", "opencode", "vibey"])
+@pytest.mark.parametrize("person", [True, False])
+async def test_prewrite_stop_has_one_personal_receipt_across_cleanup_paths(backend, person):
+    """MESSAGE-DELIVERY-022: adapter cleanup and terminal fallback share a single receipt."""
+    from modules.agents.claude_agent import ClaudeAgent
+    from modules.agents.codex.agent import CodexAgent
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from modules.agents.vibey.agent import VibeyAgent
+
+    im = _ReactionIM()
+    controller = _RealIndicatorController(im)
+    cls = {"claude": ClaudeAgent, "codex": CodexAgent, "opencode": OpenCodeAgent, "vibey": VibeyAgent}[backend]
+    agent = object.__new__(cls)
+    agent.controller = controller
+    request = _reaction_request("first", "m1")
+    request.context.platform_specific["turn_token"] = "turn1"
+    request.processing_indicator.terminal_reaction_message_id = "m1"
+    indicator = controller.processing_indicator
+    indicator.track_turn(request.context, request)
+    await indicator.promote_reaction_to_running(request)
+    mark_prewrite_user_stop(request.context, person=person)
+    if backend == "opencode":
+        agent._user_stopped_sessions = set()
+        request.base_session_id = "session-1"
+        await agent._finish_prestart_cancellation(request)
+    else:
+        await indicator.finish_terminal_turn(request.context)
+    await agent._remove_ack_reaction(request)
+    assert im.events == [("add", "m1", "👀"), ("remove", "m1", "👀")] + (
+        [("add", "m1", "⏹️")] if person else []
+    )
 
 
 def test_message_delivery_023_prewrite_stop_releases_gate_without_terminal_tidy() -> None:
@@ -2376,19 +2424,21 @@ def test_late_terminal_from_recovered_owner_cannot_release_successor() -> None:
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("race", ["alone", "queued", "new_session", "sweep", "settings"])
+@pytest.mark.parametrize("race", ["alone", "queued", "new_session", "sweep", "settings", "stop_after_exit", "exit_during_stop"])
 def test_real_child_exit_after_acceptance_recovers_runtime_fifo(monkeypatch, race) -> None:
-    """HFR-002: an undiagnosed child death must notify each accepted owner, not just free its gate."""
+    """HFR-002: only a proven exit settles a racing Stop; other owners still get their notice."""
     from modules.agents.codex.turn_state import CodexTurnRegistry
     from tests.codex_generation_support import codex_agent_shell, install_codex_transport
 
     monkeypatch.setattr("modules.agents.codex.agent.observe_agent_resource_pressure", lambda _: None)
 
     async def _run() -> None:
+        stopping = race in {"stop_after_exit", "exit_during_stop"}
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-c",
-            "import time; time.sleep(60)",
+            "import sys; sys.stderr.write(sys.stdin.readline()); sys.stderr.flush(); sys.stdin.read()",
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -2413,6 +2463,7 @@ def test_real_child_exit_after_acceptance_recovers_runtime_fifo(monkeypatch, rac
         class _ProcessBackedAgent(_RuntimeAgent):
             name = "codex"
             capture_backend_exit_failure = codex.capture_backend_exit_failure
+            handle_stop = codex.handle_stop
 
             def capture_backend_liveness(self, context):
                 probe = codex.capture_backend_liveness(context)
@@ -2443,7 +2494,7 @@ def test_real_child_exit_after_acceptance_recovers_runtime_fifo(monkeypatch, rac
             emitted[context.platform_specific["turn_token"]].append((message_type, text))
             if message_type == "result":
                 service.release_runtime_turn(context)
-                if all(events and events[-1][0] == "result" for events in emitted.values()):
+                if all(events and events[-1][0] == "result" for key, events in emitted.items() if not stopping or key != "first"):
                     recovered.set()
 
         controller.emit_agent_message = _emit
@@ -2458,11 +2509,21 @@ def test_real_child_exit_after_acceptance_recovers_runtime_fifo(monkeypatch, rac
             await service.handle_message("codex", room)
             if race == "settings":
                 generation.retiring = True  # Its accepted Turns stay on the old process.
-            if race == "queued":
+            if race == "queued" or stopping:
                 successor = asyncio.create_task(service.handle_message("codex", second))
+            codex._session_mgr.get_thread_id.return_value = "a"
+            if race == "exit_during_stop":
+                stop = asyncio.create_task(service.handle_stop("codex", first))
+                # Kill only after the real JSON-RPC interrupt has reached the child.
+                assert b"turn/interrupt" in await asyncio.wait_for(process.stderr.readline(), 2)
             process.kill()
             await process.wait()
             await transport._reader_task
+            if stopping:
+                if race == "stop_after_exit":
+                    stop = asyncio.create_task(service.handle_stop("codex", first))
+                assert not await asyncio.wait_for(stop, 2)
+                assert first.stop_failure_reason == "not_active"
             if race == "new_session":
                 await codex._retire_unusable_generations(codex._unit("/repo"))
                 await codex._unit("/repo").reap()
@@ -2476,9 +2537,9 @@ def test_real_child_exit_after_acceptance_recovers_runtime_fifo(monkeypatch, rac
                 await asyncio.wait_for(successor, timeout=2)
             if race in {"sweep", "queued", "new_session"}:
                 assert generation.runtime.ended
-            assert agent.started == (["first", "room", "second"] if race == "queued" else ["first", "room"])
+            assert agent.started == (["first", "room", "second"] if successor else ["first", "room"])
             assert emitted == {
-                "first": [("notify", "❌ Codex quit unexpectedly. You can retry."), ("result", "")],
+                "first": [] if stopping else [("notify", "❌ Codex quit unexpectedly. You can retry."), ("result", "")],
                 "room": [("notify", "❌ Codex quit unexpectedly."), ("result", "")],
             }
         finally:

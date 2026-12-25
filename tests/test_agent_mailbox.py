@@ -733,6 +733,54 @@ def test_only_new_turns_recheck_unread_without_reading_the_body(db, clock):
     assert project('two') is metadata
 
 
+def test_card_belongs_to_the_session_not_its_activity_line(db, clock, monkeypatch):
+    # The roster can clear its own line, and two admissions can race. Neither
+    # should lose the card or repeat its advice for the same directed pair.
+    from storage import message_when
+
+    monkeypatch.setattr(message_when, 'utc_now', lambda: store.utc_now())
+    with db.begin() as conn:
+        for bad in ('one\ntwo', 'x'*201, 'a\x00'):
+            with pytest.raises(ValueError, match='invalid_when'):
+                message_when.set_when(conn, BOB, bad)
+        message_when.set_when(conn, BOB, 'x'*200 + ' ')
+    barrier = Barrier(2)
+
+    def send(_):
+        barrier.wait(timeout=5)
+        return keep(db)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = sorted(pool.map(send, range(2)), key=lambda r: r['number'])
+    assert first['when'] == 'x'*200 and 'when' not in second
+    assert 'when' not in keep(db, receiver=FORK)
+    assert keep(db, sender=FORK)['when'] == 'x'*200
+    clock(1)
+    with db.begin() as conn:
+        message_when.set_when(conn, BOB, 'x'*200)
+    assert 'when' not in keep(db)
+    clock(2)
+    with db.begin() as conn:
+        message_when.set_when(conn, BOB, 'changed')
+    assert keep(db)['when'] == 'changed'
+    with db.begin() as conn:
+        message_when.set_when(conn, BOB, '   ')
+        assert not conn.exec_driver_sql('SELECT 1 FROM session_message_when').first()
+        message_when.set_when(conn, BOB, 'one')
+        store.archive_mailbox(conn, BOB, START)
+        assert not conn.exec_driver_sql('SELECT 1 FROM session_message_when').first()
+
+
+def test_unreadable_card_does_not_undo_a_held_message(db):
+    # A healthy card lookup never exercises the savepoint after a SQLite error.
+    with db.begin() as conn:
+        conn.exec_driver_sql('ALTER TABLE session_message_when RENAME TO unavailable_cards')
+    kept = keep(db, 'still here')
+    assert kept['kept'] and 'when' not in kept
+    item, = read(db)['items']
+    assert item['number'] == kept['number'] and item['text'] == 'still here'
+
+
 def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
     statements, plans = [], []
 
@@ -757,13 +805,19 @@ def test_plans_bound_open_history_and_sweep_to_work_in_hand(db):
         assert store.expire_messages(conn, START) == 0
         assert len(statements) == before + 1 and statements[-1][0].strip().startswith('SELECT')
         assert sum('ORDER BY number DESC LIMIT' in sql for sql, _ in statements) == 5
-        assert len(conn.exec_driver_sql('PRAGMA index_list(agent_messages)').all()) <= 6
+        # An index is a write on every letter it covers: name them all, so that one more is a decision. The last three
+        # are partial on columns that only a partner's room messages fill (#6385); a letter writes nothing there.
+        names = {i.name for i in conn.exec_driver_sql('PRAGMA index_list(agent_messages)').all()}
+        assert {n.removeprefix('ix_agent_messages_') for n in names if not n.startswith('sqlite_autoindex')} == {
+            'in', 'out', 'pair', 'answer', 'expire', 'room', 'turn', 'operation'}
+        assert len(names) == 9
         assert not any(i.name == 'ix_agent_runs_sender_end' for i in conn.exec_driver_sql('PRAGMA index_list(agent_runs)'))
     plan = '\n'.join(plans)
     assert 'ix_who_runs_outgoing (source_kind=? AND source_actor=? AND status=? AND run_type=? AND session_id=?)' in plan, plan
     for index in ('in (receiver_session_id=? AND held_state=? AND created_at>',
                   'out (sender_session_id=? AND created_at>', 'answer', 'expire'):
         assert 'ix_agent_messages_'+index in plan, plan
+    assert 'ix_agent_messages_pair (sender_session_id=? AND receiver_session_id=? AND created_at>' in plan, plan
     assert plan.count('ix_agent_messages_out (sender_session_id=? AND created_at>') == 2, plan
     assert plan.count('ix_agent_messages_in (receiver_session_id=? AND held_state=?)') >= 3, plan
     # Sender grouping may aggregate the caller's unread set. No ordering or per-send sort.

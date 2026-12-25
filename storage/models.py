@@ -385,6 +385,14 @@ mail_friend_work = Table(
     Index("ix_mail_friend_work_due", "backend_origin", "local_instance_id", "kind", "due_at"),
 )
 
+mail_numbers = Table(
+    "mail_numbers", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("row_id", Text, nullable=False, unique=True),
+    Column("ended_at", String),
+    Index("ix_mail_numbers_ended", "ended_at", "row_id"),
+)
+
 mail_letters = Table(
     "mail_letters",
     metadata,
@@ -406,6 +414,7 @@ mail_letters = Table(
     Column("route", String, nullable=False),
     Column("verified", String, nullable=False),
     Column("read_at", String),
+    # Retain this column and ix_mail_letters_reads for older readers, not for hop inference.
     Column("read_by_session", String),
     Column("created_at", String, nullable=False),
     Column("peer_instance_id", String),

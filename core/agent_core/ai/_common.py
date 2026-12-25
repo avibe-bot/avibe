@@ -2407,6 +2407,7 @@ async def prepare_messages(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    speaks_by_send: bool = False,
 ) -> PreparedMessages | ProviderError:
     """Transform history and resolve immutable media snapshots as one safe boundary."""
 
@@ -2419,6 +2420,7 @@ async def prepare_messages(
             supports_images=supports_images,
             protocol=protocol,
             endpoint=endpoint,
+            speaks_by_send=speaks_by_send,
         )
         loaded_images = await load_images(transformed.messages, media_loader, cancel)
     except _CancelledDependency:
@@ -2488,9 +2490,10 @@ async def load_images(
             if isinstance(block, ImageBlock) and block.media_token not in tokens:
                 tokens.append(block.media_token)
     loaded: dict[str, LoadedImage] = {}
+    jpeg_deadline = time.monotonic() + 4.0 if tokens else None
     for token in tokens:
         raw, mime_type = await _await_injected(media_loader.load(token), cancel)
-        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type), cancel)
+        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline), cancel)
     return loaded
 
 

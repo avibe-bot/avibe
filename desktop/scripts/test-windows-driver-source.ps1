@@ -70,7 +70,7 @@ $tests = @(
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::drag_guard_always_releases_mouse_button_on_normal_interrupted_error_and_panic' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::drag_validation_rejects_invalid_steps_and_duration_before_dispatch' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::audit_log_is_owner_private_durable_and_refuses_permissive_file' },
-    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::frame_is_single_use_session_owned_and_detects_focus_and_expiry' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::frame_checks_focus_expiry_and_bare_desktop_drag_destination' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::registry_exposes_typed_refusal_and_ordinary_user_boundary_is_intact' }
 )
 
@@ -606,6 +606,10 @@ try {
             $psi.RedirectStandardError = $true
             $psi.Environment.Clear()
             foreach ($entry in $environment.GetEnumerator()) { $psi.Environment[$entry.Key] = [string]$entry.Value }
+            if ($test.Selector -like '*::policy_file_enforces_owner_dacl_revision_and_config_stamp') {
+                $psi.Environment['AVIBE_TEST_STAMP_PYTHON'] = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+                $psi.Environment['AVIBE_TEST_STAMP_REPO'] = $repo
+            }
             foreach ($argument in @('--exact', $test.Selector, '--nocapture')) { $psi.ArgumentList.Add($argument) }
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $psi

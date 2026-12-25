@@ -1021,6 +1021,9 @@ def cmd_agent_run(args):
     home = cli._invocation_home(args)
     if home is not None:
         arguments["invocation_home"] = home
+    speech_call = cli.os.environ.get("AVIBE_SPEECH_CALL", "")
+    if speech_call:
+        arguments["speech_call"] = speech_call
     request = new_request("agent.run", arguments)
     wait = getattr(args, "wait_timeout", None)
     wait = wait if isinstance(wait, (int, float)) and math.isfinite(wait) else 1800.0
@@ -1371,6 +1374,8 @@ def _enqueue_agent_run(
                 }
             ),
         }
+        if line := getattr(request, 'message_when', None):
+            (payload if sending else payload['run'])['when'] = line
         if older := waiting(request.metadata.get('message_number')):
             (payload if sending else payload['run']).update(older)
         return cli._cli_payload("agent_run", **payload, **override_fields), callback_session_id

@@ -21,8 +21,12 @@ ADMISSION_SECONDS = 30.0
 #: semantics it executes. The service checks arguments against that command's
 #: own parser leaf; no other command, path or query is reachable.
 OPERATIONS: dict[str, tuple[str, ...]] = {
+    "bot.speaking": ("bot", "speaking"),
     "agent.run": ("agent", "run"),
     "message.send": ("send",),
+    "letter.send": ("mail", "send"),  # Letters retain the owner floor, not send's member floor.
+    "letter.retract": ("who", "remove"),
+    "mail.propose": ("who", "add"),
     "inbox.list": ("inbox",),
     "inbox.read": ("inbox",),
     "outbox.list": ("outbox",),
@@ -30,11 +34,6 @@ OPERATIONS: dict[str, tuple[str, ...]] = {
     "room.rewrite": ("room", "rewrite"),
     "room.withdraw": ("room", "withdraw"),
     **{f"topic.{verb}": ("topic", verb) for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
-    "mail.addresses": ("mail", "addresses"),
-    "mail.send": ("mail", "send"),
-    "mail.list": ("mail", "list"),
-    "mail.read": ("mail", "read"),
-    "mail.reply": ("mail", "reply"),
     "mail.log": ("mail", "log"),
     "mail.purge": ("mail", "purge"),
     "task.add": ("task", "add"),
@@ -65,8 +64,7 @@ OPERATION_WAIT_SECONDS: dict[str, float | None] = {
     "runs.cancel": LIVE_OWNER_SECONDS,
     "session.send-now": LIVE_OWNER_SECONDS,
     "session.reset": LIVE_OWNER_SECONDS,
-    "mail.send": 90.0,
-    "mail.reply": 90.0,
+    "letter.send": 90.0,
 }
 #: Response allowance for an admitted operation's own store work.
 EXECUTION_SECONDS = 30.0

@@ -260,6 +260,7 @@ HEAD_TABLES = (
         "vault_temporary_lifetimes",
         "payload_blobs",
         "session_prompt_overrides",
+        "remote_device_proofs",
         "device_channel_link_kinds",
         "browser_handover_requests",
         "vault_standard_upgrade_staged",
@@ -267,7 +268,7 @@ HEAD_TABLES = (
         "browser_handover_grants",
         "browser_handover_successors",
         "agent_messages", "agent_message_bodies", "session_message_when",
-        "mail_names", "mail_friends", "mail_friend_work", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
         "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
         "topics",
         "topic_messages",
@@ -1739,7 +1740,9 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
             # The sealed schedule tables belong to the device boundary. Ordinary
             # post-cut initialization neither creates nor repairs them.
             # Optional context stores ship on fresh installs but are not startup dependencies.
-            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES - {"session_prompt_overrides"}
+            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES - {
+                "session_prompt_overrides", "remote_device_proofs",
+            }
     if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS

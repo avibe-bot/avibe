@@ -5,7 +5,6 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import math
-import os
 from pathlib import Path
 import struct
 import tempfile
@@ -122,6 +121,7 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
     from avibe_device.host import Host
     from avibe_device.pairing import Pairing
     from avibe_device import server
+    from core.control_ipc import PosixUnixSocketHost
     from core.internal_server import create_app, _create_controller_loop_server
 
     cloud = web.Application()
@@ -144,16 +144,19 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
     monkeypatch.setattr(server, "Conversation", recording)
     with tempfile.TemporaryDirectory(prefix="avpipe-", dir="/tmp") as directory:
         socket = Path(directory) / "ipc.sock"
+        host = PosixUnixSocketHost(socket)
+        bound = host.bind()
+        host.publish(bound)
         ipc = _create_controller_loop_server(uvicorn.Config(
-            create_app(controller), uds=str(socket), lifespan="off", log_config=None, log_level="critical"))
-        task = asyncio.create_task(ipc.serve())
+            create_app(controller, instance_id=host.instance_id, bearer_token=host.bearer_token),
+            lifespan="off", log_config=None, log_level="critical"))
+        task = asyncio.create_task(ipc.serve(sockets=[bound.listener]))
         device_runner = None
         try:
             async def ready():
                 while not ipc.started:
                     await asyncio.sleep(0.01)
             await asyncio.wait_for(ready(), 5)
-            os.chmod(socket, 0o600)
             monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(socket))
             pairing = Pairing(tmp_path / "plugin")
             token = pairing.pair("synthetic-board")
@@ -166,6 +169,7 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
                 await device_runner.cleanup()
             ipc.should_exit = True
             await asyncio.wait_for(task, 5)
+            host.cleanup(bound)
             await cloud_runner.cleanup()
 
 

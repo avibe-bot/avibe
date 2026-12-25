@@ -8,6 +8,7 @@ import {
   forgetLocalStoreSession,
   recordLocalStorePage,
   recordLocalStoreSession,
+  reopenLocalStoreSession,
   type LocalStorePageRequest,
 } from '../../localStore';
 import { visibilityActivityEvents } from '../../sessionVisibilityEvents';
@@ -18,6 +19,8 @@ import {
 } from '../sessionDrafts';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
+  ArchivePreview,
+  ArchivedChatsPage,
   InboxFeedResult,
   MessageSearchResult,
   SessionRuntimeState,
@@ -79,6 +82,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       limit?: number;
       beforeId?: string;
       q?: string;
+      unscoped?: boolean;
       cache?: boolean;
     }): Promise<{ sessions: WorkbenchSession[]; next_before_id: string | null }> => {
       const search = new URLSearchParams();
@@ -87,6 +91,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (params?.limit) search.set('limit', String(params.limit));
       if (params?.beforeId) search.set('before_id', params.beforeId);
       if (params?.q) search.set('q', params.q);
+      if (params?.unscoped) search.set('unscoped', '1');
       const qs = search.toString();
       const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
       return params?.cache === false ? getJson(path) : getCachedJson(path);
@@ -220,13 +225,72 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         `/api/sessions/${encodeURIComponent(sessionId)}`,
       );
       drafts.clearSessionDraftCaches(sessionId);
+      clearReadCacheMatching((path) => path.startsWith('/api/archived-chats'));
       return payload;
+    },
+    restoreSession: async (sessionId: string): Promise<{ session: WorkbenchSession }> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/restore`;
+      const startedAt = Date.now();
+      const { res, payloadJson } = await requestJson<{ session?: WorkbenchSession; code?: string }>(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        },
+        path,
+        { handleError: false },
+      );
+      if (!res.ok || !payloadJson?.session) {
+        const parsed = selectApiErrorFields(payloadJson, `Request failed: ${path} (${res.status})`);
+        throw new ApiError(
+          parsed?.fallback ?? `Request failed: ${path} (${res.status})`,
+          res.status,
+          parsed?.code ?? (typeof payloadJson?.code === 'string' ? payloadJson.code : null),
+        );
+      }
+      const restored = sessionRowFromPayload(payloadJson.session as WorkbenchSession & { capabilities?: unknown });
+      transport.clearSessionReadCache(sessionId);
+      clearReadCacheMatching((p) => p.startsWith('/api/archived-chats') || p.startsWith('/api/topic-list'));
+      await reopenLocalStoreSession(sessionId);
+      void recordLocalStoreSession(beginLocalStoreRead(sessionId, Math.max(startedAt, Date.now())), restored);
+      return { session: restored };
+    },
+    listArchivedChats: async (params?: {
+      limit?: number;
+      cursor?: string | null;
+      cache?: boolean;
+      handleError?: boolean;
+    }): Promise<ArchivedChatsPage> => {
+      const search = new URLSearchParams();
+      if (typeof params?.limit === 'number') search.set('limit', String(params.limit));
+      if (params?.cursor) search.set('cursor', params.cursor);
+      const qs = search.toString();
+      const path = qs ? `/api/archived-chats?${qs}` : '/api/archived-chats';
+      if (params?.handleError === false) {
+        // Silent reads still reject on non-2xx so callers never mistake a 503/500/403
+        // JSON error body for an empty list or end-of-pagination cursor.
+        const res = await apiFetch(path);
+        const payload = await res.json().catch(() => null);
+        if (!res.ok) {
+          const parsed = selectApiErrorFields(payload, `Request failed: ${path} (${res.status})`);
+          throw new ApiError(
+            parsed?.fallback ?? `Request failed: ${path} (${res.status})`,
+            res.status,
+            parsed?.code ?? null,
+          );
+        }
+        return payload as ArchivedChatsPage;
+      }
+      return params?.cache === false
+        ? getJson<ArchivedChatsPage>(path)
+        : getCachedJson<ArchivedChatsPage>(path);
     },
     convergeSessionArchived,
     onSessionArchived,
     getArchivePreview: (
       sessionId: string,
-    ): Promise<{ tasks: number; watches: number; runs: number; queued: number }> =>
+    ): Promise<ArchivePreview> =>
       getJson(`/api/sessions/${encodeURIComponent(sessionId)}/archive-preview`),
     listSessionMessages: (
       sessionId: string,
@@ -383,13 +447,18 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue`;
       return options?.cache === false ? getJson(path) : getCachedJson(path);
     },
-    removeQueuedMessage: (
+    // `quiet`: tidying up after something that is done already, so a failure is the caller's alone.
+    removeQueuedMessage: async (
       sessionId: string,
       messageId: string,
-    ): Promise<{ removed: boolean }> =>
-      deleteJson(
-        `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}`,
-      ),
+      options?: { quiet?: boolean },
+    ): Promise<{ removed: boolean }> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(messageId)}`;
+      if (!options?.quiet) return deleteJson(path);
+      const { res, payloadJson } = await requestJson<{ removed: boolean }>(path, { method: 'DELETE' }, path, { handleError: false });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return payloadJson;
+    },
     sendQueuedNow: async (
       sessionId: string,
       messageId: string,

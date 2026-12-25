@@ -62,18 +62,89 @@ def accept(h, trial):
         return store.materialize_start_acceptance(conn, turn_id=trial, evidence={})
 
 
-def finish(h, trial, status="succeeded"):
-    _turn_reply(h, trial, "successor reply")
+def finish(h, trial, status="succeeded", reply="successor reply"):
+    if reply:
+        _turn_reply(h, trial, reply)
     ids = []
     with h.engine.begin() as conn:
         ids = store.accepted_agent_run_ids_for_turn(conn, trial)
         store.terminalize_turn(conn, trial, outcome="completed" if status == "succeeded" else "failed",
                                settled_by="terminal_result", evidence_kind="terminal_result",
-                               evidence={"settles_run": True, "result_text": "successor reply"})
+                               evidence={"settles_run": True, "result_text": reply})
     # Recovery must settle from this Turn even if the original dispatcher died.
     h.gate._reconcile_terminal_agent_runs()
     h.gate._reconcile_terminal_agent_runs()
     assert [h.requests.get_run(rid)["status"] for rid in ids] == [status] * len(ids)
+
+
+def test_only_the_waiting_sender_gets_the_quota_successor(callers):
+    h = callers
+    first = dispatch(h)
+    cut(h, _accept(h, first, finish=False))
+    other = dispatch(h, "sesC")
+    failed = _accept(h, other, finish=False)
+    finish(h, failed, "failed", "other failure")
+    assert h.requests.get_run(first.id)["wait_state"] == "waiting_for_quota"
+    trial = claim(h)
+    accept(h, trial)
+    with h.engine.connect() as conn:
+        assert store.accepted_agent_run_ids_for_turn(conn, failed) == [other.id]
+        assert store.accepted_agent_run_ids_for_turn(conn, trial) == [first.id]
+        text = store.get_turn(conn, trial)["dispatch_text"]
+        assert text.startswith("Your earlier Turn was cut at ")
+        assert "#<sesA>" in text and "sesC" not in text and "other failure" not in text
+    finish(h, trial)
+    assert [h.requests.get_run(rid)["result_text"] for rid in (first.id, other.id)] == ["successor reply", "other failure"]
+    assert [r.session_id for r in events(h, "waiting")] == ["sesA"]
+    assert not events(h, "stopped")
+    assert h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h))
+    receipt, = _notices(h)
+    assert receipt["session_id"] == "sesA" and receipt["prompt"].endswith("successor reply")
+    assert "other failure" not in receipt["prompt"]
+
+
+@pytest.mark.parametrize("kind", ["scheduled", "letter"])
+def test_completed_automation_does_not_answer_a_joined_question(callers, kind):
+    from core.scheduled_tasks_models import TaskExecutionRequest
+    from tests.test_delegation_safety_net import _person_input, _start_turn
+
+    h = callers
+    for tid in ("work", "question"):
+        with h.engine.begin() as conn:
+            _start_turn(conn, tid, [_person_input(conn, platform="avibe", delivery_id="msg_" + tid)])
+        cut(h, tid, source_label=tid, model_output_possible=tid == "work")
+    if kind == "scheduled":
+        other = TaskExecutionRequest(id="fire", request_type="scheduled", session_key="avibe::project::sesB",
+                                     session_policy="existing", session_id="sesB", agent_backend="vibey",
+                                     source_kind="scheduler", prompt="scheduled report")
+        h.requests.enqueue(other)
+        provenance = {other.id: {"platform_specific": {"task_trigger_kind": "scheduled", "task_execution_id": other.id}}}
+    else:
+        other = dispatch(h)
+        provenance = None
+    finish(h, _accept(h, other, finish=False, provenance=provenance), reply="a different answer")
+    trial = claim(h)
+    with h.engine.connect() as conn:
+        note = store.get_turn(conn, trial)["dispatch_text"]
+        assert "the quota of work ran out" in note
+        assert "Messages that came after it were cut too and are not answered yet." in note
+        assert "<silent>" not in note
+
+
+def test_silent_quota_success_does_not_quote_an_intervening_answer(callers):
+    h = callers
+    run = dispatch(h)
+    cut(h, _accept(h, run, finish=False))
+    other = dispatch(h, "sesC")
+    finish(h, _accept(h, other, finish=False), reply="a different answer")
+    trial = claim(h)
+    accept(h, trial)
+    finish(h, trial, reply="")
+    assert not h.requests.get_run(run.id)["result_text"] and not events(h, "stopped")
+    assert h.lane._notify(_pair(h))
+    receipt, = _notices(h)
+    assert receipt["session_id"] == "sesA" and receipt["prompt"].endswith("]")
+    assert "a different answer" not in receipt["prompt"]
 
 
 def test_failed_wait_leader_lookup_preserves_the_run(callers, caplog):
@@ -520,7 +591,7 @@ async def test_async_reservation_rollback_settles_before_completion(callers, mon
 
 
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
-@pytest.mark.parametrize("outcome", ["failed", "succeeded", "canceled", "external_stop", "self"])
+@pytest.mark.parametrize("outcome", ["failed", "succeeded", "silent", "canceled", "external_stop", "self"])
 def test_automatic_fire_uses_original_failure_owner_or_result_destination(callers, kind, outcome):
     from core.scheduled_tasks_models import TaskExecutionRequest
     from storage.background import snapshot_task_failure_owner
@@ -550,9 +621,20 @@ def test_automatic_fire_uses_original_failure_owner_or_result_destination(caller
         with h.engine.connect() as conn:
             assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))
         return
+    if outcome == "succeeded":
+        other = dispatch(h, "sesC")
+        finish(h, _accept(h, other, finish=False), "failed", "other failure")
     trial = claim(h)
     accept(h, trial)
+    if outcome == "silent":
+        finish(h, trial, reply="")
+        assert not h.requests.get_run(fire.id)["result_text"]
+        assert not h.bg.owed_failure_notice(fire.id) and not events(h, "stopped")
+        return
     finish(h, trial, "failed" if outcome == "self" else outcome)
+    if outcome == "succeeded":
+        assert h.requests.get_run(other.id)["result_text"] == "other failure"
+        assert not events(h, "stopped")
     saved = h.requests.get_run(fire.id)
     assert saved["deliver_key"] == "avibe::channel::sesC"
     assert saved["result_text"] == "successor reply"

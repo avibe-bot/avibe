@@ -2810,8 +2810,9 @@ class ReceiverOpensAgentInitiatedTurnTests(unittest.IsolatedAsyncioTestCase):
 
                 return _iterate()
 
+        client = _Client()
         await agent._receive_messages(
-            _Client(),
+            client,
             "session-empty-error",
             "/tmp/work",
             context,
@@ -2819,6 +2820,7 @@ class ReceiverOpensAgentInitiatedTurnTests(unittest.IsolatedAsyncioTestCase):
         )
 
         agent._handle_terminal_failure_result.assert_awaited_once_with(
+            client,
             context,
             composite_key,
             ANY,

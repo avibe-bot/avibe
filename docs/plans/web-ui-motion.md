@@ -127,7 +127,7 @@ curves also exposed as `ease-*` utilities through `@theme inline`.
 | `--motion-drift` | 30% | How far the page beneath drifts the other way on a push |
 | `--motion-scale-enter-sm` / `--motion-scale-enter` | 0.98 / 0.96 | The scale a large surface (a card) or an element enters from |
 | `--motion-scale-press` / `--motion-scale-press-control` | 0.97 / 0.94 | A pressed surface (card, row); a pressed control (button, chip) |
-| `--motion-scale-morph` | 0.6 | An icon trading places with another (Send ↔ Stop, a badge leaving) |
+| `--motion-scale-morph` | 0.6 | A badge or an icon leaving |
 | `--motion-scale-arm` | 1.15 | What a swipe uncovers grows its icon to once letting go would commit it (M7) |
 | `--motion-disclose-open-duration` / `--motion-disclose-close-duration` | 440 / 350 ms (move) | A disclosure in the transcript opening, and closing with its cross-fade (M3) |
 | `--motion-disclose-summary-duration` | 90 ms (enter) | What stands for a disclosure closed coming in after a fold that cross-fades into nothing (the running card's compact view, M3) |
@@ -300,12 +300,10 @@ reduced-motion form.
   optimistic row.
 - **Frames**: `motion/send/phone`, `phone-reduced`, `phone-failed`, `desktop`.
 
-### M2 · Send ↔ Stop, and the working bubble (P1)
+### M2 · The send button, and the working bubble (P1)
 
-- **Send → Stop**: Send scales to `--motion-scale-morph` and fades (`instant`,
-  exit), then Stop grows from it on `spring-snappy` while it fades in (`fast`). The queue-send
-  button that appears beside Stop when there is text enters the same way.
-  Stop → Send is the mirror.
+- **Send** stays where it is while the Agent works: a chat is stopped from the
+  ⋯ menu beside its title, not from the composer.
 - **Working bubble**: enters one beat (`--motion-beat`) after the message,
   growing in place from its top-left corner as every item on the left does
   (M3); it leaves by fading where the reply grows over it, or where the running
@@ -677,13 +675,7 @@ send (they change `ChatPage`).
 - **Not pinned.** When the reader is up in the history nothing glides. Sending
   from there still takes the reader to the new message, as optimistic send
   (#3261) shipped it; the message's entrance plays where it lands.
-- **The composer.** When Send and Stop trade places, the control that arrives
-  grows in where the other was, and the one that leaves goes at once (it is
-  unmounted, and the two share a place, so the trade reads as one control
-  changing). Each control is keyed as its own element; unkeyed, React turned
-  Stop's element into Send, which kept its finished animation and only
-  shifted colours. Nothing morphs as the composer first draws; the queue-send button
-  beside Stop always morphs in.
+- **The composer.** The send button is one element, working or not.
   The typed text clears at once instead of in the two beats M1 describes: the
   message rises from behind the composer's top edge, so the two never overlap.
 - **The queue strip** fades in, and a message queued from this tab rises into

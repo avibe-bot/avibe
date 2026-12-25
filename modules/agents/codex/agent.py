@@ -28,7 +28,7 @@ from core.backend_failure import emit_backend_failure
 from core.agent_input import AgentInputMetadata
 from core.caller_context import caller_env_for_platform_payload
 from core.agent_output import TurnEnd, TurnOutcome, emit_output
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
@@ -79,9 +79,12 @@ from modules.agents.runtime_generations import (
     RuntimeGenerationSet,
     RuntimeUnitStopping,
 )
+from modules.agents import native_quota
 from vibe.codex_config import (
     LEGACY_MANAGED_PROVIDER_IDS,
     MANAGED_PROVIDER_ID,
+    _load_auth,
+    _load_toml,
     codex_credential_identity,
 )
 from vibe.codex_launch_environment import codex_interpreter_path_fallback
@@ -159,6 +162,7 @@ class _LaunchInputs:
     env: Mapping[str, str] = field(repr=False)
     # Renewal epoch, binary and credential identity, and the cwd's inode.
     identity: Mapping[str, Any] = field(repr=False)
+    subscription: bool | None = None
 
 
 @dataclass(eq=False)
@@ -605,13 +609,15 @@ class CodexAgent(BaseAgent):
                     if binding is not None:
                         await binding.release()
 
-    async def _record_model_hub_native_failure(self, context: Any, diagnostic: str) -> bool:
+    async def _record_model_hub_native_failure(
+        self, context: Any, diagnostic: str, *, error_kind: str | None = None,
+    ) -> bool:
         router = getattr(self.controller, "model_hub_runtime", None)
         recorder = getattr(router, "record_native_failure", None)
         if not callable(recorder):
             return False
         try:
-            return bool(await recorder(context, diagnostic))
+            return bool(await recorder(context, diagnostic, error_kind=error_kind))
         except Exception:
             logger.warning("Failed to record Model Hub native cooldown", exc_info=True)
             return False
@@ -710,6 +716,10 @@ class CodexAgent(BaseAgent):
                     config=inputs.hub_config,
                 )
                 bind_launch(request.context, launch)
+            if not native_quota.admit(request.context, codex_inputs=inputs):
+                self._event_handler._release_stream_turn(request.context)
+                await self._remove_ack_reaction(request)
+                return
             binding = await self._acquire_generation(request.working_path, launch, inputs=inputs)
             bindings.append(binding)
             await self._move_session_to(binding.generation, request)
@@ -883,6 +893,9 @@ class CodexAgent(BaseAgent):
                 e,
                 resource_failure=resource_failure,
             )
+            output = terminal_output_for(request)
+            if getattr(transport, "_process", None) is not None and self._process_exited(transport):
+                output = process_ended(output)
             await emit_backend_failure(
                 self.controller,
                 request.context,
@@ -890,6 +903,7 @@ class CodexAgent(BaseAgent):
                 str(e),
                 display_text=error_text,
                 request=request,
+                output=output,
             )
             await self._remove_ack_reaction(request)
             # The turn never started (all retries failed) — release the
@@ -1310,9 +1324,10 @@ class CodexAgent(BaseAgent):
             return False
 
         transport = self.transport_for_session(request.base_session_id)
-        if not transport or not transport.is_alive:
+        if transport is None:
             request.stop_failure_reason = "runtime_unavailable"
             return False
+        process = getattr(transport, "_process", None)
 
         # Recorded BEFORE the RPC. Codex answers an interrupt with a
         # ``turn/completed`` notification the event worker may process while this
@@ -1322,10 +1337,19 @@ class CodexAgent(BaseAgent):
         # receipt, so the race can no longer swallow it.
         self._user_stopped_turn_ids.add(turn_id)
         try:
-            await transport.send_request(
-                "turn/interrupt",
-                {"threadId": thread_id, "turnId": turn_id},
-            )
+            if not transport.is_alive:
+                request.stop_failure_reason = await self._lost_interrupt_reason(process)
+                return False
+            try:
+                await transport.send_request(
+                    "turn/interrupt",
+                    {"threadId": thread_id, "turnId": turn_id},
+                )
+            except Exception as exc:
+                if transport.is_alive and not isinstance(exc, ConnectionError):
+                    raise
+                request.stop_failure_reason = await self._lost_interrupt_reason(process)
+                return False
             interrupted_request = self._event_handler.clear_pending(turn_id)
             stopped_by_user = self.consume_user_stop_intent(turn_id)
             if interrupted_request and stopped_by_user:
@@ -1364,6 +1388,19 @@ class CodexAgent(BaseAgent):
             # caller itself may be cancelled while the RPC is in flight. Never
             # let either path leave a stale turn id in this long-lived agent.
             self._user_stopped_turn_ids.discard(turn_id)
+
+    @staticmethod
+    async def _lost_interrupt_reason(process: asyncio.subprocess.Process | None) -> str:
+        # EOF can precede the child exit callback. Only the captured child's
+        # return code proves the Turn cannot continue, never a broken pipe.
+        if process is None:
+            return "interrupt_failed"
+        if process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        return "not_active" if process.returncode is not None else "interrupt_failed"
 
     def consume_user_stop_intent(self, turn_id: str) -> bool:
         """Claim the /stop intent for ``turn_id``; True for the first claimer only.
@@ -2175,7 +2212,15 @@ class CodexAgent(BaseAgent):
             env.get("HOME") or os.path.expanduser("~"),
             ".codex",
         )
+        home = Path(codex_home).expanduser()
+        auth, config = _load_auth(home / "auth.json"), _load_toml(home / "config.toml")
+        credential = codex_credential_identity(home, auth=auth, config=config)
+        try:
+            subscribed = native_quota.codex_subscription(auth, config, env, codex_config.extra_args)
+        except Exception:
+            subscribed = None
         return _LaunchInputs(
+            subscription=subscribed,
             hub_config=hub_config,
             binary=binary,
             extra_args=tuple(codex_config.extra_args),
@@ -2183,7 +2228,7 @@ class CodexAgent(BaseAgent):
             identity={
                 "epoch": self._runtime_epoch,
                 "binary": self._binary_identity(binary, env),
-                "credential": codex_credential_identity(Path(codex_home).expanduser()),
+                "credential": credential,
                 # A directory deleted and re-created under the same path leaves
                 # a running app-server in a dead inode (#561).
                 "cwd": [cwd, self._cwd_inode(cwd)],
@@ -4897,6 +4942,10 @@ class CodexAgent(BaseAgent):
         if callable(snapshot_generated_images):
             snapshot_generated_images(thread_id, request.base_session_id)
         turn_params["input"] = self._build_input(request)
+        windows = getattr(transport, "quota_windows", None)
+        if windows is not None:
+            request.context._codex_window_start = (windows.epoch, time.monotonic())
+            request.context._codex_window_reset = None
         mark_backend_dispatch_attempted(request.context)
         try:
             resp = await transport.send_request("turn/start", turn_params)
@@ -5110,6 +5159,13 @@ class CodexAgent(BaseAgent):
             if runtime is not None:
                 self._touch_runtime(runtime)
             self._touch_session_activity(request.base_session_id)
+        if runtime is not None and method in ("error", "turn/completed"):
+            from modules.agents.codex.quota_windows import refused_turn
+
+            if (tid := refused_turn(method, params)) and self._turn_registry.is_active_turn(tid):
+                windows = getattr(runtime.transport, "quota_windows", None)
+                if windows is not None:
+                    windows.attach(request.context)
         await self._event_handler.handle_notification(method, params, request)
         if runtime is not None and method == "turn/completed":
             # A turn that ends on a retiring generation may be its last work.

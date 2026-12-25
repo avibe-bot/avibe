@@ -384,6 +384,7 @@ def record_text(
     further_queries: Sequence[str] = (),
     notes: Sequence[str] = (),
     cited: Sequence[HostedSource] = (),
+    speaks_by_send: bool = False,
 ) -> str:
     """The model-facing text of one finished hosted call: its status line first, then everything it carries.
 
@@ -407,7 +408,7 @@ def record_text(
     lines.extend(notes)
     lines.extend(_numbered(record.sources))
     for image in record.images or ():
-        lines.extend(_image_lines(image))
+        lines.extend(_image_lines(image, speaks_by_send=speaks_by_send))
     if cited:
         lines.append("Posts cited in the answer:")
         lines.extend(_numbered(cited))
@@ -416,7 +417,7 @@ def record_text(
     return "\n".join(lines)
 
 
-def _image_lines(image: HostedImage) -> list[str]:
+def _image_lines(image: HostedImage, *, speaks_by_send: bool = False) -> list[str]:
     """A generated image as the model sees it: where it is saved and how to show it, never the bytes (§7.3). The
     model opens the file with ``read`` to inspect it, and links it in its reply when it wants to send it."""
 
@@ -426,9 +427,14 @@ def _image_lines(image: HostedImage) -> list[str]:
     lines = [f"Image saved: {image.path} ({', '.join(fact for fact in facts if fact)})"]
     path = Path(image.path)
     if path.is_absolute():
-        lines.append(
-            f"   Not sent automatically; to show it, include ![caption]({path.as_uri()}) in your reply."
-        )
+        if speaks_by_send:
+            from core.speaking_texts import T23_HOSTED_IMAGE_LINE
+
+            lines.append(T23_HOSTED_IMAGE_LINE.format(uri=path.as_uri()))
+        else:
+            lines.append(
+                f"   Not sent automatically; to show it, include ![caption]({path.as_uri()}) in your reply."
+            )
     if image.bytes is not None and image.bytes > MAX_INLINE_IMAGE_BYTES:
         lines.append(
             f"   It is over the {format_size(MAX_INLINE_IMAGE_BYTES)} inline image limit, so read cannot show it."
@@ -499,7 +505,9 @@ def _unit(block: HostedToolBlock) -> tuple[dict[str, Any], tuple[str, ...]]:
     return arguments, ()
 
 
-def _unit_text(block: HostedToolBlock, *, cited: Sequence[HostedSource], pending: str) -> str:
+def _unit_text(
+    block: HostedToolBlock, *, cited: Sequence[HostedSource], pending: str, speaks_by_send: bool = False,
+) -> str:
     """The text one hosted call goes back as, in either portable form: ``pending`` for a call cut off with its turn,
     else its record with every line attached to it."""
 
@@ -508,15 +516,30 @@ def _unit_text(block: HostedToolBlock, *, cited: Sequence[HostedSource], pending
     arguments, notes = _unit(block)
     query = arguments.get("query") or arguments.get("prompt")
     further = (block.action.queries or ())[1:]
-    return record_text(block.tool, block.record, query=query, further_queries=further, notes=notes, cited=cited)
+    return record_text(
+        block.tool,
+        block.record,
+        query=query,
+        further_queries=further,
+        notes=notes,
+        cited=cited,
+        speaks_by_send=speaks_by_send,
+    )
 
 
-def in_place_text(block: HostedToolBlock, *, cited: Sequence[HostedSource] = ()) -> str:
+def in_place_text(
+    block: HostedToolBlock, *, cited: Sequence[HostedSource] = (), speaks_by_send: bool = False,
+) -> str:
     """A hosted call replaced in place by one text block (§4.4); its status always shows."""
 
     arguments, _ = _unit(block)
     query = arguments.get("query") or arguments.get("prompt")
-    return _unit_text(block, cited=cited, pending=f"[{block.tool}: {json.dumps(query, ensure_ascii=False)}] (no result)")
+    return _unit_text(
+        block,
+        cited=cited,
+        pending=f"[{block.tool}: {json.dumps(query, ensure_ascii=False)}] (no result)",
+        speaks_by_send=speaks_by_send,
+    )
 
 
 class PortableHosted(NamedTuple):
@@ -537,6 +560,7 @@ def portable_hosted(
     interrupted: str,
     parallel_group: bool = False,
     omit_pending: bool = False,
+    speaks_by_send: bool = False,
 ) -> dict[int, PortableHosted]:
     """Each hosted call of a replayed response in portable form (§4.4, §5), keyed by the block's identity.
 
@@ -567,11 +591,13 @@ def portable_hosted(
             plan[id(block)] = PortableHosted("omit")
             continue
         if in_place:
-            plan[id(block)] = PortableHosted("in_place", text=in_place_text(block, cited=cited))
+            plan[id(block)] = PortableHosted(
+                "in_place", text=in_place_text(block, cited=cited, speaks_by_send=speaks_by_send)
+            )
             continue
         arguments, _ = _unit(block)
         failed = block.record.status in ("failed", "incomplete", "pending")
-        text = _unit_text(block, cited=cited, pending=interrupted)
+        text = _unit_text(block, cited=cited, pending=interrupted, speaks_by_send=speaks_by_send)
         plan[id(block)] = PortableHosted("call", block.tool, arguments, text, failed)
     return plan
 

@@ -19,7 +19,7 @@ ADAPTERS: dict[ProtocolName, type[ProviderAdapter]] = {
     "openai_responses": OpenAIResponsesAdapter,
 }
 
-def sent_effort(protocol: str, model_id: str, effort: str) -> str | None:
+def sent_effort(protocol: str, model_id: str, effort: str, *, google_subscription: bool = False) -> str | None:
     """The effort token a request on ``protocol`` to ``model_id`` carries for ``effort``, exactly as the adapter sends
     it: at ``output_config.effort`` (Anthropic), ``reasoning.effort`` (Responses), ``reasoning_effort`` (Chat), or the
     thinking level a Gemini request's ``thinkingConfig`` carries, a budget named by the effort it stands for
@@ -32,7 +32,7 @@ def sent_effort(protocol: str, model_id: str, effort: str) -> str | None:
     if protocol == "openai_chat":
         return openai_chat.sent_effort(effort)
     if protocol == "google":
-        return google.sent_effort(model_id, effort)
+        return google.sent_effort(model_id, effort, subscription=google_subscription)
     raise ValueError(f"unsupported provider protocol: {protocol}")
 
 

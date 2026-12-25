@@ -61,13 +61,24 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 - `https://dl.avibe.bot/<root>index/releases.json` is the repository's release
   index: `Cache-Control: public, max-age=60`.
 - `https://dl.avibe.bot/latest/Avibe_<target>.<ext>` is a stable download
-  link for people, not clients: a copy of `Avibe_<version>_<target>.<ext>`
-  (`.dmg` and `.exe` installers) from the highest-SemVer stable `vX.Y.Z`
-  release that is visible in the index and ships all three supported installer
-  names. Extra installer-like names never get aliases. Its bytes change when
-  that release changes, so it carries
+  link for people, not clients:
+  - Desktop installers: a copy of `Avibe_<version>_<target>.<ext>`
+    (`.dmg` and `.exe` installers) from the highest-SemVer stable `vX.Y.Z`
+    release that is visible in the index and ships all three supported
+    installer names.
+  - Android release APK: `https://dl.avibe.bot/latest/Avibe_android.apk`
+    (`Content-Type: application/vnd.android.package-archive`) and
+    `https://dl.avibe.bot/latest/Avibe_android.apk.sha256`
+    (`Content-Type: text/plain`), copied from
+    `releases/android-v<versionName>-<versionCode>/Avibe_<versionName>-<versionCode>_android.apk`
+    and `.apk.sha256` of the highest published
+    `android-v<versionName>-<versionCode>` release (ordered by semantic
+    `versionName` then integer `versionCode`, independent of desktop `vX.Y.Z`
+    releases) that ships both exact names.
+  Extra installer-like or APK-like names never get aliases. Alias bytes change
+  when the selected release changes, so they carry
   `Cache-Control: public, max-age=60` and
-  `Content-Disposition: attachment; filename="Avibe_<version>_<target>.<ext>"`.
+  `Content-Disposition: attachment; filename="<versioned asset name>"`.
   Only Avibe's root has `latest/`; clients keep using versioned URLs.
 - Other top-level prefixes are reserved and never touched by the release
   mirror (for example a future `thirdparty/` for install-script dependencies).
@@ -128,12 +139,18 @@ only the releases that `vibe/ripgrep_runtime_manifest.json` and
 
 ### Retention
 
-- Avibe keeps canonical `model-hub-engine-vX.Y.Z-N`, `git-runtime-vX.Y.Z-N`
-  and `direct-transport-vX.Y.Z-N` releases as objects only (positive build
-  number). They never enter the release index, notifications or `latest/`, or
-  consume RC retention slots. Git and direct transport select archive URLs by
-  packaged manifest and verify their hashes; engines use the signed channel and
-  manifest. A matching tag is not authorization to install a runtime.
+- Avibe keeps canonical `model-hub-engine-vX.Y.Z-N`, `git-runtime-vX.Y.Z-N`,
+  `direct-transport-vX.Y.Z-N` and `android-vX.Y.Z-N` releases as objects only
+  (canonical `X.Y.Z` SemVer and positive build number / Android `versionCode`).
+  None of them enter the release index, desktop/CLI update notifications, or
+  desktop `latest/` aliases, or consume RC retention slots. Git and direct
+  transport select archive URLs by packaged manifest and verify their hashes;
+  engines use the signed channel and manifest; Android releases are published
+  as silent prereleases by `.github/workflows/android-release.yml` (separate
+  from the `android-release` signing job and `release-mirror` R2 credentials)
+  and populate only `latest/Avibe_android.apk` and
+  `latest/Avibe_android.apk.sha256`. A matching tag is not authorization to
+  install a runtime.
 - Other Avibe tags are named in a warning and skipped before asset validation.
   Previously published objects under now-ignored tags (including Iroh Apple,
   whose iOS build reads pinned GitHub URLs directly) are left in place, not
@@ -173,9 +190,9 @@ reconciles each mirrored repository against its own root:
    investigates; the hourly job never heals a changed URL. Upload missing assets
    only after verifying downloaded size and SHA-256. New names may be attached
    later; release body edits still update the index's notification policy.
-4. For Avibe, copy each `latest/` installer whose recorded sha256 differs
-   from its source inside the bucket, after the source is verified or
-   uploaded.
+4. For Avibe, copy each `latest/` desktop installer and Android APK / `.sha256`
+   whose recorded sha256 differs from its source inside the bucket, after the
+   source is verified or uploaded.
 5. Before removing the last record of an asset, preserve its digest in
    `<root>index/retired-asset-digests.json`. Recreating a release with the same
    tag and name still has to match, even if a run pruned its old object in
@@ -206,14 +223,45 @@ remain eligible; a newly attached installer is withheld. Existing mirror pins
 still enforce the original SHA-256 and fail the root on replacement. The
 mirror neither authenticates non-Desktop names nor frees a name on GitHub.
 
+### First publication of Android release APKs
+
+Before mirroring or promoting an unpinned `android-v<versionName>-<versionCode>`
+release, the mirror authenticates the downloaded APK and sidecar bytes without
+holding any signing secrets (`scripts/release_mirror_android.py`):
+
+- The `.apk.sha256` sidecar's size, GitHub digest, and downloaded bytes must
+  equal the exact canonical line `<apk_sha256>  Avibe_<versionName>-<versionCode>_android.apk\n`.
+- The APK must pass `aapt dump badging` as non-debuggable `bot.avibe.android`
+  with exact `(versionName, versionCode)` matching the tag, pass `zipalign -c -P 16 4`,
+  and pass `apksigner verify --verbose --print-certs` with a single signer,
+  APK Signature Scheme v2 verified, and certificate SHA-256 matching the
+  committed public production release certificate pin
+  (`scripts/android_apk_verify.py`).
+
+Unverified, forged, or incomplete new, unpinned Android release candidates are
+withheld before pinning or promotion, leaving `latest/Avibe_android.apk` and
+`latest/Avibe_android.apk.sha256` unchanged while normal writes for other
+releases proceed and the run exits nonzero. If an already-pinned Android
+release later loses a required asset or leaves GitHub, the highest-complete
+selector rolls `latest/Avibe_android.apk` and `.sha256` back to the next
+highest complete Android release (or removes stale Android `latest/` aliases
+when none remain), consistent with desktop `latest/` semantics, while retired
+asset digests remain pinned. Never replace an asset on an already-mirrored
+Android release (same immutability rule as engine releases: replacing mirrored
+bytes halts the Avibe mirror until the original bytes are restored, blocking
+desktop updates meanwhile); always raise `versionCode` for a new tag instead.
+Extra unpinned filenames on `android-v*` tags are withheld with a warning.
+
 Roots are disjoint, so a repository that fails does not stop the others; the
 run fails after all of them were tried.
 
 Triggers: completion of the release-publishing workflows (assets are uploaded
-with `GITHUB_TOKEN`, which does not emit release events), an hourly schedule
-as the safety net and the only trigger for the other repositories' releases, and
-manual dispatch with an optional dry run. A dry run reports the plan without
-writing and still fails when published bytes changed.
+with `GITHUB_TOKEN`, which does not emit release events; for `Android release
+APK`, only successful `workflow_dispatch` runs reconcile, skipping PR build
+checks), an hourly schedule as the safety net and the only trigger for the
+other repositories' releases, and manual dispatch with an optional dry run. A
+dry run reports the plan without writing and still fails when published bytes
+changed.
 
 Credentials are the `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, and
 `R2_SECRET_ACCESS_KEY` repository secrets. They can write and delete every

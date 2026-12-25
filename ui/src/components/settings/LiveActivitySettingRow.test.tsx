@@ -23,7 +23,14 @@ function mount(capabilities: Record<string, number> = {}, systemEnabled = true) 
   return { call, update };
 }
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
-it.each([{}, { liveActivities: 1 }, { liveActivities: 2 }, { lockScreenProgress: 0 }])('hides the device setting for capabilities %j', (capabilities) => {
+it.each([
+  {},
+  { liveActivities: 1 },
+  { liveActivities: 2 },
+  { lockScreenProgress: 0 },
+  { turnObservation: 1 },
+  { turnObservation: 1, lockScreenProgress: 0 },
+])('hides the device setting for capabilities %j', (capabilities) => {
   const { call } = mount(capabilities);
   expect(screen.queryByRole('switch', { name: 'liveActivity.title' })).toBeNull();
   expect(call).not.toHaveBeenCalled();

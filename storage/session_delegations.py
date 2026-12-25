@@ -467,7 +467,7 @@ def dispatched_turn_reply(conn: Connection, run_id: str) -> str:
     from storage.message_deliveries import turn_last_reply
 
     turn = conn.execute(dispatched_turn_query(run_id)).mappings().first()
-    if turn is None:
+    if turn is None or _object(turn["terminal_evidence_json"]).get("speaks_by_send") is True:
         return ""
     # The final reply a Turn ends with is in its terminal evidence; a Turn that ends
     # without one records the last reply it delivered (``record_turn_reply``).

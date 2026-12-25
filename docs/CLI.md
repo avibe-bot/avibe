@@ -141,40 +141,61 @@ linked titles and names. Without a caller Session (a person at a terminal) it
 shows the Bots and every live Session, as before.
 
 ```bash
-vibe who                      # your tree: what waits on you, what you dispatched, what you wait on
-vibe who --all                # the tree, then the Bots and every other Session live or active in the last 24 hours
-vibe who --bot product        # one Bot: its matters and the Sessions it dispatched
-vibe who --session-id ses3eqbd6mtfe   # one Session with every field
+vibe who                      # your tree: what waits on you, open dispatches, active in the last 6 hours, what you wait on
+vibe who product              # one Bot: its matters, open dispatches, and peers active in the last 6 hours
+vibe who product --all        # same Bot card with up to 100 matters and 24 hours of recent peers
+vibe who ses3eqbd6mtfe        # one Session with every field
+vibe who --q quota            # search visible Bots and Sessions active in the last 24 hours matching any word
+vibe who --all                # the tree, then Bots and every other Session (one line each, split by 6h / 24h)
 vibe who --json               # the same rows as data
 vibe who set 'Waiting for review on PR 4539'   # this Session's own line
 vibe who set - <<'MSG_END'                         # the same line, read from stdin
 Waiting for `vibe agent run` reviewers on PR 4539
 MSG_END
 vibe who set --clear
+vibe who set --when - <<'MSG_END'                  # when others should wake this Session and when a message can wait (<= 200 chars; empty removes it)
+now if something is broken, else later
+MSG_END
 ```
 
-A Session's `doing` is its own line when it has set one recently. Otherwise it
-is the goal: the first line of the message that started the Session or last
-redirected it. An own line is current until the Session has done three more Turns
-or two more hours of activity. After that the goal is shown again and the line is
-marked `possibly stale`. `last` is the first sentence of the latest reply.
-`waits` lists the Session's armed Watches and Tasks and the Sessions it
-dispatched that are still open. Text from conversations is redacted as in the
+A Session's `doing:` is its own line when it has set one recently. Otherwise it
+shows `last asked:` (one quoted, cut line of the message that started the Session
+or last redirected it, omitted when no message backs it). An own line is current until the Session has done three
+more Turns or two more hours of activity. After that `last asked:` is shown again
+and the line is marked `possibly stale`. `last` is the first sentence of the
+latest reply. `waits` lists the Session's armed Watches and Tasks and the Sessions
+it dispatched that are still open. Text from conversations is redacted as in the
 transcript. An unnamed message Task shows a short preview instead of its ID. A
 permanent Bot Session has no `from`: a message to a Bot does not start its Session.
+When a Session or Bot has set a `--when` card, `when:` appears on explicit address
+lookups (`vibe who ADDRESS`, `--bot`, `--session-id`, or `ADDRESS/NUMBER`) and
+never in lists or `--q` search.
 
-`--bot` also lists dispatched Sessions that have answered but are still live or
-were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
+`--bot HANDLE` and `--session-id ID` remain accepted as aliases for positional
+`ADDRESS` (an existing Session id shadows a Bot handle of the same spelling).
+A Bot card separates open/live dispatches (`dispatched, still open`) from idle
+peers active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
 open-matters index in `AGENTS.md`; one bullet can list several `name: target`
-entries separated by semicolons.
+entries separated by semicolons. `ADDRESS/NUMBER` drops `/NUMBER`. `--q WORDS`
+searches strictly the caller's visible projection across Bots and all Sessions
+active in the last 24 hours (title, `doing:`, `last asked:`, project, and Bot
+matters) — never latest replies, raw message history, or private topics.
 
 `--json` for the default view returns `you`, `waiting_on_you`, `dispatched`,
-`waiting_on` and `others`; `bots` and `sessions` (the old lists) come with
-`--all` or when there is no caller Session. Each Session row carries `backend`.
+`recent_dispatched`, `waiting_on` and `others`; `bots` and `sessions` (with
+`yours`, `live`, `recent_6h`, `recent`) come with `--all` or when there is no
+caller Session. Each Session row carries `backend`.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the
 instance Owner.
+
+For a Bot with a mailbox on an Avibe where letters are enabled, `vibe who` also
+lists its own addresses (with the writing address first), `vibe who --bot HANDLE`
+shows another Bot's writing address when open, and `vibe who --all` adds the
+friends on other Avibes at the end. `vibe who add ADDRESS --say TEXT` proposes a
+friend on another Avibe to your user (at most 100 characters in one line), and
+`vibe who remove ADDRESS` takes back a friend request you proposed.
 
 ### Changes run in the service
 
@@ -463,7 +484,7 @@ session and observation state are keyed by Avibe Session and are retired when
 the Session is explicitly ended or archived, rather than at every Turn
 boundary.
 
-On a Mac with **Allow full desktop control** enabled, any active Turn can use
+On macOS or Windows with **Allow full desktop control** enabled, any active Turn can use
 `vibe computer observe desktop --json` and `vibe computer desktop-input` for
 verified clicks, pointer movement, drags (including across windows and
 displays), and keyboard input. The window-scoped `vibe computer drag` command
@@ -478,6 +499,7 @@ recalls earlier work in this Session or any other.
 ```bash
 vibe data query --sql "select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc" --format text
 vibe data query --sql "select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc" --format text
+vibe data query --sql "select session_id, at, role, text from transcript where number = 50431" --format text
 vibe data query --sql "select started_at, input, reply from turns where session_id = 'sesk8m4q2p7x' order by started_at" --format text
 vibe data query --sql "select session_id, title from sessions where parent_session_id = 'sesk8m4q2p7x'"
 vibe data query --sql "select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'"
@@ -496,7 +518,7 @@ views described below; they do not create database tables:
 | --- | --- | --- |
 | `digests` | `session_id`, `title`, `agent_name`, `last_active_at`, `parent_session_id`, `digest_at`, `mind`, `memo`, `now`, `text` | One row per Session that has something to say: what it is about and where it stands. For a Vibey Session that has written a checkpoint, the latest checkpoint's memory, written at `digest_at`: `mind` (for whom and why, goals, key decisions, lessons), `memo` (the user's own words it keeps), and `now` (progress and next steps); `text` holds all three. Otherwise `text` is the Session's first input and latest reply. |
 | `sessions` | `session_id`, `title`, `agent_name`, `backend`, `model`, `status`, `workdir`, `created_at`, `last_active_at`, `parent_session_id` | One row per Session. `parent_session_id` is the Session whose Agent started it with `vibe agent run`. |
-| `transcript` | `session_id`, `at`, `role`, `kind`, `text`, `turn_id`, `message_id` | Every message with text, in delivery time `at`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply. |
+| `transcript` | `session_id`, `at`, `role`, `kind`, `text`, `turn_id`, `message_id`, `number` | Every message with text, in delivery time `at`. `role` is `user`, `agent`, or `harness` (input Avibe delivered: another Agent's brief, a callback, a Watch or Task); `kind` is the message type, such as `result` for an Agent's reply; `number` is the message number as in `product/50431`, `NULL` where there is none. |
 | `turns` | `session_id`, `turn_id`, `started_at`, `ended_at`, `outcome`, `input`, `reply` | One row per recorded Agent Turn: the text it was given and its final reply. Older history without Turn records is in `transcript`. |
 | `_cache_rows` | Internal source view for cache diagnostics | Response, attempt, and fork-turn rows normalized before `cache_requests`; use `cache_requests` for a stable public shape. |
 | `request_uploads` | `request_id`, `session_id`, `turn_id`, `at`, `purpose`, `successful_wires` | Completed Vibey adapter POSTs, including sessionless calls. Expand the JSON array for measured body bytes and serving Source; `NULL` means unknown. Receipt-only rows do not enter cache statistics. |
@@ -892,7 +914,7 @@ any `notes`:
   or stop it. The Turn keeps its tool list and system prompt until it ends.
 - `applies_from: "next_turn"` on a Claude Code, Codex, OpenCode, or Antigravity Session. A
   running Turn keeps its settings, and so does a message that joins it, so
-  send the next message with `vibe agent run --session-id <id> --queue`, or
+  send the next message with `vibe send <id> --when next`, or
   stop the Turn with `vibe runs cancel <run-id>` first.
 
 Like the Web picker, a new model whose
@@ -1195,7 +1217,9 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
 - `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
   `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
   sent to your Session. An existing Session id shadows a Bot handle of the same
-  spelling.
+  spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
+  to answer that letter) sends a sealed letter to a friend on another Avibe;
+  `--when` other than `now` and `--no-reply` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
   up to 30 days until the receiver reads its inbox without waking it (requires
@@ -1205,8 +1229,10 @@ vibe send sesr3l8q5w2n7 --no-reply --text-file brief.md
   wanted.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
-  50414` when answering). If older messages from your Session are still waiting
-  at that receiver, a second line lists the newest 5 (with dates when not from
+  50414` when answering). If the receiver has set a `--when` card (shown once
+  per pair and again after a change), the next line prints
+  `product's when: ...`. If older messages from your Session are still waiting
+  at that receiver, a further line lists the newest 5 (with dates when not from
   today, plus `and N older` when more exist) and points to
   `vibe outbox withdraw NUMBER`. Refusals (`Not sent: ...`) and uncertain
   outcomes (`Not certain: ...`, exit 1; inside a Session, points to
@@ -1242,15 +1268,19 @@ vibe inbox read product/50414
   never searched; if any exist, an extra line reports how many were skipped.
 - Every list shows up to the newest 50 rows; if older ones exist, the last line
   reports how many were omitted (`N older ones not shown. Add an ADDRESS or --q
-  to narrow it.`).
+  to narrow it.`). For a Bot with a mailbox: Letters have a limit of their own
+  beside it, the newest 50; a blocked friend's are the first to be left out.
 - `vibe inbox read [ADDRESS]` reads unread messages (or rereads one by `NUMBER`
   or `ADDRESS/NUMBER`) and prints the full text (quoting any body line that
   starts with one of Avibe's own header forms with `> `, leaving all other lines
   untouched). Each header includes `, answers your NUMBER` when answering and a
-  second `[No reply needed.]` line when sent with `--no-reply`; if the text of
+  second `[No reply needed. ...]` line when sent with `--no-reply`; if the text of
   an older read message has been erased, it prints `The text of NUMBER is no
   longer kept.`. `read` is always the verb; a Bot named `read` is addressed by
-  its Session id (`ses_read`).
+  its Session id (`ses_read`). For a Bot with letters, incoming letters appear
+  in the same lists (including `blocked` for unread letters from a blocked
+  friend, and `*@harbor` filters) and are printed marked and every line quoted
+  in `vibe inbox read`.
 
 ### `vibe outbox`
 
@@ -1277,12 +1307,16 @@ vibe outbox withdraw product/50415
   back a message the receiver has not received yet and erases its stored text.
   Repeated withdrawal reports `Withdrawn already: ...`; refusals distinguish
   whether the receiver already has it, it is being handed over now, or its
-  delivery is not certain.
+  delivery is not certain. For a Bot with letters, outgoing letters share the
+  same list (with an indented reason line under `not delivered` and
+  `not certain`), and can be withdrawn only until they leave this Avibe.
 
 ### `vibe agent run`
 
-Run an Agent directly. Runs are async by default and do not store a scheduled
-task definition. Use `--sync` only when the terminal should wait for completion.
+Start an Agent on a job in a fresh or forked Session. Runs are async by default and
+do not store a scheduled task definition. Use `--sync` only when the terminal should
+wait for completion. To write to a Bot or an existing Session, use
+[`vibe send`](#vibe-send); `--bot` and `--session-id` do the same here and still work.
 
 This command needs the running service; see
 [Changes run in the service](#changes-run-in-the-service).
@@ -1293,17 +1327,10 @@ Review the latest deployment result.
 MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
-The export finished. Share the summary.
-MSG_END
-vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
-vibe agent run --bot cso --message-file - <<'MSG_END'
-Review the new login flow for security risks.
-MSG_END
 vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
 Explore this alternate fix from the current context.
 MSG_END
-vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
+vibe agent run --sync --bot cso --message 'Is the new login flow ready to ship?'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
 ```
@@ -1359,13 +1386,15 @@ shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
 The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
-`no_reply` is included when set. `waiting` lists older messages from your
+`no_reply` is included when set. `when` carries the receiver's `--when` card
+on the first message from your Session to that receiver and again after the card
+changes. `waiting` lists older messages from your
 Session still waiting at that receiver (`number`, `at`) when any exist. `--sync`
 replaces this with the finished run record; historical callback fields remain
 readable in stored records.
 
 Successful final callbacks are retired. The target's input tells it to
-report to the sender with `vibe agent run` when the work is done, it needs a
+report to the sender with `vibe send` when the work is done, it needs a
 decision, or a problem changes the plan, except when the sender is a Session
 that the receiver itself dispatched. If the target handles the message without
 writing back, Avibe sends the sender one read receipt once the target is idle
@@ -1376,9 +1405,10 @@ not an explicit progress or completion report. Failed, cancelled, or interrupted
 runs still send an immediate notice to their caller Session.
 
 Use `--no-reply` with an existing `--session-id` or `--bot` for informational work:
-the receiver sees `[No reply needed.]`, and that message does not open or
-re-arm a delegation, but it closes an existing reverse delegation, and emits no
-read receipt. It does not disable failure notices. Combining it with
+the receiver sees `[No reply needed. If you do not do it, tell the sender.]`
+(only `[No reply needed.]` when no Session sent it), and that message does not
+open or re-arm a delegation, but it closes an existing reverse delegation, and
+emits no read receipt. It does not disable failure notices. Combining it with
 `--sync` or a new/forked Session is a usage error.
 
 `--callback`, `--callback-session-id`, and `--no-callback` are accepted no-ops,
