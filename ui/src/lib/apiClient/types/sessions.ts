@@ -297,6 +297,8 @@ export type WorkbenchMessage = {
   id: string;
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
+  /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
+  removed?: boolean;
   scope_id: string | null;
   session_id: string | null;
   platform: string;
@@ -337,7 +339,8 @@ export type WorkbenchMessage = {
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;
-  /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. */
+  /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
+   *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;
   /** Why, on an `unsent` row, in the reader's language, where a person can do something about it. */
   error?: { message?: string } | null;

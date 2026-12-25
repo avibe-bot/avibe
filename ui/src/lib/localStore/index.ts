@@ -921,7 +921,8 @@ async function flushStreamRows(): Promise<void> {
  *  range when the stream that carried it has been continuous since that range
  *  was verified. Rapid arrivals are coalesced into one transaction. */
 export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefined): Promise<void> {
-  if (!row || !isRow(row) || !row.session_id || !isStoredTranscriptRow(row)) return Promise.resolve();
+  if (!row?.session_id || typeof row.id !== 'string') return Promise.resolve();
+  if (!row.removed && (!isRow(row) || !isStoredTranscriptRow(row))) return Promise.resolve();
   const sessionId = row.session_id;
   // Not a read: an arriving row does not make its own session one worth keeping.
   const ticket = ticketFor(sessionId, Date.now());
@@ -932,7 +933,8 @@ export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefin
     const existing = pendingStreamRows.get(row.id);
     if (existing) {
       if (
-        shouldAcceptIncomingRevision(existing.row, row) &&
+        !existing.row.removed &&
+        (row.removed || shouldAcceptIncomingRevision(existing.row, row)) &&
         ticket.observedAt >= existing.ticket.observedAt
       ) {
         existing.row = row;
@@ -990,6 +992,7 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
       const writtenBySession = new Map<string, WorkbenchMessage[]>();
       const movedOutSessions = new Set<string>();
+      const removedBySession = new Map<string, string[]>();
 
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i]!;
@@ -1005,6 +1008,16 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
         const admitted = readPending(sessionId)
           && (forgottenAt == null || (pendingReads.get(sessionId) ?? 0) > forgottenAt);
         const existing = existingRows[i];
+        // Taken away for good, whatever copy is held; an older answer cannot bring it back.
+        if (row.removed) {
+          messages.delete(row.id);
+          tombstones.put({ id: row.id, sessionId, observedAt: ticket.observedAt } satisfies Tombstone);
+          if (existing) {
+            write.sessionDelta.set(existing.sessionId, (write.sessionDelta.get(existing.sessionId) ?? 0) - existing.bytes);
+            removedBySession.set(existing.sessionId, [...(removedBySession.get(existing.sessionId) ?? []), row.id]);
+          }
+          continue;
+        }
         if (!current && !admitted) {
           // A session the store does not keep. The row may still have moved here
           // from one it keeps (``promote_suppressed_native_message`` rebinds rows):
@@ -1043,12 +1056,20 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       for (const sessionId of writtenBySession.keys()) {
         finalRangesBySession.set(sessionId, rangesBySession.get(sessionId)?.ranges ?? []);
       }
-      return { writtenBySession, finalRangesBySession, movedOutSessions, sessionHasChrome };
+      return { writtenBySession, finalRangesBySession, movedOutSessions, removedBySession, sessionHasChrome };
     });
 
     if (!committed) continue;
-    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0) wroteAny = true;
+    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0 || committed.removedBySession.size > 0) wroteAny = true;
     if (generation === hotGeneration && getLocalSnapshotPrincipal() === reader) {
+      for (const [removedFrom, gone] of committed.removedBySession) {
+        // Out of memory at once, and out of a read that began before this: it finds a newer patch.
+        hotPatches.set(removedFrom, (hotPatches.get(removedFrom) ?? 0) + 1);
+        const held = hot.get(removedFrom);
+        if (!held) continue;
+        hot.set(removedFrom, { ...held, messages: held.messages.filter((message) => !gone.includes(message.id)) });
+        refreshHot(removedFrom);
+      }
       for (const movedSessionId of committed.movedOutSessions) {
         if (hot.has(movedSessionId)) refreshHot(movedSessionId);
       }

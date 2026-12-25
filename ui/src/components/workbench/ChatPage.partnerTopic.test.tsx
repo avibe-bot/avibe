@@ -18,6 +18,7 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localS
 const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
+    removeQueuedMessage: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
     getCachedSessionDraft: vi.fn(),
     getSession: vi.fn(),
@@ -372,6 +373,147 @@ describe('a topic with a partner', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    describe('and that he stopped before that', () => {
+      const unsent = () => document.querySelector('[data-unsent]');
+      const again = () => screen.getByRole('button', { name: 'chat.queue.unconfirmed.sendAgain' });
+      const remove = () => screen.getByRole('button', { name: 'chat.queue.unconfirmed.remove' });
+      const accepted = (body: Record<string, unknown> = {}) => ({
+        ok: true, status: 201, json: async () => ({ ...mine(), id: 'u2', draft_advanced: false, ...body }),
+      });
+
+      it('says at once that it did not go out, and nothing goes by itself', async () => {
+        mount(topic, [mine({ delivery_pending: true })]);
+        await screen.findByText('Can you hear me?');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        expect(unsent()!.textContent).toContain('chat.queue.unconfirmed.unsent');
+        expect(mark()).toBeNull();
+        expect(mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toEqual([]);
+      });
+
+      it('sends it again under an id of its own, once, and the old one goes', async () => {
+        mocks.apiFetch.mockResolvedValue(accepted());
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        const button = again();
+        await act(async () => { button.click(); button.click(); });
+        const posts = mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST');
+        expect(posts).toHaveLength(1);
+        expect(JSON.parse(String(posts[0][1].body))).toMatchObject({
+          text: 'Can you hear me?', keep_draft: true, metadata: { client_message_id: 'resend:u1' },
+        });
+        expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1', { quiet: true });
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+      });
+
+      it('keeps to the new one when the answer to the send was lost, and tidies the old one away', async () => {
+        mocks.apiFetch.mockRejectedValue(new Error('offline'));
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        expect(unsent()).toBeTruthy();
+        // It was taken all the same: the row says so.
+        act(() => mocks.events!.onMessageNew({ ...mine({ metadata: { client_message_id: 'resend:u1' } }), id: 'u2' }));
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+        await waitFor(() => expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1', { quiet: true }));
+      });
+
+      it('goes when the new one stands here, also if it was known to be unsent before its row was', async () => {
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
+        act(() => mocks.events!.onMessageNew({ ...mine({ metadata: { client_message_id: 'resend:u1' } }), id: 'u2' }));
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+      });
+
+      it('sends a spoken message again as a spoken one', async () => {
+        mocks.apiFetch.mockResolvedValue(accepted());
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true, metadata: { input: 'voice' } })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        const post = mocks.apiFetch.mock.calls.find(([, init]) => init?.method === 'POST')!;
+        expect(JSON.parse(String(post[1].body)).metadata).toMatchObject({ input: 'voice', client_message_id: 'resend:u1' });
+      });
+
+      it('says so too when that was known before the row stood here', async () => {
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
+        expect(unsent()).toBeTruthy();
+      });
+
+      it.each([
+        ['on its row', { unsent: true }, false],
+        ['before its row stood here', { delivery_pending: true }, true],
+      ])('goes out as a new message when he types the same words again, known to be unsent %s', async (_name, fields, early) => {
+        mocks.apiFetch.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(accepted());
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        const sent = () => mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST')
+          .map(([, init]) => JSON.parse(String(init.body)).metadata.client_message_id as string);
+        await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
+        const [first] = sent();
+        // It had reached the instance, and he stopped before the partner had it.
+        if (early) act(() => mocks.events!.onMessageUpdated(mine({ unsent: true, metadata: { client_message_id: first } })));
+        act(() => mocks.events!.onMessageNew(mine({ ...fields, metadata: { client_message_id: first } })));
+        await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
+        expect(sent()).toHaveLength(2);
+        expect(sent()[1]).not.toBe(first);
+      });
+
+      it('stands there again when it is refused once more', async () => {
+        mocks.apiFetch.mockResolvedValue({ ok: false, status: 409, json: async () => ({ code: 'bot_unavailable' }) });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { again().click(); });
+        expect(unsent()).toBeTruthy();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+        expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
+      });
+
+      it('takes it away, and shows it again when that is refused', async () => {
+        mocks.api.removeQueuedMessage.mockRejectedValueOnce(new Error('409')).mockResolvedValue({ removed: true });
+        mount(topic, [mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { remove().click(); });
+        expect(unsent()).toBeTruthy();
+        await act(async () => { remove().click(); });
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+      });
+
+      it('does not come back when another page took it away while this one tried', async () => {
+        let refuse!: (error: Error) => void;
+        mocks.api.removeQueuedMessage.mockReturnValue(new Promise((_, reject) => { refuse = reject; }));
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' }), mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        await act(async () => { remove().click(); });
+        act(() => mocks.events!.onMessageUpdated(mine({ removed: true })));
+        await act(async () => { refuse(new Error('404')); });
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+      });
+
+      it('goes when another page took it away, and no late read brings it back', async () => {
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' }), mine({ unsent: true })]);
+        await screen.findByText('Can you hear me?');
+        mocks.api.listSessionMessages.mockResolvedValue({
+          messages: [message('m1', TOPIC, { text: 'I looked.' }), mine({ unsent: true })], next_after_id: null, next_before_id: null,
+        });
+        act(() => mocks.events!.onMessageUpdated(mine({ removed: true })));
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+        await act(async () => { mocks.events!.onConnected(); });
+        expect(screen.getByText('I looked.')).toBeTruthy();
+        expect(screen.queryByText('Can you hear me?')).toBeNull();
+      });
     });
 
     it('is not said when the partner had it before this page held the row', async () => {
