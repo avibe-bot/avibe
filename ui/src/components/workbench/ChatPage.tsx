@@ -1457,12 +1457,22 @@ export const ChatPage: React.FC = () => {
   // A partner may have received a message of a topic before this page held its row (the answer to
   // the send, or the first load, came later): that row still says it waits, and does not.
   const [receivedEarly, setReceivedEarly] = useState<ReadonlySet<string>>(() => new Set());
-  const transcriptRows = useMemo(
-    () => (loadedRows.some((row) => row.delivery_pending && receivedEarly.has(row.id))
-      ? loadedRows.map((row) => (row.delivery_pending && receivedEarly.has(row.id) ? { ...row, delivery_pending: undefined } : row))
-      : loadedRows),
-    [loadedRows, receivedEarly],
-  );
+  // Taken away here or on another page: a read that was out meanwhile brings none of them back.
+  const [goneRows, setGoneRows] = useState<ReadonlySet<string>>(() => new Set());
+  const goneRowsRef = useRef(new Set<string>());
+  const setRowGone = useCallback((id: string, gone: boolean) => {
+    if (gone) goneRowsRef.current.add(id);
+    else goneRowsRef.current.delete(id);
+    setGoneRows(new Set(goneRowsRef.current));
+  }, []);
+  const transcriptRows = useMemo(() => {
+    const rows = goneRows.size > 0 && loadedRows.some((row) => goneRows.has(row.id))
+      ? loadedRows.filter((row) => !goneRows.has(row.id))
+      : loadedRows;
+    return rows.some((row) => row.delivery_pending && receivedEarly.has(row.id))
+      ? rows.map((row) => (row.delivery_pending && receivedEarly.has(row.id) ? { ...row, delivery_pending: undefined } : row))
+      : rows;
+  }, [loadedRows, receivedEarly, goneRows]);
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
   // come from the strip's rows, which already leave out what the transcript shows.
   const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
@@ -2874,10 +2884,14 @@ export const ChatPage: React.FC = () => {
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
         const cb = workbenchEventsCallbacksRef.current;
+        if (msg.removed) {
+          setRowGone(msg.id, true);
+          return;
+        }
         const held = messagesRef.current.find((row) => row.id === msg.id);
         if (!held) {
           recordPendingUnheldRevision(pendingUnheldRevisionsRef.current, msg);
-          if (msg.author === 'user' && !msg.delivery_pending) setReceivedEarly((ids) => new Set(ids).add(msg.id));
+          if (msg.author === 'user' && !msg.delivery_pending && !msg.unsent) setReceivedEarly((ids) => new Set(ids).add(msg.id));
         } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
@@ -3943,6 +3957,18 @@ export const ChatPage: React.FC = () => {
     else resendingRef.current.delete(id);
     setResendingIds(new Set(resendingRef.current));
   }, []);
+  const dismissSentAgain = useCallback(async (sid: string, id: string) => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      try {
+        await api.removeQueuedMessage(sid, id);
+        return true;
+      } catch {
+        /* try again */
+      }
+    }
+    return false;
+  }, [api]);
   const sendUnconfirmedAgain = useCallback(
     async (item: WorkbenchMessage) => {
       const sid = sessionId;
@@ -3950,7 +3976,6 @@ export const ChatPage: React.FC = () => {
       const { text, attachments, references } = resendParts(item);
       setResending(item.id, true);
       let accepted = false;
-      let dismissed = false;
       try {
         await sendMessage(text, attachments, undefined, references, {
           keepDraft: true,
@@ -3958,24 +3983,52 @@ export const ChatPage: React.FC = () => {
           onAccepted: () => { accepted = true; },
         });
         if (!accepted) return;
-        // The new message is in. Dismiss the old row, trying a few times: if every try fails the row
-        // stays hidden here (a reload shows it again), never offered for a second send in this page.
-        for (let attempt = 0; attempt < 3 && !dismissed; attempt += 1) {
-          if (attempt) await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
-          try {
-            await api.removeQueuedMessage(sid, item.id);
-            dismissed = true;
-          } catch {
-            /* try again */
-          }
-        }
+        // The new message is in. Dismiss the old row: if that fails the row stays hidden here (a reload
+        // shows it again), never offered for a second send in this page.
+        const dismissed = await dismissSentAgain(sid, item.id);
         if (dismissed) setQueue((prev) => prev.filter((m) => m.id !== item.id));
       } finally {
         // Dismissed: the id stays until a queue read no longer lists the row (see refreshQueue).
         if (!accepted) setResending(item.id, false);
       }
     },
-    [api, sessionId, sendMessage, setResending],
+    [dismissSentAgain, sessionId, sendMessage, setResending],
+  );
+
+  // The same two actions on his message in a partner's topic. There it is a row of the topic itself,
+  // so it leaves the transcript while the new one goes out, and comes back if that is refused.
+  const sendUnsentAgain = useCallback(
+    async (item: WorkbenchMessage) => {
+      const sid = sessionId;
+      if (!sid || goneRowsRef.current.has(item.id)) return;
+      const { text, attachments, references } = resendParts(item);
+      setRowGone(item.id, true);
+      let accepted = false;
+      try {
+        await sendMessage(text, attachments, undefined, references, {
+          keepDraft: true,
+          clientId: `resend:${item.id}`,
+          onAccepted: () => { accepted = true; },
+        });
+        if (accepted) await dismissSentAgain(sid, item.id);
+      } finally {
+        if (!accepted) setRowGone(item.id, false);
+      }
+    },
+    [dismissSentAgain, sessionId, sendMessage, setRowGone],
+  );
+  const removeUnsent = useCallback(
+    async (item: WorkbenchMessage) => {
+      if (!sessionId || goneRowsRef.current.has(item.id)) return;
+      setRowGone(item.id, true);
+      try {
+        await api.removeQueuedMessage(sessionId, item.id);
+      } catch {
+        // Still there: the request layer has said why.
+        setRowGone(item.id, false);
+      }
+    },
+    [api, sessionId, setRowGone],
   );
 
   // Pull a queued message back into the composer (to edit / resend) and drop it
@@ -5334,6 +5387,8 @@ export const ChatPage: React.FC = () => {
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
           onFailureRetry={partnerTopic ? undefined : handleFailureRetry}
+          onSendUnsentAgain={partnerTopic && writable ? sendUnsentAgain : undefined}
+          onRemoveUnsent={partnerTopic && writable ? removeUnsent : undefined}
           onQuotaContinuationSettled={handleQuotaContinuationSettled}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           provisionRequestsByMessage={provisionPlacement.byMessageId}
