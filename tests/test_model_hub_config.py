@@ -2534,15 +2534,34 @@ def test_gemini_subscription_changes_only_the_wire_and_keeps_its_oauth_binding(t
     assert path.read_text(encoding="utf-8") == original
     assert moved.to_payload() == {**source.to_payload(), "protocol": "google"}
     assert hub_subscription_serving_protocol("gemini") == moved.protocol
-    V2Config.load(config_path=path, persist_migrations=True)
-    persisted = path.read_bytes()
-    # Downgrade: the pre-migration Source reader already accepts gemini/google, also for OAuth.
-    saved, = json.loads(persisted)["model_hub"]["sources"]
-    assert ModelHubSourceConfig.from_payload(saved).to_payload() == moved.to_payload()
-    V2Config.load(config_path=path, persist_migrations=True)
-    assert path.read_bytes() == persisted
+    config = V2Config.load(config_path=path, persist_migrations=True)
+    assert path.read_text(encoding="utf-8") == original
+    config.show_duration = not config.show_duration
+    config.save(config_path=path)
+    saved = json.loads(path.read_bytes())
+    assert saved["model_hub"]["sources"] == [source.to_payload()]
+    assert saved["show_duration"] == config.show_duration
+    assert config.model_hub.sources[0].protocol == "google"
+    assert api.config_to_payload(config)["model_hub"]["sources"] == [source.to_payload()]
+    assert V2Config.load(config_path=path).model_hub.sources[0].to_payload() == moved.to_payload()
+    # A new sign-in writes the same document through the Hub store, not the runtime wire.
+    default_config().save()
+    store = V2ModelHubConfigStore()
+    store.save(config.model_hub)
+    hub_path = tmp_path / "config" / "config.json"
+    assert json.loads(hub_path.read_bytes())["model_hub"]["sources"] == [source.to_payload()]
+    assert store.load().sources[0].protocol == "google"
+    config.model_hub.sources[0].account_label = "refreshed"
+    store.save(config.model_hub)
+    updated = api.save_config({"show_duration": True, "model_hub": {"sources": []}})
+    assert updated.model_hub.sources[0].protocol == "google"
+    assert json.loads(hub_path.read_bytes())["model_hub"]["sources"] == [
+        {**source.to_payload(), "account_label": "refreshed"},
+    ]
     after, = engine.sync_sources([replace(old, protocol=moved.protocol)])
     assert (after.protocol, after.prefix, after.credential_ref) == ("google", before.prefix, ref)
+    rolled_back, = engine.sync_sources([old])
+    assert rolled_back == before
     assert engine.credential_metadata(ref) == grant
     with pytest.raises(EngineStateError, match="does not match"):
         engine.sync_sources([replace(old, protocol="google", source_id="src_gemini0002")])

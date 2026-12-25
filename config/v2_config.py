@@ -247,26 +247,28 @@ def on_gemini_openai_compatible_endpoint(vendor: object, protocol: object, base_
 
 
 def _migrate_gemini_native_sources(payload: dict) -> dict:
-    """Move official Gemini keys and Hub subscriptions without renaming models or touching grants."""
+    """Move every Gemini API key saved on Google's OpenAI-compatible endpoint to the native protocol it now speaks.
+
+    Only the protocol and endpoint change here. Keep model ids and routes intact until Model Hub can also
+    rename persisted SQLite selections. Idempotent: a moved Source no longer matches.
+    """
+
+    def moves(source: object) -> bool:
+        return (
+            isinstance(source, dict) and source.get("kind") == "api_key"
+            and on_gemini_openai_compatible_endpoint(source.get("vendor"), source.get("protocol"), source.get("base_url"))
+        )
 
     hub = payload.get("model_hub")
     sources = hub.get("sources") if isinstance(hub, dict) else None
-    if not isinstance(sources, list):
+    if not isinstance(sources, list) or not any(moves(source) for source in sources):
         return payload
-    migrated = list(sources)
-    for index, source in enumerate(sources):
-        if not isinstance(source, dict) or source.get("vendor") != "gemini" or source.get("protocol") != "openai_chat":
-            continue
-        if source.get("kind") == "subscription" and source.get("supply_channel") == "hub":
-            # OAuth binds the Source id and vendor, not its wire. Engine sync keeps the same prefix.
-            migrated[index] = {**source, "protocol": "google"}
-        elif source.get("kind") == "api_key" and on_gemini_openai_compatible_endpoint(
-            source["vendor"], source["protocol"], source.get("base_url"),
-        ):
-            migrated[index] = {**source, "protocol": "google", "base_url": GEMINI_NATIVE_BASE_URL}
-    if migrated == sources:
-        return payload
-    return {**payload, "model_hub": {**hub, "sources": migrated}}
+    migrated_hub = dict(hub)
+    migrated_hub["sources"] = [
+        {**source, "protocol": "google", "base_url": GEMINI_NATIVE_BASE_URL} if moves(source) else source
+        for source in sources
+    ]
+    return {**payload, "model_hub": migrated_hub}
 
 
 @dataclass
@@ -2599,6 +2601,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "search",
         }:
             raise ValueError("Config 'model_hub.sources.protocol' is invalid")
+        if vendor == "gemini" and kind == "subscription" and supply_channel == "hub" and protocol == "openai_chat":
+            protocol = "google"
         validate_model_hub_protocol_vendor(vendor, protocol)
         if not isinstance(supply_channel, str) or supply_channel not in {"native_cli", "hub"}:
             raise ValueError("Config 'model_hub.sources.supply_channel' is invalid")
@@ -4067,6 +4071,11 @@ class ModelHubConfig(ModelHubSnapshotNode):
         proofs = {}
         health = {}
         for item, source in zip(self.sources, hub["sources"]):
+            # Older builds mix Google Search with functions on a native subscription. Keep their
+            # Chat spelling on disk and in exports; from_payload selects the runtime wire.
+            if (item.vendor == "gemini" and item.kind == "subscription" and item.supply_channel == "hub"
+                    and item.protocol == "google"):
+                source["protocol"] = "openai_chat"
             states = source.pop("model_states", {})
             if private and (states or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
                 from core.handlers.model_hub.capability_evidence import identity_digest

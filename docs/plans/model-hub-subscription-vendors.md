@@ -114,7 +114,7 @@ reachable upstream keep proving their protocol by response.
 
 | vendor | engine evidence | protocol |
 | --- | --- | --- |
-| `gemini` | `internal/translator/antigravity/gemini/init.go` registers the `/v1beta` translator. Existing Hub grants move on load without reauthentication. | `google` |
+| `gemini` | `internal/translator/antigravity/gemini/init.go` registers `/v1beta`. Runtime only; saved Sources keep Chat for rollback. | `google` |
 | `kimi` | `internal/runtime/executor/kimi_executor.go:54` returns `FormatOpenAI` from `RequestToFormat`, `:119` translates to `openai`, `:150` calls the upstream's `/v1/chat/completions` | `openai_chat` |
 | `xai` | `internal/runtime/executor/xai_executor_request.go:517` accepts `FormatOpenAI` and folds its output controls into the Responses body the executor sends to `/responses` (`xai_executor_execute.go:45`) | `openai_chat` |
 
