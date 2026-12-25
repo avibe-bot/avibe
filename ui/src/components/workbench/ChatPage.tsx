@@ -1463,6 +1463,7 @@ export const ChatPage: React.FC = () => {
   // What became of a message to a partner may be known before this page holds its row (the answer to
   // the send, or the first load, came later): that row still says it waits, and does not.
   const [settledEarly, setSettledEarly] = useState<ReadonlyMap<string, 'received' | 'unsent'>>(() => new Map());
+  const settledEarlyRef = useLatestRef(settledEarly);
   // Taken away here or, for good, on the server: a read that was out meanwhile brings none of them back.
   const [goneRows, setGoneRows] = useState<ReadonlySet<string>>(() => new Set());
   const goneRowsRef = useRef(new Set<string>());
@@ -3315,7 +3316,7 @@ export const ChatPage: React.FC = () => {
         || (text !== '' && row.author === 'user' && !uncertain.known.has(row.id) && `\n${row.text ?? ''}\n`.includes(`\n${text}\n`))) : -1;
       const answered = heldAt >= 0 && messagesRef.current.slice(heldAt + 1).some((row) => row.author === 'agent');
       const refused = queueRowsRef.current.some((row) => isUnconfirmedRow(row) && clientMessageIdOf(row) === uncertain?.clientId)
-        || messagesRef.current.some((row) => (row.unsent || settledEarly.get(row.id) === 'unsent')
+        || messagesRef.current.some((row) => (row.unsent || settledEarlyRef.current.get(row.id) === 'unsent')
           && clientMessageIdOf(row) === uncertain?.clientId);
       const clientId = fixedClientId ?? (
         uncertain?.same === sameSend && !answered && !refused && Date.now() - uncertain.at <= SAME_SEND_MS

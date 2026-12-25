@@ -452,7 +452,10 @@ describe('a topic with a partner', () => {
         expect(unsent()).toBeTruthy();
       });
 
-      it('goes out as a new message when he types the same words again', async () => {
+      it.each([
+        ['on its row', { unsent: true }, false],
+        ['before its row stood here', { delivery_pending: true }, true],
+      ])('goes out as a new message when he types the same words again, known to be unsent %s', async (_name, fields, early) => {
         mocks.apiFetch.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(accepted());
         mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
         await screen.findByText('I looked.');
@@ -461,7 +464,8 @@ describe('a topic with a partner', () => {
         await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
         const [first] = sent();
         // It had reached the instance, and he stopped before the partner had it.
-        act(() => mocks.events!.onMessageNew(mine({ unsent: true, metadata: { client_message_id: first } })));
+        if (early) act(() => mocks.events!.onMessageUpdated(mine({ unsent: true, metadata: { client_message_id: first } })));
+        act(() => mocks.events!.onMessageNew(mine({ ...fields, metadata: { client_message_id: first } })));
         await act(async () => { await mocks.composer!.onSend('Can you hear me?', [], [], undefined); });
         expect(sent()).toHaveLength(2);
         expect(sent()[1]).not.toBe(first);
