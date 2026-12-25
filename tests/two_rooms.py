@@ -41,6 +41,39 @@ def room(request):
     return (lambda person: person) if request.param == "main" else open_topic
 
 
+#: The same test in an ordinary chat, in a partner's main chat, and in a topic with that partner. The file's own
+#: ``conversation`` fixture says which, and its Session maker asks ``open_conversation``.
+in_every_room = pytest.mark.parametrize("conversation", ["chat", "main", "topic"], indirect=True)
+#: What becomes of a Turn, and its quota, is told in the main chat alone (owner, 2026-12-25).
+in_main_chats = pytest.mark.parametrize("conversation", ["chat", "main"], indirect=True)
+
+
+def open_conversation(kind: str, *, project_id: str | None = None) -> str:
+    from core.bots import BotService
+    from core.vibe_agents import VibeAgentStore
+    from vibe.authorization import instance_owner_context
+
+    agents = VibeAgentStore()
+    try:
+        agents.ensure_builtin_default_agents([])
+        with BotService(agents) as bots:
+            bots.ensure_main_bot()
+            person = bots.create_bot(display_name="Research", handle="research",
+                                     authorization_context=instance_owner_context()).session_id
+    finally:
+        agents.close()
+    return person if kind == "main" else open_topic(person, project_id=project_id)
+
+
+def hearer(room: str) -> str:
+    """The Session whose Turn takes what is said here. Of an ordinary chat it is the chat itself."""
+    from storage import rooms
+    from storage.db import get_cached_sqlite_engine
+
+    with get_cached_sqlite_engine().connect() as conn:
+        return rooms.place(conn, room).person or room
+
+
 async def hear(engine, tid, delivery):
     """The partner takes the message into its running Turn, and into its memory."""
     with run_update_event_transaction(engine) as conn:

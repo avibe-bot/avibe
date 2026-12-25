@@ -16021,7 +16021,7 @@ async def sessions_messages_create(session_id: str):
         from vibe.sse_broker import broker
 
         try:
-            broker.publish("queue.updated", {"session_id": session_id})
+            broker.publish("queue.updated", {"session_id": where.person})
         except Exception:
             logger.warning("Could not refresh the committed queue", exc_info=True)
     if state == "retired":
@@ -16517,7 +16517,7 @@ def sessions_queue_remove(session_id: str, message_id: str):
         else:
             removed = message_deliveries.retire_queued_with_run(conn, row["session_id"], message_id)
     if removed:
-        broker.publish("queue.updated", {"session_id": session_id})
+        broker.publish("queue.updated", {"session_id": row["session_id"]})
     return jsonify({"removed": bool(removed)})
 
 
