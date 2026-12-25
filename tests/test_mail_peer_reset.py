@@ -14,6 +14,7 @@ from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_letters, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
+from tests.test_mail import _history, _read_letters, _unread
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
 from tests.test_mail_identity import synthetic_slots as synthetic_slots
 from tests.test_mail_peer import BINDING, BOB, HOME, OTHER, PRIVATE, ROTATED, _friend, _legacy_hold, _owner, _from_friend as _receive
@@ -169,8 +170,8 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         client.pending()
     status = client.status(queued.letter_id, session_id="ses_main")
     assert status.state == "failed" and status.reason == "pairing_reset"
-    assert status in [letter.outgoing for letter in client.store.list_for("main", sent=True)]
-    assert client.store.read("main", [stored.row_id], "ses_main")[0].body == "hello"
+    assert status in [letter.outgoing for letter in _history(client.store, "main", "outgoing")]
+    assert _read_letters(client.store, "main", stored.row_id)[0].body == "hello"
     from core.mail_exchange_work import ExchangeWork
     from core.mail_friends import Friends
 
@@ -179,9 +180,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         assert mail_quiet.read(conn, Friends(client), {}) == {"count": 0, "senders": []}
         with pytest.raises(mail.MailError, match="changed"):
             mail_quiet.change(conn, Friends(client), "hand_over", stored.row_id)
-    assert client.store.list_for("main", letter_id=stored.row_id)[0].quiet == "blocked"
-    assert not client.store.list_for("main", letter_id=stored.row_id, unread=True)
+    assert next(r for r in client.store.log(bot="main") if r.id == stored.row_id).quiet == "blocked"
+    assert not _unread(client.store, "main")
     monkeypatch.setattr(mail, "_now", lambda: then + mail_quiet.KEEP)
     lane = ExchangeWork(engine, None)
     assert lane.scan(limit=1, occupied=set(), cursor=None) == ([], False) and lane.service is None
-    assert not client.store.list_for("main", letter_id=stored.row_id)
+    assert all(r.id != stored.row_id for r in client.store.log(bot="main"))

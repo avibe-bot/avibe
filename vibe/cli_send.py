@@ -435,7 +435,7 @@ def _send_letter(args: argparse.Namespace) -> int:
                     return _refusal(exc.code, exc.name, exc.suffix, "")
         return _error(err)
     request = new_request("letter.send", {"address": args.address, "message": message})
-    wait = OPERATION_WAIT_SECONDS.get("letter.send") or OPERATION_WAIT_SECONDS.get("mail.send") or 90.0
+    wait = OPERATION_WAIT_SECONDS.get("letter.send") or 90.0
     try:
         response = internal_client.control_request_sync(request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS + wait)
     except internal_client.InternalServerUnavailable:
