@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 import json
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import func, select, tuple_, union_all
 
 from core import mail, mail_friends as grants, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
@@ -12,7 +13,7 @@ from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
 from core.mail_pins import Peer
 from core.vibe_agents import BOT_METADATA_KEY
-from storage.models import agents, mail_letters, mail_pins as pins
+from storage.models import agents, mail_letters, mail_outbox, mail_peer_refs, mail_pins as pins
 
 
 def _address(text, local):
@@ -102,15 +103,25 @@ def _bot(names, handle):
     return dict(bot=handle, name=names.get(handle) or handle)
 
 
-def _history(conn, names):
+def _between(scope, route, *columns):
+    """Letters of this pairing in one direction. A reset takes the binding off
+    the rows and keeps the history, so no later pairing or owner calls it a
+    friend's, even when the same number returns. Quiet ones have their own page."""
+    c = mail_letters.c
+    seal = mail_peer_refs if route == "incoming" else mail_outbox
+    return select(*columns).join(seal, seal.c.row_id == c.id).where(
+        c.route == route, c.quiet.is_(None), *(seal.c[k] == v for k, v in scope.items()))
+
+
+def _history(conn, book, names):
     c = mail_letters.c
     handles = set(names) | set(conn.scalars(select(mail_names.names.c.bot).distinct()))
     if not handles:
         return {}
 
     def direction(route, bot):
-        return select(c.peer_instance_id.label("peer"), bot.label("bot"), c.date.label("at")).where(
-            bot.in_(handles), c.route == route, c.peer_instance_id.is_not(None))
+        return _between(book.scope, route, c.peer_instance_id.label("peer"), bot.label("bot"), c.date.label("at")).where(
+            bot.in_(handles), c.peer_instance_id.is_not(None))
 
     both = union_all(direction("incoming", c.to_bot), direction("outgoing", c.from_bot)).subquery().c
     grouped = select(both.peer, both.bot, func.count(), func.max(both.at)).group_by(both.peer, both.bot)
@@ -118,6 +129,47 @@ def _history(conn, names):
     for peer, bot, count, last in conn.execute(grouped.order_by(func.max(both.at).desc())):
         result.setdefault(peer, []).append(dict(**_bot(names, bot), letters=count, last=last))
     return result
+
+
+def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
+    """One letter between a friend and a partner, the newest unless ``at`` names it, and what is older.
+
+    For the owner, read only: the partner's own read state never changes, and
+    the letters are the ones that ``_history`` counts on the friend's card.
+    """
+    c, o = mail_letters.c, mail_outbox.c
+    friend = conn.execute(select(friends).filter_by(**book.scope, entry_id=uid)).first()
+    if not friend or friend.blocked_at or friend.state not in ("friend", "stopped"):
+        raise MailError("changed")
+
+    def sides(*columns):
+        # One index per direction. A single OR over both would sort the whole box.
+        for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
+            yield _between(book.scope, route, *columns).where(side == bot, c.peer_instance_id == friend.instance_id)
+
+    def newest(*where):
+        rows = [conn.execute(query.where(*where).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
+                for query in sides(c.id, c.date)]
+        return max((r for r in rows if r), key=lambda r: (r.date, r.id), default=None)
+
+    row = newest(c.id == at) if at else newest()
+    if not row:
+        raise MailError("changed")
+    before = tuple_(c.date, c.id) < (row.date, row.id)
+    older = newest(before)
+    more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
+    full = conn.execute(select(c.from_addr, c.to_addr, c.route, c.subject, c.body, o.state, o.reason, o.attempted_at,
+                               o.accepted_at).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
+    mine = full.route == "outgoing"
+    state, reason = (full.state or "unknown", full.reason) if mine else (None, None)
+    if state == "accepted" and full.accepted_at and full.accepted_at <= (mail._now() - timedelta(days=14)).isoformat():
+        state, reason = "failed", "expired"  # Gone from avibe.bot, also before the exchange has swept it.
+    return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot),
+                friend=dict(address=(full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX),
+                            name=friend.nickname or friend.display_name),
+                address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
+                state=state, reason=reason, uncertain=bool(state == "waiting" and full.attempted_at),
+                older=older.id if older else None, more=more)
 
 
 def _entry(row, names, dates, history):
@@ -166,7 +218,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
-    history = _history(conn, names) if any(not r.blocked_at and r.state in ("friend", "stopped") for r in rows) else {}
+    history = _history(conn, book, names) if any(not r.blocked_at and r.state in ("friend", "stopped") for r in rows) else {}
     quiet = mail_quiet.counts(conn, book) if any(r.blocked_at for r in rows) else {}
     dates = dict(conn.execute(select(pins.c.instance_id, pins.c.key_since).filter_by(**book.scope)).all())
     for row in rows:
@@ -204,12 +256,14 @@ class Target:
 
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
-            "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"}}.get(action, {"id"})
+            "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
+            "read": {"id", "bot", "at"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed"})
             or (action not in ("add", "find") and not data.get("id"))
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})
+            or (action == "read" and not data.get("bot"))
             or (action == "answer" and data.get("answer") not in ("agree", "dismiss", "decline", "block"))):
         raise MailError("invalid_request")
     _line(data.get("name", ""), 64)
