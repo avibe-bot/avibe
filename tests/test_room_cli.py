@@ -224,7 +224,7 @@ def test_room_rewrite_help_example_and_offer_commands_parse():
     [
         ["room"],
         ["room", "rewrite"],
-        ["room", "rewrite", REAL_REF],
+        ["room", "rewrite", REAL_REF, "extra"],
         ["room", "rewrite", REAL_REF, "--text", "-"],
         ["room", "rewrite", REAL_REF, "--text-file", "-", "--json"],
         ["room", "rewrite", REAL_REF, "--text-file", "-", "--session-id", "ses_main"],
