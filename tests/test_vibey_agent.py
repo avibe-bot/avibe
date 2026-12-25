@@ -3524,11 +3524,11 @@ async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tm
 
 @pytest.mark.parametrize(
     ("stop_reason", "final"),
-    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", "")],
-    ids=["visible", "silent", "truncated"],
+    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", ""), ("stop", "")],
+    ids=["visible", "silent", "truncated", "blank-after-earlier-answer"],
 )
 async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_after_both(
-    engine, session, tmp_path, published, monkeypatch, stop_reason, final
+    engine, session, tmp_path, published, monkeypatch, stop_reason, final, continuation_policy
 ) -> None:
     """Scenario: MESSAGE-DELIVERY-334 / MESSAGE-DELIVERY-335.
 
@@ -3546,7 +3546,8 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         yield Done(assistant("4.", stop_reason=stop_reason))
 
     scripts = [answer, [Done(assistant(final))]]
-    if stop_reason == "length":
+    if not final:
+        continuation_policy(initial_delay_s=0)
         scripts.append([Done(assistant("Recovered answer"))])
     harness = _Harness(engine, tmp_path, "avibe", scripts)
     # The Turn's end, in order with the replies the dispatcher announces.
@@ -3576,6 +3577,26 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         for name, payload in published
         if name == "turn.end" or (name == "message.new" and payload.get("type") == "result")
     ]
+    if not final:
+        from core.message_dispatcher import turn_owes_direct_reply
+
+        assert len(harness.provider.requests) == 3  # The earlier reply did not answer the steer.
+        seen = []
+
+        def capture(_conn, _cursor, sql, params, _context, _many):
+            if "max(messages.context_seq)" in sql.lower():
+                seen.append((sql, params))
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            assert not await turn_owes_direct_reply(request.context, engine, turn_id)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        with engine.connect() as conn:
+            [(sql, params)] = seen
+            plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+            assert "SEARCH messages" in plan and "ix_messages_turn_id" in plan, plan
+        final = "Recovered answer"
     if stop_reason == "length":
         # Truncated narration was not a reply; a genuine blank stop after it must retry.
         [reply_row] = harness.rows("result")
