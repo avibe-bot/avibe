@@ -98,7 +98,7 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await stop_task)
         await message_task
 
-        agent.controller.mark_turn_complete.assert_called_once_with(request.context)
+        agent.controller.mark_turn_complete.assert_called_once_with(request.context, settled_by="stopped")
 
     async def test_cancelled_request_sees_the_user_stop_intent(self):
         agent = _agent()
