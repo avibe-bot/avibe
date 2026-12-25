@@ -33,11 +33,14 @@ class RenderedInput(UserMessage):
     files: tuple[tuple[str, int | str], ...] = ()
 
 
-def member_record(payload: dict[str, Any]) -> dict[str, Any]:
+def _harness_spec(payload: dict[str, Any]) -> dict[str, Any]:
     from storage.message_deliveries import scheduled_delivery_provenance
 
-    provenance = scheduled_delivery_provenance(payload) or {}
-    spec = provenance.get("platform_specific") or {}
+    return (scheduled_delivery_provenance(payload) or {}).get("platform_specific") or {}
+
+
+def member_record(payload: dict[str, Any]) -> dict[str, Any]:
+    spec = _harness_spec(payload)
     origin = spec.get("im_origin")
     return {
         "text": im_dispatch_text(origin, payload["text"], batch=True) if origin else payload["dispatch_text"],
@@ -124,6 +127,13 @@ def host_only_input(
     return UserMessage((*blocks[:-1], TextBlock(handoff)))
 
 
+def _written_hint(spec: dict, session: str, header: str) -> str:
+    """The hint in a header without stored member records: the one its own release wrote."""
+    lines = header.removeprefix(_handoff_from_header(header) + "\n\n").splitlines()
+    hints = (harness_hint(spec, receiver=session), released_harness_hint(spec, receiver=session))
+    return next((hint for hint in hints if f"[{hint}]" in lines), "")
+
+
 def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], session: str, digests: dict):
     """Only split the released renderer's ordered batch, never search for text to remove.
 
@@ -171,13 +181,7 @@ def _legacy(original: UserMessage, content: dict, meta: dict, ids: list[str], se
 
     labels = [harness_source(s) for s in sources]
     merged_label = labels[0] if len(set(labels)) == 1 else "; ".join(labels)
-    # These rows predate the stored member records, so they carry the hint their own release wrote.
-    lines = header.splitlines()
-    hints = [
-        next((h for h in (harness_hint(s, receiver=session), released_harness_hint(s, receiver=session))
-              if f"[{h}]" in lines), "")
-        for s in sources
-    ]
+    hints = [_written_hint(s, session, header) for s in sources]
     allowed = {f"[{hint}]" for hint in hints if hint}
     allowed.update(f"[{line}]" for line in TURN_CARRY_LINES.values())
     allowed.add(f"[Harness: {merged_label}]")
@@ -258,24 +262,25 @@ def surviving_input(
                 return None
             from storage.message_deliveries import delivery_payload
 
-            records = [
-                member_record(
-                    delivery_payload(
-                        {
-                            "id": i,
-                            "session_id": row["session_id"],
-                            "snapshot_json": envelopes[i][0],
-                            "dispatch_text": envelopes[i][1],
-                        }
-                    )
+            payloads = [
+                delivery_payload(
+                    {
+                        "id": i,
+                        "session_id": row["session_id"],
+                        "snapshot_json": envelopes[i][0],
+                        "dispatch_text": envelopes[i][1],
+                    }
                 )
                 for i in ids
             ]
+            records = [member_record(payload) for payload in payloads]
             body = sep.join(record["text"] for record in records if record["text"].strip())
             last = original.content[-1]
             if not isinstance(last, TextBlock) or last.text is None or not body or not last.text.endswith(body):
                 return None
             header = last.text.removesuffix(body)
+            for record, payload in zip(records, payloads):
+                record["hint"] = _written_hint(_harness_spec(payload), row["session_id"], header)
         else:
             records, header, sep = legacy
 

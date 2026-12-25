@@ -159,9 +159,15 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
         pytest.param(
             {"source_kind": "agent", "source_actor": "ses_main", "callback_session_id": "ses_main",
              "callback_mode": "failure"},
-            "Write back with `vibe send main <<'MSG_END'` when the work is done, when you need a decision, "
+            "Write back with `vibe send ses_main <<'MSG_END'` when the work is done, when you need a decision, "
             "or when a problem changes the plan; not for progress.",
-            id="bot-sender",
+            id="bot-sender-without-admission-address",
+        ),
+        pytest.param(
+            {"source_kind": "agent", "source_actor": "ses_main", "message_sender": "main", "message_number": 50416},
+            "Write back with `vibe send main/50416 <<'MSG_END'` when the work is done, when you need a decision, "
+            "or when a problem changes the plan; not for progress.",
+            id="numbered-bot-sender",
         ),
         pytest.param(
             {"source_kind": "agent", "source_actor": "sescaller01", "callback_session_id": "sescaller01",
@@ -187,7 +193,7 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
         ),
         pytest.param(
             {"source_kind": "agent", "source_actor": "ses_main", "callback_session_id": "ses_main"},
-            "Write back with `vibe send main <<'MSG_END'` when the work is done, when you need a decision, "
+            "Write back with `vibe send ses_main <<'MSG_END'` when the work is done, when you need a decision, "
             "or when a problem changes the plan; not for progress.",
             id="legacy-callback",
         ),

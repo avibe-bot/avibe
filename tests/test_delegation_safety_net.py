@@ -20,7 +20,7 @@ from core.handlers.delegation_safety_net import DelegationSafetyNet
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from storage import message_deliveries as deliveries
-from storage.models import agent_runs, agent_sessions, messages, run_definitions, session_delegations
+from storage.models import agent_runs, agent_sessions, agents, messages, run_definitions, session_delegations
 from storage.session_delegations import (
     _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query, dispatched_turn_query,
     has_dispatch_pair, pending_return_queries, pending_wake_queries,
@@ -620,7 +620,8 @@ def test_idle_notice_once_restart_and_new_message_rearms(harness, recipient):
     assert notice["prompt"].split("\n", 1)[1] == reply
     assert "Last reply:" not in notice["prompt"]
     assert "Which option do you prefer?" in notice["prompt"]
-    assert f"`vibe send {'main' if recipient == 'ses_main' else 'sesB'} <<'MSG_END'`" in notice["prompt"]
+    # No Bot record here: the exact Session, never a handle read off its id.
+    assert f"`vibe send {recipient} <<'MSG_END'`" in notice["prompt"]
     assert not DelegationSafetyNet(h.service)._notify(pair)
     assert len(_notices(h)) == 1
     from core.scheduled_tasks import TaskExecutionRequest
@@ -643,6 +644,31 @@ def test_receipt_preserves_full_reply_until_shared_cap_and_points_to_history(len
     else:
         assert body.startswith(reply[:30_000])
         assert "vibe data query" in body and "#<sesB>" in body
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_receipt_names_a_bot_by_its_handle_only_where_the_handle_reaches_it(harness, shadowed):
+    h = harness
+    with h.engine.begin() as conn:
+        conn.execute(agents.insert().values(
+            id="agent-product", name="product", normalized_name="product", backend="vibey", enabled=1, source="user",
+            metadata_json=json.dumps({"bot": {"handle": "product"}}), created_at=NOW, updated_at=NOW,
+        ))
+        # An existing Session of the handle's spelling, even an archived one, receives what is sent to it.
+        for session_id in ("ses_product", *(["product"] if shadowed else [])):
+            conn.execute(agent_sessions.insert().values(
+                id=session_id, session_anchor=session_id, native_session_id="", agent_backend="vibey",
+                agent_variant="vibey", agent_name="product", title=session_id, visibility="foreground",
+                status="active" if session_id == "ses_product" else "archived", agent_id="agent-product",
+                agent_status="idle", metadata_json='{"kind": "bot"}', created_at=NOW, updated_at=NOW,
+            ))
+    run = _send(h, recipient="ses_product")
+    turn = _accept(h, run, finish=False)
+    _turn_reply(h, turn, "Done.")
+    _finish(h, turn, [run])
+    assert h.lane._notify(_pair(h, recipient="ses_product"))
+    address = "ses_product" if shadowed else "product"
+    assert f"Follow up with `vibe send {address} <<'MSG_END'` only if" in _notices(h)[0]["prompt"]
 
 
 @pytest.mark.parametrize("state", [None, "open", "notified", "answered"])

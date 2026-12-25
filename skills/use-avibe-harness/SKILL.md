@@ -38,7 +38,7 @@ Tasks and Watches create future triggers, and every trigger creates a Run.
 | History | `vibe runs list`, `vibe runs show <run-id>`, `vibe data query` |
 | Recurring specialist role | `vibe agent create`/`update`, plus Tasks, Watches, or runs |
 
-Title every new Session; `choose-model` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); use `--message '<line>'` only for plain single-line text. The old `--bot <bot>` and `--session-id <id>` of `vibe agent run` still work.
+Title every new Session; `choose-model` picks Agent, model, effort. Put text under `<<'MSG_END'` (double quotes expand `$` and backticks); `vibe agent run` (old `--bot` and `--session-id` still work), `vibe task` and `vibe watch` also take `--message '<line>'` for one plain line.
 
 ### Reporting
 Dispatch inputs name how to report. A silent dispatched Turn sends one read receipt with its last reply once nothing is queued (even if it armed a Task/Watch/delegate; repeat dispatches share one, quoting the later). Failures report immediately. `--sync` waits inline; inspect runs via `vibe runs show`.
@@ -56,7 +56,7 @@ Watch waiter contract: `0` = new event; `75` = still waiting; `64` + stderr line
 `vibe send` joins the running Turn to change current work (steer), or starts one if idle; `--when next` lets that Turn finish first; `--when later` wakes nobody: up to 30 days in their inbox, counted when their next Turn starts. `vibe session send-now --session-id <id>` sends the oldest queued message now without adding one; a refused steer stays queued and never stops the Turn. `vibe outbox withdraw <number>` takes back your own waiting message; for another's, run `vibe session queue list --session-id <id>` first and remove the returned id with `vibe session queue remove <message-id> --session-id <id>`; never guess an id.
 
 ### Managing work
-Use `vibe task <list|show|pause|resume|run|remove>`, `vibe watch <list|show|pause|resume|remove>`, and `vibe runs <list|show|cancel>`. Lists read this Session; add `--session-id <id>` for another Session or `--global` for every Session, and find a definition by text with `--q <text>`, such as a PR number. `vibe runs cancel <run-id>` stops the whole Turn that run joined, including other runs sharing it.
+Use `vibe task <list|show|pause|resume|run|remove>`, `vibe watch <list|show|pause|resume|remove>`, and `vibe runs <list|show|cancel>`. Lists read this Session; add `--session-id <id>` for another Session or `--global` for every Session, and find a definition with `--q <text>`, such as a PR number. `vibe runs cancel <run-id>` stops the whole Turn that run joined, including other runs sharing it.
 
 The running service applies changes. On `service_unavailable`/`unsupported_operation` (`execution: not_executed`), report it—never start, restart, or update the service. On `execution_unknown`, check `list`/`show` before retrying.
 

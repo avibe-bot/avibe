@@ -340,14 +340,12 @@ def _mention(session: str) -> str:
     return f"@<bot:{bot.group(1)}>" if bot else f"#<{session}>"
 
 
-def send_command(session: str, *, address: str = "", number: Any = None) -> str:
+def send_command(address: str, *, number: Any = None) -> str:
     """The command that writes to a Session, or answers its message ``number``.
 
-    ``address`` is the one its sender was given at admission (``core.send_address.sender_address``).
+    ``address`` is what ``core.send_address.sender_address`` found for that Session, else its id:
+    a handle read off the id alone may reach another Session.
     """
-    if not address:
-        bot = _BOT_SESSION.fullmatch(session)
-        address = bot.group(1) if bot else session
     if type(number) is int and number > 0:
         address = f"{address}/{number}"
     return f"`vibe send {address} <<'MSG_END'`"
@@ -413,7 +411,7 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
         return no_reply_hint(has_sender=bool(sender))
     if not sender or spec.get("suppress_report_hint") is True:
         return ""
-    command = send_command(sender, address=_token(spec.get("message_sender")), number=spec.get("message_number"))
+    command = send_command(_token(spec.get("message_sender")) or sender, number=spec.get("message_number"))
     return (
         f"Write back with {command} when the work is done, when you need a decision, "
         "or when a problem changes the plan; not for progress."
