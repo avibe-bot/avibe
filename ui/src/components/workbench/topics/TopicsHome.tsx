@@ -330,7 +330,7 @@ export function TopicsHome({
                   ))}
                   {held.root.showAll && (liveRoot.loadingMore
                     ? <TopicRowsSkeleton rows={2} />
-                    : <TopicMoreRow flipId="more:root" onMore={() => loadMore(null)} />)}
+                    : <TopicMoreRow label={t('projects.loadMore')} flipId="more:root" onMore={() => loadMore(null)} />)}
                 </div>
               </div>
             )}

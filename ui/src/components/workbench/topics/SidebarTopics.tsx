@@ -364,7 +364,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
           </SkeletonHandoverRows>
           {showMore && (loadingMore
             ? <SidebarTopicRowsSkeleton rows={2} />
-            : <TopicMoreRow sidebar flipId={`more:${project.id}`} onMore={() => onLoadMore(project.id)} />)}
+            : <TopicMoreRow label={t('workbench.sessionsLoadMore')} sidebar flipId={`more:${project.id}`} onMore={() => onLoadMore(project.id)} />)}
         </div>
       )}
 
@@ -692,7 +692,7 @@ export function SidebarTopics({
                       ))}
                       {held.root.showAll && (liveRoot.loadingMore
                         ? <SidebarTopicRowsSkeleton rows={2} inGroup={false} />
-                        : <TopicMoreRow sidebar inGroup={false} flipId="more:root" onMore={() => loadMore(null)} />)}
+                        : <TopicMoreRow label={t('workbench.sessionsLoadMore')} sidebar inGroup={false} flipId="more:root" onMore={() => loadMore(null)} />)}
                     </div>
                   )}
 

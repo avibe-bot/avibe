@@ -177,7 +177,7 @@ const card = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-el
 const atRowEnd = 'absolute inset-y-0 right-3 flex items-center';
 
 /** A Project on a phone: a group of topics. */
-export function TopicGroup({ group }: { group: GroupView }) {
+export function TopicGroup({ group, more }: { group: GroupView; more: string }) {
   const Icon = group.open ? FolderOpen : Folder;
   return (
     <div data-topic-group={group.id} className={card}>
@@ -199,7 +199,7 @@ export function TopicGroup({ group }: { group: GroupView }) {
           {group.rows.map((topic) => (
             <TopicRow key={topic.sessionId} topic={topic} />
           ))}
-          {group.total > group.rows.length ? <TopicMoreRow flipId={`more:${group.id}`} onMore={() => {}} /> : null}
+          {group.total > group.rows.length ? <TopicMoreRow label={more} flipId={`more:${group.id}`} onMore={() => {}} /> : null}
         </div>
       ) : null}
     </div>
@@ -244,7 +244,9 @@ export function TopicsPlus({ open, to, topicTo, projectTo, label, topicLabel, pr
 }
 
 /** The section on the phone's Workbench tab. */
-export function TopicsHome({ title, plus, root, groups }: {
+export function TopicsHome({ title, plus, root, groups, more }: {
+  /** The words of the button at the end of a place. */
+  more: string;
   title: string;
   /** The one plus, with its menu. */
   plus: ReactNode;
@@ -261,12 +263,12 @@ export function TopicsHome({ title, plus, root, groups }: {
             {root.rows.map((topic) => (
               <TopicRow key={topic.sessionId} topic={topic} />
             ))}
-            {root.total > root.rows.length ? <TopicMoreRow flipId="more:root" onMore={() => {}} /> : null}
+            {root.total > root.rows.length ? <TopicMoreRow label={more} flipId="more:root" onMore={() => {}} /> : null}
           </div>
         </div>
       ) : null}
       {groups.map((group) => (
-        <TopicGroup key={group.id} group={group} />
+        <TopicGroup key={group.id} group={group} more={more} />
       ))}
     </>
   );
@@ -523,7 +525,8 @@ function RowMenu({ menu }: { menu: SidebarMenu }) {
 
 /** The one list in the desktop sidebar, under the shipped section heading (which keeps search, then the
  *  one plus, then the chevron that folds the section; folded, the heading carries an UnreadCount). */
-export function SidebarTopics({ root, groups, selected, menu, drag }: {
+export function SidebarTopics({ root, groups, more, selected, menu, drag }: {
+  more: string;
   root: RootView;
   groups: GroupView[];
   /** The topic that is open in the main area. */
@@ -552,7 +555,7 @@ export function SidebarTopics({ root, groups, selected, menu, drag }: {
         <div className={clsx('flex flex-col gap-0.5 rounded-md', drag ? 'outline-dashed outline-1 outline-muted/40' : '')}>
           {root.rows.map((topic) => row(topic, false))}
           {root.total > root.rows.length ? (
-            <TopicMoreRow sidebar inGroup={false} flipId="more:root" onMore={() => {}} />
+            <TopicMoreRow label={more} sidebar inGroup={false} flipId="more:root" onMore={() => {}} />
           ) : null}
         </div>
       ) : drag ? (
@@ -583,7 +586,7 @@ export function SidebarTopics({ root, groups, selected, menu, drag }: {
             ) : null}
             {group.open ? group.rows.map((topic) => row(topic, true)) : null}
             {group.open && group.total > group.rows.length ? (
-              <TopicMoreRow sidebar flipId={`more:${group.id}`} onMore={() => {}} />
+              <TopicMoreRow label={more} sidebar flipId={`more:${group.id}`} onMore={() => {}} />
             ) : null}
           </div>
         );

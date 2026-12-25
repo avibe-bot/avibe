@@ -255,7 +255,7 @@ const phoneList = (options: ListOptions, over?: (list: ReturnType<typeof listOf>
           className: 'flex flex-col gap-2',
           node: (
             <>
-              <TopicsHome title={words.title} plus={plus(plusOpen)} root={list.root} groups={list.groups} />
+              <TopicsHome title={words.title} plus={plus(plusOpen)} root={list.root} groups={list.groups} more={words.more} />
               {over?.(list)}
             </>
           ),
@@ -344,6 +344,7 @@ function sidePatches(options: SideOptions): Patch[] {
           <SidebarTopics
             root={list.root}
             groups={list.groups}
+            more={words.more}
             selected={options.selected}
             menu={menuOf ? { sessionId: menuOf.sessionId, words: words.menu, places: options.menu?.move ? places(menuOf.home) : undefined } : undefined}
             drag={options.drag ? { ...options.drag, rootLabel: words.noProject } : undefined}

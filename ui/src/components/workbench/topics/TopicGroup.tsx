@@ -347,7 +347,7 @@ export const TopicGroup = memo(function TopicGroup({
           </SkeletonHandoverRows>
           {showMore && (loadingMore
             ? <TopicRowsSkeleton rows={2} />
-            : <TopicMoreRow flipId={`more:${project.id}`} onMore={() => onLoadMore(project.id)} />)}
+            : <TopicMoreRow label={t('projects.loadMore')} flipId={`more:${project.id}`} onMore={() => onLoadMore(project.id)} />)}
         </div>
       )}
 
