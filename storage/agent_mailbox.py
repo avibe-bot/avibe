@@ -196,6 +196,24 @@ def _rows(conn, *args, **kwargs):
             yield row, _name(row)
 
 
+def unread_senders(engine, sid: str, turn: str, attempt: str) -> tuple[tuple[tuple[str, int], ...], int]:
+    """One indexed snapshot. Resolve only the five most recent senders, as in inbox."""
+    where = 'm.number IN (SELECT latest FROM counts) ORDER BY m.number DESC LIMIT 5'
+    sql, params = _query(sid, True, where, utc_now(), content=False)
+    statement = f"""WITH counts AS MATERIALIZED (
+        SELECT max(number) AS latest, count(*) AS n FROM agent_messages
+        WHERE receiver_session_id=:sid AND held_state='waiting' AND body_until>:now
+          AND sender_session_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM session_turns WHERE id=:turn AND session_id=:sid AND start_attempt_id=:attempt)
+        GROUP BY sender_session_id
+    ) SELECT peer, handle, shadowed, (SELECT n FROM counts WHERE latest=page.number) AS n,
+             (SELECT sum(n) FROM counts) AS total FROM ({sql}) AS page"""
+    with engine.connect() as conn:
+        rows = conn.exec_driver_sql(statement, dict(params, turn=turn, attempt=attempt)).all()
+    named = tuple((_name(row), row.n) for row in rows)
+    return named, rows[0].total - sum(n for _, n in named) if rows else 0
+
+
 def _state(row, now, *, incoming):
     if row.held_state == 'waiting' and (row.body_until <= now.isoformat() or not incoming and row.peer_status != 'active'):
         return 'not_delivered'
