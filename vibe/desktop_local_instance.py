@@ -11,7 +11,8 @@ from uuid import UUID, uuid4
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import V2Config, config_file_lock, config_recovery_refusal
+from config.v2_config import V2Config, config_recovery_refusal
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe import remote_access
 
 
@@ -161,7 +162,7 @@ def _prepare_admitted(account_id: Any, expected_binding_revision: Any) -> dict[s
         if cloud.instance_id:
             return {"local": _descriptor(config, installation_id, pending), "operation_id": None}
         # A damaged partial binding is not an invitation to replace it.
-        if any((cloud.instance_secret, cloud.tunnel_token, cloud.client_id, cloud.session_secret)):
+        if cloud.has_any_credential() or cloud.client_id:
             raise LocalInstanceError("local_binding_unavailable", 503)
         if pending:
             desktop = pending.get("desktop_enrollment")

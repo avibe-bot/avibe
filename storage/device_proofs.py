@@ -232,6 +232,11 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
 
 def observe(cloud, identity, value, headers, *, callback, started, claims=None):
     """Only return a cookie *after* commit. No pool checkout or busy wait."""
+    from vibe.system_secrets import resolve_remote_access
+
+    cloud, status = resolve_remote_access(cloud)
+    if status.error or not cloud.session_secret:
+        return None
     if not callback and not _page_due(cloud, identity, claims, value, headers):
         return None
     with try_admitted_sqlite_writer() as conn:
@@ -241,8 +246,10 @@ def observe(cloud, identity, value, headers, *, callback, started, claims=None):
 def logout_target(config, value):
     """This pairing's presented cookie, even without a remaining session."""
     try:
-        cloud = config.remote_access.vibe_cloud
-        if cloud.instance_kind == "personal" and cloud.session_secret and value and re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+        from vibe.system_secrets import resolve_remote_access
+
+        cloud, status = resolve_remote_access(config)
+        if not status.error and cloud.instance_kind == "personal" and cloud.session_secret and value and re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
             return binding_key(cloud.instance_id, cloud.session_secret), _digest(cloud.session_secret, value)
     except Exception:
         pass

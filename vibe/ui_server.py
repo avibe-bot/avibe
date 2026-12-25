@@ -58,7 +58,8 @@ from vibe.ui_compat import (
 from config import paths
 from config.atomic_io import read_snapshot
 from core.services.settings import load_config_or_default as _default_config_reader
-from config.v2_config import CONFIG_LOCK, V2Config
+from config.v2_config import V2Config
+from vibe.system_secrets import resolve_remote_access
 from core.read_attribution import requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
 from core.computer_use import (
@@ -1967,7 +1968,7 @@ def _should_rotate_remote_session_secret(previous: V2Config | None, current: V2C
         return False
     previous_cloud = previous.remote_access.vibe_cloud
     current_cloud = current.remote_access.vibe_cloud
-    return bool(previous_cloud.enabled and not current_cloud.enabled and current_cloud.session_secret)
+    return bool(previous_cloud.enabled and not current_cloud.enabled and current_cloud.has_credential('session_secret'))
 
 
 def _activity_streaming_flag_touched(payload: dict) -> bool:
@@ -2279,7 +2280,9 @@ def _redirect_to_vibe_cloud_login(
 ):
     from vibe import remote_access
 
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     code_verifier = secrets.token_urlsafe(48)
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     code_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
@@ -2356,7 +2359,9 @@ def _redirect_to_vibe_cloud_login(
 
 
 def _restart_vibe_cloud_login_from_state(config: V2Config, state: str | None):
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     payload = _read_oauth_state(cloud.session_secret, state)
     if not payload or payload.get("retry"):
         return None
@@ -2954,7 +2959,10 @@ def enforce_remote_access_cookie():
 
     if not config.remote_access.vibe_cloud.enabled:
         return jsonify({"ok": False, "error": "remote_access_disabled"}), 503
-    if not config.remote_access.vibe_cloud.session_secret:
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'ok': False, 'error': custody.error})), 503
+    if not cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
     if not storage_route and cookie and runtime.database_migration_in_progress():
         # The public SPA requires no principal. Do not grant access to private
@@ -4322,6 +4330,18 @@ class _MigrationWebSocketGuard:
                 await socket.accept()
                 await socket.close(code=1013)
                 return
+            socket = WebSocket(scope, receive, send)
+            config = await asyncio.to_thread(_load_remote_access_config, network_only=True)
+            if (config and not _websocket_is_local_request(socket, config)
+                    and _remote_access_host_allowed(config, _websocket_normalized_host(socket))):
+                _, custody = await asyncio.to_thread(resolve_remote_access, config)
+                if custody.error:
+                    if 'websocket.http.response' in scope.get('extensions', {}):
+                        await socket.send_denial_response(JSONResponse(_remote_failure({'error': custody.error}), status_code=503))
+                    else:
+                        await socket.accept()
+                        await socket.close(code=1013, reason=custody.error)
+                    return
         await self.app(scope, receive, send)
 
 
@@ -4490,7 +4510,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     if response.status_code >= 400:
         return response
     config = _load_remote_access_config(network_only=True)
-    if config is None or not config.remote_access.vibe_cloud.session_secret:
+    if config is None or not config.remote_access.vibe_cloud.has_credential('session_secret'):
         return response
     from vibe import remote_access
     from sqlalchemy.exc import OperationalError
@@ -4687,7 +4707,9 @@ async def api_health():
     identity = await internal_client.health_identity()
     if not identity or "system_credentials" not in identity:
         return jsonify({"ok": False}), 503
-    return jsonify({"ok": True, "system_credentials": identity["system_credentials"]})
+    from vibe.system_secrets import remote_health
+    summary = await asyncio.to_thread(remote_health, identity['system_credentials'])
+    return jsonify({'ok': True, 'system_credentials': summary})
 
 
 def _health_payload() -> dict[str, str]:
@@ -5435,7 +5457,7 @@ def _remote_access_websocket_session_claims(websocket: Any, config: V2Config | N
         return None
     from vibe import remote_access
 
-    if not config.remote_access.vibe_cloud.enabled or not config.remote_access.vibe_cloud.session_secret:
+    if not config.remote_access.vibe_cloud.enabled or not config.remote_access.vibe_cloud.has_credential('session_secret'):
         return None
     identity = remote_access.parse_session_identity(
         config,
@@ -7143,11 +7165,22 @@ def vault_agent_status_get():
     return response
 
 
+def _runtime_manager() -> str:
+    from vibe.upgrade import is_desktop_managed_runtime
+    return 'desktop' if is_desktop_managed_runtime() else 'cli'
+
+
+def _remote_failure(payload: dict) -> dict:
+    if payload.get('error') == 'remote_access_outside_gui_session':
+        return {**payload, 'runtime_manager': _runtime_manager()}
+    return payload
+
+
 @app.route("/api/macos/login-session", methods=["GET"])
 def macos_login_session_get():
     from vibe import api
 
-    return jsonify(api.get_macos_login_session_status())
+    return jsonify({**api.get_macos_login_session_status(), 'runtime_manager': _runtime_manager()})
 
 
 @app.route("/api/vault/avault-authorization", methods=["GET"])
@@ -9220,9 +9253,11 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
         return _runtime_refusal_payload("restart", refusal)
 
     def _schedule_restart() -> dict[str, Any]:
-        status = runtime.read_status()
-        runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
-        return schedule_restart(delay_seconds=0.0, trigger="web-ui-config", scope="service")
+        restart = schedule_restart(delay_seconds=0.0, trigger="web-ui-config", scope="service")
+        if restart.get('ok') is not False:
+            status = runtime.read_status()
+            runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
+        return restart
 
     with _RESTART_CONTROL_LOCK:
         if _restart_in_flight():
@@ -9241,6 +9276,8 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
                 except OSError:
                     logger.debug("Failed to remove stale pending restart marker", exc_info=True)
                 restart = _schedule_restart()
+                if restart.get('ok') is False:
+                    return restart
                 return {
                     "ok": True,
                     "restart": restart,
@@ -9253,7 +9290,7 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
                 "code": "restart_pending_after_in_progress",
             }
         restart = _schedule_restart()
-    return {"ok": True, "restart": restart}
+    return restart if restart.get('ok') is False else {"ok": True, "restart": restart}
 
 
 def _save_config_and_runtime_decisions(
@@ -9262,42 +9299,35 @@ def _save_config_and_runtime_decisions(
     from vibe import api
     from vibe import remote_access
 
-    with CONFIG_LOCK:
-        previous_config = _load_remote_access_config()
-        config = api.save_config(payload, generic_remote_access=True, user_context=user_context,
-                                 direct_origin_writer=direct_origin_writer)
-        previous_cloud = previous_config.remote_access.vibe_cloud if previous_config is not None else None
-        current_cloud = config.remote_access.vibe_cloud
-        old_instance_id = str(previous_cloud.instance_id or "") if previous_cloud is not None else ""
-        instance_changed = bool(old_instance_id and old_instance_id != str(current_cloud.instance_id or ""))
-        pairing_disabled = bool(
-            previous_cloud is not None
-            and previous_cloud.enabled
-            and not current_cloud.enabled
-        )
-        if instance_changed or pairing_disabled:
-            try:
-                from storage import remote_access_authorization_service
+    # Compare against the actual writer transaction's base. Both save and
+    # rotation prepare credentials before locking; rotation rechecks the binding.
+    base = []
+    config = api.save_config(payload, generic_remote_access=True, user_context=user_context,
+                             direct_origin_writer=direct_origin_writer, _capture_base=base)
+    previous_config = base[0]
+    previous_cloud = previous_config.remote_access.vibe_cloud if previous_config is not None else None
+    current_cloud = config.remote_access.vibe_cloud
+    old_instance_id = str(previous_cloud.instance_id or "") if previous_cloud is not None else ""
+    instance_changed = bool(old_instance_id and old_instance_id != str(current_cloud.instance_id or ""))
+    pairing_disabled = previous_cloud and previous_cloud.enabled and not current_cloud.enabled
+    if instance_changed or pairing_disabled:
+        try:
+            from storage import remote_access_authorization_service
 
-                remote_access_authorization_service.delete_for_instance(old_instance_id)
-            except Exception:
-                logger.warning("Old remote authorization cleanup failed after config save", exc_info=True)
-        should_reconcile_remote_access = False
-        if _remote_access_settings_changed(previous_config, config, payload):
-            if _should_rotate_remote_session_secret(previous_config, config, payload):
-                remote_access.rotate_session_secret(config)
-                config = V2Config.load()
-            should_reconcile_remote_access = True
-        should_reconcile_platforms = _platform_runtime_fields_changed(previous_config, config, payload)
-        should_reconcile_activity_streaming = _activity_streaming_flag_touched(payload)
-        changed_agent_backends = _changed_agent_backend_runtimes(previous_config, config, payload)
-        return (
-            config,
-            should_reconcile_remote_access,
-            should_reconcile_platforms,
-            should_reconcile_activity_streaming,
-            changed_agent_backends,
-        )
+            remote_access_authorization_service.delete_for_instance(old_instance_id)
+        except Exception:
+            logger.warning("Old remote authorization cleanup failed after config save", exc_info=True)
+    reconcile_remote = _remote_access_settings_changed(previous_config, config, payload)
+    if reconcile_remote and _should_rotate_remote_session_secret(previous_config, config, payload):
+        remote_access.rotate_session_secret(config)
+        config = V2Config.load()
+    return (
+        config,
+        reconcile_remote,
+        _platform_runtime_fields_changed(previous_config, config, payload),
+        _activity_streaming_flag_touched(payload),
+        _changed_agent_backend_runtimes(previous_config, config, payload),
+    )
 
 _DEVICE_LISTENER: str | None = None
 _UI_RUNTIME_ACTIVE = False
@@ -9419,8 +9449,10 @@ def control():
                     jsonify({**_runtime_refusal_payload("restart", refusal), "action": action, "status": runtime.read_status()}),
                     409,
                 )
-            runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
-            result = schedule_restart(delay_seconds=0.0, trigger="web-ui", scope=scope)
+            result = schedule_restart(delay_seconds=0.0, trigger='web-ui', scope=scope)
+            if result.get('ok') is False:
+                return jsonify(_remote_failure(result)), 503
+            runtime.write_status('restarting', 'restarting', status.get('service_pid'), status.get('ui_pid'))
         return jsonify({"ok": True, "action": action, "restart": result, "status": runtime.read_status()})
     return jsonify({"ok": True, "action": action, "status": runtime.read_status()})
 
@@ -10104,6 +10136,8 @@ def remote_access_start():
     from vibe import remote_access
 
     result = remote_access.start()
+    if result.get('status') == 503:
+        return jsonify(_remote_failure(_remote_status_for_viewer(result))), 503
     if result.get("ok"):
         _ensure_remote_access_monitoring()
     return jsonify(_remote_status_for_viewer(result)), 200 if result.get("ok") else 400
@@ -10176,7 +10210,9 @@ def remote_access_login():
     config = _load_remote_access_config()
     if config is None or not _is_remote_access_request(config):
         return jsonify({"error": "remote_access_not_enabled"}), 400
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     if not cloud.enabled:
         return jsonify({"error": "remote_access_disabled"}), 503
     if not cloud.session_secret:
@@ -10215,9 +10251,13 @@ def remote_access_auth_callback():
     config = _load_remote_access_config()
     if config is None or not _is_remote_access_request(config):
         return jsonify({"error": "remote_access_not_enabled"}), 400
-    cloud = config.remote_access.vibe_cloud
+    cloud, custody = resolve_remote_access(config)
+    if custody.error:
+        return jsonify(_remote_failure({'error': custody.error})), 503
     if not cloud.enabled:
         return jsonify({"error": "remote_access_disabled"}), 400
+    if not cloud.session_secret:
+        return jsonify({'error': 'remote_access_session_secret_missing'}), 503
     # Unauthenticated endpoint: bound floods before any store lookup / logging.
     if _auth_rate_limited():
         return _auth_rate_limit_response()
@@ -10487,7 +10527,7 @@ def _beside(function, *args):
 @contextmanager
 def _device_health_access(viewer, *, clearing=False):
     """Prove direct human instance access before private I/O; fence logout and re-pair."""
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from core.handlers.mobile_health import context_is_owner, live_owner
     from core.mobile_health_contract import MobileError
     from storage.db import get_cached_sqlite_engine
@@ -10585,7 +10625,7 @@ def _device_health_access(viewer, *, clearing=False):
 @contextmanager
 def _paired_device_read(viewer):
     """Bind a general Devices read to its admitted caller; never refresh a grant here."""
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from core.handlers.devices import _preflight_read
     from storage.device_functions import DeviceError, live_caller
     from vibe.authorization import current_invocation_authority
@@ -10623,7 +10663,7 @@ def _paired_device_read(viewer):
 def _paired_device_catalog(viewer, *, write=False, require_health=False):
     """Bind the signed viewer, account and verified storage to this one catalog operation."""
     import sqlite3
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from contextlib import nullcontext
     from sqlalchemy.exc import SQLAlchemyError
     from core.mobile_health_contract import MobileError
@@ -11327,7 +11367,7 @@ _unbind_confirmations = {}
 _unbind_confirmation_lock = threading.Lock()
 
 
-def _unbind_request(*, preview):
+def _unbind_request(*, preview, damaged=False):
     from vibe import binding_admission, binding_reset
     from vibe.authorization import current_invocation_authority
     from vibe.personal_claim_client import ClaimError
@@ -11335,7 +11375,12 @@ def _unbind_request(*, preview):
     def answer(body, status):
         return _instance_address_response(body, status)
 
-    viewer = _device_viewer()
+    if damaged:
+        if _direct_rebind_denial() or not getattr(_request_authorization_context(), 'is_instance_owner', False):
+            return answer({'error': 'local_operator_required'}, 403)
+        viewer = ('damaged-reset', None, True, None)
+    else:
+        viewer = _device_viewer()
     if (not viewer or not viewer[2] or current_invocation_authority() is not None
             or 'X-Avibe-Delegated-Caller' in request.headers):
         return answer({'error': 'owner_required'}, 403)
@@ -11350,10 +11395,10 @@ def _unbind_request(*, preview):
     body = request.json
     if not isinstance(body, dict) or set(body) != (set() if preview else {'confirmation_id'}):
         return answer({'error': 'invalid_request'}, 400)
-    actor = (*viewer, origin, hashlib.sha256(csrf.encode()).digest())
+    actor = (damaged, *viewer, origin, hashlib.sha256(csrf.encode()).digest())
     try:
         if preview:
-            evidence = binding_reset.unbind_snapshot()
+            evidence = binding_reset.damaged_snapshot() if damaged else binding_reset.unbind_snapshot()
             key = secrets.token_urlsafe(32)
             with _unbind_confirmation_lock:
                 now = time.monotonic()
@@ -11363,18 +11408,33 @@ def _unbind_request(*, preview):
                 if len(_unbind_confirmations) >= 256:
                     return answer({'error': 'rate_limited'}, 429)
                 _unbind_confirmations[key] = (now + 120, actor, evidence)
-            return answer({'confirmation_id': key, 'instance_id': evidence['instance']}, 200)
+            preview_body = {'confirmation_id': key, 'instance_id': evidence['instance']}
+            if damaged:
+                preview_body['has_synced_health_data'] = evidence['has_synced_health_data']
+            return answer(preview_body, 200)
         key = body['confirmation_id']
         with _unbind_confirmation_lock:
             entry = _unbind_confirmations.get(key) if isinstance(key, str) and len(key) <= 64 else None
             if not entry or entry[0] <= time.monotonic() or entry[1] != actor:
                 return answer({'error': 'confirmation_expired'}, 409)
             del _unbind_confirmations[key]
+        if damaged:
+            return answer(binding_reset.reset_damaged(entry[2]), 202)
         return answer(binding_reset.accept_unbind(entry[2]), 202)
     except binding_admission.OperationBusy:
         return answer({'error': 'operation_in_progress'}, 409)
     except ClaimError as exc:
         return answer({'error': exc.code}, 409)
+
+
+@app.route('/api/remote-access/rebind/damaged-reset/preview', methods=['POST'])
+def damaged_reset_preview():
+    return _unbind_request(preview=True, damaged=True)
+
+
+@app.route('/api/remote-access/rebind/damaged-reset', methods=['POST'])
+def damaged_reset_commit():
+    return _unbind_request(preview=False, damaged=True)
 
 
 @app.route('/api/remote-access/unbind/preview', methods=['POST'])
@@ -11508,6 +11568,9 @@ def api_session():
             }
         )
     else:
+        _, custody = resolve_remote_access(config)
+        if custody.error:
+            return jsonify(_remote_failure({'ok': False, 'error': custody.error})), 503
         identity = remote_access.parse_session_identity(
             config,
             request.cookies.get(remote_access.SESSION_COOKIE_NAME),
@@ -11675,20 +11738,23 @@ def remote_access_logout():
     # Desktop can retire an obsolete path without the user signing out.
     # This only spares the proof; the session still ends by the usual route.
     keep = request.headers.get("X-Avibe-Device-Proof") == "keep"
-    proof = None if keep else device_proofs.logout_target(config, request.cookies.get(device_proofs.COOKIE))
+    session_cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
+    proof_cookie = request.cookies.get(device_proofs.COOKIE)
+    custody_unavailable = bool(config is not None and resolve_remote_access(config)[1].error)
+    proof = None if (keep or custody_unavailable) else device_proofs.logout_target(config, proof_cookie)
     # Any validly signed, unexpired session cookie is signed out, even one the
     # sign-out lookup reports as revoked: that lookup also answers "revoked"
     # when it fails, and the sign-out must then be recorded or reported.
     identity = (
         remote_access.parse_session_identity(
             config,
-            request.cookies.get(remote_access.SESSION_COOKIE_NAME),
+            session_cookie,
             allow_revoked=True,
         )
-        if config is not None
+        if config is not None and not custody_unavailable
         else None
     )
-    revocation_recorded = True
+    revocation_recorded = not (custody_unavailable and (session_cookie or (proof_cookie and not keep)))
     deferred = False
     signed_in = False
     if identity is not None:
@@ -20590,17 +20656,25 @@ async def _show_identity_callback_fields() -> dict[str, str]:
     return fields
 
 
-def _show_guest_lease(config: V2Config | None, share_id: str):
+def _show_guest_lease(
+    config: V2Config | None,
+    share_id: str,
+    cookies: Any = None,
+    request_host: str | None = None,
+):
     from core.show_pages import ShowPageError
     from vibe import show_identity
 
     if config is None:
         return None
+    cookie_jar = request.cookies if cookies is None else cookies
+    if request_host is None:
+        request_host = _effective_request_host()
     try:
         return show_identity.read_show_guest_lease(
             config,
-            request.cookies.get(show_identity.show_guest_cookie_name(share_id)),
-            request_host=_effective_request_host(),
+            cookie_jar.get(show_identity.show_guest_cookie_name(share_id)),
+            request_host=request_host,
             expected_share_id=share_id,
         )
     except (ShowPageError, show_identity.ShowIdentityError):
@@ -20633,15 +20707,17 @@ async def complete_show_identity_login():
 
     if _auth_rate_limited():
         return _auth_rate_limit_response()
-    config = _load_remote_access_config()
+    config = await asyncio.to_thread(_load_remote_access_config)
     if config is None:
         return _show_identity_error_response("identity_unavailable", 503)
     try:
         fields = await _show_identity_callback_fields()
-        state = show_identity.read_show_identity_state(
+        callback_origin = _current_origin()
+        state = await asyncio.to_thread(
+            show_identity.read_show_identity_state,
             config,
             fields.get("state"),
-            callback_origin=_current_origin(),
+            callback_origin=callback_origin,
         )
         if "error" in fields:
             if fields["error"] not in {"identity_not_verified", "identity_unavailable"}:
@@ -20872,8 +20948,14 @@ async def serve_public_show_page(share_id, asset_path):
     )
     request._request.state.public_show_representation_varies = representation_candidate
     markdown_requested = _is_public_show_page_markdown_request(asset_path, request._request)
-    config = _load_remote_access_config()
-    lease = _show_guest_lease(config, share_id)
+    config = await asyncio.to_thread(_load_remote_access_config)
+    lease = await asyncio.to_thread(
+        _show_guest_lease,
+        config,
+        share_id,
+        dict(request.cookies),
+        _effective_request_host(),
+    )
     request._request.state.public_show_representation_varies_cookie = lease is not None
     editor_admitted = False
     limited_authenticated = False
@@ -21023,10 +21105,12 @@ async def serve_public_show_page(share_id, asset_path):
                 if config is None:
                     return _show_identity_error_response("identity_unavailable", 503)
                 return_target = request.full_path if request.query_string else request.path
+                callback_origin = _current_origin()
                 try:
-                    authorization_url = show_identity.begin_show_identity_authorization(
+                    authorization_url = await asyncio.to_thread(
+                        show_identity.begin_show_identity_authorization,
                         config,
-                        callback_origin=_current_origin(),
+                        callback_origin=callback_origin,
                         share_id=share_id,
                         return_target=return_target,
                     )
@@ -21326,7 +21410,10 @@ def _reconcile_remote_access_for_ui_start(config: V2Config | None) -> None:
     try:
         from vibe import remote_access
 
+        from vibe.system_secrets import record_remote_startup
         result = remote_access.restore_connector()
+        record_remote_startup(serving=bool(result.get('ok') and config.remote_access.vibe_cloud.enabled
+                                           and remote_access._connector_requested_path().is_file()))
         if isinstance(result, dict) and result.get("ok") is False:
             logger.warning("Remote access reconcile after UI start failed: %s", result.get("error"))
     except Exception:

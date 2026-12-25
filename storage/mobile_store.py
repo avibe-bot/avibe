@@ -164,6 +164,28 @@ def publish_mobile_schedule_changed() -> None:
     publish_definitions_updated(definition_type="mobile-health")
 
 
+def has_synced_health_data() -> bool:
+    """A linked phone alone isn't synced history. Never create a store for a preview."""
+    from storage.device_legacy_provider import serving_resolver, serving_layout, predecessor_health_absent
+    from storage.db import get_cached_sqlite_engine
+
+    def present(db):
+        with closing(db):
+            return db.execute('SELECT 1 FROM health_days LIMIT 1').fetchone() is not None
+
+    opener = serving_resolver()
+    if opener is not None:
+        with get_cached_sqlite_engine().connect() as reg:
+            reg.exec_driver_sql('BEGIN')
+            if serving_layout(reg) == 'predecessor':
+                # No serving-generation reader yet. Never under-warn about legacy history.
+                return not predecessor_health_absent(reg)
+            store = opener(reg).existing_store()
+            return store is not None and present(store.open_reader(0))
+    path = existing_mobile_store_path()
+    return path is not None and present(open_mobile_reader(path, timeout=0))
+
+
 def health_held() -> bool:
     """What a full revoke would clear: a linked phone or kept history. Only a
     store known to be absent or read as empty is "nothing": never under-warn."""

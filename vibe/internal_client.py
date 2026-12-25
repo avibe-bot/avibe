@@ -1673,6 +1673,19 @@ def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] |
         return None
 
 
+def restart_ready_sync(generation: str) -> bool:
+    """Require a live proof, not just a health capability bit, before upgrading."""
+    try:
+        endpoint = _resolve_endpoint(None)
+        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                          headers=endpoint.headers, timeout=httpx.Timeout(7.0, connect=2.0)) as client:
+            response = client.post('/internal/restart/readiness', json={'generation': generation})
+            _validate_response(response, endpoint)
+            return response.status_code == 200 and response.json().get('ready') is True
+    except Exception:
+        return False
+
+
 def schedule_restart_sync(
     request: dict[str, Any],
     socket_path: Optional[Path] = None,
@@ -1703,6 +1716,10 @@ def schedule_restart_sync(
             payload = response.json()
     except Exception:
         return None
+    if (isinstance(payload, dict) and payload.get('ok') is False and
+            payload.get('code') in ('remote_access_credentials_locked', 'remote_access_outside_gui_session',
+                                    'remote_access_credentials_corrupt')):
+        return payload  # Explicit successor veto, never a signal to retry in this session.
     if not isinstance(payload, dict) or not isinstance(payload.get("job_id"), str):
         return None
     return payload

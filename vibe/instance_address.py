@@ -160,12 +160,12 @@ def _binding_from_config(config: Any) -> Binding:
             backend = f"https://{parsed_backend.netloc.lower()}"
     except ValueError:
         backend = ""
-    from vibe.device_metadata import binding_key
+    from vibe.remote_access import device_binding
     return Binding(
         active_host=active,
         instance_id=str(cloud.instance_id or "").strip(),
         epoch=pairing_epoch(config),
-        registry_binding=binding_key(cloud.instance_id, cloud.session_secret),
+        registry_binding=device_binding(config),
         paired=bool(cloud.is_runtime_paired()),
         instance_kind=str(cloud.instance_kind or ""),
         backend_origin=backend,
