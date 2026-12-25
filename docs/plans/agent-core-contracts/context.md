@@ -960,7 +960,7 @@ The memo carries the user's own words, verbatim, into the next context. Each lin
 - Change only the brackets, for example "- [ ] (#1801)" to "- [x] (#1801)", and nothing else on the line. The checked messages total at most {memo_budget:,} tokens.
 
 4. Write your now in your final reply
-As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.
+As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.{full_reply}
 
 What each section of the mind holds:
 

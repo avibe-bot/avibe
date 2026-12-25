@@ -1141,7 +1141,8 @@ class EngineClient:
             if (
                 silence_bound_s is not None
                 and source.vendor == "gemini"
-                and request_protocol == source.protocol == "openai_chat"
+                and request_protocol == source.protocol
+                and (source.protocol == "openai_chat" or source.protocol == "google" and source.base_url is None)
             ):
                 manual_read_bound = min(silence_bound_s, _VIBEY_GEMINI_OUTPUT_IDLE_SECONDS)
 

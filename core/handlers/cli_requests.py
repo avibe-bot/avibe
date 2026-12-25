@@ -560,6 +560,28 @@ async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dic
         service.sync_waiting_run_ids = service.sync_waiting_run_ids - {sync_run_id}
 
 
+def _marked_run_outcome(request_store, run_id: str) -> dict[str, Any] | None:
+    try:
+        from storage import turn_speech
+
+        reader = getattr(turn_speech, "run_outcome", None)
+        if reader is None:
+            return None
+        backend = getattr(request_store, "sqlite_backend", None)
+        engine = getattr(backend, "engine", None) if backend is not None else getattr(request_store, "engine", None)
+        if engine is None:
+            return None
+        with engine.connect() as conn:
+            return reader(conn, run_id)
+    except Exception:
+        logger.warning(
+            "Could not read speaks_by_send outcome for sync Run=%s; treating as unmarked",
+            run_id,
+            exc_info=True,
+        )
+        return None
+
+
 async def _agent_run_request(controller, request: ControlRequest, args, run_sync, *, sync_run_id: str | None) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     # Admission, file access, configuration and SQLite all run off the loop. The
@@ -648,6 +670,29 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
             if callback_session_id and cli._sync_run_detached(run_payload):
                 await asyncio.to_thread(request_store.mark_callback_pending, run_id)
                 run_payload["callback_status"] = "pending"
+            elif not cli._sync_run_detached(run_payload):
+                from storage.background import normalize_run_status
+
+                if normalize_run_status(run_payload.get("status")) not in {"failed", "canceled"}:
+                    outcome = await asyncio.to_thread(_marked_run_outcome, request_store, run_id)
+                    if outcome is not None:
+                        if outcome.get("addressed"):
+                            run_payload["numbers"] = list(outcome.get("numbers") or ())
+                        else:
+                            from core.speaking_texts import sync_no_address_message
+
+                            return result(
+                                {
+                                    "schema_version": 1,
+                                    "ok": False,
+                                    "kind": "error",
+                                    "code": "no_answer_address",
+                                    "error": sync_no_address_message(str(outcome["handle"])),
+                                    "execution": "completed",
+                                    "run": run_payload,
+                                },
+                                execution="completed",
+                            )
         admission = response["payload"]["run"]
         for key in ("number", "waiting", "waiting_remaining", "when"):
             if key in admission:

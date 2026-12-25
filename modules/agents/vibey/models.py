@@ -127,6 +127,13 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         isinstance(size, int) and not isinstance(size, bool) and size > 0 for size in steps
     ):
         raise HopResolutionError("hop capability context_price_steps must be a list of positive integers")
+    google_subscription = hop.get("google_subscription") is True and protocol == "google" and hop["provider"] == "gemini"
+    aliases = {}
+    if google_subscription and efforts:
+        from core.session_route_succession import _EFFORT_ORDER, _nearest_effort
+
+        # Native levels are validated strictly; a carried selection may belong to the previous hop.
+        aliases = {value: _nearest_effort(value, list(efforts)) for value in _EFFORT_ORDER if value not in efforts}
     capabilities = ModelCapabilities(
         context_window=_optional(raw.get("context_window"), int, "context_window"),
         input_limit=_optional(raw.get("input_limit"), int, "input_limit"),
@@ -135,6 +142,7 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         supports_images=_optional(raw.get("supports_images"), bool, "supports_images"),
         supports_reasoning=_optional(raw.get("supports_reasoning"), bool, "supports_reasoning"),
         reasoning_efforts=tuple(efforts),
+        effort_aliases=aliases,
         context_price_steps=tuple(sorted(steps)),
     )
     base_url = hop["base_url"]
@@ -172,6 +180,7 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         source_id=hop["source_id"],
         source_identity=hop["source_identity"],
         via_hub=True,
+        google_subscription=google_subscription,
         native_responses_grant=(hop.get("native_responses_grant") if protocol == "openai_responses"
                                 and isinstance(hop.get("native_responses_grant"), str) else None),
         hosted_tools=hosted_tools,

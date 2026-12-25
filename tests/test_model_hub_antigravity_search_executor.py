@@ -38,7 +38,7 @@ from core.handlers.model_hub.hosted_tools import (
     hosted_tools_status,
     listed_executor_model,
 )
-from vibe.backend_model_catalog import executor_wire_protocol, hosted_tool_spec
+from vibe.backend_model_catalog import hosted_tool_spec
 
 NOW = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 ANTIGRAVITY = "src_antigravity1"
@@ -62,7 +62,7 @@ def _source(source_id: str, *, kind: str, vendor: str, protocol: str, models: tu
 
 def _antigravity() -> ModelHubSourceConfig:
     return _source(
-        ANTIGRAVITY, kind="subscription", vendor="gemini", protocol="openai_chat",
+        ANTIGRAVITY, kind="subscription", vendor="gemini", protocol="google",
         models=("gemini-4-neon-high", "gemini-3.5-flash-lite", "claude-opus-5-5-high"),
     )
 
@@ -101,8 +101,7 @@ def test_a_gemini_subscription_model_keeps_the_function_and_runs_google_search_a
         source, "gemini-4-neon-high", "web_search", evidence=_evidence(tmp_path), spec_for=hosted_tool_spec,
     )
     assert (facts.native, facts.replay) == ("unsupported", "unsupported")
-    # The agent wire stays openai_chat; only the search-only executor call speaks google on an executor model.
-    assert executor_wire_protocol(source.vendor, source.protocol, source.kind, "gemini-4-neon-high") == "openai_chat"
+    # Both use Google, but only a search-only executor may declare Google Search.
     assert listed_executor_model(source, "web_search", spec_for=hosted_tool_spec) == "gemini-3.5-flash-lite"
     request = executor_request(
         ExecutorCall("web_search", {"query": "今天的 BTC 价格"}), source, "gemini-3.5-flash-lite",
@@ -118,13 +117,12 @@ def test_a_gemini_subscription_model_keeps_the_function_and_runs_google_search_a
 @pytest.mark.parametrize("model_id", ["gemini-4-flash-lite", "gemini-5-flash-lite", "gemini-10-flash-lite"])
 def test_antigravity_only_uses_the_discovered_search_model(tmp_path, model_id):
     """MH-HOSTED-001: the next search-only ID must win without switching the agent to Google's wire."""
-    source = _source(ANTIGRAVITY, kind="subscription", vendor="gemini", protocol="openai_chat",
+    source = _source(ANTIGRAVITY, kind="subscription", vendor="gemini", protocol="google",
                      models=("gemini-5-nova", "gemini-11-flash-lite-image", model_id))
     turn = freeze_turn_tools(_config_with([source]), evidence=_evidence(tmp_path), spec_for=hosted_tool_spec,
                              primary_source_id=source.id, primary_model_id="gemini-5-nova")
     slot = turn.executors["web_search"][0]
     assert (slot.source_id, slot.model_id, slot.preferred) == (ANTIGRAVITY, model_id, True)
-    assert executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id) == "google"
     source.models[-1].retired = True
     assert listed_executor_model(source, "web_search", spec_for=hosted_tool_spec) is None
 
@@ -158,7 +156,6 @@ def test_before_engine_3_the_antigravity_source_is_not_offered_as_executor(tmp_p
 def test_antigravity_claude_model_keeps_its_protocol_and_gets_the_same_own_search(tmp_path):
     evidence = _evidence(tmp_path)
     source = _antigravity()
-    assert executor_wire_protocol(source.vendor, source.protocol, source.kind, "claude-opus-5-5-high") == "openai_chat"
     facts = hosted_tool_facts(
         source, "claude-opus-5-5-high", "web_search", evidence=evidence, spec_for=hosted_tool_spec,
     )
@@ -191,7 +188,6 @@ def test_antigravity_claude_model_keeps_its_protocol_and_gets_the_same_own_searc
 def test_other_native_search_hops_keep_the_saved_executor_order(tmp_path, source, model_id, declaration):
     """MH-HOSTED-001: native search goes on the agent request, not a preferred proxy slot."""
     evidence = _evidence(tmp_path)
-    assert executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id) == source.protocol
     turn = freeze_turn_tools(_config_with([source, _xai()]), evidence=evidence, spec_for=hosted_tool_spec,
                              primary_source_id=source.id, primary_model_id=model_id)
     search = hop_hosted_tools(turn, source, model_id, evidence=evidence, spec_for=hosted_tool_spec)["web_search"]

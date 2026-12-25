@@ -2619,6 +2619,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "search",
         }:
             raise ValueError("Config 'model_hub.sources.protocol' is invalid")
+        if vendor == "gemini" and kind == "subscription" and supply_channel == "hub" and protocol == "openai_chat":
+            protocol = "google"
         validate_model_hub_protocol_vendor(vendor, protocol)
         if not isinstance(supply_channel, str) or supply_channel not in {"native_cli", "hub"}:
             raise ValueError("Config 'model_hub.sources.supply_channel' is invalid")
@@ -4087,6 +4089,11 @@ class ModelHubConfig(ModelHubSnapshotNode):
         proofs = {}
         health = {}
         for item, source in zip(self.sources, hub["sources"]):
+            # Older builds mix Google Search with functions on a native subscription. Keep their
+            # Chat spelling on disk and in exports; from_payload selects the runtime wire.
+            if (item.vendor == "gemini" and item.kind == "subscription" and item.supply_channel == "hub"
+                    and item.protocol == "google"):
+                source["protocol"] = "openai_chat"
             states = source.pop("model_states", {})
             if private and (states or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
                 from core.handlers.model_hub.capability_evidence import identity_digest

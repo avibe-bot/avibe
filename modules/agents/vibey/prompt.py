@@ -86,7 +86,9 @@ def split_avibe_blocks(
     return leading, trailing
 
 
-def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> tuple[str, str]:
+def coding_parts(
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False,
+) -> tuple[str, str]:
     """The Agent's preamble and concise runtime guidelines for the tools actually offered.
 
     Tool schemas are declared structurally on the request, so no redundant tool bullet list is repeated here.
@@ -105,16 +107,25 @@ def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) ->
         rules.extend(TOOL_GUIDELINES.get(name, ()))
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
-    final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
-    rules += [SESSION_ID_RULE, final_rule]
+    if speaks_by_send:
+        rules.append(SESSION_ID_RULE)
+        if "reply" in offered:
+            from core.speaking_texts import T02_IM_REPLY_RULE
+
+            rules.append(T02_IM_REPLY_RULE)
+    else:
+        final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
+        rules += [SESSION_ID_RULE, final_rule]
     return (
         preamble(builtin_agent),
         "Guidelines:\n" + "\n".join(f"- {rule}" for rule in rules),
     )
 
 
-def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> str:
-    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg))
+def coding_prompt(
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False,
+) -> str:
+    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send))
 
 
 def system_prompt(
@@ -125,8 +136,9 @@ def system_prompt(
     rg: bool,
     project_context: str = "",
     leading_sections: str = "",
+    speaks_by_send: bool = False,
 ) -> str:
-    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg)
+    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send)
     return "\n\n".join(
         part for part in (head, leading_sections.strip(), project_context, avibe_sections.strip()) if part
     )

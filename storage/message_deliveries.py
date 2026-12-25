@@ -960,7 +960,7 @@ def public_message_metadata(
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
                                '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
-                               'claude_process_exited', 'quota_notice', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
+                               'claude_process_exited', 'quota_notice', 'carry_render', revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1400,6 +1400,7 @@ def cas_delivery(
     if (values.get("state") == "queued" and values.get("priority") == "p3"
             and current["priority"] == "p1" and _person_to_bot(conn, current)):
         next_values["priority"] = "p1"
+    topic_unsent = person_stopped
     if history_event is not None:
         if next_values.get("state") == "retired" and history_event.get("kind") in ("retire", "start", "steer"):
             # A person's Stop of a proven unwritten start leaves an unsent input;
@@ -1412,6 +1413,9 @@ def cas_delivery(
                 "remote_session_or_agent_not_found", "remote_agent_access_forbidden",
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
+            topic_unsent = person_stopped or refused or (
+                history_event.get('kind') == 'start' and history_event.get('outcome') == 'not_written'
+            )
             if (person_stopped or refused or replayed) and is_web_composer_input(current):
                 history_event = {**history_event, "web_unsent": True}
         next_values["delivery_history_json"] = _append_history_value(
@@ -1431,7 +1435,7 @@ def cas_delivery(
         revision_replies.transition(conn, current, values['state'], history_event or {})
     if result.rowcount == 1 and values.get('state') == 'retired' and delivery_id.startswith(TOPIC_INPUT):
         from core import partner_topics
-        partner_topics.retire(conn, current, person_stopped=person_stopped)
+        partner_topics.retire(conn, current, unsent=topic_unsent)
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -2620,6 +2624,13 @@ def person_stop_origin(turn: dict[str, Any]) -> dict[str, str]:
     return {}
 
 
+def quiet_end(turn: dict, evidence: dict) -> None:
+    if _json_object(turn['terminal_evidence_json']).get('speaks_by_send') is True:
+        evidence.update(speaks_by_send=True, result_text='', delegation_receipt_eligible=False)
+        for key in ('topic_media_text', 'topic_media', 'topic_buttons'):
+            evidence.pop(key, None)
+
+
 def terminalize_turn(
     conn: Connection,
     turn_id: str,
@@ -2636,6 +2647,7 @@ def terminalize_turn(
 
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
+    quiet_end(turn, evidence)
     facts = evidence.pop("quota_cut", None)
     if 'topic_media_text' in evidence and not turn['initial_delivery_id'].startswith(TOPIC_INPUT):
         from storage.agent_session_rows import is_bot_session_id
@@ -2649,7 +2661,11 @@ def terminalize_turn(
             evidence.pop('topic_media', None)
     terminal_at = turn_now_iso()
     stopped = (
-        outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"
+        outcome == "canceled" and turn["start_receipt_outcome"] == "accepted"
+        and (settled_by == "stopped" or (
+            settled_by == "adapter_not_active" and evidence_kind == "stop_not_active"
+            and turn["control_receipt_outcome"] == "not_active"
+        ))
         and (
             (turn["control_state"] in ("interrupting", "waiting_terminal", "reconciling") and person_stop_origin(turn))
             # With no runtime there is no interrupt receipt. A direct Stop may

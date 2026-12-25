@@ -24,6 +24,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.engine import Connection
 
 from modules.agents.catalog import display_name_for_backend
+from vibe.authorization import instance_owner_context
 
 #: ``platform_specific`` key naming the handoff a turn carries; its native-start
 #: receipt accepts exactly that marker (``SessionTurnManager.on_native_start``).
@@ -111,6 +112,8 @@ def build_backend_handoff(
     page = list_session_messages(
         conn,
         session_id=session_id,
+        # Continuity for the partner itself, not an anonymous history read.
+        authorization_context=instance_owner_context(),
         types=tuple(_TRANSCRIPT_LABELS),
         tail=True,
         limit=_TRANSCRIPT_FETCH_LIMIT,
@@ -188,7 +191,7 @@ def recent_session_transcript(session_id: str, *, before_id: str | None = None) 
     with get_cached_sqlite_engine(read_only=True).connect() as conn:
         page = list_session_messages(
             conn, session_id=session_id, types=tuple(_TRANSCRIPT_LABELS), limit=_TRANSCRIPT_FETCH_LIMIT,
-            before_id=before_id, tail=not before_id,
+            before_id=before_id, tail=not before_id, authorization_context=instance_owner_context(),
         )
     heading = "Recent conversation, oldest first:"
     lines = _transcript_lines(page["messages"], HANDOFF_BUDGET_CHARS - len(heading) - 2)
@@ -286,6 +289,7 @@ def build_fork_summary_handoff(
     page = list_session_messages(
         conn,
         session_id=source_session_id,
+        authorization_context=instance_owner_context(),
         types=tuple(_TRANSCRIPT_LABELS),
         tail=True,
         limit=_TRANSCRIPT_FETCH_LIMIT,

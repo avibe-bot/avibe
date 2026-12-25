@@ -3494,6 +3494,10 @@ class ManagedWatchService:
                 request.metadata["watch_failure_detail"] = error
             if event_detected and acknowledge_event:
                 request.metadata[DELIVERY_ACK_METADATA_KEY] = _delivered_reports(watch) + 1
+        # A follow-up Run has a different audience. Strip private job references.
+        if request is not None:
+            from storage.job_watch_privacy import without_command
+            request.metadata = without_command(request.metadata)
         atomic = request is not None and _shared_run_ledger_backend(
             self.store, self.request_store
         ) is not None
@@ -3686,7 +3690,11 @@ def _job_target_from_meta(job: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("a job Watch needs the job's command")
     if not str(job.get("session_id") or "").strip():
         raise ValueError("a job Watch needs the job's session_id")
-    return {"kind": WATCH_TARGET_KIND_JOB, "job_id": job_id, "state_dir": state_dir, "command": command}
+    target = {"kind": WATCH_TARGET_KIND_JOB, "job_id": job_id, "state_dir": state_dir, "command": command}
+    if job.get('speaks_by_send') is True:
+        target.update(command='', speaks_by_send=True, response_id=job.get('response_id'),
+                      response_seq=job.get('response_seq'), tool_call_id=job.get('tool_call_id'))
+    return target
 
 
 def _job_host(target: Mapping[str, Any]):
@@ -3789,9 +3797,14 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     )
     elapsed = _job_elapsed_seconds(meta, str(target["state_dir"]))
     header = f"Watch {watch.id} finished" + (f" after {_format_elapsed(elapsed)}." if elapsed is not None else ".")
-    parts = [header, f"Command: {target['command']}", "", text]
-    if truncation is None:
-        parts += ["", output.where()]
+    location = output.where()
+    if target.get('speaks_by_send'):
+        hint = _job_output_hint(watch)
+        text = text.replace(f' {location}]', f' {hint}]' if hint else ']').replace(f'[{location}]', f'[{hint}]' if hint else '')
+        location = hint
+    parts = [header, *_report_command(target), "", text]
+    if truncation is None and location:
+        parts += ["", location]
     parts += ["", line]
     return _JobOutcome(
         report="\n".join(parts),
@@ -3802,10 +3815,31 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     )
 
 
+def _job_output_hint(watch):
+    from storage import resource_access_service as access
+    from storage.project_access_service import partner_topic_owner
+
+    # The Watch's authority, never that of the worker that happens to finish it.
+    metadata = watch.metadata or {}
+    if access.metadata_has_remote_resource_context(metadata):
+        try:
+            if not partner_topic_owner(access.resource_user_context_from_metadata(metadata)):
+                return ''
+        except access.ResourceAccessError:
+            return ''
+    elif metadata.get(JOB_WATCH_AUTHORIZATION_METADATA_KEY) != JOB_WATCH_LOCAL_AUTHORIZATION:
+        return ''
+    return f'Output log: run `vibe watch show {watch.id}` for state_dir (output.log, tail.log).'
+
+
+def _report_command(target):
+    return [] if target.get('speaks_by_send') else [f"Command: {target['command']}"]
+
+
 def _missing_job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     line = f"The job record of this command is gone ({target['job_id']}), so how it ended is unknown"
     return _JobOutcome(
-        report=f"Watch {watch.id} finished.\nCommand: {target['command']}\n\n{line}",
+        report='\n'.join([f'Watch {watch.id} finished.', *_report_command(target), '', line]),
         exit_code=None,
         error_key="harness.watch.jobRecordGone",
         error_args={"job_id": target["job_id"]},
@@ -3817,7 +3851,7 @@ def _missing_job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _Job
 def _unreadable_job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     line = f"The job state of this command could not be read ({target['job_id']}), so how it ended is unknown"
     return _JobOutcome(
-        report=f"Watch {watch.id} finished.\nCommand: {target['command']}\n\n{line}",
+        report='\n'.join([f'Watch {watch.id} finished.', *_report_command(target), '', line]),
         exit_code=None,
         error_key="harness.watch.jobStateUnreadable",
         error_args={"job_id": target["job_id"]},

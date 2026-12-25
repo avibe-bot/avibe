@@ -604,7 +604,9 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause):
+    from storage.message_deliveries import TOPIC_INPUT
+    topic_start = str((getattr(context, 'platform_specific', None) or {}).get('delivery_id') or '').startswith(TOPIC_INPUT)
+    if (not topic_start and not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause)):
         try:
             handled_auth = await maybe_recover(
                 context,

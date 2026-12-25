@@ -169,6 +169,7 @@ class ModelHubLaunch:
     native_responses_refusal: NativeRefusal | None = field(default=None, compare=False)
     native_responses_grant: str | None = field(default=None, repr=False, compare=False)
     native_retry_state: ModelHubSourceStateConfig | None = field(default=None, repr=False, compare=False)
+    google_subscription: bool = False
 
     def to_hop_resolution(self) -> dict[str, Any]:
         """Project C-6 from the same launch that owns routing and credentials."""
@@ -193,6 +194,7 @@ class ModelHubLaunch:
             "developer_instructions_wire": self.developer_instructions_wire,
             **({"responses_reasoning": self.responses_reasoning} if self.responses_reasoning else {}),
             "provider": self.provider,
+            **({"google_subscription": True} if self.google_subscription else {}),
             "request_headers": dict(self.gateway_request_metadata),
             **({"native_responses_grant": self.native_responses_grant} if self.native_responses_grant else {}),
             "capabilities": {
@@ -1402,6 +1404,7 @@ class ModelHubRuntimeRouter:
             ),
             protocol=source.protocol if hub else None,
             provider=source.vendor if hub else None,
+            google_subscription=hub and source.kind == "subscription" and source.protocol == "google",
             cache_ttl=resolution.cache_ttl if hub else None,
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,

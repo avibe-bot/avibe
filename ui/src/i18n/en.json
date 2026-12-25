@@ -7343,6 +7343,7 @@
       "attempting": "Trying again…"
     },
     "notifyLabel": "Notify",
+    "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
     "workspaceNotice": {
       "openSession": "Open session"
@@ -7377,6 +7378,7 @@
       "earlier_other": "{{count}} earlier notices"
     },
     "turnInProgress": "A turn is already running — wait for the reply.",
+    "stopNow": "Stop now",
     "stopFailed": "Couldn't reach the agent to stop it — it may still be running.",
     "source": {
       "scheduled": "Scheduled task",
@@ -7402,8 +7404,7 @@
         "stopped_unattributed": "The previous Turn was stopped. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
         "failed": "An earlier run broke off with an error. The messages below may already have been handled.",
         "failed_user": "An earlier run broke off with an error. The user's last message and the messages below may already have been handled.",
-        "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled.",
-        "goesOn": "An earlier run broke off. Finishing what was still open."
+        "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled."
       },
       "agentFallback": "agent"
     },
@@ -7483,7 +7484,6 @@
       "send": "Send",
       "queueSend": "Send to queue",
       "sending": "Sending…",
-      "stop": "Stop",
       "attach": "Attach files",
       "voice": "Voice input",
       "voiceShortcutHint": "Press {{shortcut}} for voice input, press it again to finish, or press Esc to cancel",

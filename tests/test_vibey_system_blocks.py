@@ -138,11 +138,12 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 
 
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
-# #5962, #5981, #6192, #6196, #6279, #6416, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
+# #5962, #5981, #6192, #6196, #6279, #6416, for live disk-precedence wording in PRECEDENCE and bot-memory.md,
+# and for partner-topic media/quick-reply support in ReplyTool.spec.description.
 @pytest.mark.parametrize("case,digest", [
     ("web", "3cbbadeb6c111f151c7e6728005168a09d9abf69cf39155126c4d62a00bf4243"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "44033a2f8aebb86cc6e7ee9a22bf274cc076e2adde4b68ca0c43e9c99407691b"),
+    ("main", "ccd2c4d0cd9d5177d693c25bd5476a3644920553f23b7b013ac0a69e5899eab0"),
     ("truncated", "6e788462a7558b0626330c45f8c33d4d94ec887aa204cfa9e0546a71e07912ca"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
