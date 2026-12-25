@@ -54,6 +54,15 @@ def letters_released(conn: Connection) -> bool:
     return LETTERS_RELEASED or bool(conn.scalar(select(_preview())))
 
 
+STRANGERS_RELEASED = False
+
+
+def strangers_released(conn: Connection) -> bool:
+    """Letters from and to Avibes that are no friends. Only ever together with letters."""
+    return letters_released(conn) and (STRANGERS_RELEASED or bool(conn.scalar(select(
+        select(state_meta.c.key).filter_by(key="letters.strangers", value_json="true").exists()))))
+
+
 def advertises_mail(conn: Connection, bot: str) -> bool:
     own = select(names.c.name).filter_by(bot=bot, closed_at=None, writes_from=True).exists()
     return bool(conn.scalar(select(own if LETTERS_RELEASED else _preview() & own)))

@@ -1,4 +1,5 @@
-// 「不提醒的信」 (Quiet mail) sender list (`spec-contacts.md`: quiet-box 1-4; `kit/abilities.tsx` QuietBox).
+// 「垃圾箱」 and 「陌生人的来信」, one list for both: who, to whom, why it lies here, and the one way out
+// (`kit/outside-mail.tsx` OutsideSenderList; `spec-contacts.md`: quiet-box 1-4).
 // Progressive 「加载更多」 slicing (never numbered pages, preserved across letter round-trips),
 // truthful unread/unavailable/stale states (never draws unknown or unavailable as empty),
 // failed retries retain loaded rows with a stale-list notice, and inline 「取消拉黑」 per sender.
@@ -8,7 +9,7 @@ import { Ban, ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type { LettersUnavailableReason } from '@/components/workbench/letters/lettersWire';
-import type { QuietSender } from '@/components/workbench/letters/quietMailApi';
+import type { QuietBoxKind, QuietSender } from '@/components/workbench/letters/quietMailApi';
 import type { FriendsActionResult } from '@/components/workbench/letters/useFriends';
 import { cn } from '@/lib/utils';
 
@@ -23,6 +24,7 @@ import {
 const QUIET_BOX_PAGE_SIZE = 20;
 
 export interface QuietBoxViewProps {
+  box?: QuietBoxKind;
   senders: readonly QuietSender[];
   /** Optional blocked-friend entry ID filter (when opened from a blocked friend's card). */
   filterSenderId?: string | null;
@@ -41,12 +43,14 @@ export interface QuietBoxViewProps {
   isUnblocking?: (senderId: string) => boolean;
   onSelectLetter: (sender: QuietSender) => void;
   onUnblockSender?: (senderId: string) => Promise<FriendsActionResult<void>>;
+  onAddFriend?: (address: string) => void;
   onClearFilter?: () => void;
   onRetry?: () => void;
   onBack?: () => void;
 }
 
 export function QuietBoxView({
+  box = 'quiet',
   senders,
   filterSenderId = null,
   shownLimit: controlledShownLimit,
@@ -61,6 +65,7 @@ export function QuietBoxView({
   isUnblocking,
   onSelectLetter,
   onUnblockSender,
+  onAddFriend,
   onClearFilter,
   onRetry,
   onBack,
@@ -145,7 +150,7 @@ export function QuietBoxView({
             tabIndex={-1}
             className="rounded text-xl font-bold leading-tight text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            {t('contacts.mailFriends.quiet.title')}
+            {t(box === 'quiet' ? 'contacts.mailFriends.quiet.title' : 'contacts.mailFriends.strangers.title')}
           </h2>
           {filterSenderId && onClearFilter ? (
             <Button type="button" variant="ghost" size="xs" onClick={onClearFilter}>
@@ -154,7 +159,7 @@ export function QuietBoxView({
           ) : null}
         </div>
         <p className="text-xs leading-relaxed text-muted">
-          {t('contacts.mailFriends.quiet.subtitle')}
+          {t(box === 'quiet' ? 'contacts.mailFriends.quiet.subtitle' : 'contacts.mailFriends.strangers.subtitle')}
         </p>
       </div>
 
@@ -198,7 +203,7 @@ export function QuietBoxView({
           <span>
             {filterSenderId
               ? t('contacts.mailFriends.quiet.filteredEmpty')
-              : t('contacts.mailFriends.quiet.empty')}
+              : t(box === 'quiet' ? 'contacts.mailFriends.quiet.empty' : 'contacts.mailFriends.strangers.empty')}
           </span>
           {filterSenderId && onClearFilter ? (
             <Button type="button" variant="secondary" size="xs" className="self-start" onClick={onClearFilter}>
@@ -213,7 +218,11 @@ export function QuietBoxView({
             const title = cleanName || sender.address;
             const mono = !cleanName;
             const partnerNames = sender.to
-              .map((ref) => resolvePartnerDisplayName(ref.bot, ref.name, resolveBotName))
+              .map((ref) =>
+                ref.bot
+                  ? resolvePartnerDisplayName(ref.bot, ref.name, resolveBotName)
+                  : t('contacts.mailFriends.quiet.nobody', { address: ref.name }),
+              )
               .filter(Boolean);
             const joinedPartners = partnerNames.reduce<string>(
               (acc, name) =>
@@ -248,9 +257,13 @@ export function QuietBoxView({
                 >
                   <span
                     aria-hidden="true"
-                    className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-muted/60"
+                    className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted"
                   >
-                    <Ban className="size-5" />
+                    {sender.reason === 'blocked' ? (
+                      <Ban className="size-5 text-muted/60" />
+                    ) : (
+                      title.slice(0, 1).toUpperCase()
+                    )}
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex min-w-0 items-center gap-1.5">
@@ -274,10 +287,30 @@ export function QuietBoxView({
                 </button>
 
                 <div className="flex min-h-8 items-center gap-2 pl-13">
-                  <span className="min-w-0 flex-1 text-xs text-muted">
-                    {t('contacts.mailFriends.quiet.reasonBlocked')}
+                  <span
+                    className={cn(
+                      'min-w-0 flex-1 text-xs leading-relaxed',
+                      sender.reason === 'new_key' ? 'text-gold-ink' : 'text-muted',
+                    )}
+                  >
+                    {sender.reason === 'no_name'
+                      ? t('contacts.mailFriends.quiet.reasonNoName', { name: sender.to[0]?.name.split('@')[0] ?? '' })
+                      : sender.reason === 'blocked'
+                        ? t('contacts.mailFriends.quiet.reasonBlocked')
+                        : t(`contacts.mailFriends.strangers.reason.${sender.reason}`)}
                   </span>
-                  {onUnblockSender ? (
+                  {box === 'strangers' && onAddFriend ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      className="shrink-0"
+                      onClick={() => onAddFriend(sender.address)}
+                    >
+                      {t('contacts.mailFriends.strangers.add')}
+                    </Button>
+                  ) : null}
+                  {sender.reason === 'blocked' && onUnblockSender ? (
                     <Button
                       type="button"
                       variant="secondary"

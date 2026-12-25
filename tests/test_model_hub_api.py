@@ -9032,7 +9032,7 @@ async def test_cold_catalog_fetch_cannot_hold_up_a_renewal(tmp_path, monkeypatch
         await asyncio.wait_for(ready.wait(), 2)
         # The descriptions reader used inside supply mutations must not join
         # the foreground loader's cache lock either.
-        descriptions = asyncio.to_thread(service._models_dev_descriptions, ["claude-opus-4-6"])
+        descriptions = asyncio.to_thread(service._models_dev_descriptions, ["claude-opus-4-6"], ())
         assert await asyncio.wait_for(descriptions, 2) == {}
         await asyncio.wait_for(service.oauth_status(flow), 2)
         assert store.load().sources[0].credential_ref == "cred_renewed"

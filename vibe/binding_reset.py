@@ -302,7 +302,7 @@ def _advance(record, *, open_source=None):
     from core import device_channel_release, mail, mail_names
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
-                                mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_open_limits,
+                                mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
                                 mail_outbox,
                                 mail_peer_refs, mail_pins, mail_retired_keys,
                                 remote_access_authorizations, remote_device_sessions, state_meta)
@@ -345,7 +345,7 @@ def _advance(record, *, open_source=None):
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))
-            for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_open_limits,
+            for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
                           mail_peer_refs, mail_pins, mail_retired_keys):
                 deletion = table.delete()
                 if table is mail_friend_work:

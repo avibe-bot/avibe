@@ -604,7 +604,7 @@ def test_session_handler_uses_exact_launch_reasoning_catalog(
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", _StubClaudeSDKClient)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda *_args: ["low"],
     )
 
@@ -668,7 +668,7 @@ def test_session_handler_turns_thinking_off_only_when_the_model_declares_none(
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", _StubClaudeSDKClient)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda *_args: ["low", "none"] if declared else ["low"],
     )
 
@@ -772,7 +772,7 @@ def test_cached_claude_rechecks_effective_reasoning_and_preserves_resume(
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", Client)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda _backend, model: catalogs.get(model),
     )
     controller = _Controller(tmp_path)
@@ -861,7 +861,7 @@ def test_claude_launch_change_keeps_a_busy_client_until_its_session_is_idle(monk
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeAgentOptions", _StubClaudeAgentOptions)
     monkeypatch.setattr(session_handler_module.claude_sdk, "ClaudeSDKClient", Client)
     monkeypatch.setattr(
-        "vibe.backend_model_catalog.catalog_reasoning_efforts_for_model",
+        "vibe.api.direct_reasoning_efforts",
         lambda *_args: ["none", "medium"],
     )
     controller = _Controller(tmp_path)

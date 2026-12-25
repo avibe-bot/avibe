@@ -1659,6 +1659,7 @@ class MessageHandler(BaseHandler):
         if spec.get('backend_base_session_id') or spec.get('routing_subagent'):
             return
         from core.agent_session_context import resolve_context_agent_session_target
+        from core.mail import strangers_at_start
         from storage.agent_mailbox import unread_senders
 
         try:
@@ -1667,9 +1668,10 @@ class MessageHandler(BaseHandler):
             if sid:
                 engine = self.controller.session_turns._sqlite_engine()
                 counts, others = await asyncio.to_thread(unread_senders, engine, sid, turn, attempt)
-                if counts:
-                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(),
-                                                     unread_senders=counts, unread_others=others)
+                strangers = await asyncio.to_thread(strangers_at_start, engine, sid, turn, attempt)
+                if counts or strangers:
+                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(), unread_senders=counts,
+                                                     unread_others=others, unread_strangers=strangers)
         except Exception:
             logger.warning('Could not attach unread counts for Turn=%s', turn)
 

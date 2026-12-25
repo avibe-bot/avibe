@@ -81,15 +81,20 @@ async def test_a_card_says_whether_its_turn_began_in_the_room_it_stands_in(talk,
     monkeypatch.delenv('AVIBE_CALLER_MESSAGE_ID')  # Some backends do not say it. The Turn does.
     assert ask('HERE_TOO_KEY', '--topic', here) == 0 and ask('OTHER_TOO_KEY', '--topic', other) == 0
     found = cards(owner)
-    assert {name: row.get('from_elsewhere') for name, row in found.items()} == {
-        'HERE_KEY': False, 'HERE_TOO_KEY': False, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'UNNAMED_KEY': False}
+
+    def elsewhere(rows):  # Said only when it is so. A "no" would tell whoever may not know it that a topic was named.
+        assert not [row for row in rows.values() if row.get('from_elsewhere', True) is not True]
+        return {name for name, row in rows.items() if 'from_elsewhere' in row}
+
+    # The partner named no topic for UNNAMED_KEY: it stands where he spoke.
+    assert elsewhere(found) == {'OTHER_KEY', 'OTHER_TOO_KEY'} and set(cards(owner, here)) == {'HERE_KEY', 'HERE_TOO_KEY', 'UNNAMED_KEY'}
     assert found['HERE_KEY']['requester']['message_id'] == said['id'] and found['HERE_TOO_KEY']['requester']['turn_id'] == tid
     # For who may not read the topic, and once it is put away, the card stands in the main chat, and nothing there began it.
-    away = {'HERE_KEY': True, 'HERE_TOO_KEY': True, 'OTHER_KEY': True, 'OTHER_TOO_KEY': True, 'UNNAMED_KEY': True}
-    assert {name: row.get('from_elsewhere') for name, row in cards(management_http('member'), PERSON).items()} == away
+    # He is told the same of each card, whether a topic was named for it or not.
+    theirs = cards(management_http('member'), PERSON)
+    assert elsewhere(theirs) == set(found) == set(theirs)
     assert end(engine, tid) and owner('DELETE', f'/api/sessions/{here}').get_json()['status'] == 'archived'
-    assert {name: row['from_elsewhere'] for name, row in cards(owner, PERSON).items()} == {
-        'HERE_KEY': True, 'HERE_TOO_KEY': True, 'UNNAMED_KEY': True}
+    assert elsewhere(cards(owner, PERSON)) == set(cards(owner, PERSON)) == {'HERE_KEY', 'HERE_TOO_KEY', 'UNNAMED_KEY'}
 
 
 @pytest.mark.asyncio
@@ -119,7 +124,8 @@ async def test_a_card_nobody_placed_stands_where_he_spoke_last_in_this_turn(talk
     await says(other, 'Look here')
     assert told('OTHER_KEY') == other
     assert set(cards(owner, here)) == {'HERE_KEY'} and set(cards(owner, other)) == {'NAMED_KEY', 'OTHER_KEY'}
-    assert set(cards(owner, PERSON)) == {'IDLE_KEY', 'MAIN_KEY'}
+    # The Turn began in a topic, so no message of the main chat began this form there: the page has to know.
+    assert {name: row.get('from_elsewhere') for name, row in cards(owner, PERSON).items()} == {'IDLE_KEY': None, 'MAIN_KEY': True}
     # Put away, that topic takes no card.
     assert owner('DELETE', f'/api/sessions/{other}').get_json()['status'] == 'archived'
     assert told('AWAY_KEY') == 'main' and 'AWAY_KEY' in cards(owner, PERSON)
@@ -248,6 +254,36 @@ async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(ta
     said = json.loads(capsys.readouterr().out)['message']
     assert ('The card stands in main.' in said) == (why == 'nobody spoke') and here not in said
     assert 'A_KEY' in cards(owner) and not cards(owner, here)
+
+
+def test_a_request_written_by_hand_neither_breaks_the_list_nor_stands_where_it_may_not(talk, ask, management_http):  # noqa: F811
+    from storage.models import vault_requests
+    from storage.vault_crypto import Sealed
+    from tests.vault_record_helpers import create_fixture_secret
+
+    engine, owner, _ = talk
+    here, away = create(owner, 'main'), create(owner, 'main')
+    assert owner('DELETE', f'/api/sessions/{away}').get_json()['status'] == 'archived'
+    with engine.begin() as conn:
+        create_fixture_secret(conn, name='HAND_KEY', sealed=Sealed('Yw==', 'bg==', '{}'), protection='protected')
+
+    def post(by=owner, delivery=None, **requester):
+        return by('POST', '/api/vault/requests/access', payload={'name': 'HAND_KEY', 'requester': requester, 'delivery': delivery or {}})
+
+    # A topic is a place. It asks for nothing itself, open or put away, in whatever field and by whomever.
+    for by in (management_http('member'), management_http('owner', access_source='organization_group'), management_http('owner')):
+        for topic in (here, away, f' {here} '):
+            assert {post(by, session_id=topic).status_code, post(by, {'session_id': topic}).status_code} <= {403, 409}
+    assert not cards(owner)
+    # What it says of its origin is anybody's word, and need not be text.
+    assert post(session_id=PERSON, topic=here, message_id={'not': 'text'}, turn_id=['nor', 'this']).status_code == 200
+    member = management_http('member')
+    assert set(cards(owner, here)) == set(cards(owner)) == set(cards(member)) == {'HAND_KEY'}
+    # One stored before that stands with the partner.
+    for stored in ({'requester': json.dumps({'session_id': here})}, {'requester': None, 'delivery': json.dumps({'session_id': away})}):
+        with engine.begin() as conn:
+            conn.execute(vault_requests.update().values(**stored))
+        assert cards(owner)['HAND_KEY']['session']['id'] == cards(member)['HAND_KEY']['session']['id'] == PERSON
 
 
 @pytest.mark.parametrize('role', ['owner', 'member'])

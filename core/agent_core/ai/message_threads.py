@@ -22,6 +22,10 @@ MAX_RESTORABLE_PERCENT = 75
 MIN_USAGE_PERCENT = 90
 PARENT_SECONDS = 300
 MAX_ENTRIES = 4096
+# Process-local route memory after a provider thread refusal: use full requests until restart,
+# so an engine without the newer thread rule cannot repeat the same refusal every turn.
+REFUSED_CONFIGS: set[tuple[bytes, bytes]] = set()
+MAX_REFUSED_CONFIGS = 256
 
 
 def encoded(obj: Any) -> bytes:
@@ -62,7 +66,6 @@ class Parent:
     tokens: int | None  # Only a server parent needs a size for delta admission.
     expires: float
     terminal_mark: bool = False
-    pinned_drop_block: bool = False
     carry_projection: str = ""
 
 
@@ -205,7 +208,6 @@ class Attempt:
     history: bytes
     record: dict
     capture_witness: bool
-    pinned_drop_block: bool = False
 
 
 def _cache_plan(full: dict) -> tuple[str | None, int | None]:
@@ -275,52 +277,16 @@ def terminal_mark(body: dict) -> bool:
     return bool(isinstance(blocks, list) and blocks and "cache_control" in blocks[-1])
 
 
-def _engine_adds_drop_block(full: dict) -> bool:
-    """Mirror the shipped CPA preserved-thinking default on the supported gateway model IDs.
-
-    On a delta CPA no longer sees the signed blocks that caused it to derive the create's fixed fields.
-    Never invent this policy for unknown models, disabled thinking, explicit bindings or forced tool use.
-    """
-    model = full["model"].strip().lower().rsplit("/", 1)[-1].split("[", 1)[0]
-    # Only identify provider IDs whose wire capability is known. Other models still try threads normally.
-    families = (
-        "claude-opus-5-5",
-        "claude-opus-5-6",
-        "claude-sonnet-5-6",
-        "claude-fable-5-2",
-        "claude-fable-5.2",
-        "claude-fable-5-1",
-        "claude-fable-5.1",
-        "claude-sonnet-5-5",
-        "claude-haiku-5-5",
-        "claude-haiku-5.5",
-    )
-    if not any(
-        model == family or (family != "claude-opus-5-5" and model.startswith(family + "-")) for family in families
-    ):
-        return False
-    thinking = full.get("thinking", {"type": "adaptive"})
-    if not isinstance(thinking, dict) or "block_binding" in thinking:
-        return False
-    if thinking.get("type") != "adaptive" and not (
-        thinking.get("type") == "enabled" and (model == "claude-opus-5-5" or model.startswith("claude-fable-"))
-    ):
-        return False
-    choice = full.get("tool_choice")
-    if isinstance(choice, dict) and choice.get("type") in ("tool", "any"):
-        return False
-    return any(
-        isinstance(block.get(key), str) and block[key].strip()
-        for msg in full["messages"]
-        if isinstance(msg["content"], list)
-        for block in msg["content"]
-        for tag, key in (("thinking", "signature"), ("redacted_thinking", "data"))
-        if block.get("type") == tag
-    )
-
-
 def record_http_error(record: dict, status: int, body: str, *, hub: bool = False) -> None:
     record.update(thread_error_fields(status, body, hub=hub))
+
+
+def note_thread_refusal(route: bytes, fixed: bytes) -> bool:
+    key = (route, fixed)
+    if key in REFUSED_CONFIGS or len(REFUSED_CONFIGS) >= MAX_REFUSED_CONFIGS:
+        return False
+    REFUSED_CONFIGS.add(key)
+    return True
 
 
 def _continuation_budget(full: dict, suffix: list, parent_tokens: int) -> str | None:
@@ -420,9 +386,10 @@ def prepare(
             ordinary = cache_reason
     matched_append = False
     capture_witness = False
-    mode = "full" if ordinary or (get_state_dir() / "disable-message-threads").exists() else "create"
+    refused_route = (route, fixed) in REFUSED_CONFIGS
+    mode = "full" if ordinary or refused_route or (get_state_dir() / "disable-message-threads").exists() else "create"
     if mode == "full":
-        reason = ordinary or "disabled"
+        reason = ordinary or ("thread_refused" if refused_route else "disabled")
     elif parent is not None:
         n = parent.count
         if parent.expires <= time.monotonic():
@@ -480,18 +447,6 @@ def prepare(
             msg = msgs[omitted_mark]
             unmarked = [{k: v for k, v in b.items() if k != "cache_control"} for b in msg["content"]]
             body["messages"] = [*msgs[:omitted_mark], {**msg, "content": unmarked}, *msgs[omitted_mark + 1 :]]
-    pinned_drop_block = gateway and (
-        (mode == "create" and _engine_adds_drop_block(body))
-        or (mode == "continue" and parent is not None and parent.pinned_drop_block)
-    )
-    if pinned_drop_block:
-        body = {
-            **body,
-            "thinking": {
-                **body.get("thinking", {"type": "adaptive"}),
-                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-            },
-        }
     if mode != "full":
         betas.append(BETA)
         if gateway:
@@ -519,5 +474,4 @@ def prepare(
         message_digest(msgs) if mode != "full" or capture_witness else b"",
         record,
         capture_witness,
-        pinned_drop_block,
     )

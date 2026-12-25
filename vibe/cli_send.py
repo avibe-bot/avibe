@@ -29,10 +29,10 @@ example:
 
 _HELP_MAILBOX = _HELP.replace(
     "Send a message to a Bot or a Session of this Avibe.",
-    "Send a message to a Bot or a Session of this Avibe, or a letter to a friend on another one.",
+    "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
 ).replace(
     "sesr3l8q5w2n7 (a Session), or product/50414",
-    "sesr3l8q5w2n7 (a Session), qa@harbor (a friend on another Avibe), or product/50414",
+    "sesr3l8q5w2n7 (a Session), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
@@ -47,8 +47,8 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_stopped": "this Turn was stopped.",
-    "room_archived": "{archived}.",
-    "room_archived_restorable": "{archived}. `vibe topic restore {address}` brings it back.",
+    "room_archived": "{archived}.{back}",
+    "room_nothing_to_show": "the message has no words to show.",
     "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",
     "room_too_long": "the message is too long; the limit is {limit} characters.",
     "room_too_long_generic": "the message is too long.",
@@ -69,6 +69,7 @@ _CONTENT_REFUSAL_CODES = frozenset({
     "room_when",
     "room_wrong_answer",
     "empty_message",
+    "room_nothing_to_show",
 })
 ROOM_UNCERTAIN = (
     "Not certain: no clear answer came from the service. "
@@ -161,10 +162,16 @@ def archived_fact(topic: Mapping[str, Any]) -> str:
     return f"{address} was archived by {'the user' if by == 'user' else _safe(str(by))} on {_local_time(at)}"
 
 
+def way_back(topic: Mapping[str, Any]) -> str:
+    """The end of such a line, where the reader can bring the topic back."""
+    return f" `vibe topic restore {_safe(str(topic.get('address') or ''))}` brings it back." if topic.get("restorable") else ""
+
+
 def print_put_away(payload: Mapping[str, Any]) -> None:
-    """After words that were sent: which of the topics they link to are archived."""
+    """After words that were sent: which of the topics they link to are archived, and what whoever follows the link finds."""
     for topic in payload.get("put_away") or ():
-        print(f"{archived_fact(topic)}.")
+        reader = "he" if topic.get("by") == "user" and topic.get("at") else "the user"
+        print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{way_back(topic)}")
 
 
 def _error(line: str) -> int:
@@ -191,9 +198,8 @@ def _room_refusal_text(
     if code == "room_stopped":
         return ROOM_REFUSALS["room_stopped"]
     if code == "room_archived":
-        # The service adds by whom only for a caller that can bring the topic back.
-        return ROOM_REFUSALS["room_archived_restorable" if "by" in data else "room_archived"].format(
-            archived=archived_fact({**data, "address": addr}), address=addr)
+        topic = {**data, "address": addr}
+        return ROOM_REFUSALS["room_archived"].format(archived=archived_fact(topic), back=way_back(topic))
     if code == "room_wrong_answer":
         ref = data.get("number")
         if ref is None:
@@ -205,8 +211,8 @@ def _room_refusal_text(
         if type(limit) is int and limit > 0:
             return ROOM_REFUSALS["room_too_long"].format(limit=limit)
         return ROOM_REFUSALS["room_too_long_generic"]
-    if code == "room_silent":
-        return ROOM_REFUSALS["room_silent"]
+    if code in ("room_silent", "room_nothing_to_show"):
+        return ROOM_REFUSALS[code]
     if code == "room_secret_request":
         if handle:
             return ROOM_REFUSALS["room_secret_request"].format(address=addr, handle=handle)
@@ -394,7 +400,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
             f"Not sent: this letter exceeds the chain limit; {max_hops} answers are allowed. "
             "A new letter without a number starts afresh."
         )
-    if code == "rate_limited":
+    if code == "rate_limited" and payload.get("stranger") is not True:
         retry = payload.get("retry_after")
         if type(retry) is int and retry >= 0:
             unit = "second" if retry == 1 else "seconds"
@@ -424,7 +430,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
     if fixed is not None:
         return _error(f"Not sent: {fixed}")
     if isinstance(code, str) and code in OUTCOME_SENTENCES:
-        sentence = outcome_sentence(code, str(base_addr))
+        sentence = outcome_sentence(code, str(base_addr), stranger=payload.get("stranger") is True)
         if sentence.startswith(("Not confirmed", "It is not known")):
             number = payload.get("number")
             if type(number) is int and number > 0:
@@ -488,7 +494,13 @@ def _send_letter(args: argparse.Namespace) -> int:
     shown = _shown_addr(payload.get("address") or args.address.strip().partition("/")[0])
     answers = payload.get("answers")
     answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
-    if outcome == "accepted":
+    if outcome == "accepted" and payload.get("stranger") is True:
+        avibe = shown.rpartition("@")[2]
+        line = (
+            f"{format_sent_echo(shown, number, answers=answers)} {avibe} is no friend of this Avibe: the letter waits at "
+            f"avibe.bot for up to 14 days, and whether {avibe} took it is never told. An answer would come to you."
+        )
+    elif outcome == "accepted":
         line = f"{format_sent_echo(shown, number, answers=answers)} Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days."
     elif outcome == "taken":
         line = f"{format_sent_echo(shown, number, answers=answers)} Its Avibe has it."
@@ -620,6 +632,7 @@ _UNCHANGED = {
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
     "not_yours": "{ref} is not a message of yours to the user.",
+    "room_archived": ROOM_REFUSALS["room_archived"],
     "frozen": "the user has written below it.",
     "superseded": "it is not your latest message there any more.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
@@ -701,7 +714,9 @@ def _change(args: argparse.Namespace) -> int:
     if sentence is None:
         return _error(f"{refused}: {payload.get('error') or code or 'the request failed.'}")
     anew = " Say it in a new message." if args.edit and code in _SAY_ANEW else ""
-    return _error(f"{refused}: " + sentence.format(ref=_safe(ref), count=payload.get("count"), limit=payload.get("limit")) + anew)
+    return _error(f"{refused}: " + sentence.format(
+        ref=_safe(ref), archived=archived_fact({**payload, "address": name}), back=way_back({**payload, "address": name}),
+        count=payload.get("count"), limit=payload.get("limit")) + anew)
 
 
 def add_retired_room_parser(subparsers: Any) -> None:

@@ -22,6 +22,7 @@ export interface FakePartnerMailboxServerOptions {
   available?: boolean;
   reason?: LettersUnavailableReason;
   avibe?: string | null;
+  strangers?: boolean;
   registering?: boolean;
   bots?: PartnerMailboxBot[];
   suggestions?: Record<string, string>;
@@ -35,6 +36,7 @@ const cloneSnapshot = (s: PartnerMailboxesSnapshot): PartnerMailboxesSnapshot =>
   available: s.available,
   ...(s.reason !== undefined ? { reason: s.reason } : {}),
   avibe: s.avibe,
+  ...(s.strangers ? { strangers: true } : {}),
   ...(s.registering ? { registering: true } : {}),
   bots: s.bots.map((b) => ({ ...b, names: b.names.map((n) => ({ ...n })) })),
 });
@@ -84,6 +86,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     available,
     ...(options.reason !== undefined ? { reason: options.reason } : {}),
     avibe: !available ? null : (options.avibe === undefined ? 'studio' : options.avibe),
+    ...(options.strangers ? { strangers: true } : {}),
     ...(options.registering ? { registering: true } : {}),
     bots: !available ? [] : (options.bots ?? []),
   });

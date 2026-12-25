@@ -640,8 +640,9 @@ def test_read_only_query_enforces_rbac_floor_on_payload_blobs(tmp_path: Path, ro
         payload = _sample_tool_result_payload()
         with engine.begin() as conn:
             assert compact_tool_result(conn, json.dumps(payload), created_at=NOW) is not None
-        ctx = AuthorizationContext(is_remote=True, instance_role=role)
-        if role in {"owner", "member"}:
+        # Results of every tool in every chat, with nothing beside them that says whose: only a Turn of the Owner reads them raw.
+        ctx = AuthorizationContext(is_remote=True, instance_role=role, subject="user", instance_access_source=role)
+        if role == "owner":
             res = run_read_only_query("SELECT sha256, codec, raw_bytes FROM payload_blobs", page_request=None, db_path=db_path, user_context=ctx)
             assert len(res.rows) == 1
         else:

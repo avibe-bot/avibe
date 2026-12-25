@@ -19,14 +19,17 @@ import pytest
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
     ModelHubAgentSupplyConfig,
+    ModelHubBackendModelConfig,
     ModelHubModelConfig,
     V2Config,
     model_hub_fixed_menu_ids,
 )
+from core.backend_restart import NativeCredentialLease, finish_native_operation
+from core.handlers.direct_model_menu import set_removed
 from core.handlers.model_hub.adapter import RawCallOutcome, RawOutcomeKind
 from core.handlers.model_hub.config_store import V2ModelHubConfigStore
 from core.handlers.model_hub.service import ModelHubError
-from core.native_inventory_refresh import ask_source_cli
+from core.native_inventory_refresh import NativeInventoryRefresh, ask_source_cli
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.opencode.utils import normalize_claude_reasoning_effort
 from tests.cli_control_support import lent
@@ -34,6 +37,7 @@ from tests.test_model_hub_api import FakeAdapter as OAuthAdapter
 from tests.test_model_hub_resolution import FakeAdapter, _config, _service, _source
 from tests.test_session_model_cli import _row, _run, _seed, _setup
 from vibe import api, cli
+from vibe.models_dev_catalog import models_dev_metadata_matches
 
 VENDORS = {"claude": "anthropic", "codex": "openai"}
 # A new version of a known family, and a family no table, prefix or pattern of ours can place.
@@ -157,7 +161,7 @@ def test_a_model_only_the_cli_lists_is_chosen_and_run_under_its_own_name(native,
     # The CLI said nothing about reasoning, so an ordinary choice is passed on, not dropped.
     assert "high" in launch.reasoning_efforts
     if backend == "claude":
-        assert normalize_claude_reasoning_effort(name, "high", list(launch.reasoning_efforts)) == "high"
+        assert normalize_claude_reasoning_effort("high", list(launch.reasoning_efforts)) == "high"
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
@@ -261,6 +265,20 @@ def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native, monkeypatc
     assert service.adapter.synced == []
 
 
+@pytest.mark.parametrize("native", VENDORS, indirect=True)
+def test_what_models_dev_says_of_a_name_the_cli_lists_reaches_the_menu(native, monkeypatch):
+    service, backend, names = native.service, native.backend, NEW[native.backend]
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    monkeypatch.setattr("vibe.models_dev_catalog.cached_models_dev_catalog", lambda **_: {
+        "a-reseller": {"models": {name: {**chat, "limit": {"context": 1000, "output": 100}} for name in names}},
+        VENDORS[backend]: {"models": {name: {**chat, "limit": {"context": 321000, "output": 4000}} for name in names}}})
+    native.cli.lists(*names)
+    asyncio.run(service.refresh_source(SOURCE))
+    rows = {row.id: row for row in service.store.load().agents[backend].models}
+    for name in names:
+        assert (rows[name].models_dev_id, rows[name].context_window) == (f"{VENDORS[backend]}/{name}", 321000)
+
+
 @pytest.mark.parametrize("native", ["claude"], indirect=True)
 @pytest.mark.parametrize("account", [
     {}, {"apiProvider": "bedrock"}, {"apiKeySource": "x"}, {"tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"},
@@ -293,46 +311,306 @@ def test_an_answer_that_arrives_after_another_sign_in_is_dropped(native):
 
 @pytest.mark.parametrize("native", ["claude"], indirect=True)
 def test_a_cli_that_does_not_answer_holds_up_neither_a_turn_nor_a_sign_in(native, monkeypatch):
-    service, asked, withdrawn = native.service, [], []
-    config = service._clone_config(service.store.load())
-    config.sources.append(replace(config.sources[0], id="src_native0002", vendor="openai", protocol="openai_responses"))
-    asyncio.run(service._save_config(config))
-    monkeypatch.setattr(service, "native_source_ready", lambda *_: True)
+    service, asked, ended = native.service, [], []
 
-    async def silence(backend, _source_id):
-        asked.append(backend)
+    async def silence(*_):
+        asked.append(True)
         try:
             await asyncio.Event().wait()
         finally:
-            withdrawn.append(backend)
+            ended.append(True)
 
-    service.ask_source_cli = silence
+    monkeypatch.setattr("core.native_inventory_refresh.discover", silence)
 
     class Login(OAuthAdapter):
         async def start_reauth(self, *args, **kwargs):
-            # Until the sign-in holds the credential, nobody else may ask for it.
-            assert withdrawn == ["claude"]
-            with pytest.raises(ModelHubError):
-                await service._discover(service.store.load().sources[0])
+            # Its CLI is gone before the sign-in starts one. One that asks now, whatever it had checked before, waits.
+            assert ended == [True]
+            late = asyncio.create_task(service._discover(service.store.load().sources[0]))
+            await asyncio.sleep(1)
+            assert len(asked) == 1
+            late.cancel()
+            await asyncio.wait({late})
             return await super().start_reauth(*args, **kwargs)
+
+    service.native_oauth_adapter = Login()
 
     async def meanwhile():
         asking = asyncio.create_task(service.refresh_source(SOURCE))
-        other = asyncio.create_task(service.refresh_source("src_native0002"))
-        while len(asked) < 2:
+        while not asked:
             await asyncio.sleep(0.01)
         await asyncio.wait_for(service._mutation_lock.acquire(), timeout=1)
         service._mutation_lock.release()
-        service.native_oauth_adapter = Login()
         await asyncio.wait_for(service.reauth_source(SOURCE, {"acknowledge_irreversible": True}), timeout=5)
         with pytest.raises(ModelHubError):
             await asking
-        assert not other.done()  # The other CLI's listing is none of this sign-in's business.
-        other.cancel()
-        await asyncio.wait({other})
 
     asyncio.run(asyncio.wait_for(meanwhile(), timeout=30))
-    assert sorted(asked) == ["claude", "codex"] and withdrawn == ["claude", "codex"]
+
+
+@pytest.mark.parametrize("native", ["claude"], indirect=True)
+def test_a_sign_in_never_waits_under_the_hubs_lock_for_a_cli_that_does_not_end(native, monkeypatch):
+    service, asked = native.service, []
+    monkeypatch.setattr("core.backend_restart._LISTING_ENDS_WITHIN_SECONDS", 0.5)
+
+    class Login(OAuthAdapter):
+        async def start_reauth(self, *args, **kwargs):
+            (await NativeCredentialLease(("claude",)).claim()).release()  # As the real one does, under the Hub's lock.
+            return await super().start_reauth(*args, **kwargs)
+
+    service.native_oauth_adapter = Login()
+
+    async def meanwhile():
+        ends = asyncio.Event()
+
+        async def silence(*_):
+            asked.append(True)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await finish_native_operation(ends.wait())
+
+        monkeypatch.setattr("core.native_inventory_refresh.discover", silence)
+        asking = asyncio.create_task(service.refresh_source(SOURCE))
+        while not asked:
+            await asyncio.sleep(0.01)
+        signing_in = asyncio.create_task(service.reauth_source(SOURCE, {"acknowledge_irreversible": True}))
+        while not signing_in.done():
+            await asyncio.wait_for(service._mutation_lock.acquire(), timeout=0.2)
+            service._mutation_lock.release()
+            await asyncio.sleep(0.02)
+        with pytest.raises(ModelHubError, match="migration_native_busy"):
+            await signing_in
+        ends.set()
+        with pytest.raises(ModelHubError):
+            await asking
+        assert (await service.reauth_source(SOURCE, {"acknowledge_irreversible": True}))["flow"]
+
+    asyncio.run(asyncio.wait_for(meanwhile(), timeout=30))
+
+
+@pytest.fixture
+def direct(request, tmp_path, monkeypatch):
+    """A person who uses the CLI Directly, signed in to a subscription."""
+    backend = request.param
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    native_cli = _NativeCli(backend, tmp_path, monkeypatch)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "native"))
+    (tmp_path / "native/.claude.json").write_text(json.dumps({"oauthAccount": {
+        "accountUuid": "account-a", "organizationUuid": "organization-a", "emailAddress": "fixture@example.invalid",
+        "organizationName": "Fixture"}}))
+    config = V2Config.default()
+    config.model_hub.agents[backend].mode = "direct"
+    settings = getattr(config.agents, backend)
+    settings.enabled, settings.cli_path = True, str(native_cli.binary)
+    config.save()
+    refresh = NativeInventoryRefresh(SimpleNamespace(
+        agent_service=SimpleNamespace(is_backend_ready=lambda _: True),
+        agent_auth_service=SimpleNamespace(_disconnect_claude_probe_client=AsyncMock()),
+    ))
+    return SimpleNamespace(
+        backend=backend, cli=native_cli, home=tmp_path / "native",
+        menu=lambda: [entry["value"] for entry in api.route_menu_options(backend)["models"]],
+        ask=lambda: asyncio.run(refresh._refresh(V2Config.load(), backend, None)),
+        renew=refresh.attempts.clear,
+    )
+
+
+@pytest.mark.parametrize(("direct", "name"), [(b, n) for b, names in NEW.items() for n in names], indirect=["direct"])
+def test_a_model_only_the_cli_lists_is_on_the_direct_menu(direct, name):
+    before = direct.menu()
+    assert name not in before
+    # Nobody states what it takes yet: the effort a person chose is sent as chosen.
+    assert normalize_claude_reasoning_effort("max", api.direct_reasoning_efforts(direct.backend, name)) == "max"
+
+    direct.cli.lists(name, supportedEffortLevels=["high", "persistent"],
+                     supported_reasoning_levels=[{"effort": "high"}, {"effort": "persistent"}])
+    direct.ask()
+
+    # Claude Code recommends a few of the models an account may run; Codex lists them all.
+    assert direct.menu() == [name, *(before if direct.backend == "claude" else ())]
+    assert api.direct_reasoning_efforts(direct.backend, name) == ["high", "persistent"]
+    set_removed(direct.backend, name, True)  # Off the menu is not forgotten: a Session on it keeps its effort.
+    assert name not in direct.menu()
+    assert api.direct_reasoning_efforts(direct.backend, name) == ["high", "persistent"]
+
+    direct.cli.lists(name, supportedEffortLevels=[], supported_reasoning_levels=[])
+    direct.renew()
+    direct.ask()
+    assert api.direct_reasoning_efforts(direct.backend, name) == []  # "None at all" is a statement.
+
+
+@pytest.mark.parametrize("direct", ["claude"], indirect=True)
+def test_another_claude_account_never_sees_this_ones_models(direct):
+    direct.cli.lists("claude-opus-9-9")
+    direct.ask()
+    assert "claude-opus-9-9" in direct.menu()
+    state = direct.home / ".claude.json"
+    signed_in = state.read_text()
+    for other in (signed_in.replace("organization-a", "organization-b"), "{}", signed_in[:-9]):
+        state.write_text(other)  # Another account, signed out, half written.
+        assert "claude-opus-9-9" not in direct.menu()
+
+
+@pytest.mark.parametrize("direct", ["claude"], indirect=True)
+@pytest.mark.parametrize("elsewhere", ["answer", "settings", "legacy"])
+def test_an_answer_counts_only_for_the_profile_that_gave_it(direct, elsewhere):
+    if elsewhere == "answer":
+        direct.cli.account["organization"] = "Another"
+    elif elsewhere == "settings":  # Claude Code would be started on this profile, and we would read the other.
+        (direct.home / "settings.json").write_text(json.dumps({"env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}}))
+    else:
+        (direct.home / ".config.json").write_text("{}")
+    direct.cli.lists("claude-opus-9-9")
+    direct.ask()
+    (direct.home / "settings.json").unlink(missing_ok=True)
+    (direct.home / ".config.json").unlink(missing_ok=True)
+    assert "claude-opus-9-9" not in direct.menu()
+
+
+@pytest.mark.parametrize("direct", ["claude"], indirect=True)
+def test_a_selector_takes_the_efforts_of_the_model_it_stands_for(direct):
+    before = direct.menu()
+    rows = [
+        {"value": "opus", "resolvedModel": "claude-opus-9-9", "supportedEffortLevels": ["high", "persistent"]},
+        {"value": "opus[1m]", "resolvedModel": "claude-opus-9-9[1m]"},  # Says nothing, which takes nothing back.
+        {"value": "sonnet", "resolvedModel": " "},  # Names no model, which spoils nobody else's answer.
+        {"value": "default"},
+    ]
+    for answer in (rows, rows[::-1]):
+        direct.cli.answer.write_text(json.dumps({"models": answer}))
+        direct.renew()
+        direct.ask()
+        assert direct.menu() == ["claude-opus-9-9", *before]
+        for name in ("opus", "opus[1m]", "claude-opus-9-9"):
+            assert api.direct_reasoning_efforts("claude", name) == ["high", "persistent"]
+
+
+def test_a_name_our_own_list_only_mentions_states_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    V2Config.default().save()
+    monkeypatch.setattr("vibe.backend_model_catalog.load_catalog_models", lambda: ["claude-opus-5-99"])
+    assert "claude-opus-5-99" in [entry["value"] for entry in api.route_menu_options("claude")["models"]]
+    assert api.direct_reasoning_efforts("claude", "claude-opus-5-99") is None
+    assert "max" in api.direct_reasoning_efforts("claude", "claude-opus-5-5")
+    remote = {"backends": {"claude": {"models": [
+        {"id": "claude-plain-1", "reasoning_efforts": []}, {"id": "claude-new-1"},
+        {"id": "claude-opus-5-5", "reasoning_efforts": []}, {"id": "claude-sonnet-5-5"}]}}}
+    monkeypatch.setattr("vibe.backend_model_catalog.load_cached_remote_catalog", lambda **_: remote)
+    offered = {entry["value"]: entry["reasoning_efforts"] for entry in api.route_menu_options("claude")["models"]}
+    for name in ("claude-plain-1", "claude-opus-5-5"):  # Stated to take none, whatever an older list of ours says.
+        assert api.direct_reasoning_efforts("claude", name) == []
+        assert offered[name] == []
+    assert api.direct_reasoning_efforts("claude", "claude-new-1") is None and offered["claude-new-1"]
+    assert "high" in api.direct_reasoning_efforts("claude", "claude-sonnet-5-5")  # Mentioned only, which takes nothing back.
+
+
+@pytest.mark.parametrize("backend", VENDORS)
+def test_a_new_family_is_its_vendors_where_that_vendors_subscription_lists_it(tmp_path, monkeypatch, backend):
+    """Two witnesses say who made a model our map cannot place: a vendor's own subscription, and its own description."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    vendor, claude = VENDORS[backend], "claude-opus-9-9"
+    google = _source("src_google0001", (claude,), kind="subscription", vendor="gemini")
+    own = _source("src_vendor0001", ("known-before",), kind="subscription", vendor=vendor)
+    key = _source("src_apikey0001", ("gust-1",), vendor=vendor)
+    config = _config([google, own, key])
+    config.agents["vibey"] = ModelHubAgentSupplyConfig.default("vibey", mode="hub")
+    for name in (backend, "vibey"):
+        config.agents[name].mode, config.agents[name].sources.order = "hub", [google.id, own.id, key.id]
+    service, store, _ = _service(tmp_path, config)
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    service.models_dev_catalog = lambda: {
+        "a-reseller": {"models": {name: {**chat, "name": "Resold"} for name in ("zephyr-1", "gust-1", "resold-1")}},
+        vendor: {"models": {"zephyr-1": {**chat, "name": "Zephyr"}, "gust-1": chat}},
+        "anthropic": {"models": {claude: chat, **({"zephyr-1": {**chat, "name": "Zephyr"}} if backend == "claude" else {})}},
+        "google": {"models": {claude: chat}},
+    }
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == []
+
+    before = _menu(service, backend)
+    for listing in store.load().sources[:2]:
+        listing.models += [ModelHubModelConfig(id=name, provenance="discovered") for name in ("zephyr-1", "resold-1")]
+    assert service.agent_model_candidates("vibey")["new_model_ids"] == ["zephyr-1"]
+    asyncio.run(service.backfill_subscription_models())
+    # On its maker's own menu, and on nobody's for a name only a reseller describes, a key lists, or another vendor made.
+    added = {name for name in _menu(service, backend) if name not in before}
+    assert added == {"zephyr-1", *([claude] if backend == "claude" else [])}
+    [row] = [row for row in store.load().agents[backend].models if row.id == "zephyr-1"]
+    assert (row.models_dev_id, row.display_name) == (f"{vendor}/zephyr-1", "Zephyr")
+
+
+
+@pytest.mark.parametrize("listed_by, described_by, maker", [
+    ({"openai"}, ("a-reseller", "openai"), "openai"),
+    ({"google", "openai"}, ("a-reseller", "openai"), "openai"),
+    (set(), ("a-reseller", "openai"), None),  # Only a key lists it.
+    ({"openai"}, ("a-reseller",), None),
+    ({"openrouter"}, ("openrouter", "openai"), None),
+    ({"anthropic", "openai"}, ("anthropic", "openai"), None),  # Two that could both have made it.
+    ({"anthropic", "openai"}, ("openai", "anthropic"), None),
+])
+def test_a_new_familys_maker_is_the_one_vendor_that_lists_and_describes_it(listed_by, described_by, maker):
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    # A family our map knows keeps its maker, behind a prefix and in capitals too.
+    known = ("claude-opus-9-9", "router/claude-opus-9-9", "router/CLAUDE-opus-9-9")
+    catalog = {vendor: {"models": dict.fromkeys(("zephyr-1", *known), chat)} for vendor in described_by}
+    listing = dict.fromkeys(("zephyr-1", *known), listed_by)
+    found = models_dev_metadata_matches(listing, catalog, listed_by=listing)
+    assert (found["zephyr-1"]["provider_id"] if found["zephyr-1"]["first_party"] else None) == maker
+    assert {name: found[name] for name in known} == models_dev_metadata_matches(known, catalog)
+
+
+@pytest.mark.parametrize("listing", ["a guess stored for a CLI", "retired while models.dev was read"])
+def test_only_a_listing_that_still_stands_puts_a_new_family_on_a_menu(tmp_path, monkeypatch, listing):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    guess = listing.startswith("a guess")
+    google = _source("src_google0001", ("zephyr-1",), kind="subscription", vendor="gemini")
+    own = _source("src_vendor0001", ("zephyr-1",), kind="subscription", vendor="openai",
+                  **({"channel": "native_cli", "credential_ref": None, "status": "active"} if guess else {}))
+    own.models[0].discovered_at = own.last_discovered_at = "2026-12-01T00:00:00Z"
+    config = _config([google, own])
+    config.agents["codex"].mode, config.agents["codex"].sources.order = "hub", [google.id, own.id]
+    service, store, _ = _service(tmp_path, config)
+
+    def catalog():
+        if not guess:
+            later = service._clone_config(store.load())
+            later.sources[1].models[0].retired = True
+            store.save(later)
+        return {"openai": {"models": {"zephyr-1": {
+            "tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}}}}
+
+    service.models_dev_catalog = catalog
+    before = _menu(service, "codex")
+    asyncio.run(service.backfill_subscription_models())
+    assert _menu(service, "codex") == before
+
+
+def test_a_new_familys_limits_are_its_present_vendors(tmp_path, monkeypatch):
+    """A row's limits are filled once, so a vendor that stopped listing the model meanwhile does not state them."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    first = _source("src_vendor0001", ("zephyr-1",), kind="subscription", vendor="openai")
+    then = _source("src_vendor0002", ("claude-opus-9-9",), kind="subscription")
+    config = _config([first, then])
+    config.agents["codex"].models.append(ModelHubBackendModelConfig(id="zephyr-1", origin="provider"))
+    service, store, _ = _service(tmp_path, config)
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+
+    def catalog():
+        later = service._clone_config(store.load())
+        later.sources[0].models[0].retired = True
+        later.sources[1].models.append(ModelHubModelConfig(id="zephyr-1", provenance="discovered"))
+        store.save(later)
+        service.models_dev_catalog = lambda: described
+        return described
+
+    described = {"openai": {"models": {"zephyr-1": {**chat, "limit": {"context": 256000, "output": 64000}}}},
+                 "anthropic": {"models": {"zephyr-1": {**chat, "limit": {"context": 32000, "output": 4000}}}}}
+    service.models_dev_catalog = catalog
+    asyncio.run(service.backfill_models_dev_limits())
+    asyncio.run(service.backfill_models_dev_limits())
+    [row] = [row for row in store.load().agents["codex"].models if row.id == "zephyr-1"]
+    assert (row.models_dev_id, row.context_window, row.max_output_tokens) == ("anthropic/zephyr-1", 32000, 4000)
 
 
 @pytest.mark.usefixtures("in_process_cli_control")

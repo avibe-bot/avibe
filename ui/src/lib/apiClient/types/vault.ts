@@ -121,7 +121,7 @@ export type VaultRequest = {
   expires_at: string | null;
   card?: Record<string, unknown> | null;
   session?: VaultRequestSession | null;
-  /** On a card for which a partner named a topic: the Turn that asked began in another room than the one it stands in. */
+  /** The Turn that asked began in another room than the one the card stands in. Told only when it is so. */
   from_elsewhere?: boolean;
   /** On a proof-free summary row only (`card: null`): the key's tier, `protected` or null. Its
    *  `secret_name` may be null too when the whole name would not fit the summary. */

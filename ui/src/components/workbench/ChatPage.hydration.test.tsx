@@ -30,6 +30,8 @@ const mocks = vi.hoisted(() => ({
     listInbox: vi.fn(),
     markSessionRead: vi.fn(),
   },
+  // The same server for topics, while the tests run in one.
+  served: null as unknown,
   // The real Inbox provider, for the tests that hold ChatPage to its unread state.
   realInbox: false,
   events: null as null | {
@@ -60,7 +62,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('../../context/ApiContext', () => ({
-  useApi: () => mocks.api,
+  useApi: () => mocks.served ?? mocks.api,
 }));
 
 vi.mock('../../context/ToastContext', () => ({
@@ -88,6 +90,18 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
 vi.mock('../../context/ComposerBridgeContext', () => ({
   useRegisterComposerTarget: vi.fn(),
 }));
+
+// The partner of a topic, with its details shown: what these tests follow are its steps.
+vi.mock('../../context/BotsContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../context/BotsContext')>();
+  const cso = { handle: 'cso', display_name: 'CSO', avatar: null, role: '', agent_name: 'cso', session_id: 'ses_cso', builtin: false, hide_details: false };
+  return {
+    ...actual,
+    useBots: () => (mocks.served
+      ? { ...actual.useBots(), enabled: true, loaded: true, listed: true, canManage: true, bots: [cso], botForHandle: () => cso }
+      : actual.useBots()),
+  };
+});
 
 vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()),
@@ -142,6 +156,7 @@ vi.mock('./Composer', () => ({
 }));
 
 import { ChatPage } from './ChatPage';
+import { asTopics, describeInRooms } from './rooms.testkit';
 import { WorkbenchInboxProvider } from '../../context/WorkbenchInboxProvider';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import type { InboxSession, WorkbenchEventHandlers } from '../../context/ApiContext';
@@ -227,7 +242,16 @@ const SessionSwitcher = ({ sessionId = 'session-running', label = 'switch chat',
   return <button type="button" onClick={() => navigate({ pathname: `/chat/${sessionId}`, search })}>{label}</button>;
 };
 
-describe('ChatPage transcript hydration', () => {
+/** A topic says who is at work, and whom the first message is for. */
+let words = { thinking: '', nothingYet: '' };
+
+describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso', (room) => {
+  const topic = room.kind === 'topic';
+  mocks.served = topic ? asTopics(mocks.api) : null;
+  words = topic
+    ? { thinking: 'bots.conversation.busy', nothingYet: 'bots.conversation.emptyTitle' }
+    : { thinking: 'chat.thinking', nothingYet: 'chat.transcriptEmpty' };
+}, () => {
   let sessionRow: Deferred<{ id: string }>;
   let bootstrap: Deferred<never>;
 
@@ -977,7 +1001,7 @@ describe('ChatPage transcript hydration', () => {
     await act(async () => sessionRow.resolve({ id: 'session-new' }));
 
     expect(screen.getByText('common.loading')).toBeTruthy();
-    expect(screen.queryByText('chat.transcriptEmpty')).toBeNull();
+    expect(screen.queryByText(words.nothingYet)).toBeNull();
   });
 
   // A notification can outlive its chat; its tap must not strand the reader on
@@ -1063,7 +1087,7 @@ describe('ChatPage transcript hydration', () => {
     await act(async () => staleBootstrap.resolve(bootstrapPayload('session-new')));
 
     expect(screen.getByText('common.loading')).toBeTruthy();
-    expect(screen.queryByText('chat.transcriptEmpty')).toBeNull();
+    expect(screen.queryByText(words.nothingYet)).toBeNull();
   });
 
   it('removes a retired claimed Delivery projection during reconnect recovery', async () => {
@@ -1150,7 +1174,7 @@ describe('ChatPage transcript hydration', () => {
       messages: [projected],
     }));
 
-    await waitFor(() => expect(screen.getByText('chat.transcriptEmpty')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(words.nothingYet)).toBeTruthy());
     expect(screen.queryByText(projected.text)).toBeNull();
   });
 
@@ -1206,9 +1230,11 @@ describe('ChatPage transcript hydration', () => {
 
     await waitFor(() => expect(mocks.api.getSessionBootstrap).toHaveBeenCalledTimes(1));
     await act(async () => mocks.events?.onQueueUpdated({ session_id: 'session-new' }));
-    expect(mocks.api.listSessionQueue).toHaveBeenCalledTimes(1);
+    // A topic learns from its row whose queue that was, and reads it then.
+    expect(mocks.api.listSessionQueue).toHaveBeenCalledTimes(mocks.served ? 0 : 1);
 
     await act(async () => delayedBootstrap.resolve(bootstrapPayload('session-new')));
+    expect(mocks.api.listSessionQueue).toHaveBeenCalledTimes(1);
     expect(screen.getByText(current.text)).toBeTruthy();
   });
 
@@ -1385,10 +1411,10 @@ describe('ChatPage transcript hydration', () => {
           </Routes>
         </MemoryRouter>,
       );
-      await screen.findByText('chat.thinking');
+      await screen.findByText(words.thinking);
       if (delivery === 'live') act(() => mocks.events?.onMessageNew(notice));
       expect(screen.getByText(notice.text, { exact: false })).toBeTruthy();
-      expect(screen.getByText('chat.thinking')).toBeTruthy();
+      expect(screen.getByText(words.thinking)).toBeTruthy();
       expect(screen.getByRole('button', { name: 'common.retry' })).toBeTruthy();
       expect(mocks.composer?.busy).toBe(true);
 
@@ -1398,7 +1424,7 @@ describe('ChatPage transcript hydration', () => {
           event: 'backend_failure', turn_id: 'current-turn', failure_id: 'current-failure',
         },
       }));
-      expect(screen.queryByText('chat.thinking')).toBeNull();
+      expect(screen.queryByText(words.thinking)).toBeNull();
     });
   });
 
@@ -1420,7 +1446,7 @@ describe('ChatPage transcript hydration', () => {
           </Routes>
         </MemoryRouter>,
       );
-      await screen.findByText('chat.thinking');
+      await screen.findByText(words.thinking);
       act(() => mocks.events?.onMessageNew({
         ...projectedMessage('first-reply', '缓存已修好。'),
         author: 'agent', source: 'agent', type: 'result',
@@ -1432,11 +1458,11 @@ describe('ChatPage transcript hydration', () => {
       expect(row!.textContent).toContain('缓存已修好。');
       // The Agent's answer, not the muted phase bubble.
       expect(row!.querySelector('.border-mint\\/25')).not.toBeNull();
-      expect(screen.getByText('chat.thinking')).toBeTruthy();
+      expect(screen.getByText(words.thinking)).toBeTruthy();
       expect(mocks.composer?.busy).toBe(true);
 
       act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
-      expect(screen.queryByText('chat.thinking')).toBeNull();
+      expect(screen.queryByText(words.thinking)).toBeNull();
     });
   });
 
@@ -1467,11 +1493,11 @@ describe('ChatPage transcript hydration', () => {
       await screen.findByText(failure.text, { exact: false });
       if (delivery === 'live') {
         // Before its Retry is admitted the failure still ends the visible response.
-        expect(screen.queryByText('chat.thinking')).toBeNull();
+        expect(screen.queryByText(words.thinking)).toBeNull();
         act(() => mocks.events?.onMessageUpdated(retried));
         act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
       }
-      expect(await screen.findByText('chat.thinking')).toBeTruthy();
+      expect(await screen.findByText(words.thinking)).toBeTruthy();
       expect(mocks.composer?.busy).toBe(true);
     });
   });
@@ -1500,7 +1526,7 @@ describe('ChatPage transcript hydration', () => {
           </Routes>
         </MemoryRouter>,
       );
-      await screen.findByText('chat.thinking');
+      await screen.findByText(words.thinking);
       act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
       if (activityEnabled) {
         act(() => mocks.events?.onMessageNew({
@@ -1520,7 +1546,7 @@ describe('ChatPage transcript hydration', () => {
       expect(row!.textContent).not.toContain('chat.notifyLabel');
       // It does not end the Turn: the running indicator stays and Stop stays live.
       if (activityEnabled) expect(screen.getByText('vibe computer run')).toBeTruthy();
-      else expect(screen.getByText('chat.thinking')).toBeTruthy();
+      else expect(screen.getByText(words.thinking)).toBeTruthy();
       expect(mocks.composer?.busy).toBe(true);
 
       // Any other notification keeps its compact status pill.
@@ -2196,7 +2222,7 @@ describe('ChatPage transcript hydration', () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText('chat.thinking');
+    await screen.findByText(words.thinking);
     expect(screen.queryByRole('button', { name: 'chat.agentActivity.enable' })).toBeNull();
     expect(mocks.api.mutateConfig).not.toHaveBeenCalled();
   });
@@ -2291,7 +2317,7 @@ describe('ChatPage transcript hydration', () => {
           ...projectedMessage('step', 'existing tool narration'), author: 'agent', type: 'assistant', source: 'agent',
         }));
       }
-      const generic = activity ? 'chat.agentActivity.running' : 'chat.thinking';
+      const generic = activity ? 'chat.agentActivity.running' : words.thinking;
       const labelSlot = screen.getByText(generic);
       const structure = container.querySelectorAll('*').length;
       expect(container.querySelectorAll('[data-message-id]')).toHaveLength(0);
@@ -2323,7 +2349,7 @@ describe('ChatPage transcript hydration', () => {
       mocks.api.getTurnState.mockResolvedValue(running([]));
       await act(async () => invalidate());
       expect(screen.queryByText('chat.modelRecovery.attempting')).toBeNull();
-      expect(screen.getByText('chat.thinking')).toBeTruthy();
+      expect(screen.getByText(words.thinking)).toBeTruthy();
       expect(mocks.composer?.busy).toBe(true);
       expect(mocks.composer?.initialDraft).toBe('unsent draft 草稿');
     });
@@ -2359,7 +2385,7 @@ describe('ChatPage transcript hydration', () => {
       expect(mocks.api.getTurnState).not.toHaveBeenCalled();
       act(invalidate);
       await act(async () => invalidate());
-      expect(screen.getByText('chat.thinking')).toBeTruthy();
+      expect(screen.getByText(words.thinking)).toBeTruthy();
       await act(async () => stale.resolve(running()));
       expect(screen.queryByText('chat.modelRecovery.waitingSeconds')).toBeNull();
       expect(mocks.composer?.busy).toBe(true);
@@ -2383,6 +2409,7 @@ describe('ChatPage transcript hydration', () => {
     it.each(['start', 'end'] as const)('does not let a delayed bootstrap revive recovery after turn %s', async (event) => {
       const stale = deferred<ReturnType<typeof bootstrapPayload>>();
       mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+      if (event === 'start') mocks.api.getTurnState.mockResolvedValue({ ...running(), model_recovery: [] });
       mocks.api.getSessionBootstrap.mockReturnValue(stale.promise);
       render(
         <MemoryRouter initialEntries={['/chat/session-new']}>

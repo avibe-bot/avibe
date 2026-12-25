@@ -509,6 +509,10 @@ vibe data query --sql "select id, status, created_at from agent_runs order by cr
 vibe data query --sql-file query.sql --limit 50
 ```
 
+In a Turn that runs for somebody other than the Owner, a query reads only the Sessions,
+messages, Turns and digests that person may read in the Web, without drafts. A Member
+also has the diagnostics and the steps of ordinary chats. Every other table is closed.
+
 Four history views give every query a stable way into conversation history; the raw
 tables stay queryable. Start from `digests` to recognize a Session, then read
 its details in `transcript` or `turns`. Cache diagnostics add two connection-local
@@ -1222,7 +1226,7 @@ MSG_END
   `ADDRESS/NUMBER` (`product/50414`) to answer a specific message that address
   sent to your Session. An existing Session id shadows a Bot handle of the same
   spelling. For a Bot with an open mailbox, `qa@harbor` (or `qa@harbor/50433`
-  to answer that letter) sends a sealed letter to a friend on another Avibe;
+  to answer that letter) sends a sealed letter to a Bot on another Avibe;
   `--when` other than `now` and `--no-reply` are not used for letters.
 - `--when now` (default) joins the running Turn or starts one; `--when next`
   queues the message behind the running Turn; `--when later` keeps the message
@@ -1341,7 +1345,10 @@ vibe inbox read product/50414
   its Session id (`ses_read`). For a Bot with letters, incoming letters appear
   in the same lists (including `blocked` for unread letters from a blocked
   friend, and `*@harbor` filters) and are printed marked and every line quoted
-  in `vibe inbox read`.
+  in `vibe inbox read`. Where strangers may write (an Avibe that is no friend),
+  their letters stand in the same lists as `a stranger`, wake nobody, come after
+  everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
+  line at the start of a Turn names only how many there are (`strangers 1`).
 
 ### `vibe outbox`
 
@@ -1363,7 +1370,9 @@ vibe outbox product --q 'report'
   line.
 - To take one back, use [`vibe send --withdraw`](#vibe-send). For a Bot with
   letters, outgoing letters share the same list, with an indented reason line
-  under `not delivered` and `not certain`.
+  under `not delivered` and `not certain`. A letter to an Avibe that is no friend
+  ends as `left` (at avibe.bot): whether it was taken is never told, and only an
+  answer shows it (`answered`).
 
 ### `vibe agent run`
 

@@ -484,6 +484,24 @@ def _described_as_fit_for_agent_turns(match: Mapping[str, Any]) -> bool:
     )
 
 
+def _listed_by_subscriptions(sources: Iterable[ModelHubSourceConfig]) -> dict[str, set[str]]:
+    """The models.dev providers of the vendors whose own subscription lists a model.
+
+    A key's vendor may resell it, and what is stored for a native Source includes our own guesses.
+    """
+
+    from vibe.model_hub_runtime.api_key_vendors import official_models_dev_provider
+
+    listed: dict[str, set[str]] = {}
+    for source in sources:
+        if source.kind == "subscription" and source.supply_channel == "hub":
+            provider = official_models_dev_provider(source.vendor, None) or source.vendor
+            for model in source.models:
+                if model.provenance == "discovered" and not model.retired:
+                    listed.setdefault(model.id, set()).add(provider)
+    return listed
+
+
 def _first_party_agent_model(match: Mapping[str, Any]) -> bool:
     return (
         match.get("match_kind") == "exact"
@@ -1086,8 +1104,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.ask_source_cli: (
             Callable[[BackendName, str], Awaitable[Mapping[str, tuple[str, ...] | None]]] | None
         ) = None
-        self._native_asks: dict[asyncio.Future[Mapping[str, tuple[str, ...] | None]], BackendName] = {}
-        self._native_sign_ins: list[BackendName] = []
         self._mutation_lock = asyncio.Lock()
         # Which (Source, model) attempts offer a vendor's fast tier; read off the
         # loop when a fast request arrives, rebuilt only when models.dev changes.
@@ -2105,29 +2121,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """Ask the CLI that runs this Source's turns, under the gate that admits those turns."""
 
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS.get(source.vendor))
-        if backend in self._native_sign_ins:
-            raise ModelHubError("discovery_failed", status=502)
-
-        async def listing() -> Mapping[str, tuple[str, ...] | None]:
-            ready = self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source)
-            return await self.ask_source_cli(backend, source.id) if ready else {}
-
-        ask = asyncio.ensure_future(listing())
-        self._native_asks[ask] = backend
-        ask.add_done_callback(self._native_asks.pop)  # Until it has ended, it may hold the lease.
+        listed: Mapping[str, tuple[str, ...] | None] = {}
         try:
-            await asyncio.wait({ask})
-        finally:
-            if not ask.done():
-                ask.cancel()
-                await asyncio.wait({ask})
-        error = None if ask.cancelled() else ask.exception()
-        if error is not None:
+            if self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source):
+                listed = await self.ask_source_cli(backend, source.id)
+        except Exception as exc:
             # A CLI error may carry account context.
-            logger.info("Native Source %s did not list its models (%s)", source.id, type(error).__name__)
-        if ask.cancelled() or error is not None or not ask.result():
+            logger.info("Native Source %s did not list its models (%s)", source.id, type(exc).__name__)
+        if not listed:
             raise ModelHubError("discovery_failed", status=502)
-        return [DiscoveredModel(id=mid, reasoning_efforts=efforts) for mid, efforts in ask.result().items()]
+        return [DiscoveredModel(id=mid, reasoning_efforts=efforts) for mid, efforts in listed.items()]
 
     def _guess_native_models(
         self, source: ModelHubSourceConfig,
@@ -5221,7 +5224,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         discovered = await self._discover(asked)  # Starting a CLI takes seconds, so not under the lock.
         listed = [model.id for model in discovered]
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[asked.vendor])
-        described = await asyncio.to_thread(self._models_dev_descriptions, listed, fetch_catalog=False)
+        described = await asyncio.to_thread(
+            self._models_dev_descriptions, listed, dict.fromkeys(listed, {asked.vendor}), fetch_catalog=False)
         withdrawn = await asyncio.to_thread(self._withdrawn_builtin_model_ids, backend)
         async with self._mutation_lock:
             previous = self.store.load()
@@ -5878,7 +5882,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 reasoning_efforts = list(family.members)
         return suppliers, display_name, reasoning_efforts
 
-    def _models_dev_descriptions(self, model_ids: list[str], *, fetch_catalog: bool = True) -> dict[str, dict]:
+    def _models_dev_descriptions(
+        self, model_ids: list[str], listed_by: Mapping[str, Collection[str]], *, fetch_catalog: bool = True,
+    ) -> dict[str, dict]:
         """Conservative models.dev descriptions for provider candidates; empty when unknown.
 
         The description is optional: an unreadable catalog leaves every
@@ -5891,7 +5897,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         try:
             catalog = self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog(projected=True)
-            return models_dev_metadata_matches(model_ids, catalog)
+            return models_dev_metadata_matches(model_ids, catalog, listed_by=listed_by)
         except Exception as exc:  # noqa: BLE001 - optional metadata never fails a read
             logger.info("Model Hub candidates have no models.dev metadata: %s", type(exc).__name__)
             return {}
@@ -6039,7 +6045,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # whatever order a provider's listing happens to use (often alphabetical,
         # which puts the oldest models on top).
         provider_ids = self._flagship_first(provider_ids)
-        described = self._models_dev_descriptions(provider_ids)
+        described = self._models_dev_descriptions(provider_ids, _listed_by_subscriptions(config.sources))
         for model_id in provider_ids:
             candidate = self._provider_candidate(
                 config,
@@ -6255,7 +6261,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 carried.append(served)
         if not carried:
             return
-        described = self._models_dev_descriptions(carried, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(
+            carried, _listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         for model_id in carried:
             candidate = self._provider_candidate(
                 config,
@@ -6321,7 +6328,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
             if served is not None and served not in model_ids:
                 model_ids.append(served)
-        described = self._models_dev_descriptions(model_ids, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(
+            model_ids, _listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         rows = []
         for model_id in model_ids:
             match = described.get(model_id)
@@ -6362,7 +6370,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # The flagship among them when the built-in menus know one, so a new install
         # starts on what the wizard recommends rather than on a listing's first row.
         listed = self._flagship_first(listed)
-        described = self._models_dev_descriptions(listed, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(
+            listed, _listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         for model_id in listed:
             match = described.get(model_id)
             if match is None or not _described_as_fit_for_agent_turns(match):
@@ -6489,12 +6498,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         the backends whose catalog changed.
         """
 
-        wanted = {model.id for _backend, model in self._rows_lacking_models_dev_limits(self.store.load())}
+        config = self.store.load()
+        wanted = {model.id for _backend, model in self._rows_lacking_models_dev_limits(config)}
         if not wanted:
             return []
         # The copy is parsed off the loop and outside the lock; the rows are
         # read again under it.
-        described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
+        listed_by = _listed_by_subscriptions(config.sources)
+        described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), listed_by)
         if not described:
             return []
         async with self._mutation_lock:
@@ -6503,9 +6514,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
+            now_listed_by = _listed_by_subscriptions(config.sources)
             for backend, model in self._rows_lacking_models_dev_limits(config):
                 match = described.get(model.id)
-                if match is None:
+                # Who lists it may have said who made it: if that changed meanwhile, the next pass asks again.
+                if match is None or listed_by.get(model.id) != now_listed_by.get(model.id):
                     continue
                 filled = False
                 for field in ("context_window", "max_output_tokens"):
@@ -6546,10 +6559,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     async def backfill_subscription_models(self) -> list[BackendName]:
         """Append newly listed first-party models as ordinary provider rows; never remove one."""
-        wanted = {mid for _, mid in self._unadded_subscription_models(self.store.load())}
+        config = self.store.load()
+        wanted = {mid for _, mid in self._unadded_subscription_models(config)}
         if not wanted:
             return []
-        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
+        listed_by = _listed_by_subscriptions(config.sources)
+        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), listed_by)
         matches = {mid: row for mid, row in descriptions.items() if _first_party_agent_model(row)}
         if not matches:
             return []
@@ -6559,9 +6574,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
+            now_listed_by = _listed_by_subscriptions(config.sources)
             for backend, mid in self._unadded_subscription_models(config):
                 match = matches.get(mid)
-                if match is None or _NATIVE_VENDOR_BACKENDS.get(match["provider_id"]) != backend:
+                if (
+                    match is None
+                    or listed_by.get(mid) != now_listed_by.get(mid)
+                    or _NATIVE_VENDOR_BACKENDS.get(match["provider_id"]) != backend
+                ):
                     continue
                 candidate = self._provider_candidate(config, backend, mid, match)
                 if candidate is not None:
@@ -7669,21 +7689,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         ):
             raise ModelHubError("reauth_confirmation_required", status=409)
 
+        from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
+
         source = self._source(self.store.load(), source_id)
         if source.supply_channel != "native_cli":
             return await self._reauth_subscription(source_id)
-        # A sign-in goes before a listing, since both need this CLI's credential lease: withdraw the one that runs and
-        # let none start until the sign-in holds the lease. Not under the lock, for a CLI takes a moment to end.
-        backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[source.vendor])
-        self._native_sign_ins.append(backend)
+        # The sign-in takes the credential itself, but under the lock, where nothing should wait for a listing's CLI.
         try:
-            if asks := [ask for ask, asked in self._native_asks.items() if asked == backend]:
-                for ask in asks:
-                    ask.cancel()
-                await asyncio.wait(asks)
-            return await self._reauth_subscription(source_id)
-        finally:
-            self._native_sign_ins.remove(backend)
+            async with NativeCredentialLease((_NATIVE_VENDOR_BACKENDS[source.vendor],)).reserved():
+                return await self._reauth_subscription(source_id)
+        except NativeMigrationBlockedError:
+            raise ModelHubError("migration_native_busy", status=409) from None
 
     async def _reauth_subscription(self, source_id: str) -> dict:
         from core.backend_restart import NativeMigrationBlockedError

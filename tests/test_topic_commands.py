@@ -146,7 +146,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert f'"Two" in {name}; your words' in opened and '. Others who can read that Project can read it too. `#<' in opened
     assert await vibe('topic', 'move', speaking, '--no-project') == f'{speaking} "Voice cards" is now outside of every Project.'
 
-    await vibe('send', speaking, words='not seen')
+    last = (await vibe('send', speaking, words='not seen')).split()[2].rstrip('.')
     assert await vibe('topic', 'archive', speaking) == (
         f'Archived {speaking} "Voice cards". 1 of your messages there was not seen yet. '
         f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
@@ -165,9 +165,13 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
                             await vibe('send', speaking, words='late'))
         assert re.fullmatch(rf'Not changed: {fact}\. `vibe topic restore {speaking}` brings it back\.',
                             await vibe('topic', 'title', speaking, 'x'))
+        for verb, begins in (('--edit', 'Not changed'), ('--withdraw', 'Not withdrawn')):
+            assert re.fullmatch(rf'{begins}: {fact}\. `vibe topic restore {speaking}` brings it back\.',
+                                await vibe('send', verb, last, words='seen'))
         said = await vibe('send', 'main', words=f'It stands in #<{speaking}>.')
-        assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}\.', said)
-        assert re.fullmatch(rf'Changed main/\d+\..*\n{fact}\.', await vibe(
+        link = rf'{fact}: {"he" if again else "the user"} can read it, not write in it\. `vibe topic restore {speaking}` brings it back\.'
+        assert re.fullmatch(rf'Sent as main/\d+\.\n{link}', said)
+        assert re.fullmatch(rf'Changed main/\d+\..*\n{link}', await vibe(
             'send', '--edit', said.split()[2].rstrip('.'), words=f'See #<{speaking}>.'))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'`echo "#<{speaking}>"` is code, no link.'))
     many = ' '.join(f'#<topaaaaaaaa{a}{b}>' for a in 'bcdef' for b in 'bcdef')  # However many it links to, none is left out.
@@ -189,6 +193,27 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, tmp_path):  # noqa: F811
+    from storage import projects_service
+
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path))
+    last = (await vibe('send', speaking, words='seen')).split()[2].rstrip('.')
+    await vibe('topic', 'move', speaking, '--project', project['display_name'])
+    assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
+    with engine.begin() as conn:
+        projects_service.archive_project(conn, project['id'])
+    fact = rf'{speaking} was archived by the user on \S+ \S+'
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}: he can read it, not write in it\.', await vibe('send', 'main', words=f'#<{speaking}>'))
+    for argv, begins in ((('send', speaking), 'Not sent'), (('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
+        assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is archived.'
+
+
+@pytest.mark.asyncio
 async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(talk, vibe, speaking):  # noqa: F811
     _, owner, _ = talk
     other = create(owner, 'research')
@@ -206,6 +231,10 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     assert (await vibe('topic', 'read', 'research')).startswith('research (its main topic)')
     assert await vibe('topic', 'read', 'topaaaaaaaaaa') == 'There is no topic topaaaaaaaaaa. `vibe topic` lists yours.'
     assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
+    # Archived, it can be brought back by its own partner alone, so nobody else is told how.
+    assert owner('DELETE', f'/api/sessions/{other}').status_code == 200
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{other} was archived by the user on \S+ \S+: he can read it, not write in it\.',
+                        await vibe('send', 'main', words=f'See #<{other}>.'))
 
 
 @pytest.mark.asyncio
@@ -345,6 +374,24 @@ async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, 
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'See #<{speaking}>.'))
     if why != 'no answer':
         assert await vibe('send', speaking, words='late') == f'Not sent: {speaking} is archived.'
+
+
+@pytest.mark.asyncio
+async def test_the_marks_of_a_web_search_never_reach_him(talk, vibe, speaking):  # noqa: F811
+    """GPT cites with private signs. Sent by a command they name no source any more, and he would see them raw."""
+    _, owner, _ = talk
+    mark = '\ue200cite\ue202turn531818search1\ue202turn531818search4\ue201'
+    words = lambda room: owner('GET', f'/api/sessions/{room}/messages').get_json()['messages'][-1]['text']
+    said = (await vibe('send', speaking, words=f'八大处更平缓。{mark}\n')).split()[2].rstrip('.')
+    assert words(speaking) == '八大处更平缓。'
+    assert (await vibe('send', '--edit', said, words=f'香山更高。{mark}')).startswith(f'Changed {said}.')
+    assert words(speaking) == '香山更高。'
+    topic = (await vibe('topic', 'new', '--title', '爬山', words=f'先看路线{mark}？')).split()[1]
+    assert words(topic) == '先看路线？'
+    assert await vibe('send', speaking, words=mark) == 'Not sent: the message has no words to show.'
+    code = f'```\nstrip("a{mark}b") == "ab"\n```'  # In code it is the thing itself.
+    await vibe('send', speaking, words=code)
+    assert words(speaking) == code
 
 
 @pytest.mark.asyncio

@@ -1833,9 +1833,14 @@ def _require_request_session_authority(conn: Connection, session_id: Any, contex
     always been — refusing those would be a new rule about request shape rather
     than about authority. Roles that manage the runtime already reach every
     session, so they are not asked.
+
+    A topic is no Session, whoever names it: it is where a request is shown, and
+    ``requester.topic`` is the one way to ask for that.
     """
 
     identity = str(session_id or "").strip()
+    if rooms.place(conn, identity).topic:
+        raise InvalidRequestError("A topic is where a request is shown. It is made by its partner's Session.")
     if not identity or bool(getattr(context, "can_manage_instance", False)):
         return
     known = conn.execute(
@@ -2156,8 +2161,22 @@ def _request_room(conn: Connection, session_id: str | None, topic: Any, user_con
     """Where a request's card stands: the topic its partner named, for who reads that topic, else its Session.
 
     Never an authority: who may decide, whose grant it becomes and who is woken stay with the Session.
+    One stored with a topic in the Session's field, before that was refused, stands with the partner: nobody asked
+    whether it may stand there.
     """
-    return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or session_id
+    return rooms.card_topic(conn, resolve_resource_access_context(user_context), session_id, topic) or rooms.queue_of(conn, session_id)
+
+
+def _began_elsewhere(conn: Connection, requester: dict[str, Any], room: str | None, session_id: str | None) -> bool:
+    """The Turn that asked began in another room, so no message in this one is there to hang the card on.
+
+    Of every request, with a topic named or not: so it says where the page has to look, and nothing of topics.
+    """
+    begun, turn_id = (value if isinstance(value := requester.get(key), str) else "" for key in ("message_id", "turn_id"))
+    if begun and (stands := conn.scalar(select(messages.c.session_id).where(messages.c.id == begun))):
+        return stands != room
+    topics = rooms.topics_of_turn(conn, turn_id) if turn_id and not begun else []
+    return room not in (topics or [session_id])
 
 
 def _request_row_payload(
@@ -2218,15 +2237,8 @@ def _request_row_payload(
     if policy.audience == REQUEST_AUDIENCE_UI and conn is not None:
         room = room or _request_session_id(row)
         payload["session"] = _request_session_summary(conn, room)
-        if isinstance(requester, dict) and requester.get("topic"):
-            # It stands in the topic its partner named, or in the main chat when that is closed to this reader. A Turn
-            # that began in another room left no message here to hang the card on, and the page has to know.
-            begun, turn_id = (payload["requester"].get(key) for key in ("message_id", "turn_id"))
-            topics = [] if begun else rooms.topics_of_turn(conn, turn_id or "")
-            payload["from_elsewhere"] = (
-                conn.scalar(select(messages.c.id).where(messages.c.id == begun, messages.c.session_id == room)) is None
-                if begun else room not in (topics or [_request_session_id(row)])
-            )
+        if isinstance(requester, dict) and _began_elsewhere(conn, payload["requester"], room, _request_session_id(row)):
+            payload["from_elsewhere"] = True
     if new_bitcoin:
         try:
             vault_bitcoin.preflight_ecdsa_operation(payload)
