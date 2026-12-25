@@ -98,7 +98,14 @@ describe('fitNewWindow', () => {
     expect(fitNewWindow(asked, 1440, 700)).toEqual({ ...asked, height: 652 });
   });
 
-  it('moves in where even the smallest window does not fit', () => {
-    expect(fitNewWindow({ ...asked, x: 1200, y: 790 }, 1280, 800)).toEqual({ x: 904, y: 544, width: MIN_W, height: MIN_H });
+  it('keeps a usable size when it is dropped near the corner, and moves in instead', () => {
+    expect(fitNewWindow({ ...asked, x: 1100, y: 600 }, 1440, 900)).toEqual({ x: 704, y: 404, width: 720, height: 480 });
+    // An app that asks for less is not made larger.
+    expect(fitNewWindow({ x: 1100, y: 600, width: 500, height: 300 }, 1440, 900)).toEqual({ x: 924, y: 584, width: 500, height: 300 });
+  });
+
+  it('is never larger than a very small screen, nor smaller than the smallest window', () => {
+    expect(fitNewWindow(asked, 700, 460)).toEqual({ x: 8, y: 8, width: 676, height: 436 });
+    expect(fitNewWindow(asked, 300, 200)).toEqual({ x: 8, y: 8, width: MIN_W, height: MIN_H });
   });
 });

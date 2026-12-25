@@ -193,8 +193,10 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
 
   it('marks nothing on a message put back to the words he had read, and marks it again once it is really rewritten', () => {
     const revisedAt = new Date(2026, 11, 22, 15, 42, 0).toISOString();
-    const back = renderRow(makeBotMessage({ revision: 3, revised_at: revisedAt, revision_restored: true, seen_revision: 3 }), { lng: 'zh' });
+    const back = renderRow(makeBotMessage({ revision: 3, revised_at: revisedAt, revision_restored: true, seen_revision: 1, read_at: new Date(2026, 11, 22, 15, 0, 0).toISOString() }), { lng: 'zh' });
     expect(back.container.querySelector('[data-head-stamp]')).toBeNull();
+    // Nor does it say so to a device that has not shown this version yet.
+    expect(back.container.querySelector('[data-since-line]')).toBeNull();
     back.unmount();
     const rewritten = renderRow(makeBotMessage({ revision: 4, revised_at: revisedAt, seen_revision: 4 }), { lng: 'zh' });
     expect(rewritten.container.querySelector('[data-head-stamp]')?.textContent).toBe('15:42 改写');

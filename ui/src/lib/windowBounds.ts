@@ -24,12 +24,19 @@ export function clampToLayer(b: WindowBounds, layerW: number, layerH: number): W
 /** What a new window leaves free at the right and at the bottom. */
 const NEW_WINDOW_MARGIN = 16;
 
-// A new window is drawn whole: on a small screen it opens smaller than its app asks for, and only
-// where even the smallest one does not fit does it move left or up. A window he has placed or sized
-// himself is not touched by this.
+/** Below this a new window moves left and up instead of becoming smaller still. */
+const NEW_WINDOW_USABLE = { width: 720, height: 480 };
+
+// A new window is drawn whole: it opens smaller than its app asks for where the screen ends, but keeps
+// a size one can work in and moves in for the rest. A window he has placed or sized himself is not
+// touched by this.
 export function fitNewWindow(b: WindowBounds, layerW: number, layerH: number): WindowBounds {
-  const width = Math.min(b.width, Math.max(MIN_W, layerW - NEW_WINDOW_MARGIN - b.x));
-  const height = Math.min(b.height, Math.max(MIN_H, layerH - NEW_WINDOW_MARGIN - b.y));
+  const fit = (asked: number, at: number, layer: number, usable: number, least: number) => {
+    const wanted = Math.min(asked, Math.max(usable, layer - NEW_WINDOW_MARGIN - at));
+    return Math.max(least, Math.min(wanted, layer - NEW_WINDOW_MARGIN - TITLE_KEEP));
+  };
+  const width = fit(b.width, b.x, layerW, NEW_WINDOW_USABLE.width, MIN_W);
+  const height = fit(b.height, b.y, layerH, NEW_WINDOW_USABLE.height, MIN_H);
   return {
     x: Math.max(TITLE_KEEP, Math.min(b.x, layerW - NEW_WINDOW_MARGIN - width)),
     y: Math.max(TITLE_KEEP, Math.min(b.y, layerH - NEW_WINDOW_MARGIN - height)),
