@@ -2412,8 +2412,8 @@
   "partnerTopic": {
     "quota": "{source} quota used up. Your message has no answer yet. Send it again once it is back.",
     "personStopped": "This run was stopped before it answered you. Send your message again if you still need it.",
-    "notSent": "Something you sent in a topic was not sent.",
-    "startFailed": "Couldn't start. Something you sent in a topic was not sent."
+    "notSent": "A message in a topic was not sent.",
+    "startFailed": "Couldn't start. A message in a topic was not sent."
   },
   "topicList": {
     "error": {
