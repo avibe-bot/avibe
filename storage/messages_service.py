@@ -2118,10 +2118,11 @@ def unread_counts_by_session(
     hidden = _hidden_ids(hidden_session_ids)
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
+    # The branches are disjoint: one statement, and each arm still seeks its own index.
+    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session, topics=topics)]
     counts: dict[str, int] = {}
-    for predicate in unread_message_predicates(only_session, topics=topics):
-        for session_id, count in conn.execute(query.where(predicate)).all():
-            counts[session_id] = counts.get(session_id, 0) + int(count)
+    for session_id, count in conn.execute(union_all(*arms)).all():
+        counts[session_id] = counts.get(session_id, 0) + int(count)
     return counts
 
 

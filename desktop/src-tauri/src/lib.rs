@@ -692,8 +692,7 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     }
     app.set_menu(application_menu)?;
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(TrayRuntimeState::Starting.icon())
-        .icon_as_template(cfg!(target_os = "macos"))
+        .icon_templated(TrayRuntimeState::Starting.icon())
         .tooltip(&catalog.starting)
         .menu(&tray)
         .build(app)?;
@@ -1007,9 +1006,9 @@ fn refresh_native_controls(app: &AppHandle, requested: Option<TrayRuntimeState>)
             }
             if let Some(tray) = handle.tray_by_id(TRAY_ID) {
                 tray.set_tooltip(Some(&label))?;
-                // Plain set_icon resets the template flag on macOS. Update both
-                // atomically so each status keeps native contrast without flicker.
-                tray.set_icon_with_as_template(Some(state.icon()), cfg!(target_os = "macos"))?;
+                // Plain set_icon resets the template flag on macOS. set_icon_templated
+                // updates both atomically on macOS and falls back to set_icon elsewhere.
+                tray.set_icon_templated(Some(state.icon()))?;
             }
             Ok(())
         };
