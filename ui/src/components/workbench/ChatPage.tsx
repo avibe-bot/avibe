@@ -433,8 +433,8 @@ export const ChatPage: React.FC = () => {
   const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
   const writable = canChat && !readOnly;
   // A partner is one person with many rooms: its main chat, and its topics. A conversation with it is the
-  // same in each, by the same code. A topic only differs as a room: it has a title of its own, can be moved
-  // and archived, and has no Show Page yet.
+  // same in each, by the same code. A topic only differs as a room: it has a title of its own, and can be
+  // moved and archived.
   const partnerTopic = session?.visibility === 'topic';
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
@@ -5252,7 +5252,7 @@ export const ChatPage: React.FC = () => {
           readOnlyReason={readOnlyReason}
           writable={writable}
           showPageAccess={showPageAccess}
-          canOpenShowPage={canOpenShowPage && !partnerTopic}
+          canOpenShowPage={canOpenShowPage}
           topicPartner={topicPartnerName ? { name: topicPartnerName, avatar: conversationBot?.avatar ?? null } : null}
           canManageShowPage={canManageShowPage}
           canReadShowPageDetail={canCreateShowPage}

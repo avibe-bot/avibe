@@ -133,23 +133,34 @@ def test_no_binding_even_from_an_im_target_cache(topic):
             agent_run_target.resolve_agent_run_target(SimpleNamespace(platform_specific=raw), controller=None)
 
 
-def test_no_show_page_or_rewrite_even_for_owner(topic, management_http):
-    from core.show_pages import ShowPageError, ShowPageStore
+def test_a_topic_has_no_context_of_its_own_to_rewrite(topic):
     from storage import context_rewrite
 
-    sid, _ = topic
-    pages = ShowPageStore()
-    try:
-        with pytest.raises(ShowPageError, match="topic_not_runnable"):
-            pages.ensure_active(sid, user_context=instance_owner_context())
-    finally:
-        pages.close()
     with get_cached_sqlite_engine().connect() as conn:
         with pytest.raises(restore_points.PointError, match="topic_not_runnable"):
-            context_rewrite.head(conn, sid)
-    response = management_http("owner")("POST", f"/api/show-pages/{sid}/ensure", payload={})
-    assert (response.status_code, response.get_json()["code"]) == (409, "topic_not_runnable")
-    assert management_http("member")("POST", f"/api/show-pages/{sid}/ensure", payload={}).status_code == 404
+            context_rewrite.head(conn, topic[0])
+
+
+@pytest.mark.parametrize("role", ["viewer", "member"])
+def test_who_reads_a_topic_in_a_project_does_not_reach_its_show_page(topic, management_http, monkeypatch, role):
+    monkeypatch.setattr("vibe.permissions.resolve_current_instance_ownership", lambda **_: {"instance_id": None, "status": "unbound"})
+    sid, _ = topic
+    owner, reader = management_http("owner"), management_http(role)
+    page = f"/api/show-pages/{sid}"
+    assert reader("GET", f"/api/sessions/{sid}/messages").status_code == 200  # The words are shared with the Project.
+
+    def answers():
+        asked = [("GET", page), ("POST", f"{page}/ensure"), ("POST", f"{page}/availability"), ("GET", f"{page}/access"),
+                 ("GET", f"{page}/icon"), ("GET", f"/show/{sid}/"), ("GET", f"/show/{sid}/__show/events")]
+        given = [reader(method, path, **({"payload": {"offline": True}} if method == "POST" else {})) for method, path in asked]
+        assert {answer.status_code for answer in given} <= {403, 404}
+        return [answer.text for answer in given]
+
+    without = answers()
+    assert owner("POST", f"{page}/ensure", payload={}).get_json()["session_id"] == sid
+    assert answers() == without  # Not even that there is one.
+    assert sid in owner("GET", "/api/show-pages").text and sid not in reader("GET", "/api/show-pages").text
+    assert owner("GET", page).get_json()["visibility"] == "private"
 
 
 def test_cli_move_emits_placement_not_a_message(topic, monkeypatch):

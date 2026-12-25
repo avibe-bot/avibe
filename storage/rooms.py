@@ -96,7 +96,7 @@ def topics_of_turn(conn: Connection, turn_id: str) -> list[str]:
 def turns_of_topic(conn: Connection, topic: str, limit: int = 100) -> list[str]:
     """The latest Turns that took words from here, found through the shown words and their Deliveries."""
     return conn.exec_driver_sql(
-        """SELECT d.turn_id FROM (SELECT id FROM messages WHERE session_id = ? AND type = 'user'
+        """SELECT d.turn_id FROM (SELECT id FROM messages WHERE session_id = ? AND type IN ('user','annotation','harness')
                                   ORDER BY created_at DESC, id DESC LIMIT ?) shown
            CROSS JOIN message_deliveries d ON d.id = ? || shown.id
            WHERE d.turn_id IS NOT NULL GROUP BY d.turn_id""", (topic, limit, TOPIC_INPUT)).scalars().all()

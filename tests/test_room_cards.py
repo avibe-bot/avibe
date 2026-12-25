@@ -209,3 +209,242 @@ def test_a_handover_gets_its_topic_without_touching_older_ones(tmp_path):
         for table in tables:
             assert dict(db.execute(f'SELECT id, topic_id FROM {table}')) == {
                 'before': None, 'after': 'topk7m2x9qf4c', 'older-version': None}
+
+
+@pytest.mark.asyncio
+async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, management_http, monkeypatch):  # noqa: F811
+    from core.show_session_events import ShowSessionEventStore
+    from tests.test_rooms import page, shown, waiting
+    from tests.two_rooms import begin, heard_id
+    from vibe import ui_server
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, wakes = talk
+    here = create(owner, 'main')
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).get_json()['session_id'] == here
+    assert owner('GET', f'/api/show-pages/{here}').status_code == 200
+    assert owner('GET', '/api/sessions/' + here + '/bootstrap').status_code == 200
+    for command in ('path', 'status', 'marks'):
+        assert cli.build_parser().parse_args(['show', command, '--topic', here]).topic == here
+    # Nobody else learns of it.
+    member = management_http('member')
+    assert member('GET', f'/api/show-pages/{here}').status_code == 404 and member('GET', f'/show/{here}/').status_code == 404
+    assert here not in member('GET', '/api/show-pages').text and here in owner('GET', '/api/show-pages').text
+
+    # The same event in a partner's main chat and in its topic.
+    for room in (PERSON, here):
+        store = ShowSessionEventStore()
+        try:
+            event = store.append(room, {'type': 'human.annotation.created', 'annotation': {
+                'intent': 'question', 'comment': 'Why this part?', 'dispatch': True,
+                'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}, reserve_dispatch=True)
+            shown_as = event['delivery']['id']
+            assert not shown_as.startswith('topic:') and event['delivery_id'] == shown_as
+            await ui_server._run_show_event_dispatch(event)
+            wake = wakes.pop()
+            assert (wake['session_id'], wake['room_id'], wake['id']) == (
+                PERSON, None if room == PERSON else room, heard_id(room, shown_as))
+            assert waiting(owner, room) == []
+            tid = await begin(engine, wake, f'turn_{room}')
+            # The command the partner is given with the mark answers it, on the page it stands on.
+            [command] = [line.split(' --message-file')[0].split()[1:] for line in wake['dispatch_text'].splitlines() if ' show reply ' in line]
+            with monkeypatch.context() as partner:
+                partner.setenv('AVIBE_SESSION_ID', PERSON)
+                partner.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
+                assert cli.cmd_show_reply(cli.build_parser().parse_args([*command, '--message', 'Because'])) == 0
+            assert [reply['body'] for reply in store.active_marks(room)] == ['Because']
+            [mark] = [row for row in page(owner, room)['messages'] if row['id'] == shown_as]  # The answer stands there too.
+            assert (mark['type'], mark['text']) == ('annotation', 'Why this part?')
+            settled = store.get_event(room, event['id'])
+            assert settled['message_id'] == shown_as and settled['message']['id'] == shown_as
+            assert end(engine, tid)
+        finally:
+            store.close()
+    assert shown(owner, PERSON) == shown(owner, here) == [('annotation', 'Why this part?'), ('annotation', 'Because')]
+
+
+@pytest.mark.parametrize('role', ['owner', 'member'])
+def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, monkeypatch, capsys, role):  # noqa: F811
+    from core.show_pages import ShowPageError, ShowPageStore
+    from vibe.authorization import AuthorizationContext, invocation_authority
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    monkeypatch.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
+    monkeypatch.setenv('AVIBE_SESSION_ID', PERSON)
+    engine, owner, _ = talk
+    here = create(owner, 'main')
+    assert owner('PATCH', f'/api/sessions/{here}', payload={'title': 'Trip to Kyoto'}).status_code == 200
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
+    who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
+                               instance_access_source='owner' if role == 'owner' else 'email')
+    with invocation_authority(who):
+        for command in (['path'], ['status'], ['marks'], ['mark', 'intro', '--message', 'Look'],
+                        ['annotate', '--on'], ['update', '--visibility', 'public']):
+            args = cli.build_parser().parse_args(['show', *command, '--topic', here])
+            code = getattr(cli, f'cmd_show_{command[0]}')(args)
+            said = capsys.readouterr()
+            assert (code == 0) == (role == 'owner') and ('room_not_found' in said.err) == (role == 'member'), (command, said)
+            if command[0] in ('path', 'status'):  # It tells the page of one topic from that of another, and from its main one.
+                assert ('"topic": "Trip to Kyoto"' in said.out) == (role == 'owner') and 'Kyoto' not in said.err
+        if role == 'owner':
+            assert cli.cmd_show_path(cli.build_parser().parse_args(['show', 'path'])) == 0 and '"topic"' not in capsys.readouterr().out
+    # Its own open topics only: no page appears for another partner's, an unknown or an archived one.
+    away = create(owner, 'main')
+    assert owner('DELETE', f'/api/sessions/{away}').get_json()['status'] == 'archived'
+    others = (create(owner), 'top0000000000', away)
+    with invocation_authority(who):
+        for topic in others:
+            for option in ('--topic', *(['--session-id'] if topic != 'top0000000000' else [])):
+                assert cli.cmd_show_path(cli.build_parser().parse_args(['show', 'path', option, topic])) != 0
+                assert 'room_not_found' in capsys.readouterr().err
+    store = ShowPageStore()
+    try:
+        assert store.get(here).visibility == ('public' if role == 'owner' else 'private')
+        assert not any(store.get(topic) for topic in others)
+        if role == 'member':  # Nor past the door of the commands.
+            with pytest.raises(ShowPageError):
+                store.update_visibility(here, 'public', user_context=who)
+    finally:
+        store.close()
+
+
+#: Who is in the Workbench without being the Owner of its rooms: also an administrator the organization put there.
+OTHERS = (('viewer', None), ('member', None), ('owner', 'organization_group'))
+
+
+def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, monkeypatch):  # noqa: F811
+    from core.show_pages import ShowPageStore
+    from storage.db import get_cached_sqlite_engine
+    from vibe.show_live_authority import ShowFence
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, _ = talk
+    here, bare = create(owner, 'main'), create(owner, 'main')
+    assert owner('PATCH', f'/api/sessions/{here}', payload={'title': 'Private matter'}).status_code == 200
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
+    assert owner('POST', '/api/dock/pins', payload={'session_id': here}).status_code == 200
+    assert here in owner('GET', '/api/dock').text
+    store = ShowPageStore()
+    try:
+        share = store.update_visibility(here, 'public').share_id
+        link = f'/p/{share}/'
+        me = owner('GET', f'{link}__show/me').get_json()
+        assert me['canAnnotate'] and me['writeToken']
+        others = [management_http(role, access_source=source) for role, source in OTHERS]
+        for reader in others:
+            # A public page is read by everybody. A mark on it would be said in the topic.
+            me = reader('GET', f'{link}__show/me').get_json()
+            assert not me['canAnnotate'] and not me.get('writeToken')
+        for visibility in ('limited', 'private'):
+            with engine.begin() as conn:
+                conn.exec_driver_sql('UPDATE show_pages SET access_mode=? WHERE session_id=?', (visibility, here))
+            for reader in others:
+                for path in (link, '/api/dock', '/api/show-pages', f'/show/{here}/', f'/api/show-pages/{here}/access'):
+                    answer = reader('GET', path)
+                    told = answer.text + str(answer.headers.get('Location'))
+                    assert here not in told.replace(path, '') and 'Private matter' not in told, (visibility, path)
+                    assert path in ('/api/dock', '/api/show-pages') or answer.status_code in (401, 403, 404), (path, answer.status_code)
+                # Whether there is a page, or a pin, is answered alike: for this topic, and one that has neither.
+                for ask in (lambda topic: reader('POST', '/api/dock/pins', payload={'session_id': topic}),
+                            lambda topic: reader('DELETE', f'/api/dock/pins/{topic}')):
+                    told = [ask(topic) for topic in (here, bare)]
+                    assert told[0].status_code == told[1].status_code and told[0].text == told[1].text, told
+                # The pin is still there for the Owner, below.
+        owner = management_http('owner')  # The administrator above signed in under the same name.
+        assert owner('GET', f'/api/show-pages/{here}').status_code == 200 and here in owner('GET', '/api/dock').text
+
+        # Topics off: nobody finds the topic to take the page back, so it is offline until they are on again.
+        store.update_visibility(here, 'public')
+
+        def live():
+            with get_cached_sqlite_engine().connect() as conn:
+                return ShowFence(here, share_id=share)._resource_allowed(conn)
+
+        assert live() and store.get_by_share_id(share).visibility == 'public'
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': False})
+        assert not live() and store.get_by_share_id(share).visibility == 'offline' and here not in owner('GET', '/api/dock').text
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': True})
+        assert live() and store.get_by_share_id(share).visibility == 'public'
+        # The link of a private page answers as if it were none, topics on or off.
+        store.update_visibility(here, 'private')
+
+        def answers():
+            stranger = management_http('member')
+            return [[(answer.status_code, answer.text.replace(one, 'LINK')) for answer in (
+                stranger('GET', f'/p/{one}'), stranger('GET', f'/p/{one}/'))] for one in (share, 'no-such-link')]
+
+        assert answers()[0] == answers()[1]
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': False})
+        assert answers()[0] == answers()[1]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('role,source', [('owner', 'owner'), *((role, source or 'email') for role, source in OTHERS)])
+def test_the_live_stream_and_the_dock_keep_a_topics_page_to_its_owner(talk, monkeypatch, tmp_path, role, source):  # noqa: F811
+    """In a shared Project everybody reads the topic. Its page stays the Owner's, also as an event and as a place in the Dock."""
+    from core import dock_store
+    from storage import projects_service
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(tmp_path))['id']
+    here = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': pid}).get_json()['id']
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
+    assert owner('POST', '/api/dock/pins', payload={'session_id': here}).status_code == 200
+    who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True, instance_access_source=source)
+    his = source == 'owner'
+
+    def hears(kind, **data):
+        event = json.dumps({'type': kind, 'data': {'session_id': here, 'scope_id': None, **data}})
+        return _workbench_payload_for_delivery(who, kind, event) is not None
+
+    assert hears('session.activity', event='updated', title='Shared matter')
+    assert hears('show.event', type='human.annotation.created', payload={'comment': 'Private mark'}) == his
+    assert hears('session.activity', event='show_event') == his
+
+    whole = dock_store.load_dock(user_context=instance_owner_context())
+    seen = dock_store.load_dock(user_context=who)
+    assert (f'show:{here}' in seen['order']) == his
+    if role == 'owner':  # He may order his Dock as he sees it. What he does not see keeps its place.
+        known = [*dock_store._visible_builtin_ids(who), *(f"show:{pin['session_id']}" for pin in seen['pins'])]  # As the page sends it.
+        dock_store.set_dock_order(list(reversed(seen['order'])), known=known, user_context=who)
+        after = dock_store.load_dock(user_context=instance_owner_context())
+        assert sorted(after['order']) == sorted(whole['order']) and after['pins'] == whole['pins']
+        if not his:
+            for topic in (here, 'topk7m2x9qf4c'):  # Pinned or not: one answer.
+                with pytest.raises(dock_store.DockError) as refused:
+                    dock_store.set_dock_order([*seen['order'], f'show:{topic}'], user_context=who)
+                assert refused.value.code == 'invalid_order'
+
+
+@pytest.mark.parametrize('dispatch', [True, False])
+def test_nobody_else_writes_into_a_topic_through_its_public_page(talk, monkeypatch, dispatch):  # noqa: F811
+    from core.show_session_events import ShowSessionEventError, ShowSessionEventStore
+    from tests.test_rooms import shown
+    from vibe.authorization import AuthorizationContext
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    _, owner, wakes = talk
+    here = create(owner, 'main')
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
+    store = ShowSessionEventStore()
+    try:
+        for role, source in OTHERS:
+            who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
+                                       instance_access_source=source or 'email')
+            with pytest.raises(ShowSessionEventError) as refused:
+                store.append(here, {'type': 'human.annotation.created', 'annotation': {
+                    'intent': 'question', 'comment': 'From outside', 'dispatch': dispatch,
+                    'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}},
+                    reserve_dispatch=dispatch, authorization_context=who)
+            assert refused.value.code == 'session_not_found'
+        assert store.list(here)['events'] == [] and shown(owner, here) == [] and not wakes
+    finally:
+        store.close()

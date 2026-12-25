@@ -3557,8 +3557,6 @@ def enforce_project_role_capabilities():
             }):
                 return None
             return jsonify({'code': 'not_found'}), 404
-        if resource[0] == "show_page":
-            return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
         # The owner has in a topic what the partner's main chat has. Only a copy of the partner is not offered.
         return (jsonify({"code": TOPIC_NOT_RUNNABLE}), 409) if request.path.endswith("/fork") else None
     if context is not None and resource is not None and resource[0] == "session" and is_bot_session_id(resource[1]):
@@ -5007,7 +5005,8 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
             await _close_websocket_for_authorization(websocket, "unavailable", subprotocol="vite-hmr")
             return
         authorization_context = context_from_session_payload(fence.resolution.payload)
-        if not _show_page_mutation_allowed(authorization_context):
+        if not (_show_page_mutation_allowed(authorization_context)
+                and _show_page_resource_access_allowed(authorization_context, session_id)):
             await websocket.close(code=1008)
             return
 
@@ -5398,8 +5397,13 @@ async def _wait_for_project_session_access_loss(
 
 
 def _show_page_resource_access_allowed(context: Any, session_id: str) -> bool:
-    """§3.2 ``/show`` admission: the Instance Viewer role alone."""
+    """§3.2 ``/show`` admission: the Instance Viewer role alone. A partner's topic is its Owner's, while topics are on."""
 
+    if is_partner_topic(session_id):
+        from core.show_pages import show_page_rights
+
+        with _projects_engine().connect() as conn:
+            return show_page_rights(conn, session_id, context)[0]
     return context is not None and context.has_role("viewer")
 
 
@@ -16691,11 +16695,12 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
     if data and event_type in _BOT_MESSAGE_EVENTS:
         if str(data.get('id') or '').startswith(TOPIC_INPUT) and not is_partner_topic(session_id):
             return False
-    if is_partner_topic(session_id):
+    if is_partner_topic(session_id) and event_type != "show.event":  # Its page has a rule of its own, below.
         from storage.project_access_service import partner_topic_owner
 
-        # The steps and what still waits are the owner's. Everything else, whoever reads the topic.
-        owners = event_type == 'queue.updated' or (event_type in _BOT_MESSAGE_EVENTS and data.get('type') in ('assistant', 'tool_call'))
+        # The steps, what still waits and its page are the owner's. Everything else, whoever reads the topic.
+        owners = (event_type == 'queue.updated' or data.get('event') == 'show_event'
+                  or (event_type in _BOT_MESSAGE_EVENTS and data.get('type') in ('assistant', 'tool_call')))
         if owners and not partner_topic_owner(context):
             return False
         return _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
@@ -18400,6 +18405,7 @@ def _show_annotation_capability(
     author: dict[str, str] | None,
     page: ShowPage,
     public_share_id: str | None = None,
+    context: Any,
 ) -> bool:
     """Return whether this request may write and dispatch Show annotations.
 
@@ -18410,6 +18416,9 @@ def _show_annotation_capability(
     event pipeline.
     """
     if author is None or page.visibility == VISIBILITY_OFFLINE:
+        return False
+    # A mark on the page of a partner's topic is said in that topic, also on a page that everybody may read.
+    if is_partner_topic(page.session_id) and not _show_page_resource_access_allowed(context, page.session_id):
         return False
     if public_share_id is not None:
         return page.visibility == VISIBILITY_PUBLIC and page.share_id == public_share_id
@@ -18755,10 +18764,10 @@ async def _run_show_event_dispatch(
         return _ShowEventDispatchOutcome.FAILED
 
     dispatch_payload = {
-        "session_id": session_id,
+        "session_id": await _person_of(session_id),
         "text": dispatch_text,
         "scope_id": scope_id,
-        "user_message_id": delivery["id"],
+        "user_message_id": heard_id(session_id, delivery["id"]),
         "display_text": delivery.get("text") or "",
         "content": delivery.get("content") or {},
         "metadata": delivery.get("metadata") or {},
@@ -18833,8 +18842,8 @@ def _retire_show_event_reservation(
     with _projects_engine().begin() as conn:
         retired = message_deliveries.retire_reserved(
             conn,
-            session_id,
-            delivery_id,
+            place(conn, session_id).person or session_id,
+            heard_id(session_id, delivery_id),
             reason=reason,
         )
     if retired:
@@ -18900,9 +18909,13 @@ def _legacy_show_event_dispatch_text(event_payload: dict[str, Any]) -> str:
     if event_payload.get("type") != "human.annotation.created":
         return transcript_text
 
+    from core.show_session_events import show_reply_command
+
     event_id = str(event_payload.get("id") or "").strip()
     if not event_id:
         return transcript_text
+    room = str(event_payload.get("session_id") or "")
+    topic = room if is_partner_topic(room) else None
     lines = [transcript_text, "", f"Show event id: {event_id}"]
     payload = event_payload.get("payload")
     intent = "comment"
@@ -18913,7 +18926,7 @@ def _legacy_show_event_dispatch_text(event_payload: dict[str, Any]) -> str:
             [
                 "",
                 "如需在页面上原位回应，可执行：",
-                f"  vibe show reply {event_id} --message-file - <<'MSG_END'",
+                f"  {show_reply_command(event_id, topic)} --message-file - <<'MSG_END'",
                 "<你的回答>",
                 "MSG_END",
                 "（也可以直接修改页面内容来响应，按场景选择。）",
@@ -20539,6 +20552,7 @@ async def serve_private_show_page(session_id, asset_path):
     can_annotate = _show_annotation_capability(
         author=show_author,
         page=page,
+        context=authorization_context,
     )
     # §3.2: /show reads admit every Instance Viewer, but the route forwards
     # mutation methods straight to Show Runtime — keep Viewers read-only.
@@ -21181,6 +21195,7 @@ async def serve_public_show_page(share_id, asset_path):
             author=author,
             page=page,
             public_share_id=share_id,
+            context=await asyncio.to_thread(_show_public_editor_context),
         ) if not limited_guest else False
         response = _show_me_response(
             author,
@@ -21226,6 +21241,7 @@ async def serve_public_show_page(share_id, asset_path):
             author=author,
             page=page,
             public_share_id=share_id,
+            context=write_context,
         )
         if not can_annotate:
             return jsonify({"ok": False, "code": "public_show_events_forbidden"}), 403

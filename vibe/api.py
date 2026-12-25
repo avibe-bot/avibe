@@ -2169,7 +2169,7 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
     role alone drives ``can_use``/``can_manage``/``can_publish_public``.
     """
 
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2179,9 +2179,9 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
         reconciliation = store.reconcile_resource_policy(page.session_id)
-        can_use = context.has_role("viewer")
-        can_manage = context.has_role("member")
-        can_publish_public = context.has_role("member")
+        with store.engine.connect() as conn:
+            can_use, can_manage = show_page_rights(conn, page.session_id, context)
+        can_publish_public = can_manage
         if not (can_use or can_manage):
             raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
     finally:
@@ -2211,7 +2211,7 @@ def require_show_access_settings_control(
     *,
     user_context: Any = None,
 ) -> None:
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2220,11 +2220,12 @@ def require_show_access_settings_control(
         page = store.get(session_id)
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
-        if not context.has_role("member"):
-            raise ShowPageError(
-                "Show Page access is not permitted.",
-                code="resource_access_forbidden",
-            )
+        with store.engine.connect() as conn:
+            if not show_page_rights(conn, page.session_id, context)[1]:
+                raise ShowPageError(
+                    "Show Page access is not permitted.",
+                    code="resource_access_forbidden",
+                )
     finally:
         store.close()
 

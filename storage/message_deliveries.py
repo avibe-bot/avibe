@@ -2046,8 +2046,8 @@ def _insert_message(
 
         # The person remembers this row. In a topic, what is shown there is its own row, written with it.
         # What a reset puts back is read again, not said again.
-        room = snapshot.get("room_id") if values["type"] == "user" else None
-        shown = {**values, "id": shown_id(message_id), "session_id": room} if room else values
+        room = snapshot.get("room_id") if values["type"] != "agent_initiated" else None
+        shown = {**values, "id": shown_id(message_id), "session_id": room, "native_message_id": None} if room else values
         if room:
             conn.execute(messages.insert().values(**shown))
         room_numbers.record(conn, shown)
@@ -2266,7 +2266,7 @@ def materialize_start_acceptance(
             update(show_session_events)
             .where(show_session_events.c.delivery_id == str(row["id"]))
             .where(show_session_events.c.message_id.is_(None))
-            .values(message_id=message_id)
+            .values(message_id=shown_id(message_id))
         )
     _materialize_browser_custody(conn, turn, accepted)
     if successors:
@@ -2351,7 +2351,7 @@ def materialize_acceptance(
         update(show_session_events)
         .where(show_session_events.c.delivery_id == delivery_id)
         .where(show_session_events.c.message_id.is_(None))
-        .values(message_id=delivery_id)
+        .values(message_id=shown_id(delivery_id))
     )
     _materialize_browser_custody(conn, target_turn, [accepted])
     if target_turn.get("state") == "terminal":
@@ -2444,7 +2444,7 @@ def materialize_steer_acceptance(
             update(show_session_events)
             .where(show_session_events.c.delivery_id == str(row["id"]))
             .where(show_session_events.c.message_id.is_(None))
-            .values(message_id=message_id)
+            .values(message_id=shown_id(message_id))
         )
     _materialize_browser_custody(conn, target_turn, accepted)
     if target_turn.get("state") == "terminal":
