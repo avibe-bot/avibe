@@ -2770,7 +2770,8 @@ TURN_CARRY_LINES = {
     "failed_user": "An earlier Turn ended with an error. The user's last message and the messages below may already have been handled.",
     "continue": "An earlier Turn ended with a failure. Its messages and work so far stand above; go on with whatever is still open.",
 }
-_STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled"})
+# A Stop can find that the adapter has already lost the Turn.
+_STOP_SETTLEMENTS = frozenset({"stopped", "agent_run_canceled", "adapter_not_active"})
 #: ``Connection.info`` key: notices a late acceptance owes, by Turn, for the Turn owner.
 LATE_CARRY_NOTICES_KEY = "avibe.late_turn_carry_notices"
 #: ``Connection.info`` key: a late acceptance queued a carried input.
