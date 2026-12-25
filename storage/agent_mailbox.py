@@ -196,6 +196,20 @@ def _rows(conn, *args, **kwargs):
             yield row, _name(row)
 
 
+def unread_senders(engine, sid: str, turn: str, attempt: str) -> tuple[tuple[str, int], ...]:
+    """One snapshot for a new Turn. Reuse inbox address resolution, never fetch a body."""
+    where = """m.held_state='waiting' AND m.body_until>:now AND m.sender_session_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM session_turns WHERE id=:turn AND session_id=:sid AND start_attempt_id=:attempt)"""
+    sql, params = _query(sid, True, where, utc_now(), content=False)
+    counts = {}
+    with engine.connect() as conn:
+        with conn.exec_driver_sql(f'SELECT peer,handle,shadowed FROM ({sql})', dict(params, turn=turn, attempt=attempt)) as rows:
+            for row in rows:
+                name = _name(row)
+                counts[name] = counts.get(name, 0) + 1
+    return tuple(counts.items())
+
+
 def _state(row, now, *, incoming):
     if row.held_state == 'waiting' and (row.body_until <= now.isoformat() or not incoming and row.peer_status != 'active'):
         return 'not_delivered'

@@ -908,6 +908,7 @@ class MessageHandler(BaseHandler):
             if processing_indicator is not None:
                 self.controller.processing_indicator.apply_to_request(request, processing_indicator)
             await self._attach_backend_handoff(context, agent_name, request)
+            await self._attach_unread_count(context, request)
             try:
                 await self.controller.agent_service.handle_message(agent_name, request)
                 agent_dispatched = True
@@ -1647,6 +1648,28 @@ class MessageHandler(BaseHandler):
         spec = dict(context.platform_specific or {})
         spec[HARNESS_PROMPT_ECHO_SPEC_KEY] = message
         context.platform_specific = spec
+
+    async def _attach_unread_count(self, context: MessageContext, request: AgentRequest) -> None:
+        # Only a new dispatch reaches this point. In particular a steer shares
+        # prepare_input_metadata(), but must not carry another Turn header.
+        spec = context.platform_specific or {}
+        turn, attempt = spec.get('turn_token'), spec.get('delivery_start_attempt_id')
+        if not turn or not attempt or spec.get('vibey_resume'):
+            return
+        if spec.get('backend_base_session_id') or spec.get('routing_subagent'):
+            return
+        from core.agent_session_context import resolve_context_agent_session_target
+        from storage.agent_mailbox import unread_senders
+
+        try:
+            target = resolve_context_agent_session_target(context) or {}
+            sid = target.get('id') or spec.get('agent_session_id')
+            if sid:
+                engine = self.controller.session_turns._sqlite_engine()
+                if counts := await asyncio.to_thread(unread_senders, engine, sid, turn, attempt):
+                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(), unread_senders=counts)
+        except Exception:
+            logger.warning('Could not attach unread counts for Turn=%s', turn)
 
     async def _attach_backend_handoff(
         self, context: MessageContext, backend: str, request: AgentRequest
