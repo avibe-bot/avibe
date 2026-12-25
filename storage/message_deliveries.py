@@ -613,6 +613,9 @@ def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
     )
 
 
+#: The admission of ``experimental.topics`` (``core.topics``), and of a partner's topic before it took the main
+#: chat's road: the owner's words in a Harness envelope.
+OWNER_TOPIC_REASON = "owner_topic"
 _FIFO_INDEX = "ix_message_deliveries_session_order"
 
 
@@ -1046,8 +1049,9 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         legacy_admitted_user_id(metadata)
         if value.get("platform") == "avibe" and not value.get("author_id") else None,
         _delegated_authority_merge_identity(metadata),
-        # One Message stands in one room.
+        # One Message stands in one room. rc20 marked a wake for a topic by its id alone: it stays on its own too.
         value.get("room_id"),
+        str(value.get("id") or "").startswith(TOPIC_INPUT),
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),

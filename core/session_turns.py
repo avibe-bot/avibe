@@ -10931,6 +10931,7 @@ class SessionTurnManager:
             with self._sqlite_engine().connect() as conn:
                 # The row shown in the room the words were said in, not what the partner remembers.
                 row = messages_service.get_message(conn, shown_id(delivery_id))
+                person = (delivery_store.get_delivery(conn, delivery_id) or {}).get("session_id")
                 inbox_row = (
                     messages_service.get_inbox_session(
                         conn,
@@ -10969,9 +10970,9 @@ class SessionTurnManager:
                 from core.bots import bot_handle_for_session_id
                 from core.inbox_events import BOTS_CHANGED_EVENT
 
-                handle = bot_handle_for_session_id(row.get("session_id"))
+                handle = bot_handle_for_session_id(person)
                 if handle:
-                    # The user's own message moves its Bot up every list of Bots (bots.md D13).
+                    # The user's own message, in whichever of its rooms, moves its Bot up every list of Bots (bots.md D13).
                     bus.publish(BOTS_CHANGED_EVENT, {"handle": handle})
         except Exception:
             logger.exception("accepted Delivery publish failed for %s", delivery_id)
