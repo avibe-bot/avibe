@@ -74,6 +74,7 @@ from core.native_dispatch_phase import mark_prewrite_recovery_required
 from modules.agents.catalog import display_name_for_backend
 from vibe.codex_config import format_toml_basic_string
 from vibe.i18n import t
+from vibe.model_hub_runtime.api_key_vendors import responses_reasoning_shape
 
 
 logger = logging.getLogger(__name__)
@@ -157,6 +158,7 @@ class ModelHubLaunch:
     cache_ttl: CacheTtl | None = None
     cache_ttl_wire: bool = False
     developer_instructions_wire: bool = False
+    responses_reasoning: Literal["part", "parts"] | None = None
     # Vibey only: each enabled hosted tool's mode, declaration, executor and replay.
     hosted_tools: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Hub launches: the Source's credential-free identity, from the snapshot its origin came from.
@@ -190,6 +192,7 @@ class ModelHubLaunch:
             "cache_ttl": self.cache_ttl,
             "cache_ttl_wire": self.cache_ttl_wire,
             "developer_instructions_wire": self.developer_instructions_wire,
+            **({"responses_reasoning": self.responses_reasoning} if self.responses_reasoning else {}),
             "provider": self.provider,
             **({"google_subscription": True} if self.google_subscription else {}),
             "request_headers": dict(self.gateway_request_metadata),
@@ -1405,6 +1408,10 @@ class ModelHubRuntimeRouter:
             cache_ttl=resolution.cache_ttl if hub else None,
             cache_ttl_wire=resolution.cache_ttl_wire if hub else False,
             developer_instructions_wire=resolution.developer_instructions_wire if hub else False,
+            responses_reasoning=(
+                responses_reasoning_shape(source.vendor, source.base_url)
+                if backend == "vibey" and source.kind == "api_key" and source.protocol == "openai_responses" else None
+            ),
             supports_images=(
                 "image" in model.input_modalities if hub and model is not None and model.input_modalities else None
             ),

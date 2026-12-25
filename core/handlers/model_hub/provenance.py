@@ -132,7 +132,14 @@ class HopOrigin:
         # ensure_ascii makes character count equal to wire byte count.
         if len(value) > SERVED_HOP_HEADER_MAX_BYTES:
             raise ServedHopHeaderTooLarge("Served-hop header exceeds its transport bound")
-        return {SERVED_HOP_HEADER: value, "x-avibe-source-kind": self.source_kind}
+        headers = {SERVED_HOP_HEADER: value, "x-avibe-source-kind": self.source_kind}
+        if self.api == "openai_responses" and self.source_kind == "official_api_key":
+            from vibe.model_hub_runtime.api_key_vendors import responses_reasoning_shape
+
+            shape = responses_reasoning_shape(self.provider, None)
+            if shape:
+                headers["x-avibe-responses-reasoning"] = shape
+        return headers
 
 
 # The user ended the turn: a Stop, or turning its backend off. Its outcome is
