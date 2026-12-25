@@ -86,6 +86,32 @@ def _running(conn, sid, agents):
     return conn.scalar(select(func.count()).where(agent_sessions.c.id.in_(live), spawned))
 
 
+def _add_addresses(conn, card, context):
+    from core.mail_names import letters_released
+
+    if not letters_released(conn):
+        return
+    from storage.models import mail_names as names
+
+    rows = conn.execute(select(names.c.name, names.c.writes_from).filter_by(
+        bot=card["handle"], closed_at=None, removed=False).order_by(names.c.writes_from.desc(), names.c.name)).all()
+    if not rows:
+        return
+    from config.v2_config import V2Config
+    from core.mail import instance_label
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.mailboxes import availability
+
+    try:
+        config = V2Config.load(recover=False)
+        if availability(context, config):
+            return
+    except (OSError, ValueError, InstanceAuthorizationError):
+        return
+    label = instance_label(config)
+    card["addresses"] = [dict(address=f"{name}@{label}", writes_from=writer) for name, writer in rows]
+
+
 def _card(handle, context, agents):
     from storage.background import SQLiteBackgroundTaskStore
     from storage.waits import next_owned_waits
@@ -98,6 +124,7 @@ def _card(handle, context, agents):
             return None
         card = {"handle": handle, "session_id": bot.session_id, "when": None}
         add_roster_facts(conn, [card], context)
+        _add_addresses(conn, card, context)
         if context.is_instance_owner:
             card["directory"] = str(bot.directory)
         if context.can_manage_instance:

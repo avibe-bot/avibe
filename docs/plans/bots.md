@@ -163,7 +163,9 @@ own. A Session has none of these; a Bot has all three.
   Watches, and scripts never break when an Agent becomes a Bot; a Session
   created through the Web API with an explicit Bot's Agent is accepted the same
   way, though no picker offers one.
-- An input from a Bot is labelled `[Harness: agent run <run> from @<bot:main>]`.
+- A numbered input from a Bot is labelled `[Harness: message from main/<number>]`
+  (or `[Harness: message from main/<number>, answers your <answered>]` when
+  answering; unnumbered pre-upgrade runs keep `[Harness: agent run <run> from @<bot:main>]`).
 - A Bot's conversation handles one Turn at a time. The user's own messages are
   always P1 (owner decision, 2026-11-02): the Web composer, on the Web, the
   phone, and the desktop pet alike, delivers them on the released P1 path, so an
