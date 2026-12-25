@@ -1955,12 +1955,13 @@ def _deliver_inbox_push(payload, attempt, deferred, cutoff):
                     if not isinstance(raw_body, str) or not raw_body.strip():
                         raw_body = str(payload.get("body") or "")
                     from core.mention_resolution import render_plain_mentions_in_conn
+                    from vibe.authorization import instance_owner_context
 
                     resolved_body = render_plain_mentions_in_conn(
                         conn,
                         raw_body.strip(),
                         include_bare_sessions=True,
-                        authorization_context=contexts.get(delivery_owner),
+                        authorization_context=instance_owner_context() if delivery_owner == "local" else contexts.get(delivery_owner),
                     ).strip()[:240]
                 if workspace:
                     # Like ordinary and badge sends, take the lock before checkout:

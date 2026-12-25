@@ -311,3 +311,25 @@ async def test_old_ways_name_the_new_command(talk, vibe, speaking):  # noqa: F81
         (['--model', 'claude-opus-5-6'], 'those of the Bot who answers there count in all its topics.'),
     ):
         assert answer in await vibe('session', 'update', '--session-id', speaking, *argv)
+
+
+@pytest.mark.asyncio
+async def test_a_notification_names_the_topic_it_links_to(talk, vibe, speaking, monkeypatch):  # noqa: F811
+    """Where nobody ever signed in, the owner has no login to look rights up by, and is the owner all the same."""
+    from core import web_push_notifications
+    from storage import web_push_service
+
+    engine, owner, _ = talk
+    topic = re.search(r'top\w{10}', await vibe('topic', 'new', '--title', '画画', words='x'))[0]
+    await vibe('send', speaking, words=f'开好了 #<{topic}>')
+    word = owner('GET', f'/api/sessions/{speaking}/messages').get_json()['messages'][-1]
+    with engine.begin() as conn:
+        web_push_service.upsert_subscription(conn, user_key='local', payload={
+            'endpoint': 'https://push.example.test/local', 'keys': {'p256dh': 'key', 'auth': 'auth'}})
+    sent = []
+    monkeypatch.setattr(web_push_notifications, 'may_dispatch', lambda *_: True)  # This home is paired for the other tests.
+    monkeypatch.setattr(web_push_notifications, '_metadata_user_keys', lambda _: ['local'])
+    monkeypatch.setattr('core.web_push.send_web_push', lambda *, subscription, payload: sent.append(payload))
+    payload = {'title': 'main', 'body': word['text'], 'session_id': speaking, 'message_id': word['id']}
+    web_push_notifications._deliver_inbox_push(payload, web_push_notifications._new_delivery_attempt(payload), set(), None)
+    assert [message['body'] for message in sent] == ['开好了 画画']
