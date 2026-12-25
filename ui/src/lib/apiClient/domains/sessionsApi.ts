@@ -334,6 +334,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       opts?: {
         handleError?: boolean;
         seenRevisions?: readonly ShownRevisionEntry[];
+        /** With `markRead: false`: these stand on a screen in front, and nobody has moved there. */
+        onScreen?: readonly string[];
         markRead?: false;
       },
     ): Promise<{
@@ -346,6 +348,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         opts?.markRead === false
           ? {
               ...(seenRevisions && seenRevisions.length > 0 ? { seen_revisions: seenRevisions } : {}),
+              ...(opts.onScreen && opts.onScreen.length > 0 ? { on_screen: opts.onScreen } : {}),
               mark_read: false,
             }
           : {

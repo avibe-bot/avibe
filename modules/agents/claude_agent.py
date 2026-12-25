@@ -5622,7 +5622,7 @@ class ClaudeAgent(BaseAgent):
         parsed_visible = process_reply(
             visible_text, include_quick_replies=False, keep_file_links=True,
         )
-        if not parsed_visible.visible_text.strip() and parsed_visible.envelope is None:
+        if not parsed_visible.visible_text.strip():
             # The Turn's content-free end, or detached work's content-free answer.
             await emit_output(
                 self.controller,

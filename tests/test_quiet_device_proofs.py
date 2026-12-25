@@ -465,7 +465,7 @@ def test_random_lifecycle_with_three_mutation_controls(cfg, monkeypatch):
 @pytest.mark.no_sqlite_template
 def test_additive_upgrade_old_writer_and_upgrade_again(tmp_path):
     path = tmp_path / "fixture.sqlite"
-    head = "20261225_0145"
+    head = "20261225_0146"
     prev = migrations._script_directory(migrations.alembic_config(path)).get_revision(head).down_revision
     migrations.run_migrations(path, revision=prev)
     old_insert = ("INSERT INTO remote_device_sessions(session_id,binding,subject,email,login_role,device_id,identity_source,"

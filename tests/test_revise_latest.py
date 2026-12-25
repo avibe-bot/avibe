@@ -153,7 +153,6 @@ async def test_unsupported_speech_closes_without_falling_back_or_editing_an_im_r
         ('media', '![photo](/api/media/one)', {}),
         ('card', 'a card', {'metadata': {'card': {'kind': 'summary'}}}),
         ('vault_marker', 'a request', {'has_secrets': True}),
-        ('envelope', 'ask', {'envelope': {'subject': 'ask'}}),
         (None, 'not final', {'final_reply': False}),
     ]:
         row = await persist_agent_message_async(bot, 'result', text, **{'final_reply': True, **kwargs})
@@ -390,7 +389,7 @@ async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
     statements = []
 
     def capture(conn, cursor, sql, params, *_):
-        if (('message_revision_heads h JOIN' in sql or 'session_envelopes WHERE message_id' in sql
+        if (('message_revision_heads h JOIN' in sql
              or 'experimental.topic-list' in params or 'main.agent_events INDEXED BY' in sql
              or 'FROM message_deliveries d' in sql or 'AS bot_agent_id' in sql
              or 'UPDATE messages SET content_json=json_set' in sql)):
@@ -420,7 +419,7 @@ async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
             assert not any('SCAN ' in step or 'TEMP B-TREE' in step for step in plan), plan
             plans.extend(plan)
     for key in ('state_meta', 'agent_sessions', 'agents', 'ix_agent_events_session_type_context_seq',
-                'session_envelopes', 'messages', 'message_revision_heads', 'message_revisions',
+                'messages', 'message_revision_heads', 'message_revisions',
                 'ix_message_deliveries_current_target_turn', 'ix_message_revision_splits_pending', 'ix_message_revision_heads_expiry'):
         assert any('SEARCH ' in step and key in step for step in plans), plans
     # Both the full and the partial UNIQUE index begin with turn_id.

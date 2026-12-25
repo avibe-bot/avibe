@@ -490,6 +490,7 @@ function visibleTranscriptBlocks(
 ): string[] {
   const row = chatRowKind(message);
   if (row.kind === 'harness' && (!showHarnessMessages || isRetryInput(message))) return [];
+  if (row.kind === 'goesOn') return []; // Draws a sentence of the page's, not the stored text.
   if (row.kind === 'notify' && isConversationResetNotice(message)) return [];
   if (row.kind === 'notify' && message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return [];

@@ -39,11 +39,15 @@ export type ChatRowKind =
   | { kind: 'agent' }
   | { kind: 'system' }
   | { kind: 'harness' }
+  // The input with which a Session goes on by itself after a failed run: a quiet line, never
+  // folded among the triggers nor hidden with them, because it says why the Agent works again.
+  | { kind: 'goesOn' }
   | { kind: 'user' };
 
 type ChatRowFields = {
   type: string;
   author: string;
+  author_name?: string | null;
   source?: string | null;
   content?: unknown;
   metadata?: Record<string, unknown> | null;
@@ -79,6 +83,7 @@ export function chatRowKind(message: ChatRowFields): ChatRowKind {
   // Agent-authored answers.
   if (isNotifyMessageType(message.type)) return { kind: 'notify' };
 
+  if (message.type === 'harness' && message.author_name === 'failure_continuation') return { kind: 'goesOn' };
   if (message.author === 'agent') return { kind: 'agent' };
   if (message.author === 'system') return { kind: 'system' };
   // A harness-origin row is turn input the human didn't type (scheduled task /

@@ -3820,7 +3820,9 @@ async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_
     )
     section = (
         "<project_context>\nProject-specific instructions and guidelines:\n"
-        f"More general files come first; where two conflict, the later, more specific one wins.\n{subtree}\n\n"
+        "More general files come first; where two conflict, the later, more specific one wins. "
+        "These are copies: a file changed on disk since then replaces its copy here, "
+        f"in what it forbids and in what it allows.\n{subtree}\n\n"
         f'<project_instructions path="{global_path}">\nReport in Chinese.\n</project_instructions>\n\n'
         f'<project_instructions path="{tmp_path / "AGENTS.md"}">\nRun tests under the sandbox.\n'
         "</project_instructions>\n</project_context>"
@@ -4726,18 +4728,17 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
         # The dispatcher's display copy, as for any backend: the quick replies left the text.
         assert row["content_text"].startswith("Shipped.") and "[✅ Merge]" not in row["content_text"]
         assert "<envelope" not in row["content_text"]
-        assert body["envelope"]["subject"] == "Ship?"
+        assert "envelope" not in body
         if platform == "avibe":
             assert body["quick_replies"] == ["✅ Merge", "👀 Review"]
     elif platform == "telegram":
-        # IM narration has no Web interim bubble. Its one precommitted log row
-        # must own the envelope even with buttons disabled and delivery muted.
+        # Even muted narration is queryable before dispatch.
         from storage.models import session_envelopes
 
         assert "<envelope" not in row["content_text"]
-        assert body["envelope"]["subject"] == "Ship?"
+        assert "envelope" not in body
         with engine.connect() as conn:
-            assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == row["id"]
+            assert conn.execute(select(session_envelopes)).first() is None
         if not suppressed:
             sent = harness.controller.im_client.sent
             assert any("Shipped." in item for item in sent)
@@ -4783,9 +4784,9 @@ async def test_recovered_committed_final_reparses_an_envelope_before_display_ove
 
     row = next(row for row in harness.rows("result") if row["id"] == committed["id"])
     assert "<envelope" not in row["content_text"]
-    assert json.loads(row["content_json"])["envelope"]["subject"] == "Ask"
+    assert "envelope" not in json.loads(row["content_json"])
     with engine.connect() as conn:
-        assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == committed["id"]
+        assert conn.execute(select(session_envelopes)).first() is None
 
 
 async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(engine, session, tmp_path, published):
@@ -4796,15 +4797,13 @@ async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(eng
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(_SHIP))], [Done(assistant(raw))]])
     await harness.agent.handle_message(harness.request("ship it"))
     await harness.agent.handle_message(harness.request("shipped"))
-    [visible] = harness.rows("result")
+    assert len(harness.rows("result")) == 1
     [hidden] = harness.rows("assistant")
     assert hidden["content_text"] == "" and not _announced(published, hidden["id"])
-    assert json.loads(hidden["content_json"])["envelope"]["closes"] == "Ship?"
+    assert "envelope" not in json.loads(hidden["content_json"])
     assert (await harness.context_rows())[-1].message.content[0] == text(raw)
     with engine.connect() as conn:
-        row = conn.execute(select(session_envelopes)).mappings().one()
-    assert row["message_id"] == visible["id"]
-    assert row["closed_by_message_id"] == hidden["id"]
+        assert conn.execute(select(session_envelopes)).first() is None
 
 
 async def _committed_final(harness: _Harness, body: str):

@@ -37,8 +37,8 @@ TOOL_GUIDELINES: dict[str, tuple[str, ...]] = {
 TOOL_ORDER = ("read", "bash", "powershell", "edit", "write")
 SESSION_ID_RULE = "The environment's session field is this Session's authoritative id."
 INSTRUCTIONS_RELOAD_HINT = (
-    "Cached instructions changed (listed as name@revision above). Before relying on a listed part, read its "
-    "current state: the file for a path, `vibe skill list` for skills, `vibe mcp --list` for mcp, "
+    "Cached instructions changed (listed as name@revision above). The current state replaces the cached copy; "
+    "read it before relying on that part: the file for a path, `vibe skill list` for skills, `vibe mcp --list` for mcp, "
     "`vibe agent list` and `vibe bot list` for agents, or `vibe project list` for projects; "
     "tools and settings need no reading and update when the instructions reload."
 )
