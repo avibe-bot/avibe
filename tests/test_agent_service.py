@@ -2376,8 +2376,12 @@ def test_late_terminal_from_recovered_owner_cannot_release_successor() -> None:
     asyncio.run(_run())
 
 
-def test_real_child_exit_after_acceptance_recovers_runtime_fifo() -> None:
-    """HFR-002: an owned OS child exit drives the same shared recovery path."""
+def test_real_child_exit_after_acceptance_recovers_runtime_fifo(monkeypatch) -> None:
+    """HFR-002: an undiagnosed child death must notify each accepted owner, not just free its gate."""
+    from modules.agents.codex.turn_state import CodexTurnRegistry
+    from tests.codex_generation_support import codex_agent_shell, install_codex_transport
+
+    monkeypatch.setattr("modules.agents.codex.agent.observe_agent_resource_pressure", lambda _: None)
 
     async def _run() -> None:
         process = await asyncio.create_subprocess_exec(
@@ -2396,34 +2400,47 @@ def test_real_child_exit_after_acceptance_recovers_runtime_fifo() -> None:
         service = AgentService(controller=controller)
         controller.agent_service = service
 
+        codex = codex_agent_shell()
+        codex.controller = controller
+        codex._turn_registry = CodexTurnRegistry()
+        codex._user_stopped_turn_ids = set()
+        install_codex_transport(codex, "/repo", transport, sessions={"first": "a", "room": "b", "idle": "c"})
+
         class _ProcessBackedAgent(_RuntimeAgent):
             name = "codex"
+            capture_backend_liveness = codex.capture_backend_liveness
+            capture_backend_exit_failure = codex.capture_backend_exit_failure
 
             async def handle_message(self, request) -> None:
                 self.started.append(request.message)
+                request.base_session_id = request.message
+                request.context.platform_specific.update(turn_base_session_id=request.message, turn_token=request.message)
+                codex._turn_registry.register_turn(request.message, request)
                 service.mark_runtime_turn_started(request.context)
-
-            def backend_alive(self, _context):
-                return transport.is_alive
 
         agent = _ProcessBackedAgent()
         service.register(agent)
         service._liveness_probe_interval_seconds = 0.005
         service._liveness_failure_grace_seconds = 0.005
-        terminal_calls = 0
+        emitted = {"first": [], "room": []}
 
-        async def _emit(context, *_args, **_kwargs):
-            nonlocal terminal_calls
-            terminal_calls += 1
-            service.release_runtime_turn(context)
-            recovered.set()
+        async def _emit(context, message_type, text, **kwargs):
+            emitted[context.platform_specific["turn_token"]].append((message_type, text))
+            if message_type == "result":
+                service.release_runtime_turn(context)
+                if all(events and events[-1][0] == "result" for events in emitted.values()):
+                    recovered.set()
 
         controller.emit_agent_message = _emit
         first = _request("first", runtime_key="codex:/repo")
+        first.context.platform = "avibe"
+        room = _request("room", runtime_key="codex:/room")
+        room.context.platform = "slack"
         second = _request("second", runtime_key="codex:/repo")
         successor = None
         try:
             await service.handle_message("codex", first)
+            await service.handle_message("codex", room)
             successor = asyncio.create_task(service.handle_message("codex", second))
             process.kill()
             await process.wait()
@@ -2431,8 +2448,11 @@ def test_real_child_exit_after_acceptance_recovers_runtime_fifo() -> None:
 
             await asyncio.wait_for(recovered.wait(), timeout=0.5)
             await asyncio.wait_for(successor, timeout=0.5)
-            assert agent.started == ["first", "second"]
-            assert terminal_calls == 1
+            assert agent.started == ["first", "room", "second"]
+            assert emitted == {
+                "first": [("notify", "Codex quit unexpectedly. You can retry."), ("result", "")],
+                "room": [("notify", "Codex quit unexpectedly."), ("result", "")],
+            }
         finally:
             if process.returncode is None:
                 process.kill()

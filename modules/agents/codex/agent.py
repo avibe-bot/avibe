@@ -380,7 +380,7 @@ class CodexAgent(BaseAgent):
         self,
         context: Any,
     ) -> Callable[[], tuple[str, str] | None] | None:
-        """Bind resource diagnosis to the app-server generation owning this turn."""
+        """Bind resource and unexpected-exit diagnoses to the accepting app-server."""
 
         payload = getattr(context, "platform_specific", None) or {}
         base_session_id = str(payload.get("turn_base_session_id") or "").strip()
@@ -388,6 +388,8 @@ class CodexAgent(BaseAgent):
         if transport is None:
             return None
 
+        generation = self._session_generations.get(base_session_id)
+        accepted_process = getattr(transport, "_process", None)
         cached_diagnosis: tuple[str, str] | None = None
         exit_checked = False
 
@@ -400,15 +402,36 @@ class CodexAgent(BaseAgent):
                 # A liveness failure may precede a definitive process exit.
                 return None
             failure = self._resource_failure_for_transport(transport)
-            if failure is None:
-                # Shared cgroup observations belong to this exit boundary only.
-                # A later retry must not attach a newer event to an older death.
-                exit_checked = True
-                return None
             language = str(
                 getattr(getattr(self.controller, "config", None), "language", "en")
                 or "en"
             )
+            if failure is None:
+                # Only an unexpected exit of this exact process, with its Turn
+                # still awaiting a terminal event. EOF and teardown are not proof.
+                exit_checked = True
+                if (
+                    process is not accepted_process or generation is None
+                    or self._session_generations.get(base_session_id) is not generation
+                    or generation.retiring or generation.stopped or generation.runtime.teardown is not None
+                    or self.transport_for_session(base_session_id) is not transport
+                    or self._shutting_down or getattr(self.controller, "shutdown_requested", False)
+                    or getattr(transport, "_stop_requested", False)
+                ):
+                    return None
+                registry = getattr(self, "_turn_registry", None)
+                turn_id = registry.get_active_turn(base_session_id) if registry else None
+                state = registry.get_turn(turn_id) if turn_id else None
+                if (state is None or state.request.context is not context or state.terminal_error_notified
+                        or not state.visible_to_user or turn_id in self._user_stopped_turn_ids):
+                    return None
+                retry = (getattr(context, "platform", None) == "avibe" and payload.get("turn_token")
+                         and not payload.get("task_execution_id"))
+                key = "error.backendProcessTerminatedRetryable" if retry else "error.backendProcessTerminated"
+                cached_diagnosis = (
+                    "backend_runtime_exited_before_terminal", i18n_t(key, language, backend="Codex"),
+                )
+                return cached_diagnosis
             if failure.kind == "pids":
                 visible = i18n_t(
                     "error.agentPidsLimit",
