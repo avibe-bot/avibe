@@ -933,12 +933,24 @@ def test_submission_gives_a_friend_that_is_there_a_moment_to_confirm(homes, monk
     assert homes.relay.calls["send"] == 1 and len(homes.received()) == there
 
 
-def test_submission_does_not_wait_where_no_ring_can_bring_the_receipt(homes, monkeypatch):
+@pytest.mark.parametrize("why", ["no ring", "unreadable setting", "others wait", "no time left"])
+def test_submission_answers_at_once_when_it_cannot_wait_for_the_receipt(homes, monkeypatch, why):
     monkeypatch.setattr(mail_exchange, "_RECEIPT_WAIT", 5)
-    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: False)
+    monkeypatch.setattr(mail_exchange, "connector_requested", lambda: why != "no ring")
     homes.start()
-    monkeypatch.setattr(homes.use("One").stop, "wait", lambda seconds: pytest.fail("waited"))
-    assert homes.send().outcome == Outcome.ACCEPTED
+    service = homes.use("One")
+    monkeypatch.setattr(service.stop, "wait", lambda seconds: pytest.fail("waited"))
+    if why == "unreadable setting":
+        def refused():
+            raise PermissionError
+        monkeypatch.setattr(mail_exchange, "connector_requested", refused)
+    if why == "others wait":
+        assert service._receipt_waits.acquire(blocking=False) and service._receipt_waits.acquire(blocking=False)
+    if why == "no time left":
+        receipt = service._receipt
+        monkeypatch.setattr(service, "_receipt", lambda store, sid, sent, end: receipt(store, sid, sent, 0))
+    sent = homes.send()
+    assert sent.letter_id and sent.outcome == Outcome.ACCEPTED
 
 
 @pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])

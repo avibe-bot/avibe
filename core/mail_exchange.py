@@ -856,6 +856,7 @@ class MailExchange:
         self.submitting = threading.Event()
         self._submit_lock = threading.Lock()
         self._submitters = 0
+        self._receipt_waits = threading.BoundedSemaphore(2)  # Leave half of the send pool for the next letters.
         self.resume = False
         self.requires_lease = runtime.service_instance_lock_attached_to_process()
         self.state = State.OFF
@@ -997,21 +998,26 @@ class MailExchange:
             return 1
         return max(1, min(30, max(due - _now(), self.quiet_until - suspend_elapsed())))
 
-    def _receipt(self, store: PeerMailStore, session_id: str, sent: Result) -> Result:
+    def _receipt(self, store: PeerMailStore, session_id: str, sent: Result, end: float) -> Result:
         """What a direct command answers. "It waits" is read as "it has not
         arrived", so give a friend that is there the time to say otherwise.
         Outside the network lane: the round that fetches the receipt needs it."""
-        until = time.monotonic() + (_RECEIPT_WAIT if connector_requested() else 0)
-        while True:
-            # A close, stop or reset can fence further sends, not the
-            # caller's authenticated read of the committed receipt.
-            try:
+        slot = self._receipt_waits.acquire(blocking=False)
+        try:
+            # A close, stop or reset can fence further sends, not the caller's
+            # authenticated read of the committed receipt.
+            sent = _outcome(store, session_id, sent.letter_id)
+            until = min(end, time.monotonic() + _RECEIPT_WAIT) if slot and connector_requested() else 0
+            while sent.outcome == Outcome.ACCEPTED and (left := until - time.monotonic()) > 0:
+                if self.stop.wait(min(.25, left)):
+                    break
                 sent = _outcome(store, session_id, sent.letter_id)
-            except Exception as exc:
-                _unexpected("submission receipt", exc)
-                return sent
-            if sent.outcome != Outcome.ACCEPTED or time.monotonic() >= until or self.stop.wait(.25):
-                return sent
+        except Exception as exc:
+            _unexpected("submission receipt", exc)
+        finally:
+            if slot:
+                self._receipt_waits.release()
+        return sent  # The letter is stored: nothing above may turn that into a refusal.
 
     def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
@@ -1047,7 +1053,7 @@ class MailExchange:
                     if not self._submitters:
                         self.submitting.clear()
             if result and result.letter_id:
-                return self._receipt(round_.store, session_id, result)
+                return self._receipt(round_.store, session_id, result, end)
             return result or Result(Outcome.UNAVAILABLE, to_addr=destination)
         except MailError as exc:
             if exc.code in ("blocked", "key_changed"):
