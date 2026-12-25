@@ -838,6 +838,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code 意外退出了（{reason}）。对话还在，可以重试。",
     "claudeProcessTerminatedResumable": "Claude Code 意外退出了（{reason}）。对话还在。",
     "claudeProcessTerminatedUnproved": "Claude Code 意外退出了（{reason}）。它可能不记得前面说过的话，请再发一次消息。",
+    "backendProcessTerminatedRetryable": "{backend} 意外退出了，可以重试。",
+    "backendProcessTerminated": "{backend} 意外退出了。",
     "agentPidsLimit": "共享 Agent cgroup 记录到进程/线程上限事件（{current}/{limit}）；并发 Agent 进程可能受到影响。",
     "agentPidsCurrentUnavailable": "未知",
     "agentPidsLimitUnavailable": "未知或不限",
