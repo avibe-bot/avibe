@@ -236,7 +236,7 @@ Foreground delivery is the unpatched driver's own `delivery_mode:
 are forwarded unchanged since #3050; neither is an implicit fallback for this
 patch, whose raw selector stays background-only.
 
-## Windows desktop control foundation
+## Windows desktop control
 
 Patch: `patches/0007-windows-desktop-control.patch`, applied after `0001` and
 `0002` on Windows only. The Windows manifest and build provenance record all
@@ -269,6 +269,15 @@ revocation, input failure, and panic), `key`, `hotkey`, and `type`. Policy and
 adjacent `desktop-input-audit.jsonl` files are opened with
 `FILE_FLAG_OPEN_REPARSE_POINT` and verified for regular-file attributes,
 current-user SID ownership, and a non-null owner-only DACL.
+
+The Windows host selects this pair only for schema 1 with `session-display-v1`
+and `win-desktop-control-v1`. The Runtime publishes the private policy only
+when enabled; the bound config stamp uses the volume serial, file index, size,
+last-write and creation FILETIMEs. Drag uses 1–200 steps (default 20) over
+0–10000 ms (default 500). Only its destination can be bare desktop, and only
+when both observed and live attribution agree. Shell backgrounds are not
+ordinary targets. Both endpoints are audited without window titles; a bare
+destination retains its position with null window identity.
 
 Hosted `windows-driver` CI compiles and runs all 13 existing ordinary-user
 security tests plus 13 Windows desktop-control native tests (26 total) under

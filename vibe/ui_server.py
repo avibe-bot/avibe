@@ -222,27 +222,45 @@ def _desktop_computer_use_supported() -> bool:
     return desktop_computer_use_shell_is_live()
 
 
+def _desktop_control_profile(host: str) -> tuple[str, str] | None:
+    from core.computer_use import (
+        COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+        COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256,
+        COMPUTER_USE_WINDOWS_SCHEMA_VERSION, windows_computer_use_supported,
+    )
+
+    if host == "macos":
+        return COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
+    if host == "windows":
+        if COMPUTER_USE_WINDOWS_SCHEMA_VERSION != 1 or (os.name == "nt" and not windows_computer_use_supported()):
+            return None
+        return COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_SNAPSHOT_SHA256
+    return None
+
+
 async def _desktop_control_setting_supported() -> bool:
     """Compatibility predicate for callers that only need a boolean."""
 
-    if _desktop_host_platform() != "macos":
+    profile = _desktop_control_profile(_desktop_host_platform())
+    if profile is None:
         return False
     if not await asyncio.to_thread(_desktop_computer_use_supported):
         return False
     from vibe import internal_client
-    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
 
     try:
         capabilities = await internal_client.desktop_capabilities()
     except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
         return False
-    return capabilities.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
+    return capabilities.get("computer_use_desktop_profile") == profile[0]
 
 
 async def _desktop_control_setting_availability() -> dict[str, Any]:
     """Describe whether the full-desktop switch can be enabled on this host."""
 
-    if _desktop_host_platform() != "macos":
+    host = _desktop_host_platform()
+    profile = _desktop_control_profile(host)
+    if profile is None:
         return {
             "supported": False,
             "available": False,
@@ -256,11 +274,6 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
         }
 
     from vibe import internal_client
-    from core.computer_use import (
-        COMPUTER_USE_DESKTOP_PROFILE,
-        COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
-        effective_computer_use_status,
-    )
 
     try:
         capabilities = await internal_client.desktop_capabilities()
@@ -270,7 +283,7 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": "controller_unavailable",
         }
-    if capabilities.get("computer_use_desktop_profile") != COMPUTER_USE_DESKTOP_PROFILE:
+    if capabilities.get("computer_use_desktop_profile") != profile[0]:
         return {
             "supported": True,
             "available": False,
@@ -283,7 +296,7 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
     from core.computer_use import effective_computer_use_status
 
     status = await asyncio.to_thread(effective_computer_use_status)
-    if status.status == "needs_permission":
+    if host == "macos" and status.status == "needs_permission":
         return {
             "supported": True,
             "available": False,
@@ -297,14 +310,20 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             reason = "desktop_runtime_unavailable"
         elif reason in {"state_unverified", "invalid_state_file", "snapshot_invalid"}:
             reason = "computer_use_state_unverified"
+        if host == "windows":
+            if reason in {"lock_unverified", "pipe_unverified", "token_unverified"}:
+                reason = "computer_use_state_unverified"
+            elif reason not in {
+                "computer_use_off", "desktop_runtime_unavailable", "desktop_profile_unavailable",
+                "controller_unavailable", "computer_use_state_unverified", "session_locked",
+            }:
+                reason = "unavailable"
         return {
             "supported": True,
             "available": False,
             "reason": reason,
         }
-    if status.state is None or (
-        status.state.tool_snapshot.sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
-    ):
+    if status.state is None or status.state.tool_snapshot.sha256 != profile[1]:
         return {
             "supported": True,
             "available": False,

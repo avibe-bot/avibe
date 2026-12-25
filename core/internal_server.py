@@ -1072,7 +1072,7 @@ def create_app(
     async def _desktop_capabilities() -> dict[str, Any]:
         from core.computer_use import (
             COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
-            COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported,
+            COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, windows_computer_use_supported,
         )
 
         result = {
@@ -1088,6 +1088,8 @@ def create_app(
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.
             result["computer_use_windows_schema"] = int(windows_computer_use_supported())
+            if result["computer_use_windows_schema"] == 1:
+                result["computer_use_desktop_profile"] = COMPUTER_USE_WINDOWS_DESKTOP_PROFILE
         return result
 
     @app.post("/internal/computer-use")
