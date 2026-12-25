@@ -11,8 +11,9 @@ what an owner, member, viewer or guest sees, or to the ID of any device.
 - Keep only a keyed digest. No proof in a session cookie or public query. The
   nullable link points from a session to an independent proof, not vice versa.
   Carry by presenting the cookie again, never by installation or device ID.
-  Limit active records to 100 per person and pairing. Old Desktop versions
-  cannot keep a proof: count their callbacks instead of enrolling on each one.
+  Limit all records to 100 per person and pairing, reclaiming ended proofs
+  before any live one. Old Desktop versions cannot keep a proof: count
+  their callbacks instead of enrolling on each one.
 - Follow explicit sign-outs, pairing retirement, address and owner changes;
   not expiry or provider retirement. Isolate optional writes from sign-out.
   This failure policy is for measurement **only**, not future enforcement.

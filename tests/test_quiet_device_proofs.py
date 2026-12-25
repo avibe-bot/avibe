@@ -374,6 +374,14 @@ def test_generation_and_idle_limit_and_device_cap(cfg, monkeypatch):
     active = [p for p in rows() if not p.revoked_at]
     assert len(rows()) == len(active) == 100 and first not in {p.id for p in active}
     assert hmac.digest(b"session-secret", b"device-proof:v1:" + value.encode(), "sha256").hex() in {p.digest for p in active}
+    # One older, known device and 99 newer sign-outs. Issuing to a new
+    # browser must reclaim a sign-out, not strand the only live device.
+    survivor = active[0].id
+    write("UPDATE remote_device_proofs SET last_used_at=last_used_at-10 WHERE id=?", (survivor,))
+    write("UPDATE remote_device_proofs SET revoked_at=? WHERE id!=?", (int(time.time()), survivor))
+    login(browser(), cfg, monkeypatch)
+    live = {p.id for p in rows() if p.revoked_at is None}
+    assert len(rows()) == 100 and len(live) == 2 and survivor in live
 
 
 def test_random_lifecycle_with_three_mutation_controls(cfg, monkeypatch):

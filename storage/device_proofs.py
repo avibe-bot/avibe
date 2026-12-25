@@ -96,13 +96,15 @@ def _check(conn, secret, value, binding, generation, subject, role, now):
     return row, None
 
 
-def _make_room(conn, binding, subject, now):
-    # Do this *before* issue, never on reuse. Stable ID breaks ties when
-    # several devices last visited in the same second.
+def _make_room(conn, binding, subject, generation, now):
+    # Rank only this person's at most 100 rows. Reclaim ended proofs before
+    # live LRU: stale generations and revocations sort last; idle proofs
+    # already sort behind live ones by last use. Never evict on reuse.
     conn.exec_driver_sql(
         "DELETE FROM remote_device_proofs WHERE id=("
         "SELECT id FROM remote_device_proofs WHERE binding=? AND subject=? "
-        "ORDER BY last_used_at DESC,id DESC LIMIT 1 OFFSET ?)", (binding, subject, _LIMIT - 1),
+        "ORDER BY (revoked_at IS NULL AND generation=?) DESC,last_used_at DESC,id DESC LIMIT 1 OFFSET ?)",
+        (binding, subject, generation, _LIMIT - 1),
     )
     conn.exec_driver_sql(
         "DELETE FROM remote_device_proofs WHERE id IN (SELECT id FROM remote_device_proofs "
@@ -209,7 +211,7 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
                 "WHERE id=?", (now, now if renew else proof.renewed_at, kind, label, proof_id),
             )
     else:
-        _make_room(conn, binding, subject, now)
+        _make_room(conn, binding, subject, generation, now)
         proof_id, value, renew = secrets.token_urlsafe(18), secrets.token_urlsafe(32), True
         conn.exec_driver_sql(
             "INSERT INTO remote_device_proofs(id,digest,binding,generation,subject,email,confirmed_role,access_source,"
