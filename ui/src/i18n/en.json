@@ -9786,6 +9786,7 @@
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
       "autoUpdatePaused": "Automatic update didn't succeed and is paused. Press Update to try again.",
       "verifying": "Confirming the new version…",
+      "rolledBack": "Avibe {{version}} didn't start, so Avibe went back to this version. No data was deleted.",
       "updated": "Update installed",
       "updatedTo": "Updated to {{version}}",
       "updatedNamed": "{{name}} updated",

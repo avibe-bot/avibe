@@ -36,6 +36,7 @@ export type UpdatePanelStatus =
   | { kind: 'restart-blocked' }
   | { kind: 'self-update-blocked'; code: string; message: string }
   | { kind: 'verifying' }
+  | { kind: 'rolled-back'; version: string }
   | { kind: 'updated'; version: string | null; restarting?: boolean }
   | { kind: 'update-failed'; reason?: UpdateFailure; retry?: boolean };
 
@@ -56,6 +57,8 @@ export type UpdatePanelModel = {
   installStartedAt?: string | null;
   /** Suppresses the slow-network notice while the instance is not answering. */
   suppressSlowInstallNotice?: boolean;
+  /** Version that failed to start and was rolled back from; kept visible even if a newer version is offered. */
+  rolledBackFrom?: string | null;
   /** None for a source build, which has no release to check. */
   status: UpdatePanelStatus | null;
 };
@@ -75,6 +78,7 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   checkedAt = null,
   installFailed = false,
   hidden = false,
+  rollbackCheckRequested = false,
 }: {
   subject?: UpdateSubject;
   current: string;
@@ -83,26 +87,33 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
   installFailed?: boolean;
   /** The offer is a skipped version the desktop app would not prompt for. */
   hidden?: boolean;
+  /** The user explicitly clicked Check while the rollback notice was open, so the real check status shows below it. */
+  rollbackCheckRequested?: boolean;
 }): UpdatePanelModel {
   const latest = state.latest ? normalizeVersion(state.latest) : null;
+  const rolledBackFrom = state.rolledBackFrom ? normalizeVersion(state.rolledBackFrom) : null;
+  const foldIntoNotice = Boolean(rolledBackFrom) && !rollbackCheckRequested;
   // An install a browser asked for carries its progress and outcome on the request.
   const remote = state.remoteRequest ?? null;
   const remoteFailed = remote?.phase === 'failed' && remote.errorCode !== 'check_failed';
   const status: UpdatePanelStatus = (() => {
     switch (state.phase) {
-      case 'checking': return { kind: 'checking' };
+      case 'checking':
+        return foldIntoNotice && !state.interactive
+          ? { kind: 'rolled-back', version: rolledBackFrom! }
+          : { kind: 'checking' };
       case 'available': return hidden || !latest ? { kind: 'current' } : { kind: 'available', version: latest };
       case 'downloading':
         return { kind: 'downloading', progress: remote?.phase === 'downloading' ? remote.progress : null };
       case 'installing': return { kind: 'installing' };
       case 'installed': return { kind: 'updated', version: latest, restarting: true };
-      case 'disabled': return { kind: 'disabled' };
+      case 'disabled': return foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'disabled' };
       case 'error':
         return installFailed || remoteFailed
           ? { kind: 'update-failed', reason: remote?.errorCode === 'requires_host' ? 'requires-host' : 'install' }
-          : { kind: 'check-failed' };
-      case 'current': return { kind: 'current' };
-      case 'idle': return { kind: 'not-checked' };
+          : foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'check-failed' };
+      case 'current': return foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'current' };
+      case 'idle': return foldIntoNotice ? { kind: 'rolled-back', version: rolledBackFrom! } : { kind: 'not-checked' };
     }
   })();
   const offered = ['available', 'downloading', 'installing', 'installed'].includes(status.kind) ? latest : null;
@@ -116,6 +127,7 @@ export function modelFromDesktopState(state: DesktopUpdateState, {
     // each control is offered as far as this shell's IPC takes it.
     legacyHost: false,
     checkedAt: state.checkedAt ?? checkedAt,
+    rolledBackFrom: status.kind === 'rolled-back' ? null : rolledBackFrom,
     status,
   };
 }
