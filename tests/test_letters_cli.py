@@ -934,6 +934,9 @@ def test_who_help_hides_add_and_remove_without_open_mailbox(monkeypatch, capsys)
     assert cli._CLI_COMMAND_FLOORS[("who", "add")] == "owner"
     assert cli._CLI_COMMAND_FLOORS[("who", "remove")] == "owner"
     parser = cli.build_parser()
+    who_parser = next(a.choices["who"] for a in parser._actions if isinstance(a.choices, dict) and "who" in a.choices)
+    who_sub = next(a for a in who_parser._actions if isinstance(a, cli.argparse._SubParsersAction))
+
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: False)
     with pytest.raises(SystemExit) as off_exit:
         parser.parse_args(["who", "--help"])
@@ -942,11 +945,15 @@ def test_who_help_hides_add_and_remove_without_open_mailbox(monkeypatch, capsys)
     assert "{set}" in off_out and "Propose a friend" not in off_out
 
     with pytest.raises(SystemExit) as off_err:
-        parser.parse_args(["who", "foo"])
+        parser.parse_args(["who", "--bot"])
     assert off_err.value.code == 2
     err_payload = json.loads(capsys.readouterr().err)
+    assert err_payload["code"] == "invalid_arguments"
     assert "add" not in err_payload["error"] and "remove" not in err_payload["error"]
-    assert "{set}" in err_payload["usage"] and "add" not in err_payload["usage"]
+    assert "add" not in err_payload["usage"] and "remove" not in err_payload["usage"]
+    with pytest.raises(cli.argparse.ArgumentError) as off_choice:
+        who_parser._check_value(who_sub, "foo")
+    assert "add" not in off_choice.value.message and "remove" not in off_choice.value.message
 
     # Approved exception (C2): typing the hidden subcommand with letters off prints this sentence.
     submit = Mock(return_value=result({"ok": False, "code": "mailbox_disabled"}))
@@ -963,11 +970,12 @@ def test_who_help_hides_add_and_remove_without_open_mailbox(monkeypatch, capsys)
     assert "Take back a friend request you proposed." in on_out
 
     with pytest.raises(SystemExit) as on_err:
-        parser.parse_args(["who", "foo"])
+        parser.parse_args(["who", "--bot"])
     assert on_err.value.code == 2
-    on_payload = json.loads(capsys.readouterr().err)
-    assert "add" in on_payload["error"] and "remove" in on_payload["error"]
-    assert "add" in on_payload["usage"] and "remove" in on_payload["usage"]
+    assert json.loads(capsys.readouterr().err)["code"] == "invalid_arguments"
+    with pytest.raises(cli.argparse.ArgumentError) as on_choice:
+        who_parser._check_value(who_sub, "foo")
+    assert "add" in on_choice.value.message and "remove" in on_choice.value.message
 
 
 def test_hidden_top_level_commands_stay_out_of_error_choices(capsys):
@@ -1016,6 +1024,7 @@ def test_notices_closed_line_hidden_mail_and_use_letters_skill(capsys):
 
 def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys):
     """Every command with letters off equals today's output captured before our change."""
+    monkeypatch.setenv("COLUMNS", "80")
     parser = cli.build_parser()
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: False)
     monkeypatch.setattr("vibe.cli_box.caller_has_mailbox", lambda: False)
@@ -1066,15 +1075,19 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "example: vibe outbox withdraw product/50415\n"
         ),
         ("who", "--help"): (
-            "usage: vibe who [-h] [--all] [--bot HANDLE | --session-id ID] [--json]\n"
-            "                {set} ...\n\n"
+            "usage: vibe who [ADDRESS] [--all] [--q WORDS] [--bot HANDLE | --session-id ID] [--json]\n\n"
+            "ADDRESS: one Bot (product) or one Session (sesr3l8q5w2n7); ADDRESS/NUMBER\n"
+            "drops the number.\n\n"
             "positional arguments:\n"
             "  {set}\n"
             "    set            Write this Session's own line\n\n"
             "options:\n"
             "  -h, --help       show this help message and exit\n"
-            "  --all            Also list the Bots and every other Session live or active\n"
-            "                   in the last 24 hours (at most 100)\n"
+            "  --all            Without an address: also list Bots and Sessions live or\n"
+            "                   active in the last 24 hours (at most 100); with a Bot: more\n"
+            "                   matters and 24 hours of peers\n"
+            "  --q WORDS        Search visible Bots and Sessions active in the last 24\n"
+            "                   hours matching any of the words\n"
             "  --bot HANDLE     Show one Bot and the Sessions it dispatched\n"
             "  --session-id ID  Show one Session with every field\n"
             "  --json           Print the result as the JSON envelope.\n"
@@ -1124,9 +1137,9 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
     you = _base_who_you()
     assert render_who(you) == (
         "@<bot:main> 奶酪包 · running 12s\n"
-        "  doing: Check build (goal)\n\n"
+        '  last asked: "Check build"\n\n'
         "Waiting on you: nothing\n\n"
-        "You dispatched: nothing live or active in the last 6 h\n\n"
+        "You dispatched: nothing live or active in the last 6 hours\n\n"
         "You wait on: nothing"
     )
 
@@ -1388,12 +1401,15 @@ def test_shared_parser_two_threads_isolate_mailbox_help_and_errors(homes):  # no
 
             with cli._capture_parser_io(caller_env=env) as (out, err):
                 try:
-                    parser.parse_args(["who", "foo"])
+                    parser.parse_args(["who", "--bot"])
                 except SystemExit as ex:
                     assert ex.code == 2
-            payload = json.loads(err.getvalue())
-            assert ("add" in payload["error"] and "remove" in payload["error"]) is expect_letters
-            assert ("add" in payload["usage"] and "remove" in payload["usage"]) is expect_letters
+                payload = json.loads(err.getvalue())
+                assert payload["code"] == "invalid_arguments"
+                assert "add" not in payload["usage"] and "remove" not in payload["usage"]
+                with pytest.raises(cli.argparse.ArgumentError) as choice_err:
+                    who_parser._check_value(who_sub, "foo")
+                assert ("add" in choice_err.value.message and "remove" in choice_err.value.message) is expect_letters
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(worker, "ses_alice", True)
@@ -1411,15 +1427,17 @@ def test_letter_helps_and_who_mutations_stay_off_fast_cli():
     for argv in (
         ["who", "--help"],
         ["who", "-h"],
+        ["who", "set", "busy"],
         ["who", "add", "qa@harbor", "--say", "why"],
         ["who", "remove", "qa@harbor"],
-        ["who", "foo"],
         ["send", "--help"],
         ["inbox", "--help"],
         ["outbox", "--help"],
     ):
         assert _fast_cli._is_fast_path_argv(argv) is False, argv
         assert is_allowed_fast_cli_argv(argv) is False, argv
+    assert _fast_cli._is_fast_path_argv(["who", "product"]) is True
+    assert is_allowed_fast_cli_argv(["who", "product"]) is True
 
 
 def test_ordinary_commands_use_super_help_and_usage_error_byte_for_byte(capsys):
