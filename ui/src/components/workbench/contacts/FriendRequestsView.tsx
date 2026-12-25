@@ -402,7 +402,7 @@ export function FriendRequestsView({
                     variant="secondary"
                     size="xs"
                     disabled={busy}
-                    onClick={() => setConfirmProposal((prev) => ({ ...prev, [proposal.id]: false }))}
+                    onClick={() => setConfirmProposal((prev) => ({ ...prev, [proposal.id]: null }))}
                   >
                     {t('common.cancel')}
                   </Button>
