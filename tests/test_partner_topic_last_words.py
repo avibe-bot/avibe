@@ -100,18 +100,11 @@ async def test_last_words(talk, partner, management_http, tmp_path, published, c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('worked', [True, False])
-async def test_a_failure_after_the_first_word_is_told(talk, partner, tmp_path, published, worked, monkeypatch):
-    # His own language, although the question that carried it has been struck off by the first word.
-    from core import partner_topics
-    real = partner_topics.send
-    monkeypatch.setattr(partner_topics, 'send', lambda *a: real(*a[:-1], 'zh'))
+async def test_a_failure_after_the_first_word_adds_no_words(talk, partner, tmp_path, published, worked):
     failure = ProviderError('invalid_request', 'private provider failure', False)
     _, _, seen = await run(talk, partner, tmp_path, lambda s: [[say(s, 'I am looking')], *([[tool()]] if worked else []), failure],
                            outcome='failed')
-    assert seen[0] == ('result', 'I am looking') and [kind for kind, _ in seen[1:]] == (['error'] if worked else [])
-    assert 'private provider failure' not in str(seen)
-    if worked:
-        assert any('\u4e00' <= ch <= '\u9fff' for ch in seen[1][1]), seen
+    assert seen == [('result', 'I am looking')]
 
 
 @pytest.mark.asyncio

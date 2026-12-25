@@ -19,7 +19,6 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Final, Mapping
 
 from config.v2_config import ModelHubSourceConfig
-from vibe.backend_model_catalog import executor_wire_protocol
 from core.agent_core.ai.hosted import reported_cost, reported_counts
 from core.agent_core.ai.sse import SSEParser
 
@@ -144,7 +143,7 @@ def executor_request(
         if chosen:
             query = f"{query}\n\n(Search with {chosen}.)"
     instructions = _SEARCH_INSTRUCTIONS[call.tool]
-    protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
+    protocol = source.protocol
     if protocol == "google":
         # Gemini runs Google Search for a built-in tool it is asked to use; nothing forces it, so the instruction
         # names it. The model is in the path (the engine client's), not the body.

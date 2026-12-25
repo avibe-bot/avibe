@@ -81,7 +81,7 @@ def _claude_subscription_reset(rejected: Any) -> datetime | None:
     if (
         type(stamp) is not int
         or getattr(rejected, "rate_limit_type", None) not in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
-        or getattr(rejected, "overage_status", None) is not None
+        or getattr(rejected, "overage_status", None) not in (None, "rejected")
         or getattr(rejected, "is_using_overage", False)
         or (isinstance(raw, dict) and (raw.get("isUsingOverage") or raw.get("is_using_overage")))
     ):

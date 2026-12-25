@@ -66,7 +66,14 @@ def test_workflow_security_boundaries() -> None:
     on_block = doc.get("on", doc.get(True))
     assert set(on_block.keys()) == {"workflow_dispatch"}
     inputs = on_block["workflow_dispatch"]["inputs"]
-    assert set(inputs.keys()) == {"previous_tag", "target_tag", "run_rollback", "rollback_row"}
+    assert set(inputs) == {"previous_tag", "target_tag", "run_rollback", "rollback_row", "run_ipc_continuity"}
+    assert inputs["run_ipc_continuity"]["type"] == "boolean"
+    assert inputs["run_ipc_continuity"]["default"] is False
+    assert inputs["run_ipc_continuity"]["required"] is False
+    assert [(name, step["env"]["MACOS_GATE_IPC_CONTINUITY"]) for name, job in doc["jobs"].items()
+            for step in job["steps"] if "MACOS_GATE_IPC_CONTINUITY" in step.get("env", {})] == [
+                ("self-update", "${{ inputs.run_ipc_continuity }}")
+            ]
     assert inputs["run_rollback"]["type"] == "boolean"
     assert inputs["run_rollback"]["default"] is False
     assert inputs["rollback_row"]["type"] == "choice"

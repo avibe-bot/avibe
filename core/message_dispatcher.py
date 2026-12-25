@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
@@ -3074,11 +3074,16 @@ class ConsolidatedMessageDispatcher:
         while len(self._harness_prompt_echo_order) > HARNESS_PROMPT_ECHO_MEMORY:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
-    def _topic_private(self, context, output):
+    def _topic_private(self, context, output, *, failure=False):
         from storage import message_deliveries as deliveries
         from storage.db import get_cached_sqlite_engine
 
         spec = context.platform_specific or {}
+        if failure and not output.detached:
+            from core.backend_failure import private_diagnostic
+
+            if private_diagnostic(context, output.metadata.get('turn_id')):
+                return True
         if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
             return False
         if spec.get('speaks_by_send') is True and output.metadata.get('event') == 'backend_failure':
@@ -3211,7 +3216,8 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        topic_private = not speech_end and self._topic_private(context, output_semantics)
+        failure = is_error or (canonical_type == 'notify' and output_semantics.metadata.get('event') == 'backend_failure')
+        topic_private = not speech_end and self._topic_private(context, output_semantics, failure=failure and not marked)
         if speech_end:
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle:
@@ -3295,18 +3301,26 @@ class ConsolidatedMessageDispatcher:
                 # A quota cut can follow output. Keep Hub facts private to the
                 # terminal writer, independent of unprocessed-input recovery.
                 try:
-                    if registry is not None:
-                        cut = registry.quota_cut_facts(turn_id, backend=backend)
-                        if cut is not None and cut.cause == "quota_exhausted":
-                            from core.backend_failure import _controller_language
+                    from modules.agents.native_quota import quota_cut, sign_in_for_cut
 
-                            quota_evidence["quota_cut"] = {
-                                **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
-                                "notice_language": _controller_language(self.controller),
-                                **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
-                            }
+                    cut = quota_cut(context, registry, turn_id, backend)
+                    if cut:
+                        from core.backend_failure import _controller_language
+
+                        if cut.get("native_channel"):
+                            cut["native_sign_in"] = await asyncio.to_thread(
+                                sign_in_for_cut, self.controller.session_turns._sqlite_engine(), turn_id, context,
+                            )
+                        quota_evidence["quota_cut"] = {
+                            **cut, "notice_language": _controller_language(self.controller),
+                            **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
+                        }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
+                if topic_private:
+                    from core.backend_failure import _controller_language
+
+                    quota_evidence['notice_language'] = _controller_language(self.controller)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
                     output_semantics = replace(output_semantics, metadata={
                         **output_semantics.metadata,
@@ -3320,7 +3334,7 @@ class ConsolidatedMessageDispatcher:
                 has_visible_result=level != "silent" and bool(text and text.strip()),
                 mutates_turn_lifecycle=mutates_turn_lifecycle,
             )
-            if not quota_evidence:
+            if 'quota_cut' not in quota_evidence:
                 output_semantics = self._output_with_turn_fallback_owner(context, output_semantics)
             else:
                 # The terminal writer alone decides whether these inputs transfer.
@@ -3845,9 +3859,10 @@ class ConsolidatedMessageDispatcher:
                 spec = context.platform_specific or {}
                 registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
                 try:
-                    if registry and spec.get("turn_token"):
-                        cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
-                        stage = cut is not None and cut.cause == "quota_exhausted"
+                    if spec.get("turn_token"):
+                        from modules.agents.native_quota import quota_cut
+
+                        stage = bool(quota_cut(context, registry, spec["turn_token"], spec.get("agent_backend")))
                 except Exception:
                     logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
             if stage and not persists_without_delivery:

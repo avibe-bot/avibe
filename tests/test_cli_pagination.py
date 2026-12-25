@@ -103,7 +103,7 @@ def test_all_collection_commands_share_bounded_pagination_contract() -> None:
     }
 
     # A newest-N window, not a page through the mailbox history.
-    recent_commands = {("mail", "list"), ("mail", "log")}
+    recent_commands = {("mail", "log")}
     cursor_commands = {("topic", "list"), ("topic", "show")}
     assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands | recent_commands | cursor_commands
     for path in recent_commands | cursor_commands:

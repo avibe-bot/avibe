@@ -372,7 +372,6 @@ def test_source_kind_uses_the_launch_credential_type_and_endpoint(kind, vendor, 
     for stream in (False, True)
     for protocol in ("google", "anthropic", "openai_responses", "openai_chat")
     for same_origin in (False, True)
-    if not (stream and protocol == "openai_responses" and not same_origin)
 ])
 async def test_google_router_gateway_failover_preserves_visible_history_and_origin(
     tmp_path, stream, fallback_protocol, same_origin,
@@ -392,6 +391,7 @@ async def test_google_router_gateway_failover_preserves_visible_history_and_orig
         InvokeHandle(_outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error")),
         LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=fallback.id), (raw,)),
     ])
+    service.engine_stamp = "model-hub-engine-v8.0.63-1"
     gateway = ModelHubTurnGateway(service)
     router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
     signed = {"contents": [
@@ -641,6 +641,7 @@ async def test_google_skips_unsupported_hops_before_admission(
     service = _vibey_service(tmp_path, [blocked, good] if working_fallback else [blocked], handles=[
         LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=good.id), (raw,)),
     ])
+    service.engine_stamp = "model-hub-engine-v8.0.30-2"
     gateway = ModelHubTurnGateway(service)
     router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
     try:

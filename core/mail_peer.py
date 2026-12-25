@@ -510,7 +510,7 @@ class PeerMailStore:
             if not row:
                 return None, None
         if answering and session_id is not None and row.state == "failed":
-            self.store.acknowledge_failures(sender, session_id, [row.row_id], listed=False)
+            self.store.acknowledge_failure(sender, session_id, row.row_id)
         if session_id is None:
             return Outgoing(*row), None
         return (_Submission if answering else Outgoing)(*row[:-1]), row.to_addr

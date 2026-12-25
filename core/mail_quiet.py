@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select, tuple_
 
 from core import mail
+from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
 KEEP = timedelta(days=30)
@@ -90,14 +91,24 @@ def read(conn, book, names, uid=None):
 
 def _release(conn, rows, now, *, hand_over=False):
     # Only an explicit hand-over asks a partner to see a letter again.
-    bots = {row.to_bot for row in rows if hand_over or row.read_at is None}
+    bots = set()
     changes = dict(quiet=None)
     if hand_over:
         changes.update(read_at=None, read_by_session=None)
     for start in range(0, len(rows), 500):
         ids = [row.id for row in rows[start:start + 500]]
+        # An explicit release is the only way an older quiet letter enters the numbered inbox.
+        numbered = set(conn.scalars(select(mail_numbers.c.row_id).where(mail_numbers.c.row_id.in_(ids))))
+        for uid in ids:
+            if uid not in numbered:
+                conn.execute(mail_numbers.insert().values(row_id=uid, number=reserve_number(conn)))
         conn.execute(letters.update().where(letters.c.id.in_(ids)).values(**changes))
         forget(conn, ids)
+        # Do not re-arm for a different, already announced unread letter.
+        for bot in {row.to_bot for row in rows[start:start + 500]} - bots:
+            released = mail.numbered(bot, True).where(letters.c.id.in_(ids), mail._unread())
+            if conn.scalar(released.limit(1)):
+                bots.add(bot)
     for bot in bots:
         # A released letter may predate the latest delivered notice.
         if mail._recipient_enabled(conn, bot):

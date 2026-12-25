@@ -11,15 +11,15 @@ import pytest
 from sqlalchemy import event, select
 
 from config.v2_config import V2Config
-from core import mail, mail_box, mail_failures
+from core import mail, mail_box, mail_failures, mail_notice, mail_quiet
 from core.control_requests import ControlRequest, OPERATIONS, OPERATION_WAIT_SECONDS
 from core.handlers import agent_mailbox, cli_requests
 from core.handlers.mail import execute_mail
 from core.mail_peer import PeerMailStore
 from storage import agent_mailbox as messages, models
 from storage.db import create_sqlite_engine
+from tests.test_mail import NOW, _history, _read_letters, _seed, _unread
 from tests.test_agent_mailbox import box, keep, read, withdraw
-from tests.test_mail import NOW, _seed
 from tests.test_mail_exchange import homes  # noqa: F401
 from tests.test_mail_friends import _two
 from tests.test_mail_friend_settings import _api
@@ -67,6 +67,89 @@ def _trace(db, call):
         event.remove(db, "before_cursor_execute", capture)
 
 
+def test_only_numbered_incoming_letters_can_owe_or_keep_a_notice(client, monkeypatch):
+    db = client.store.engine
+    old = _receive(client).row_id
+    local = _receive(client).row_id
+    with db.begin() as conn:
+        conn.execute(models.mail_numbers.delete())
+        conn.execute(models.mail_letters.update().filter_by(id=local).values(route="local", from_bot="bob"))
+        assert mail_notice._next_notice(conn, "alice") is None
+        conn.execute(models.runtime_records.update().filter_by(id=mail._notice_id("alice")).values(
+            record_type=mail.NOTICE_DELIVERED))
+    assert box(db, ALICE, all=True)["items"] == []
+    assert {r.id for r in client.store.log(bot="alice")} == {old, local}
+    # An older clock on the restored home must not let the old rows win the boundary.
+    monkeypatch.setattr(mail, "_now", lambda: NOW - timedelta(seconds=1))
+    fresh = _receive(client).row_id
+    with db.connect() as conn:
+        assert mail_notice._next_notice(conn, "alice") == mail._notice_id("alice")
+        assert mail._unread_count(conn, "alice") == 1
+        assert mail_notice._latest_unread_letter(conn, "alice")["id"] == fresh
+    assert box(db, ALICE)["unread"] == 1
+    assert len(read(db, sid=ALICE)["items"]) == 1
+    with db.connect() as conn:
+        assert not conn.scalar(select(models.runtime_records.c.id).filter_by(id=mail._notice_id("alice")))
+    assert {r.id for r in client.store.log(bot="alice") if not r.read_at} == {old, local}
+    monkeypatch.setattr(mail, "_now", lambda: NOW + timedelta(days=2))
+    assert client.store.purge(1) == 3 and not client.store.log()
+
+
+def test_unblocking_gives_an_unnumbered_letter_a_number_and_rearms(client):
+    db = client.store.engine
+    fresh = _receive(client).row_id
+    old = _receive(client).row_id
+    with db.begin() as conn:
+        conn.execute(models.mail_numbers.delete().filter_by(row_id=old))
+        conn.execute(models.mail_letters.update().filter_by(id=old).values(quiet="blocked"))
+        conn.execute(models.runtime_records.update().filter_by(id=mail._notice_id("alice")).values(
+            record_type=mail.NOTICE_DELIVERED))
+        row = conn.execute(select(models.mail_letters).filter_by(id=old)).one()
+        mail_quiet._release(conn, [row], NOW)
+        assert mail_notice._next_notice(conn, "alice") == mail._notice_id("alice")
+        assert mail._unread_count(conn, "alice") == 2
+        assert conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=fresh)) == 1
+        assert conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=old)) == 3
+    assert [r["number"] for r in read(db, sid=ALICE)["items"]] == [1, 3]
+
+
+def test_only_numbered_failures_owe_a_notice_even_across_a_delivered_marker(client):
+    db = client.store.engine
+    client.finish(_queue(client), reason="failed")
+    marker = mail_failures.marker_id("alice")
+    with db.begin() as conn:
+        conn.execute(models.mail_numbers.delete())
+        assert mail_notice._next_notice(conn, "alice") is None
+        conn.execute(models.runtime_records.update().filter_by(id=marker).values(record_type=mail_failures.DELIVERED))
+    client.finish(_queue(client), reason="failed")
+    with db.connect() as conn:
+        assert mail_notice._next_notice(conn, "alice") == marker
+        assert mail_failures.count(conn, "alice") == 1
+    assert len(_sent(db)) == 1 and len(client.store.log(bot="alice")) == 2
+    with db.connect() as conn:
+        assert not mail_failures.has_unseen(conn, "alice")
+        assert not conn.scalar(select(models.runtime_records.c.id).filter_by(id=marker))
+    pending = _queue(client)
+    with db.begin() as conn:
+        conn.execute(models.mail_numbers.delete())
+    client.finish(pending, reason="failed")
+    with db.connect() as conn:
+        assert not conn.scalar(select(models.runtime_records.c.id).filter_by(id=marker))
+    assert not _sent(db) and len(client.store.log(bot="alice")) == 3
+
+
+@pytest.mark.asyncio
+async def test_old_mail_operations_are_rejected_before_admission():
+    async def unexpected(_):
+        pytest.fail("retired operation reached a worker")
+
+    for verb in ("send", "reply", "read", "list", "addresses"):
+        op = "mail." + verb
+        response = await cli_requests.handle_control_request(None, _request(op, {}), run_sync=unexpected)
+        assert response["execution"] == "not_executed" and response["payload"]["code"] == "unsupported_operation"
+        assert op not in OPERATION_WAIT_SECONDS
+
+
 def test_one_snapshot_marks_only_returned_items_with_one_shared_byte_budget(client, monkeypatch):
     db = client.store.engine
     assert _receive(client).action == "stored"
@@ -82,7 +165,7 @@ def test_one_snapshot_marks_only_returned_items_with_one_shared_byte_budget(clie
     assert all("text" not in i for i in box(db, ALICE, all=True)["items"])
     first = read(db, sid=ALICE)
     assert first["remaining"] == 1 and [i["number"] for i in first["items"]] == [2]
-    assert client.store.unread_count("alice") == 1
+    assert _unread(client.store, "alice") == 1
     assert keep(db, "second", CAROL, ALICE)["number"] == 3
     second, sql = _trace(db, lambda: read(db, sid=ALICE))
     assert [i["number"] for i in second["items"]] == [1, 3] and second["remaining"] == 0
@@ -91,7 +174,7 @@ def test_one_snapshot_marks_only_returned_items_with_one_shared_byte_budget(clie
     assert [i["text"] for i in box(db, ALICE, q="HELLO")["items"]] == ["hello"]
     assert sum("mail_letters.body" in q for q in sql) == sum(q.startswith("UPDATE mail_letters") for q in sql) == 1
     assert sum(q.startswith("DELETE FROM runtime_records") for q in sql) == 1
-    assert client.store.unread_count("alice") == 0
+    assert _unread(client.store, "alice") == 0
 
 
 @pytest.mark.parametrize("blocked", [False, True])
@@ -146,7 +229,10 @@ def test_two_outbox_cuts_add_their_counts_and_only_acknowledge_visible_failures(
     assert bodies.count("?") == 50  # only the visible letters
     with db.connect() as conn:
         assert mail_failures.count(conn, "alice") == 1
-    assert _sent(db, q="first")[0]["number"] == 1
+    second = _sent(db)
+    letters = [i for i in second if i.get("letter")]
+    assert [i["number"] for i in letters] == [1, *range(54, 103)]
+    assert letters[0]["text"] == "first"
     with db.connect() as conn:
         assert not mail_failures.has_unseen(conn, "alice")
 
@@ -193,7 +279,7 @@ def test_shared_item_limit_never_marks_the_hundred_and_first(client):
     page, sql = _trace(db, lambda: read(db, sid=ALICE))
     assert len(page["items"]) == 100 and page["remaining"] == 1
     assert not any("mail_letters.body" in q for q in sql)
-    assert client.store.list_for("alice", letter_id=incoming.row_id)[0].read_at is None
+    assert next(r for r in client.store.log(bot="alice") if r.id == incoming.row_id).read_at is None
     assert read(db, sid=ALICE)["items"][0]["number"] == 1
 
 
@@ -272,7 +358,7 @@ def test_attempt_and_sender_withdrawal_are_exclusive(client):
 def test_answer_header_never_discloses_another_bots_number(client):
     db = client.store.engine
     assert client.prepare(_queue(client), BOB)
-    parent, = client.store.list_for("alice", sent=True)
+    parent, = _history(client.store, "alice", "outgoing")
     assert _receive(client, to_bot="carol", in_reply_to=parent.message_id, thread_id=parent.message_id, hops=1).action == "stored"
     item, = read(db, sid=CAROL)["items"]
     assert item["number"] == 2 and "answers" not in item
@@ -290,7 +376,7 @@ def test_numbered_answers_and_end_of_failure_window(client, monkeypatch):
     client.confirm(original, receipt)
     assert not _sent(db) and _sent(db, all=True)[0]["state"] == "delivered"
     assert withdraw(db, 1, ALICE)["code"] == "already_read"
-    parent = client.store.list_for("alice", sent=True)[0]
+    parent = _history(client.store, "alice", "outgoing")[0]
     incoming = _receive(client, in_reply_to=parent.message_id, thread_id=parent.message_id, hops=1)
     assert _sent(db, all=True)[0]["state"] == "answered"
     assert read(db, sid=ALICE)["items"][0]["answers"] == 1
@@ -383,9 +469,11 @@ async def test_member_control_uses_the_off_projection_for_an_open_bot(client, mo
               "mail.propose": dict(address="bob@there", note="why")}
     lists = {"inbox.list": dict(address=None, q=None, all=False), "inbox.read": dict(address=None),
              "outbox.list": dict(address=None, q=None, all=True), "outbox.withdraw": dict(number=2)}
-    assert OPERATION_WAIT_SECONDS["letter.send"] == OPERATION_WAIT_SECONDS["mail.send"] == 90
+    assert OPERATION_WAIT_SECONDS["letter.send"] == 90
     for op, arguments in writes.items():
-        assert cli._CLI_COMMAND_FLOORS[OPERATIONS[op]] == "owner"
+        with invocation_authority(role), pytest.raises(cli.TaskCliError) as refused:
+            cli._require_command_path_admission(OPERATIONS[op])
+        assert refused.value.code == "instance_access_forbidden"
         with pytest.raises(ValueError):
             cli_requests._command_arguments(op, OPERATIONS[op], arguments | {"session_id": ALICE})
 
@@ -399,7 +487,7 @@ async def test_member_control_uses_the_off_projection_for_an_open_bot(client, mo
     for op in writes:
         assert on[op]["execution"] == "not_executed" and on[op]["payload"]["code"] == "instance_access_forbidden"
     assert not any(on[op]["payload"]["ok"] for op in lists)
-    assert client.status(key).state == "waiting" and client.store.unread_count("alice") == 1
+    assert client.status(key).state == "waiting" and _unread(client.store, "alice") == 1
     with invocation_authority(role), db.connect() as conn:
         hidden = {}
         assert mail_box.caller(conn, ALICE) is None
@@ -471,7 +559,7 @@ def test_a_reply_settles_delivery_even_when_its_contents_stay_quiet(client, monk
     db = client.store.engine
     key = _queue(client)
     assert client.prepare(key, BOB)
-    original, = client.store.list_for("alice", sent=True)
+    original, = _history(client.store, "alice", "outgoing")
     client.finish(key)
     if blocked:
         with db.begin() as conn:
@@ -511,7 +599,7 @@ def test_reference_is_not_custody_without_dispatch_evidence(client, prior):
     db = client.store.engine
     key = _queue(client)
     assert client.prepare(key, BOB)
-    parent, = client.store.list_for("alice", sent=True)
+    parent, = _history(client.store, "alice", "outgoing")
     if prior == "taken_back":
         assert withdraw(db, 1, ALICE)["ok"]
     if prior in ("attempted", "abandoned"):
@@ -540,7 +628,7 @@ def test_plain_list_keeps_unseen_and_answers_settle_atomically(client, monkeypat
     assert client.prepare(second, BOB)
     client.finish(second)
     second_id = client.status(second).row_id
-    original = next(row for row in client.store.list_for("alice", sent=True) if row.id == second_id)
+    original = next(row for row in _history(client.store, "alice", "outgoing") if row.id == second_id)
     for key in (first, second):
         client.finish(key, reason="failed")
     monkeypatch.setattr(mail, "_now", lambda: NOW + timedelta(days=9))
@@ -619,7 +707,7 @@ async def test_mail_controls_and_roster_only_for_a_direct_personal_owner(homes, 
         assert withdrawn["ok"] and withdrawn["letter"]
     else:
         assert all(r["execution"] == "not_executed" and r["payload"]["code"] == "instance_access_forbidden" for r in mutations)
-        assert peer.store.unread_count("bob") == 1 and peer.pending()
+        assert _unread(peer.store, "bob") == 1 and peer.pending()
         with db.begin() as conn:
             conn.execute(models.state_meta.delete().filter_by(key="letters.preview"))
         assert [await call(op, args) for op, args in boxes.items()] == answers
@@ -647,12 +735,12 @@ def test_send_number_is_local_and_only_an_exact_original_sender_can_be_answered(
     for sid, address in ((CAROL, "alice@one/1"), ("ses_bob", "other@one/1"), ("ses_bob", "alice@one/2")):
         assert _operation(homes, "Two", sid, send, address=address, message="bad")["code"] == "wrong_answer"
     assert _operation(homes, "Two", "ses_bob", send, address="alice@one/1", message="no")["code"] == "unread_answer"
-    homes.store("Two").store.read("bob", [incoming.id], "ses_bob")
+    _read_letters(homes.store("Two").store, "bob", incoming.id)
     answer = _operation(homes, "Two", "ses_bob", send, address="alice@one/1", message="yes")
     assert answer["number"] == 2 and answer["answers"] == 1
     homes.tick("Two")
     homes.tick("One")
-    reply, = homes.store("One").store.list_for("alice")
+    reply, = _history(homes.store("One").store, "alice")
     assert reply.in_reply_to and reply.hops == 1 and not reply.subject
 
 

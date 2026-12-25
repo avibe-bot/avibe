@@ -1817,7 +1817,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
         )
         agent._acquire_generation = acquire_returning(agent, transport)
         agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(
-            hub_config=hub_config,
+            hub_config=hub_config, identity={},
         )
         agent.ensure_agent_session_id = Mock(
             side_effect=lambda existing_request: events.append(
@@ -2191,7 +2191,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     return bind_installed(agent, generation)
 
                 # Acquisition is stubbed, so the launch load it alone consumes is too.
-                agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config)
+                agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config, identity={})
                 agent._acquire_generation = AsyncMock(side_effect=acquire)
                 await agent.handle_message(request)
                 bad.stop.assert_awaited_once()

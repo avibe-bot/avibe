@@ -12,9 +12,9 @@ Base URL and the usual transient `key` through the existing observe/create APIs.
 Since v22 the `gemini` catalog row pins `google` on Google's native root, so a
 Gemini API key is a `google` Source of vendor `gemini` (`../vibey-gemini-native.md`
 §3), and one saved on the OpenAI-compatible endpoint moves to it on load.
-Existing vendor pins, subscriptions, OAuth and native CLI configuration do not
-change. The UI protocol picker still contains only its three approved options.
-Existing Source details can label Google; its tier suggestions are empty.
+Gemini Hub subscriptions run `google` but save `openai_chat` so older builds
+resume Chat with separate search. Engine sync follows the running version;
+the OAuth grant, Source id and prefix stay the same.
 The Google vendor rule (`custom`, or the `gemini` catalog pin) is validated before
 API credential work and at config/runtime Source admission; unverified save cannot
 bypass it. Source and SourceCreate schemas enforce the same conditional.
@@ -84,11 +84,10 @@ The engine remains v7.3.16 at upstream `c404af96` with the existing Avibe patch.
 
 ### Pinned-engine limitations and admission skips
 
-For **Vibey streaming only**, a Google frontend request cannot admit an
-`openai_responses` Source hop: the pinned CPA Responses/Codex-to-Gemini translator
-does not emit `finishReason` for `response.completed`. Before transport/recovery
-admission, skip that hop with stable reason
-`google_stream_responses_unsupported` and continue the request's effective chain.
+For **Vibey streaming**, a Google request can use a Responses fallback from
+engine `v8.0.63-1` (CPA `bdde391d53` supplies `finishReason` on completion).
+Check the running release at locked admission, not a pending update. On an older
+or unknown release skip that hop with `google_stream_responses_unsupported`.
 The reason is recorded on the Model Hub service diagnostic log record's `reason`
 field with the exact Source/model identity. A skip is not an upstream attempt:
 no health transition, cooldown, metering, failed-attempt entry, or served origin
@@ -102,7 +101,7 @@ on every colon, so percent-encoding does not preserve that identity. Skip exactl
 that hop with reason `google_model_path_unsupported` before transport, recovery
 or attempt admission. Continue the chain, including a later supported model on
 the same Source. Do not rename, truncate or normalize the configured model id.
-This check precedes the streaming conversion check when both apply. If all hops
+Check the model path first. If all hops
 are skipped, the last skip reason is returned in the same local 422/no-origin
 envelope. Logs retain each exact skipped identity and its reason.
 An explicit Agent probe still tests only its selected hop: an unsupported
@@ -117,10 +116,8 @@ try another model, admit a transport or attempt, settle recovery, verify the
 credential, meter usage, or attach a served origin. The internal `opencode`
 adapter-dispatch marker does not make this Model Hub operation a native CLI call.
 
-One pure predicate owns the two engine limitations, from frontend protocol,
-Source protocol, original model id and streaming mode. Vibey routing/Agent
-probes and saved-Source probes explicitly apply it before engine preparation
-and to the locked, revalidated snapshot immediately before adapter admission.
+Vibey and saved-Source probes check the path before engine preparation and
+recheck it on the locked snapshot immediately before adapter admission.
 A request already known to be unsupported at preflight does not start/reconcile
 the engine or drain credential custody; a supported fallback retains ordinary
 demand preparation. A later configuration change is checked again before any

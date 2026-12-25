@@ -3,7 +3,7 @@ name: macOS Desktop live gate
 # Standing release gate for signed macOS arm64 Desktop (relaunch + self-update + optional rollback).
 # Dispatch-only from master, contents: read, zero secrets. Read-only GITHUB_TOKEN
 # is popped from os.environ at script start and sent only to api.github.com tag
-# commit reads during signed SHA256SUMS verification.
+# reads for signed DMG checksums and (opt-in) predecessor wheel metadata.
 on:
   workflow_dispatch:
     inputs:
@@ -15,6 +15,11 @@ on:
         description: Exact public release tag of candidate (vX.Y.Z or gh-vX.Y.ZrcN)
         required: true
         type: string
+      run_ipc_continuity:
+        description: Exercise predecessor CLI and Agent across self-update (b)
+        required: false
+        default: false
+        type: boolean
       run_rollback:
         description: Also run signed rollback live proof (requires previous_tag with update rollback)
         required: false
@@ -75,6 +80,7 @@ jobs:
       - name: Run signed macOS Desktop self-update gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          MACOS_GATE_IPC_CONTINUITY: ${{ inputs.run_ipc_continuity }}
           MACOS_GATE_PREVIOUS_TAG: ${{ inputs.previous_tag }}
           MACOS_GATE_TARGET_TAG: ${{ inputs.target_tag }}
         run: python3 scripts/run_macos_desktop_live_gate.py --case self_update --evidence-dir "${RUNNER_TEMP}/macos-gate-self-update"
