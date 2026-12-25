@@ -718,10 +718,9 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         use avibe_runtime_host::update_rollback::{cleanup_on_ready, UpdateRollbackStore, UPDATE_ROLLBACK_FILE};
-        let (app_clone, store, app_parent) = (
+        let (app_clone, store) = (
             app.clone(),
             UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE)),
-            super::update_install::current_rollback_app_parent(),
         );
         drop(tokio::task::spawn_blocking(move || {
             let Ok(_fs_lock) = super::update_install::install_fs_lock().try_lock() else {
@@ -731,6 +730,7 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
                 .try_state::<Updater>()
                 .is_some_and(|u| is_installing_update(&u.state.lock().expect("updater state")))
             {
+                let app_parent = super::update_install::current_rollback_app_parent();
                 cleanup_on_ready(&store, &current, app_parent.as_deref());
                 surface_unnotified_rollback(&app_clone, &store, &current);
             }
