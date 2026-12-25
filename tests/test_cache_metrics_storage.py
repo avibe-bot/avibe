@@ -253,7 +253,7 @@ def test_documented_upload_aggregate_accepts_only_valid_receipts(state_db):
 async def test_sessionless_bot_proposal_appears_once_in_wire_query(state_db, monkeypatch, ending, proposal):
     from types import SimpleNamespace
     import httpx
-    from core import bot_handles
+    from core import quick_ask
     from core.bot_handles import propose_handle_with_model
     from core.agent_core.ai.openai_chat import OpenAIChatAdapter
     from modules.agents.model_hub import ModelHubLaunch
@@ -283,7 +283,7 @@ async def test_sessionless_bot_proposal_appears_once_in_wire_query(state_db, mon
     allow_record = threading.Event()
     recorded = asyncio.Event()
     loop = asyncio.get_running_loop()
-    record_uploads = bot_handles._record_uploads
+    record_uploads = quick_ask._record_uploads
 
     def deferred_record(*args):
         try:
@@ -292,7 +292,7 @@ async def test_sessionless_bot_proposal_appears_once_in_wire_query(state_db, mon
         finally:
             loop.call_soon_threadsafe(recorded.set)
 
-    monkeypatch.setattr(bot_handles, '_record_uploads', deferred_record)
+    monkeypatch.setattr(quick_ask, '_record_uploads', deferred_record)
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             monkeypatch.setattr(models, 'registry_providers', lambda **_: lambda _: OpenAIChatAdapter(client, gateway=True))

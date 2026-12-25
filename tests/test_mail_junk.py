@@ -1,0 +1,109 @@
+"""The second look at strangers' mail: one word of a model, which can lower a letter and nothing else."""
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from core import mail_junk
+from core.mail_junk import JunkJudge, verdict
+from tests.test_mail_exchange import homes  # noqa: F401
+from tests.test_mail_outside import _contact, _last, post  # noqa: F401
+from tests.test_mail_people import _two
+from tests.test_mail_strangers import _rows, _send, _pull, _wakes, shell  # noqa: F401
+
+
+@pytest.fixture
+def judge(homes, monkeypatch):  # noqa: F811
+    engine = homes.services["Two"].engine
+    judge = JunkJudge(SimpleNamespace(session_turns=SimpleNamespace(_sqlite_engine=lambda: engine)))
+    judge.asked, judge.says = [], "ordinary"
+
+    async def ask(controller, *, model, purpose, system, prompt, budget_seconds):
+        judge.asked.append(json.loads(prompt))
+        return judge.says() if callable(judge.says) else judge.says
+
+    monkeypatch.setattr(mail_junk, "ask", ask)
+
+    def run():
+        while items := judge.scan(limit=8, occupied=frozenset(), cursor=None)[0]:
+            asyncio.run(judge.process(items[0]))
+
+    judge.run = run
+    return judge
+
+
+def test_a_scam_goes_to_junk_and_comes_back_by_one_tap(homes, shell, post, judge):  # noqa: F811
+    post(subject="Your account closes today")
+    judge.says = "scam"
+    judge.run()
+    assert (_last(homes).quiet, _last(homes).stranger) == ("scam", "outside")
+    assert judge.asked == [dict(sender="li@acme.example", calls_itself="Lee", domain_proven=True, subject="Your account closes today",
+                                text=_last(homes).body, files=[])]
+    sender, = _two(homes, "quiet")["senders"]
+    assert sender["reason"] == "scam" and shell("Two", "inbox")[1] == "Nothing unread.\n"
+    number = shell("Two", "inbox", "--all")[1].split()[0]
+    assert "It lies in Junk and came without a notice: a model took it for a scam, and can be wrong." in shell("Two", "inbox", "read", number)[1]
+    _two(homes, "hand_over", id=sender["newest"])
+    assert (_last(homes).quiet, _last(homes).stranger) == (None, None) and _wakes(homes, "Two") == ["bob"]
+    judge.run()
+    assert len(judge.asked) == 1
+
+
+@pytest.mark.parametrize("says", ["ordinary", None, "", "scam, because it asks for money", "I think: advertising", "SPAM"])
+def test_any_other_word_leaves_it_where_it_is_and_is_asked_once(homes, post, judge, says):  # noqa: F811
+    post()
+    judge.says = says
+    judge.run()
+    judge.run()
+    assert _last(homes).quiet is None and len(judge.asked) == 1
+
+
+def test_only_strangers_unread_and_new_are_judged(homes, shell, post, judge):  # noqa: F811
+    judge.says = "advertising"
+    _contact(homes, "li@acme.example")
+    post()                      # Somebody he knows.
+    post(proof="failed")        # Somebody posing as him: that is said, not hidden.
+    post(name="hr")             # To nobody.
+    _send(homes)                # From another Avibe.
+    _pull(homes)
+    judge.run()
+    assert judge.asked == []
+    post(**{"from": "x@other.example"})
+    assert shell("Two", "inbox", "read", "x@other.example")[0] == 0
+    judge.run()
+    assert judge.asked == []
+    post(**{"from": "x@other.example"})
+    homes.relay.advance(7 * 3600)
+    judge.run()
+    assert judge.asked == []
+
+
+def test_what_is_read_meanwhile_stays(homes, shell, post, judge):  # noqa: F811
+    post()
+
+    def reads():
+        shell("Two", "inbox", "read")
+        return "scam"
+
+    judge.says = reads
+    judge.run()
+    assert _last(homes).quiet is None and _last(homes).read_at
+
+
+def test_a_flood_is_not_judged_to_its_end(homes, post, judge, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(mail_junk, "PER_DAY", 2)
+    for _ in range(4):
+        post()
+    judge.run()
+    assert len(judge.asked) == 2 and [r.quiet for r in _rows(homes, "Two")] == [None] * 4
+    homes.relay.advance(86_401)
+    post()
+    judge.run()
+    assert len(judge.asked) == 3
+
+
+@pytest.mark.parametrize("answer,word", [("scam", "scam"), (" Scam.\n", "scam"), ("**advertising**", "advertising"), ("`ordinary`", "ordinary"),
+                                         ("scam scam", None), (None, None)])
+def test_one_word_and_nothing_else(answer, word):
+    assert verdict(answer) == word

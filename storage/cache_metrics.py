@@ -230,11 +230,11 @@ CACHE_VIEWS = {
                CASE WHEN json_type({_EVENT}, '$.usage') = 'object' THEN json_extract({_EVENT}, '$.usage') ELSE '{{}}' END,
                json_extract({_EVENT}, '$.cache.provider'), json_extract({_EVENT}, '$.cache.protocol'),
                json_extract({_EVENT}, '$.cache.model'),
-               CASE WHEN a.event_type = 'bot_handle_request' THEN 'bot_handle'
+               CASE WHEN a.event_type = 'bot_handle_request' THEN 'bot_handle' WHEN a.event_type = 'mail_junk_request' THEN 'mail_junk'
                     WHEN json_type({_EVENT}, '$.cache.receipt_only') = 'true' THEN 'receipt_only'
                     ELSE 'attempt' END
         FROM agent_events a
-        WHERE a.visibility = 'audit' AND a.event_type IN ('model_attempt', 'bot_handle_request')
+        WHERE a.visibility = 'audit' AND a.event_type IN ('model_attempt', 'bot_handle_request', 'mail_junk_request')
               AND json_type({_EVENT}, '$.cache') = 'object'
         UNION ALL
         SELECT a.id || ':' || j.key, a.session_id, a.turn_id, a.created_at,

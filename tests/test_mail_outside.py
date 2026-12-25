@@ -269,3 +269,18 @@ def test_words_are_cleaned_again_and_a_person_is_one_whatever_the_tag():
                                          ("a\u0000b", "a_b"), (".zshrc", "zshrc"), ("文" * 60, "文" * 33), ("a.tar.gz", "a.tar.gz")])
 def test_a_file_name_is_only_a_name(wanted, name):
     assert mail_files._name(wanted, set()) == name
+
+
+def test_the_column_is_added_to_an_older_home(tmp_path):
+    import sqlite3
+
+    from storage import migrations
+    from storage.migration_policy import classify_migration_source, startup_migration_problem
+
+    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261226_0151_mail_outside.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    path = tmp_path / "letters.sqlite"
+    migrations.run_migrations(path, revision="20261226_0150")
+    migrations.run_migrations(path, revision="20261226_0151")
+    with sqlite3.connect(path) as db:
+        assert {row[1] for row in db.execute("PRAGMA table_info(mail_letters)")} == set(models.mail_letters.c.keys())
