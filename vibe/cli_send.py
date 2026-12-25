@@ -47,8 +47,8 @@ ROOM_REFUSALS = {
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
     "room_stopped": "this Turn was stopped.",
-    "room_archived": "{archived}.",
-    "room_archived_restorable": "{archived}. `vibe topic restore {address}` brings it back.",
+    "room_archived": "{archived}.{back}",
+    "room_nothing_to_show": "the message has no words to show.",
     "room_wrong_answer": "{number} is not a message in {address}. The first line of an input shows the address to answer.",
     "room_too_long": "the message is too long; the limit is {limit} characters.",
     "room_too_long_generic": "the message is too long.",
@@ -69,6 +69,7 @@ _CONTENT_REFUSAL_CODES = frozenset({
     "room_when",
     "room_wrong_answer",
     "empty_message",
+    "room_nothing_to_show",
 })
 ROOM_UNCERTAIN = (
     "Not certain: no clear answer came from the service. "
@@ -161,12 +162,16 @@ def archived_fact(topic: Mapping[str, Any]) -> str:
     return f"{address} was archived by {'the user' if by == 'user' else _safe(str(by))} on {_local_time(at)}"
 
 
+def way_back(topic: Mapping[str, Any]) -> str:
+    """The end of such a line, where the reader can bring the topic back."""
+    return f" `vibe topic restore {_safe(str(topic.get('address') or ''))}` brings it back." if topic.get("restorable") else ""
+
+
 def print_put_away(payload: Mapping[str, Any]) -> None:
     """After words that were sent: which of the topics they link to are archived, and what whoever follows the link finds."""
     for topic in payload.get("put_away") or ():
         reader = "he" if topic.get("by") == "user" and topic.get("at") else "the user"
-        back = f" `vibe topic restore {_safe(str(topic['address']))}` brings it back." if topic.get("yours") else ""
-        print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{back}")
+        print(f"{archived_fact(topic)}: {reader} can read it, not write in it.{way_back(topic)}")
 
 
 def _error(line: str) -> int:
@@ -193,9 +198,8 @@ def _room_refusal_text(
     if code == "room_stopped":
         return ROOM_REFUSALS["room_stopped"]
     if code == "room_archived":
-        # The service adds by whom only for a caller that can bring the topic back.
-        return ROOM_REFUSALS["room_archived_restorable" if "by" in data else "room_archived"].format(
-            archived=archived_fact({**data, "address": addr}), address=addr)
+        topic = {**data, "address": addr}
+        return ROOM_REFUSALS["room_archived"].format(archived=archived_fact(topic), back=way_back(topic))
     if code == "room_wrong_answer":
         ref = data.get("number")
         if ref is None:
@@ -207,8 +211,8 @@ def _room_refusal_text(
         if type(limit) is int and limit > 0:
             return ROOM_REFUSALS["room_too_long"].format(limit=limit)
         return ROOM_REFUSALS["room_too_long_generic"]
-    if code == "room_silent":
-        return ROOM_REFUSALS["room_silent"]
+    if code in ("room_silent", "room_nothing_to_show"):
+        return ROOM_REFUSALS[code]
     if code == "room_secret_request":
         if handle:
             return ROOM_REFUSALS["room_secret_request"].format(address=addr, handle=handle)
@@ -622,7 +626,7 @@ _UNCHANGED = {
     "not_running": "it can be done only while a Turn of yours is running.",
     "stopped": "this Turn was stopped.",
     "not_yours": "{ref} is not a message of yours to the user.",
-    "room_archived": ROOM_REFUSALS["room_archived_restorable"],
+    "room_archived": ROOM_REFUSALS["room_archived"],
     "frozen": "the user has written below it.",
     "superseded": "it is not your latest message there any more.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
@@ -705,7 +709,7 @@ def _change(args: argparse.Namespace) -> int:
         return _error(f"{refused}: {payload.get('error') or code or 'the request failed.'}")
     anew = " Say it in a new message." if args.edit and code in _SAY_ANEW else ""
     return _error(f"{refused}: " + sentence.format(
-        ref=_safe(ref), address=_safe(name), archived=archived_fact({**payload, "address": name}),
+        ref=_safe(ref), archived=archived_fact({**payload, "address": name}), back=way_back({**payload, "address": name}),
         count=payload.get("count"), limit=payload.get("limit")) + anew)
 
 

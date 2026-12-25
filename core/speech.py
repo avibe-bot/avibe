@@ -229,7 +229,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if not main and parsed.secret_requests:
         raise RoomRefused('room_secret_request', address=address, handle=handle)
     if not parsed.text.strip():
-        raise RoomRefused('empty_message')
+        raise RoomRefused('room_nothing_to_show')
     for link in parsed.files:
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')

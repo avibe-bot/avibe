@@ -185,6 +185,27 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
 
 
 @pytest.mark.asyncio
+async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, tmp_path):  # noqa: F811
+    from storage import projects_service
+
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path))
+    last = (await vibe('send', speaking, words='seen')).split()[2].rstrip('.')
+    await vibe('topic', 'move', speaking, '--project', project['display_name'])
+    assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
+    with engine.begin() as conn:
+        projects_service.archive_project(conn, project['id'])
+    fact = rf'{speaking} was archived by the user on \S+ \S+'
+    assert re.fullmatch(rf'Sent as main/\d+\.\n{fact}: he can read it, not write in it\.', await vibe('send', 'main', words=f'#<{speaking}>'))
+    for argv, begins in ((('send', speaking), 'Not sent'), (('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
+        assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': False})
+    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is archived.'
+
+
+@pytest.mark.asyncio
 async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(talk, vibe, speaking):  # noqa: F811
     _, owner, _ = talk
     other = create(owner, 'research')
@@ -359,7 +380,10 @@ async def test_the_marks_of_a_web_search_never_reach_him(talk, vibe, speaking): 
     assert words(speaking) == '香山更高。'
     topic = (await vibe('topic', 'new', '--title', '爬山', words=f'先看路线{mark}？')).split()[1]
     assert words(topic) == '先看路线？'
-    assert await vibe('send', speaking, words=mark) == f'Not sent: {(await vibe("send", speaking, words=" ")).partition(": ")[2]}'
+    assert await vibe('send', speaking, words=mark) == 'Not sent: the message has no words to show.'
+    code = f'```\nstrip("a{mark}b") == "ab"\n```'  # In code it is the thing itself.
+    await vibe('send', speaking, words=code)
+    assert words(speaking) == code
 
 
 @pytest.mark.asyncio

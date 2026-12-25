@@ -19,7 +19,7 @@ from storage.agent_session_rows import is_partner_topic, reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
 from storage.rooms import person_of
-from storage.topic_list import put_away_for
+from storage.topic_list import put_away, put_away_for
 from storage.workbench_sessions_service import require_session_turn_authority
 from vibe.authorization import InstanceAuthorizationError, default_authorization_context, require_room_owner
 
@@ -88,9 +88,9 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
         sid = bot_sid if address.name == handle else address.name
         if address.name != handle and not is_partner_topic(sid):
             return _refused('not_yours', ref=ref)
-        if sid != bot_sid and person_of(conn, sid) == bot_sid and (
-                away := put_away_for(conn, default_authorization_context(), [sid])):
-            return _refused('room_archived', ref=ref, **away[0])
+        if sid != bot_sid and person_of(conn, sid) == bot_sid and put_away(conn, [sid]):
+            facts = put_away_for(conn, default_authorization_context(), [sid])
+            return _refused('room_archived', ref=ref, **(facts[0] if facts else {'address': sid}))
         mid = conn.exec_driver_sql('''SELECT room_message_id FROM agent_messages
             WHERE number=? AND receiver_session_id=? AND sender_session_id=? AND held_state='room' ''',
             (address.answers, sid, bot_sid)).scalar_one_or_none()
