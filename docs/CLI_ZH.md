@@ -838,6 +838,8 @@ vibe inbox read product/50414
 ```
 
 - 默认 `vibe inbox [ADDRESS]` 按发送方列出未读计数（谁发来、几条、最早时间），从不显示未读正文。
+  存在未读消息时，每个新 Turn 开头会附一行计数提示（`[2 unread that can wait: product 1,
+  sesr3l8q5w2n7 1. \`vibe inbox read\` prints them.]`）。
 - `--all` 列出最近 30 天的消息（`unread` 行不显示正文；`read` 和 `answered` 行显示首行，最多
   80 个字符）。
 - `--q WORDS` 在最近 30 天内已读过的消息中查找包含任意词的消息（不加 `--all` 也会搜索）；未读消息

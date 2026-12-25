@@ -89,7 +89,7 @@ def test_pending_friend_work_survives_migration_retry_and_is_private(tmp_path):
 
 def test_numbering_requires_no_history_rewrite_and_survives_a_retry(tmp_path):
     path = tmp_path / "numbers.db"
-    parent, revision = "20261225_0144", "20261225_0145"
+    parent, revision = "20261225_0146", "20261225_0147"
     source = (Path(__file__).parents[1] / f"storage/alembic/versions/{revision}_mail_numbers.py").read_text()
     assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     migrations.run_migrations(path, revision=parent)

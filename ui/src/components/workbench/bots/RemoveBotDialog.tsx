@@ -15,13 +15,16 @@ const COUNTS_WAIT_MS = 2_000;
 const READ_BEAT_MS = 400;
 
 /** The sentences on what stops; whatever is zero is left out. */
-function whatStops(t: TFunction, { waits, stoppedCommands, groups, direct }: BotRemovalCounts): string[] {
+function whatStops(t: TFunction, { waits, stoppedCommands, groups, direct, topics }: BotRemovalCounts): string[] {
   const waiting = waits > 0 ? t('bots.removeConfirm.stops.waits', { count: waits }) : '';
-  const inGroups = groups > 0 ? t('bots.removeConfirm.stops.groups', { count: groups }) : '';
-  const inDirect = direct > 0 ? t('bots.removeConfirm.stops.direct', { count: direct }) : '';
-  const where = inGroups && inDirect
-    ? t('bots.removeConfirm.stops.groupsAndDirect', { groups: inGroups, direct: inDirect })
-    : inGroups || inDirect;
+  const rooms = [
+    groups > 0 ? t('bots.removeConfirm.stops.groups', { count: groups }) : '',
+    direct > 0 ? t('bots.removeConfirm.stops.direct', { count: direct }) : '',
+    topics > 0 ? t('bots.removeConfirm.stops.topics', { count: topics }) : '',
+  ].filter(Boolean);
+  const where = rooms.slice(1).reduce((first, second, index) => (
+    t(index === rooms.length - 2 ? 'bots.removeConfirm.stops.and' : 'bots.removeConfirm.stops.comma', { first, second })
+  ), rooms[0] ?? '');
   return [
     waiting && where ? t('bots.removeConfirm.stops.waitsAndRooms', { waits: waiting, where })
       : waiting ? t('bots.removeConfirm.stops.waitsOnly', { waits: waiting })

@@ -4682,7 +4682,7 @@ def _cli_run_result_payload(
         "cancel_requested_at", "wait_state", "handoff_reason", "wait_elapsed_seconds",
     ) if key in run}
     # A status alone is truthful for an active Run or an unresolved terminal
-    # Turn. Only say the Turn replied to the user if we saw their accepted input.
+    # Turn. Only say it held a message from the user if we saw their accepted input.
     if privacy is TurnResultPrivacy.PERSON_INPUT and status in TERMINAL_RUN_STATUSES:
         safe_run["error" if brief else "result_text"] = private_turn_result_message(status)
     if number := _run_message_number(run):

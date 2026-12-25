@@ -46,6 +46,7 @@ def test_one_counter_and_record_per_run_not_per_prompt(engine):
             number=1, run_id="a", sender_session_id="ses_alice", receiver_session_id="sesbob",
             wished="next", given=None, held_state=None, settled_at=None, body_until=None,
             reply_wanted=0, answers=None, created_at="2026-12-24T01:00:00Z",
+            room_message_id=None, sender_turn_id=None, call_seq=None, operation_key=None, fingerprint=None,
         )
         assert rows[1]["answers"] == 1 and rows[1]["reply_wanted"] == 1 and rows[1]["wished"] == "now"
         assert rows[2]["sender_session_id"] is None
@@ -167,7 +168,7 @@ def test_numbering_is_one_extra_statement_with_bounded_seeks(engine):
         plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
         assert "SEARCH agent_messages USING INTEGER PRIMARY KEY" in plan and "SEARCH agent_runs" in plan, plan
         assert "SCAN agent_" not in plan and "TEMP B-TREE" not in plan
-        lookup = conn.exec_driver_sql("EXPLAIN QUERY PLAN SELECT number FROM agent_messages WHERE run_id='answer'")
+        lookup = conn.exec_driver_sql("EXPLAIN QUERY PLAN SELECT number FROM agent_messages WHERE run_id='answer'").all()
         assert any("SEARCH agent_messages" in r[3] and "run_id=?" in r[3] for r in lookup)
 
 

@@ -6483,7 +6483,10 @@
         "groups_other": "{{count}} groups",
         "direct_one": "{{count}} direct chat",
         "direct_other": "{{count}} direct chats",
-        "groupsAndDirect": "{{groups}} and {{direct}}",
+        "topics_one": "{{count}} topic",
+        "topics_other": "{{count}} topics",
+        "comma": "{{first}}, {{second}}",
+        "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
       }
@@ -7347,6 +7350,7 @@
       "vaultDeleteExpired": "Deletion request expired",
       "turnCarry": {
         "stopped": "The user stopped the previous Turn. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
+        "stopped_unattributed": "The previous Turn was stopped. The messages below arrived during it. Do not resume the stopped work unless one of them asks for it.",
         "failed": "An earlier run broke off with an error. The messages below may already have been handled.",
         "failed_user": "An earlier run broke off with an error. The user's last message and the messages below may already have been handled.",
         "refreshed": "An earlier run was cut short by a restart. The messages below may already have been handled.",
@@ -8971,6 +8975,7 @@
       "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
+      "bindingsHelp": "Add groups, email addresses, or email domains. The owner and Members can always view it.",
       "bindingRequired": "Add at least one binding for restricted access.",
       "bindingCount": "{{count}} binding",
       "bindingCount_other": "{{count}} bindings",
@@ -10562,7 +10567,6 @@
   "topics": {
     "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
-    "all": "All {{count}}",
     "unreadCount": "{{count}} unread",
     "menu": {
       "move": "Move to…",

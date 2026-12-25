@@ -1241,7 +1241,9 @@ vibe inbox read product/50414
 ```
 
 - Default `vibe inbox [ADDRESS]` prints unread counts by sender (`from whom, how
-  many, since when`) and never shows unread text.
+  many, since when`) and never shows unread text. While unread messages exist,
+  each new Turn starts with one count line (`[2 unread that can wait: product 1,
+  sesr3l8q5w2n7 1. \`vibe inbox read\` prints them.]`).
 - `--all` lists messages from the last 30 days (`unread` rows omit text; `read`
   and `answered` rows show the first line up to 80 characters).
 - `--q WORDS` finds messages with any of the words among messages you have
