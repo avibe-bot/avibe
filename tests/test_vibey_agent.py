@@ -3558,6 +3558,20 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
         assert facts['delegation_receipt_eligible'] is not bool(mark)
 
 
+@pytest.mark.parametrize('reason', ['refusal', 'safety'])
+@pytest.mark.parametrize('body', ['', 'never show this refusal'])
+async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partner, tmp_path, published, reason, body):
+    final = AssistantMessage((text(body),) if body else (), ORIGIN, reason)
+    attempts = 2 if reason == 'refusal' and not body else 1
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(final)] for _ in range(attempts)], session_id='ses_main')
+    await h.agent.handle_message(h.request('answer', message_kind='original'))
+    assert len(h.provider.requests) == attempts
+    assert len(h.controller.terminals) == 1 and h.controller.terminals[0]['is_error']
+    [notice] = h.rows('notify')
+    assert not h.rows('result') and 'never show this refusal' not in repr(published)
+    assert json.loads(notice['metadata_json'])['event'] == 'backend_failure'
+
+
 def test_legacy_topics_exclude_partner_speech_until_the_last_marked_turn_ends(engine, session, tmp_path):
     from storage import rooms_setting, turn_speech
     from storage.models import state_meta

@@ -1706,8 +1706,9 @@ class VibeyAgent(BaseAgent):
         if context.platform_specific.get('speaks_by_send') and (final or not run.stop_requested):
             if final and run.stop_requested and reason == 'aborted':
                 reason = 'completed'
-            if reason not in _COMPLETED or (final and final.stop_reason == 'length'):
-                kind = kind or ('length' if final and final.stop_reason == 'length' else None)
+            explained = final.stop_reason if final and final.stop_reason in _EXPLAINED_STOPS else None
+            if reason not in _COMPLETED or explained:
+                kind = kind or explained
                 self._log_failure(run, reason, kind, origin, diagnostic)
                 return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal,
                                         source=source, cause=run.refusal_cause if run.refusal else None)
@@ -2855,9 +2856,7 @@ class VibeyAgent(BaseAgent):
             request=request,
             output=output,
             cause=cause,
-            notify_conversation=bool(context.platform_specific.get("speaks_by_send")) or (
-                direct_empty and bool(harness_failure_origin_run_id(context))
-            ),
+            notify_conversation=direct_empty and bool(harness_failure_origin_run_id(context)),  # Task/Watch owns its notice.
         )
 
     async def _fail_preflight(self, request: AgentRequest, error: BaseException) -> None:

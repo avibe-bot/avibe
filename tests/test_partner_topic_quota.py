@@ -163,6 +163,34 @@ def test_only_topic_agent_errors_are_unread_and_seek_the_topic_range(talk, manag
     assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 0
 
 
+def test_quota_trial_keeps_the_private_retry_boundary(talk, management_http):
+    from storage import turn_speech
+
+    engine, owner, wakes = talk
+    main = 'ses_main'
+    sid = create(owner, 'main')
+    with engine.begin() as conn:
+        turn_speech.set_enabled(conn, main, True)
+    send(owner, sid)
+    tid = start(engine, [main_delivery(engine), wakes[0]])
+    with engine.begin() as conn:
+        assert len(accept(conn, tid)) == 2
+    assert _finish(engine, tid)
+    with engine.connect() as conn:
+        trial = quota_continuations.pending(conn, main)
+        assert trial and quota_continuations.latest_cut_turn_id(trial) == tid
+    again = start(engine, [trial], tid='quota_trial')
+    with engine.begin() as conn:
+        assert accept(conn, again)
+        notice = messages_service.append(conn, session_id=main, scope_id=None, platform='avibe', source='agent',
+            author='agent', message_type='notify', text='failed', metadata={
+                'event': 'backend_failure', 'failure_id': again, 'turn_id': again})
+        assert notice['metadata']['retry_owner_only'] is True
+        assert store.terminalize_turn(conn, again, outcome='failed', settled_by='result', evidence_kind='terminal_result')['changed']
+    denied = management_http('member')('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']})
+    assert denied.status_code == 409
+
+
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):
     engine, owner, wakes = talk
     sid = create(owner, 'main')

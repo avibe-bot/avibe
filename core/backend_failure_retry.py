@@ -484,9 +484,14 @@ def reserve_retry(
 
 
 def admission_denial(
-    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None,
+    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None, backend="vibey",
 ) -> str | None:
     """Recheck before queue admission AND every queue-drain native start."""
+    # A previous not-written claim consumes the one-shot admission, not the privacy constraint.
+    if (retry_binding(delivery) or {}).get('retry_owner_only'):
+        from storage import turn_speech
+        if turn_speech.snapshot(conn, delivery['session_id'], backend) == '{}':
+            return 'retry_not_available'
     binding = binding or retry_binding(delivery, unclaimed_only=True)
     if binding is None:
         return None

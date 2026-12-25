@@ -155,10 +155,16 @@ def partner_handles(conn: Connection, ids: set[str]) -> dict:
 
 
 def partner_working(conn, handle):
-    from storage import message_deliveries
+    from storage import message_deliveries, turn_speech
 
-    turn = message_deliveries.active_turn(conn, 'ses_' + handle) if handle else None
-    return bool(turn and _load_metadata(turn['terminal_evidence_json']).get('speaks_by_send'))
+    if handle:
+        sid = 'ses_' + handle
+        turn = message_deliveries.active_turn(conn, sid)
+        if turn and _load_metadata(turn['terminal_evidence_json']).get('speaks_by_send'):
+            return True
+        if not turn and turn_speech.snapshot(conn, sid, 'vibey') != '{}':
+            return False
+    return None  # Legacy topic projection.
 
 
 def _session_payloads(conn, rows, *, include_local_details, context):
@@ -175,8 +181,8 @@ def _session_payloads(conn, rows, *, include_local_details, context):
         if handle := topic['partner']:
             if handle not in working:
                 working[handle] = partner_working(conn, handle)
-            if working[handle]:
-                topic['agent_status'] = 'running'
+            if working[handle] is not None:
+                topic['agent_status'] = 'running' if working[handle] else 'idle'
         if not project_access_service.partner_topic_owner(context):
             topic.update(metadata={}, workdir=None)
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)

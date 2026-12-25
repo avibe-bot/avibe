@@ -1424,7 +1424,6 @@ class Agent:
         keep_open: bool = False,
         discard_silent_final: bool = False,
         discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
-        speaks_by_send: bool = False,
     ) -> tuple[Optional[ContextEntry], bool]:
         """Commit the response and return whether it is final.
 

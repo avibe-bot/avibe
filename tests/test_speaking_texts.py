@@ -91,13 +91,6 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         == "Your main chat is `woodpecker`: when an input has no address and you have something to say, send it there."
     )
 
-    assert speaking_texts.topic_input_line("product", 50433) == "[Topic product/50433]"
-    assert (
-        speaking_texts.topic_input_line("topk7m2x9qf4c", 50431, title="飞书语音丢失")
-        == '[Topic topk7m2x9qf4c/50431 "飞书语音丢失"]'
-    )
-    assert speaking_texts.topic_input_line("product") == "[Topic product]"
-
     assert (
         speaking_texts.cli_input_source(number=50433)
         == "message 50433 from the CLI. It has no address, so it cannot be answered."
@@ -109,20 +102,23 @@ def test_speaking_texts_verbatim_constants_and_renderers():
     for removed in (
         "T06_REACH_OTHERS",
         "T06_REACH_OTHERS_DEFAULT",
+        "T10_TOPIC_LINE",
+        "T10_TOPIC_LINE_TITLED",
+        "topic_input_line",
         "T12_REPORT_HINT",
         "report_hint",
         "T16_UNANSWERED_REMINDER",
         "reminder_line",
         "reminder_lines",
+        "T19_SENT_ROOM",
+        "T19_NO_TOPIC",
+        "T19_NO_LIVE_TURN",
+        "sent_room_echo",
+        "no_topic_error",
+        "no_live_turn_error",
         "T22_QUOTA_CONTINUATION_DONE",
     ):
         assert not hasattr(speaking_texts, removed)
-    assert speaking_texts.sent_room_echo("product", 50434) == "Sent as product/50434."
-    assert speaking_texts.no_topic_error("topk7m2x9qf4d") == "Not sent: there is no topic topk7m2x9qf4d."
-    assert (
-        speaking_texts.no_live_turn_error("product")
-        == "Not sent: product can speak only while a Turn of product is running."
-    )
     assert (
         speaking_texts.sync_no_address_message("product")
         == "product ended its Turn and sent nothing to this command. It can only answer an address."

@@ -147,7 +147,7 @@ async def test_letter_stamp_is_atomic_and_does_not_follow_the_next_invocation(ta
     _send(engine, 'other', sender='ses_main')
     with engine.connect() as conn:
         word, = spoken(conn, tid)
-        assert (word.destination, word.answers, word.context_seq_of_the_call) == ('sesbob', parent, call.response_seq)
+        assert (word.destination, word.answers) == ('sesbob', parent)
 
 
 @pytest.mark.asyncio

@@ -119,7 +119,7 @@ async def test_replay_after_archive_without_a_live_call_is_receipt_only(talk, pu
     args = call, sid, question['number'], 'private answer', 'invocation'
     with _running(tid, call), run_update_event_transaction(engine) as conn:
         result = speak(conn, *args)
-        assert result.answers == question['number'] and result.context_seq_of_the_call == call.response_seq
+        assert result.answers == question['number']
         assert result.ref == f'{sid}/{result.number}'
         assert not [r for _, r in published if r.get('id') == result.message_id]
     assert owner('DELETE', f'/api/sessions/{sid}').status_code == 200

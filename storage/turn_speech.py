@@ -119,7 +119,7 @@ def read(engine, tid, key):
 
 def private_retry(conn: Connection, turn_id: str) -> bool:
     """Only server-owned Delivery history can carry private authority into a retry."""
-    from storage import message_deliveries as store
+    from storage import message_deliveries as store, quota_continuations
 
     if not marked(conn, turn_id):
         return False
@@ -129,6 +129,7 @@ def private_retry(conn: Connection, turn_id: str) -> bool:
         rows = rows + store.historical_initial_deliveries(conn, turn)
     return turn['initial_delivery_id'].startswith(store.TOPIC_INPUT) or any(
         row['id'].startswith(store.TOPIC_INPUT) or (store.failure_retry_binding(row) or {}).get('retry_owner_only')
+        or any(cut.get('retry_owner_only') for cut in quota_continuations.cuts(row))
         for row in rows)
 
 

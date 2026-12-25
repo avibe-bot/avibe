@@ -372,6 +372,7 @@ async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, pa
         turn_speech.set_enabled(conn, bot.session_id, True)
     send(owner, sid, 'PrivateQuestion')
     [delivery] = wakes
+    assert status(owner, sid) == 'idle'
     tid = start(engine, wakes)
     assert status(owner, other) == 'running'
     h = _Harness(engine, tmp_path, 'avibe', [[ProviderError('invalid_request', 'private diagnostic', False)]],
@@ -412,6 +413,10 @@ async def test_marked_private_failure_and_retry_belong_to_owner_in_main(talk, pa
         turn_speech.set_enabled(conn, bot.session_id, True)
     again = start(engine, [retry], tid='private_retry')
     with engine.begin() as conn:
+        claimed = store.get_delivery(conn, retry['id'])
+        assert not store.failure_retry_binding(claimed, unclaimed_only=True)
+        turn_speech.set_enabled(conn, bot.session_id, False)
+        assert admission_denial(conn, claimed) == 'retry_not_available'
         assert accept(conn, again)
         assert turn_speech.private_retry(conn, again)
 

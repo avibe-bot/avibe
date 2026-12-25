@@ -211,6 +211,10 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
     # this new input is Harness-authored. Inherit the restriction on re-cuts.
     from storage.session_delegations import turn_took_person_input
 
+    from storage import turn_speech
+
+    if turn_speech.private_retry(conn, turn['id']):
+        event['retry_owner_only'] = True
     if turn_took_person_input(conn, turn["id"]) or store.turn_has_unresolved_steer(conn, turn["id"]):
         event["quota_person_input"] = True
     if isinstance(authority, dict) and store.WEB_BOT_CONVERSATION in authority:
