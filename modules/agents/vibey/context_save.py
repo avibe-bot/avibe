@@ -333,7 +333,13 @@ def save(engine, sid, expected, system, payload):
             raise PointError('stale_head')
         restore_points.stage(conn, version)
         if rows:
+            from storage import room_numbers
+
             conn.execute(messages.insert(), rows)
+            # Replacement ids live on a new branch. Reusing the original's
+            # number would redirect an old quote and break return to the point.
+            for row in rows:
+                room_numbers.record(conn, row)
         context_return.activate(conn, session, seq, version.id, doc, view)
         point = restore_points.insert_point(conn, sid, present, kind='auto_before_edit', label=None)
         return {'version_id': version.id, 'saved_point_id': point, 'context_seq': seq, 'context_edited': True,

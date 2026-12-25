@@ -159,7 +159,7 @@ def test_topic_voice_quoting_uses_only_the_visible_topic_and_separates_duplicate
     other = send(owner, create(owner), text='Other conversation')
     row = ask(original['id'], 'some words')
     assert row['quote']['text'] == 'some words'
-    assert row['quote']['author'] == 'user' and row['quote']['number'] is None
+    assert row['quote']['author'] == 'user' and row['quote']['number'] == original['number'] != row['number']
     assert ask(original['id'], 'some words')['id'] == row['id']
     assert ask(original['id'], 'not present')['quote']['text'] == 'First line'
     dropped = ask(other['id'], None)

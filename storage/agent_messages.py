@@ -15,6 +15,8 @@ from storage.background_turn_runs import enqueue_run_in_connection
 class WrongAnswer(ValueError):
     """No message with this number joins these exact Sessions in reverse."""
 
+    code = 'wrong_answer'
+
 
 # This is the first write for an ordinary async send. Guard the Run upsert in
 # this statement too, including collisions with unnumbered pre-upgrade Runs.
@@ -58,7 +60,12 @@ def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
     })
     if row.rowcount != 1:
         if answers is not None:
-            raise WrongAnswer(answers)
+            from config.json_time import utc_now
+            from storage.agent_mailbox import answer_error
+
+            error = WrongAnswer(answers)
+            error.code = answer_error(conn, sender, values['session_id'], answers, utc_now()) or error.code
+            raise error
         raise ValueError("message_run_conflict")
     number = row.lastrowid
     metadata["message_number"] = number

@@ -93,7 +93,7 @@ def test_quote_pointer_replays_the_right_revision_and_hides_withdrawn_text(isola
         two = {'content': {message_quotes.KEY: fallback}}
         assert message_deliveries.message_merge_identity(one) != message_deliveries.message_merge_identity(two)
         row = messages_service.append(conn, **base, author='user', text='Look here', **one)
-        assert row['quote']['text'] == 'Original words'
+        assert row['quote']['text'] == 'Original words' and row['quote']['number'] is None
         assert messages_service.append(conn, **base, author='user', text='Look again', **two)['quote']['text'] == 'Header'
         update = messages.update().where(messages.c.id == mid)
         conn.execute(update.values(metadata_json='{"delivery_suppressed":true}'))

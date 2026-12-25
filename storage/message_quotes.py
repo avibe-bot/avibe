@@ -5,7 +5,7 @@ import logging
 
 from sqlalchemy import func, select
 
-from storage import context_visibility, message_revisions
+from storage import context_visibility, message_revisions, room_numbers
 from storage.agent_session_rows import is_partner_topic
 from storage.models import messages
 from storage.sender_identity import attach_sender_labels
@@ -30,7 +30,7 @@ def _sources(conn, targets):
 
     page = _history_by_id().columns(*messages.c).subquery()
     m = page.c
-    stmt = select(m.id, m.session_id, m.context_seq, m.author, m.author_id, m.created_at,
+    stmt = select(m.id, m.session_id, m.scope_id, m.type, m.context_seq, m.author, m.author_id, m.created_at,
                   m.content_text, m.content_json).where(
         _in_chat(page), m.platform == 'avibe', func.json_extract(m.metadata_json, '$.delivery_suppressed').is_not(1),
         ((m.author == 'user') & (m.type == 'user')) | ((m.author == 'agent') & m.type.in_(['output', 'result'])))
@@ -108,6 +108,7 @@ def _render(conn, sid, ref, row, subject, editable):
     result = dict(message_id=mid, number=None, author=ref['author'], at=ref['at'], author_name=None, state='withdrawn')
     if not row:
         return result
+    result['number'] = row.get('number')
     body = json.loads(row['content_json'] or '{}')
     if body.get('withdrawn'):
         return result
@@ -155,6 +156,7 @@ def project(conn, rows, context=None, *, editable=False):
     if pending and conn is not None:
         with _optional(conn):
             sources = _sources(conn, {key for _, _, key in pending})
+            room_numbers.attach(conn, list(sources.values()))
             with _optional(conn):
                 attach_sender_labels(conn, list(sources.values()))
             for row, ref, key in pending:

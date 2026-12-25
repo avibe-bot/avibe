@@ -411,7 +411,7 @@ async def test_web_restore_then_one_committed_split_event(question, queue, monke
             hits = messages.find_in_session(conn, session_id=SID, query='newer', authorization_context=context)['matches']
         frame = json.loads(_workbench_payload_for_delivery(context, 'message.new', held))['data']
         assert [hit for hit in hits if 'revision_successor' in hit] == [
-            {'message_id': output['id'], 'count': 1, 'revision_successor': True}]
+            {'message_id': output['id'], 'count': 1, 'revision_successor': True, 'number': single['number']}]
         assert [row['id'] for row in page if 'revision_successor' in row] == [output['id']]
         assert any(row['id'] == ordinary['id'] for row in page)
         for item in (single, frame, next(row for row in page if row['id'] == output['id'])):
