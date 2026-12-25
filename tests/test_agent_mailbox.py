@@ -168,6 +168,19 @@ def test_open_reverse_wait_only_blocks_kept_and_does_not_change(db):
     assert keep(db)['number'] == 2
 
 
+def test_room_number_is_not_a_mailbox_entry_even_for_its_author(db):
+    # A shared ledger id must not leak room activity via outbox --all or withdrawal.
+    # Ordinary mailbox fixtures exercise only Run and held rows.
+    with db.begin() as conn:
+        n = conn.exec_driver_sql("""INSERT INTO agent_messages
+            (sender_session_id,receiver_session_id,wished,reply_wanted,created_at,held_state)
+            VALUES (?,?,'now',0,?,'room')""", (ALICE, BOB, START.isoformat())).lastrowid
+    assert not out(db, all=True) and not box(db, all=True)['items']
+    assert withdraw(db, n)['code'] == 'not_yours'
+    assert read(db, f'{ALICE}/{n}')['code'] == 'not_to_you'
+    assert keep(db, sender=BOB, receiver=ALICE, answers=n)['code'] == 'wrong_answer'
+
+
 def test_withdrawn_equals_missing_including_guessed_answers(db):
     keep(db)
     assert keep(db, sender=BOB, receiver=ALICE, answers=1)['code'] == 'unread_answer'

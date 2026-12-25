@@ -175,7 +175,7 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False, target=No
         LEFT JOIN agents g ON g.id=s.agent_id
         LEFT JOIN agent_runs r ON r.id=m.run_id LEFT JOIN message_deliveries d ON d.id=r.delivery_id
         LEFT JOIN session_turns t ON t.id=d.turn_id LEFT JOIN agent_message_bodies b ON b.number=m.number
-        WHERE m.{owner}_session_id=:sid AND {where}
+        WHERE m.{owner}_session_id=:sid AND m.held_state IS NOT 'room' AND {where}
     """
     params = dict(sid=sid, incoming=incoming, body=body, now=now.isoformat(), number=number, target=target,
                   month=(now-_MONTH).isoformat(), week=(now-_WEEK).isoformat(), earliest=(now-_MONTH-_WEEK).isoformat())
