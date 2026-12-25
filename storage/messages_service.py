@@ -41,7 +41,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, revision_display
+from storage import assistant_history, context_visibility, message_quotes, revision_display
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     agent_runs,
@@ -478,6 +478,7 @@ def _attach_transcript_identity(
     enrich_message_rows_in_conn(
         conn, enriched, authorization_context=authorization_context
     )
+    message_quotes.project(conn, enriched, authorization_context)
     return assistant_history.present_message_authors(conn, enriched)
 
 
@@ -935,6 +936,7 @@ def search_messages(
         total += 1
 
     sessions = list(grouped.values())
+    message_quotes.saved(conn, ((sid, hit) for sid, b in grouped.items() for hit in b['matches']), authorization_context)
     return {"sessions": sessions, "total": total, "session_count": len(sessions)}
 
 
@@ -1182,7 +1184,11 @@ def find_in_session(
                 count = normalized.lower().count(needle)
                 if count <= 0:
                     continue
+                if message_quotes.KEY in entry['content']:
+                    entry['session_id'] = session_id
+                    message_quotes.project(conn, [entry], authorization_context)
                 matched.append({'message_id': entry['id'], 'count': count,
+                                **({'quote': entry['quote']} if 'quote' in entry else {}),
                                 **revisions.take(entry['content'], session_id, entry['type'])})
                 total += count
     finally:
@@ -1294,11 +1300,12 @@ def append(
     linked_notice = resolved_type == NOTIFY_TYPE and (
         session_id == WORKSPACE_NOTICE_SESSION_ID or (metadata or {}).get("event") == "backend_failure"
     )
-    return _row_to_payload(
+    row = _row_to_payload(
         payload,
         include_local_error_detail=include_local_error_detail,
         conn=conn if linked_notice else None,
     )
+    return message_quotes.project(conn, [row])[0]
 
 
 def get_message(
@@ -1308,6 +1315,7 @@ def get_message(
     session_id: Optional[str] = None,
     include_local_error_detail: bool = False,
     plain_quota: bool = True,
+    authorization_context=None,
 ) -> Optional[dict[str, Any]]:
     """Load one message by id, optionally requiring its owning session."""
 
@@ -1320,6 +1328,7 @@ def get_message(
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
     row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
+    message_quotes.project(conn, [row], authorization_context)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -1371,7 +1380,7 @@ def get_native_message(
     if row is None:
         return None
     payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
-    return assistant_history.present_message_authors(conn, [payload])[0]
+    return assistant_history.present_message_authors(conn, message_quotes.project(conn, [payload]))[0]
 
 
 def reset_read_on_promotion(previous_type: str, message_type: str, session_id: str | None) -> bool:
@@ -2954,4 +2963,4 @@ def list_messages_for_inbox_scope(
     )
     revisions = revision_display.Projection(conn)
     rows = [_row_to_payload(dict(row), revisions=revisions) for row in conn.execute(query).mappings().all()]
-    return assistant_history.present_message_authors(conn, rows)
+    return assistant_history.present_message_authors(conn, message_quotes.project(conn, rows))

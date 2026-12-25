@@ -65,7 +65,8 @@ def send(engine, sid, context, payload, reader, author, language):
     except (ValueError, TypeError, AttributeError):
         raise topic_list.ListError(400, 'invalid_answer') from None
     client_id = answer.operation_id if answer and not answer.legacy else metadata.get('client_message_id')
-    key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=media,
+    from storage import message_quotes
+    key = deliveries.composer_delivery_key(sid, reader, client_id, text=text, content=media, quote=payload.get('quote'),
         answer_to=answer.request_id if answer else None, message_kind='quick_reply' if answer else 'original', voice=voice)
     with engine.begin() as conn:
         reserve_write_lock(conn)
@@ -83,7 +84,7 @@ def send(engine, sid, context, payload, reader, author, language):
             row = messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=mid)
             if not row or row['session_id'] != sid:
                 raise Refused('message_unavailable')
-            return dict(row, duplicate=True, _draft=deliveries.get_draft_state(conn, sid)), old
+            return dict(row, duplicate=True, _draft=deliveries.get_draft_state(conn, sid, context)), old
         if attachments:
             from core.workbench_media import upload_cards
 
@@ -102,8 +103,11 @@ def send(engine, sid, context, payload, reader, author, language):
             facts['input'] = 'voice'
         if record := web_push_authorization_context_record(reader, context):
             facts[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [record]
+        display = {'attachments': cards} if attachments else {}
+        if payload.get('quote') is not None:
+            display[message_quotes.KEY] = message_quotes.capture(conn, sid, payload['quote'])
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='user',
-                                      text=text, content={'attachments': cards} if attachments else None,
+                                      text=text, content=display,
                                       author_id=author, metadata=facts, native_message_id=mid)
         invite = not session['title'] and not session['metadata'].get('title_source')
         delivery = topics.admit_owner_input(conn, target, sid, room, title, mid, text, invite_title=invite,
@@ -121,7 +125,7 @@ def send(engine, sid, context, payload, reader, author, language):
         if not answer and payload.get('keep_draft') is not True:
             deliveries.set_draft(conn, sid, None)
             row['_draft_advanced'] = True
-        row['_draft'] = deliveries.get_draft_state(conn, sid)
+        row['_draft'] = deliveries.get_draft_state(conn, sid, context)
         return row, delivery
 
 

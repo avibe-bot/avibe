@@ -103,6 +103,36 @@ def history(engine, sid):
             messages.c.session_id == sid).order_by(messages.c.created_at, messages.c.id))]
 
 
+def test_topic_voice_quoting_uses_only_the_visible_topic_and_separates_duplicate_keys(talk, partner):
+    engine, owner, wakes = talk
+    sid = create(owner)
+    original = send(owner, sid, text='First line\nThen some   words')
+    url = f'/api/sessions/{sid}/messages'
+    body = {'text': 'Question', 'metadata': {'input': 'voice', 'client_message_id': 'two'}}
+
+    def ask(mid, selection):
+        response = owner('POST', url, payload={**body, 'quote': {'message_id': mid, 'text': selection}})
+        assert response.status_code == 200, response.text
+        return response.get_json()
+
+    assert ask(original['id'], 'pending')['quote_dropped']
+    tid = start(engine, [wakes[0]])
+    with engine.begin() as conn:
+        accept(conn, tid)
+    assert end(engine, tid)
+    other = send(owner, create(owner), text='Other conversation')
+    row = ask(original['id'], 'some words')
+    assert row['quote']['text'] == 'some words'
+    assert row['quote']['author'] == 'user' and row['quote']['number'] is None
+    assert ask(original['id'], 'some words')['id'] == row['id']
+    assert ask(original['id'], 'not present')['quote']['text'] == 'First line'
+    dropped = ask(other['id'], None)
+    assert dropped['quote_dropped'] and 'quote' not in dropped and dropped['text'] == 'Question'
+    assert len({wake['id'] for wake in wakes}) == 6
+    history = owner('GET', url).get_json()['messages']
+    assert [item['quote']['text'] for item in history if 'quote' in item] == ['some words', 'First line']
+
+
 def start(engine, rows, tid='turn_topic'):
     with engine.begin() as conn:
         store.claim_start_batch(conn, turn_id=tid, session_id=rows[0]['session_id'], backend='vibey',

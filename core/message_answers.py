@@ -77,6 +77,9 @@ def parse(payload: dict) -> Answer | None:
     ):
         raise ValueError("invalid_answer")
     fingerprint = [target, rev, bool(quick), text]
+    if payload.get('quote') is not None:
+        from storage.message_quotes import request_key
+        fingerprint.append({'quote': hashlib.sha256(json.dumps(request_key(payload['quote'])).encode()).hexdigest()})
     if files:
         # Same ordered media identity as the composer; preserve released text-only fingerprints byte for byte.
         fingerprint.append(hashlib.sha256(json.dumps([f['token'] for f in files]).encode()).hexdigest())
