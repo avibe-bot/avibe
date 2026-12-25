@@ -261,13 +261,28 @@ def cmd_show_new(args):
         return 1
 
 
+def _show_session_id(args, *, help_command: str) -> str:
+    """Whose page a command works on: a Session, or a topic of the partner."""
+    from vibe import cli
+    from core.show_pages import require_show_page_room
+
+    session_id = cli._resolve_caller_session_id(args, help_command=help_command)
+    store = _load_show_page_store(read_only=True)
+    try:
+        with store.engine.connect() as conn:
+            require_show_page_room(conn, session_id)
+    finally:
+        store.close()
+    return session_id
+
+
 def cmd_show_path(args):
     from vibe import cli
     from core.show_pages import ensure_show_page_dir
 
     store = _load_show_page_store()
     try:
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show path --help")
+        session_id = _show_session_id(args, help_command="vibe show path --help")
         page = store.ensure(session_id)
         page_dir = ensure_show_page_dir(session_id)
         cli._print_json(_show_workspace_result(page, page_dir))
@@ -295,7 +310,7 @@ def cmd_show_status(args):
 
     store = _load_show_page_store(read_only=True)
     try:
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show status --help")
+        session_id = _show_session_id(args, help_command="vibe show status --help")
         page = store.get(session_id)
         if page is None:
             raise cli.TaskCliError(
@@ -334,7 +349,7 @@ def cmd_show_update(args):
     store = _load_show_page_store()
     try:
         extra: dict = {}
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show update --help")
+        session_id = _show_session_id(args, help_command="vibe show update --help")
 
         if getattr(args, "rotate_share", False):
             updated, previous_share_id = store.rotate_share(session_id)
@@ -750,7 +765,7 @@ def cmd_show_mark(args):
     page_store = ShowPageStore()
     event_store = ShowSessionEventStore()
     try:
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show mark --help")
+        session_id = _show_session_id(args, help_command="vibe show mark --help")
         page = page_store.ensure(session_id)
         target = _show_mark_target(args)
         body = _read_cli_text_argument(
@@ -816,7 +831,7 @@ def cmd_show_reply(args):
     page_store = ShowPageStore()
     event_store = ShowSessionEventStore()
     try:
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show reply --help")
+        session_id = _show_session_id(args, help_command="vibe show reply --help")
         annotation = event_store.get_annotation_event(session_id, args.show_event_id)
         if annotation is None:
             recent_ids = event_store.recent_annotation_event_ids(session_id)
@@ -887,7 +902,7 @@ def cmd_show_marks(args):
     cli._ensure_cli_sqlite_state()
     event_store = ShowSessionEventStore(read_only=True)
     try:
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show marks --help")
+        session_id = _show_session_id(args, help_command="vibe show marks --help")
         page_request = cli._page_request_from_args(args, help_command="vibe show marks --help")
         marks = [_show_mark_listing(mark) for mark in event_store.active_marks(session_id)]
         page = page_sequence(marks, page_request)
@@ -913,7 +928,7 @@ def cmd_show_unmark(args):
 
     event_store = ShowSessionEventStore()
     try:
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show unmark --help")
+        session_id = _show_session_id(args, help_command="vibe show unmark --help")
         active_marks = event_store.active_marks(session_id)
         results = []
         succeeded = 0
@@ -988,7 +1003,7 @@ def cmd_show_event(args):
     page_store = ShowPageStore()
     event_id_for_retry = None
     try:
-        session_id = cli._resolve_caller_session_id(args, help_command="vibe show event --help")
+        session_id = _show_session_id(args, help_command="vibe show event --help")
         page = page_store.ensure(session_id)
         payload = _read_event_json_argument(args.event_json, args.event_json_file)
         if args.type:
@@ -1043,7 +1058,7 @@ def cmd_show_annotate(args):
     page_store = ShowPageStore()
     event_store = None
     try:
-        session_id = cli._resolve_caller_session_id(
+        session_id = _show_session_id(
             args,
             help_command="vibe show annotate --help",
         )

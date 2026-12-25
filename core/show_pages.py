@@ -674,7 +674,7 @@ def require_show_page_management(
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_member_or_owner(context):
+    if not _may_manage(connection, session_id, context):
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
@@ -688,7 +688,7 @@ def require_show_page_sharing_control(
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_member_or_owner(context):
+    if not _may_manage(connection, session_id, context):
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
@@ -702,14 +702,28 @@ def require_show_page_access_management(
 
     session_id = validate_session_id(session_id)
     context = _resolve_resource_access_context(user_context)
-    if not _instance_member_or_owner(context):
+    if not _may_manage(connection, session_id, context):
         raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
 
 
-def _instance_member_or_owner(context: Any) -> bool:
-    """The /show Workbench management capability is the Instance Member role."""
+def _may_manage(connection: Connection, session_id: str, context: Any) -> bool:
+    """The /show Workbench management capability is the Instance Member role. A partner's topic is its Owner's."""
 
-    return bool(context is not None and context.has_role("member"))
+    return bool(context is not None and context.has_role("member")) and _reads_room(connection, session_id, context)
+
+
+def _reads_room(connection: Connection, session_id: str, context: Any) -> bool:
+    from storage import project_access_service
+    from storage.agent_session_rows import is_partner_topic
+
+    return not is_partner_topic(session_id) or project_access_service.can_read_partner_topic(connection, context)
+
+
+def require_show_page_room(connection: Connection, session_id: str, *, user_context: Any = None) -> None:
+    """For the commands of a partner: it works on the page of a topic only on behalf of who may read that topic."""
+
+    if not _reads_room(connection, session_id, _resolve_resource_access_context(user_context)):
+        raise ShowPageError("There is no such topic.", code="room_not_found")
 
 
 def private_url(session_id: str, *, config: V2Config | None = None) -> str | None:
@@ -1165,14 +1179,10 @@ class ShowPageStore:
                 clauses.append(show_pages.c.offline_at.is_not(None))
             statement = statement.where(or_(*clauses))
         statement = statement.order_by(show_pages.c.updated_at.desc(), show_pages.c.session_id.asc())
-        from storage import project_access_service
-        from storage.agent_session_rows import is_partner_topic
-
+        context = _resolve_resource_access_context(user_context)
         with self.engine.connect() as conn:
-            rows = conn.execute(statement).mappings().all()
-            # The page of a partner's topic is seen by who sees the topic.
-            topics = project_access_service.can_read_partner_topic(conn, _resolve_resource_access_context(user_context))
-        return page_sequence([_page_from_row(row) for row in rows if topics or not is_partner_topic(row["session_id"])], page_request)
+            rows = [row for row in conn.execute(statement).mappings().all() if _reads_room(conn, row["session_id"], context)]
+        return page_sequence([_page_from_row(row) for row in rows], page_request)
 
     def read_session_display_meta(self, session_ids: list[str]) -> dict[str, dict[str, str | None]]:
         """Read Show Page session display metadata on this store's pooled SQLite engine."""

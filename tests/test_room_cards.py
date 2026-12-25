@@ -194,3 +194,33 @@ async def test_a_topic_has_a_show_page_and_its_marks_are_said_there(talk, manage
         finally:
             store.close()
     assert len(shown(owner, PERSON)) == 1
+
+
+@pytest.mark.parametrize('role', ['owner', 'member'])
+def test_a_partner_works_on_the_page_of_a_topic_only_for_who_may_read_it(talk, monkeypatch, capsys, role):  # noqa: F811
+    from core.show_pages import ShowPageError, ShowPageStore
+    from vibe.authorization import AuthorizationContext, invocation_authority
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    monkeypatch.setattr(cli, '_prewarm_show_page_session_best_effort', lambda *a, **k: None)
+    monkeypatch.setenv('AVIBE_SESSION_ID', PERSON)
+    engine, owner, _ = talk
+    here = create(owner, 'main')
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
+    who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True,
+                               instance_access_source='owner' if role == 'owner' else 'email')
+    with invocation_authority(who):
+        for command in (['path'], ['status'], ['marks'], ['mark', 'intro', '--message', 'Look'],
+                        ['annotate', '--on'], ['update', '--visibility', 'public']):
+            args = cli.build_parser().parse_args(['show', *command, '--topic', here])
+            code = getattr(cli, f'cmd_show_{command[0]}')(args)
+            said = capsys.readouterr()
+            assert (code == 0) == (role == 'owner') and ('room_not_found' in said.err) == (role == 'member'), (command, said)
+    store = ShowPageStore()
+    try:
+        assert store.get(here).visibility == ('public' if role == 'owner' else 'private')
+        if role == 'member':  # Nor past the door of the commands.
+            with pytest.raises(ShowPageError):
+                store.update_visibility(here, 'public', user_context=who)
+    finally:
+        store.close()
