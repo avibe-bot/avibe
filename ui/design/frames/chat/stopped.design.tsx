@@ -4,12 +4,12 @@
 //                       above the input, which says so
 //   broken              the connection broke in the middle: what was written stays (Vibey), and the
 //                       failure line opens with 「中断了」 where it says 「通知」 today, with the reason and Retry
-//   unanswered(-topic)  the partner's work ended without an answer: one small line right under his
-//                       message, where 「还没送达」 stands, in the main chat and in a topic
-//   unanswered-line(-topic)  the same fact as a quiet line where the answer would have stood, in the
-//                       look of 「已停止」: both say that the work ended and nothing is left to do
+//   unanswered(-topic)  the partner's work ended without an answer: the same quiet line, where the
+//                       answer would have stood, in the main chat and in a topic
 //   goes-on             a run broke off and the Session goes on by itself: the quiet line that says so,
 //                       then the answer
+// Three forms, three meanings. How work ended or went on is one quiet centred line with its time; what he
+// can act on carries its button; what is still in his hands stands at the input.
 // Nothing here is new markup; each line is a shipped one carrying the proposed words, until the rows have
 // types and fields of their own:
 //   the quiet line       the shipped line of a changed profile (`bot_profile_changed`, ui/design:
@@ -18,8 +18,6 @@
 //   the box              the shipped queue strip holding a message for an explicit send, its title and
 //                        its hint proposed through the `copy` fixture
 //   the failure line     the shipped notice, its label proposed through `copy`
-//   the line under his message  the shipped 「还没送达」 mark, its words proposed through `copy`; it shows
-//                        after five seconds, hence `wait`
 // Every sentence in the conversations is made up.
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
@@ -38,15 +36,14 @@ const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 // ----- The words -----
 
 const STOPPED = pick('已停止', 'Stopped');
-const GOES_ON = pick('前面有一轮出错中断了，接着做没做完的。', 'An earlier run broke off with an error. Going on with what was still open.');
-const UNANSWERED = { zh: '这一轮结束了，没有回答', en: 'This run ended without an answer.' };
+const GOES_ON = pick('前面有一轮出错中断了，接着做没做完的。', 'An earlier run broke off. Finishing what was still open.');
+const UNANSWERED = pick('结束了，没有回答', 'Ended without an answer');
 const copy = {
   interrupted: { 'chat.notifyLabel': { zh: '中断了', en: 'Interrupted' } },
   earlyStop: {
     'chat.queue.retryRequired': { zh: '已停止，还没发出 · {{count}}', en: 'Stopped before sending · {{count}}' },
     'chat.queue.retryHint': { zh: '点「立即发送」就会发出，也可以撤回到输入框。', en: 'Press "Send now" to send it, or move it back to the input.' },
   },
-  unanswered: { 'bots.conversation.undelivered': UNANSWERED },
 };
 
 // ----- The main chat -----
@@ -144,45 +141,34 @@ const topic = (messages: WorkbenchMessage[]): WorkbenchFixtures =>
 // ----- The frames -----
 
 const size = { width: 390, height: 844, status: 'proposed' as const };
-const inMain = (name: string, title: string, fixtures: WorkbenchFixtures, other: Partial<FrameSpec> = {}): FrameSpec => ({
+const inMain = (name: string, title: string, fixtures: WorkbenchFixtures): FrameSpec => ({
   name,
   title: `回答没有来 · ${title}（手机 390px）`,
   ...size,
   route: '/chat/ses_main',
   fixtures,
   render: () => <PhoneConversation />,
-  ...other,
 });
-const inTopic = (name: string, title: string, fixtures: WorkbenchFixtures, other: Partial<FrameSpec> = {}): FrameSpec => ({
+const inTopic = (name: string, title: string, fixtures: WorkbenchFixtures): FrameSpec => ({
   name,
   title: `回答没有来 · ${title}（手机 390px）`,
   ...size,
   route: chatRoute(TOPIC_ID),
   fixtures,
   render: chatPhone,
-  ...other,
 });
-/** The shipped mark under his message shows once it has lasted five seconds. */
-const afterTheMark = { wait: 5600 };
 
 const designFrames = frames([
   inMain('stopped-phone', '按了停止', mainChat([...before, ask, quiet('m_stopped', STOPPED)])),
   inMain('early-stop-phone', '按了停止，消息还没被接走', { ...mainChat(before, [heldAsk]), copy: copy.earlyStop }),
   inMain('broken-phone', '连接断了，写了一半', { ...mainChat([...before, ask, half, broken]), copy: copy.interrupted }),
-  inMain('unanswered-phone', '伙伴没有回答：他的消息下面', { ...mainChat([...before, { ...ask, delivery_pending: true }]), copy: copy.unanswered }, afterTheMark),
+  inMain('unanswered-phone', '伙伴结束了，没有回答', mainChat([...before, ask, quiet('m_unanswered', UNANSWERED)])),
   inTopic(
     'unanswered-topic-phone',
-    '话题里，伙伴没有回答：他的消息下面',
-    { ...topic([...topicBefore, userSays(topicAsk, 3, { delivery_pending: true })]), copy: copy.unanswered },
-    afterTheMark,
+    '话题里，伙伴结束了，没有回答',
+    topic([...topicBefore, userSays(topicAsk, 3), message('system', 'notify', UNANSWERED, 1, { metadata: { event: 'bot_profile_changed' } })]),
   ),
   inMain('goes-on-phone', '出错中断之后，自己接着做', mainChat([...before, ask, quiet('m_goes_on', GOES_ON, 2), whole])),
-  inMain('unanswered-line-phone', '伙伴没有回答：安静的一行', mainChat([...before, ask, quiet('m_unanswered', pick(UNANSWERED.zh, UNANSWERED.en))])),
-  inTopic(
-    'unanswered-line-topic-phone',
-    '话题里，伙伴没有回答：安静的一行',
-    topic([...topicBefore, userSays(topicAsk, 3), message('system', 'notify', pick(UNANSWERED.zh, UNANSWERED.en), 1, { metadata: { event: 'bot_profile_changed' } })]),
-  ),
 ]);
 
 export default designFrames;
