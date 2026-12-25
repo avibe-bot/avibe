@@ -4,7 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import type { ComposerProps } from './Composer';
@@ -44,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   insertTarget: undefined as unknown,
   canManageBots: true,
   partnerStatus: {} as Record<string, 'running' | 'idle'>,
+  askInNew: null as null | ((text: string) => void),
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -144,6 +145,11 @@ vi.mock('./useSessionActions', () => ({
   }),
 }));
 
+vi.mock('./SelectionQuoteToolbar', () => ({
+  SelectionQuoteToolbar: ({ onAskInNew }: { onAskInNew?: (text: string) => void }) => { mocks.askInNew = onAskInNew ?? null; return null; },
+}));
+vi.mock('../../lib/topicList/useTopicListEnabled', () => ({ useTopicListEnabled: () => true }));
+
 vi.mock('./ShowPageLaunchControl', () => ({
   ShowPageLaunchControl: () => <button type="button" data-testid="show-page-launch">show page</button>,
 }));
@@ -207,6 +213,7 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
+import { readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
 
 const TOPIC = 'topk7m2x9qf4c';
 const cso = {
@@ -228,6 +235,11 @@ const message = (id: string, session: string, fields: Partial<WorkbenchMessage>)
   text: '', content: {}, metadata: {}, created_at: '2026-12-25T01:00:00Z', updated_at: '2026-12-25T01:00:00Z',
   delivered_at: '2026-12-25T01:00:00Z', read_at: null, ...fields,
 } as WorkbenchMessage);
+
+const Address = () => {
+  const { pathname, search } = useLocation();
+  return <output data-testid="address">{pathname + search}</output>;
+};
 
 const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: WorkbenchMessage[], foreground: 'running' | 'idle' = 'idle') => {
   const row = {
@@ -251,6 +263,7 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     <MemoryRouter initialEntries={[`/chat/${session.id}`]}>
       <Routes>
         <Route path="/chat/:sessionId" element={<ChatPage />} />
+        <Route path="*" element={<Address />} />
       </Routes>
     </MemoryRouter>,
   );
@@ -386,6 +399,20 @@ describe('a topic with a partner', () => {
   it('names who is busy while the partner works on it', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     expect(await screen.findByText('bots.conversation.busy')).toBeTruthy();
+  });
+
+  it.each([
+    ['a topic', topic, `/topics/new?with=cso`],
+    ['a topic in a Project', { ...topic, project_id: 'p1' }, '/topics/new?with=cso&project=p1'],
+  ])('asks about a passage in a new topic with the same partner, from %s', async (_name, session, address) => {
+    mount(session, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    await act(async () => { mocks.askInNew!('the old tokens'); });
+    expect(screen.getByTestId('address').textContent).toBe(address);
+    const who = 'project_id' in session ? 'cso@p1' : 'cso';
+    expect(readNewTopicDraft(who).trim()).toBe('"the old tokens"');
+    expect(mocks.api.forkSession).not.toHaveBeenCalled();
+    writeNewTopicDraft(who, '');
   });
 
   it('resets the partner from a topic, and says that it forgets all its topics', async () => {

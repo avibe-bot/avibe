@@ -76,6 +76,8 @@ import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import type { TopicPlace } from '../../lib/topicList/types';
 import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
 import { isMovableTopicSession } from './topics/topicMenuPolicy';
+import { newTopicAddressee, readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
+import { newTopicPath } from './topics/newTopicPath';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -614,9 +616,24 @@ export const ChatPage: React.FC = () => {
     (text: string) => composerRef.current?.appendText(quoteText(text) + ' '),
     [],
   );
+  const topicListEnabled = useTopicListEnabled();
+  // Whom a new topic about this passage is with. A partner is asked itself, never a copy of it.
+  const askedPartner = topicListEnabled && canManageBots
+    ? (partnerTopic ? topicPartner : mainChat ? botForSession(sessionId)?.handle ?? null : null)
+    : null;
+  const askedProjectId = partnerTopic ? session?.project_id ?? null : null;
   const askInNewSession = useCallback(
     async (text: string) => {
       if (!sessionId) return;
+      if (askedPartner) {
+        // Beside this one, in the same Project. It begins only with what he sends.
+        const place = { partner: askedPartner, projectId: askedProjectId };
+        const who = newTopicAddressee(place.partner, place.projectId);
+        const begun = readNewTopicDraft(who).trimEnd();
+        writeNewTopicDraft(who, (begun ? `${begun}\n\n` : '') + quoteText(text) + ' ');
+        navigate(newTopicPath(place));
+        return;
+      }
       try {
         const forked = await api.forkSession(sessionId);
         if (!forked?.id) return;
@@ -634,7 +651,7 @@ export const ChatPage: React.FC = () => {
         showToast(t('chat.selection.askFailed'), 'error');
       }
     },
-    [sessionId, api, navigate, showToast, t],
+    [sessionId, askedPartner, askedProjectId, api, navigate, showToast, t],
   );
   // Null target hides that sidebar action unless the composer is actually
   // mounted + insertable: a chat is open (sessionId), its session has loaded
@@ -676,7 +693,6 @@ export const ChatPage: React.FC = () => {
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
   const reviseLatestEnabled = useReviseLatestEnabled();
-  const topicListEnabled = useTopicListEnabled();
   const [moveDialogSessionId, setMoveDialogSessionId] = useState<string | null>(null);
   const chatSurfaceVisible =
     pagePresented &&
@@ -5340,7 +5356,7 @@ export const ChatPage: React.FC = () => {
           provisionRequestsByMessage={provisionPlacement.byMessageId}
           onVaultRequestResolved={refreshVaultRequests}
           onQuoteSelection={quoteSelectionToComposer}
-          onAskInNewSession={partnerTopic ? undefined : askInNewSession}
+          onAskInNewSession={botConversation && !askedPartner ? undefined : askInNewSession}
           readOnly={!writable}
           followingTailRef={followingTailRef}
           showHarnessMessages={details.harnessMessages}
