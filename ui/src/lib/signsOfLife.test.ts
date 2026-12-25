@@ -14,7 +14,7 @@ describe('signs of life in this window', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     window.dispatchEvent(new Event('keydown'));
   });
-  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
   const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
 
   it('counts as in use for a while after the last one, and no longer', () => {
@@ -63,7 +63,8 @@ describe('signs of life in this window', () => {
     expect(isWindowInUse()).toBe(true);
   });
 
-  it.each([['/chat/ses1', false], ['/inbox', true]])('loaded at %s, takes the first chat that opens for one: %s', async (path, counts) => {
+  it.each([['/chat/ses1', false, false], ['/inbox', false, true], ['/', false, true], ['/', true, false]])('loaded at %s (home screen app: %s), takes the first chat that opens for one: %s', async (path, standalone, counts) => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: standalone && query.includes('standalone') }));
     // The module comes with the first chat, so the address has moved on by then.
     vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ name: `http://localhost${path}`, type: 'reload' } as unknown as PerformanceEntry]);
     window.history.replaceState(null, '', '/chat/ses1');

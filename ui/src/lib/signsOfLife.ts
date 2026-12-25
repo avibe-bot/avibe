@@ -7,6 +7,8 @@
  * that did not move the pointer: browsers send one when the page changes under a mouse at rest.
  */
 
+import { isStandalonePwa } from './platform';
+
 /** This long after its last sign of life a window still counts as in use. The one place for the number. */
 export const IN_USE_MS = 20_000;
 
@@ -42,8 +44,10 @@ if (typeof window !== 'undefined') {
   if (navigation?.type !== 'reload') lastSignAt = Date.now();
 }
 
-// The chat this page came up with, if it came up with one: the load has spoken for it.
-let loadedWithAChat = /^https?:\/\/[^/]+\/chat\//.test(navigation?.name ?? globalThis.location?.href ?? '');
+// The chat this page came up with, if it came up with one: the load has spoken for it. The app on an
+// iPhone's home screen loads at its root and goes to the last chat by itself.
+const loadedPath = navigation?.name ? new URL(navigation.name).pathname : globalThis.location?.pathname ?? '';
+let loadedWithAChat = loadedPath.startsWith('/chat/') || (loadedPath === '/' && typeof window !== 'undefined' && isStandalonePwa());
 
 /** A chat opens in this window. Somebody did that, also from a notification with nothing moving in the
  *  window itself; only the one the page loaded with may have come up by itself. */
