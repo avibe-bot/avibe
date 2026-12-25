@@ -32,8 +32,7 @@ def test_only_one_content_free_ending_in_main(talk, management_http, published, 
     engine, owner, wakes = talk
     with engine.begin() as conn:
         # A different sender in main must never inherit a topic notification.
-        messages_service.append(conn, session_id='ses_main', scope_id=None, platform='avibe', author='user',
-                                message_type='user', text='Earlier', metadata={'_web_push_user_key': 'earlier-member'})
+        _earlier_member(conn)
     topics = [create(owner, 'main') for _ in range(2 if rooms == 'two_topics' else 1)]
     questions = [send(owner, sid, 'PrivateQuestion') for sid in topics]
     rows = list(wakes)
@@ -86,8 +85,7 @@ def test_only_one_content_free_ending_in_main(talk, management_http, published, 
     assert [call.args[0]['id'] for call in push.call_args_list] == [notice['id']]
     with engine.connect() as conn:
         assert messages_service.session_unread_summary(conn, 'ses_main')['unread_count'] == 1
-        original = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == questions[0]['id']))
-        assert web_push_notifications._web_push_user_keys_for_message(conn, notice['id']) == [json.loads(original)['_web_push_user_key']]
+        _assert_topic_sender(conn, questions[0], notice)
     if ending == 'failure':
         assert notice['text'] == 'The model provider is overloaded. Try again in a moment.'
     assert notice_retryable(notice) == ('main' in rooms)
@@ -100,7 +98,7 @@ def test_only_one_content_free_ending_in_main(talk, management_http, published, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case', ['topic', 'mixed', 'steering'])
+@pytest.mark.parametrize('case', ['topic', 'mixed', 'steering', 'marked'])
 async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk, management_http, published, case):
     import asyncio
     from types import SimpleNamespace
@@ -108,6 +106,7 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
     from dataclasses import replace
     from core.backend_failure import emit_backend_failure
     from core.message_output import terminal_turn_output
+    from storage import turn_speech
     from tests.test_quota_episode import _accept, _manager
 
     engine, owner, wakes = talk
@@ -118,14 +117,19 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_main').values(
             agent_backend='vibey', model='fixture-model'))
+        if case == 'marked':
+            turn_speech.set_enabled(conn, 'ses_main', True)
+            _earlier_member(conn)
     if case == 'steering':
         context, tid = await _accept(gate, 'ses_main', 'public question')
         send(owner, sid, 'PrivateQuestion')
         steer = wakes[0]
         context.platform_specific.pop('agent_session_id', None)
     else:
-        send(owner, sid, 'PrivateQuestion')
+        question = send(owner, sid, 'PrivateQuestion')
         context, tid = await _start_topic(gate, engine, 'ses_main', wakes[0])
+        if case == 'marked':
+            context.platform_specific['speaks_by_send'] = True
         steer = main_delivery(engine) if case == 'mixed' else None
     if steer:
         with run_update_event_transaction(engine) as conn:
@@ -136,8 +140,8 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
                 assert store.materialize_acceptance(conn, delivery_id=steer['id'], expected_attempt_id='steer',
                                                     turn_id=tid, evidence={'kind': 'accepted'})
     output = replace(terminal_turn_output(), metadata={'error_kind': 'overloaded'})
-    await emit_backend_failure(gate.controller, context, 'vibey', 'PrivateDiagnostic', display_text='PrivateQuestion',
-                               output=output)
+    display = 'The model provider is overloaded. Try again in a moment.' if case == 'marked' else 'PrivateQuestion'
+    await emit_backend_failure(gate.controller, context, 'vibey', 'PrivateDiagnostic', display_text=display, output=output)
     recovery.assert_not_awaited()
     for _ in range(150):
         if any(e == 'message.new' and r.get('type') == 'notify' for e, r in published):
@@ -150,6 +154,12 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
     assert 'Private' not in str((live, shared)) and sid not in str((live, shared))
     assert notice['text'] == 'The model provider is overloaded. Try again in a moment.'
     assert notice_retryable(notice) == (case != 'topic')
+    if case == 'marked':
+        assert notice['metadata']['retry_owner_only'] is True
+        assert question['id'] not in str((live, shared)) and '_web_push_' not in str((live, shared))
+        with engine.connect() as conn:
+            _assert_topic_sender(conn, question, notice)
+            assert messages_service.session_unread_summary(conn, 'ses_main')['unread_count'] == 1
 
 
 def test_old_topic_errors_are_not_unread(talk):
@@ -163,7 +173,24 @@ def test_old_topic_errors_are_not_unread(talk):
     assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 0
 
 
-def test_quota_trial_keeps_the_private_retry_boundary(talk, management_http):
+def _earlier_member(conn):
+    messages_service.append(conn, session_id='ses_main', scope_id=None, platform='avibe', author='user',
+                            message_type='user', text='Earlier', metadata={'_web_push_user_key': 'remote:member-1'})
+
+
+def _assert_topic_sender(conn, question, notice):
+    original = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == question['id']))
+    assert web_push_notifications._web_push_user_keys_for_message(conn, notice['id']) == [json.loads(original)['_web_push_user_key']]
+
+
+def _failure(conn, tid):
+    return messages_service.append(conn, session_id='ses_main', scope_id=None, platform='avibe', source='agent',
+        author='agent', message_type='notify', text='failed', metadata={
+            'backend': 'vibey', 'event': 'backend_failure', 'failure_id': 'turn:' + tid, 'turn_id': tid})
+
+
+@pytest.mark.parametrize('way', ['retry', 'quota'])
+def test_retry_or_quota_trial_keeps_the_private_sender_and_retry_boundary(talk, management_http, way):
     from storage import turn_speech
 
     engine, owner, wakes = talk
@@ -171,20 +198,33 @@ def test_quota_trial_keeps_the_private_retry_boundary(talk, management_http):
     sid = create(owner, 'main')
     with engine.begin() as conn:
         turn_speech.set_enabled(conn, main, True)
-    send(owner, sid)
-    tid = accept_with_topic_steer(engine, main_delivery(engine), wakes[0])
-    with run_update_event_transaction(engine) as conn:
-        assert store.terminalize_turn(conn, tid, outcome='failed', settled_by='result', evidence_kind='terminal_result',
-                                      evidence=_evidence(backend='vibey'))['changed']
-    with engine.connect() as conn:
-        trial = quota_continuations.pending(conn, main)
-        assert trial and quota_continuations.latest_cut_turn_id(trial) == tid
-    again = start(engine, [trial], tid='quota_trial')
+        _earlier_member(conn)
+    question = send(owner, sid)
+    if way == 'retry':
+        tid = start(engine, wakes)
+        with engine.begin() as conn:
+            assert accept(conn, tid)
+            first = _failure(conn, tid)
+        with run_update_event_transaction(engine) as conn:
+            assert store.terminalize_turn(conn, tid, outcome='failed', settled_by='terminal_result',
+                                          evidence_kind='terminal_result')['changed']
+        assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': first['id']}).status_code in (200, 202)
+        trial = wakes[-1]
+    else:
+        tid = accept_with_topic_steer(engine, main_delivery(engine), wakes[0])
+        with run_update_event_transaction(engine) as conn:
+            assert store.terminalize_turn(conn, tid, outcome='failed', settled_by='result', evidence_kind='terminal_result',
+                                          evidence=_evidence(backend='vibey'))['changed']
+        with engine.connect() as conn:
+            trial = quota_continuations.pending(conn, main)
+            assert trial and quota_continuations.latest_cut_turn_id(trial) == tid
+    again = start(engine, [trial], tid='again')
     with engine.begin() as conn:
         assert accept(conn, again)
-        notice = messages_service.append(conn, session_id=main, scope_id=None, platform='avibe', source='agent',
-            author='agent', message_type='notify', text='failed', metadata={
-                'event': 'backend_failure', 'failure_id': again, 'turn_id': again})
+        before = messages_service.session_unread_summary(conn, main)['unread_count']
+        notice = _failure(conn, again)
+        _assert_topic_sender(conn, question, notice)
+        assert messages_service.session_unread_summary(conn, main)['unread_count'] == before + 1
         assert notice['metadata']['retry_owner_only'] is True
         assert store.terminalize_turn(conn, again, outcome='failed', settled_by='result', evidence_kind='terminal_result')['changed']
     denied = management_http('member')('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']})

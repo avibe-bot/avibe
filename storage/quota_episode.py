@@ -325,15 +325,19 @@ def _same_wait(receipt: Row, initial: str, owner: str) -> bool:
     return receipt.get("owner") == owner or (initial.startswith("~quota_") and receipt.get("owner") == initial)
 
 
+def topic_question(conn: Connection, delivery: Row) -> str | None:
+    from core.partner_topics import origin
+
+    native = delivery['dedupe_key'].rsplit(':', 1)[-1]
+    return conn.scalar(select(messages.c.id).where(messages.c.platform == 'avibe', messages.c.scope_id.is_(None),
+        messages.c.native_message_id == native, messages.c.session_id == origin(delivery), messages.c.author == 'user'))
+
+
 def _topic_notice(conn: Connection, turn: Row, delivery: Row, text: str, meta: Row) -> Row:
     """Address the sender of the actual question, never an earlier main-chat author."""
-    from core.partner_topics import origin
     from storage import messages_service
 
-    sid = turn['session_id']
-    native = delivery['dedupe_key'].rsplit(':', 1)[-1]
-    original = conn.scalar(select(messages.c.id).where(messages.c.platform == 'avibe', messages.c.scope_id.is_(None),
-        messages.c.native_message_id == native, messages.c.session_id == origin(delivery), messages.c.author == 'user'))
+    sid, original = turn['session_id'], topic_question(conn, delivery)
     row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
         source='agent', message_type='notify', text=text, metadata={'event': 'backend_failure',
             'failure_id': f"turn:{turn['id']}", '_web_push_topic_input': original, **meta})

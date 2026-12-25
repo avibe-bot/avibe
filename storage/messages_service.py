@@ -1310,7 +1310,12 @@ def append(
         from storage.turn_speech import private_retry
 
         if private_retry(conn, row_metadata.get('turn_id')):
-            row_metadata['retry_owner_only'] = True
+            from storage.quota_episode import UNREAD
+            from storage.turn_speech import private_question
+
+            # He asked in a topic and this line is all he hears. Tell him, not an earlier main-chat author.
+            row_metadata.update({'retry_owner_only': True, UNREAD: True,
+                                 '_web_push_topic_input': private_question(conn, row_metadata['turn_id'])})
     payload = {
         "id": (TOPIC_INPUT if private_topic else "") + _new_message_id(),
         "scope_id": scope_id,
