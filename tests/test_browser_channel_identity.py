@@ -53,6 +53,7 @@ from storage.models import agent_sessions, browser_account_links
 from storage.device_channel_registry import settings_writer
 from tests.browser_noise_peer import NoiseInitiator, respond_in_fixture
 from tests.device_channel_fixture import accept_instance_account
+from tests.test_system_secrets import custody as system_custody  # noqa: F401 -- offline system envelopes
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from vibe import browser_channel_custody as custody
 from vibe import browser_channel_identity as identity, remote_access
@@ -168,6 +169,37 @@ def test_registration_discards_a_reply_for_a_previous_pairing(paired_config, mon
     monkeypatch.setattr(remote_access, "_device_json_request", register)
     with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
         identity.register_browser_identity(generation=device_channel_release.browser_account_loaded_generation())
+
+
+def test_registration_keeps_refusal_and_receipt_on_sealed_session_rotation(system_custody, paired_config, monkeypatch):
+    from vibe import browser_channel_setting as setting, system_secrets
+
+    monkeypatch.setattr(setting, 'release_ready', lambda: True)
+    monkeypatch.setattr(device_channel_release, '_browser_account_generation', None)
+    store = system_secrets.SystemSecretStore(allow_remote_access_sealing=True)
+    key = 'sys.remote.vibe_cloud.default.session_secret'
+    store.put_and_commit({key: paired_config.remote_access.vibe_cloud.session_secret})
+    decision = setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+    device_channel_release.configure_browser_channel_at_startup()
+    lifetime = device_channel_release.start_browser_controller()
+    monkeypatch.setattr(remote_access, '_device_json_request', lambda *a, **kw: {'binding_id': 'before', 'key_version': 1})
+    identity.register_browser_identity(generation=lifetime, publish_sequence=1)
+    saved = identity._key_path().read_bytes()
+
+    def rotate_during_put(config, method, suffix, *args, **kwargs):
+        assert (method, suffix) == ('PUT', 'browser-channel-key')
+        store.put_and_commit({key: 'rotated-session'})
+        system_secrets.invalidate_remote_access_cache()
+        return {'binding_id': 'late', 'key_version': 1}
+
+    monkeypatch.setattr(remote_access, '_device_json_request', rotate_during_put)
+    with pytest.raises(MobileError, match='authorization_unavailable') as refused:
+        identity.register_browser_identity(generation=lifetime, publish_sequence=2)
+    assert refused.value.status == 503
+    current = V2Config.load()
+    assert identity.pairing_epoch(current) == decision.transition.scope[2]
+    assert remote_access.device_binding(current) != decision.transition.scope[1]
+    assert identity._key_path().read_bytes() == saved
 
 
 @pytest.mark.parametrize("outcome", ["success", "conflict"])

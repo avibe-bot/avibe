@@ -35,8 +35,13 @@ and a restart that recovers the batch renders the same line. The sources are:
 | Scheduled Task message | `[Harness: Task <task id> "<name>"]` |
 | Task on-failure Agent turn | `[Harness: Task <task id> "<name>" on-failure]` |
 | Webhook | `[Harness: webhook <definition id> "<name>"]` |
-| `vibe agent run` from an Agent shell | `[Harness: agent run <run id> from #<caller session>]` |
-| `vibe agent run` outside an Agent shell | `[Harness: agent run <run id> from the CLI]` |
+| Numbered message from a Bot (`vibe send` / `vibe agent run`) | `[Harness: message from <handle>/<number>]` |
+| Numbered message from a Session (`vibe send` / `vibe agent run`) | `[Harness: message from <session id>/<number>]` |
+| Numbered answer to a prior message | `[Harness: message from <sender>/<number>, answers your <answered>]` |
+| Numbered message outside an Agent shell | `[Harness: message <number> from the CLI]` |
+| Failure notice for a numbered message | `[Harness: your message <number> to <target> did not complete]` |
+| Unnumbered `vibe agent run` from an Agent shell | `[Harness: agent run <run id> from #<caller session>]` |
+| Unnumbered `vibe agent run` outside an Agent shell | `[Harness: agent run <run id> from the CLI]` |
 | Callback of a finished run | `[Harness: callback of run <run id> from #<run's session>]` |
 | Vault request outcome | `[Harness: Vault request <request id>]` |
 | `hook_send` run queued by a release before `vibe hook send` became an Agent run | `[Harness: hook send <run id>]` |

@@ -18,7 +18,7 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_friends, mail_holds, mail_names
+from core import mail, mail_friends, mail_holds, mail_names, mail_quiet
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, blocked, remember_local, validate_peer
@@ -116,6 +116,11 @@ def _arrival_limit(conn: Connection, binding: Binding, peer: Peer, now: datetime
         if oldest:
             retry = max(retry, datetime.fromisoformat(oldest) + window)
     return Wait(retry) if retry > now else None
+
+
+@dataclass(frozen=True)
+class _Submission(Outgoing):
+    answers_quiet: bool = False
 
 
 class PeerMailStore:
@@ -233,7 +238,7 @@ class PeerMailStore:
         if not self._follow(conn, peer):
             return Decision("refused", "unreadable")
         if friend.state == "asked":
-            mail_friends.promote(conn, self.binding, peer.instance_id, display_name=value.subject if confirmation else None)
+            mail_friends.promote(conn, self.binding, peer.instance_id, now, display_name=value.subject if confirmation else None)
         elif confirmation and value.subject and friend.request == value.request and friend.display_name is None:
             # A real letter may have established the friendship before its yes.
             conn.execute(friends.update().filter_by(**asdict(self.binding), instance_id=peer.instance_id)
@@ -256,10 +261,16 @@ class PeerMailStore:
             from_bot=f"{value.from_name}@{peer.instance_id}", to_bot=bot, subject=value.subject,
             date=now.isoformat(), created_at=now.isoformat(), hops=value.hops, size_bytes=len(value.body.encode()),
         )
+        friend = self._friend(conn, peer.instance_id)
+        if friend and friend.blocked_at:
+            envelope = replace(envelope, quiet="blocked")
         empty = not mail._has_unread(conn, bot)
         conn.execute(letters.insert().values(**asdict(envelope), body=value.body, peer_instance_id=peer.instance_id,
                                             peer_message_id=value.message_id, claimed_date=value.date))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
+        if envelope.quiet:
+            mail_quiet.keep(conn, uid, now)
+            return Decision("stored", row_id=uid, receipt=value.receipt)
         mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_name), receipt=value.receipt)
 
@@ -269,6 +280,8 @@ class PeerMailStore:
             now = mail._now()
             conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note").where(
                 limits.c.expires_at <= now.isoformat()))
+            # Hourly local cleanup also runs on failed/paused exchange rounds.
+            mail_quiet.expire(conn, now)
             return mail_holds.expire(conn, self.binding, now)
 
     def has_held(self, recipient_key_id: str) -> bool:
@@ -475,6 +488,11 @@ class PeerMailStore:
                                     (c.local_instance_id == self.binding.local_instance_id)))
             else:
                 sender = mail._sender(conn, session_id)
+                if answering:
+                    f = mail_friends.friends.c
+                    quiet = select(f.instance_id).where(f.backend_origin == c.backend_origin,
+                        f.local_instance_id == c.local_instance_id, f.instance_id == c.target_id, f.blocked_at.is_not(None))
+                    query = query.add_columns(quiet.exists())
                 query = query.add_columns(letters.c.to_addr).join(letters, letters.c.id == c.row_id).where(
                     letters.c.route == "outgoing", letters.c.from_bot == sender)
             row = conn.execute(query).first()
@@ -482,7 +500,9 @@ class PeerMailStore:
                 return None, None
         if answering and session_id is not None and row.state == "failed":
             self.store.acknowledge_failures(sender, session_id, [row.row_id], listed=False)
-        return (Outgoing(*row[:-1]), row.to_addr) if session_id is not None else (Outgoing(*row), None)
+        if session_id is None:
+            return Outgoing(*row), None
+        return (_Submission if answering else Outgoing)(*row[:-1]), row.to_addr
 
     def last_accepted(self) -> datetime | None:
         """Newest acceptance awaiting a possible failure note for this binding."""

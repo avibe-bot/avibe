@@ -218,6 +218,21 @@ def test_merged_hints_use_the_header_addresses_only_for_different_senders(manage
     assert _render(manager, [a, a2]).count(ONE) == 2
 
 
+def test_merged_overtakes_keep_the_sender_address_recorded_at_admission(managers, clock):
+    _, _, engine, _, _ = managers
+    _agent(engine, "A", "ses_news")
+    _agent(engine, "C", "ses_press")
+    _accept(engine, [_agent(engine, "B", "ses_news"), _agent(engine, "D", "ses_press")])
+    with engine.begin() as conn:
+        # The first handle is shadowed by a Session; the second remains routable.
+        for key, number, sender in [("A", 41, "ses_news"), ("C", 42, "press")]:
+            conn.execute(agent_runs.update().where(agent_runs.c.id == key).values(
+                metadata_json=json.dumps(dict(message_number=number, message_sender=sender))))
+        assert harness_delivery.late_task_hints(conn, ["A", "C"], trigger="agent_run") == [
+            ONE[1:-1].replace("this sender", "ses_news"), ONE[1:-1].replace("this sender", "press"),
+        ]
+
+
 def test_second_carry_keeps_first_time_and_separate_bodies(managers, clock):
     manager, _, engine, _, _ = managers
     _agent(engine, "A", "ses_news")
@@ -233,7 +248,7 @@ def test_second_carry_keeps_first_time_and_separate_bodies(managers, clock):
         rendered = _render(manager, rows)
         assert rendered.count("body A") == rendered.count("body C") == rendered.count("[Written ") == 1
         hint = ONE.replace("this sender", "@<bot:news>")
-        assert rendered.index("[The previous Turn failed before handling the messages below.]") < rendered.index(hint)
+        assert rendered.index("[An earlier Turn ended with an error. The messages below may already have been handled.]") < rendered.index(hint)
 
 
 def test_overtake_fault_or_damaged_time_never_blocks_input(managers, clock):

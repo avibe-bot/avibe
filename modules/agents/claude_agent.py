@@ -192,7 +192,7 @@ class ClaudeAgent(BaseAgent):
         self._native_input_receipts: dict[str, list[_ClaudeInputReceipt]] = {}
         self._ambiguous_primary_results: dict[str, object] = {}
         self._steering_input_shutdowns: set[str] = set()
-        self._ambiguous_interrupts: set[str] = set()
+        self._ambiguous_interrupts: dict[str, tuple[Any, str | None]] = {}
         self._steering_closing: set[str] = set()
         self._stop_owned_terminal_keys: set[str] = set()
         self._stop_owned_terminal_epochs: dict[str, int] = {}
@@ -1569,6 +1569,14 @@ class ClaudeAgent(BaseAgent):
                 self._release_service_runtime_turn(context)
 
     def steering_native_turn_id(self, target: ActiveSteerTarget) -> Optional[str]:
+        if (target.runtime_key in self._ambiguous_interrupt_keys()
+                or target.runtime_key in self._steering_closing_keys()
+                or target.runtime_key in self._steering_input_shutdown_keys()):
+            return None
+        return self.interrupt_native_turn_id(target)
+
+    def interrupt_native_turn_id(self, target: ActiveSteerTarget) -> Optional[str]:
+        """An unacknowledged interrupt closes steering, not the live Turn."""
         composite_key = target.runtime_key
         client = self.claude_sessions.get(composite_key)
         receiver_task = self.receiver_tasks.get(composite_key)
@@ -1578,9 +1586,6 @@ class ClaudeAgent(BaseAgent):
             or receiver_task is None
             or receiver_task.done()
             or composite_key not in active_sessions
-            or composite_key in self._steering_closing_keys()
-            or composite_key in self._steering_input_shutdown_keys()
-            or composite_key in self._ambiguous_interrupt_keys()
         ):
             return None
         return f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
@@ -1692,7 +1697,7 @@ class ClaudeAgent(BaseAgent):
             input_shutdowns.discard(composite_key)
         ambiguous_interrupts = getattr(self, "_ambiguous_interrupts", None)
         if ambiguous_interrupts is not None:
-            ambiguous_interrupts.discard(composite_key)
+            ambiguous_interrupts.pop(composite_key, None)
         self._stop_owned_terminal_keys.discard(composite_key)
         if not self._has_synthetic_delivery_pending(composite_key):
             self._synthetic_pending_owners.pop(composite_key, None)
@@ -1864,10 +1869,10 @@ class ClaudeAgent(BaseAgent):
             self._steering_input_shutdowns = shutdowns
         return shutdowns
 
-    def _ambiguous_interrupt_keys(self) -> set[str]:
+    def _ambiguous_interrupt_keys(self) -> dict[str, tuple[Any, str | None]]:
         interrupts = getattr(self, "_ambiguous_interrupts", None)
         if interrupts is None:
-            interrupts = set()
+            interrupts = {}
             self._ambiguous_interrupts = interrupts
         return interrupts
 
@@ -2074,6 +2079,9 @@ class ClaudeAgent(BaseAgent):
     async def handle_stop(self, request: AgentRequest) -> bool:
         composite_key = request.composite_session_id
         if composite_key not in self.claude_sessions:
+            if composite_key in self._ambiguous_interrupt_keys():
+                request.stop_failure_reason = "interrupt_failed"
+                return False
             if self._has_synthetic_delivery_pending(composite_key):
                 # Terminal delivery already owns this turn. There is no native
                 # work left to interrupt and Stop must not steal its receipt.
@@ -2085,6 +2093,10 @@ class ClaudeAgent(BaseAgent):
         client = self.claude_sessions[composite_key]
         payload = getattr(request.context, "platform_specific", None) or {}
         caller_answers = payload.get("suppress_stop_no_active_notice") and not payload.get("report_interrupt_failure")
+        retry_turn = payload.get("retry_interrupt_turn")
+        if not retry_turn and composite_key in self._ambiguous_interrupt_keys():
+            request.stop_failure_reason = "interrupt_failed"
+            return False
         if not hasattr(client, "interrupt"):
             request.stop_failure_reason = "unsupported"
             if caller_answers or get_claude_client_returncode(client) is not None:
@@ -2098,12 +2110,20 @@ class ClaudeAgent(BaseAgent):
             stopped_request = None
             retained_terminal_owner = False
             async with self._steering_lock(composite_key):
+                # Only a fresh press can retry, never a recovery scan. Even a
+                # reused SDK client can have moved on while we waited for steering.
+                ambiguous = self._ambiguous_interrupt_keys().get(composite_key)
+                turn_id = self._current_turn_id(composite_key, request.context)
+                if (ambiguous or retry_turn) and not (
+                    ambiguous and ambiguous[0] is client and retry_turn and retry_turn == ambiguous[1] == turn_id
+                ):
+                    request.stop_failure_reason = "interrupt_failed"
+                    return False
                 if (
                     self.claude_sessions.get(composite_key) is not client
                     or composite_key in self._steering_closing_keys()
-                    or composite_key in self._ambiguous_interrupt_keys()
                 ):
-                    request.stop_failure_reason = "not_active"
+                    request.stop_failure_reason = "interrupt_failed" if ambiguous else "not_active"
                     return False
                 self._steering_closing_keys().add(composite_key)
                 try:
@@ -2119,7 +2139,7 @@ class ClaudeAgent(BaseAgent):
                         self._stop_interrupts.pop(composite_key, None)
                 except Exception:
                     self._steering_closing_keys().discard(composite_key)
-                    self._ambiguous_interrupt_keys().add(composite_key)
+                    self._ambiguous_interrupt_keys()[composite_key] = (client, turn_id)
                     raise
                 stop_epoch = self._advance_steering_stop_epoch(composite_key)
                 # Claim the pending Result owner before releasing the lock. A
@@ -2399,6 +2419,17 @@ class ClaudeAgent(BaseAgent):
                             self._schedule_completed_activity_flush(composite_key, context)
                         continue
 
+                    if type(message).__name__ == "RateLimitEvent":
+                        # This receiver outlives many Turns. Only a subsequent
+                        # failure of this same request can spend this evidence.
+                        pending = self._pending_requests.get(composite_key)
+                        if pending:
+                            info = getattr(message, "rate_limit_info", None)
+                            pending[0]._claude_rejected_window = (
+                                info if getattr(info, "status", None) == "rejected" else None
+                            )
+                            pending[0]._claude_answered_since_rejection = False
+                        continue
                     if self.claude_client._is_skip_message(message):
                         continue
 
@@ -2618,6 +2649,8 @@ class ClaudeAgent(BaseAgent):
 
                         pending_requests = self._pending_requests.get(composite_key) or []
                         pending_request = pending_requests[0] if pending_requests else None
+                        if (assistant_text or toolcalls) and getattr(pending_request, "_claude_rejected_window", None):
+                            pending_request._claude_answered_since_rejection = True
                         self._adopt_pending_turn_token(context, pending_request)
 
                         pending = self._pending_assistant_message.pop(composite_key, None)
@@ -3860,6 +3893,7 @@ class ClaudeAgent(BaseAgent):
             context,
             composite_key,
             diagnostic,
+            message,
         )
         if handled_auth:
             return "auth"
@@ -3932,6 +3966,7 @@ class ClaudeAgent(BaseAgent):
             context,
             composite_key,
             diagnostic,
+            message,
         )
         return "auth" if handled_auth else "failure"
 
@@ -3940,7 +3975,10 @@ class ClaudeAgent(BaseAgent):
         context: MessageContext,
         composite_key: str,
         diagnostic: str,
+        message: Any,
     ) -> bool:
+        from modules.agents.native_failure import bind_native_failure, claude_failure_reason
+
         pending_requests = self._pending_requests.get(composite_key) or []
         pending_request = pending_requests[0] if pending_requests else None
         self._adopt_pending_turn_token(context, pending_request)
@@ -3950,7 +3988,14 @@ class ClaudeAgent(BaseAgent):
             diagnostic,
         )
         failure_context = getattr(pending_request, "context", context)
-        await self.record_model_hub_native_failure(failure_context, diagnostic)
+        kind = None
+        if pending_request is not None:
+            reason, reset = claude_failure_reason(
+                message, getattr(pending_request, "_claude_rejected_window", None),
+                answered=getattr(pending_request, "_claude_answered_since_rejection", False),
+            )
+            kind = bind_native_failure(failure_context, "claude", reason, reset_at=reset)
+        await self.record_model_hub_native_failure(failure_context, diagnostic, error_kind=kind)
         handled_auth = await emit_backend_failure(
             self.controller,
             context,
@@ -4068,7 +4113,7 @@ class ClaudeAgent(BaseAgent):
         if not requests:
             return None
         request = requests.pop(0)
-        self._ambiguous_interrupt_keys().discard(composite_key)
+        self._ambiguous_interrupt_keys().pop(composite_key, None)
         if not requests:
             self._pending_requests.pop(composite_key, None)
         return request
@@ -5622,7 +5667,7 @@ class ClaudeAgent(BaseAgent):
         parsed_visible = process_reply(
             visible_text, include_quick_replies=False, keep_file_links=True,
         )
-        if not parsed_visible.visible_text.strip() and parsed_visible.envelope is None:
+        if not parsed_visible.visible_text.strip():
             # The Turn's content-free end, or detached work's content-free answer.
             await emit_output(
                 self.controller,

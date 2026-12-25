@@ -31,7 +31,7 @@ from storage.agent_session_rows import (
     is_partner_topic,
     visible_bot_session_ids,
 )
-from core.agent_input import RETRY_HARNESS_SOURCE
+from core.agent_input import UNSHOWN_HARNESS_SOURCES
 from core.notification_categories import (
     CATEGORY_BOT,
     CATEGORY_SESSION,
@@ -41,7 +41,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility, revision_display
+from storage import assistant_history, context_visibility, revision_display, room_numbers
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     agent_runs,
@@ -233,6 +233,7 @@ def _row_to_payload(
         metadata = public_message_metadata(metadata, include_local_error_detail=include_local_error_detail)
     return {
         **coordinates,
+        **({'number': row['number']} if row.get('number') else {}),
         "id": row["id"],
         "scope_id": row.get("scope_id"),
         "session_id": row.get("session_id"),
@@ -467,6 +468,7 @@ def _attach_transcript_identity(
     One entry point for enrichments so every transcript window inherits them
     together instead of picking up whichever one its neighbour happened to call.
     """
+    room_numbers.attach(conn, payloads)
     enriched = attach_sender_labels(
         conn,
         _attach_harness_provenance(
@@ -813,8 +815,12 @@ def search_messages(
             _in_chat(rows), *context_visibility.visible(_mask, rows),
             rows.c.content_text.is_not(None),
             rows.c.content_text.ilike(like_pattern, escape="\\"),
-            # A Retry press's input draws no row, so it is never a search hit.
-            or_(rows.c.type != HARNESS_TYPE, rows.c.author_name.is_(None), rows.c.author_name != RETRY_HARNESS_SOURCE),
+            # Text the chat never shows is never a search hit.
+            or_(
+                rows.c.type != HARNESS_TYPE,
+                rows.c.author_name.is_(None),
+                rows.c.author_name.not_in(UNSHOWN_HARNESS_SOURCES),
+            ),
         )
 
     def run_sql_query(rows: Any, *, session_driven: bool = False) -> list[Mapping[str, Any]]:
@@ -907,9 +913,12 @@ def search_messages(
     # Group by session, preserving the newest-match-first row order: the first
     # time a session appears is its most-recent match, so insertion order already
     # ranks sessions by recency and matches stay newest-first within each.
+    # Keep the indexed lookup page-wide, even if every hit belongs to a different room.
+    hits = [dict(row) for row in rows]
+    room_numbers.attach(conn, hits)
     grouped: dict[str, dict[str, Any]] = {}
     total = 0
-    for row in rows:
+    for row in hits:
         session_id = row["session_id"]
         bucket = grouped.get(session_id)
         if bucket is None:
@@ -929,6 +938,7 @@ def search_messages(
                 "source": row["source"],
                 "type": row["type"],
                 "created_at": row["created_at"],
+                **({'number': row['number']} if 'number' in row else {}),
                 "snippet": build_snippet(row["content_text"], cleaned),
             }
         )
@@ -1055,8 +1065,7 @@ def _is_searchable_transcript_row(
     msg_type = str(row.get("type") or "")
     if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
         return False
-    if msg_type == HARNESS_TYPE and row.get("author_name") == RETRY_HARNESS_SOURCE:
-        # A Retry press's input draws no row; its notice's button says "Retried".
+    if msg_type == HARNESS_TYPE and row.get("author_name") in UNSHOWN_HARNESS_SOURCES:
         return False
     if (
         msg_type == NOTIFY_TYPE
@@ -1114,6 +1123,7 @@ def find_in_session(
     projected: dict[str, str] | None = None
     revisions = revision_display.Projection(conn, authorization_context)
     matched: list[dict[str, Any]] = []
+    numbered_hits = []
     total = 0
 
     result = conn.execute(stmt).mappings()
@@ -1184,10 +1194,13 @@ def find_in_session(
                     continue
                 matched.append({'message_id': entry['id'], 'count': count,
                                 **revisions.take(entry['content'], session_id, entry['type'])})
+                if entry['type'] != 'harness':
+                    numbered_hits.append(matched[-1])
                 total += count
     finally:
         result.close()
 
+    room_numbers.attach(conn, numbered_hits, session_id)
     return {"matches": matched, "total": total}
 
 def _message_write_metadata(
@@ -1289,6 +1302,8 @@ def append(
 
     conn.execute(messages.insert().values(**payload))
     stamp_message(conn, session_id, payload["id"])
+    if not row_metadata.get('delivery_suppressed'):
+        room_numbers.record(conn, payload)
     # The live ``message.new`` is this payload: a workspace failure notice names its
     # Session (``failure_source``) here, as a later transcript read does.
     linked_notice = resolved_type == NOTIFY_TYPE and (
@@ -1320,6 +1335,7 @@ def get_message(
     # The ``message.new`` publisher loads the live row through here, so the
     # sender resolved on delivery is the one the following reload shows.
     row = _row_to_payload(dict(row), conn=conn, include_local_error_detail=include_local_error_detail, plain_quota=plain_quota)
+    room_numbers.attach(conn, [row])
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 
@@ -1371,6 +1387,7 @@ def get_native_message(
     if row is None:
         return None
     payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
+    room_numbers.attach(conn, [payload])
     return assistant_history.present_message_authors(conn, [payload])[0]
 
 
@@ -1457,6 +1474,7 @@ def promote_suppressed_native_message(
     if previous.session_id != session_id:
         bump_display(conn, previous.session_id)
     stamp_message(conn, session_id, promoted.id)
+    room_numbers.promoted(conn, promoted.id)
     return get_native_message(
         conn,
         platform=platform,
@@ -2954,4 +2972,5 @@ def list_messages_for_inbox_scope(
     )
     revisions = revision_display.Projection(conn)
     rows = [_row_to_payload(dict(row), revisions=revisions) for row in conn.execute(query).mappings().all()]
+    room_numbers.attach(conn, rows)
     return assistant_history.present_message_authors(conn, rows)

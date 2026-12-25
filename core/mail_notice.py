@@ -16,7 +16,7 @@ from core.agent_input import mail_failure_notice_text, mail_notice_text
 from core.bots import bot_session_id
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
-from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _inbox, _notice_id, _unread_count, mailbox_enabled
+from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _inbox, _notice_id, _unread, _unread_count, mailbox_enabled
 from core.runtime_work import RuntimeWorkItem
 from storage import message_deliveries as deliveries
 from storage.agent_session_rows import visible_bot_session_agent_id
@@ -45,7 +45,7 @@ def _count_value(payload: dict, key: str) -> int | None:
 
 def _latest_unread_letter(conn: Connection, bot: str) -> dict | None:
     row = conn.execute(select(letters.c.date, letters.c.id).where(
-        _inbox(bot), letters.c.read_at.is_(None),
+        _inbox(bot), _unread(),
     ).order_by(letters.c.date.desc(), letters.c.id.desc()).limit(1)).first()
     return {"date": row.date, "id": row.id} if row else None
 

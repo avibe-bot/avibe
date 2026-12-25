@@ -113,7 +113,7 @@ _PRE_GUARD_BODIES = frozenset({
 _OPERATION_KWARGS = {
     "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
     "drop_index": {"table_name", "schema", "if_exists"},
-    "create_table": {"schema", "if_not_exists"},
+    "create_table": {"schema", "if_not_exists", "sqlite_autoincrement"},
     "add_column": {"schema"},
     "execute": set(),
 }
@@ -404,6 +404,12 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
                 if ast.dump(guard) != ast.dump(expected):
                     raise UnprovenMigration("add_column guard must inspect the exact target column")
         else:
+            if "sqlite_autoincrement" in kwargs and not (
+                args[0] == "agent_messages" and kwargs["sqlite_autoincrement"] is True
+                and isinstance(args[1], sa.Column) and args[1].name == "number"
+                and args[1].primary_key and type(args[1].type) is sa.Integer
+            ):
+                raise UnprovenMigration("unclassified SQLite autoincrement table")
             operation = ops.CreateTableOp(args[0], args[1:], **kwargs)
         emitted.append(operation)
     if not emitted:
@@ -521,7 +527,15 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
-        # Only the frozen job Watch and envelope shapes are proven safe.
+        # Only the exact, literal predicates below are proven safe.
+        # The predecessor cannot populate the new room id; its writes are outside
+        # this exact partial constraint. No other unique index is admitted.
+        if operation.unique is True:
+            predicate = operation.kw.get('sqlite_where')
+            return (operation.table_name == 'agent_messages' and operation.index_name == 'ix_agent_messages_room'
+                    and isinstance(predicate, sa.sql.elements.TextClause) and predicate.text == 'room_message_id IS NOT NULL'
+                    and all(type(key) is str for key in operation.columns)
+                    and operation.columns == ['room_message_id', 'receiver_session_id'])
         if operation.unique is not False or type(operation.index_name) is not str:
             return False
         columns = operation.columns
@@ -542,6 +556,13 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
             return False
         if "sqlite_where" in operation.kw:
             predicate = operation.kw["sqlite_where"]
+            if operation.table_name == 'agent_messages':
+                return isinstance(predicate, sa.sql.elements.TextClause) and {
+                    'ix_agent_messages_turn': (['sender_turn_id', 'number'], 'sender_turn_id IS NOT NULL'),
+                    'ix_agent_messages_operation': (['operation_key', 'sender_session_id'], 'operation_key IS NOT NULL'),
+                    'ix_agent_messages_answer': (['answers'], 'answers IS NOT NULL'),
+                    'ix_agent_messages_expire': (['body_until'], 'body_until IS NOT NULL'),
+                }.get(operation.index_name) == (columns, predicate.text)
             if operation.table_name == 'session_envelopes':
                 return (isinstance(predicate, sa.sql.elements.TextClause) and
                         _ENVELOPE_INDEXES.get(operation.index_name) == (columns, predicate.text))

@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds, mail_lines, mail_names, mail_pins
+from core import mail, mail_holds, mail_lines, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import Content, _CONTROL, build_content
 from core.mail_pins import Binding, Peer
@@ -176,10 +176,10 @@ def _tell_proposer(conn, bot, template, address, *, instance=None):
         mail_lines.enqueue(conn, bot, template.format(to=address), slot=f"friend:{instance}" if instance else None)
 
 
-def promote(conn, binding, instance, *, sender=None, display_name=None):
+def promote(conn, binding, instance, now, *, sender=None, display_name=None):
     scope = asdict(binding)
     row = conn.execute(friends.update().filter_by(**scope, instance_id=instance, state="asked").values(
-        state="friend", display_name=display_name or None).returning(
+        state="friend", since=now.isoformat(), display_name=display_name or None).returning(
             friends.c.added_by, friends.c.proposal_bot, friends.c.name, friends.c.label)).first()
     if row:
         changed(conn)
@@ -293,7 +293,7 @@ class Friends:
     def remove(self, instance: str, request: str) -> None:
         with self.store._connection(write=True, history=True) as conn:
             row = _friend(conn, self.scope, instance)
-            if not row or row.state == "ended" or row.request != request:
+            if not row or row.blocked_at or row.state == "ended" or row.request != request:
                 raise MailError("changed")
             self.remove_in(conn, row)
 
@@ -365,7 +365,7 @@ class Friends:
                     if exc.code != "retired_key":
                         raise
                     return
-                promote(conn, self.binding, instance, sender=value.from_name, display_name=value.subject)
+                promote(conn, self.binding, instance, now, sender=value.from_name, display_name=value.subject)
                 changed(conn)
                 conn.execute(friends.update().filter_by(**self.scope, instance_id=instance).values(
                     request=value.request, name=value.from_name, same_owner=same_owner))
@@ -436,7 +436,7 @@ class Friends:
         due = select(friends.c.instance_id).filter_by(**self.scope).where(
             friends.c.state.in_(("asked", "ended")), friends.c.since <= (now - LIFETIME).isoformat())
         with self.store._connection() as conn:
-            if not conn.scalar(waiting.limit(1)) and not conn.scalar(due.limit(1)):
+            if not conn.scalar(waiting.limit(1)) and not conn.scalar(due.limit(1)) and not conn.scalar(mail_quiet.due(now)):
                 return
         with self.store._connection(write=True) as conn:
             expire_local(conn, self.scope, now)
@@ -447,6 +447,7 @@ def decline(conn, data):
 
 
 def expire_local(conn, scope, now):
+    mail_quiet.expire(conn, now)
     gone = select(friends.c.instance_id).filter_by(**scope, state="ended").where(
         friends.c.since <= (now - LIFETIME).isoformat()).limit(100)
     conn.execute(friends.delete().filter_by(**scope).where(friends.c.instance_id.in_(gone)))

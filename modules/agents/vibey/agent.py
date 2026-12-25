@@ -1686,13 +1686,7 @@ class VibeyAgent(BaseAgent):
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
             body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
-            if (
-                run.committed_display is not None
-                and citations is None
-                and process_reply(
-                    render_text(final), include_quick_replies=False, keep_file_links=True,
-                ).envelope is None
-            ):
+            if run.committed_display is not None and citations is None:
                 body = run.committed_display
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text

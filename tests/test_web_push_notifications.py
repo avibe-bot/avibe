@@ -3740,9 +3740,14 @@ def test_send_to_enabled_subscriptions_prefers_message_owner_over_legacy_session
     assert [send[0]["endpoint"] for send in sends] == ["https://push.example.test/remote:user-b"]
 
 
-def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch, tmp_path):
+@pytest.mark.parametrize('screen', ['none', 'idle', 'read', 'removed', 'revoked', 'unavailable'])
+def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch, tmp_path, screen):
+    from types import SimpleNamespace
+
+    from storage.models import runtime_records
+
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    _paired_revision_config(41, instance_kind="personal")
+    config = _paired_revision_config(41, instance_kind="personal")
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     now = "2026-06-04T00:00:00Z"
@@ -3801,21 +3806,43 @@ def test_send_to_enabled_subscriptions_sends_to_merged_prompt_owners(monkeypatch
                 },
             )
 
-    sends = []
-    monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(
-        "core.web_push.send_web_push",
-        lambda *, subscription, payload: sends.append((subscription, payload)),
-    )
+    a, b = 'remote:user-a', 'remote:user-b'
+    if screen == 'unavailable':
+        with engine.begin() as conn:
+            runtime_records.drop(conn)
+    elif screen != 'none':
+        for _window in range(2):
+            with engine.begin() as conn:
+                web_push_notifications.record_on_screen(conn, 'ses_multi_owner', a, [message['id']])
 
+    sends, waits = [], []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            with engine.begin() as conn:
+                if screen == 'read':
+                    assert messages_service.mark_session_read(conn, 'ses_multi_owner') == 1
+                if screen == 'removed':
+                    assert web_push_service.disable_subscription(conn, endpoint=f'https://push.example.test/{a}', user_key=a)
+                if screen == 'revoked':
+                    config.remote_access.vibe_cloud.instance_id = 'other-instance'
+                    config.save()
+
+    monkeypatch.setattr(web_push_notifications, 'time', SimpleNamespace(sleep=sleep, monotonic=lambda: sum(waits)))
+    monkeypatch.setattr(
+        'core.web_push.send_web_push',
+        lambda *, subscription, payload: sends.append((subscription['user_key'], sum(waits))),
+    )
     web_push_notifications._send_to_enabled_subscriptions(
         {"title": "Multi Owner", "body": "Done", "session_id": "ses_multi_owner", "message_id": message["id"]}
     )
-
-    assert [send[0]["endpoint"] for send in sends] == [
-        "https://push.example.test/remote:user-a",
-        "https://push.example.test/remote:user-b",
-    ]
+    if screen in ('none', 'unavailable'):
+        assert waits == [3]
+        assert sends == [(a, 3), (b, 3)]
+    else:
+        assert waits == [3, 27]
+        assert sends == ([(b, 3), (a, 30)] if screen == 'idle' else [(b, 3)])
 
 
 def test_send_to_enabled_subscriptions_ignores_untrusted_author_id(monkeypatch, tmp_path):

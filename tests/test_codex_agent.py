@@ -21,6 +21,7 @@ from core.runtime_ownership import RuntimeTargetOwnershipSnapshot, SessionRuntim
 from modules.agents.base import BaseAgent as RealBaseAgent
 from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError
 from modules.agents.codex.session import CodexSessionManager as RealCodexSessionManager
+from modules.agents.codex.turn_state import CodexTurnRegistry
 from tests.codex_generation_support import (
     acquire_returning,
     bind_installed,
@@ -747,6 +748,19 @@ class CodexAgentStopTests(unittest.IsolatedAsyncioTestCase):
         result = await agent.handle_stop(request)
 
         self.assertFalse(result)
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
+
+        async def exit_during_interrupt(*_args):
+            transport.is_alive = False
+            raise ConnectionError("child exited")
+
+        transport.send_request = exit_during_interrupt
+        self.assertFalse(await agent.handle_stop(request))
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
+        # A closed reader can strand the RPC while the child is still running.
+        transport._process = SimpleNamespace(returncode=None, wait=asyncio.Event().wait)
+        self.assertFalse(await asyncio.wait_for(agent.handle_stop(request), 2))
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
         agent._event_handler.clear_pending.assert_not_called()
         agent._remove_ack_reaction.assert_not_awaited()
         # Nothing was stopped, so no later ending may inherit a stopped receipt.
@@ -2349,12 +2363,9 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     sessions_for_cwd=Mock(return_value=["failed", "neighbour"]),
                     invalidate_thread=Mock(),
                 )
-                agent._turn_registry = SimpleNamespace(
-                    clear_session=Mock(),
-                    get_active_turn=lambda base_session_id, active=active: (
-                        "turn-neighbour" if active and base_session_id == "neighbour" else None
-                    ),
-                )
+                agent._turn_registry = Mock(wraps=CodexTurnRegistry())
+                if active:
+                    agent._turn_registry.register_turn("turn-neighbour", SimpleNamespace(base_session_id="neighbour"))
                 agent._ownership_snapshots = AsyncMock(
                     return_value=None if blocked is None else (SimpleNamespace(
                         blocks_transport_replacement=blocked,
@@ -6665,7 +6676,8 @@ class CodexGenerationAcquisitionTests(unittest.IsolatedAsyncioTestCase):
                 sessions_for_cwd=Mock(return_value=["session-1"]),
                 invalidate_thread=Mock(),
             )
-            agent._turn_registry.get_active_turn = Mock(return_value="turn-from-dead-generation")
+            agent._turn_registry = Mock(wraps=CodexTurnRegistry())
+            agent._turn_registry.register_turn("turn-from-dead-generation", SimpleNamespace(base_session_id="session-1"))
             agent._clear_thread_developer_instructions = Mock()
             install_codex_transport(agent, cwd, dead, sessions={"session-1": "thread-1"})
             fresh = self._fresh()

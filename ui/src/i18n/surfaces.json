@@ -965,6 +965,10 @@
     "bots.emojiPicker",
     "bots.limit",
     "bots.agents",
+    "bots.settings.memoryFolder",
+    "bots.settings.chatApps",
+    "bots.settings.noBoundRooms",
+    "bots.settings.noChatAppsConnected",
     "globalPrompts"
   ],
   "skills": [

@@ -172,6 +172,8 @@ class _CodexRuntime:
     activation: RuntimeActivationIdentity | None = None
     # base_session_id -> the Codex thread loaded in this process for it
     threads: dict[str, str] = field(default_factory=dict)
+    # base_session_id -> its unfinished Turn when this process was found dead
+    lost_turns: dict[str, Any] = field(default_factory=dict)
     # thread id -> set when this process reports ``thread/closed``
     released_threads: dict[str, asyncio.Event] = field(default_factory=dict)
     last_activity: float = field(default_factory=time.monotonic)
@@ -380,7 +382,7 @@ class CodexAgent(BaseAgent):
         self,
         context: Any,
     ) -> Callable[[], tuple[str, str] | None] | None:
-        """Bind resource diagnosis to the app-server generation owning this turn."""
+        """Bind resource and unexpected-exit diagnoses to the accepting app-server."""
 
         payload = getattr(context, "platform_specific", None) or {}
         base_session_id = str(payload.get("turn_base_session_id") or "").strip()
@@ -388,6 +390,8 @@ class CodexAgent(BaseAgent):
         if transport is None:
             return None
 
+        generation = self._session_generations.get(base_session_id)
+        accepted_process = getattr(transport, "_process", None)
         cached_diagnosis: tuple[str, str] | None = None
         exit_checked = False
 
@@ -400,15 +404,37 @@ class CodexAgent(BaseAgent):
                 # A liveness failure may precede a definitive process exit.
                 return None
             failure = self._resource_failure_for_transport(transport)
-            if failure is None:
-                # Shared cgroup observations belong to this exit boundary only.
-                # A later retry must not attach a newer event to an older death.
-                exit_checked = True
-                return None
             language = str(
                 getattr(getattr(self.controller, "config", None), "language", "en")
                 or "en"
             )
+            if failure is None:
+                # Only an unexpected exit of this exact process, with its Turn
+                # still awaiting a terminal event. EOF and teardown are not proof.
+                exit_checked = True
+                if (
+                    process is not accepted_process or generation is None
+                    or self._shutting_down or getattr(self.controller, "shutdown_requested", False)
+                    or getattr(transport, "_stop_requested", False)
+                ):
+                    return None
+                # Another chat's next message, or the sweep, may already have
+                # retired the dead process and forgotten its Sessions.
+                state = generation.runtime.lost_turns.get(base_session_id)
+                if state is None and self._session_generations.get(base_session_id) is generation:
+                    registry = getattr(self, "_turn_registry", None)
+                    turn_id = registry.get_active_turn(base_session_id) if registry else None
+                    state = registry.get_turn(turn_id) if turn_id else None
+                if (state is None or state.request.context is not context or state.terminal_error_notified
+                        or not state.visible_to_user or state.turn_id in self._user_stopped_turn_ids):
+                    return None
+                retry = (getattr(context, "platform", None) == "avibe" and payload.get("turn_token")
+                         and not payload.get("task_execution_id"))
+                key = "error.backendProcessTerminatedRetryable" if retry else "error.backendProcessTerminated"
+                cached_diagnosis = (
+                    "backend_runtime_exited_before_terminal", f"❌ {i18n_t(key, language, backend='Codex')}",
+                )
+                return cached_diagnosis
             if failure.kind == "pids":
                 visible = i18n_t(
                     "error.agentPidsLimit",
@@ -579,13 +605,15 @@ class CodexAgent(BaseAgent):
                     if binding is not None:
                         await binding.release()
 
-    async def _record_model_hub_native_failure(self, context: Any, diagnostic: str) -> bool:
+    async def _record_model_hub_native_failure(
+        self, context: Any, diagnostic: str, *, error_kind: str | None = None,
+    ) -> bool:
         router = getattr(self.controller, "model_hub_runtime", None)
         recorder = getattr(router, "record_native_failure", None)
         if not callable(recorder):
             return False
         try:
-            return bool(await recorder(context, diagnostic))
+            return bool(await recorder(context, diagnostic, error_kind=error_kind))
         except Exception:
             logger.warning("Failed to record Model Hub native cooldown", exc_info=True)
             return False
@@ -1284,9 +1312,10 @@ class CodexAgent(BaseAgent):
             return False
 
         transport = self.transport_for_session(request.base_session_id)
-        if not transport or not transport.is_alive:
+        if transport is None:
             request.stop_failure_reason = "runtime_unavailable"
             return False
+        process = getattr(transport, "_process", None)
 
         # Recorded BEFORE the RPC. Codex answers an interrupt with a
         # ``turn/completed`` notification the event worker may process while this
@@ -1296,10 +1325,19 @@ class CodexAgent(BaseAgent):
         # receipt, so the race can no longer swallow it.
         self._user_stopped_turn_ids.add(turn_id)
         try:
-            await transport.send_request(
-                "turn/interrupt",
-                {"threadId": thread_id, "turnId": turn_id},
-            )
+            if not transport.is_alive:
+                request.stop_failure_reason = await self._lost_interrupt_reason(process)
+                return False
+            try:
+                await transport.send_request(
+                    "turn/interrupt",
+                    {"threadId": thread_id, "turnId": turn_id},
+                )
+            except Exception as exc:
+                if transport.is_alive and not isinstance(exc, ConnectionError):
+                    raise
+                request.stop_failure_reason = await self._lost_interrupt_reason(process)
+                return False
             interrupted_request = self._event_handler.clear_pending(turn_id)
             stopped_by_user = self.consume_user_stop_intent(turn_id)
             if interrupted_request and stopped_by_user:
@@ -1338,6 +1376,19 @@ class CodexAgent(BaseAgent):
             # caller itself may be cancelled while the RPC is in flight. Never
             # let either path leave a stale turn id in this long-lived agent.
             self._user_stopped_turn_ids.discard(turn_id)
+
+    @staticmethod
+    async def _lost_interrupt_reason(process: asyncio.subprocess.Process | None) -> str:
+        # EOF can precede the child exit callback. Only the captured child's
+        # return code proves the Turn cannot continue, never a broken pipe.
+        if process is None:
+            return "interrupt_failed"
+        if process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        return "not_active" if process.returncode is not None else "interrupt_failed"
 
     def consume_user_stop_intent(self, turn_id: str) -> bool:
         """Claim the /stop intent for ``turn_id``; True for the first claimer only.
@@ -2423,6 +2474,13 @@ class CodexAgent(BaseAgent):
         )
         if not stopped:
             return False
+        # Keep the still-active owners only at the actual detach boundary.
+        # A declined drain must not snapshot a Turn that can still complete.
+        if not kill and not getattr(runtime.transport, "_stop_requested", False):
+            for base_session_id in runtime.threads:
+                turn_id = self._turn_registry.get_active_turn(base_session_id)
+                if turn_id and (turn := self._turn_registry.get_turn(turn_id)) is not None:
+                    runtime.lost_turns[base_session_id] = turn
         self._forget_runtime_sessions(runtime)
         logger.info(
             "Stopped Codex app-server generation %s for cwd=%s%s",

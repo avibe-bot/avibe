@@ -2706,7 +2706,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         if_absent: bool = False,
-    ) -> None:
+    ) -> int | None:
+        from storage.agent_messages import enqueue_message_run
+
         values = self._run_values(payload)
         with run_update_event_transaction(self.engine) as conn:
             if if_absent or expected_enabled_agent_id is not None or expected_reference_agent_id is not None:
@@ -2731,7 +2733,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 values["agent_id"] = identity["id"]
                 values["agent_name"] = identity["name"]
                 values["agent_backend"] = identity["backend"]
-            enqueue_run_in_connection(conn, values)
+            return enqueue_message_run(conn, values)
 
     def enqueue_callback_run(
         self,
@@ -7450,7 +7452,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     or exit_code is not None
                     or str(row.get("last_error") or "").strip()
                 )
-                retry_is_healthy = bool(row.get("enabled")) and exit_code in retry_codes
+                retry_is_healthy = (
+                    (
+                        bool(row.get("enabled"))
+                        or (
+                            row.get("retired_at") is None
+                            and not str(row.get("last_error") or "").strip()
+                        )
+                    )
+                    and exit_code in retry_codes
+                )
                 successful_exit_codes = {0, NO_EVENT_EXIT_CODE}
                 if row.get("mode") == "forever" and row.get("retired_at") and not row.get("enabled"):
                     successful_exit_codes.add(DONE_EXIT_CODE)

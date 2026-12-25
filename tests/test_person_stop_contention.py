@@ -337,43 +337,72 @@ async def _assert_next_stop_fact(manager, engine, tid):
         row = store.get_turn(conn, tid)
         assert (row["terminal_outcome"], row["settled_by"]) == ("canceled", "stopped")
         assert json.loads(row["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
-    successor = await manager.deliver(DeliveryRequest(SID, "p3", "next"), context=_context())
+    context = _context()
+    context.platform_specific["agent_session_target"]["agent_backend"] = row["backend"]
+    successor = await manager.deliver(DeliveryRequest(SID, "p3", "next"), context=context)
     assert person_stop.native_context(engine, SID, successor.turn_id, row["backend"]) == _fact(row)
 
 
-@pytest.mark.parametrize("case", ["accepted", "unknown", "im_unknown"])
+@pytest.mark.parametrize("case", ["accepted", "retry", "retry_busy", "unknown", "im_unknown", "successor", "replaced"])
 async def test_claude_stop_during_signal(managers, monkeypatch, case):
-    """Claude emits its stopped end before returning, or quarantines a client after a failed interrupt."""
+    """Recovery cannot retry an ambiguous interrupt. A fresh press can, until that Turn ends."""
     from modules.agents.claude_agent import ClaudeAgent
     from tests.test_claude_agent_sessions import _StubController
 
     manager, _, engine, other, _ = managers
-    tid, _ = await _activate(manager)
     controller = _StubController()
     agent = ClaudeAgent(controller)
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(agent_backend="claude"))
+    def claude_context(sid):
+        context = _context(sid)
+        context.platform_specific["agent_session_target"]["agent_backend"] = "claude"
+        return context
+
+    manager.controller.resolve_agent_for_context = lambda _: "claude"
+    manager._build_context = claude_context
+    ctx = claude_context(SID)
+    tid = (await manager.deliver(DeliveryRequest(SID, "p3", "work"), context=ctx)).turn_id
+    ctx.platform_specific.update(turn_token=tid, agent_runtime_turn_token="runtime")
+    manager.controller.agent_service._turn_gates[SID] = SimpleNamespace(
+        backend="claude", token="runtime", runtime_started=True, context=ctx, agent=agent,
+    )
+    controller.receiver_tasks[SID] = asyncio.get_running_loop().create_future()
+    controller.session_handler.active_sessions = {SID}
+    if case in {"successor", "replaced"}:
+        agent._pending_requests[SID] = [SimpleNamespace(context=ctx)]
     ends, calls = [], []
+    entered = asyncio.Event()
 
     async def emit(_, ctx, output):
         if getattr(output, "outcome", None):
             ends.append((ctx.platform_specific["turn_token"], output.outcome.value))
-            await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+            await manager._terminalize_durable_turn_async(ends[-1][0], "canceled", settled_by="stopped")
+
+    replacement = SimpleNamespace(interrupt=AsyncMock(), disconnect=AsyncMock())
 
     async def stop(_, request):
         calls.append(request.context)
+        if case == "replaced" and request.context.platform_specific.get("retry_interrupt_turn"):
+            controller.claude_sessions[SID] = replacement
+        entered.set()
         return await agent.handle_stop(request)
 
     monkeypatch.setattr("modules.agents.claude_agent.emit_output", emit)
     handler, incoming, send = _im_stop(manager, stop)
-    with other.connect() as lock:
-        lock.exec_driver_sql("BEGIN IMMEDIATE")
 
-        async def interrupt():
+    async def interrupt():
+        if client.interrupt.await_count == 1 and lock.in_transaction():
             lock.rollback()
-            if case != "accepted":
-                raise TimeoutError("no acknowledgement")
+        if case != "accepted":
+            raise TimeoutError("no acknowledgement")
 
-        client = SimpleNamespace(interrupt=AsyncMock(side_effect=interrupt), disconnect=AsyncMock())
-        controller.claude_sessions[SID] = client
+    client = SimpleNamespace(interrupt=AsyncMock(side_effect=interrupt), disconnect=AsyncMock())
+    controller.claude_sessions[SID] = client
+    await manager.schedule_native_start(ctx, backend="claude", runtime_key=SID, runtime_turn_id="runtime")
+    with other.connect() as lock:
+        if case in {"accepted", "retry_busy", "unknown", "im_unknown"}:
+            lock.exec_driver_sql("BEGIN IMMEDIATE")
         if case == "im_unknown":
             assert await asyncio.wait_for(handler.handle_im_stop(incoming), 2) is False
             send.assert_awaited_once()
@@ -390,25 +419,53 @@ async def test_claude_stop_during_signal(managers, monkeypatch, case):
     await _recorded(manager, tid)
     if case == "accepted":
         await _assert_next_stop_fact(manager, engine, tid)
-    elif case == "unknown":
+        return
+    await manager.recover_durable_delivery_state(SID)
+    client.interrupt.assert_awaited_once()
+    assert not ends
+    if case == "replaced":
         assert (await manager.cancel(SID, person_stop=True))["code"] == "stop_unknown"
-        assert len(calls) == 2
-        await manager.recover_durable_delivery_state(SID)
-        assert len(calls) == 3
-        client.interrupt.assert_awaited_once()  # Claude refuses to call the ambiguous client again
-        with engine.connect() as conn:
-            row = store.active_turn(conn, SID)
-            assert row["id"] == tid and row["control_state"] == "reconciling"
-            assert row["control_receipt_outcome"] == "unknown"
-            assert json.loads(row["control_receipt_json"])["reason"] == "not_active"
+        assert controller.claude_sessions[SID] is replacement
+        replacement.interrupt.assert_not_awaited()
+        client.interrupt.assert_awaited_once()
+        return
+    if case == "successor":
+        # A natural result wins steering admission. Even the same cached
+        # client and key now belong to another Turn.
+        entered.clear()
+        async with agent._steering_lock(SID):
+            retry = asyncio.create_task(manager.cancel(SID, person_stop=True))
+            await asyncio.wait_for(entered.wait(), 2)
+            assert agent._pop_pending_request(SID).context is ctx
+            await manager._terminalize_durable_turn_async(tid, "completed", settled_by="terminal_result")
+            successor = _context()
+            successor.platform_specific["turn_token"] = "next"
+            agent._pending_requests[SID] = [SimpleNamespace(context=successor)]
+        await asyncio.wait_for(retry, 2)
+        client.interrupt.assert_awaited_once()
+        client.disconnect.assert_not_awaited()
         assert not ends
+        return
+    if case in {"retry", "retry_busy"}:
+        client.interrupt.side_effect = None
+        assert (await manager.cancel(SID, person_stop=True))["ok"]
+        assert client.interrupt.await_count == 2 and ends == [(tid, "stopped")]
+        client.disconnect.assert_awaited_once()
+        await _assert_next_stop_fact(manager, engine, tid)
+        return
+    if case == "im_unknown":
+        send.reset_mock()
+        assert await handler.handle_im_stop(incoming) is False
+        send.assert_awaited_once()
+        assert "error.stopFailed" in send.await_args.args[1]
     else:
-        with engine.connect() as conn:
-            row = store.active_turn(conn, SID)
-            assert row["id"] == tid and row["control_state"] == "reconciling"
-            assert row["control_receipt_outcome"] == "unknown"
-            assert json.loads(row["control_receipt_json"])["reason"] == "interrupt_failed"
-        assert not ends
+        assert (await manager.cancel(SID, person_stop=True))["code"] == "stop_unknown"
+    assert client.interrupt.await_count == 2 and not ends
+    with engine.connect() as conn:
+        row = store.active_turn(conn, SID)
+        assert row["id"] == tid and row["control_state"] == "reconciling"
+        assert row["control_receipt_outcome"] == "unknown"
+        assert json.loads(row["control_receipt_json"])["reason"] == "interrupt_failed"
 
 
 async def test_natural_end_inside_interrupt_gets_no_person_fact(managers):
