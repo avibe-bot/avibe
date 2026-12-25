@@ -21,7 +21,7 @@ from sqlalchemy.engine import Connection
 from core import mail, mail_friends, mail_holds, mail_names, mail_quiet
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
-from core.mail_pins import Binding, Peer, blocked, remember_local, validate_peer
+from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
@@ -507,6 +507,8 @@ class PeerMailStore:
             if not self._stranger(conn, friend):
                 self._require_friend(friend, peer.label)
                 raise MailError("changed")
+            if reply_to and not self._wrote(conn, reply_to, peer):
+                raise MailError("key_changed")
             envelope, qualified, wire_parent, wire_thread = self._draft(
                 conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id)
             queued = self._queue(conn, peer, None, envelope, qualified, wire_parent, wire_thread, body)
@@ -514,6 +516,15 @@ class PeerMailStore:
                          key_id=peer.key_id, since=envelope.date).on_conflict_do_update(set_=dict(
                              key_id=peer.key_id, since=envelope.date), where=known.c.key_id != peer.key_id))
             return queued
+
+    def _wrote(self, conn: Connection, row_id: str, peer: Peer) -> bool:
+        """An answer is for whoever wrote, not for whoever has his Avibe and another key by now."""
+        scope = asdict(self.binding)
+        who = conn.scalar(select(refs.c.peer_instance_id).filter_by(**scope, row_id=row_id))
+        if who and "#" in who:
+            return who == stranger_scope(peer)
+        pin = _pin(conn, self.binding, peer.instance_id)  # He was a friend then.
+        return not pin or pin.keys() == peer.keys()
 
     def _queue(self, conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body) -> Queued:
         # Freeze wire references so purging the parent cannot change a retry.

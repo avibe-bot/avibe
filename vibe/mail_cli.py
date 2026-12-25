@@ -176,7 +176,7 @@ OUTCOME_SENTENCES: dict[str, str] = {
 # To an Avibe that is no friend. It never sends anything back.
 _STRANGER_OUTCOME_SENTENCES: dict[str, str] = {
     "accepted": "Left at avibe.bot for {to_addr}. {avibe} is no friend, so whether it came is never told.",
-    "key_changed": "Not sent: {avibe} got a new key while the letter waited here. It can be written again.",
+    "key_changed": "Not sent: {avibe} has a new key now, so somebody else may read there. A new letter, without a number, can go to it.",
 }
 _OWNER_OUTCOME_SENTENCES: dict[str, str] = {
     "key_changed": _OWNER_KEY_CHANGED,

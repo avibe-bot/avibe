@@ -612,7 +612,7 @@ class _Round:
             self.store.preflight, session_id, address, subject, body, reply_to=reply_to)
 
     def unqueued(self, outcome: Outcome) -> Result:
-        return Result(outcome, to_addr=str(self.target) if self.target else None)
+        return Result(outcome, to_addr=str(self.target) if self.target else None, stranger=self.stranger)
 
     def enqueue(self, session_id, peer, subject, body, reply_to, *, from_pin=False) -> Result:
         if self.author and peer.instance_id != self.author:

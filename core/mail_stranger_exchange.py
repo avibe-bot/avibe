@@ -82,6 +82,10 @@ class StrangerExchange:
                 if not self.store.room():
                     hand.rest = _now() + _FULL
                     break
+                if not turn.relay.available("strangers/lookup"):
+                    # Every opening is counted, and without the directory it decides nothing.
+                    hand.rest = _now() + _FULL
+                    break
                 if turn.work("stranger", self._take, row, item=row.id):
                     done.append(row)
                 elif self.locked:

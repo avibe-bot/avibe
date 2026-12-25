@@ -222,6 +222,41 @@ def test_a_copy_and_a_lost_answer_make_one_letter(homes):  # noqa: F811
     assert len(_rows(homes, "Two")) == 1 and not homes.relay.strangers
 
 
+def test_an_answer_goes_to_whoever_wrote_and_to_no_later_key(homes, shell):  # noqa: F811
+    _open(homes)
+    _send(homes)
+    _pull(homes)
+    letter, = _rows(homes, "Two")
+    assert shell("Two", "inbox", "read")[0] == 0
+    was = _peer(homes, "One")
+    homes.relay.keys["One"] = replace(was, **_pair())
+    with homes.services["Two"].engine.connect() as conn:
+        number = conn.scalar(select(models.mail_numbers.c.number).filter_by(row_id=letter.id))
+    code, said = shell("Two", "send", f"alice@one/{number}", text="the secret you asked for")
+    assert code == 1 and "Not sent: one has a new key now, so somebody else may read there." in said
+    assert not homes.relay.strangers and _rows(homes, "Two", "outgoing") == []
+    # A new letter is for whoever is there now.
+    assert shell("Two", "send", "alice@one", text="who are you?")[0] == 0 and len(homes.relay.strangers) == 1
+
+
+def test_without_the_directory_nothing_is_opened(homes):  # noqa: F811
+    _open(homes)
+    for n in range(4):
+        _send(homes, f"letter {n}")
+    homes.relay.override["strangers/lookup"] = 429, {"error": "rate_limited"}
+    for _ in range(30):
+        homes.relay.advance(61)
+        homes.tick("Two")
+    with homes.services["Two"].engine.connect() as conn:
+        opened = conn.scalar(select(func.count()).select_from(models.mail_open_limits).filter_by(kind="stranger_day"))
+    assert _rows(homes, "Two") == [] and opened < 20
+    del homes.relay.override["strangers/lookup"]
+    homes.relay.advance(3600)
+    homes.tick("Two")
+    _pull(homes)
+    assert len(_rows(homes, "Two")) == 4
+
+
 def test_many_letters_do_not_hold_the_lane(homes, monkeypatch):  # noqa: F811
     monkeypatch.setattr("core.mail_stranger_exchange.AT_ONCE", 3)
     _open(homes)
@@ -334,7 +369,8 @@ def test_closed_doors_and_a_changed_key_have_words_of_their_own(homes, shell):  
     homes.relay.override.clear()
     homes.relay.advance(3600)
     homes.tick("One")
-    assert "Not sent: two got a new key while the letter waited here. It can be written again." in shell("One", "outbox")[1]
+    assert "Not sent: two has a new key now, so somebody else may read there. A new letter, without a number, can go to it." in shell(
+        "One", "outbox")[1]
 
 
 def test_a_failed_try_is_not_repeated_at_once(homes):  # noqa: F811
