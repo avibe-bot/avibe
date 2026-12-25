@@ -9009,7 +9009,7 @@
       "addTitle": "添加访问权限",
       "editTitle": "编辑访问权限",
       "dialogBody": "为此 Avibe 分配查看者或管理者权限。",
-      "memberDoes": "可以发起对话、管理这个 Avibe，也能让 Agent 在这台电脑上执行命令。这台电脑上你能打开的文件，对方都能让 Agent 打开。",
+      "memberDoes": "可以发起对话、管理这个 Avibe，也能让 Agent 在运行 Avibe 的电脑上执行命令。那台电脑上你能打开的文件，对方都能让 Agent 打开。",
       "reads": {
         "viewer": "对方能读到你和每位伙伴的主对话、所有 Show Page，以及你没有单独限制的每个项目，包括以前的内容。",
         "member": "对方能读到你和每位伙伴的主对话、所有 Show Page、所有项目，以及不在项目里的对话，包括以前的内容。"
