@@ -20,7 +20,8 @@ export interface ArchiveSessionDialogProps {
   sessionTitle?: string | null;
   /** Whether the session can be brought back after archiving (same predicate as
    *  the Bring back button: ``isSessionRestorableAfterArchive``). When false
-   *  (e.g. a ``background`` session), keeps the shipped irreversible wording. */
+   *  (e.g. a ``background`` session or while held back), keeps the shipped
+   *  irreversible wording. */
   restorable?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -53,172 +54,22 @@ function archiveEndsDetailKey(preview: ArchivePreview | null): ArchiveEndsDetail
   return null;
 }
 
-function ArchiveSessionDialogContent({
-  sessionId,
-  sessionTitle,
-  restorable,
-  busy,
-  onCancel,
-  onConfirm,
-}: {
+type OpenSessionSnapshot = {
   sessionId: string;
-  sessionTitle?: string | null;
+  title: string | null | undefined;
   restorable: boolean;
-  busy: boolean;
-  onCancel: () => void;
-  onConfirm: () => Promise<void>;
-}) {
-  const { t } = useTranslation();
-  const api = useApi();
-  const [previewState, setPreviewState] = useState<{
-    data: ArchivePreview | null;
-    error: boolean;
-  } | null>(null);
+  openSeq: number;
+};
 
-  // Fetch the archive preview whenever the dialog opens for a session. While it
-  // is in flight the confirm button stays disabled so the user sees what will
-  // end before confirming; on failure show an honest warning rather than assuming none.
-  useEffect(() => {
-    let alive = true;
-    api
-      .getArchivePreview(sessionId)
-      .then((counts) => {
-        if (alive) setPreviewState({ data: counts, error: false });
-      })
-      .catch(() => {
-        if (alive) setPreviewState({ data: null, error: true });
-      });
-    return () => {
-      alive = false;
-    };
-  }, [sessionId, api]);
+type PreviewSnapshot = {
+  openSeq: number;
+  data: ArchivePreview | null;
+  error: boolean;
+};
 
-  const loadingPreview = previewState === null;
-  const preview = previewState?.data ?? null;
-  const previewError = previewState?.error ?? false;
-  const label = sessionTitle?.trim() || t('workbench.untitledSession');
-
-  if (!restorable) {
-    const reclaimItems = preview
-      ? ([
-          preview.tasks > 0 ? t('workbench.archiveSession.reclaimTasks', { n: preview.tasks }) : null,
-          preview.watches > 0 ? t('workbench.archiveSession.reclaimWatches', { n: preview.watches }) : null,
-          preview.runs > 0 ? t('workbench.archiveSession.reclaimRuns', { n: preview.runs }) : null,
-          preview.queued > 0 ? t('workbench.archiveSession.reclaimQueued', { n: preview.queued }) : null,
-        ].filter(Boolean) as string[])
-      : [];
-
-    return (
-      <DialogContent className="max-w-[420px]">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <span className="grid size-7 shrink-0 place-items-center rounded-full bg-destructive/12 text-destructive-ink">
-              <AlertTriangle className="size-4" />
-            </span>
-            {t('workbench.archiveSession.permanent.title')}
-          </DialogTitle>
-          <DialogDescription>
-            {t('workbench.archiveSession.permanent.body', { name: label })}
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="rounded-lg border border-destructive/25 bg-destructive/[0.05] px-3.5 py-3 text-[13px] leading-relaxed text-foreground">
-          {loadingPreview ? (
-            <span className="flex items-center gap-2 text-muted">
-              <Loader2 className="size-3.5 animate-spin" />
-              {t('workbench.archiveSession.checking')}
-            </span>
-          ) : previewError ? (
-            <span className="text-pink-ink">{t('workbench.archiveSession.permanent.previewError')}</span>
-          ) : reclaimItems.length > 0 ? (
-            <>
-              <p className="mb-1.5 font-medium text-destructive-ink">{t('workbench.archiveSession.permanent.reclaimIntro')}</p>
-              <ul className="list-disc space-y-0.5 pl-4 text-muted">
-                {reclaimItems.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            </>
-          ) : (
-            <span className="text-muted">{t('workbench.archiveSession.permanent.noReclaim')}</span>
-          )}
-        </div>
-
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
-            {t('common.cancel')}
-          </Button>
-          <Button type="button" variant="destructive" onClick={() => void onConfirm()} disabled={busy || loadingPreview}>
-            {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-            {t('workbench.archiveSession.permanent.confirm')}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    );
-  }
-
-  const detailKey = archiveEndsDetailKey(preview);
-  const runningItems = preview
-    ? ([
-        preview.runs > 0 ? t('workbench.archiveSession.reclaimRuns', { n: preview.runs }) : null,
-        preview.queued > 0 ? t('workbench.archiveSession.reclaimQueued', { n: preview.queued }) : null,
-      ].filter(Boolean) as string[])
-    : [];
-
-  const description = detailKey
-    ? t('workbench.archiveSession.bodyWithDetail', { detail: t(detailKey) })
-    : t('workbench.archiveSession.body');
-  const showDetailBox = loadingPreview || previewError || runningItems.length > 0;
-
-  return (
-    <DialogContent className="max-w-[420px]">
-      <DialogHeader>
-        <DialogTitle>
-          {t('workbench.archiveSession.title', { name: label })}
-        </DialogTitle>
-        <DialogDescription>
-          {description}
-        </DialogDescription>
-      </DialogHeader>
-
-      {showDetailBox && (
-        <div className="rounded-lg border border-edge bg-wash/60 px-3.5 py-3 text-[13px] leading-relaxed text-foreground">
-          {loadingPreview ? (
-            <span className="flex items-center gap-2 text-muted">
-              <Loader2 className="size-3.5 animate-spin" />
-              {t('workbench.archiveSession.checking')}
-            </span>
-          ) : previewError ? (
-            <span className="text-pink-ink">{t('workbench.archiveSession.previewError')}</span>
-          ) : (
-            <>
-              <p className="mb-1.5 font-medium text-foreground">{t('workbench.archiveSession.reclaimIntro')}</p>
-              <ul className="list-disc space-y-0.5 pl-4 text-muted">
-                {runningItems.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            </>
-          )}
-        </div>
-      )}
-
-      <DialogFooter>
-        <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
-          {t('common.cancel')}
-        </Button>
-        <Button type="button" onClick={() => void onConfirm()} disabled={busy || loadingPreview}>
-          {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-          {t('workbench.archiveSession.confirm')}
-        </Button>
-      </DialogFooter>
-    </DialogContent>
-  );
-}
-
-// Confirmation dialog for archiving a session. Archiving can be undone (the
-// transcript stays intact) for restorable chats and partner topics, while
-// non-restorable sessions (e.g. background sessions) keep the permanent warning.
+// Confirmation dialog for archiving a session. Keeps DialogContent mounted
+// through close transitions (with the last title, mode, and preview held) so
+// Radix's motion-dialog exit animation plays smoothly on desktop and phone.
 export function ArchiveSessionDialog({
   sessionId,
   sessionTitle,
@@ -227,9 +78,57 @@ export function ArchiveSessionDialog({
   onOpenChange,
   onConfirm,
 }: ArchiveSessionDialogProps) {
+  const { t } = useTranslation();
+  const api = useApi();
   const defaultRestorable = useArchiveRestoreUiEnabled();
   const effectiveRestorable = restorable ?? defaultRestorable;
   const [busy, setBusy] = useState(false);
+
+  // Retain the last open session's title, mode, and preview while the dialog is
+  // closing so exit motion never blanks out; bump `openSeq` on each fresh open
+  // so reopening the same session re-reads the preview without flashing stale data.
+  const [wasOpen, setWasOpen] = useState(false);
+  const [snapshot, setSnapshot] = useState<OpenSessionSnapshot | null>(null);
+  const [previewState, setPreviewState] = useState<PreviewSnapshot | null>(null);
+
+  if (open && sessionId) {
+    const reopened = !wasOpen || snapshot?.sessionId !== sessionId;
+    if (
+      reopened ||
+      snapshot?.title !== sessionTitle ||
+      snapshot?.restorable !== effectiveRestorable
+    ) {
+      setWasOpen(true);
+      setSnapshot({
+        sessionId,
+        title: sessionTitle,
+        restorable: effectiveRestorable,
+        openSeq: reopened ? (snapshot?.openSeq ?? 0) + 1 : snapshot.openSeq,
+      });
+    }
+  } else if (wasOpen) {
+    setWasOpen(false);
+  }
+
+  const activeSessionId = open && sessionId ? sessionId : null;
+  const activeOpenSeq = snapshot?.openSeq ?? 0;
+
+  useEffect(() => {
+    if (!activeSessionId || activeOpenSeq === 0) return;
+    let alive = true;
+    const seq = activeOpenSeq;
+    api
+      .getArchivePreview(activeSessionId)
+      .then((counts) => {
+        if (alive) setPreviewState({ openSeq: seq, data: counts, error: false });
+      })
+      .catch(() => {
+        if (alive) setPreviewState({ openSeq: seq, data: null, error: true });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeSessionId, activeOpenSeq, api]);
 
   const confirm = async () => {
     if (busy) return;
@@ -244,19 +143,134 @@ export function ArchiveSessionDialog({
     }
   };
 
+  const displayRestorable = snapshot ? snapshot.restorable : effectiveRestorable;
+  const displayTitle = snapshot ? snapshot.title : sessionTitle;
+  const label = displayTitle?.trim() || t('workbench.untitledSession');
+  const settled = snapshot !== null && previewState?.openSeq === snapshot.openSeq;
+  const loadingPreview = snapshot !== null && !settled;
+  const preview = settled ? previewState.data : null;
+  const previewError = settled ? previewState.error : false;
+
+  const permanentReclaimItems = preview
+    ? ([
+        preview.tasks > 0 ? t('workbench.archiveSession.reclaimTasks', { n: preview.tasks }) : null,
+        preview.watches > 0 ? t('workbench.archiveSession.reclaimWatches', { n: preview.watches }) : null,
+        preview.runs > 0 ? t('workbench.archiveSession.reclaimRuns', { n: preview.runs }) : null,
+        preview.queued > 0 ? t('workbench.archiveSession.reclaimQueued', { n: preview.queued }) : null,
+      ].filter(Boolean) as string[])
+    : [];
+
+  const detailKey = archiveEndsDetailKey(preview);
+  const runningItems = preview
+    ? ([
+        preview.runs > 0 ? t('workbench.archiveSession.reclaimRuns', { n: preview.runs }) : null,
+        preview.queued > 0 ? t('workbench.archiveSession.reclaimQueued', { n: preview.queued }) : null,
+      ].filter(Boolean) as string[])
+    : [];
+  const description = detailKey
+    ? t('workbench.archiveSession.bodyWithDetail', { detail: t(detailKey) })
+    : t('workbench.archiveSession.body');
+  const showReversibleDetailBox = loadingPreview || previewError || runningItems.length > 0;
+
   return (
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
-      {open && sessionId ? (
-        <ArchiveSessionDialogContent
-          key={`${sessionId}:${effectiveRestorable ? 'r' : 'p'}`}
-          sessionId={sessionId}
-          sessionTitle={sessionTitle}
-          restorable={effectiveRestorable}
-          busy={busy}
-          onCancel={() => onOpenChange(false)}
-          onConfirm={confirm}
-        />
-      ) : null}
+      <DialogContent className="max-w-[420px]">
+        {!displayRestorable ? (
+          <>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <span className="grid size-7 shrink-0 place-items-center rounded-full bg-destructive/12 text-destructive-ink">
+                  <AlertTriangle className="size-4" />
+                </span>
+                {t('workbench.archiveSession.permanent.title')}
+              </DialogTitle>
+              <DialogDescription>
+                {t('workbench.archiveSession.permanent.body', { name: label })}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="rounded-lg border border-destructive/25 bg-destructive/[0.05] px-3.5 py-3 text-[13px] leading-relaxed text-foreground">
+              {loadingPreview ? (
+                <span className="flex items-center gap-2 text-muted">
+                  <Loader2 className="size-3.5 animate-spin" />
+                  {t('workbench.archiveSession.checking')}
+                </span>
+              ) : previewError ? (
+                <span className="text-pink-ink">{t('workbench.archiveSession.permanent.previewError')}</span>
+              ) : permanentReclaimItems.length > 0 ? (
+                <>
+                  <p className="mb-1.5 font-medium text-destructive-ink">
+                    {t('workbench.archiveSession.permanent.reclaimIntro')}
+                  </p>
+                  <ul className="list-disc space-y-0.5 pl-4 text-muted">
+                    {permanentReclaimItems.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <span className="text-muted">{t('workbench.archiveSession.permanent.noReclaim')}</span>
+              )}
+            </div>
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={() => void confirm()}
+                disabled={busy || loadingPreview}
+              >
+                {busy ? <Loader2 className="size-4 animate-spin" /> : null}
+                {t('workbench.archiveSession.permanent.confirm')}
+              </Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <>
+            <DialogHeader>
+              <DialogTitle>{t('workbench.archiveSession.title', { name: label })}</DialogTitle>
+              <DialogDescription>{description}</DialogDescription>
+            </DialogHeader>
+
+            {showReversibleDetailBox && (
+              <div className="rounded-lg border border-edge bg-wash/60 px-3.5 py-3 text-[13px] leading-relaxed text-foreground">
+                {loadingPreview ? (
+                  <span className="flex items-center gap-2 text-muted">
+                    <Loader2 className="size-3.5 animate-spin" />
+                    {t('workbench.archiveSession.checking')}
+                  </span>
+                ) : previewError ? (
+                  <span className="text-pink-ink">{t('workbench.archiveSession.previewError')}</span>
+                ) : (
+                  <>
+                    <p className="mb-1.5 font-medium text-foreground">
+                      {t('workbench.archiveSession.reclaimIntro')}
+                    </p>
+                    <ul className="list-disc space-y-0.5 pl-4 text-muted">
+                      {runningItems.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+                {t('common.cancel')}
+              </Button>
+              <Button type="button" onClick={() => void confirm()} disabled={busy || loadingPreview}>
+                {busy ? <Loader2 className="size-4 animate-spin" /> : null}
+                {t('workbench.archiveSession.confirm')}
+              </Button>
+            </DialogFooter>
+          </>
+        )}
+      </DialogContent>
     </Dialog>
   );
 }

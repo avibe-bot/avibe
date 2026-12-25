@@ -7075,7 +7075,8 @@
       "projectArchivedUnnamed": "它原来的项目也归档了。先重新打开那个项目，再找回它。",
       "restoreFailed": "暂时无法找回，请稍后再试。",
       "sendBlocked": "该会话已归档，无法发送消息。",
-      "editBlocked": "该会话已归档，归档期间无法修改。"
+      "editBlocked": "该会话已归档，无法再修改。",
+      "editBlockedReversible": "该会话已归档，归档期间无法修改。"
     },
     "selection": {
       "quote": "引用",

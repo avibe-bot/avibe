@@ -329,10 +329,10 @@ describe('ArchiveSessionDialog reversible copy and preview combinations', () => 
       if (key === 'permanent') continue;
       expect(val).not.toMatch(forbiddenEn);
     }
-    expect(zh.chat.archived.editBlocked).not.toMatch(forbiddenZh);
-    expect(en.chat.archived.editBlocked).not.toMatch(forbiddenEn);
-    expect(topicZh.chat.archived.editBlocked).not.toMatch(forbiddenZh);
-    expect(topicEn.chat.archived.editBlocked).not.toMatch(forbiddenEn);
+    expect(zh.chat.archived.editBlockedReversible).not.toMatch(forbiddenZh);
+    expect(en.chat.archived.editBlockedReversible).not.toMatch(forbiddenEn);
+    expect(topicZh.chat.archived.editBlockedReversible).not.toMatch(forbiddenZh);
+    expect(topicEn.chat.archived.editBlockedReversible).not.toMatch(forbiddenEn);
 
     const repoRoot = path.resolve(process.cwd(), '..');
     const vibeZh = JSON.parse(fs.readFileSync(path.join(repoRoot, 'vibe/i18n/zh.json'), 'utf8'));
@@ -2140,7 +2140,123 @@ describe('localStore archive and restore invariants', () => {
     await recordLocalStoreStreamRow(msg2);
     expect((await readLocalStoreWindow(sid))?.messages.map((m) => m.id)).toEqual(['m1', 'm2']);
 
+    // Item 3: shipped editBlocked copy stays intact for constant OFF, while
+    // editBlockedReversible carries the reversible wording for constant ON.
+    expect(zh.chat.archived.editBlocked).toBe('该会话已归档，无法再修改。');
+    expect(en.chat.archived.editBlocked).toBe('This session is archived and can no longer be changed.');
+    expect(zh.chat.archived.editBlockedReversible).toBe('该会话已归档，归档期间无法修改。');
+    expect(en.chat.archived.editBlockedReversible).toBe("This session is archived and can't be changed while archived.");
+    expect(topicZh.chat.archived.editBlocked).toBe('该话题已归档，无法再修改。');
+    expect(topicEn.chat.archived.editBlocked).toBe('This topic is archived and can no longer be changed.');
+    expect(topicZh.chat.archived.editBlockedReversible).toBe('该话题已归档，归档期间无法修改。');
+    expect(topicEn.chat.archived.editBlockedReversible).toBe("This topic is archived and can't be changed while archived.");
+
     // Also verify SSE helper routes event='restored' to reopenLocalStoreSession.
     applyLocalStoreSessionActivity({ session_id: sid, event: 'restored' });
   });
+});
+
+describe('ArchiveSessionDialog close motion (Item 4)', () => {
+  afterEach(() => {
+    setArchiveRestoreUiEnabledForTests(null);
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it.each([true, false])(
+    'keeps DialogContent mounted with title and preview while closing (restorable=%s) and re-reads preview on reopen',
+    async (restorable) => {
+      const getArchivePreview = vi
+        .fn()
+        .mockResolvedValueOnce({ tasks: 2, watches: 0, runs: 1, queued: 0, show_page_online: true })
+        .mockResolvedValueOnce({ tasks: 0, watches: 0, runs: 0, queued: 0, show_page_online: false });
+      const api = { getArchivePreview } as unknown as ApiContextType;
+      const i18n = makeI18n('zh');
+
+      // Simulate CSS `[data-state="open"]` vs `[data-state="closed"]` animation
+      // names (`motion-dialog`) BEFORE mount so Radix Presence's cached
+      // getComputedStyle(node) sees prevAnimationName !== currentAnimationName
+      // and suspends unmount until animationend, matching real browser motion.
+      const realGetComputedStyle = window.getComputedStyle.bind(window);
+      vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        const base = realGetComputedStyle(el, pseudo);
+        if (el instanceof HTMLElement && el.getAttribute('role') === 'dialog') {
+          return new Proxy(base, {
+            get(target, prop) {
+              if (prop === 'animationName') {
+                return el.getAttribute('data-state') === 'closed' ? 'dialog-out' : 'dialog-in';
+              }
+              const value = Reflect.get(target, prop);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          });
+        }
+        return base;
+      });
+
+      const { rerender } = render(
+        <I18nextProvider i18n={i18n}>
+          <ApiContext.Provider value={api}>
+            <ArchiveSessionDialog
+              sessionId="sesclose0001"
+              sessionTitle="要关闭的对话"
+              restorable={restorable}
+              open={true}
+              onOpenChange={vi.fn()}
+              onConfirm={vi.fn().mockResolvedValue(undefined)}
+            />
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+
+      await waitFor(() => expect(getArchivePreview).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.getByText(/1 个进行中的任务/)).toBeTruthy());
+      const dialog = screen.getByRole('dialog');
+      expect(dialog.getAttribute('data-state')).toBe('open');
+      expect(dialog.textContent).toContain('要关闭的对话');
+
+      rerender(
+        <I18nextProvider i18n={i18n}>
+          <ApiContext.Provider value={api}>
+            <ArchiveSessionDialog
+              sessionId={null}
+              sessionTitle={null}
+              restorable={restorable}
+              open={false}
+              onOpenChange={vi.fn()}
+              onConfirm={vi.fn().mockResolvedValue(undefined)}
+            />
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+
+      // Content MUST remain mounted in closed state with its title and preview
+      // intact so the close motion plays instead of blinking out immediately.
+      const closing = document.querySelector('[role="dialog"]');
+      expect(closing).toBe(dialog);
+      expect(closing?.getAttribute('data-state')).toBe('closed');
+      expect(closing?.textContent).toContain('要关闭的对话');
+      expect(closing?.textContent).toContain('1 个进行中的任务');
+      expect(getArchivePreview).toHaveBeenCalledTimes(1);
+
+      // Reopening the same session fetches a fresh preview instead of flashing stale counts.
+      rerender(
+        <I18nextProvider i18n={i18n}>
+          <ApiContext.Provider value={api}>
+            <ArchiveSessionDialog
+              sessionId="sesclose0001"
+              sessionTitle="要关闭的对话"
+              restorable={restorable}
+              open={true}
+              onOpenChange={vi.fn()}
+              onConfirm={vi.fn().mockResolvedValue(undefined)}
+            />
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+
+      await waitFor(() => expect(getArchivePreview).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.queryByText(/1 个进行中的任务/)).toBeNull());
+    },
+  );
 });

@@ -1,3 +1,4 @@
+import { isArchiveRestoreUiEnabled } from '../../components/workbench/sessionArchived';
 import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
@@ -49,10 +50,14 @@ export function createSessionDraftsController(transport: ApiTransport) {
   let recheckSealedReader = () => {};
 
   const clearSessionDraftCaches = (sessionId: string) => {
-    // Archive is reversible: keep any unsent draft text locally in this browser
-    // so it stands in the input after Bring back, while still clearing staged
-    // attachments and unacknowledged sends reclaimed by archive.
-    sessionDraftPersistence.preserveForArchive(sessionId);
+    if (isArchiveRestoreUiEnabled()) {
+      // Archive is reversible: keep any unsent draft text locally in this
+      // browser so it stands in the input after Bring back, while still
+      // clearing staged attachments and unacknowledged sends reclaimed by archive.
+      sessionDraftPersistence.preserveForArchive(sessionId);
+    } else {
+      sessionDraftPersistence.clearSession(sessionId);
+    }
     sessionDraftAttachmentsCache.clear(sessionId);
     forgetSessionUnacknowledgedSends(sessionId);
   };
@@ -107,11 +112,14 @@ export function createSessionDraftsController(transport: ApiTransport) {
       if (res.status === 409 && payloadJson?.code === 'draft_conflict') {
         return { ok: false, conflict: true, server };
       }
-      // On an archived chat the server answers PUT /draft with 200 and the
-      // blank draft it holds (`sessions_draft_set`, `status == "archived"`).
-      // Treat a 200 returning blank text for a non-blank write as not saved so
-      // the local copy stays dirty and syncs up once the chat is brought back.
-      if (res.ok && hasServerDraft && draft.text.trim().length > 0 && server.text.length === 0) {
+      // On an archived chat (or archived partner topic, whose old server draft
+      // stays intact), PUT /draft answers 200 with whatever the server still
+      // holds rather than what was sent (`sessions_draft_set`). Treat any 200
+      // whose returned draft text differs from the stored form of what we sent
+      // (`storage/message_deliveries.py:4243`) as not saved so the local copy
+      // stays dirty and syncs up once the chat is brought back.
+      const expectedStored = draft.text.trim() ? draft.text : '';
+      if (res.ok && hasServerDraft && server.text !== expectedStored) {
         return { ok: false };
       }
       return res.ok

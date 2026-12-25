@@ -85,7 +85,7 @@ import { useSessionActions } from './useSessionActions';
 import { useShowPageAnnotation } from './useShowPageAnnotation';
 import { ArchivedChatBar } from './ArchivedChatBar';
 import { useArchivedSessionRestore } from './useArchivedSessionRestore';
-import { isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason, useArchiveRestoreUiEnabled } from './sessionArchived';
+import { isArchiveRestoreUiEnabled, isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, isShowPageActive, markSessionArchived, markSessionRestored, sessionReadOnlyReason, useArchiveRestoreUiEnabled } from './sessionArchived';
 import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate, mergeSessionPatchWrites, recordSessionRowWrite, releaseSessionRowWrite, sessionPatchWriteStandsAlone, sessionRowWithBootstrapFallback, useChatSessionRow, type SessionPatchWrite as SharedSessionPatchWrite, type SessionWriteGroup } from './sessionRowRefresh';
 import { chatSessionViewState } from './chatSessionViewState';
 import { useChatSnapshot } from './useChatSnapshot';
@@ -1607,7 +1607,11 @@ export const ChatPage: React.FC = () => {
         // wording is per-verb: the global ``errors.session_archived`` copy that
         // ``handleApiError`` resolved is Show-Page-worded, which is wrong for a
         // rename or a re-route.
-        setError(isSessionArchivedError(err) ? t('chat.archived.editBlocked') : (errorMessage(err) ?? String(err)));
+        setError(
+          isSessionArchivedError(err)
+            ? t(isArchiveRestoreUiEnabled() ? 'chat.archived.editBlockedReversible' : 'chat.archived.editBlocked')
+            : (errorMessage(err) ?? String(err)),
+        );
         return false;
       } finally {
         finishPatch();
@@ -1727,7 +1731,12 @@ export const ChatPage: React.FC = () => {
           draftTimerRef.current = null;
         }
         draftPendingRef.current = null;
-        if (pendingText) api.cacheSessionDraft(archivedSessionId, pendingText);
+        if (isArchiveRestoreUiEnabled() && pendingText) {
+          api.cacheSessionDraft(archivedSessionId, pendingText);
+        }
+      }
+      if (!isArchiveRestoreUiEnabled()) {
+        setInitialDraft(null);
       }
       showPageRequestRef.current += 1;
       setShowPageBusy(false);
@@ -2972,6 +2981,17 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (data.session_id === sessionIdRef.current && data.event === 'archived') {
+          if (!isArchiveRestoreUiEnabled()) {
+            // While reversible archive UI is held back, match master: leave the
+            // chat when archived elsewhere so the reader is not stranded in a
+            // read-only chat without Bring back.
+            cb.cancelPendingDraftSave(data.session_id);
+            showPageRequestRef.current += 1;
+            setShowPageBusy(false);
+            writeChatViewMode(data.session_id, 'chat');
+            cb.goBack();
+            return;
+          }
           // Stay on the chat when it is archived so the reader can keep reading
           // or bring it back; preserve any unsent draft locally in this browser
           // and stop the debounced PUT /draft (on an archived chat the server
@@ -3314,13 +3334,26 @@ export const ChatPage: React.FC = () => {
         });
         const body = await response.json().catch(() => null);
         if (isSessionArchivedConflict(response.status, body)) {
+          cancelPendingDraftSave(sessionId);
+          const isVoice = metadata?.input === 'voice';
+          if (!isArchiveRestoreUiEnabled()) {
+            // While reversible archive UI is held back, match master's terminal
+            // 409 handling (clear draft caches, return undefined so Composer does
+            // not repopulate the disabled box), with the single exception of a
+            // spoken message so the voice take is kept instead of silently lost.
+            api.convergeSessionArchived(sessionId);
+            if (sessionId === sessionIdRef.current) {
+              setWorking(false);
+              setError(t('chat.archived.sendBlocked'));
+            }
+            return isVoice ? false : undefined;
+          }
           // Archive is reversible: keep the user's unsent text in this browser's
           // local draft cache so it stands in the input after Bring back, without
           // overwriting a follow-up draft typed while the send was out (keep A
           // then B) or touching the draft on keepDraft / quick replies / voice
           // takes (voice takes stay in voiceTakeStore and are offered again).
-          cancelPendingDraftSave(sessionId);
-          if (!keepDraft && !metadata?.quick_reply_for && metadata?.input !== 'voice' && text) {
+          if (!keepDraft && !metadata?.quick_reply_for && !isVoice && text) {
             const typedSince = (api.getCachedSessionDraft(sessionId) ?? '').trim();
             const combined =
               typedSince && typedSince !== text.trim() ? `${text}\n${typedSince}` : text;

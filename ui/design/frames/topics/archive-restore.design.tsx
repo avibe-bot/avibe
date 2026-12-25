@@ -95,7 +95,7 @@ const listWithArchivedFixtures = workbenchFixtures(
   { archiveRestoreUi: true },
 );
 
-export default frames([
+const designFrames = frames([
   {
     name: 'confirm-all',
     title: 'Archive confirm — Tasks, Watches, Show Page, running work & queue',
@@ -249,3 +249,5 @@ export default frames([
     ),
   },
 ]);
+
+export default designFrames;

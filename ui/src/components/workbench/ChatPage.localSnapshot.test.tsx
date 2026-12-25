@@ -1983,4 +1983,114 @@ describe('ChatPage live archive and restore transitions', () => {
     expect(document.querySelector('[data-archived-chat-bar]')).toBeNull();
     expect(screen.queryByTestId('route-picker')).toBeNull();
   });
+
+  it('uses chat.archived.editBlockedReversible when re-routing an archived chat with ARCHIVE_RESTORE_UI_ENABLED true', async () => {
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'live msg', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active' },
+      }),
+    );
+    mocks.api.updateSession.mockRejectedValueOnce(
+      Object.assign(new Error('archived'), { status: 409, code: 'session_archived' }),
+    );
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('live msg');
+
+    await act(async () => {
+      mocks.routePicker!.onChange({ model: 'picked-model' });
+    });
+    await screen.findByText('chat.archived.editBlockedReversible');
+  });
+});
+
+describe('ChatPage when ARCHIVE_RESTORE_UI_ENABLED is false (exact master parity)', () => {
+  const RESTORABLE_SESSION = 'seschat0001';
+
+  beforeEach(() => {
+    setArchiveRestoreUiEnabledForTests(false);
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      bootstrap([message('m1', 'live message', { session_id: RESTORABLE_SESSION })], {
+        session: { id: RESTORABLE_SESSION, status: 'active' },
+      }),
+    );
+  });
+
+  afterEach(() => {
+    setArchiveRestoreUiEnabledForTests(null);
+  });
+
+  it('Item 1: leaves the chat (goBack) when archived elsewhere over SSE while held back', async () => {
+    render(
+      <MemoryRouter initialEntries={[`/chat/${RESTORABLE_SESSION}`]}>
+        <Routes>
+          <Route path="/inbox" element={<div data-testid="inbox-back">inbox</div>} />
+          <Route path="/chat/:sessionId" element={<ChatPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByText('live message');
+    expect(screen.queryByTestId('inbox-back')).toBeNull();
+
+    await act(async () => {
+      mocks.events?.onSessionActivity?.({
+        session_id: RESTORABLE_SESSION,
+        scope_id: 'avibe::project::proj_a',
+        project_id: 'proj_a',
+        event: 'archived',
+        visibility: 'foreground',
+      });
+    });
+
+    await screen.findByTestId('inbox-back');
+    expect(screen.queryByText('live message')).toBeNull();
+  });
+
+  it('Item 2: returns undefined without caching draft on typed 409, while still returning false for spoken voice 409', async () => {
+    mocks.apiFetch
+      .mockResolvedValueOnce(
+        Response.json({ error: 'archived', code: 'session_archived' }, { status: 409 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ error: 'archived', code: 'session_archived' }, { status: 409 }),
+      );
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('live message');
+
+    const sendFn = mocks.composer?.onSend as unknown as (
+      t: string,
+      a?: unknown,
+      r?: unknown,
+      m?: unknown,
+    ) => Promise<boolean | void>;
+    let typedResult: boolean | void = true;
+    await act(async () => {
+      typedResult = await sendFn('typed while archived');
+    });
+    expect(typedResult).toBeUndefined();
+    expect(mocks.api.cacheSessionDraft).not.toHaveBeenCalled();
+    expect(mocks.api.convergeSessionArchived).toHaveBeenCalledWith(RESTORABLE_SESSION);
+
+    // Spoken voice 409 is the single exception: returns false so voiceTakeStore keeps the take.
+    let voiceResult: boolean | void = undefined;
+    await act(async () => {
+      voiceResult = await sendFn('spoken words', undefined, undefined, { input: 'voice' });
+    });
+    expect(voiceResult).toBe(false);
+    expect(mocks.api.cacheSessionDraft).not.toHaveBeenCalled();
+  });
+
+  it('Item 3: uses shipped chat.archived.editBlocked copy when renaming/re-routing fails with 409 while held back', async () => {
+    mocks.api.updateSession.mockRejectedValueOnce(
+      Object.assign(new Error('archived'), { status: 409, code: 'session_archived' }),
+    );
+    mount(null, `/chat/${RESTORABLE_SESSION}`);
+    await screen.findByText('live message');
+
+    await act(async () => {
+      mocks.routePicker!.onChange({ model: 'picked-model' });
+    });
+
+    await screen.findByText('chat.archived.editBlocked');
+    expect(screen.queryByText('chat.archived.editBlockedReversible')).toBeNull();
+  });
 });
