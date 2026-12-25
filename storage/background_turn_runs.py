@@ -179,7 +179,6 @@ def run_update_event_transaction(engine: Any):
     with engine.begin() as conn:
         changes = conn.info[revision_events.PENDING] = {}
         answers = conn.info['partner_topic_publications'] = []
-        speech_events = conn.info['speech_events'] = []
         try:
             yield conn
             pending_rows = bg.pop_deferred_run_event_rows_from_connection(conn)
@@ -193,10 +192,7 @@ def run_update_event_transaction(engine: Any):
         finally:
             conn.info.pop(revision_events.PENDING, None)
             conn.info.pop('partner_topic_publications', None)
-            conn.info.pop('speech_events', None)
             quota_stops = conn.info.pop(_DEFERRED_QUOTA_STOPS, ())
-    for event, payload in speech_events:
-        revision_events._emit(event, payload)
     for answer in answers:
         from core import partner_topics
         partner_topics.publish(engine, answer)

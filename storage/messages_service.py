@@ -485,8 +485,8 @@ def project_triggers(conn, rows, context):
             kind, _ = _native_harness_provenance(row.get('native_message_id'))
             if not kind:
                 label = row.get('author_name')
-                kind = label if label in ('watch', 'webhook', 'scheduled', 'hook', 'agent_run', 'reminder',
-                                           'speech_reminder', 'quota_continuation', 'annotation') else row['type']
+                kind = label if label in ('watch', 'webhook', 'scheduled', 'hook', 'agent_run',
+                                           'quota_continuation', 'annotation') else row['type']
             public = {k: row[k] for k in ('id', 'session_id', 'platform', 'type', 'author', 'source',
                                           'created_at', 'updated_at', 'delivered_at', 'read_at') if k in row}
             row.clear()

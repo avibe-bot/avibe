@@ -86,13 +86,15 @@ def _live(conn, turn_id, call):
     raise RoomRefused('room_no_live_turn', handle=bot_handle_for_session_id(call.session_id))
 
 
-def _topic(conn, call, turn, sid, text, native, prepared, parent=None):
+def _topic(conn, call, sid, text, native, prepared, parent=None, *, legacy_turn=None):
     from core import partner_topics
 
-    rows = deliveries.deliveries_for_turn(conn, turn) if turn else []
-    seq = call.response_seq
-    inputs = {did for did in partner_topics.addressed(rows).get(sid, ())
-              if (partner_topics._heard(conn, did) or seq) < seq}
+    inputs = set()
+    if legacy_turn:
+        rows = deliveries.deliveries_for_turn(conn, legacy_turn)
+        seq = call.response_seq
+        inputs = {did for did in partner_topics.addressed(rows).get(sid, ())
+                  if (partner_topics._heard(conn, did) or seq) < seq}
     change = partner_topics._answer(conn, sid, call.session_id, inputs, text, native=native,
                                     prepared=prepared, answer_to=parent)
     if not change:
@@ -145,18 +147,6 @@ def prior(conn, caller, address, number, text, key) -> Spoken | None:
     return _word(saved.receiver_session_id, saved.room_message_id, saved.number, saved.call_seq, saved.answers)
 
 
-def _after_word(conn, turn, sid, seq):
-    from core import speech_debts
-
-    speech_debts.after_word(conn, turn, sid, seq)
-
-
-def _rest(conn, tid, call):
-    from storage.turn_speech import set_rest
-
-    set_rest(conn, tid, True, call=call)
-
-
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
           key: str, *, native: str | None = None, prepared=None, quick_replies=True) -> Spoken | None:
     """Use run_update_event_transaction. A legacy reply already owns its receipt."""
@@ -177,9 +167,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
             if number and not conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND native_message_id=?',
                                                    (address, number)).first():
                 raise Refused('unknown_reply_to')
-            partner_topics._defer(conn, _topic(conn, caller, turn, address, text, native, prepared))
+            partner_topics._defer(conn, _topic(conn, caller, address, text, native, prepared, legacy_turn=turn))
             return None
-    from storage import turn_speech
 
     handle = bot_handle_for_session_id(source)
     agent = visible_bot_session_agent_id(conn, source)
@@ -217,7 +206,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     seq = caller.response_seq
     mid = native or room_message_id(seq)
     change = (_main(conn, sid, agent, parsed, mid, prepared, parent, turn) if main else
-              _topic(conn, caller, turn, sid, text, mid, prepared, parent))
+              _topic(conn, caller, sid, text, mid, prepared, parent))
     row = change[2]
     if not row or row['type'] != 'result' or not (assigned := row.get('number')):
         raise RoomRefused('room_unavailable')
@@ -230,7 +219,5 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         (turn, seq, key, fingerprint, answers, assigned, sid, row['id'], source))
     if stamped.rowcount != 1:
         raise RoomRefused('room_unavailable')
-    turn_speech.optional(conn, _rest, turn, caller)
-    turn_speech.optional(conn, _after_word, turn, sid, seq)
     partner_topics._defer(conn, change)
     return _word(sid, row['id'], assigned, seq, answers)

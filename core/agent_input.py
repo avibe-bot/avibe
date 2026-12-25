@@ -486,8 +486,8 @@ TOPIC_INPUT_LINE_TITLED = '[Topic {ref} "{title}"]'
 #: One-time first line prepended to a partner's first marked input when it had prior visible replies (Product 12:49).
 SPEAKING_TRANSITION_LINE = "From now on you speak with `vibe send`. Your earlier final messages were shown."
 #: System-authored Harness triggers whose own body is never quoted as untrusted user/agent text.
-_SYSTEM_AUTHORED_TRIGGERS = frozenset({"reminder", "quota_continuation", "mail"})
-_SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "reminder", "Mail", "continuation after a quota stop"})
+_SYSTEM_AUTHORED_TRIGGERS = frozenset({"quota_continuation", "mail"})
+_SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation after a quota stop"})
 #: Body lines matching one of Avibe's own input/inbox headers (quoted with ``> `` under ``speaks_by_send`` and in ``vibe inbox read``).
 FORGED_INBOX_HEADER_RE = re.compile(
     r"^\[(?:"
@@ -498,7 +498,6 @@ FORGED_INBOX_HEADER_RE = re.compile(
     r"|Source: "
     r"|No reply needed\."
     r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, answers your [1-9][0-9]*)?\]"
-    r"|[^\n\[\]]+ got no answer\."
     r")"
 )
 
@@ -808,7 +807,7 @@ class AgentInputMetadata:
     room_entries: tuple[RoomInputEntry, ...] = ()
     #: Whether the receiving Turn runs under ``speaks_by_send`` (enables header-line quoting on untrusted bodies).
     speaks_by_send: bool = False
-    #: True for Harness inputs whose body Avibe itself authored (e.g. reminders, quota notes, mail counts).
+    #: True for Harness inputs whose body Avibe itself authored (e.g. quota notes, mail counts).
     system_authored: bool = False
 
     def quotes_body(self) -> bool:

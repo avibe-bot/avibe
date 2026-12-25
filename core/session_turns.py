@@ -4085,7 +4085,7 @@ class SessionTurnManager:
         if speaks_by_send:
             context.platform_specific["speaks_by_send"] = True
             if harness_sources and all(
-                str(spec.get("task_trigger_kind") or "").strip() in {"reminder", "quota_continuation", "mail"}
+                str(spec.get("task_trigger_kind") or "").strip() in {"quota_continuation", "mail"}
                 for spec in harness_sources
             ):
                 context.platform_specific["system_authored_input"] = True

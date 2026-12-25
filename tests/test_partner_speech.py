@@ -120,7 +120,7 @@ async def test_unmarked_late_reply_survives_unavailable_number(talk):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['turn_stopped', 'turn_failed_at_rest', 'notify', 'harness'])
+@pytest.mark.parametrize('kind', ['turn_stopped', 'notify', 'harness'])
 async def test_system_lines_are_neither_numbered_nor_answerable(talk, kind):
     engine, _, _ = talk
     tid, _, _, call = await _call(talk)
@@ -173,16 +173,12 @@ def _surfaces(engine, published, mid, tid, editable):
 
 
 @pytest.mark.asyncio
-async def test_missing_answer_hook_cannot_cost_a_word_or_make_an_im_turn_editable(talk, monkeypatch, published):
+async def test_explicit_word_does_not_make_an_im_turn_editable(talk, published):
     from storage.message_revisions import web_only
 
     engine, _, _ = talk
     tid, _, direct, call = await _call(talk, main=True)
     with _running(tid, call), run_update_event_transaction(engine) as conn:
-        import core
-
-        # Exercise the missing-name boundary even before the optional module lands.
-        monkeypatch.setattr(core, 'speech_debts', None, raising=False)
         assert web_only(conn, 'ses_main', tid, require_input=True)
         changed = conn.exec_driver_sql('''UPDATE messages SET metadata_json=json_set(metadata_json,
             '$.scheduled_provenance.platform_specific.im_origin', 'mail') WHERE id=(

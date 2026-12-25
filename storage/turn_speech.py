@@ -1,10 +1,7 @@
 """A partner Turn keeps its speech policy even when a restart changes the setting."""
 import json
-import logging
 from threading import Lock
 from uuid import uuid4
-
-from storage.optional_step import StepFailed, optional_step
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert
@@ -21,12 +18,12 @@ _SWITCH = 'experimental.speaks_by_send.'
 def _ready() -> bool:
     try:
         from core.speech import _main, speak, spoken
-        from core.speech_debts import carry, finish, reminder_rooms
         from core.speech_route import send_room
         from storage.agent_messages import speech_stamp
+        from storage.message_deliveries import quiet_end
     except ImportError:
         return False
-    return all(callable(f) for f in (_main, speak, spoken, send_room, speech_stamp, carry, finish, reminder_rooms))
+    return all(callable(f) for f in (_main, speak, spoken, send_room, speech_stamp, quiet_end))
 
 
 def set_enabled(conn: Connection, session_id: str, enabled: bool) -> None:
@@ -105,12 +102,11 @@ def read(engine, tid, key):
 
 # Only live calls are process-local. The controller runs the tools and the command
 # writer on different threads. Never hold this lock across SQLite or an await.
-_lock, _live, _last, _sending = Lock(), {}, {}, set()
+_lock, _live = Lock(), {}
 
 
 def begin_call(turn_id, call):
     with _lock:
-        _last[turn_id] = call
         _live.setdefault(turn_id, set()).add(call)
 
 
@@ -118,23 +114,10 @@ def end_call(turn_id, call):
     with _lock:
         active = _live.get(turn_id, set())
         active.discard(call)
-        _sending.discard((turn_id, call))
         if not active:
             _live.pop(turn_id, None)
-            _last.pop(turn_id, None)
 
 
 def live_call(turn_id, call):
     with _lock:
         return call in _live.get(turn_id, ())
-
-
-def optional(conn, fn, *args):
-    events = conn.info.get('speech_events', [])
-    before = len(events)
-    try:
-        with optional_step(conn):
-            return fn(conn, *args)
-    except StepFailed:
-        del events[before:]
-        logging.getLogger(__name__).exception('Speech projection failed: %s', fn.__name__)
