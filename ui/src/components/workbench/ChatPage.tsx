@@ -1480,7 +1480,7 @@ export const ChatPage: React.FC = () => {
   const uncertainSendsRef = useRef(new Map<string, UncertainSend>());
   // What the server settled as not delivered: those words said again are a new message.
   const queueRowsRef = useRef(queue);
-  queueRowsRef.current = queue;
+  useEffect(() => { queueRowsRef.current = queue; }, [queue]);
   const bootstrapRequestGenerationRef = useRef(0);
   // Bootstrap, recovery, and jump-to-latest all return authoritative live-tail
   // snapshots. Order their successful commits through one generation so an
@@ -3172,7 +3172,7 @@ export const ChatPage: React.FC = () => {
       uncertainSendsRef.current.delete(sessionId);
       // Taken together with others that waited, it stands in a row that carries only the first one's id.
       const heldAt = uncertain ? messagesRef.current.findIndex((row) => clientMessageIdOf(row) === uncertain.clientId
-        || (text !== '' && row.author === 'user' && !uncertain.known.has(row.id) && (row.text ?? '').includes(text))) : -1;
+        || (text !== '' && row.author === 'user' && !uncertain.known.has(row.id) && `\n${row.text ?? ''}\n`.includes(`\n${text}\n`))) : -1;
       const answered = heldAt >= 0 && messagesRef.current.slice(heldAt + 1).some((row) => row.author === 'agent');
       const refused = queueRowsRef.current.some((row) => isUnconfirmedRow(row) && clientMessageIdOf(row) === uncertain?.clientId);
       const clientId = uncertain?.same === sameSend && !answered && !refused && Date.now() - uncertain.at <= SAME_SEND_MS

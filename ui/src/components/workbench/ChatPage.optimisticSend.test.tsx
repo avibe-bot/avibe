@@ -889,10 +889,21 @@ describe('ChatPage optimistic send', () => {
       await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
       await first.result;
       // The row the Turn took carries the id of the first of them only.
-      act(() => mocks.events!.onMessageNew(message('m8', 'look at this\n\nok', { type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c-other' }, created_at: '2030-01-01T00:00:00Z' })));
+      act(() => mocks.events!.onMessageNew(message('m8', 'look at this\nok', { type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c-other' }, created_at: '2030-01-01T00:00:00Z' })));
       act(() => mocks.events!.onMessageNew(message('m9', 'Done.', { created_at: '2030-01-01T00:00:01Z' })));
       const second = send('ok');
       expect(second.post.body.metadata.client_message_id).not.toBe(first.post.body.metadata.client_message_id);
+    });
+
+    it('stay the same message when another row only contains them', async () => {
+      await openChat();
+      const first = send('ok');
+      await act(async () => first.post.reply.reject(new Error('Failed to fetch')));
+      await first.result;
+      act(() => mocks.events!.onMessageNew(message('m8', 'book it', { type: 'user', author: 'user', source: 'user', metadata: { client_message_id: 'c-other' }, created_at: '2030-01-01T00:00:00Z' })));
+      act(() => mocks.events!.onMessageNew(message('m9', 'Done.', { created_at: '2030-01-01T00:00:01Z' })));
+      const second = send('ok');
+      expect(second.post.body.metadata.client_message_id).toBe(first.post.body.metadata.client_message_id);
     });
 
     it('stay the same message when an older send in another chat fails meanwhile', async () => {
