@@ -27,7 +27,8 @@ T03_SPEAKING_SECTION = (
     "Your main chat is `{handle}`: when an input has no address and you have something to say, send it there.\n"
     "Nobody sees your final message; keep it to a few words.\n"
     "Until a person writes after it, change your latest message in a room by its sent number: "
-    "`vibe room rewrite {handle}/50434` (new text on stdin) or `vibe room withdraw {handle}/50434`."
+    "`vibe room rewrite {handle}/50434` (new text on stdin) or `vibe room withdraw {handle}/50434`. "
+    "A rewrite notifies nobody."
 )
 
 #: Row 8 — ``vibe room rewrite`` / ``withdraw`` receipts under the mark (final-message sentence omitted).

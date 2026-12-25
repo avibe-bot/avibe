@@ -85,7 +85,8 @@ def test_speaking_texts_verbatim_constants_and_renderers():
         "Your main chat is `product`: when an input has no address and you have something to say, send it there.\n"
         "Nobody sees your final message; keep it to a few words.\n"
         "Until a person writes after it, change your latest message in a room by its sent number: "
-        "`vibe room rewrite product/50434` (new text on stdin) or `vibe room withdraw product/50434`."
+        "`vibe room rewrite product/50434` (new text on stdin) or `vibe room withdraw product/50434`. "
+        "A rewrite notifies nobody."
     )
     woodpecker = speaking_texts.speaking_section("woodpecker").splitlines()
     assert woodpecker[2] == "vibe send woodpecker/50433 <<'MSG_END'"
@@ -96,7 +97,8 @@ def test_speaking_texts_verbatim_constants_and_renderers():
     assert (
         woodpecker[7]
         == "Until a person writes after it, change your latest message in a room by its sent number: "
-        "`vibe room rewrite woodpecker/50434` (new text on stdin) or `vibe room withdraw woodpecker/50434`."
+        "`vibe room rewrite woodpecker/50434` (new text on stdin) or `vibe room withdraw woodpecker/50434`. "
+        "A rewrite notifies nobody."
     )
 
     assert (
