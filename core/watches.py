@@ -54,6 +54,7 @@ from core.runtime_work import (
 from core.scheduled_tasks import TaskExecutionRequest, TaskExecutionStore
 from storage.background_definitions import DefinitionReceipt
 from storage.background import (
+    BOT_PAUSE,
     COMMAND_TIMED_OUT_METADATA_KEY,
     DEFINITION_CYCLE_COLUMNS,
     WATCH_CIRCUIT_BREAKER_METADATA_KEY as CIRCUIT_BREAKER_METADATA_KEY,
@@ -804,6 +805,7 @@ class ManagedWatchStore:
         ensure_harness_definition_write(user_context)
         ensure_agent_name_access(agent_name, user_context=user_context)
         metadata = metadata_with_resource_user_context(metadata, user_context)
+        DefinitionWriteExpectation().preserve_bot_state(metadata)
         watch = ManagedWatch(
             id=uuid4().hex[:12],
             name=name,
@@ -1056,6 +1058,8 @@ class ManagedWatchStore:
                 )
                 watch.metadata = resumed_metadata
             watch.enabled = enabled
+            watch.metadata = dict(watch.metadata or {})
+            watch.metadata.pop(BOT_PAUSE, None)
             watch.updated_at = _utc_now_iso()
             if not self._write_watch(watch, expect):
                 # Same as the task side: this payload also restores ``last_error`` and the
@@ -1169,6 +1173,7 @@ class ManagedWatchStore:
                 _with_job_watch_authority if watch.job_target is not None else metadata_with_resource_user_context
             )
             watch.metadata = with_authority(metadata if metadata is not None else watch.metadata, user_context)
+            expect.preserve_bot_state(watch.metadata)
             if rearm:
                 self._clear_cycle_state(watch, definition_resume_clear_columns("watch", mode))
                 watch.metadata = watch_metadata_after_resume(watch.metadata, resumed_at=_utc_now_iso())

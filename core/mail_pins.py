@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
+from core import mail
 from core.mail import MailError
 from storage.models import (
     mail_addresses as addresses, mail_changes as changes, mail_pins as pins, mail_retired_keys as retired,
@@ -99,7 +100,7 @@ def snapshot(conn: Connection, binding: Binding, peer: Peer) -> PinChange:
                      former_local=owner == binding.local_instance_id, retired_key=reused)
 
 
-def _install(conn: Connection, change: PinChange, *, local_label: str | None = None) -> None:
+def _install(conn: Connection, change: PinChange, *, local_label: str | None = None, claim: bool = False) -> None:
     """Caller is either first/unchanged contact or the authenticated owner's decision transaction."""
     scope = asdict(change.binding)
     peer, old = change.current, change.previous
@@ -111,10 +112,19 @@ def _install(conn: Connection, change: PinChange, *, local_label: str | None = N
                 **scope, instance_id=peer.instance_id, half=half, public_key=getattr(old, half),
             ))
     if old != peer:
-        conn.execute(insert(pins).values(**scope, **asdict(peer)).on_conflict_do_update(set_=asdict(peer)))
+        values = asdict(peer)
+        if not old or peer.keys() != old.keys():
+            values["key_since"] = mail._now().date().isoformat()
+        conn.execute(insert(pins).values(**scope, **values).on_conflict_do_update(set_=values))
     if peer.label not in ("local", local_label) and (old != peer or change.moved):
-        conn.execute(insert(addresses).values(**scope, label=peer.label, instance_id=peer.instance_id)
-                     .on_conflict_do_update(set_={"instance_id": peer.instance_id}))
+        # Pins follow a number. A local address never moves with them unless
+        # the owner explicitly adds that address or approves a move.
+        entry = insert(addresses).values(**scope, label=peer.label, instance_id=peer.instance_id)
+        if claim:
+            conn.execute(entry.on_conflict_do_update(set_={"instance_id": peer.instance_id},
+                                                     where=addresses.c.instance_id != change.binding.local_instance_id))
+        else:
+            conn.execute(entry.on_conflict_do_nothing())
 
 
 def ask(conn: Connection, change: PinChange) -> None:

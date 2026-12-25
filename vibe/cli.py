@@ -3910,6 +3910,11 @@ def _definition_metadata_with_scope(
     session_workdir: Optional[str] = None,
 ) -> dict:
     metadata = _definition_creation_metadata_from_caller(caller_context)
+    if caller_context:
+        from core.partner_topics import definition_topic
+
+        if topic := definition_topic(caller_context.session_id):
+            metadata['wake_topic_id'] = topic
     if scope_id:
         metadata["session_scope_id"] = scope_id
     if session_workdir:
@@ -17114,7 +17119,10 @@ def build_parser(*, account_browser: bool = False):
 
     bot_remove_parser = bot_subparsers.add_parser(
         "remove",
-        help="Remove the Bot role, keeping the Agent, Session, and directory",
+        help=(
+            "Remove the Bot role, keeping the Agent, Session, and directory. "
+            "Its Tasks and Watches pause and go on after `vibe bot set`."
+        ),
         error_help_command="vibe bot remove --help",
     )
     bot_remove_parser.add_argument("handle", help="Bot handle")

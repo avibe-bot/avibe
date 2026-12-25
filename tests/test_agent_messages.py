@@ -152,7 +152,7 @@ def test_numbering_is_one_extra_statement_with_bounded_seeks(engine):
 
 def test_predecessor_writes_and_high_water_survive_upgrade_and_rollback(tmp_path):
     path = tmp_path / "upgrade.sqlite"
-    parent, revision = "20261225_0140", "20261225_0141"
+    parent, revision = "20261225_0142", "20261225_0143"
     migrations.run_migrations(path, revision=parent)
 
     def old_writer(key):

@@ -79,6 +79,19 @@ def test_bot_create_and_set_say_the_limit_to_the_agent_that_runs_them(home, monk
         assert "`vibe bot remove <handle>`" in refused["error"] and "conversation and memory" in refused["error"]
 
 
+@pytest.mark.parametrize('numbers,expected', [
+    ((14, 3, 0, 2, 1), 'Paused with it: 14 Tasks and 3 Watches. No one answers any more in 2 groups and 1 direct chat.'),
+    ((0, 2, 1, 1, 0), 'Paused with it: 1 Watch. 1 running command is being stopped and will not start again. '
+                      'No one answers any more in 1 group.'),
+    ((0, 0, 0, 0, 0), None),
+])
+def test_removal_message_counts_stopped_commands_only_once(numbers, expected):
+    from vibe.cli_bot_project import _removal_message
+
+    counts = dict(zip(('tasks', 'watches', 'stopped_commands', 'groups', 'direct'), numbers))
+    assert _removal_message(counts) == ({'message': expected} if expected else {})
+
+
 def test_bot_commands_are_the_owners():
     for leaf in ("list", "show", "create", "set", "update", "remove"):
         assert cli._CLI_COMMAND_FLOORS[("bot", leaf)] == "owner"

@@ -12,7 +12,7 @@ from core.mail import MailStore
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_decisions, mail_friends, mail_outbox, state_meta
+from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
 from tests.test_mail_identity import synthetic_slots as synthetic_slots
@@ -71,7 +71,8 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     def attempted(peer=OTHER):
         key = client.queue("ses_main", peer, "bob", "", "maybe").letter_id
         assert client.prepare(key, peer)
-        client.attempting(key)
+        assert client.save_seal(key, peer, b"sealed")
+        assert client.attempting(key, b"sealed")
         return key
 
     # The same uncertain dispatch ended by each local authority. The control
@@ -88,13 +89,14 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     client.finish(by_note, reason="no_mailbox")
     client.finish(by_note, reason="expired")
     client.finish(by_note, reason="unreadable")
-    assert client.status(by_note).reason == "expired"
+    assert client.status(by_note).reason == "unreadable"
     # A previous binding is retired on activation, independently of reset.
     previous = PeerMailStore(client.store, replace(BINDING, local_instance_id="previous"), HOME.label)
     with engine.begin() as conn:
         _friend(conn, OTHER, previous.binding)
     old = previous.queue("ses_main", OTHER, "bob", "", "old").letter_id
-    previous.attempting(old)
+    assert previous.save_seal(old, OTHER, b"sealed")
+    assert previous.attempting(old, b"sealed")
     client.remember_address()
     assert client.status(old).reason == "not_confirmed"
     assert _legacy_hold(client, ROTATED).action == "held"
@@ -112,6 +114,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     slot = mail_key_path()
     slot.write_bytes(b"synthetic")
     with engine.begin() as conn:
+        conn.execute(mail_friend_work.insert(), [dict(id=kind, kind=kind, slot="other", backend_origin="origin",
+                                                      local_instance_id="home", created_at="t", payload_json="{}")
+                                                 for kind in ("yes", "blocked", "incoming", "proposal", "list")])
         row = conn.execute(select(mail_outbox).filter_by(letter_id=reset_key)).one()
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
@@ -142,12 +147,13 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         assert mail_failures.count(conn, "main") == 8  # Two more by reset; replay adds none.
         assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
         assert not conn.execute(select(mail_decisions)).first()
-        for table in [*PRIVATE, mail_friends]:
+        for table in [*PRIVATE, mail_friends, mail_friend_work]:
             if table is not mail_outbox:
                 assert not conn.execute(select(table)).first(), table.name
         assert mail_names.mailbox(conn, "main") == box
         for receipt in conn.execute(select(mail_outbox)):
             assert receipt.request is receipt.receipt is None
+            assert receipt.sealed is receipt.sealed_at is receipt.sealed_for is None
             assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
     assert client.status(reset_key, session_id="ses_main").reason == "not_confirmed"
     with pytest.raises(ValueError, match="no_own_mailbox"):

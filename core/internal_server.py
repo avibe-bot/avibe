@@ -543,7 +543,7 @@ def create_app(
         # it is the submission's answer; falling through means admitted.
         def _admit_delivery() -> Any:
             nonlocal delivery_id, delivery_owner_transferred, delivery_request
-            nonlocal effective_delivery_intent, execution_id, scope_id, target_was_busy
+            nonlocal decision, effective_delivery_intent, execution_id, scope_id, target_was_busy
             with run_update_event_transaction(get_cached_sqlite_engine()) as conn:
                 from sqlalchemy import select
                 from storage.agent_session_rows import reserve_write_lock
@@ -702,12 +702,22 @@ def create_app(
                             persisted_spec.get("task_execution_id") or execution_id
                         ).strip()
                 else:
+                    from core.partner_topics import admit_wake
+
+                    wake = admit_wake(conn, session_id, execution_id)
                     delivery_id = message_deliveries.new_delivery_id()
+                    if wake:
+                        delivery_id = message_deliveries.TOPIC_INPUT + delivery_id
+                        decision = decide_admission(replace(envelope, requested_intent='queue'))
+                        effective_delivery_intent = decision.intent
+                        # FIFO compares snapshots, not histories. Never merge wakes across rooms.
+                        envelope.metadata[SCHEDULED_PROVENANCE_KEY]['platform_specific']['wake_topic_id'] = wake['wake_topic_id']
                     reserve_input(
                         conn,
                         replace(envelope, scope_id=scope_id),
                         decision,
                         delivery_id=delivery_id,
+                        admission_context=wake,
                         dedupe_key=dedupe_key,
                     )
                 if execution_id and not delivery_owner_transferred:
@@ -1749,7 +1759,7 @@ def create_app(
             dict[str, Any] | None,
             list[dict[str, Any]],
         ]:
-            from core.workbench_media import resolve_attachment_specs
+            from core.workbench_media import resolve_delivery_attachments
             from storage.agent_session_rows import reserve_write_lock
 
             def _extract_payload(
@@ -1764,13 +1774,8 @@ def create_app(
                 )
                 loaded_attachments: list[dict[str, Any]] = []
                 if not is_archived and loaded_payload is not None:
-                    loaded_attachments = resolve_attachment_specs(
-                        conn,
-                        session_id=session_id,
-                        attachments=(loaded_payload.get("content") or {}).get(
-                            "attachments"
-                        )
-                        or [],
+                    loaded_attachments = resolve_delivery_attachments(
+                        conn, loaded_delivery, (loaded_payload.get("content") or {}).get("attachments")
                     )
                 return loaded_delivery, is_archived, loaded_payload, loaded_attachments
 
@@ -2396,6 +2401,7 @@ def create_app(
         from core.inbox_events import (
             BOTS_CHANGED_EVENT,
             MAILBOXES_UPDATED_EVENT,
+            MAIL_FRIENDS_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2412,6 +2418,7 @@ def create_app(
         if event_type not in {
             BOTS_CHANGED_EVENT,
             MAILBOXES_UPDATED_EVENT,
+            MAIL_FRIENDS_UPDATED_EVENT,
             DEFINITIONS_UPDATED_EVENT,
             DEVICE_REQUESTS_UPDATED_EVENT,
             QUEUE_UPDATED_EVENT,
@@ -2503,12 +2510,23 @@ def create_app(
         return {"ok": True, "status": "canceled"}
 
     @app.post("/internal/cancel/{session_id}")
-    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False) -> Any:
+    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False,
+                      archive_turn_id: str | None = None) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its
         result ``code`` to a status — ``not_in_flight`` -> 404, ``stop_failed`` ->
         409. ``session_id`` is the dispatch key the turn registered under, so the UI
         Stop button works with just the URL it already has."""
-        result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
+        if archive_turn_id is not None:
+            # Recheck the exact target inside Stop, after joining outstanding
+            # writes. Archive already retired the quota queue. Unlike a Bot
+            # reset, this Stop must never grant replay of the stopped Turn.
+            try:
+                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
+            finally:
+                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
+                    manager._reset_stopped_turns.pop(session_id, None)
+        else:
+            result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)
         return result if status_code == 200 else JSONResponse(status_code=status_code, content=result)
 

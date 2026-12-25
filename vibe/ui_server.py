@@ -3516,6 +3516,13 @@ def enforce_project_role_capabilities():
                 if request.method == 'POST' and request.path.endswith('/messages'):
                     return jsonify({'code': 'not_found'}), 404
                 return jsonify({"ok": False, "error": "not_found"}), 404
+        if not project_access_service.partner_topic_owner(context):
+            suffix = request.path.split('/', 4)[4:]
+            if resource[0] == 'session' and request.method in {'GET', 'HEAD'} and (not suffix or suffix[0] in {
+                'bootstrap', 'messages', 'messages/find', 'activity', 'turn-state',
+            }):
+                return None
+            return jsonify({'code': 'not_found'}), 404
         if resource[0] == "show_page":
             return jsonify({"code": TOPIC_NOT_RUNNABLE}), 409
         if _is_cli_session_activity_request():
@@ -3524,7 +3531,7 @@ def enforce_project_role_capabilities():
         suffix = request.path.split("/", 4)
         if request.method == 'PUT' and suffix[4:] == ['draft']:
             return None
-        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read'}:
+        if request.method == 'POST' and len(suffix) == 5 and suffix[4] in {'messages', 'mark-read', 'attachments'}:
             return None
         if (request.method in {"GET", "HEAD"} and (len(suffix) == 4 or suffix[4] in {
             "bootstrap", "messages", "messages/find", "activity", "archive-preview", "draft", "queue", "turn-state",
@@ -6675,6 +6682,16 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/friends", include_in_schema=False)
+@app.get("/api/mail/friends/count", include_in_schema=False)
+@app.post("/api/mail/friends/add", include_in_schema=False)
+@app.post("/api/mail/friends/answer", include_in_schema=False)
+@app.post("/api/mail/friends/withdraw", include_in_schema=False)
+@app.post("/api/mail/friends/again", include_in_schema=False)
+@app.post("/api/mail/friends/remove", include_in_schema=False)
+@app.post("/api/mail/friends/find", include_in_schema=False)
+@app.post("/api/mail/friends/edit", include_in_schema=False)
+@app.post("/api/mail/friends/unblock", include_in_schema=False)
 @app.get("/api/mail/mailboxes", include_in_schema=False)
 @app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
 @app.post("/api/mail/mailboxes/open", include_in_schema=False)
@@ -6689,7 +6706,8 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
         context = _request_authorization_context()
         try:
             await asyncio.to_thread(_mail_owner, context)
-            action = starlette_request.url.path.rsplit("/", 1)[-1]
+            path = starlette_request.url.path
+            action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if action == "suggest":
                 if len(query.multi_items()) != 1 or "bot" not in query:
@@ -6700,13 +6718,18 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action != "suggest":
+                if action not in ("suggest", "count"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data)
+            if path.startswith("/api/mail/friends"):
+                from vibe.mail_friends import request_friends
+                result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
+            else:
+                result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
+                                                         ring=app.mail_ring)
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
         except StarletteHTTPException as exc:
@@ -12529,6 +12552,28 @@ async def topic_list_read(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.get("/api/archived-chats", include_in_schema=False)
+async def archived_chats_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+
+        def read(conn):
+            conn.exec_driver_sql("BEGIN")  # pin roles, count, keys and blockers together
+            return topic_list.archived_chats(conn, context, limit=args.get("limit", "30"), cursor=args.get("cursor"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/sessions", methods=["GET"])
 def sessions_list():
     from core.services import sessions as workbench_sessions_service
@@ -13165,6 +13210,8 @@ async def sessions_bootstrap(session_id: str):
             except asyncio.CancelledError:
                 continue
         raise
+    if payload is None:
+        return jsonify({'code': 'not_found'}), 404
     payload["turn_state"] = _session_runtime_projection(
         turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
@@ -13231,6 +13278,11 @@ def _read_session_bootstrap(session_id, authorization_context, session):
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            from storage.project_access_service import can_read_partner_history
+            conn.exec_driver_sql('BEGIN')
+            if not can_read_partner_history(conn, authorization_context, session_id):
+                return None, False
         can_chat = _session_can_chat(conn, authorization_context, session_id)
         shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and is_bot_session(conn, session_id))
         if can_chat:
@@ -13788,6 +13840,13 @@ async def sessions_update(session_id: str):
     # out-of-process DB write.
     if "model" in updatable:
         await _wake_quota_after_selection(session_id)
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and updatable.keys() & {"model", "reasoning_effort", "speed"}:
+        if await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+            return jsonify(session)
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13850,6 +13909,12 @@ async def sessions_cli_activity(session_id: str):
         session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
+    from core.bots import bot_handle_for_session_id
+    from vibe.inbox_bridge import publish_bot_update
+
+    handle = bot_handle_for_session_id(session_id)
+    if handle and await asyncio.to_thread(publish_bot_update, handle, from_chat=True):
+        return jsonify({"ok": True})
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13859,11 +13924,37 @@ async def sessions_cli_activity(session_id: str):
     return jsonify({"ok": True})
 
 
+@app.route("/api/sessions/<session_id>/restore", methods=["POST"])
+async def sessions_restore(session_id: str):
+    from storage import workbench_sessions_service as sessions
+    from vibe.sse_broker import broker
+
+    engine = await asyncio.to_thread(_projects_engine)
+    try:
+        session = await _session_db(
+            engine.begin, sessions.restore_session, session_id,
+            authorization_context=getattr(g, "authorization_context", None),
+        )
+    except sessions.RestoreError as err:
+        return jsonify({"code": err.code}), err.status
+    except LookupError:
+        return jsonify({"code": "not_found"}), 404
+    except PermissionError:
+        return jsonify({"code": "forbidden"}), 403
+    if session.pop("restored", False):
+        broker.publish("session.activity", {
+            "session_id": session_id, "event": "restored", "visibility": session["visibility"],
+            "scope_id": session["scope_id"], "project_id": session["project_id"],
+        })
+    return jsonify({"session": session})
+
+
 @app.route("/api/sessions/<session_id>/archive-preview", methods=["GET"])
 def sessions_archive_preview(session_id: str):
-    """Counts of resources archiving this session will permanently reclaim
-    (bound tasks/watches + active runs) — powers the irreversible-confirm dialog."""
+    """Resources archiving reclaims and whether it takes a live Show Page offline."""
     from core.services import sessions as workbench_sessions_service
+    from sqlalchemy import select
+    from storage.models import show_pages
 
     engine = _projects_engine()
     try:
@@ -13874,9 +13965,12 @@ def sessions_archive_preview(session_id: str):
                 authorization_context=getattr(g, "authorization_context", None),
             )
             counts = workbench_sessions_service.count_bound_resources(conn, session_id)
+            online = conn.scalar(select(show_pages.c.session_id).where(
+                show_pages.c.session_id == session_id, show_pages.c.offline_at.is_(None),
+            )) is not None
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
-    return jsonify(counts)
+    return jsonify({**counts, "show_page_online": online})
 
 
 def _publish_session_archived(session_id: str) -> None:
@@ -13886,14 +13980,17 @@ def _publish_session_archived(session_id: str) -> None:
     broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "archived"})
 
 
-async def _archive_cancel_turn(session_id: str) -> None:
+async def _archive_cancel_turn(session_id: str, archive_turn_id: str | None = None) -> None:
     """Best-effort, background cancel of an in-flight turn for a just-archived
     session — kept off the archive request path so a slow/refused backend
     interrupt never delays the response or broadcast."""
     from vibe import internal_client
 
     try:
-        await internal_client.cancel_dispatch(session_id)
+        if archive_turn_id is None:
+            await internal_client.cancel_dispatch(session_id)
+        else:
+            await internal_client.cancel_dispatch(session_id, archive_turn_id=archive_turn_id)
     except internal_client.InternalServerUnavailable:
         pass
     except Exception:
@@ -14133,7 +14230,10 @@ async def sessions_archive(session_id: str):
     loop = asyncio.get_running_loop()
     if revoked_vault_scopes:
         loop.create_task(_archive_release_vault_scopes(session_id, revoked_vault_scopes))
-    loop.create_task(_archive_cancel_turn(session_id))
+    if "archive_turn_id" not in session:  # older controller: preserve its best-effort Stop
+        loop.create_task(_archive_cancel_turn(session_id))
+    elif archive_turn_id := session.pop("archive_turn_id"):
+        loop.create_task(_archive_cancel_turn(session_id, archive_turn_id))
 
     return jsonify(session)
 
@@ -14166,6 +14266,8 @@ def sessions_messages_list(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14226,6 +14328,8 @@ def sessions_messages_find(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14272,6 +14376,8 @@ def sessions_activity(session_id: str):
     engine = _projects_engine()
     authorization_context = getattr(g, "authorization_context", None)
     with engine.connect() as conn:
+        if is_partner_topic(session_id):
+            conn.exec_driver_sql('BEGIN')
         try:
             workbench_sessions_service.get_session(
                 conn,
@@ -14328,8 +14434,10 @@ def search_messages_list():
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")  # Project grants and search hits must share a snapshot.
         result = messages_service.search_messages(
             conn,
+            authorization_context=g.authorization_context,
             query=query,
             limit=limit,
             include_archived=include_archived,
@@ -14817,21 +14925,10 @@ async def _workbench_attachment_error(code: str, status: int):
 
 
 def _workbench_attachment_response(result: Any):
-    return (
-        jsonify(
-            {
-                "token": result.token,
-                "name": result.name,
-                "mime": result.mime,
-                "size": result.size,
-                "kind": result.kind,
-                "url": f"/api/media/{result.token}",
-                "width": result.width,
-                "height": result.height,
-            }
-        ),
-        201 if result.created else 200,
-    )
+    from core.workbench_media import upload_card
+
+    card = upload_card(result.token, result.name, result.mime, result.size, result.kind, result.width, result.height)
+    return jsonify(card), 201 if result.created else 200
 
 
 @app.post("/api/sessions/{session_id}/attachments", include_in_schema=False)
@@ -16390,7 +16487,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
             return False
     if is_partner_topic(session_id):
         return event_type in {'session.activity', 'session.status', 'message.new', 'message.updated', 'inbox.session.updated',
-                              'inbox.unread.changed'} and _partner_topic_event_allowed(context)
+                              'inbox.unread.changed'} and _partner_topic_event_allowed(context, None if event_type.startswith('inbox.') else session_id)
     if event_type != "show.event":
         from storage.agent_session_rows import is_bot_session, is_bot_session_id, visible_bot_session_agent_id
 
@@ -16685,11 +16782,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
-def _partner_topic_event_allowed(context):
+def _partner_topic_event_allowed(context, sid):
     from storage import project_access_service
 
     with _projects_engine().connect() as conn:
-        return project_access_service.can_read_partner_topic(conn, context)
+        if sid is None:
+            return project_access_service.can_read_partner_topic(conn, context)
+        return project_access_service.can_read_partner_history(conn, context, sid)
 
 
 @track_read_op("ui_sse_enrichment")
@@ -16712,13 +16811,19 @@ def _workbench_payload_for_delivery(context, event_type, payload):
 
             if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
                 return None
-            if is_partner_topic(data["session_id"]) and not _partner_topic_event_allowed(context):
-                return None
+            topic = is_partner_topic(data["session_id"])
+            owner = project_access_service.partner_topic_owner(context) if topic else context.can_manage_instance
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
+                if topic and not topic_list_setting.enabled(conn):
+                    return None
                 for key in ("previous_project_id", "project_id"):
                     pid = data.get(key)
-                    if context.can_manage_instance or (pid and project_access_service.can_read_project(conn, context, pid)):
+                    if topic and not owner and (not pid or not project_access_service.is_active_project(conn, pid)):
+                        continue
+                    if topic and not owner and key == 'project_id' and pid != project_access_service.get_session_project_id(conn, data['session_id']):
+                        continue
+                    if owner or (pid and project_access_service.can_read_project(conn, context, pid)):
                         moved[key] = pid
             if len(moved) == 2:
                 return None

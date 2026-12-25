@@ -430,6 +430,9 @@ describe('AppShell macOS login session notice', () => {
   it('keeps the notice above mobile chat surfaces', async () => {
     api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'stale_login_session' });
 
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 390, 44));
+    const sheet = document.head.appendChild(document.createElement('style'));
+    sheet.textContent = '[role="alert"] { margin-bottom: 16px; }';
     render(
       <MemoryRouter initialEntries={['/chat/session-2']}>
         <Routes>
@@ -442,7 +445,35 @@ describe('AppShell macOS login session notice', () => {
 
     const notice = await screen.findByRole('alert');
     expect(notice.className).toContain('fixed inset-x-0 top-0 z-50');
+    // The gap below it is the desktop's: here the page begins right at its edge.
+    expect(document.querySelector('main')?.style.getPropertyValue('--macos-stale-login-session-notice-h')).toBe('44px');
     expect(screen.getByTestId('chat-surface')).toBeTruthy();
+    box.mockRestore();
+    sheet.remove();
+  });
+
+  it.each(['/chat/session-2', '/topics/new'])('gives %s on a desktop the height the notice takes, its gap included', async (path) => {
+    viewport.isDesktop = true;
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'stale_login_session' });
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 44));
+    const sheet = document.head.appendChild(document.createElement('style'));
+    sheet.textContent = '[role="alert"] { margin-bottom: 16px; }';
+    try {
+      render(
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="*" element={<div>page</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+      await screen.findByRole('alert');
+      expect(document.querySelector('main')?.style.getPropertyValue('--macos-stale-login-session-notice-h')).toBe('60px');
+    } finally {
+      box.mockRestore();
+      sheet.remove();
+    }
   });
 
   it('rechecks the state while the Workbench stays visible', async () => {

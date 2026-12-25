@@ -238,6 +238,32 @@ def test_a_bot_session_changes_only_for_its_user_or_itself(monkeypatch, tmp_path
         assert status == 0 and payload["changeable"] is False and payload["reason"] == "bot_model_is_users"
 
 
+def test_cli_session_and_agent_updates_share_the_bot_route(monkeypatch, tmp_path, capsys):
+    from core.bots import BotService
+
+    engine = _setup(monkeypatch, tmp_path)
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Writer", model="claude-opus-5-5", reasoning_effort="low")
+        status, payload = _update(capsys, bot.session_id, "--model", "gpt-6.1-sol", "--reasoning-effort", "high")
+        assert status == 0, payload
+        agent = bots.store.require(bot.agent.name)
+        assert (agent.model, agent.reasoning_effort) == ("gpt-6.1-sol", "high")
+        status, payload = _run(cli.cmd_agent_update, ["agent", "update", bot.agent.name,
+                               "--model", "claude-opus-5-5", "--clear-reasoning-effort"], capsys)
+        assert status == 0, payload
+        assert _row(engine, bot.session_id) == ("claude-opus-5-5", None, None)
+        monkeypatch.setenv("AVIBE_SESSION_ID", "sesother")
+        status, payload = _run(cli.cmd_agent_update, ["agent", "update", bot.agent.name,
+                               "--model", "gpt-6.1-sol"], capsys)
+        assert status == 1 and payload["code"] == "bot_model_is_users"
+        assert bots.store.require(bot.agent.name).model == "claude-opus-5-5"
+        monkeypatch.setenv("AVIBE_SESSION_ID", bot.session_id)
+        status, payload = _run(cli.cmd_agent_update, ["agent", "update", bot.agent.name,
+                               "--model", "gpt-6.1-sol"], capsys)
+        assert status == 0, payload
+        assert _row(engine, bot.session_id)[0] == "gpt-6.1-sol"
+
+
 def test_session_models_shows_current_settings_and_the_menu(monkeypatch, tmp_path, capsys):
     engine = _setup(monkeypatch, tmp_path)
     _seed(engine, "sesaaa", backend="claude", effort=None, speed="fast", running=True)

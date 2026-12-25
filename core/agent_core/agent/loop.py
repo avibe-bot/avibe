@@ -1196,12 +1196,6 @@ class Agent:
                             await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
-                upload_size = None
-                if purpose == "conversation" and (capture := getattr(self.models, "capture_request", None)):
-                    hooks = capture(request, self._rows[-1].context_seq if self._rows else 0, self._carry_projection)
-                    if hooks:
-                        uploaded, upload_size = hooks
-                        request = replace(request, on_upload=uploaded)
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False
@@ -1234,8 +1228,6 @@ class Agent:
                         if request.stream_requests:
                             cache['stream_requests'] = request.stream_requests
                         self._cache_tracker.finish(cache, served, rows=self._rows)
-                        if upload_size is not None and cache.get('input_tokens'):
-                            upload_size(cache['input_tokens'])
                         if served is not None and served.usage is not None:
                             self.cache_causes, self._cache_fork = (), False
                     self._attempts.append(
