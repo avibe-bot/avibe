@@ -130,7 +130,7 @@ class ReplyTool:
         parsed = process_reply("\n" + body)
         from storage.agent_session_rows import is_partner_topic
         partner_topic = room.platform == 'avibe' and is_partner_topic(room.scope_id)
-        if parsed.files or (parsed.buttons and not partner_topic) or parsed.secret_requests:
+        if ((parsed.files or parsed.buttons) and not partner_topic) or parsed.secret_requests:
             raise Refused("unsupported")
         if parsed.envelope:
             body = parsed.text.strip()

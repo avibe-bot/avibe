@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core.bots import BotService
 from storage import background as bg, task_clock as clock
@@ -56,7 +56,7 @@ def test_preview_counts_union_once_and_removal_only_resumes_live_pauses(bots):
     add(bots, "deleted", deleted_at="2025-01-02")
     add(bots, "old", retired_at="2025-01-02")
     before = rows(bots)
-    assert bots.removal_preview("alpha") == dict(tasks=1, watches=3, stopped_commands=1, groups=0, direct=0)
+    assert bots.removal_preview("alpha") == dict(tasks=1, watches=3, stopped_commands=1, groups=0, direct=0, topics=0)
     assert rows(bots) == before
     add(bots, "late", target="ses_beta", owner="ses_alpha")
     assert bots.remove_bot("alpha").removal_counts["tasks"] == 2
@@ -65,6 +65,47 @@ def test_preview_counts_union_once_and_removal_only_resumes_live_pauses(bots):
         reopened.set_bot("alpha", display_name="Again")
     assert enabled(bots) == {"deleted", "old", "per-run", "both", "owned", "bound", "late"}
     assert all(json.loads(r.metadata_json)["keep"] == "yes" for r in rows(bots).values())
+
+
+def test_removal_counts_only_active_topics_of_this_agent_when_enabled(bots):
+    from storage import topic_list_setting, workbench_sessions_service as sessions
+    from vibe.authorization import instance_owner_context
+
+    alpha, beta = bots.get_bot("alpha"), bots.get_bot("beta")
+    with bots.engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        ids = [sessions.create_partner_topic(conn, agent_id=bot.agent.id, title="Private", project_id=None,
+                                             opened_from=None) for bot in (alpha, alpha, alpha, beta)]
+        sessions.set_partner_topic_archived(conn, ids[2], True, authorization_context=instance_owner_context())
+        topic_list_setting.update_settings(conn, {"enabled": False})
+    assert bots.removal_preview("alpha")["topics"] == 0
+    with bots.engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+
+    # Explain the actual preview statement against the full migrated Session table.
+    queries = []
+
+    def capture(conn, cursor, sql, params, *args):
+        if "$.partner_agent_id" in params:
+            queries.append((sql, params))
+
+    event.listen(bots.engine, "before_cursor_execute", capture)
+    try:
+        preview = bots.removal_preview("alpha")
+    finally:
+        event.remove(bots.engine, "before_cursor_execute", capture)
+    assert preview == dict(tasks=0, watches=0, stopped_commands=0, groups=0, direct=0, topics=2)
+    assert bots.remove_bot("alpha").removal_counts == preview
+    (sql, params), = queries
+    with bots.engine.connect() as conn:
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+    assert any("SEARCH agent_sessions USING INDEX ix_agent_sessions_status_visibility_activity" in line
+               and "status=? AND visibility=?" in line for line in plan), plan
+
+    bots.store.archive("alpha")
+    bots.store.create(name="alpha", backend="vibey")
+    replacement = bots.set_bot("alpha", display_name=alpha.display_name)
+    assert bots.removal_preview(replacement.handle)["topics"] == 0
 
 
 def test_return_skips_elapsed_one_shot_and_old_cron_callback(bots):

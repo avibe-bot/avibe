@@ -717,6 +717,7 @@ def search_messages(
     include_archived: bool = False,
     scope_ids: Optional[Iterable[str]] = None,
     include_visible_bots: bool = False,
+    authorization_context=None,
     hidden_session_ids: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """Global message-content search, grouped by session.
@@ -765,8 +766,15 @@ def search_messages(
     effective_limit = min(max(int(limit), 1), 200)
     # Search is narrower than the inbox. Project archive is independent of
     # session archive; legacy scopes without settings remain enabled.
+    from storage import project_access_service, topic_list_setting
+    context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
+    visibility = project_access_service.history_visibility(context)
+    if context and not project_access_service.partner_topic_owner(context) and scope_ids is None:
+        from storage.models import scopes
+        projects = select(scopes.c.id).where(scopes.c.platform == 'avibe', scopes.c.scope_type == 'project')
+        visibility &= (agent_sessions.c.visibility != 'topic') | (agent_sessions.c.scope_id.in_(projects) if context.can_manage_instance else False)
     access = [
-        agent_sessions.c.visibility == "foreground",
+        visibility,
         or_(scope_settings.c.enabled.is_(None), scope_settings.c.enabled != 0),
     ]
     if not include_archived:

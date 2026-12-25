@@ -7102,8 +7102,8 @@
         "public": "Fully public"
       },
       "sharingHelp": {
-        "private": "Only you can access this page",
-        "limited": "Only people in the list can access",
+        "private": "Only people with access to this Avibe can open it",
+        "limited": "People on the list and anyone with access to this Avibe can open it",
         "public": "Anyone can access without signing in"
       },
       "shareAudience": "People with access",
@@ -8942,6 +8942,10 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
+      "reads": {
+        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
+        "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
+      },
       "narrowTitle": "Confirm access reduction",
       "narrowBody": "Changing the principal or reducing its role removes existing access. Confirm this policy change before saving.",
       "emailPlaceholder": "name@example.com",
@@ -8957,6 +8961,7 @@
       "emptyBody": "This Avibe has not published any Projects yet.",
       "dialogTitle": "Project access · {{name}}",
       "dialogBody": "Choose who can open and use this Project.",
+      "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
       "bindingRequired": "Add at least one binding for restricted access.",
@@ -8965,16 +8970,16 @@
       "modes": {
         "inherit": "Inherit Avibe access",
         "restricted": "Restricted",
-        "owner_only": "Owner only"
+        "owner_only": "Owner and Members"
       },
       "modeHelp": {
         "inherit": "Everyone who can use this Avibe can use the Project.",
-        "restricted": "Only the selected users, domains, and groups can use the Project.",
-        "owner_only": "Only the Avibe owner can use the Project."
+        "restricted": "Only the selected users, domains, and groups, plus the owner and Members, can use the Project. Its Show Pages are not covered by this rule.",
+        "owner_only": "Only the owner and Members can use the Project."
       },
       "audience": {
         "inherit": "Uses Avibe roles",
-        "owner_only": "Owner only"
+        "owner_only": "Owner and Members"
       },
       "narrowTitle": "Narrow Project access?",
       "narrowBody": "Some people may lose access as soon as this policy is applied."
@@ -10548,6 +10553,7 @@
     }
   },
   "topics": {
+    "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "all": "All {{count}}",
     "unreadCount": "{{count}} unread",

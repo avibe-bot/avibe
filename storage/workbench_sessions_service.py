@@ -159,11 +159,13 @@ def _session_payloads(conn, rows, *, include_local_details, context):
 
     names = assistant_history.binding_names(conn, rows)
     payloads = [_row_to_payload(row, names=names, include_local_details=include_local_details) for row in rows]
-    topics = [p for p in payloads if p["visibility"] == "topic"]
-    handles = partner_handles(conn, {p["metadata"].get("partner_agent_id") for p in topics})
-    for topic in topics:
-        metadata = topic["metadata"]
-        topic["partner"] = metadata["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
+    topics = [(p, p["metadata"] or _load_metadata(row.get("metadata_json")))
+              for p, row in zip(payloads, rows) if p["visibility"] == "topic"]
+    handles = partner_handles(conn, {metadata.get("partner_agent_id") for _, metadata in topics})
+    for topic, metadata in topics:
+        topic["partner"] = topic["metadata"]["partner"] = handles.get(metadata.get("partner_agent_id")) or metadata.get("partner")
+        if not project_access_service.partner_topic_owner(context):
+            topic.update(metadata={}, workdir=None)
     holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):
@@ -475,12 +477,12 @@ def get_session(
     if reply_admission is not None:
         query = query.add_columns(message_revisions.setting_column())
     row = conn.execute(query).mappings().first()
-    if row is None or (is_partner_topic(session_id) and not project_access_service.can_read_partner_topic(conn, context)):
+    if row is None:
         raise LookupError(f"Session not found: {session_id}")
     bot = is_bot_session(conn, session_id)
     if bot and not context.is_instance_owner and not bot_conversation:
         raise LookupError(f"Session not found: {session_id}")
-    if (bot and bot_conversation) or not _has_runtime_management_access(context):
+    if is_partner_topic(session_id) or (bot and bot_conversation) or not _has_runtime_management_access(context):
         if not project_access_service.role_allows(
             project_access_service.get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation),
             "viewer",

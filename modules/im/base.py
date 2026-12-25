@@ -34,6 +34,7 @@ class FileAttachment:
     local_path: Optional[str] = None  # Local path after download
     size: Optional[int] = None  # File size in bytes
     media_token: Optional[str] = None  # Session-scoped upload identity, before model snapshotting
+    media_topic_id: Optional[str] = None  # A private upload keeps its owner through model snapshotting
 
 
 @dataclass
