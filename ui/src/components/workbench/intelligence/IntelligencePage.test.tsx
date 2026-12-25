@@ -293,8 +293,21 @@ describe('IntelligencePage container', () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   });
 
+  it('names a model as the settings do, and only by its id until the catalog has answered', async () => {
+    // What the server really gives: the sources know ids alone, the catalog of the partners' backend the names.
+    vi.mocked(modelsApi.listSources).mockResolvedValue([{ ...SAMPLE_SOURCES[0], models: [{ id: 'claude-opus-5-6', display_name: null, origin: 'discovered' }] } as unknown as Source]);
+    let answer: (value: unknown) => void = () => {};
+    const readModelHubAgentCatalogForModelPicker = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+    renderPage({ api: { readModelHubAgentCatalogForModelPicker } as unknown as Partial<ApiContextType> });
+    expect((await screen.findByText('首席安全官')).closest('button')!.textContent).toContain('claude-opus-5-6');
+    await waitFor(() => expect(readModelHubAgentCatalogForModelPicker).toHaveBeenCalledExactlyOnceWith('vibey'));
+    await act(async () => answer({ backend: 'vibey', mode: 'hub', catalog_models: [{ id: 'claude-opus-5-6', display_name: 'Claude Opus 5.6', routeable: true }] }));
+    await waitFor(() => expect(screen.getByText('首席安全官').closest('button')!.textContent).toContain('Claude Opus 5.6 · 极高'));
+  });
+
   it('sends zero restricted requests for a viewer and opens partner chat on tap', async () => {
-    const { api } = renderPage({ role: 'viewer' });
+    const readModelHubAgentCatalogForModelPicker = vi.fn();
+    const { api } = renderPage({ role: 'viewer', api: { readModelHubAgentCatalogForModelPicker } as unknown as Partial<ApiContextType> });
     await screen.findByText('2 位伙伴。');
 
     expect(modelsApi.listSources).not.toHaveBeenCalled();
@@ -303,6 +316,7 @@ describe('IntelligencePage container', () => {
     expect(api.getModelBots).not.toHaveBeenCalled();
     expect(api.getRunningAgents).not.toHaveBeenCalled();
     expect(api.listVibeAgents).not.toHaveBeenCalled();
+    expect(readModelHubAgentCatalogForModelPicker).not.toHaveBeenCalled();
 
     expect(screen.queryByRole('button', { name: '添加' })).toBeNull();
     expect(screen.queryByText('模型网关')).toBeNull();
