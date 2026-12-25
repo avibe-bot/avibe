@@ -1336,7 +1336,7 @@
         "desktopTargetChanged": "桌面目标已变化。请查看最新观察，再决定如何操作。",
         "desktopTargetUnverified": "Avibe 无法确认桌面操作将发往哪个窗口。请重新观察桌面。",
         "desktopUnavailable": "Windows 桌面已锁定或不可用。请让用户解锁或重新连接后再试。",
-        "desktopSceneUnavailable": "Avibe 无法观察桌面。请用户在 Avibe 中检查电脑操作后再观察。",
+        "desktopSceneUnavailable": "Avibe 无法观察桌面。请让用户在 Avibe 设置中查看“电脑操作”的状态，然后重新观察。",
         "protectedWindow": "Avibe 无法操作这个受 Windows 保护的窗口。",
         "unverifiedWindow": "Avibe 无法确认这个 Windows 窗口属于哪个应用。请重新观察后再操作。",
         "administratorRuntimeRefused": "Avibe 正以管理员身份运行，电脑操作已关闭。请正常重新打开 Avibe。",

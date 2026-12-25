@@ -1,8 +1,8 @@
-# Computer use on macOS
+# Computer use on macOS and Windows
 
-Avibe can let agents observe and operate macOS applications through the
-desktop app. Computer use is off by default and is available only while the
-Avibe desktop shell is running.
+Avibe can let agents observe and operate macOS and Windows x64 applications
+through the desktop app. Computer use is off by default and is available only
+while the Avibe desktop shell is running.
 
 ## Enable computer use
 
@@ -157,14 +157,14 @@ including a password manager if it is open. Blanking a browser page is best
 effort: a page whose URL cannot be identified in time is shown. On macOS,
 windows macOS cannot attribute to an app are also left out of the image.
 
-Password fields, system permission prompts (macOS), and Vault approvals stay
-the user's to answer. Windows has no macOS permission prompts, and full desktop
-control keeps Windows' ordinary-user boundary: elevated administrator or
-higher-integrity windows are refused (`protected_window`), a locked or
-unavailable desktop is refused (`desktop_unavailable`), and Avibe never raises
-its own rights. You can turn full desktop control off at any time. The switch
-prevents accidental activation and unauthorized changes via Avibe's remote
-routes; it does not isolate agents that already run as the signed-in user.
+Password fields, system prompts, and Vault approvals stay the user's to answer.
+Full desktop control on Windows keeps Windows' ordinary-user boundary: elevated
+administrator or higher-integrity windows are refused (`protected_window`), a
+locked or unavailable desktop is refused (`desktop_unavailable`), and Avibe
+never raises its own rights. You can turn full desktop control off at any time.
+The switch prevents accidental activation and unauthorized changes via Avibe's
+remote routes; it does not isolate agents that already run as the signed-in
+user.
 
 ## Stop computer use
 
@@ -197,7 +197,8 @@ the page shows no switch. A desktop app that can only turn Computer Use on
 shows the switch locked when on and points to the tray to turn it off.
 Windows has no Accessibility or Screen & System Audio Recording grants, so the macOS
 permission steps, **Open Settings** actions, and Quit & Reopen guidance never
-appear there. The page also states that:
+appear there. Below the status line, the instance owner also sees the
+**Allow full desktop control** switch row described above. The page also states that:
 
 - Agents operate ordinary apps running under the user's Windows account.
 - App windows running as administrator are refused, and the Agent says so;

@@ -180,3 +180,56 @@ it.each([
   expect(status.textContent).toBe(expected);
   expect(status.textContent).not.toContain('Mac');
 });
+
+it('re-reads on refreshKey change without unmounting and ignores a stale re-read after save starts', async () => {
+  const i18n = createInstance();
+  await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
+
+  let resolveStaleRead!: (value: Response) => void;
+  let resolveSave!: (value: Response) => void;
+  let getCount = 0;
+
+  apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+    if (path !== '/api/settings/computer-use/full-desktop') {
+      return Promise.resolve(answer({ enabled: false, supported: false }));
+    }
+    if (init?.method === 'PUT') {
+      return new Promise<Response>((resolve) => { resolveSave = resolve; });
+    }
+    getCount += 1;
+    if (getCount === 1) {
+      return Promise.resolve(answer({ supported: true, available: true, enabled: false, reason: null }));
+    }
+    return new Promise<Response>((resolve) => { resolveStaleRead = resolve; });
+  });
+
+  const { rerender } = render(
+    <I18nextProvider i18n={i18n}><DesktopControlSettingRow refreshKey="ready::true:0" /></I18nextProvider>,
+  );
+
+  const rowNode = await screen.findByTestId('computer-use-full-desktop');
+  const toggle = screen.getByRole('switch', { name: 'Allow full desktop control' });
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+  // Trigger a background re-read that stays in flight while the user clicks save.
+  rerender(
+    <I18nextProvider i18n={i18n}><DesktopControlSettingRow refreshKey="ready::true:1" /></I18nextProvider>,
+  );
+  await waitFor(() => expect(getCount).toBe(2));
+  expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowNode);
+
+  // User enables full desktop control while the earlier GET is still unresolved.
+  fireEvent.click(toggle);
+  await waitFor(() => expect(resolveSave).toBeDefined());
+
+  // Resolve the save first, then resolve the stale GET with old enabled: false (simulating a transport ignoring AbortSignal).
+  resolveSave(answer({ supported: true, available: true, enabled: true, reason: null }));
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+
+  resolveStaleRead(answer({ supported: true, available: true, enabled: false, reason: null }));
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+  expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowNode);
+});

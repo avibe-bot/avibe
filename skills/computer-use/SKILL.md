@@ -117,8 +117,8 @@ edit Dock preferences or use another input route to bypass this boundary.
 On macOS and Windows, when the owner enables **Allow full desktop control** in
 **Settings → Computer Use**, any active Turn can see every display and act on
 screen. Only the owner changes that switch; never work around refusals.
-Passwords, system prompts, Vault approvals, and Windows administrator windows
-(`protected_window`) stay off-limits.
+Passwords, system prompts, and Vault approvals are the user's to answer;
+Windows administrator windows are refused (`protected_window`).
 
 ```js
 const frame = await computer.desktop.observe();
@@ -127,9 +127,9 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
 
 Read coordinates from each display's PNG (`point`, or `drag` `from`/`to`).
 One frame, one input: observe before every action. `desktop_mode_disabled`
-means the switch is off. Read `references/desktop.md` in this Skill's
-directory before your first desktop action for shapes and refusals. Report
-refusals in plain words, not codes.
+means the switch is off. Before your first desktop action, read
+`references/desktop.md` here for shapes and refusals. Report refusals in plain
+words, not codes.
 
 ## SDK cheat-sheet
 

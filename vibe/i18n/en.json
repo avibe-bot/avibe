@@ -1336,7 +1336,7 @@
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",
         "desktopTargetUnverified": "Avibe could not verify the desktop input target. Observe the desktop again.",
         "desktopUnavailable": "The Windows desktop is locked or unavailable. Ask the user to unlock or reconnect, then try again.",
-        "desktopSceneUnavailable": "Avibe cannot observe the desktop. Ask the user to check Computer Use in Avibe, then observe again.",
+        "desktopSceneUnavailable": "Avibe could not observe the desktop. Ask the user to check Computer Use in Avibe Settings, then observe again.",
         "protectedWindow": "Avibe cannot control this protected Windows window.",
         "unverifiedWindow": "Avibe could not verify which application owns this Windows window. Observe it again before acting.",
         "administratorRuntimeRefused": "Avibe is running as administrator, so Computer Use is off. Reopen Avibe normally.",

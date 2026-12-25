@@ -1057,6 +1057,87 @@ describe('SettingsComputerUsePage on a Windows host', () => {
     expect(screen.queryByTestId('computer-use-steps')).toBeNull();
   });
 
+  it('re-reads the full-desktop row when Windows Computer Use transitions from off to ready without remounting', async () => {
+    enterSwitchShell();
+    let computerUseReady = false;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/computer-use/full-desktop') {
+        return statusResponse(
+          computerUseReady
+            ? { supported: true, available: true, enabled: false, reason: null }
+            : { supported: true, available: false, enabled: false, reason: 'computer_use_off' },
+        );
+      }
+      return statusResponse(
+        computerUseReady
+          ? { ...windowsHost, enabled: true, status: 'ready', reason: null }
+          : { ...windowsHost, enabled: false, status: 'off', reason: 'never_enabled' },
+      );
+    });
+
+    const user = userEvent.setup();
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const rowBefore = await screen.findByTestId('computer-use-full-desktop');
+    const fullDesktopSwitch = within(rowBefore).getByRole('switch', {
+      name: 'settings.computerUse.desktopControl.title',
+    });
+    expect((fullDesktopSwitch as HTMLButtonElement).disabled).toBe(true);
+    expect(within(rowBefore).getByRole('status').textContent)
+      .toBe('settings.computerUse.desktopControl.availability.computerUseOff');
+
+    // Flip the Computer Use switch above to ON -> ready; full-desktop row should re-read and unlock in place.
+    computerUseReady = true;
+    await user.click(screen.getByTestId('computer-use-switch'));
+
+    await waitFor(() => expect((fullDesktopSwitch as HTMLButtonElement).disabled).toBe(false), { timeout: 4_000 });
+    expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowBefore);
+    expect(within(rowBefore).queryByRole('status')).toBeNull();
+  });
+
+  it('re-reads the full-desktop row when Recheck is clicked even if host status stays ready', async () => {
+    enterSwitchShell();
+    let fullDesktopAvailable = false;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/computer-use/full-desktop') {
+        return statusResponse(
+          fullDesktopAvailable
+            ? { supported: true, available: true, enabled: false, reason: null }
+            : { supported: true, available: false, enabled: false, reason: 'desktop_profile_unavailable' },
+        );
+      }
+      return statusResponse({ ...windowsHost, enabled: true, status: 'ready', reason: null });
+    });
+
+    const user = userEvent.setup();
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: capabilitiesFor('owner'), provisional: false,
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const rowBefore = await screen.findByTestId('computer-use-full-desktop');
+    const toggle = within(rowBefore).getByRole('switch', { name: 'settings.computerUse.desktopControl.title' });
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+    expect(within(rowBefore).getByRole('status').textContent)
+      .toBe('settings.computerUse.desktopControl.availability.desktopProfileUnavailable');
+
+    fullDesktopAvailable = true;
+    await user.click(screen.getByRole('button', { name: /settings\.computerUse\.recheck/ }));
+
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowBefore);
+    expect(within(rowBefore).queryByRole('status')).toBeNull();
+  });
+
   it('ships the Windows copy in both locales without macOS permission guidance', () => {
     expect(en.settings.computerUse.windows.limitations).toContain('multiple monitors');
     expect(zh.settings.computerUse.windows.limitations).toContain('多显示器');

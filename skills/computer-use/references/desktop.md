@@ -13,10 +13,11 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
   first window in `windows` at that point; bare desktop is refused for clicks,
   moves, and drag `from` (drag `to` may land on bare desktop on both macOS and
   Windows).
-- **Hidden.** Images omit Avibe's own windows, browser windows showing an
-  Avibe page in any pane, and (on macOS) the menu bar (no image when nothing
-  else is on screen). An omitted window stays in `windows` with an empty
-  `title` and still takes input within its bounds.
+- **Hidden.** Avibe hides its own windows, browser windows showing an Avibe
+  page in any pane, and (on macOS) the menu bar. A hidden window stays in
+  `windows` with an empty `title` and still takes input within its bounds.
+  macOS shows what is behind it, or gives no image if nothing else is on
+  screen; Windows paints a black box, which can also cover a window in front.
 - **One frame, one input.** A frame lasts 60s, only the Session's latest
   counts, and an input spends it: observe before every action.
   `effect: "unverifiable"` means sent, not done; observe to check.
@@ -25,16 +26,17 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
   `button` (`"left"` default, `"right"`, `"middle"`), `steps` (1–200, default
   20), and `duration_ms` (0–10000, default 500). Keys go to `focus`, which
   must match the observed window: `{ kind: "key", key: "return" }` (or escape,
-  tab, delete, up, a letter), `{ kind: "hotkey", key: "a", modifiers: ["cmd"] }`
-  (1–4 modifiers: `cmd`, `shift`, `option`, `ctrl`, `fn` on macOS; `ctrl`,
-  `shift`, `alt`, `win` on Windows; not window tools' `keys`), and
-  `{ kind: "type", text: "Quarterly notes" }` (1–64 chars; stops if that
-  window or its title changes). Shortcuts may do nothing; observe to check.
+  tab, backspace, up, a letter), `{ kind: "hotkey", key: "a", modifiers:
+  ["cmd"] }` (`ctrl` on Windows; 1–4 of `cmd`, `shift`, `option`, `ctrl`, `fn`
+  on macOS; `ctrl`, `shift`, `alt`, `win` on Windows; not window tools'
+  `keys`), and `{ kind: "type", text: "Quarterly notes" }` (1–64 chars; stops
+  if that window changes (on macOS, even its title)). Shortcuts may do
+  nothing; observe to check.
 - **Apps.** `app.launch()` (macOS; `.exe` path on Windows per `SKILL.md`)
   does not guarantee focus or a window. Click a window or call
-  `await win.activate()`, then confirm `focus`. To discard a draft, click its
-  close button, observe, and click **Delete** or **Don't Save**. After an
-  app's last window closes, check `focus` before typing.
+  `await win.activate()`, then confirm `focus`. To discard a document you
+  created, click its close button, observe, and click **Delete** or **Don't
+  Save**. After an app's last window closes, check `focus` before typing.
 
 The CLI takes the same objects. `--output` writes `display-<id>.png` per
 display into a fresh directory (existing files fail), listed in
@@ -60,11 +62,7 @@ may have been). The CLI exits 1 and, with `--json`, prints no next step:
   desktop; observe once it ends.
 - `desktop_scene_unavailable`: ask the user to check Computer Use (and macOS
   permissions on Mac; Windows has none), then observe again.
-- `protected_window` (Windows): administrator or higher-integrity window;
-  report it and never elevate or work around it.
-- `desktop_unavailable` (Windows): desktop locked or disconnected; ask the
-  user to unlock or reconnect and stop.
-- `administrator_runtime_refused` (Windows): Avibe runs as administrator; ask
-  the user to reopen Avibe normally and stop.
+- `protected_window`, `desktop_unavailable`, `administrator_runtime_refused`
+  (Windows): see the Windows section of `SKILL.md`.
 - `desktop_audit_unavailable`: Avibe cannot record input; stop and tell the
   user.

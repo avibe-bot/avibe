@@ -122,6 +122,7 @@ export const SettingsComputerUsePage: FC = () => {
   const [readSeq, setReadSeq] = useState(0);
   const startedReads = useRef(0);
   const [checking, setChecking] = useState(false);
+  const [recheckSeq, setRecheckSeq] = useState(0);
   const [runningStep, setRunningStep] = useState<ComputerUseGuideStep | null>(null);
   const [failedStep, setFailedStep] = useState<ComputerUseGuideStep | null>(null);
   const [screenRecordingRequested, setScreenRecordingRequested] = useState(false);
@@ -151,6 +152,7 @@ export const SettingsComputerUsePage: FC = () => {
 
   const recheck = () => {
     setChecking(true);
+    setRecheckSeq((n) => n + 1);
     void readStatus().then(() => {
       if (mounted.current) setChecking(false);
     });
@@ -260,6 +262,11 @@ export const SettingsComputerUsePage: FC = () => {
   const status = read?.kind === 'status' ? read.status : null;
   const copy = status ? computerUseStatusCopy(status, (key: ComputerUseCopyKey) => t(key), host) : null;
   const progress = status ? computerUseGuideProgress(status) : null;
+  const desktopControlRefreshKey = `${
+    read?.kind === 'status'
+      ? `${read.status.status}:${read.status.reason ?? ''}:${String(read.enabled)}`
+      : 'loading'
+  }:${recheckSeq}`;
 
   return (
     <SettingsPageShell
@@ -431,7 +438,7 @@ export const SettingsComputerUsePage: FC = () => {
           settings/computer-use/windows-desktop-control-unverified,
           settings/computer-use/windows-desktop-control-phone */}
       {(read?.host === 'macos' || read?.host === 'windows') && capabilities.is_instance_owner && !provisional && (
-        <DesktopControlSettingRow />
+        <DesktopControlSettingRow refreshKey={desktopControlRefreshKey} />
       )}
     </SettingsPageShell>
   );
