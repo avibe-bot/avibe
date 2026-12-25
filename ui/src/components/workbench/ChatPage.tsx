@@ -3264,6 +3264,7 @@ export const ChatPage: React.FC = () => {
       let settledLater = false;
       const wasWorking = workingRef.current;
       markWorking();
+      const turnEpochAtSend = turnEpochRef.current;
       setError(null);
       try {
         // Plain (non-streaming) POST: the turn runs fire-and-forget on the
@@ -3398,8 +3399,9 @@ export const ChatPage: React.FC = () => {
             STEERING_STATES.has(String(body.state ?? '')) || body.state === 'reserved' ? 'transcript' : 'queue',
           );
           // Held until it can be handed over: nothing works on it yet, and its Turn says so when it starts.
-          // A Turn that ran before it goes on.
-          if (body.state === 'reserved' && body.dispatch_pending === true && !wasWorking) setWorking(false);
+          // A Turn that ran before it, or has started since, goes on.
+          if (body.state === 'reserved' && body.dispatch_pending === true && !wasWorking
+            && turnEpochAtSend === turnEpochRef.current) setWorking(false);
           queuedSendsRef.current.set(clientId, {
             sessionId,
             deliveryId: String(body.id ?? ''),

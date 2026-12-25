@@ -819,6 +819,15 @@ describe('ChatPage optimistic send', () => {
     expect(document.querySelector('[data-undelivered]')).toBeNull();
   }, 12_000);
 
+  it('leaves a Turn alone that started before the answer said that the message waits', async () => {
+    await openChat();
+    const { post, result } = send('while nobody is there');
+    act(() => mocks.events!.onTurnStart({ session_id: SESSION }));
+    await act(async () => post.reply.resolve(Response.json({ id: 'd1', state: 'reserved', queued: true, dispatch_pending: true })));
+    await act(async () => result);
+    expect(mocks.composer!.busy).toBe(true);
+  });
+
   it('keeps a held message where it was sent, above what came after it', async () => {
     await openChat();
     const { post, result } = send('while nobody is there');
