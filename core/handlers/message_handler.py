@@ -1666,8 +1666,10 @@ class MessageHandler(BaseHandler):
             sid = target.get('id') or spec.get('agent_session_id')
             if sid:
                 engine = self.controller.session_turns._sqlite_engine()
-                if counts := await asyncio.to_thread(unread_senders, engine, sid, turn, attempt):
-                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(), unread_senders=counts)
+                counts, others = await asyncio.to_thread(unread_senders, engine, sid, turn, attempt)
+                if counts:
+                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(),
+                                                     unread_senders=counts, unread_others=others)
         except Exception:
             logger.warning('Could not attach unread counts for Turn=%s', turn)
 
