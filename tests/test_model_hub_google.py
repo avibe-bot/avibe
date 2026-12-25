@@ -500,8 +500,8 @@ async def test_google_discovery_gives_a_thinking_model_its_levels_so_the_engine_
     from core.handlers.model_hub.reasoning_tiers import resolve_reasoning_tiers
 
     listing = {"models": [
-        {"name": "models/gemini-helium", "thinking": True},
-        {"name": "models/gemini-4-carbon", "thinking": True},
+        {"name": "models/gemini-helium", "thinking": True, "inputTokenLimit": 1_048_576, "outputTokenLimit": 65_536},
+        {"name": "models/gemini-4-carbon", "thinking": True, "inputTokenLimit": "1048576"},
         {"name": "models/gemini-2.5-flash", "thinking": True},
         {"name": "models/gemini-2.0-flash", "thinking": False},
         {"name": "models/gemini-legacy"},
@@ -519,6 +519,7 @@ async def test_google_discovery_gives_a_thinking_model_its_levels_so_the_engine_
         )
         for model in models
     }
+    assert {model.id: model.context_window for model in models if model.context_window} == {"gemini-helium": 1_048_576}
     assert {model.id: model.supported_parameters for model in models} == {
         "gemini-helium": ("reasoning",), "gemini-4-carbon": ("reasoning",), "gemini-2.5-flash": ("reasoning",),
         "gemini-2.0-flash": None, "gemini-legacy": None, "gemini-odd": None,

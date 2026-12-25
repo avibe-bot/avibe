@@ -19,6 +19,7 @@ import pytest
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
     ModelHubAgentSupplyConfig,
+    ModelHubBackendModelConfig,
     ModelHubModelConfig,
     V2Config,
     model_hub_fixed_menu_ids,
@@ -515,3 +516,48 @@ def test_a_model_only_a_key_lists_is_chosen_and_sent_under_its_own_name(tmp_path
 
     asyncio.run(service.resolve(backend=backend, model_id=name, request={"messages": []}))
     assert adapter.invocations == [(source.id, name)]
+
+
+@pytest.mark.usefixtures("in_process_cli_control")
+@pytest.mark.parametrize("backend", MODEL_HUB_BACKENDS)
+def test_a_model_nobody_describes_is_budgeted_with_the_length_its_source_lists(tmp_path, monkeypatch, backend):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    first, second = _source("src_key000001", ("already-there",)), _source("src_key000002", ("already-there",))
+    config = _config([first, second])
+    config.agents[backend] = agent = ModelHubAgentSupplyConfig.default(backend, mode="hub")
+    agent.sources.order = [first.id, second.id]
+    agent.models = [
+        ModelHubBackendModelConfig(id=name, origin=origin, context_window=length,
+                                   native_protocol="openai_responses" if backend == "opencode" else None)
+        for name, origin, length in (("already-there", "provider", None), ("silent-1", "provider", None),
+                                     ("sized-by-hand", "provider", 50_000), ("typed-by-hand", "manual", None))]
+    service, store, adapter = _service(tmp_path, config, FakeAdapter())
+    service.models_dev_catalog = lambda: {"openai": {"models": {"described-1": {
+        "tool_call": True, "limit": {"context": 400_000}, "modalities": {"input": ["text"], "output": ["text"]}}}}}
+
+    def lists(source, **lengths):
+        names = ("already-there", "silent-1", "sized-by-hand", "typed-by-hand", "zephyr-1", "described-1")
+        adapter.discovered = names
+        plain = adapter.discover_models
+
+        async def stated(*args, **kwargs):
+            return [replace(model, context_window=lengths.get(model.id.replace("-", "_"))) for model in await plain(*args, **kwargs)]
+
+        with patch.object(adapter, "discover_models", stated):
+            asyncio.run(service.refresh_source(source.id))
+
+    def length(name):
+        return {row.id: row.context_window for row in store.load().agents[backend].models}[name]
+
+    lists(first, already_there=1_000_000, sized_by_hand=9_000, typed_by_hand=9_000, zephyr_1=32_000, described_1=9_000)
+    # Two Sources serve it and either may answer: the smaller length holds for both.
+    lists(second, zephyr_1=1_000_000)
+    offered = {row["id"]: row for row in service.agent_model_candidates(backend)["providers"]}
+    fields = {"id", "display_name", "origin", "reasoning_efforts", "native_protocol", "context_window", "models_dev_id"}
+    baseline = service.backend_catalog_models(backend)
+    asyncio.run(service.set_agent_models(backend, baseline, [*baseline, *(
+        {key: value for key, value in offered[name].items() if key in fields} for name in ("zephyr-1", "described-1"))]))
+    assert {name: length(name) for name in ("already-there", "zephyr-1", "described-1")} == {
+        "already-there": 1_000_000, "zephyr-1": 32_000, "described-1": 400_000}
+    # What a person set or typed is his, and what nobody states stays unknown.
+    assert [length(name) for name in ("sized-by-hand", "typed-by-hand", "silent-1")] == [50_000, None, None]
