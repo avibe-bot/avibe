@@ -1278,7 +1278,7 @@ def _enqueue_agent_run(
                 model=effective_model,
                 reasoning_effort=None if inherited_effort else effective_effort,
                 inherited_reasoning_effort=inherited_effort,
-                inherited_model=agent.model if inherited_effort and not fork_result else None,
+                inherited_model=fork_result.source_model if fork_result else agent.model,
                 speed=speed_override,
                 hub_agent_reader=hub_agent_reader,
                 help_command="vibe agent run --help",

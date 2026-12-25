@@ -141,6 +141,7 @@ class SessionForkResult:
     model: Optional[str]
     reasoning_effort: Optional[str]
     fork: SessionForkSpec
+    source_model: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -601,6 +602,7 @@ def reserve_forked_session(
             model=target_model,
             reasoning_effort=target_effort,
             fork=fork,
+            source_model=row["model"],
         )
     finally:
         agent_store.close()
