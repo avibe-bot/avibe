@@ -94,6 +94,14 @@ const STOPPED_STATUSES: ModelBotStatus[] = HEALTHY_STATUSES.map((row) =>
     : row,
 );
 
+const NO_MODEL_STATUSES: ModelBotStatus[] = HEALTHY_STATUSES.map((row) =>
+  row.handle === 'pm' ? { ...row, model: null, reasoning_effort: null, state: 'interrupted', reason: 'no_model', current_source: null } : row,
+);
+
+const GATEWAY_OFF_STATUSES: ModelBotStatus[] = HEALTHY_STATUSES.map((row) => ({
+  ...row, state: 'interrupted', reason: 'hub_disabled', current_source: null,
+}));
+
 const QUOTA_GOOD: QuotaSummary = {
   refresh_interval_seconds: 300,
   sources: [
@@ -467,6 +475,24 @@ const designFrames = frames([
         quota={QUOTA_REAUTH_GEMINI}
       />
     ),
+  },
+  {
+    name: 'no-model',
+    title: '智能 · 一位伙伴还没有选模型',
+    width: 390,
+    height: 1120,
+    status: 'shipped',
+    fixtures,
+    render: () => <IntelligenceScene {...sceneDefaults} statuses={NO_MODEL_STATUSES} />,
+  },
+  {
+    name: 'gateway-off',
+    title: '智能 · 模型网关未开启',
+    width: 390,
+    height: 1120,
+    status: 'shipped',
+    fixtures,
+    render: () => <IntelligenceScene {...sceneDefaults} statuses={GATEWAY_OFF_STATUSES} />,
   },
   {
     name: 'low-balance',
