@@ -13,7 +13,7 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
@@ -806,9 +806,15 @@ const MessageRowInner = memo(function MessageRowInner({
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
-    const notifyBody = findQuery
-      ? resultPresentation.body
-      : (formatQuotaNoticeBody(message, t, i18n?.language ?? '') ?? resultPresentation.body);
+    const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
+    const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
+    // This chat's own work, ended by an error (ui/design: chat/stopped/broken-phone). The others stay
+    // notices: a used-up quota may go on by itself, a restart says in its own words what became of the
+    // work, and a notice from another Session or a task in the background is not about this work.
+    const brokeOff = isBackendFailureNotice(message)
+      && message.metadata?.replayed !== true
+      && message.metadata?.detached !== true
+      && !failureSource && !continuationPending && quotaBody === null;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -816,7 +822,7 @@ const MessageRowInner = memo(function MessageRowInner({
             <Bell className="mt-px size-3 shrink-0" />
             <span className="flex min-w-0 flex-col">
               <span className="min-w-0 break-words">
-                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : 'chat.notifyLabel')}</span>
+                <span className="font-semibold">{t(isVaultNotification ? 'chat.source.vault' : brokeOff ? 'chat.brokeOffLabel' : 'chat.notifyLabel')}</span>
                 {vaultStatusKey && (
                   <span className="font-normal text-gold-ink/80"> · {t(vaultStatusKey)}</span>
                 )}
