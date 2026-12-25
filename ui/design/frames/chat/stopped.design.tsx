@@ -171,7 +171,8 @@ const stopSign: Patch = {
   find: (root) => root.querySelector('[data-queue-batch]')?.parentElement?.querySelector('svg') ?? null,
   place: 'replace',
   className: 'contents',
-  node: <Square className="size-3" aria-hidden="true" />,
+  // Filled: an empty square beside a title reads as a box to tick.
+  node: <Square className="size-2.5 fill-current" aria-hidden="true" />,
 };
 
 /** After 「还没送达」: the arrow of the box above the input, as that row draws it. */
