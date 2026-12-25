@@ -4062,9 +4062,7 @@ class SessionTurnManager:
                             recipient_session_id=str(spec.get("source_actor") or "").strip(),
                         ),
                     }
-                harness_hints.append(
-                    harness_hint(hint_spec, receiver=receiver_session_id, speaks_by_send=speaks_by_send)
-                )
+                harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
             late_inputs = []
             if run_ids and harness_sources:
                 from storage.harness_delivery import late_task_hints

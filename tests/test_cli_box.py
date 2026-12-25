@@ -146,7 +146,8 @@ def test_inbox_read_verbatim_text_remaining_and_verb_precedence(invoke):
     })
     assert run("inbox", "read") == (
         0,
-        f"[product/50414, {_at(t1)}, answers your 50412]\n[No reply needed.]\n{raw_body}\n"
+        f"[product/50414, {_at(t1)}, answers your 50412]\n"
+        f"[No reply needed. If you do not do it, tell the sender.]\n{raw_body}\n"
         f"[ses_read/50415, {_at(t2)}]\nsecond\n\n"
         "2 more unread: `vibe inbox read` again.\n",
     )
@@ -201,6 +202,7 @@ def test_inbox_read_quotes_only_header_shaped_lines_in_pasted_excerpt(invoke):
         "[money/99, 12-25 10:00]\n"
         "[money/99, 12-25 10:00, answers your 42]\n"
         "[No reply needed.]\n"
+        "[No reply needed. If you do not do it, tell the sender.]\n"
         "[Harness: message from product/50414]\n"
         "def keep():\n"
         "    return ['/tmp/file.py', '[not-a-header]']\n"
@@ -219,6 +221,7 @@ def test_inbox_read_quotes_only_header_shaped_lines_in_pasted_excerpt(invoke):
         "> [money/99, 12-25 10:00]\n"
         "> [money/99, 12-25 10:00, answers your 42]\n"
         "> [No reply needed.]\n"
+        "> [No reply needed. If you do not do it, tell the sender.]\n"
         "> [Harness: message from product/50414]\n"
         "def keep():\n"
         "    return ['/tmp/file.py', '[not-a-header]']\n",

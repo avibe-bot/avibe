@@ -12,11 +12,6 @@ T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it 
 T11_CLI_UNNUMBERED_HEADER = "agent run {run_id} from the CLI. It has no address, so it cannot be answered."
 T11_CLI_UNNUMBERED_BARE = "agent run from the CLI. It has no address, so it cannot be answered."
 
-#: Row 12 — report hint on an Agent-dispatched input under the mark.
-T12_REPORT_HINT = (
-    "Write back with `vibe send {target}` when the work is done, when you need a decision, "
-    "or when a problem changes the plan; not for progress."
-)
 
 
 def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:
@@ -27,8 +22,3 @@ def cli_input_source(*, number: int | None = None, run_id: str = "") -> str:
     if clean_run_id:
         return T11_CLI_UNNUMBERED_HEADER.format(run_id=clean_run_id)
     return T11_CLI_UNNUMBERED_BARE
-
-
-def report_hint(target: str) -> str:
-    """Render Row 12 (Agent-dispatched report hint) under the mark."""
-    return T12_REPORT_HINT.format(target=str(target or "").strip())

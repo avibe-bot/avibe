@@ -210,7 +210,7 @@ def _overtakes(conn: Connection, run) -> int:
 
 def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> list[str]:
     """A Task keeps its due time; a Watch or dispatch keeps its original Run time."""
-    from core.agent_input import _address, _token, format_harness_time
+    from core.agent_input import _mention, _token, format_harness_time
     from storage.background import _parse_iso_instant
 
     now = datetime.now(timezone.utc)
@@ -278,7 +278,7 @@ def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "sch
                     if len(senders) > 1:
                         # A shadowed Bot handle must keep the Session address captured at admission.
                         saved = deliveries._json_object(metadata.metadata_json).get("message_sender")
-                        sender = _token(saved) or _address(_token(metadata.source_actor))[0]
+                        sender = _token(saved) or _mention(_token(metadata.source_actor))
                     result.append(f"Written {stamp}, before {count} newer {noun} from {sender} that you already have.")
                     continue
             except Exception:
