@@ -639,7 +639,8 @@ describe('IntelligencePage container', () => {
     expect(getQuotaOrder()).toEqual(['q_a', 'q_b']);
 
     // Rest pointer on quota section and trigger a refresh that reverses urgency.
-    const quotaSection = document.querySelector('[data-quota="q_a"]')?.closest('section')!;
+    const quotaSection = document.querySelector('[data-quota="q_a"]')?.closest('section');
+    if (!quotaSection) throw new Error('expected quota section');
     fireEvent.pointerEnter(quotaSection);
     setSurfaceActive(false);
     setSurfaceActive(true);
