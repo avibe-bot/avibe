@@ -208,10 +208,16 @@ def test_an_unnamed_error_on_a_half_open_attempt_releases_the_claim_and_spares_t
 
 
 @pytest.mark.parametrize("backend", ["codex", "claude"])
-@pytest.mark.parametrize("diagnostic,delay", [
-    ("503 server error", 30), ("429 rate limit", 60), ("quota exhausted", 300), ("connection failed", 0),
+@pytest.mark.parametrize("diagnostic,kind,delay", [
+    ("503 server error", None, 30), ("429 rate limit", None, 60), ("quota exhausted", None, 300),
+    ("usage quota exceeded", None, 300), ("The usage limit has been reached", None, 300),
+    ("connection failed", None, 0), ("Disk quota exceeded", None, 0), ("line 512", None, 0),
+    ("tool timed out", None, 0), ('tool printed "usage quota exceeded"', None, 0),
+    ("429 rate limit", "quota_exhausted", 300), ("quota exhausted", "rate_limited", 60),
+    ("quota exhausted", "server_error", 30), ("quota exhausted", "network", 0),
+    ("quota exhausted", "unclassified_error", 0), ("quota exhausted", "new_kind", 0),
 ])
-def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, diagnostic, delay):
+def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, diagnostic, kind, delay):
     """MH-RETRY-NATIVE-002: native success has no Hub handle to clear a streak."""
     async def run():
         source = _source(
@@ -223,18 +229,30 @@ def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, dia
         service.store.config.agents[backend].routes[models[backend]] = ModelHubRouteConfig(
             hops=(ModelHubRouteHopConfig(source.id, models[backend]),),
         )
+        gateway = ModelHubTurnGateway(service)
         router = ModelHubRuntimeRouter(
             service=service, native_cli_ready=lambda _backend: True, overlay_path=tmp_path / "overlay.json",
+            turn_gateway=gateway,
         )
-        for _ in range(3):
-            launch = await router.resolve(backend, models[backend])
+        for index in range(3):
+            turn_id = f"native-{index}"
+            launch = await router.resolve(backend, models[backend], process_scope="native", turn_id=turn_id)
             assert launch.channel == "native_cli"
-            context = SimpleNamespace(platform_specific={})
+            context = SimpleNamespace(platform_specific={"turn_token": turn_id})
             bind_launch(context, launch)
-            assert await router.record_native_failure(context, diagnostic) is bool(delay)
+            assert await router.record_native_failure(context, diagnostic, error_kind=kind) is bool(delay)
+            # A native cooldown is not a quota wait. Check before settlement
+            # retires the trace, then prove the attempt was actually correlated.
+            assert gateway.correlation.quota_cut_facts(turn_id, backend=backend) is None
+            gateway.correlation.settle(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT)
+            [attempt] = service.provenance.get(turn_id)["failed_attempts"]
+            expected = {30: "server_error", 60: "rate_limited", 300: "quota_exhausted"}
+            assert attempt["reason"] == expected.get(delay, "network" if kind == "network" else "unclassified_error")
             current = service.store.load().sources[0]
             if delay:
                 assert current.state_for(models[backend]).retry_at == (clock.now() + timedelta(seconds=delay)).isoformat()
+            else:
+                assert current.state_for(models[backend]).retry_at is None
             assert service.recovery.annotations(service.store.load()) == {}
             assert service.recovery._sources == {}
             clock.advance(delay)
