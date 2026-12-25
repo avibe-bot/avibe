@@ -1453,7 +1453,7 @@ async def test_plain_reasoning_is_a_declaration_of_the_official_responses_route(
         assert [entry[0] for entry in service.adapter.invocations] == [source.id, fallback.id]
         assert isinstance(events[-1], Done), events[-1]
         assert events[-1].message.content[0] == ThinkingBlock(
-            "fixture", signature="responses.reasoning_text" if relay else None,
+            "fixture", signature="responses.reasoning_text",
         )
     finally:
         await gateway.close()

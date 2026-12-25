@@ -266,6 +266,7 @@ class StreamAssembler:
         self._thinking_detail_buffers: dict[tuple[Hashable, int, str], io.StringIO] = {}
         self._reasoning_items: dict[Hashable, dict[str, Any]] = {}
         self.served_responses_reasoning: str | None = None
+        self.undeclared_reasoning = False
         self._plain_reasoning: dict[int, dict[int, io.StringIO]] = {}
         self._reasoning_key_by_id: dict[str, Hashable] = {}
         self._closed_reasoning_keys: set[Hashable] = set()
@@ -397,7 +398,7 @@ class StreamAssembler:
             self._materialize_thinking_details(key)
         # A relay can stream a thought and then supply a separate public summary for the same slot.
         # Keep the actual summary, not the combined display buffer, when no ciphertext arrived.
-        if self.origin.provider == "custom" and self._plain_reasoning:
+        if self.undeclared_reasoning and self._plain_reasoning:
             for key, item in self._reasoning_items.items():
                 index = self._slots.get(("thinking", key))
                 if index not in self._plain_reasoning or item.get("encrypted_content"):

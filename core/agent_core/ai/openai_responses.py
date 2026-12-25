@@ -352,11 +352,12 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 nonlocal status, incomplete_reason, refusal
                 async for event in events:
                     # Native delivery binds its verified origin as it yields the first event, not when
-                    # translate starts. A custom relay can return either shape, even on one route.
-                    # Mark typed thoughts separately from summaries; a relay has no replay declaration.
+                    # translate starts. A Source without a declaration can return either shape, even on one route:
+                    # above all a relay, which often runs under a vendor's name, not "custom".
+                    # Mark typed thoughts separately from summaries; they are never replayed or quoted.
                     shape = assembler.served_responses_reasoning if self._gateway else request.endpoint.responses_reasoning
-                    if assembler.origin.provider == "custom":
-                        shape = "relay"
+                    shape = shape or "relay"
+                    assembler.undeclared_reasoning = shape == "relay"
                     if cancel.cancelled:
                         terminal = assembler.terminal(assembler.aborted(cancel.reason))
                         if terminal is not None:

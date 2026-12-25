@@ -16,15 +16,16 @@ from tests.agent_core.ai.test_provider_adapters import _request
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("vendor", ["custom", "openai", "xai"])
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("shape", ["array", "object", "delta", "summary", "encrypted", "mixed", "both", "unverified"])
-async def test_relay_reasoning_on_full_history_retry(native, shape):
+async def test_relay_reasoning_on_full_history_retry(native, shape, vendor):
     base = _request("openai_responses", base_url="http://127.0.0.1/vibey/v1")
-    endpoint = replace(base.endpoint, provider="custom", via_hub=True, source_id="src_custom01",
+    endpoint = replace(base.endpoint, provider=vendor, via_hub=True, source_id="src_custom01",
                        source_identity="same", native_responses_grant="fixture" if native else None)
     session = "relay-retry"
     req = replace(base, endpoint=endpoint, thread_observation=ThreadObservation(session))
-    served = {"provider": "custom", "api": "openai_responses", "model": endpoint.model_id, "source": endpoint.source_id}
+    served = {"provider": vendor, "api": "openai_responses", "model": endpoint.model_id, "source": endpoint.source_id}
     thought = {"type": "reasoning", "id": "rs_1"}
     part = {"type": "reasoning_text", "text": "private"}
     if shape in ("array", "object", "mixed", "both", "unverified"):
@@ -54,7 +55,7 @@ async def test_relay_reasoning_on_full_history_retry(native, shape):
         events = list(frames) if len(sent) == 1 else []
         events.append({"type": "response.completed", "response": {"id": rid, "status": "completed",
                        "output": [thought, call] if len(sent) == 1 else []}})
-        headers = {} if shape == "unverified" else {"x-avibe-served-hop": json.dumps(served)}
+        headers = {} if shape == "unverified" else {"x-avibe-served-hop": json.dumps(served), "x-avibe-source-kind": "relay_key"}
         if native:
             rows = [{"event": event} for event in events]
             rows.append({"disposition": "committed", "parent": {"association": "assoc", "response": rid}, "frame_bytes": 32})
