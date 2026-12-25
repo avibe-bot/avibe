@@ -1456,10 +1456,6 @@ def _control_arguments(operation: str, args) -> dict[str, Any]:
         key: (repr(value) if isinstance(value, float) and not math.isfinite(value) else value)
         for key, value in vars(args).items()
     }
-    if operation in {"mail.send", "mail.reply"}:
-        from vibe.mail_cli import read_body
-
-        arguments.update(body=read_body(args), body_file=None, body_stdin=False)
     if "message_file" in arguments:
         materialized = _materialize_message_file(args)
         if materialized is not None:
@@ -19297,11 +19293,6 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("topic", "archive"): "owner",
     ("topic", "unarchive"): "owner",
     ("topic", "read"): "owner",
-    ("mail", "addresses"): "owner",
-    ("mail", "send"): "owner",
-    ("mail", "read"): "owner",
-    ("mail", "list"): "owner",
-    ("mail", "reply"): "owner",
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room", "rewrite"): "owner",
@@ -19551,11 +19542,6 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "letter.send": _mail_operation,
     "letter.retract": _mail_operation,
     "mail.propose": _mail_operation,
-    "mail.addresses": _mail_operation,
-    "mail.send": _mail_operation,
-    "mail.list": _mail_operation,
-    "mail.read": _mail_operation,
-    "mail.reply": _mail_operation,
     "mail.log": _mail_operation,
     "mail.purge": _mail_operation,
     "room.rewrite": _room_operation,
@@ -19605,6 +19591,12 @@ def main():
         except Exception:
             status = 1  # even missing handles or an authority-resolution error has no diagnostic body
         sys.exit(status)
+    if argv[:1] == ["mail"] and len(argv) >= 2:
+        from vibe.mail_cli import retired_mail_verb_line
+
+        if line := retired_mail_verb_line(argv[1:]):
+            print(line, file=sys.stderr)
+            sys.exit(1)
     if argv[:2] == ["device", "health"]:
         from vibe.cli_device_channel import dispatch_health_cli
 

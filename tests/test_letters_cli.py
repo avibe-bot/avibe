@@ -1015,9 +1015,11 @@ def test_notices_closed_line_hidden_mail_and_use_letters_skill(capsys):
         parser.parse_args(["--help"])
     assert ex.value.code == 0
     top_help = capsys.readouterr().out
+    assert "Owner: inspect and purge stored letters" not in top_help
     assert "Send and read letters between Bots" not in top_help
-    # Still callable for internal/mail tests.
-    assert parser.parse_args(["mail", "addresses"]).mail_command == "addresses"
+    # Owner mail log/purge stay callable; retired Bot verbs redirect before parsing.
+    assert parser.parse_args(["mail", "log"]).mail_command == "log"
+    assert parser.parse_args(["mail", "purge", "--older-than", "1", "--yes"]).mail_command == "purge"
     for cmd in re.findall(r"`(vibe [^`]+)`", skill):
         assert parser.parse_args(shlex.split(cmd)[1:]).command in {"who", "send", "inbox", "outbox"}
 
