@@ -567,9 +567,11 @@ async def test_a_reset_draws_one_line_in_every_room(talk, here, monkeypatch):  #
     again = await reset()
     assert not again['changed'] and not any(new for _, new in again['topics'])
 
-    # Something is said in one room. The next line is drawn there, and not twice where nothing was.
+    # Something is heard in one room, sent before the reset. The next line is drawn there, and not where nothing was.
     wakes.clear()
     send(owner, here, 'After', key='second')
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET submitted_at='2026-01-01T00:00:00Z' WHERE id=?", (wakes[0]['id'],))
     tid = await begin(engine, wakes[0], 'turn_after')
     assert end(engine, tid, text='Done again')
     assert (await reset())['changed']
