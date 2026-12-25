@@ -290,8 +290,61 @@ def test_a_page_of_a_topic_is_its_owners_by_every_way(talk, management_http, mon
         with engine.begin() as conn:
             topic_list_setting.update_settings(conn, {'enabled': True})
         assert live() and store.get_by_share_id(share).visibility == 'public'
+        # The link of a private page answers as if it were none, topics on or off.
+        store.update_visibility(here, 'private')
+
+        def answers():
+            stranger = management_http('member')
+            return [[(answer.status_code, answer.text.replace(one, 'LINK')) for answer in (
+                stranger('GET', f'/p/{one}'), stranger('GET', f'/p/{one}/'))] for one in (share, 'no-such-link')]
+
+        assert answers()[0] == answers()[1]
+        with engine.begin() as conn:
+            topic_list_setting.update_settings(conn, {'enabled': False})
+        assert answers()[0] == answers()[1]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize('role,source', [('owner', 'owner'), *((role, source or 'email') for role, source in OTHERS)])
+def test_the_live_stream_and_the_dock_keep_a_topics_page_to_its_owner(talk, monkeypatch, tmp_path, role, source):  # noqa: F811
+    """In a shared Project everybody reads the topic. Its page stays the Owner's, also as an event and as a place in the Dock."""
+    from core import dock_store
+    from storage import projects_service
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    monkeypatch.setattr('vibe.permissions.resolve_current_instance_ownership', lambda **_: {'instance_id': None, 'status': 'unbound'})
+    engine, owner, _ = talk
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(tmp_path))['id']
+    here = owner('POST', '/api/sessions', payload={'partner': 'main', 'project_id': pid}).get_json()['id']
+    assert owner('POST', f'/api/show-pages/{here}/ensure', payload={}).status_code == 200
+    assert owner('POST', '/api/dock/pins', payload={'session_id': here}).status_code == 200
+    who = AuthorizationContext(instance_role=role, subject='remote-user', instance_id='inst', is_remote=True, instance_access_source=source)
+    his = source == 'owner'
+
+    def hears(kind, **data):
+        event = json.dumps({'type': kind, 'data': {'session_id': here, 'scope_id': None, **data}})
+        return _workbench_payload_for_delivery(who, kind, event) is not None
+
+    assert hears('session.activity', event='updated', title='Shared matter')
+    assert hears('show.event', type='human.annotation.created', payload={'comment': 'Private mark'}) == his
+    assert hears('session.activity', event='show_event') == his
+
+    whole = dock_store.load_dock(user_context=instance_owner_context())
+    seen = dock_store.load_dock(user_context=who)
+    assert (f'show:{here}' in seen['order']) == his
+    if role == 'owner':  # He may order his Dock as he sees it. What he does not see keeps its place.
+        known = [*dock_store._visible_builtin_ids(who), *(f"show:{pin['session_id']}" for pin in seen['pins'])]  # As the page sends it.
+        dock_store.set_dock_order(list(reversed(seen['order'])), known=known, user_context=who)
+        after = dock_store.load_dock(user_context=instance_owner_context())
+        assert sorted(after['order']) == sorted(whole['order']) and after['pins'] == whole['pins']
+        if not his:
+            for topic in (here, 'topk7m2x9qf4c'):  # Pinned or not: one answer.
+                with pytest.raises(dock_store.DockError) as refused:
+                    dock_store.set_dock_order([*seen['order'], f'show:{topic}'], user_context=who)
+                assert refused.value.code == 'invalid_order'
 
 
 @pytest.mark.parametrize('dispatch', [True, False])

@@ -1790,7 +1790,9 @@ class ShowPageStore:
 
 
 def _page_from_row(connection: Connection, row: Any) -> ShowPage:
-    offline_at = row["offline_at"] or (row["updated_at"] if topic_page_shut(connection, row["session_id"]) else None)
+    # A private page needs no more: its topic is found by nobody then, and its link never told whose it is.
+    shut = row["access_mode"] != VISIBILITY_PRIVATE and topic_page_shut(connection, row["session_id"])
+    offline_at = row["offline_at"] or (row["updated_at"] if shut else None)
     return ShowPage(
         session_id=str(row["session_id"]),
         access_mode=str(row["access_mode"]),

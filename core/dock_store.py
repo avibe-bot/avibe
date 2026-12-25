@@ -403,12 +403,13 @@ def set_dock_order(
 
     context = _resource_context(user_context)
     visible_builtins = _visible_builtin_ids(context)
-    has_full_dock_view = context.is_instance_owner and len(visible_builtins) == len(BUILTIN_DOCK_IDS)
     with _DOCK_MUTATION_LOCK:
         doc = _load(db_path)
         visible_doc = _filter_dock_for_access(doc, user_context=context, db_path=db_path)
-        known_doc = doc if context.is_instance_owner else visible_doc
-        server_known = set(visible_builtins) | {_show_id(pin["session_id"]) for pin in known_doc["pins"]}
+        # What he does not see keeps its place, and he is not told that there is something.
+        has_full_dock_view = (context.is_instance_owner and len(visible_builtins) == len(BUILTIN_DOCK_IDS)
+                              and len(visible_doc["pins"]) == len(doc["pins"]))
+        server_known = set(visible_builtins) | {_show_id(pin["session_id"]) for pin in visible_doc["pins"]}
         if known is not None:
             if not isinstance(known, list) or not all(isinstance(item, str) for item in known):
                 raise DockError("Dock known-set must be a list of ids.", code="invalid_order")
