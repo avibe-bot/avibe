@@ -161,13 +161,7 @@ class CallerContext:
         return env
 
     def to_metadata(self) -> dict[str, str]:
-        """The ``created_by.caller`` shape persisted with a definition.
-
-        The origin key NAMES are load-bearing: ``core/scheduled_tasks.py``'s failure
-        ladder has always read ``caller["session_key"]`` / ``caller["scope_id"]``
-        (rung 3) and ``caller["platform"]`` / ``caller["user_id"]`` (rung 4, the owner
-        DM) — fields nothing had ever written, so both rungs were dormant. Writing
-        them under any other name would leave them dormant.
+        """Shared caller metadata. Definitions omit the Turn starter's identity and message.
         """
 
         metadata = {"session_id": self.session_id}
