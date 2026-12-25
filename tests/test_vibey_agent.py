@@ -3522,13 +3522,51 @@ async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tm
     assert harness.controller.terminals[-1]["is_error"] is False and harness.controller.terminal_texts == [""]
 
 
+async def test_an_answer_before_the_question_does_not_settle_two_blank_ends(
+    engine, session, tmp_path, published, monkeypatch, continuation_policy
+) -> None:
+    """The first blank end is retried whatever came before. If the retry is blank too, a question asked after the
+    last answer gets the ordinary failure notice with its Retry, not a bare error row."""
+    _recorded_pushes(monkeypatch)
+    generating, steered = asyncio.Event(), asyncio.Event()
+
+    async def answer(_request, _cancel):
+        generating.set()
+        await steered.wait()
+        yield Done(assistant("4."))
+
+    continuation_policy(initial_delay_s=0)
+    harness = _Harness(engine, tmp_path, "avibe", [answer, [Done(assistant(""))], [Done(assistant(""))]])
+    harness.controller.session_turns.on_terminal_delivery_complete = lambda _context: None
+    request = harness.request("2+2?", message_kind="original")
+    turn_id = _turn(request.context)
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await generating.wait()
+    native = harness.controller.started[0]
+    delivery_id, attempt_id = harness.open_steer("and 3+3?", turn_id, native)
+    await harness.agent.steer_active_turn(
+        SteerRequest(SESSION, turn_id, native, "and 3+3?", attempt_id=attempt_id),
+        ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
+    )
+    harness.accept_steer(delivery_id, attempt_id, turn_id)
+    steered.set()
+    await running
+
+    assert len(harness.provider.requests) == 3  # one retry, never a second
+    assert [row["content_text"] for row in harness.rows("result")] == ["4."]
+    assert harness.rows("error") == []
+    [notice] = harness.rows("notify")
+    facts = json.loads(notice["metadata_json"])
+    assert facts["event"] == "backend_failure" and facts["failure_id"] and facts["direct_empty_reply"] is True
+
+
 @pytest.mark.parametrize(
     ("stop_reason", "final"),
-    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", ""), ("stop", "")],
-    ids=["visible", "silent", "truncated", "blank-after-earlier-answer"],
+    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", "")],
+    ids=["visible", "silent", "truncated"],
 )
 async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_after_both(
-    engine, session, tmp_path, published, monkeypatch, stop_reason, final, continuation_policy
+    engine, session, tmp_path, published, monkeypatch, stop_reason, final
 ) -> None:
     """Scenario: MESSAGE-DELIVERY-334 / MESSAGE-DELIVERY-335.
 
@@ -3546,8 +3584,7 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         yield Done(assistant("4.", stop_reason=stop_reason))
 
     scripts = [answer, [Done(assistant(final))]]
-    if not final:
-        continuation_policy(initial_delay_s=0)
+    if stop_reason == "length":
         scripts.append([Done(assistant("Recovered answer"))])
     harness = _Harness(engine, tmp_path, "avibe", scripts)
     # The Turn's end, in order with the replies the dispatcher announces.
@@ -3577,10 +3614,9 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         for name, payload in published
         if name == "turn.end" or (name == "message.new" and payload.get("type") == "result")
     ]
-    if not final:
+    if stop_reason == "length":
         from core.message_dispatcher import turn_owes_direct_reply
 
-        assert len(harness.provider.requests) == 3  # The earlier reply did not answer the steer.
         seen = []
 
         def capture(_conn, _cursor, sql, params, _context, _many):
@@ -3596,8 +3632,7 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
             [(sql, params)] = seen
             plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
             assert "SEARCH messages" in plan and "ix_messages_turn_id" in plan, plan
-        final = "Recovered answer"
-    if stop_reason == "length":
+
         # Truncated narration was not a reply; a genuine blank stop after it must retry.
         [reply_row] = harness.rows("result")
         assert reply_row["content_text"] == "Recovered answer"
