@@ -6764,11 +6764,12 @@
       "paused": "已暂停",
       "finished": "已结束"
     },
+    "commandSucceeded": "已成功",
     "runStatus": {
       "all": "全部",
       "queued": "排队中",
       "running": "运行中",
-      "succeeded": "已成功",
+      "succeeded": "跑完了",
       "failed": "已失败",
       "canceled": "已取消"
     },

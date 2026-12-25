@@ -527,6 +527,13 @@ describe('waitsModel opened item formatting', () => {
         started_at: '2026-12-24T13:30:00+08:00',
         created_at: '2026-12-24T13:30:00+08:00',
       } as HarnessRun,
+      {
+        id: 'run_command',
+        status: 'succeeded',
+        exit_code: 0,
+        started_at: '2026-12-24T13:00:00+08:00',
+        created_at: '2026-12-24T13:00:00+08:00',
+      } as HarnessRun,
     ];
     const vm = formatOpenedWait(failingTask, 'task', runs, {
       botsByHandle: BOTS_BY_HANDLE,
@@ -539,6 +546,7 @@ describe('waitsModel opened item formatting', () => {
 
     expect(vm.kindLabel).toBe('定时');
     expect(vm.whenLines[0]).toBe('每天 01:00（UTC）');
+    expect(vm.recentRuns.map((run) => run.statusLabel)).toEqual(['没成', '跑完了', '成了']);
     expect(vm.why?.summary).toBe('最近一次运行失败。连续失败 2 次。最近退出码 1。');
     expect(vm.why?.technicalDetails).toBe('HTTP 503 upstream');
 

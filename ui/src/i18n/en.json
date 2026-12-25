@@ -6764,11 +6764,12 @@
       "paused": "Paused",
       "finished": "Finished"
     },
+    "commandSucceeded": "Succeeded",
     "runStatus": {
       "all": "All",
       "queued": "Queued",
       "running": "Running",
-      "succeeded": "Succeeded",
+      "succeeded": "Finished",
       "failed": "Failed",
       "canceled": "Canceled"
     },

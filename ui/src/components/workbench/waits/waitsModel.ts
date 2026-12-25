@@ -667,7 +667,7 @@ function formatRecentRun(run: HarnessRun, t: TFunction, now: number): WaitRecent
   let statusLabel: string;
   let tone: WaitRecentRunViewModel['tone'];
   if (run.status === 'succeeded') {
-    statusLabel = t('waits.open.runOk');
+    statusLabel = run.exit_code === 0 ? t('waits.open.runOk') : runStatusLabel(run.status, t);
     tone = 'ok';
   } else if (run.status === 'failed') {
     statusLabel = t('waits.open.runFailed');
