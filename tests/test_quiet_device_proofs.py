@@ -184,7 +184,9 @@ def test_only_page_issues_for_prior_session_and_no_extra_fetch_queries(cfg, monk
     assert get(c) and rows()[0].preexisting
     assert before and statements() == before
     assert not any("proof" in stmt for stmt in before)
-    assert not any(s.startswith(COOKIE) for s in page(c).headers.getlist("set-cookie"))
+    with monkeypatch.context() as patch:
+        patch.setattr(device_proofs, "try_admitted_sqlite_writer", lambda: pytest.fail("redundant writer"))
+        assert not any(s.startswith(COOKIE) for s in page(c).headers.getlist("set-cookie"))
     write("UPDATE remote_device_proofs SET renewed_at=renewed_at-86400,last_used_at=last_used_at-86400")
     assert any(s.startswith(COOKIE) for s in page(c).headers.getlist("set-cookie"))
     assert rows()[0].last_used_at >= int(time.time()) - 5
@@ -226,9 +228,13 @@ def test_proof_end_scope(cfg, monkeypatch, action, ended):
         monkeypatch.setattr(instance_address, "_receipt_key", lambda: bytes(32))
         instance_address._end_sessions(instance_address._binding_from_config(cfg), "alex.avibe.bot")
     elif action == "unbind":
-        with get_cached_sqlite_engine().begin() as conn:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-            device_proofs.end(conn, now)
+        from vibe import binding_reset, direct_certificates
+        monkeypatch.setattr(remote_access, "stop", lambda _: {"ok": True})
+        monkeypatch.setattr(remote_access, "_stop_direct_lifecycle_before_pairing_discard", lambda _: None)
+        monkeypatch.setattr(direct_certificates, "discard_direct_certificates", lambda: None)
+        # A pruned session in a no-longer-configured pairing must be covered too.
+        write("UPDATE remote_device_proofs SET binding='orphan' WHERE id=?", (before[2],))
+        assert binding_reset._advance(binding_reset._seal(cfg))
     elif action == "re_pair":
         device_registry.retire_binding(binding, now=now)
     elif action in ("first_owner", "new_owner", "email_owner"):
@@ -242,6 +248,36 @@ def test_proof_end_scope(cfg, monkeypatch, action, ended):
         assert remote_access.revoke_browser_session(remote_access.parse_session_identity(cfg, held(a)))
     assert {i for i, key in enumerate(before) if key in {r.id for r in rows() if r.revoked_at}} == ended
     assert set(before).issubset({r.id for r in rows()})
+
+
+def test_login_role_caps_page_and_only_a_callback_changes_owner(cfg, monkeypatch):
+    for role in ("viewer", "member", "owner"):
+        c = browser(remote_access.make_session_cookie(cfg, role + "@test.invalid", role,
+                                                     session_claims=_session_claims(cfg, role=role)))
+        # A new authorization for the same subject has a higher role.
+        remote_access.make_session_cookie(cfg, role + "@test.invalid", role, session_claims=_session_claims(cfg))
+        page(c)
+        if role == "viewer":
+            assert not get(c)
+        else:
+            assert get(c) and rows()[-1].confirmed_role == role
+    assert len(rows()) == 2 and not any(p.revoked_at for p in rows())
+    login(browser(), cfg, monkeypatch, "new_owner", "owner")
+    assert [bool(r.revoked_at) for r in rows()] == [True, True, False]
+    page(c)
+    assert not rows()[2].revoked_at
+
+
+@pytest.mark.parametrize("absent", ["session", "link"])
+def test_logout_ends_presented_proof_even_without_session_link(cfg, monkeypatch, absent):
+    c = browser()
+    login(c, cfg, monkeypatch)
+    if absent == "session":
+        c._client.cookies.delete(remote_access.SESSION_COOKIE_NAME)
+    else:
+        write("UPDATE remote_device_sessions SET proof_id=NULL")
+    assert c.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={}).status_code == 200
+    assert not get(c) and rows()[0].revoked_at
 
 
 def test_busy_after_mandatory_writes_and_missing_table_never_break_login_or_logout(cfg, monkeypatch):
@@ -270,6 +306,49 @@ def test_busy_after_mandatory_writes_and_missing_table_never_break_login_or_logo
     assert c.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={}).status_code == 200
     assert remote_access.parse_session_identity(cfg, old) is None
     assert counts() == [{"storage": {"end_failed": 1}}]
+
+
+def test_page_writer_budget(cfg, monkeypatch):
+    # Measure the whole proof hook (including DB open / close) on real page
+    # responses. No flaky wall-time assertions: gate the SQL work instead.
+    import statistics
+
+    c = browser(remote_access.make_session_cookie(cfg, "owner@test.invalid", "owner", session_claims=_session_claims(cfg)))
+    durations, writes = [], []
+    original = ui_server._observe_device_proof
+    measuring = False
+
+    def measure(*args, **kw):
+        nonlocal measuring
+        measuring = True
+        started = time.perf_counter()
+        original(*args, **kw)
+        durations.append((time.perf_counter() - started) * 1000)
+        measuring = False
+
+    def count(conn, cursor, stmt, *args):
+        if measuring and stmt.startswith(("INSERT", "UPDATE", "DELETE")):
+            writes.append(cursor.rowcount)
+
+    monkeypatch.setattr(ui_server, "_observe_device_proof", measure)
+    event.listen(Engine, "after_cursor_execute", count)
+    try:
+        page(c)
+        assert get(c)
+        print("proof first ms/changes", round(durations[0], 3), sum(writes))
+        writes.clear()
+        durations.clear()
+        for _ in range(12):
+            page(c)
+        assert len(durations) == 12 and not writes
+        print("proof warm median ms", round(statistics.median(durations), 3))
+        write("UPDATE remote_device_proofs SET renewed_at=1")
+        writes.clear()
+        page(c)
+        assert writes == [1]
+        print("proof renew ms/changes", round(durations[-1], 3), sum(writes))
+    finally:
+        event.remove(Engine, "after_cursor_execute", count)
 
 
 def test_generation_and_idle_limit_and_device_cap(cfg, monkeypatch):
@@ -355,8 +434,9 @@ def test_random_lifecycle_with_three_mutation_controls(cfg, monkeypatch):
                 c._client.cookies.delete(remote_access.SESSION_COOKIE_NAME)
                 del sessions[index]
             elif action == "logout":
-                if sessions.pop(index) == "member":
+                if get(c) in expected:
                     expected[get(c)][2] = False
+                sessions.pop(index)
                 assert c.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={}).status_code == 200
         # Derive the independent lookup from the private cookie, not the link left on the SID.
         keys = {hmac.digest(cloud_secret.encode(), b"device-proof:v1:" + key.encode(), "sha256").hex(): key

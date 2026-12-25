@@ -10,14 +10,17 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 import time
+from contextlib import closing
 
 from sqlalchemy import column, literal_column, table
 
+from config import paths
 from storage import remote_access_authorization_service as auth
 from storage.db import try_admitted_sqlite_writer
 from vibe.authorization import normalize_instance_role
-from vibe.device_metadata import describe
+from vibe.device_metadata import binding_key, describe
 
 COOKIE = "__Host-avibe_device_proof"
 DAY = 86400
@@ -56,14 +59,15 @@ def _end_binding(conn, binding, now):
                          (now, binding))
 
 
-def _owner_sign_in(conn, binding, subject, now):
-    # Only a fresh owner sign-in speaks for ownership. An older browser may
-    # still have a current authorization; its next page cannot undo a change.
+def _owner_sign_in(conn, binding, subject, now, callback):
+    # A pre-upgrade page may seed the owner, but only a fresh sign-in can
+    # change it. An older browser's next visit cannot undo the change.
     previous = _meta(conn, "owner")
-    if previous != [binding, subject]:
-        if previous and previous[0] == binding:
-            _end_binding(conn, binding, now)
-        _save(conn, "owner", [binding, subject], now)
+    if previous and previous[0] == binding:
+        if not callback or previous[1] == subject:
+            return
+        _end_binding(conn, binding, now)
+    _save(conn, "owner", [binding, subject], now)
 
 
 def _digest(secret, value):
@@ -105,6 +109,46 @@ def _make_room(conn, binding, subject, now):
     )
 
 
+def _role(claims, login_role):
+    role = normalize_instance_role(claims["vibe_instance_role"])
+    login_role = normalize_instance_role(login_role)
+    if role not in ("member", "owner") or login_role not in ("member", "owner"):
+        return None
+    if role == "owner" and claims["vibe_instance_access_source"] != "owner":
+        return None
+    return "owner" if role == login_role == "owner" else "member"
+
+
+def _page_due(cloud, identity, claims, value, headers):
+    """Cheap skip only. No pool, bootstrapping, busy timeout or write reservation.
+
+    One read snapshot by SID, digest and two exact state keys. A disappearing
+    sign-in or a missed read never justifies a write. Recheck inside the writer.
+    """
+    now = int(time.time())
+    binding, subject = identity["_device_binding"], identity["sub"]
+    digest = _digest(cloud.session_secret, value) if value and re.fullmatch(r"[A-Za-z0-9_-]{43}", value) else None
+    path = paths.get_sqlite_state_path().absolute()
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute(
+            "SELECT s.login_role,s.kind,s.proof_id,p.id,p.last_used_at,p.renewed_at,o.value_json AS owner "
+            "FROM remote_device_sessions s JOIN state_meta b ON b.key=? LEFT JOIN state_meta o ON o.key=? "
+            "LEFT JOIN remote_device_proofs p ON p.digest=? AND p.binding=s.binding AND p.subject=s.subject "
+            "AND p.generation=json_extract(b.value_json,'$.generation') AND p.revoked_at IS NULL "
+            "WHERE s.session_id=? AND s.binding=? AND s.subject=? AND s.cookie_exp>? AND s.expires_at>?",
+            (auth.INSTANCE_BINDING_STATE_META_KEY, _PREFIX + "owner", digest, identity["browser_session_id"],
+             binding, subject, now, now),
+        ).fetchone()
+    if row is None or not (role := _role(claims, row["login_role"])):
+        return False
+    if role == "owner" and (not row["owner"] or json.loads(row["owner"])[0] != binding):
+        return True
+    if row["id"] is None:
+        return row["kind"] != "desktop_app" and describe(headers)["kind"] != "desktop_app"
+    return (row["id"] != row["proof_id"] or row["last_used_at"] <= now - DAY or row["renewed_at"] <= now - DAY)
+
+
 def _observe(conn, cloud, identity, value, headers, callback, started):
     now = int(time.time())
     binding, subject, sid = identity["_device_binding"], identity["sub"], identity["browser_session_id"]
@@ -113,7 +157,7 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
     # Recheck the committed sign-in in this writer. In particular a concurrent
     # logout, hand-over or pairing retirement cannot attach a proof afterwards.
     session = conn.exec_driver_sql(
-        "SELECT signed_in_at,kind,display_name,proof_id FROM remote_device_sessions "
+        "SELECT signed_in_at,login_role,kind,display_name,proof_id FROM remote_device_sessions "
         "WHERE session_id=? AND binding=? AND subject=? AND cookie_exp>? AND expires_at>?",
         (sid, binding, subject, now, now),
     ).first()
@@ -126,12 +170,12 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
         return None
     generation = current["generation"]
     claims = authorization["claims"]
-    role = normalize_instance_role(claims["vibe_instance_role"])
+    role = _role(claims, session.login_role)
     source = claims["vibe_instance_access_source"]
-    if role not in ("member", "owner") or (role == "owner" and source != "owner"):
+    if not role:
         return None
-    if callback and role == "owner":
-        _owner_sign_in(conn, binding, subject, now)
+    if role == "owner":
+        _owner_sign_in(conn, binding, subject, now, callback)
     # Persist once, not at startup. Reusing a proof never changes its cohort.
     first_start = _meta(conn, "start")
     if first_start is None:
@@ -158,10 +202,11 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
     if proof:
         proof_id = proof.id
         renew = proof.renewed_at <= now - DAY
-        conn.exec_driver_sql(
-            "UPDATE remote_device_proofs SET last_used_at=max(last_used_at,?),renewed_at=?,kind=?,display_name=? "
-            "WHERE id=?", (now, now if renew else proof.renewed_at, kind, label, proof_id),
-        )
+        if callback or renew or proof.last_used_at <= now - DAY:
+            conn.exec_driver_sql(
+                "UPDATE remote_device_proofs SET last_used_at=max(last_used_at,?),renewed_at=?,kind=?,display_name=? "
+                "WHERE id=?", (now, now if renew else proof.renewed_at, kind, label, proof_id),
+            )
     else:
         _make_room(conn, binding, subject, now)
         proof_id, value, renew = secrets.token_urlsafe(18), secrets.token_urlsafe(32), True
@@ -177,17 +222,44 @@ def _observe(conn, cloud, identity, value, headers, callback, started):
     return value if renew else None
 
 
-def observe(cloud, identity, value, headers, *, callback, started):
+def observe(cloud, identity, value, headers, *, callback, started, claims=None):
     """Only return a cookie *after* commit. No pool checkout or busy wait."""
+    if not callback and not _page_due(cloud, identity, claims, value, headers):
+        return None
     with try_admitted_sqlite_writer() as conn:
         return _observe(conn, cloud, identity, value, headers, callback, started)
 
 
-def end(conn, now, *, binding=None, sid=None, selected=None, keeper=None, subject=None, address=False):
+def logout_target(config, value):
+    """This pairing's presented cookie, even without a remaining session."""
+    try:
+        cloud = config.remote_access.vibe_cloud
+        if cloud.instance_kind == "personal" and cloud.session_secret and value and re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+            return binding_key(cloud.instance_id, cloud.session_secret), _digest(cloud.session_secret, value)
+    except Exception:
+        pass
+    return None
+
+
+def forget_cookie(target):
+    if not target:
+        return
+    try:
+        with try_admitted_sqlite_writer() as conn:
+            end(conn, int(time.time()), cookie=target)
+    except Exception:
+        pass
+
+
+def end(conn, now, *, binding=None, sid=None, selected=None, keeper=None, subject=None, address=False, cookie=None):
     """Optional participant in an existing revocation transaction. Never a veto."""
     try:
         with conn.begin_nested():
             sql = "UPDATE remote_device_proofs SET revoked_at=? WHERE revoked_at IS NULL"
+            if cookie is not None:
+                conn.exec_driver_sql(sql + " AND binding=? AND digest=?", (now, *cookie))
+                if sid is None:
+                    return
             if sid is not None:
                 conn.exec_driver_sql(sql + " AND id=(SELECT proof_id FROM remote_device_sessions WHERE session_id=?)",
                                      (now, sid))

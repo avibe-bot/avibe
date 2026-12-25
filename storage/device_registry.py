@@ -603,10 +603,10 @@ def _end_functions(conn,binding,subject,device,now,sids,keep,actor,actor_subject
     return pending
 
 
-def revoke_sid(conn, sid, expiry, now, *, logout=True):
+def revoke_sid(conn, sid, expiry, now, *, logout=False, proof=None):
     _tombstone(conn, sid, expiry, now)
     if logout:
-        device_proofs.end(conn, now, sid=sid)
+        device_proofs.end(conn, now, sid=sid, cookie=proof)
     pending = []
     row = conn.execute(select(sessions).where(sessions.c.session_id==sid)).mappings().first()
     if row:

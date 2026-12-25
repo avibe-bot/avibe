@@ -4450,7 +4450,8 @@ def _observe_device_proof(response, config, *, session_cookie=None, identity=Non
         if identity is None or identity['_device_binding'] != remote_access.device_binding(config):
             return
         value = device_proofs.observe(cloud, identity, request.cookies.get(device_proofs.COOKIE), request.headers,
-                                      callback=session_cookie is not None, started=_UI_STARTED_AT)
+                                      callback=session_cookie is not None, started=_UI_STARTED_AT,
+                                      claims=getattr(g, "remote_session_payload", None))
         if value is not None:
             response.set_cookie(device_proofs.COOKIE, value, httponly=True, secure=True, samesite="Lax",
                                 path="/", max_age=device_proofs.LIFETIME)
@@ -11662,9 +11663,11 @@ def _cloud_token_response(result: dict[str, Any]):
 
 @app.route("/auth/logout", methods=["POST"])
 def remote_access_logout():
+    from storage import device_proofs
     from vibe import remote_access
 
     config = _load_remote_access_config()
+    proof = device_proofs.logout_target(config, request.cookies.get(device_proofs.COOKIE))
     # Any validly signed, unexpired session cookie is signed out, even one the
     # sign-out lookup reports as revoked: that lookup also answers "revoked"
     # when it fails, and the sign-out must then be recorded or reported.
@@ -11683,7 +11686,11 @@ def remote_access_logout():
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
-        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(identity, logout=True)
+        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(
+            identity, logout=True, proof=proof,
+        )
+    elif proof:
+        device_proofs.forget_cookie(proof)
     if signed_in:
         body = request.json if isinstance(request.json, dict) else {}
         device_id = body.get("device_id")
