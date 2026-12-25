@@ -579,6 +579,9 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     answering = f", answering {address.answers}" if address.answers is not None else ""
     print(f"Kept for {address.name} as {number}{answering}, until it reads its inbox."
           if later else format_sent_echo(address.name, number, answers=address.answers))
+    when_card = payload.get("when")
+    if isinstance(when_card, str) and when_card.strip():
+        print(f"{address.name}'s when: {_safe(when_card.strip())}")
     if line := _waiting_line(payload.get("waiting"), payload.get("waiting_remaining", 0)):
         print(line)
     return 0

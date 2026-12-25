@@ -1374,6 +1374,8 @@ def _enqueue_agent_run(
                 }
             ),
         }
+        if line := getattr(request, 'message_when', None):
+            (payload if sending else payload['run'])['when'] = line
         if older := waiting(request.metadata.get('message_number')):
             (payload if sending else payload['run']).update(older)
         return cli._cli_payload("agent_run", **payload, **override_fields), callback_session_id

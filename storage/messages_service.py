@@ -231,8 +231,10 @@ def _row_to_payload(
         from storage.message_deliveries import public_message_metadata
 
         metadata = public_message_metadata(metadata, include_local_error_detail=include_local_error_detail)
+    unsent = metadata.pop('topic_unsent', False) is True and row.get('author') == 'user' and is_partner_topic(row.get('session_id'))
     return {
         **coordinates,
+        **({'unsent': True} if unsent else {}),
         **({'number': row['number']} if row.get('number') else {}),
         "id": row["id"],
         "scope_id": row.get("scope_id"),
@@ -599,7 +601,7 @@ def build_snippet(content_text: str, query: str) -> dict[str, str]:
 
 def _in_chat(table):
     from storage.message_deliveries import TOPIC_INPUT
-    return table.c.id.not_like(TOPIC_INPUT + '%')
+    return and_(table.c.id.not_like(TOPIC_INPUT + '%'), table.c.type != 'topic_removed')
 
 
 def _readable_session_filter(conn, scope_ids, include_visible_bots, topics=False):
@@ -1365,7 +1367,7 @@ def get_message(
 ) -> Optional[dict[str, Any]]:
     """Load one message by id, optionally requiring its owning session."""
 
-    query = select(messages).where(messages.c.id == message_id)
+    query = select(messages).where(messages.c.id == message_id, messages.c.type != 'topic_removed')
     if session_id is not None:
         query = query.where(messages.c.session_id == session_id)
     row = conn.execute(query).mappings().first()
@@ -1420,7 +1422,7 @@ def get_native_message(
         select(messages)
         .where(messages.c.platform == platform)
         .where(scope_predicate)
-        .where(messages.c.native_message_id == native_message_id)
+        .where(messages.c.native_message_id == native_message_id, messages.c.type != 'topic_removed')
         .limit(1)
     ).mappings().first()
     if row is None:
@@ -1595,7 +1597,7 @@ def _history_streams(conn, session_id, allowed):
             SELECT a, (SELECT min(type) FROM messages INDEXED BY {_HISTORY_INDEX}
                        WHERE author = a AND session_id = :sid AND type > t)
             FROM streams WHERE t IS NOT NULL
-        ) SELECT a, t FROM streams WHERE t IS NOT NULL
+        ) SELECT a, t FROM streams WHERE t IS NOT NULL AND t != 'topic_removed'
     """
     stmt = text(sql) if allowed is None else text(sql + " AND t IN :types").bindparams(
         bindparam("types", value=allowed, expanding=True)
@@ -1789,7 +1791,7 @@ def list_session_messages(
     # A kept hidden Turn input may still center the window on its reply.
     context = bool(allowed and not set(allowed).issubset(TRANSCRIPT_TYPES))
     membership = (_in_chat(messages), *context_visibility.visible(_mask, messages, context=context))
-    anchor_membership = context_visibility.visible(_mask, messages, context=True)
+    anchor_membership = (messages.c.type != 'topic_removed', *context_visibility.visible(_mask, messages, context=True))
     order_value = _history_order(None if context else _mask, session_id)
     revisions = revision_display.Projection(conn, authorization_context)
     query = select(messages).where(messages.c.session_id == session_id, *membership)
@@ -3008,7 +3010,7 @@ def list_messages_for_inbox_scope(
 
     query = (
         select(messages)
-        .where(messages.c.scope_id == scope_id)
+        .where(messages.c.scope_id == scope_id, messages.c.type != 'topic_removed')
         .order_by(transcript_order_value().desc(), messages.c.id.desc())
         .limit(min(max(int(limit), 1), 50))
     )

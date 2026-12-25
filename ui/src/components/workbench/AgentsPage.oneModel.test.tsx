@@ -552,7 +552,8 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
 
     await waitFor(() => expect(within(panel()).getByText('chat.picker.fastUnconfirmedNote')).toBeTruthy());
     const fastBtn = within(panel()).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
-    expect(fastBtn.disabled).toBe(false);
+    // The note can stand on what is remembered of the model; the button waits for the read of its efforts.
+    await waitFor(() => expect(fastBtn.disabled).toBe(false));
     expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
 
     fireEvent.click(fastBtn);

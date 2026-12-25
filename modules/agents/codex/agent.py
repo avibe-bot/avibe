@@ -28,7 +28,7 @@ from core.backend_failure import emit_backend_failure
 from core.agent_input import AgentInputMetadata
 from core.caller_context import caller_env_for_platform_payload
 from core.agent_output import TurnEnd, TurnOutcome, emit_output
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
@@ -885,6 +885,9 @@ class CodexAgent(BaseAgent):
                 e,
                 resource_failure=resource_failure,
             )
+            output = terminal_output_for(request)
+            if getattr(transport, "_process", None) is not None and self._process_exited(transport):
+                output = process_ended(output)
             await emit_backend_failure(
                 self.controller,
                 request.context,
@@ -892,6 +895,7 @@ class CodexAgent(BaseAgent):
                 str(e),
                 display_text=error_text,
                 request=request,
+                output=output,
             )
             await self._remove_ack_reaction(request)
             # The turn never started (all retries failed) — release the

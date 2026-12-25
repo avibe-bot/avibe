@@ -170,8 +170,11 @@ def _start_next(conn):
     return turn_id
 
 
-@pytest.mark.parametrize("cancel_one", [False, True])
-def test_manager_stop_dispatches_surviving_reports_once(managers, cancel_one):
+@pytest.mark.parametrize(('ending', 'cancel_one'), [
+    ('stopped', False), ('stopped', True), ('adapter_not_active', False), ('terminal_result', False),
+])
+def test_manager_stop_dispatches_surviving_reports_once(managers, ending, cancel_one):
+    """Even a Stop that finds a dead adapter hands joined inputs to one successor."""
     from core.session_turns import Turn
 
     manager, _, engine, _, starts = managers
@@ -187,20 +190,42 @@ def test_manager_stop_dispatches_surviving_reports_once(managers, cancel_one):
     async def exercise():
         turn_id, ctx = await _activate(manager, text="long work")
         manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+        joined = {}
         for name in ("first", "second"):
             accepted = await manager.deliver(DeliveryRequest(
                 session_id="ses_fsm", priority="p1", content=name, source="harness", author="harness", message_type="harness",
             ), context=_context())
+            assert accepted.state == 'accepted'
+            joined[name] = accepted.delivery_id
             _run(engine, name, accepted.delivery_id)
         holder = asyncio.create_task(asyncio.Event().wait())
         manager.in_flight["ses_fsm"] = Turn(task=holder, context=ctx, logical_turn_id=turn_id)
         try:
-            stopped = await manager.cancel("ses_fsm", **({"agent_run_id": "first"} if cancel_one else {}))
-            assert stopped["ok"], stopped
-            terminal = manager._terminalize_durable_turn(turn_id, "canceled", settled_by="stopped", evidence_kind="terminal_result")
+            if ending == 'adapter_not_active':
+                async def dead_adapter(stop_context):
+                    stop_context.platform_specific['stop_failure_reason'] = 'not_active'
+                    return False
+
+                manager.controller.command_handler.handle_stop = dead_adapter
+                stopped = await manager.cancel('ses_fsm', person_stop=True)
+                assert stopped['ok'] and stopped['status'] == 'stale_released'
+                # The receipt starts the successor now. Bind the captured launch
+                # before the extra resume below: fake_run installs no projection.
+                from tests.test_quota_retry_completion import _accept
+                assert len(starts) == 2
+                with engine.begin() as conn:
+                    _accept(conn, starts[1][0])
+            elif ending == 'terminal_result':
+                with engine.begin() as conn:
+                    _end(conn, turn_id)
+            else:
+                stopped = await manager.cancel("ses_fsm", **({"agent_run_id": "first"} if cancel_one else {}))
+                assert stopped["ok"], stopped
+                manager._terminalize_durable_turn(turn_id, "canceled", settled_by="stopped", evidence_kind="terminal_result")
             with engine.connect() as conn:
                 ended = store.get_turn(conn, turn_id)
-                assert ended["settled_by"] == "stopped", (stopped, terminal, ended["settled_by"])
+                assert ended['settled_by'] == ending
+                assert ended['terminal_outcome'] == ('failed' if ending == 'terminal_result' else 'canceled')
             assert not manager._terminalize_durable_turn(turn_id, "completed", settled_by="terminal_result", evidence_kind="terminal_result")["changed"]
         finally:
             holder.cancel()
@@ -213,15 +238,20 @@ def test_manager_stop_dispatches_surviving_reports_once(managers, cancel_one):
             if len(starts) > 1:
                 break
             await asyncio.sleep(0.01)
+        return joined
 
-    asyncio.run(exercise())
+    joined = asyncio.run(exercise())
     expected = "second" if cancel_one else "first\nsecond"
     with engine.connect() as conn:
         observed = [(r.id, r.status, r.cancel_requested, r.delivery_id) for r in conn.execute(select(agent_runs))]
         queue = store.list_queued(conn, "ses_fsm")
     # The reports' own text, once; the approved line comes first among the Harness lines.
     assert [text for _, text in starts] == ["long work", expected], (observed, queue)
-    assert hints[-1][0] == UNATTRIBUTED_STOP_LINE
+    assert not queue
+    carried = {rid: (status, did) for rid, status, _, did in observed if rid in expected.splitlines()}
+    assert carried == {name: ('running', joined[name] + '~carry') for name in expected.splitlines()}
+    if ending == 'stopped':
+        assert hints[-1][0] == UNATTRIBUTED_STOP_LINE
 
 
 def test_pending_failed_steer_only_enters_recovery_context_on_its_own_admission(managers):

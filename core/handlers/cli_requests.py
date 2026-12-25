@@ -649,7 +649,7 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
                 await asyncio.to_thread(request_store.mark_callback_pending, run_id)
                 run_payload["callback_status"] = "pending"
         admission = response["payload"]["run"]
-        for key in ("number", "waiting", "waiting_remaining"):
+        for key in ("number", "waiting", "waiting_remaining", "when"):
             if key in admission:
                 run_payload[key] = admission[key]
         response["payload"]["run"] = run_payload

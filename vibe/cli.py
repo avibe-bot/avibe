@@ -4820,9 +4820,13 @@ def cmd_who(args) -> int:
         caller = _default_session_id_from_caller(caller_context)
         target = args.session_id
         now = datetime.now(timezone.utc)
+        setting_when = getattr(args, "when", None) is not None
         if target or args.bot or args.all or getattr(args, "q", None):
             raise ValueError('vibe who set writes only the caller Session\'s own line.')
         if not caller:
+            if setting_when:
+                print("This needs a Session: run it from inside one.", file=sys.stderr)
+                return 1
             raise TaskCliError(
                 'vibe who set requires an Avibe Agent caller Session.',
                 code='missing_caller_session',
@@ -4830,6 +4834,43 @@ def cmd_who(args) -> int:
                 help_command='vibe who set --help',
             )
         target = caller
+        if setting_when:
+            when_line = args.when
+            if when_line == '-':
+                when_line = _read_utf8_input('-', flag='who set --when').removesuffix('\n').removesuffix('\r')
+            from core.services import who as who_service
+
+            set_when_fn = getattr(who_service, "set_when", None)
+            if not callable(set_when_fn):
+                raise TaskCliError(
+                    "This Avibe does not support `vibe who set --when` yet.",
+                    code="unsupported_operation",
+                    help_command=help_command,
+                )
+            engine = _open_session_engine(read_only=False)
+            try:
+                try:
+                    with engine.begin() as conn:
+                        set_when_fn(conn, target, when_line)
+                except ValueError as exc:
+                    if str(exc) == "invalid_when":
+                        raise ValueError(
+                            "Keep --when to one line of at most 200 characters, with ordinary spaces and no tabs or joined emoji, or empty to remove it."
+                        ) from exc
+                    raise
+                except LookupError as exc:
+                    raise WhoNotFound(f"No Session {target}.") from exc
+                with engine.connect() as conn:
+                    conn.exec_driver_sql("BEGIN")
+                    payload = Roster(conn, None, now).snapshot(
+                        session_id=target, handle=args.bot, all_rows=args.all)
+            finally:
+                engine.dispose()
+            if args.json:
+                _print_cli_payload('who', **payload)
+            else:
+                print(render(payload))
+            return 0
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
@@ -17462,6 +17503,7 @@ def build_parser(*, account_browser: bool = False):
     own = who_set.add_mutually_exclusive_group()
     own.add_argument('line', nargs='?', help="What this Session is doing: one line, at most 280 characters, without quotes, backticks or $; '-' reads it from stdin")
     own.add_argument('--clear', action='store_true', help='Remove the own line')
+    own.add_argument('--when', metavar='LINE', default=None, help="When others should wake this Session and when a message can wait: one line, at most 200 characters; '-' reads from stdin, empty removes it")
     who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
     who_add = who_commands.add_parser(
         'add',
