@@ -427,6 +427,21 @@ describe('a topic with a partner', () => {
     });
   });
 
+  it('keeps his stopped message, which the partner had not taken, as not sent, to send again or remove', async () => {
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    mocks.api.listSessionQueue.mockResolvedValue({
+      queued: [message('u9', TOPIC, { author: 'user', type: 'user', source: 'user', text: 'Send the list.', unconfirmed: true, unsent: true } as Partial<WorkbenchMessage>)],
+    });
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: TOPIC }));
+    expect(await screen.findByText('Send the list.')).toBeTruthy();
+    expect(screen.getByText('chat.queue.unconfirmed.unsent')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'chat.queue.unconfirmed.sendAgain' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'chat.queue.unconfirmed.remove' })).toBeTruthy();
+    // It holds nothing back, and is no queue.
+    expect(document.querySelector('[data-queue-row]')).toBeNull();
+  });
+
   it('follows the status of the topic, which has no Turn of its own', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
