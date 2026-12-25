@@ -330,7 +330,7 @@ export function useFriends() {
     refresh: resource.refresh,
     findFriend,
     addFriend,
-    /** Only where ordinary addresses can be added at all. */
+    /** Only while ordinary mail comes in. */
     addPerson: live?.ordinary ? addPerson : undefined,
     editFriend,
     answerRequest,

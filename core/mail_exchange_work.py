@@ -142,7 +142,7 @@ class ExchangeWork:
             if self.service is None or self.service.state != "ready":
                 # After reset no pairing or mailbox may remain. Expire local
                 # history without starting the service or opening a key.
-                from core import mail, mail_quiet
+                from core import mail, mail_files, mail_quiet
                 now = mail._now()
                 marker = select(state_meta.c.value_json).filter_by(key="mail.exchange").scalar_subquery()
                 raw, due = conn.execute(select(marker, mail_quiet.due(now).exists())).one()
@@ -158,6 +158,7 @@ class ExchangeWork:
                     if self.stopped or not letters_released(conn):
                         return [], False
                     mail_quiet.expire(conn, mail._now())
+                mail_files.sweep(self.engine)
             except Exception as exc:
                 if not _is_sqlite_busy(exc):
                     raise

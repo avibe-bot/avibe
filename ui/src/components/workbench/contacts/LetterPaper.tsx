@@ -43,7 +43,7 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
     : plain;
   const files = attachments?.files ?? [];
   const left = attachments?.missing ?? [];
-  const unreadable = attachments?.cut === true && !text.trim() && files.length === 0;
+  const unreadable = attachments?.cut === true && !text.trim() && files.length === 0 && left.length === 0;
   const named = left
     .map((f) => {
       const name = sanitizeDisplayText(f.name);

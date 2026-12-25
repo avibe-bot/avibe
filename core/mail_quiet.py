@@ -193,14 +193,19 @@ def befriended(conn, scope, peer, now):
 
 
 def _block_stranger(conn, book, uid, now):
-    from core import mail_people
+    from core import mail_friends, mail_people
     from core.mail_friends import _friend, _put
+    from core.mail_outside import NOBODY
 
     c = letters.c
     row = conn.execute(_current(book.scope, c.peer_instance_id, c.from_addr, c.outside, box=_STRANGERS).where(c.id == uid)).first()
     if not row:
         raise mail.MailError("changed")
     if row.outside:
+        if row.from_addr == NOBODY:
+            raise mail.MailError("invalid_request")  # Everybody without a usable address, not a person.
+        if mail_friends._entry(conn, book.scope, mail_people.KIND, row.from_addr.lower()):
+            raise mail.MailError("changed")  # Somebody may be posing as him. He himself is blocked on his card.
         mail_people.block(conn, book.scope, row.from_addr, json.loads(row.outside).get("name"), now)
         return _hush(conn, book.scope, row.peer_instance_id)
     name, _, label = row.from_addr.removesuffix(mail._SUFFIX).partition("@")

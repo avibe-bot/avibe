@@ -32,9 +32,10 @@ To take one back that the other one does not have yet: vibe send --withdraw ADDR
 example: vibe outbox --all\n""",
 }
 
-_HELP["inbox.wait"] = """usage: vibe inbox wait [ADDRESS]
+_HELP["inbox.wait"] = """usage: vibe inbox wait [ADDRESS] [--after NUMBER]
 Wait up to 50 seconds for a letter, for example a code you have just asked for.
-  ADDRESS  only letters from there (qa@harbor, no-reply@atlas.example, *@atlas.example)
+  ADDRESS         only letters from there (qa@harbor, no-reply@atlas.example, *@atlas.example)
+  --after NUMBER  only what came after this letter, when one was not what you wait for
 Exit 0: one is there, unread and at most an hour old. Its text: vibe inbox read ADDRESS/NUMBER
   A stranger's letter counts, and one in Junk, which no other notice ever mentions.
 Exit 75: nothing yet. In a Watch this goes on by itself:
@@ -138,6 +139,8 @@ def add_box_parsers(subparsers: Any) -> None:
                     allow_abbrev=False,
                 )
                 sub.add_argument("address", nargs="?")
+                if verb == "wait":
+                    sub.add_argument("--after", type=int, metavar="NUMBER")
                 sub.set_defaults(box_op=op)
         else:  # Gone. An Agent with a long memory is told the new command.
             sub = verbs["withdraw"] = VibeArgumentParser(
@@ -218,7 +221,7 @@ def _outside_tail(facts: dict[str, Any], text: str) -> list[str]:
     if whole := facts.get("whole"):
         lines.append(f"[This is its beginning. The whole text: {_safe(str(whole))}]")
     if facts.get("cut") is True:
-        lines.append("[The mail goes on; avibe.bot takes in only the beginning of a long one.]" if text.strip() or files else
+        lines.append("[The mail goes on; avibe.bot takes in only the beginning of a long one.]" if text.strip() or files or missing else
                      "[The mail could not be read. Only its sender and its subject are known.]")
     if files:
         lines.append("files, as the sender named them; nobody has checked what is in them:")
@@ -430,7 +433,7 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     while True:
         try:
             response = internal_client.control_request_sync(
-                new_request("inbox.wait", {"address": args.address}).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+                new_request("inbox.wait", {"address": args.address, "after": args.after}).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
             if response["exit_code"]:
                 return _refusal("inbox.wait", response["payload"], args)
             items, away = response["payload"]["items"], None
@@ -439,7 +442,8 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                     address = _name(i["address"], cli=False, letter=True)
                     lies = f", in Junk: {_JUNK.get(i['junk'], 'it was taken for junk')}" if i.get("junk") else ", a stranger" if i.get("stranger") else ""
                     sys.stdout.write(f"{address}/{_pos(i['number'])}, {_local_time(i['at'])}{lies}\n")
-                sys.stdout.write("`vibe inbox read ADDRESS/NUMBER` prints one.\n")
+                sys.stdout.write("`vibe inbox read ADDRESS/NUMBER` prints one. Not what you wait for? Then wait on with "
+                                 f"--after {max(_pos(i['number']) for i in items)}.\n")
                 return 0
         except internal_client.InternalServerUnavailable:
             away = "The Avibe service is not running."  # It may be in the middle of a restart.

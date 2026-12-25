@@ -20,6 +20,7 @@ import { ContactsGroup, ContactsListSkeleton } from './contactsPrimitives';
 import {
   formatFriendsRefusal,
   isJudgedJunk,
+  NO_SENDER,
   resolvePartnerDisplayName,
   sanitizeStrangerName,
   senderReasonKey,
@@ -328,7 +329,7 @@ export function QuietBoxView({
                       domain: sender.avibe,
                     })}
                   </span>
-                  {sender.outside && !sender.outside.known && box === 'strangers' && onAddPerson ? (
+                  {sender.outside && !sender.outside.known && sender.address !== NO_SENDER && box === 'strangers' && onAddPerson ? (
                     <Button
                       type="button"
                       variant="secondary"

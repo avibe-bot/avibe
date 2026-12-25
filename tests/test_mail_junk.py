@@ -7,6 +7,7 @@ import pytest
 
 from core import mail_junk
 from core.mail_junk import JunkJudge, verdict
+from storage import models
 from tests.test_mail_exchange import homes  # noqa: F401
 from tests.test_mail_outside import _contact, _last, post  # noqa: F401
 from tests.test_mail_people import _two
@@ -16,6 +17,8 @@ from tests.test_mail_strangers import _rows, _send, _pull, _wakes, shell  # noqa
 @pytest.fixture
 def judge(homes, monkeypatch):  # noqa: F811
     engine = homes.services["Two"].engine
+    with engine.begin() as conn:
+        conn.execute(models.agents.update().values(model="a-model"))
     judge = JunkJudge(SimpleNamespace(session_turns=SimpleNamespace(_sqlite_engine=lambda: engine)))
     judge.asked, judge.says = [], "ordinary"
 
@@ -89,6 +92,34 @@ def test_what_is_read_meanwhile_stays(homes, shell, post, judge):  # noqa: F811
     judge.says = reads
     judge.run()
     assert _last(homes).quiet is None and _last(homes).read_at
+
+
+def test_one_stranger_never_takes_the_others_share(homes, post, judge):  # noqa: F811
+    for n in range(7):
+        post()
+    judge.run()
+    assert len(judge.asked) == 5
+    for n in range(40):
+        post(**{"from": f"a{n}@acme.example"})
+    judge.run()
+    assert len(judge.asked) == 40
+    for n in range(45):
+        post(proof="failed", **{"from": f"li@d{n}.example"})
+    judge.run()
+    assert len(judge.asked) == 80
+    post(**{"from": "x@other.example"})
+    judge.run()
+    assert len(judge.asked) == 81 and judge.asked[-1]["sender"] == "x@other.example"
+
+
+def test_a_partner_without_a_model_costs_nothing(homes, post, judge):  # noqa: F811
+    post()
+    with homes.services["Two"].engine.begin() as conn:
+        conn.execute(models.agents.update().values(model=None))
+    judge.run()
+    assert judge.asked == []
+    with homes.services["Two"].engine.connect() as conn:
+        assert not conn.exec_driver_sql("SELECT count(*) FROM mail_open_limits WHERE kind='junk'").scalar()
 
 
 def test_a_flood_is_not_judged_to_its_end(homes, post, judge, monkeypatch):  # noqa: F811

@@ -1351,11 +1351,14 @@ vibe inbox wait '*@atlas.example'
   gives itself, its subject and its text, and last its files with the path of
   each; nobody has checked them. A long text is shown to 16 KB, with the path of
   the whole. `junk` in `--all` is a letter nobody was told about; reading it by
-  number says why. None can be written to such an address yet.
-- `vibe inbox wait [ADDRESS]` waits up to 50 seconds for a letter that is unread
+  number says why. None can be written to such an address yet, and nobody outside is told
+  when a mail went to a name nobody has here.
+- `vibe inbox wait [ADDRESS] [--after NUMBER]` waits up to 50 seconds for a letter that is unread
   and at most an hour old, such as a code. Exit 0 and one line for each when
   there is one, a stranger's or one in Junk included, never one of a blocked
-  sender; exit 75 while there is none, so it can stand in a Watch as it is.
+  sender; exit 75 while there is none, so it can stand in a Watch as it is. When
+  what came is not what it waits for, `--after NUMBER` waits on for what comes
+  after that letter.
 
 ### `vibe outbox`
 

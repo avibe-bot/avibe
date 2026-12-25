@@ -237,7 +237,7 @@ export function QuietLetterView({
   const domain = letter.address.split('@').pop() ?? '';
   const senderName = (letter.name && sanitizeStrangerName(letter.name).trim()) || letter.address;
   const factsLine = outside
-    ? t(outsideFactsKey(letter), { partner: partnerLabel, domain, name: letter.reason === 'no_name' ? letter.to.name.split('@')[0] : senderName })
+    ? t(letter.reason === 'virus' && !letter.to.bot ? 'contacts.mailFriends.quiet.letter.factsVirusNoName' : outsideFactsKey(letter), { partner: partnerLabel, domain, name: letter.to.bot ? senderName : letter.to.name.split('@')[0] })
     : letter.reason === 'avibe' || letter.reason === 'new_key'
     ? t(`contacts.mailFriends.strangers.facts.${letter.reason}`, { partner: partnerLabel, avibe: letter.address.split('@')[1] ?? '' })
     : letter.reason === 'no_name'
@@ -379,10 +379,10 @@ export function QuietLetterView({
         onOpenMore={letter.older && onOpenOlderLetter ? () => onOpenOlderLetter(letter.older!) : onOpenQuietBox}
       />
 
-      {box === 'strangers' && outside?.known ? (
-        // Somebody he knows, or somebody posing as him: neither to be added nor to be blocked from here.
+      {box === 'strangers' && (outside?.known || letter.address === NO_SENDER) ? (
+        // Somebody he knows, somebody posing as him, or nobody: neither to be added nor to be blocked from here.
         <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
-          <p>{t('contacts.mailFriends.strangers.askElsewhere')}</p>
+          {outside?.known ? <p>{t('contacts.mailFriends.strangers.askElsewhere')}</p> : null}
           <p>{autoDeleteLine}</p>
         </div>
       ) : box === 'strangers' ? (
@@ -392,7 +392,7 @@ export function QuietLetterView({
               <Button
                 type="button"
                 variant="secondary"
-                disabled={!onAddPerson || blocking || letter.address === NO_SENDER}
+                disabled={!onAddPerson || blocking}
                 onClick={() => void decide('add', onAddPerson && (() => onAddPerson(letter.address)))}
               >
                 {t('contacts.mailFriends.strangers.addOutside')}
@@ -415,7 +415,9 @@ export function QuietLetterView({
             <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{actionError}</p>
           ) : null}
           <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
-            <p>{t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
+            {outside && !onAddPerson ? null : (
+              <p>{t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner: partnerLabel })}</p>
+            )}
             <p>{t('contacts.mailFriends.strangers.blockHint')}</p>
             <p>{autoDeleteLine}</p>
           </div>

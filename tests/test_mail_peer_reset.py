@@ -122,6 +122,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         row = conn.execute(select(mail_outbox).filter_by(letter_id=reset_key)).one()
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
+        conn.execute(state_meta.insert().values(key="letters.outside_word", value_json='"open"', updated_at="t"))
         # A quiet letter is local history, but its pairing reference is not.
         then = mail._now()
         conn.execute(mail_letters.update().filter_by(id=stored.row_id).values(quiet="blocked"))
@@ -153,7 +154,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert not slot.exists()
     with engine.connect() as conn:
         assert mail_failures.count(conn, "main") == 8  # Two more by reset; replay adds none.
-        assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
+        assert not conn.execute(select(state_meta).where(state_meta.c.key.in_(("mail.exchange", "letters.outside_word")))).first()
         assert not conn.execute(select(mail_decisions)).first()
         remaining, = conn.execute(select(mail_friend_work)).all()
         assert (remaining.kind, remaining.slot, remaining.backend_origin, remaining.local_instance_id) == (

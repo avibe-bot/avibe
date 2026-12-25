@@ -10793,8 +10793,8 @@
         "allowKeychain": "On macOS, you may need to click Allow on this Mac once because the key lives in your keychain. Allow it, then try again.",
         "failed": "Could not open the mailbox. Try again.",
         "meansAnyoneOutside": "Anybody can write to it, also from ordinary mail (Gmail and the like). A stranger’s letter does not wake it.",
-        "footerOutside": "Writing to ordinary mail addresses is not open yet, and nobody is told when an ordinary mail went to a wrong address here. Amazon and avibe.bot can read ordinary mail while it is handed over. From now on, ordinary mail under the name {{avibe}} is yours alone; if the name was somebody else’s before, it stays with that person and does not reach you.",
-        "footerTaken": "Ordinary mail does not come in: the name {{avibe}} was somebody else’s before, and ordinary mail stays with that person. A new Avibe of your own can have it."
+        "footerOutside": "Writing to ordinary mail addresses is not open yet. Amazon and avibe.bot can read an ordinary mail while it is handed over.",
+        "footerTaken": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "nameError": {
         "chars": "Use only lowercase letters, numbers, and hyphens.",
@@ -10822,7 +10822,7 @@
         "loadFailed": "Could not load mailbox status.",
         "retry": "Retry",
         "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it.",
-        "takenNote": "Ordinary mail does not come in: the name {{avibe}} was somebody else’s before, and ordinary mail stays with that person."
+        "takenNote": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "addName": {
         "title": "Add a name for {{partner}}",
@@ -11156,6 +11156,7 @@
           "goneFromQuiet": "This letter is no longer in Junk.",
           "factsNoName": "There is no {{name}} here, so no partner was told. Perhaps a typo.",
           "factsBlockedStranger": "Blocked by you · Address verified.",
+          "factsVirusNoName": "A virus was found in it, and its files were left out. There is no address {{name}} here either; it may be a typing mistake.",
           "factsVirus": "A virus was found in it, and its files were removed. {{partner}} was not told.",
           "factsSpam": "Looks like spam; {{partner}} was not told. This was judged automatically on arrival, and it can be wrong.",
           "factsAdvertising": "Looks like advertising; {{partner}} was not told. A model judged it, and it can be wrong.",

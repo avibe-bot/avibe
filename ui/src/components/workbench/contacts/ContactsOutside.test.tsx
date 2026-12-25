@@ -39,7 +39,7 @@ const person = (more: object = {}) => ({
   with: [{ bot: 'release', name: '发布负责人', letters: 3, last: AT }], ...more,
 });
 
-const state = { strangers: [] as object[], junk: [] as object[], friends: [] as object[], letters: {} as Record<string, object>, posts: [] as [string, object][], ordinary: 'open' as string | null };
+const state = { strangers: [] as object[], junk: [] as object[], friends: [] as object[], letters: {} as Record<string, object>, posts: [] as [string, object][], ordinary: true };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const box = (senders: object[]) => answer({ available: true, count: senders.length, senders });
 
@@ -57,7 +57,7 @@ function serve(path: string, init?: RequestInit): Response {
     return answer({});
   }
   if (route === '/api/mail/friends') {
-    return answer({ cannot_check: false, friends: state.friends, requests: [], proposals: [], sent: [], blocked: [], ...(state.ordinary ? { ordinary: state.ordinary } : {}) });
+    return answer({ cannot_check: false, friends: state.friends, requests: [], proposals: [], sent: [], blocked: [], ...(state.ordinary ? { ordinary: true } : {}) });
   }
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
   if (route === '/api/mail/strangers') return box(state.strangers);
@@ -106,7 +106,7 @@ function open(entry: string) {
 }
 
 beforeEach(async () => {
-  Object.assign(state, { strangers: [], junk: [], friends: [], letters: {}, posts: [], ordinary: 'open' });
+  Object.assign(state, { strangers: [], junk: [], friends: [], letters: {}, posts: [], ordinary: true });
   apiFetchMock.mockImplementation(async (path, init) => serve(path, init));
   await i18n.changeLanguage('zh');
 });
@@ -119,6 +119,7 @@ describe('ordinary mail in 通讯录', () => {
       sender('x@odd.example', 'outside', { proof: 'failed', known: false }),
       sender('li@acme.example', 'outside_posing', { proof: 'failed', known: true }, { name: '李工' }),
       sender('outreach@nimbus', 'avibe', null),
+      sender('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }),
     ];
     open('/contacts?view=strangers');
     const row = async (address: string) => {
@@ -132,6 +133,7 @@ describe('ordinary mail in 通讯录', () => {
     const posing = await row('li@acme.example');
     expect(posing.getByText('用了李工的地址，但没通过验证').className).toContain('text-gold-ink');
     expect(posing.queryByRole('button', { name: '加进通讯录' })).toBeNull();
+    expect((await row('unknown@unknown.invalid')).queryByRole('button', { name: '加进通讯录' })).toBeNull();
     expect((await row('outreach@nimbus')).getByRole('button', { name: '加为好友' })).toBeTruthy();
     fireEvent.click(atlas.getByRole('button', { name: '加进通讯录' }));
     await waitFor(() => expect(state.posts).toContainEqual(['friends/add', { address: 'no-reply@atlas.example' }]));
@@ -160,6 +162,19 @@ describe('ordinary mail in 通讯录', () => {
     expect(screen.getByText('要确认是不是他，用别的办法问一声。')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
     expect(screen.queryByRole('button', { name: '加进通讯录' })).toBeNull();
+  });
+
+  it('offers nothing about a mail that names no sender, and says what became of a virus', async () => {
+    letter('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }, { text: '', cut: true, missing: [{ name: '大图.png', size: null }] });
+    const view = open('/contacts?stranger=st_unknown@unknown.invalid');
+    expect(await screen.findByText('信里没有能用的寄信地址，没有叫醒发布负责人。')).toBeTruthy();
+    expect(screen.getByText(/自动删除/)).toBeTruthy();
+    expect(screen.queryByText(/打不开/)).toBeNull();
+    for (const name of ['拉黑', '加进通讯录']) expect(screen.queryByRole('button', { name })).toBeNull();
+    view.unmount();
+    letter('v@bad.example', 'virus', { proof: 'none', known: false }, { to: { bot: null, name: 'hr@studio' } });
+    open('/contacts?letter=st_v@bad.example');
+    expect(await screen.findByText('信里查出了病毒，附件已经去掉。也没有 hr 这个地址，可能写错了。')).toBeTruthy();
   });
 
   it('gives back everything of one sender that was judged junk, or the one letter he has open', async () => {
@@ -213,7 +228,7 @@ describe('ordinary mail in 通讯录', () => {
   });
 
   it('does not know ordinary addresses where they are not switched on', async () => {
-    state.ordinary = null;
+    state.ordinary = false;
     open('/contacts');
     fireEvent.click(await screen.findByRole('button', { name: /加好友|加为好友|添加/ }));
     fireEvent.change(screen.getByLabelText('对方给你的地址'), { target: { value: 'li@acme.example' } });

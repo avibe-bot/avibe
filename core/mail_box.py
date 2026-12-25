@@ -7,7 +7,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from core import mail, mail_failures, mail_files, mail_names
 from storage.agent_session_rows import try_reserve_write_lock
-from storage.models import mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records
+from storage.models import (
+    mail_friend_work as work, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records,
+)
 from config.v2_config import V2Config
 from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, instance_owner_context, require_room_owner
 
@@ -272,15 +274,16 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
 _FRESH = timedelta(hours=1)
 
 
-def arrived(conn, bot, *, address, now):
+def arrived(conn, bot, *, address, after, now):
     """Unread letters of the last hour, also what told nobody: a code taken for junk is the likeliest mistake.
 
-    Never one of a sender he has blocked, or anybody could end a wait at will."""
+    Never one of a sender he has blocked, or anybody could end a wait at will. Known people first, junk last."""
     c = letters.c
     query = _source(bot, True, address).add_columns(c.stranger, c.quiet).where(
-        c.read_at.is_(None), c.quiet.is_distinct_from("blocked"), c.date > (now - _FRESH).isoformat())
+        c.read_at.is_(None), c.quiet.is_(None) | c.quiet.not_in(("blocked", "virus")), c.date > (now - _FRESH).isoformat(),
+        numbers.c.number > (after or 0))
     items = []
-    for row in conn.execute(query.order_by(numbers.c.number.desc()).limit(10)):
+    for row in conn.execute(query.order_by(c.quiet.is_not(None), c.stranger.is_not(None), numbers.c.number.desc()).limit(10)):
         item = _item(row, "junk" if row.quiet else "unread")
         if row.stranger:
             item["stranger"] = row.stranger
@@ -350,7 +353,9 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     answer = select(numbers.c.number).join_from(parent, numbers, parent.c.id == numbers.c.row_id).where(
         parent.c.message_id == c.in_reply_to, parent.c.peer_instance_id == c.peer_instance_id,
         parent.c.route == "outgoing", parent.c.from_bot == bot).scalar_subquery()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers")).where(c.id.in_(list(selected)))
+    contact = select(work.c.id).where(work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known")).where(
+        c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
         item["text"] = row.body
@@ -359,7 +364,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         if row.subject:
             item["subject"] = row.subject
         if row.outside:
-            _outside(item, json.loads(row.outside), row.quiet)
+            _outside(item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
         elif row.quiet:
             item["blocked"] = True
         items.append(item)

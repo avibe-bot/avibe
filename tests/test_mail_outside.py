@@ -41,6 +41,7 @@ def post(homes, monkeypatch, tmp_path):  # noqa: F811
     with homes.services["Two"].engine.begin() as conn:
         conn.execute(models.state_meta.insert().values(key="letters.outside", value_json="true", updated_at="now"))
     homes.relay.outside = "open"
+    _pull(homes)
 
     def leave(content="plain", *, letter_id=None, key=KEY, sender="smtp.avibe.email", kind=2, pull=True, **head):
         sealed, letter_id = custody.encode_field(os.urandom(4144)), letter_id or uid()
@@ -153,6 +154,39 @@ def test_files_lie_where_the_letter_says_and_go_with_it(homes, shell, post, tmp_
     assert not folder.exists()
 
 
+@pytest.mark.parametrize("wanted,kept", [
+    (["caf\u00e9.txt", "cafe\u0301.txt", "CAF\u00c9.TXT"], ["caf\u00e9.txt", "caf\u00e9-2.txt", "CAF\u00c9-3.TXT"]),
+    (["-.-rf", "~.-evil", " .-.", "-.-CON", "a\u202egpj.exe"], ["rf", "evil", "file", "file_CON", "a_gpj.exe"]),
+])
+def test_no_name_is_an_option_or_met_twice_on_this_disk(monkeypatch, tmp_path, wanted, kept):
+    monkeypatch.setattr(mail_files, "root", lambda: tmp_path / "files")
+    files, _ = mail_files.save("A", [mail_outside.File(name, "text/plain", name.encode()) for name in wanted], "")
+    assert [Path(f["path"]).name for f in files] == kept
+    assert [Path(f["path"]).read_bytes() for f in files] == [name.encode() for name in wanted]
+
+
+def test_two_spellings_this_disk_takes_for_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(mail_files, "root", lambda: tmp_path / "files")
+    real = os.open
+    monkeypatch.setattr(mail_files.os, "open", lambda path, *a: real(Path(path).with_name(Path(path).name.replace("\u00df", "ss")), *a))
+    files, _ = mail_files.save("A", [mail_outside.File(name, "text/plain", b"") for name in ("ma\u00dfe.txt", "masse.txt")], "")
+    assert len({f["path"] for f in files}) == 2
+
+
+def test_the_files_go_also_when_the_last_mailbox_is_closed(homes, post, tmp_path):  # noqa: F811
+    from core.mail_exchange_work import ExchangeWork
+
+    post("files")
+    folder = tmp_path / "files" / _last(homes).id
+    os.utime(folder, (time.time() - 7200,) * 2)
+    engine = homes.services["Two"].engine
+    with engine.begin() as conn:
+        conn.execute(models.mail_names.update().values(closed_at="2026-12-26T00:00:00+00:00"))
+    homes.relay.advance(31 * 86_400)
+    ExchangeWork(engine, None).scan(limit=1, occupied=frozenset(), cursor=None)
+    assert _rows(homes, "Two") == [] and not folder.exists()
+
+
 def test_a_link_that_leads_elsewhere_says_so_in_words(homes, shell, post):  # noqa: F811
     post("page")
     said = shell("Two", "inbox", "read")[1]
@@ -182,7 +216,19 @@ def test_a_wait_ends_with_a_code_also_in_junk(homes, shell, post, monkeypatch): 
     assert "482913" in shell("Two", "inbox", "read", f"li@acme.example/{number}")[1]
     assert shell("Two", "inbox", "wait")[0] == 75
     post()
-    assert ", a stranger\n" in shell("Two", "inbox", "wait", "li@acme.example")[1]
+    said = shell("Two", "inbox", "wait", "li@acme.example")[1]
+    assert ", a stranger\n" in said and said.count("li@acme.example/") == 1
+    # What was not it ends no second wait, and what somebody known wrote stands before all of it.
+    after = said.rsplit("--after ", 1)[1].split(".")[0]
+    assert shell("Two", "inbox", "wait", "--after", after) == (75, "No letter yet.\n")
+    _contact(homes, "li@acme.example")
+    post()
+    for _ in range(10):
+        post(spam="fail", **{"from": "x@other.example"})
+    post(virus="fail", **{"from": "y@other.example"})
+    lines = shell("Two", "inbox", "wait", "--after", after)[1].splitlines()
+    assert len(lines) == 11 and any(line.startswith("li@acme.example/") for line in lines) and "y@other" not in str(lines)
+    assert shell("Two", "inbox", "wait", "--after", "0")[0] == 0
     homes.relay.advance(3700)
     assert shell("Two", "inbox", "wait")[0] == 75
     assert shell("Two", "inbox", "wait", "product")[0] == 1

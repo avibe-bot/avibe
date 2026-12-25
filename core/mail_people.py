@@ -41,7 +41,9 @@ def entry(row, dealings=(), proof=None) -> dict:
 
 
 def find(conn, scope, uid: str):
-    return conn.execute(select(work).filter_by(**scope, kind=KIND, id=uid)).first()
+    """An entry of the list. While its person is blocked, there is none."""
+    row = conn.execute(select(work).filter_by(**scope, kind=KIND, id=uid)).first()
+    return None if row and mail_friends._entry(conn, scope, "blocked", person(row.slot)) else row
 
 
 def known(conn, scope, address: str) -> dict | None:

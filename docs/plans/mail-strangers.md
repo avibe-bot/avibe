@@ -31,10 +31,11 @@ of kind 2 in the strangers' lane (avibe-backend, `docs/mail-relay.md`, "Ordinary
 - PEOPLE (`core/mail_people.py`) are entries in his Contacts, one address each, put there by him alone. A block means the
   person: the address without what stands behind a plus.
 - WHO WAKES A PARTNER: a known address whose domain sent it; also one whose domain offers no proof, three times a day in all.
+  What came of the latter kind behind a block stays among the strangers when the block is lifted, or a pile would wake him.
   A known address that failed the proof, or could not be checked, lies among the strangers and says so.
 - 垃圾箱: a virus, what the mail service took for spam, a name nobody has, a blocked sender, and what the second look lowers.
 - THE SECOND LOOK (`core/mail_junk.py`): one question to the model of the partner a stranger wrote to, once a letter, at most a
-  hundred a day, after the letter is stored and outside every lane. `advertising` or `scam` moves a letter that is still unread
+  hundred a day, of these five for one address and forty for one proven domain or for all that nothing proves, after the letter is stored and outside every lane. `advertising` or `scam` moves a letter that is still unread
   into 垃圾箱. No answer, or another word, changes nothing. It can never raise a letter.
 - FILES lie in `state/mail/files/<letter>`, readable by this user alone, under a name made harmless. A directory without a letter
-  goes with the hourly sweep. The owner's pages name them and never show a path or a link.
+  goes with the hourly sweep, also while every mailbox is closed. Not while `letters.preview` itself is away: then nothing runs. The owner's pages name them and never show a path or a link.

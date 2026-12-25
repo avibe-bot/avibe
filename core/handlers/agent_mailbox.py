@@ -18,8 +18,10 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
     if listing:
         valid = (vars(args).keys() == {'address', 'q', 'all'} and type(args.all) is bool
                  and (args.q is None or isinstance(args.q, str) and len(args.q) <= 4096))
-    elif operation in ('inbox.read', 'inbox.wait'):
+    elif operation == 'inbox.read':
         valid = vars(args).keys() == {'address'}
+    elif operation == 'inbox.wait':
+        valid = vars(args).keys() == {'address', 'after'} and (args.after is None or type(args.after) is int and 0 <= args.after < 2**63)
     else:
         valid = (operation == 'outbox.withdraw' and vars(args).keys() in ({'number'}, {'number', 'address'})
                  and type(args.number) is int and 0 < args.number < 2**63)
@@ -66,7 +68,7 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
         if operation == 'inbox.wait':
             if number:
                 return dict(ok=False, code='invalid_address')
-            return mail_box.arrived(conn, bot, address=address, now=now)
+            return mail_box.arrived(conn, bot, address=address, after=args.after, now=now)
         include_letters = bot and (letters_only or address is None)
         if operation == 'outbox.withdraw':
             if number:

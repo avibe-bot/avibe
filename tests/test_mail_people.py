@@ -79,6 +79,53 @@ def test_a_stranger_is_blocked_from_his_letter(homes, post):  # noqa: F811
     assert _two(homes, "add", 409, address="li@acme.example")["error"] == "already_friend"
 
 
+def test_what_nobody_can_prove_does_not_pile_up_behind_a_block(homes, post):  # noqa: F811
+    entry = _two(homes, "add", address="li@acme.example", name="Lee")
+    _two(homes, "block", id=entry["id"])
+    for _ in range(5):
+        post(proof="no_rule")
+    _two(homes, "unblock", id=_two(homes)["blocked"][0]["id"])
+    assert {(r.quiet, r.stranger) for r in _rows(homes, "Two")} == {(None, "outside_waits")} and _wakes(homes, "Two") == []
+
+
+def test_a_blocked_person_has_no_card_and_nobody_blocks_him_through_a_posing_letter(homes, post):  # noqa: F811
+    entry = _two(homes, "add", address="li@acme.example", name="Lee")
+    post()
+    post(proof="failed", from_name="Impostor")
+    assert _two(homes, "block", 409, id=_last(homes).id)["error"] == "changed"
+    _two(homes, "block", id=entry["id"])
+    for action, data in (("read", dict(bot="bob")), ("block", {}), ("edit", dict(name="x")), ("remove", {})):
+        assert _two(homes, action, 409, id=entry["id"], **data)["error"] == "changed", action
+
+
+@pytest.mark.parametrize("sender", [None, "unknown@unknown.invalid", "Unknown@UNKNOWN.invalid"])
+def test_nobody_is_neither_known_nor_blocked(homes, post, sender):  # noqa: F811
+    post(proof="none" if sender is None else "domain", **{"from": sender})
+    sender, = _two(homes, "strangers")["senders"]
+    assert (sender["address"], sender["outside"]) == ("unknown@unknown.invalid", dict(proof="none", known=False))
+    assert _two(homes, "block", 422, id=sender["newest"])["error"] == "invalid_request"
+    assert _two(homes)["blocked"] == []
+
+
+def test_what_a_partner_reads_goes_by_contacts_as_they_are_now(homes, shell, post):  # noqa: F811
+    post(**{"from": "li@ACME.example"})
+    number = shell("Two", "inbox", "--all")[1].split()[0]
+    entry = _two(homes, "add", address="li@acme.example")
+    assert "and the address is in your user's Contacts" in shell("Two", "inbox", "read", number)[1]
+    _two(homes, "remove", id=entry["id"])
+    assert "Ordinary mail from a stranger" in shell("Two", "inbox", "read", number)[1]
+
+
+def test_no_person_is_added_while_ordinary_mail_does_not_come_in(homes, post):  # noqa: F811
+    from tests.test_mail_strangers import _pull
+
+    for word in ("closed", "taken"):
+        homes.relay.outside = word
+        _pull(homes)
+        assert "ordinary" not in _two(homes)
+        assert _two(homes, "find", 422, address="li@acme.example")["error"] == "invalid_address"
+
+
 def test_not_junk_takes_one_or_all_of_a_sender(homes, shell, post):  # noqa: F811
     for _ in range(3):
         post(spam="fail")

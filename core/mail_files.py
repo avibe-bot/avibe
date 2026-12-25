@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import time
+import unicodedata
 from pathlib import Path
 
 from sqlalchemy import select
@@ -21,6 +22,7 @@ from storage.models import mail_letters as letters
 SHOWN = 16 * 1024  # Bytes of a letter's text that a partner is shown at once. The rest is one of its files.
 _GRACE = 3600
 _TAKEN = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?\Z", re.I)  # Names of devices on Windows.
+_UNSEEN = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 logger = logging.getLogger(__name__)
 
 
@@ -30,8 +32,8 @@ def root() -> Path:
 
 def _name(wanted: str, used: set[str]) -> str:
     """One plain file name, whatever a stranger wrote. Never a path, hidden, an option, or the same twice."""
-    kept = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", wanted).strip(" .").lstrip("-~")
-    kept = kept.encode()[:100].decode(errors="ignore").strip(" .")
+    kept = "".join("_" if ch in '<>:"/\\|?*' or unicodedata.category(ch) in _UNSEEN else ch for ch in unicodedata.normalize("NFC", wanted))
+    kept = kept.strip(" .-~").encode()[:100].decode(errors="ignore").strip(" .-~")
     if not kept or _TAKEN.match(kept):
         kept = f"file_{kept}".rstrip("_")
     stem, dot, end = kept.rpartition(".")
@@ -55,9 +57,15 @@ def save(uid: str, files, text: str) -> tuple[list[dict], str | None]:
     used: set[str] = set()
 
     def write(name: str, data: bytes) -> str:
-        path = folder / _name(name, used)
-        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-            out.write(data)
+        while True:
+            path = folder / _name(name, used)
+            try:
+                out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                pass  # This disk takes two spellings for one name. The next one has a number.
+        with open(out, "wb") as file:
+            file.write(data)
         return str(path)
 
     whole = write("letter.txt", text.encode()) if long else None

@@ -24,7 +24,9 @@ from storage.models import mail_letters as letters, mail_open_limits as limits
 
 logger = logging.getLogger(__name__)
 PER_DAY, SECONDS, CHARACTERS = 100, 20.0, 4000
+PER_PERSON, PER_SOURCE = 5, 40  # Of these, at most: one address; one proven domain, or all that nothing proves.
 _FRESH = timedelta(hours=6)  # What nobody judged by then, an owner or a partner has seen.
+_PASSED = "not asked"
 _LOWERS = frozenset({"advertising", "scam"})
 _BUDGET = dict(backend_origin="", local_instance_id="", kind="junk")
 SYSTEM = (
@@ -41,7 +43,7 @@ SYSTEM = (
 
 def _candidate():
     c = letters.c
-    return select(c.id, c.to_bot, c.from_addr, c.subject, c.body, c.outside).where(
+    return select(c.id, c.to_bot, c.from_addr, c.peer_instance_id, c.subject, c.body, c.outside).where(
         c.stranger == "outside", c.quiet.is_(None), c.read_at.is_(None), c.outside.is_not(None),
         func.json_extract(c.outside, "$.judged").is_(None), c.date > (mail._now() - _FRESH).isoformat())
 
@@ -56,6 +58,16 @@ def question(row) -> str:
 def verdict(answer: str | None) -> str | None:
     word = (answer or "").strip().strip('."`*').lower()
     return word if word in _LOWERS or word == "ordinary" else None
+
+
+def _had_his(conn, row, now) -> bool:
+    """One stranger never takes the others' share. What is not proven is counted together: any address can be claimed."""
+    c = letters.c
+    proven = func.json_extract(c.outside, "$.proof") == "domain"
+    source = proven & c.from_addr.endswith("@" + row.from_addr.rpartition("@")[2], autoescape=True) if (
+        json.loads(row.outside)["proof"] == "domain") else ~proven
+    asked = select(func.count()).where(c.date > (now - timedelta(days=1)).isoformat(), func.json_extract(c.outside, "$.judged") != _PASSED)
+    return conn.scalar(asked.where(c.peer_instance_id == row.peer_instance_id)) >= PER_PERSON or conn.scalar(asked.where(source)) >= PER_SOURCE
 
 
 class JunkJudge:
@@ -84,11 +96,12 @@ class JunkJudge:
                 return None, None
             now = mail._now()
             conn.execute(limits.delete().filter_by(**_BUDGET).where(limits.c.expires_at <= now.isoformat()))
-            if conn.scalar(select(func.count()).select_from(limits).filter_by(**_BUDGET)) >= PER_DAY:
-                self._mark(conn, row, "not asked")
+            model = next((str(b.agent.model or "").strip() for b in list_bots_in(conn) if b.handle == row.to_bot), "")
+            if (not model or _had_his(conn, row, now)
+                    or conn.scalar(select(func.count()).select_from(limits).filter_by(**_BUDGET)) >= PER_DAY):
+                self._mark(conn, row, _PASSED)
                 return row, None
             conn.execute(limits.insert().values(**_BUDGET, entry_id=str(uuid4()), expires_at=(now + timedelta(days=1)).isoformat()))
-            model = next((str(b.agent.model or "").strip() for b in list_bots_in(conn) if b.handle == row.to_bot), "")
             return row, model
 
     @staticmethod

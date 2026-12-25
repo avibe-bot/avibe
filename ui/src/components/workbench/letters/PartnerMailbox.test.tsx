@@ -357,7 +357,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。')).toBeTruthy();
-    expect(within(dialog).getByText(/交接时，亚马逊和 avibe.bot 读得到。studio 这个名字的普通邮件以后只归你/)).toBeTruthy();
+    expect(within(dialog).getByText('往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。')).toBeTruthy();
     await waitFor(() => expect((within(dialog).getByLabelText('它的名字') as HTMLInputElement).value).toBe('helper'));
     fireEvent.click(within(dialog).getByRole('button', { name: '开通' }));
     expect(await screen.findByText('谁都能写信给它。陌生人的信不叫醒它。')).toBeTruthy();
@@ -366,7 +366,7 @@ describe('PartnerMailbox (Cut 1)', () => {
     view.unmount();
     show('taken');
     fireEvent.click(await screen.findByRole('button', { name: '开通邮箱' }));
-    expect(await screen.findByText(/^普通邮件收不到：studio 这个名字以前是别人的/)).toBeTruthy();
+    expect(await screen.findByText('studio 这个名字以前是别人的，普通邮件还归那个人，这里收不到。')).toBeTruthy();
     expect(screen.getByText('别的 Avibe 上的伙伴都能给它写信。不是好友的，来信不叫醒它。')).toBeTruthy();
   });
 

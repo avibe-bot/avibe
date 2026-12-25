@@ -108,7 +108,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
         raise ValueError
     sender = head["from"]
     if (not isinstance(head["name"], str) or not _NAME.match(head["name"]) or not isinstance(head["label"], str)
-            or not mail._LABEL.fullmatch(head["label"]) or sender is not None and (not isinstance(sender, str) or not domain_address(sender))
+            or not mail._LABEL.fullmatch(head["label"]) or head["label"] == "local" or sender is not None and (not isinstance(sender, str) or not domain_address(sender))
             or head["proof"] not in ("domain", "no_rule", "failed", "none") or sender is None and head["proof"] != "none"
             or head["spam"] not in _VERDICTS or head["virus"] not in _VERDICTS
             or type(head["auto"]) is not bool or type(head["cut"]) is not bool
@@ -117,6 +117,11 @@ def parse_outside(data: bytes) -> OutsideLetter:
             or type(head["missing"]) is not list or len(head["missing"]) > _FILES):
         raise ValueError
     datetime.fromisoformat(head["date"][:19])
+    proof = head["proof"]
+    if sender is not None:
+        name, _, domain = sender.rpartition("@")
+        # Our own word for "no usable sender" is nobody's address, whoever writes under it.
+        sender, proof = (None, "none") if sender.lower() == NOBODY else (f"{name}@{domain.lower()}", proof)
     message_id = head["message_id"]
     if message_id is not None and (not isinstance(message_id, str) or not re.fullmatch(r"[\x21-\x7e]{1,255}", message_id)):
         raise ValueError
@@ -138,7 +143,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
         missing.append((_line(item["name"], 100), None if item["size"] is None else _count(item["size"], 2**53)))
     return OutsideLetter(
         head["name"].lower(), head["label"], sender, None if head["from_name"] is None else _line(head["from_name"], 64) or None,
-        head["proof"], head["spam"], head["virus"], _line(head["subject"], 200), head["date"], message_id, text, head["cut"],
+        proof, head["spam"], head["virus"], _line(head["subject"], 200), head["date"], message_id, text, head["cut"],
         tuple(files), tuple(missing), _count(head["more"], 10_000))
 
 
@@ -167,7 +172,8 @@ def _place(conn, scope, letter: OutsideLetter, bot: str, known: bool, blocked: b
     if not bot:
         return "no_name", stranger
     if blocked:
-        return "blocked", stranger
+        # Unblocked, a pile of what nobody can prove would wake him at once.
+        return "blocked", stranger or ("outside_waits" if letter.proof == "no_rule" else None)
     if stranger and letter.spam == "fail":
         return "spam", stranger
     if not stranger and letter.proof == "no_rule" and not _wakes_too(conn, scope, bot, now):
@@ -238,9 +244,11 @@ class OutsideStore:
         blocked = bool(mail_friends._entry(conn, self.scope, "blocked", who))
         known = bool(contact(conn, self.scope, letter.sender))
         quiet, stranger = _place(conn, self.scope, letter, bot or "", known, blocked, now)
-        facts = dict(proof=letter.proof, known=known, name=letter.sender_name, cut=letter.cut, files=arrived.files, whole=arrived.whole,
+        facts = dict(proof=letter.proof, name=letter.sender_name, cut=letter.cut, files=arrived.files, whole=arrived.whole,
                      missing=[dict(name=name, size=size) for name, size in letter.missing], more=letter.more,
-                     disk=sum(item["size"] for item in arrived.files))
+                     disk=sum(item["size"] for item in arrived.files) + (len(letter.text.encode()) if arrived.whole else 0))
+        if letter.virus == "fail":
+            facts.update(missing=[], more=0)  # Not for want of room: they were taken out, and that is said.
         message_id = f"{uid}@{letter.label}{mail._SUFFIX}"
         envelope = Envelope(
             id=uid, message_id=message_id, in_reply_to=None, thread_id=message_id, route="incoming", verified="gateway",

@@ -167,8 +167,8 @@ export type FriendFindResult =
 
 export interface FriendsSnapshot {
   available: boolean;
-  /** Ordinary addresses can be added here: whether avibe.bot takes in their mail (`open`), or why not. */
-  ordinary?: 'open' | 'closed' | 'taken';
+  /** Ordinary mail comes in here, so an ordinary address can be added. */
+  ordinary?: true;
   reason?: LettersUnavailableReason;
   cannot_check: boolean;
   friends: LetterFriend[];
@@ -461,7 +461,7 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
   }
   return {
     available: true,
-    ...(raw.ordinary === 'open' || raw.ordinary === 'closed' || raw.ordinary === 'taken' ? { ordinary: raw.ordinary } : {}),
+    ...(raw.ordinary === true ? { ordinary: true as const } : {}),
     cannot_check: raw.cannot_check,
     friends: parseItems(raw.friends, parseLetterFriend),
     requests: parseItems(raw.requests, parseLetterIncomingRequest),

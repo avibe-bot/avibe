@@ -10793,8 +10793,8 @@
         "allowKeychain": "macOS 上第一次可能要在这台电脑上点一次允许，因为钥匙放在系统的钥匙串里。允许以后再试一次。",
         "failed": "没有开通，再试一次。",
         "meansAnyoneOutside": "谁都能写信给它，普通邮箱（Gmail 等）也行。陌生人的来信不叫醒它。",
-        "footerOutside": "往普通邮箱寄信还没开通；普通邮件寄错了地址，寄信的人也不会收到提醒。普通邮件交接时，亚马逊和 avibe.bot 读得到。{{avibe}} 这个名字的普通邮件以后只归你；它以前要是别人的，普通邮件还归那个人，你收不到。",
-        "footerTaken": "普通邮件收不到：{{avibe}} 这个名字以前是别人的，普通邮件还归那个人。你自己新建的 Avibe 可以收。"
+        "footerOutside": "往普通邮箱寄信还没开通。普通邮件交接时，亚马逊和 avibe.bot 读得到内容。",
+        "footerTaken": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "nameError": {
         "chars": "只能用小写字母、数字和连字符。",
@@ -10822,7 +10822,7 @@
         "loadFailed": "没读到邮箱状态。",
         "retry": "重试",
         "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。",
-        "takenNote": "普通邮件收不到：{{avibe}} 这个名字以前是别人的，普通邮件还归那个人。"
+        "takenNote": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "addName": {
         "title": "给{{partner}}加一个名字",
@@ -11156,6 +11156,7 @@
           "goneFromQuiet": "这封信已经不在垃圾箱里了。",
           "factsNoName": "没有 {{name}} 这个地址，所以没有告诉任何伙伴，可能写错了。",
           "factsBlockedStranger": "你拉黑的 · 地址经过验证。",
+          "factsVirusNoName": "信里查出了病毒，附件已经去掉。也没有 {{name}} 这个地址，可能写错了。",
           "factsVirus": "信里查出了病毒，附件已经去掉。没有告诉{{partner}}。",
           "factsSpam": "看着像垃圾邮件，没有告诉{{partner}}。是收信的时候自动判断的，可能会错。",
           "factsAdvertising": "看着像广告，没有告诉{{partner}}。是模型判断的，可能会错。",

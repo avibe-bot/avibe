@@ -239,7 +239,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         result[group].append(_entry(row, names, dates, history))
     if mail_names.outside_released(conn):
         result["friends"].extend(mail_people.listed(conn, book.scope, names))
-        result["ordinary"] = mail_names.outside_word(conn) or "closed"
+        if mail_names.outside_word(conn) == "open":
+            result["ordinary"] = True
     result["friends"].sort(key=lambda r: (r["last"] or "", r["since"] or ""), reverse=True)
     for row in pending:
         if row.due_at and row.due_at <= now:
@@ -324,7 +325,7 @@ def find(conn, book, label, instance=None):
 
 def _ordinary(conn, action, data) -> str | None:
     """An ordinary address in the one field for addresses. It needs no directory and nobody's yes."""
-    if action not in ("add", "find") or not mail_names.outside_released(conn):
+    if action not in ("add", "find") or not mail_names.outside_released(conn) or mail_names.outside_word(conn) != "open":
         return None
     return mail_people.ordinary(data["address"])
 
