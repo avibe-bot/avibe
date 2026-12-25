@@ -5,7 +5,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -206,7 +205,7 @@ pub struct Coordinator {
     /// One local Runtime upgrade at a time (`local_upgrade.rs`).
     upgrading: AtomicBool,
     /// Instance sessions opened in this run (`kept.rs`).
-    kept: Mutex<KeptSessions>,
+    kept: Arc<Mutex<KeptSessions>>,
     transport: Arc<dyn Transport>,
     credentials: Arc<dyn Credentials>,
     store: ConnectionStore,
@@ -283,7 +282,7 @@ impl Coordinator {
             sign_in_reads: AtomicU64::new(0),
             sign_in_shown: AtomicU64::new(0),
             upgrading: AtomicBool::new(false),
-            kept: Mutex::default(),
+            kept: Arc::default(),
             transport,
             credentials,
             store,
@@ -347,9 +346,10 @@ impl Coordinator {
             let mut owned = io.lock_owned().await;
             tokio::task::spawn_blocking(move || {
                 let _forget = guard;
-                proofs.forget(&id);
+                proofs.note(&id);
                 let saved = store_call(|| store.save(&record));
                 let erased = store_call(|| credentials.erase(&id));
+                proofs.retire(&id, erased.is_ok());
                 let result = saved.and(erased);
                 if result.is_ok() {
                     owned.ids.remove(&id);
@@ -991,7 +991,7 @@ impl Coordinator {
             .lock()
             .expect("kept sessions")
             .find(&account, &instance.id, origin);
-        sign_out_sessions(dropped, true);
+        sign_out_sessions(dropped, false);
         let Some(kept) = kept else {
             return Ok(None);
         };
@@ -1070,6 +1070,7 @@ impl Coordinator {
 
     async fn persist(&self, mut working: Inner, epoch: &Epoch) -> Result<(), ClientError> {
         let commit = AccountCommit {
+            kept: self.kept.clone(),
             inner: self.inner.clone(),
             claims: self.claims.clone(),
             credentials: self.credentials.clone(),
@@ -1088,6 +1089,7 @@ impl Coordinator {
 }
 
 struct AccountCommit {
+    kept: Arc<Mutex<KeptSessions>>,
     proofs: Arc<Proofs>,
     inner: Arc<Mutex<Inner>>,
     claims: Arc<Mutex<claims::Claims>>,
@@ -1153,7 +1155,6 @@ impl AccountCommit {
         let write_id = written_id.clone();
         // Already on the blocking owner of credential_io. Keep the platform's
         // undo handle alive through the in-memory commit, even if publish fails.
-        let started = Instant::now();
         let checkpoint = write_id
             .as_deref()
             .map(|id| store_call(|| credentials.begin_write(id)))
@@ -1172,9 +1173,6 @@ impl AccountCommit {
                 (saved, previous)
             }
         };
-        if written_id.is_some() {
-            self.proofs.account_access(saved.is_ok(), started);
-        }
         let fresh = working.fresh_proof.take();
         let mut recency = None;
         let rollback_record = {
@@ -1243,8 +1241,11 @@ impl AccountCommit {
             if let Some(old) = retired_id {
                 // (3) Still under credential_io: no sign-out, forget or other
                 // persist can touch a key until this ends.
-                self.proofs.forget(&old);
+                self.proofs.note(&old);
+                let sessions = self.kept.lock().expect("kept sessions").retire(&old);
+                sign_out_sessions(sessions, false);
                 let erased = store_call(|| self.credentials.erase(&old));
+                self.proofs.retire(&old, erased.is_ok());
                 match erased {
                     Ok(()) => {
                         owned.ids.remove(&old);
@@ -1265,7 +1266,9 @@ impl AccountCommit {
                     }
                 }
             }
-            self.proofs.catalog(&working.state, fresh);
+            if let Some(account) = &working.state.account.identity {
+                self.proofs.open(&account.id, Some(&working.state.catalog), fresh);
+            }
         }
         if let Some(recency) = recency {
             // Order is a local preference: a failed write keeps this run's
@@ -1475,7 +1478,7 @@ impl Coordinator {
                 // erasure. New sign-in is blocked until this cleanup finishes.
                 if signing_out {
                     for id in &owned.ids {
-                        proofs.forget(id);
+                        proofs.note(id);
                     }
                 }
                 let saved = if signing_out || write_epoch.check().is_ok() {
@@ -1486,7 +1489,9 @@ impl Coordinator {
                 let erased = if signing_out {
                     let mut result = Ok(());
                     for id in &owned.ids {
-                        if let Err(error) = store_call(|| credentials.erase(id)) {
+                        let erased = store_call(|| credentials.erase(id));
+                        proofs.retire(id, erased.is_ok());
+                        if let Err(error) = erased {
                             result = Err(error);
                         }
                     }
@@ -1610,18 +1615,17 @@ impl Coordinator {
         };
         let credentials = self.credentials.clone();
         let credential_id = id.clone();
-        let proofs = self.proofs.clone();
-        let bytes = tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
-            let bytes = credentials.read(&credential_id);
-            proofs.account_access(matches!(bytes, Ok(Some(_))), started);
-            bytes
-        })
-        .await
-        .map_err(|_| ClientError::new("credentials_unavailable"))??
-        .ok_or_else(|| ClientError::new("credentials_unavailable"))?;
-        epoch.check()?;
+        let bytes = tokio::task::spawn_blocking(move || credentials.read(&credential_id))
+            .await
+            .map_err(|_| ClientError::new("credentials_unavailable"))??
+            .ok_or_else(|| ClientError::new("credentials_unavailable"))?;
         working.account.session = NativeSession::restore_account(self.transport.clone(), &bytes)?;
+        {
+            // A sign-out cannot retire the account between this check and prefetch.
+            let _owner = self.inner.lock().expect("client state");
+            epoch.check()?;
+            self.proofs.open(&id, None, None);
+        }
         working.account.resumes = Some(id.clone());
         working.account.fence(epoch.clone());
         if let Err(error) = working.account.discover(&mut working.state).await {

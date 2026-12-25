@@ -182,11 +182,17 @@ impl Selection {
                     return Err(ClientError::new("invalid_authorization_redirect"));
                 }
                 let mut proof = proofs.callback(state, &self.instance);
+                let sent = proof.clone().flatten();
                 let response = self.session.callback(&callback, proof.as_mut()).await?;
                 if !response.success() && !matches!(response.status, 302 | 303) {
                     let error = response.error();
                     // Never reflect an opaque cookie as a server error code.
-                    if super::device_proof::valid(&error.code) {
+                    if sent
+                        .iter()
+                        .chain(proof.iter().flatten())
+                        .any(|value| error.code.contains(value))
+                        || super::device_proof::valid(&error.code)
+                    {
                         return Err(ClientError::new("request_failed"));
                     }
                     return Err(error);

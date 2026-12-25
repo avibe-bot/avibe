@@ -45,9 +45,8 @@ impl KeptSessions {
         (found, dropped)
     }
 
-    /// The session an opening has just committed. It continues the one kept
-    /// for that instance at the same origin, which it replaces; any other
-    /// account's, and the instance's at another origin, are let go.
+    /// Only another origin of this account is a replacement. `find` has
+    /// already retired any other account without preserving its proof.
     pub(super) fn keep(
         &mut self,
         account_id: &str,
@@ -65,7 +64,7 @@ impl KeptSessions {
         self.0.retain(|kept| {
             !(kept.account_id == account_id && kept.instance_id == *instance_id && kept.origin == *canonical_origin)
         });
-        let dropped = self.drain(|kept| kept.account_id != account_id || kept.instance_id == *instance_id);
+        let dropped = self.drain(|kept| kept.account_id == account_id && kept.instance_id == *instance_id);
         self.0.push(Kept {
             account_id: account_id.to_owned(),
             instance_id: instance_id.clone(),
@@ -78,6 +77,10 @@ impl KeptSessions {
     /// A session its instance no longer accepts.
     pub(super) fn forget(&mut self, session: &Arc<CommittedUpdate>) -> Vec<Arc<CommittedUpdate>> {
         self.drain(|kept| Arc::ptr_eq(&kept.session, session))
+    }
+
+    pub(super) fn retire(&mut self, account: &str) -> Vec<Arc<CommittedUpdate>> {
+        self.drain(|kept| kept.account_id == account)
     }
 
     /// Every kept session, for signing out.

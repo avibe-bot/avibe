@@ -84,7 +84,7 @@ async fn restore(f: &Fixture, proofs: &Store, list: &Value, mut opening: Vec<(&'
         .unwrap()
         .push_back(("/api/mobile/session", ok(list.clone())));
     f.http.replies.lock().unwrap().extend(opening);
-    let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (result, _) = tokio::time::timeout(Duration::from_secs(12), async {
         tokio::join!(f.client.restore_account(), async {
             entered.notified().await;
             until(|| proofs.reads.load(Ordering::SeqCst) > count).await;
@@ -183,11 +183,10 @@ async fn restart_update_rename_and_rotation_keep_only_the_right_native_witness()
     until(|| proofs.memory.0.lock().unwrap().is_empty()).await;
 }
 
-#[tokio::test]
-async fn delayed_read_does_not_block_retry_or_replace_and_failed_erase_precedes_next_read() {
-    let (mut f, proofs) = devices();
+async fn signed_in_device() -> (Fixture, Arc<Store>, Value, String) {
+    let (f, proofs) = devices();
     let list = catalog("account-a", &["one"]);
-    let old = "D".repeat(43);
+    let old = "d".repeat(43);
     sign_in(&f, list.clone()).await;
     until(|| proofs.reads.load(Ordering::SeqCst) == 1).await;
     f.http
@@ -197,6 +196,12 @@ async fn delayed_read_does_not_block_retry_or_replace_and_failed_erase_precedes_
         .extend(opening(&list, "one", "one", &old));
     assert!(select(&f, "one").await.ok);
     until(|| contains(&proofs.memory, &old)).await;
+    (f, proofs, list, old)
+}
+
+#[tokio::test]
+async fn delayed_read_skips_one_callback_and_failed_erase_precedes_next_read() {
+    let (mut f, proofs, mut list, old) = signed_in_device().await;
     let (entered, started) = oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     *proofs.memory.3.lock().unwrap() = Some((entered, wait));
@@ -208,8 +213,21 @@ async fn delayed_read_does_not_block_retry_or_replace_and_failed_erase_precedes_
         .unwrap();
     presented(&f, None);
     assert_eq!(proofs.reads.load(Ordering::SeqCst), 2);
-    proofs.memory.2.store(true, Ordering::SeqCst);
     release.send(()).unwrap();
+    // A successful read that lost the race to the first callback still counts
+    // on this run. The next address must receive the original, not E.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    list["instances"][0]["host"] = json!("changed.avibe.bot");
+    list["instances"][0]["url"] = json!("https://changed.avibe.bot");
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection_at(&list, "changed", Reply::Ready(ready("account-a", "one"))));
+    assert!(select(&f, "one").await.ok);
+    presented(&f, Some(&old));
+    assert_eq!(proofs.reads.load(Ordering::SeqCst), 2);
+    proofs.memory.2.store(true, Ordering::SeqCst);
     assert!(action(&f.client, ClientAction::SignOut { intent_id: None }).await.ok);
     assert!(contains(&proofs.memory, &old));
     until(|| proofs.failed_erases.load(Ordering::SeqCst) == 1).await;
@@ -224,6 +242,69 @@ async fn delayed_read_does_not_block_retry_or_replace_and_failed_erase_precedes_
     sign_in(&f, catalog("account-b", &["one"])).await;
     until(|| proofs.reads.load(Ordering::SeqCst) == 3).await;
     assert!(!contains(&proofs.memory, &old) && !note.path().exists());
+}
+
+// Only the optional entry is on a deadline. A person unlocking the ordinary
+// account must not lose a returning-device proof.
+#[tokio::test]
+async fn five_second_account_unlock_is_still_a_success() {
+    let (mut f, proofs, list, old) = signed_in_device().await;
+    let (entered, started) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *f.private.3.lock().unwrap() = Some((entered, wait));
+    f.client = relaunched(&f);
+    let unlock = async {
+        started.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(proofs.reads.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+    };
+    let replies = selection(&list, "one", Reply::Ready(ready("account-a", "one")));
+    tokio::join!(unlock, restore(&f, &proofs, &list, replies));
+    presented(&f, Some(&old));
+}
+
+#[tokio::test]
+async fn sign_out_erases_even_when_the_expected_account_credential_was_missing() {
+    let (mut f, proofs, list, old) = signed_in_device().await;
+    f.private.0.lock().unwrap().clear();
+    f.client = relaunched(&f);
+    assert!(f.client.restore_account().await.is_err());
+    assert_eq!(proofs.reads.load(Ordering::SeqCst), 1);
+    assert!(action(&f.client, ClientAction::SignOut { intent_id: None }).await.ok);
+    until(|| !contains(&proofs.memory, &old)).await;
+    f.client = relaunched(&f);
+    sign_in(&f, list.clone()).await;
+    until(|| proofs.reads.load(Ordering::SeqCst) == 2).await;
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&list, "one", Reply::Ready(ready("account-a", "one"))));
+    assert!(select(&f, "one").await.ok);
+    presented(&f, None);
+}
+
+#[tokio::test]
+async fn replacing_an_account_ends_its_kept_session_without_keep() {
+    let (f, proofs, _, old) = signed_in_device().await;
+    f.http.replies.lock().unwrap().push_back((
+        "/api/mobile/session",
+        Reply::Ready(response(
+            403,
+            json!({
+                "error":"two_factor_required", "email":"account-a@example.test", "gate":"challenge", "methods":["totp"]
+            }),
+            None,
+        )),
+    ));
+    assert!(action(&f.client, ClientAction::RefreshInstances).await.ok);
+    assert!(action(&f.client, ClientAction::ReturnLocal).await.ok);
+    sign_in(&f, catalog("account-b", &["one"])).await;
+    let ended = logouts(&f, 1).await;
+    assert_eq!(ended.len(), 1);
+    assert!(ended[0][4].is_empty());
+    until(|| !contains(&proofs.memory, &old)).await;
 }
 
 #[tokio::test]
