@@ -1,4 +1,4 @@
-import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -74,6 +74,14 @@ const EMPTY_UNSCOPED_STATE: ProjectSessionsState = {
   cursor: null,
   error: false,
 };
+
+const SessionCountBadge: React.FC<{ count: number; hasMore: boolean }> = ({ count, hasMore }) => (
+  // No taller than the name's line, so the row keeps its height when the count arrives.
+  <Badge variant="secondary" className="font-mono text-[10px] leading-[14px]">
+    {count}
+    {hasMore ? '+' : ''}
+  </Badge>
+);
 
 // Same status → colour mapping the desktop sidebar draws, and the same pulse
 // while the agent is running; the two surfaces share the motion class so a
@@ -247,11 +255,7 @@ const MobileProjectRow: React.FC<MobileProjectRowProps> = memo(({ project, open,
           {open ? <FolderOpen className="project-drag-icon size-4 shrink-0 text-cyan-ink" /> : <Folder className="project-drag-icon size-4 shrink-0 text-muted" />}
           <span className="min-w-0 flex-1 truncate text-sm font-semibold">{project.display_name}</span>
           {state.sessions !== null && !state.error && (
-            // No taller than the name's line, so the row keeps its height when the count arrives.
-            <Badge variant="secondary" className="font-mono text-[10px] leading-[14px]">
-              {state.sessions.length}
-              {state.cursor ? '+' : ''}
-            </Badge>
+            <SessionCountBadge count={state.sessions.length} hasMore={Boolean(state.cursor)} />
           )}
         </button>
         {(canChat || canManageProjects) && <Popover open={menuOpen} onOpenChange={setMenuOpen}>
@@ -534,16 +538,6 @@ const LegacyProjectsPage: React.FC = () => {
   const unscopedState = sessionsOf(UNSCOPED_SESSIONS_KEY) ?? EMPTY_UNSCOPED_STATE;
   const unscopedRows = unscopedState.sessions ?? null;
   const showUnscopedGroup = projects !== null && Array.isArray(unscopedRows) && unscopedRows.length > 0;
-  const unscopedUnreadBySession = useMemo(() => {
-    if (unreadLoaded || !unscopedRows?.length) return unreadBySession;
-    const merged: Record<string, number> = { ...unreadBySession };
-    for (const row of unscopedRows) {
-      if (merged[row.id] === undefined && typeof row.unread === 'number' && row.unread > 0) {
-        merged[row.id] = row.unread;
-      }
-    }
-    return merged;
-  }, [unreadBySession, unreadLoaded, unscopedRows]);
   const [showNewProject, setShowNewProject] = useState(false);
   const [visibleSessionCounts, setVisibleSessionCounts] = useState<MobileProjectsVisibleCounts>(
     () => readMobileProjectsListSnapshot().visibleCounts,
@@ -803,10 +797,7 @@ const LegacyProjectsPage: React.FC = () => {
                   {t('workbench.unscopedSessions.title')}
                 </span>
                 {!unscopedState.error && (
-                  <Badge variant="secondary" className="font-mono text-[10px] leading-[14px]">
-                    {allSessionRows.length}
-                    {unscopedState.cursor ? '+' : ''}
-                  </Badge>
+                  <SessionCountBadge count={allSessionRows.length} hasMore={Boolean(unscopedState.cursor)} />
                 )}
               </button>
             </div>
@@ -819,7 +810,11 @@ const LegacyProjectsPage: React.FC = () => {
                       key={session.id}
                       projectId={null}
                       session={session}
-                      unread={unscopedUnreadBySession[session.id] ?? 0}
+                      unread={
+                        unreadLoaded
+                          ? (unreadBySession[session.id] ?? 0)
+                          : (unreadBySession[session.id] ?? session.unread ?? 0)
+                      }
                       canChat={capabilities.can_chat}
                       canManageMetadata={capabilities.can_manage_projects || capabilities.can_chat}
                       onOpen={openSession}

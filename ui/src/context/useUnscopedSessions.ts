@@ -371,7 +371,8 @@ export function useUnscopedSessions(api: Pick<ApiContextType, 'listSessions'>): 
     (data: SessionActivityPayload) => {
       if (isTopicListOn()) return;
       // Partner main chats and partner topics never belong in this group.
-      if (isBotSessionId(data.session_id) || data.visibility === 'topic') return;
+      const visibility = data.visibility as string | undefined;
+      if (isBotSessionId(data.session_id) || visibility === 'topic') return;
 
       const inGroup = hasSession(data.session_id);
       const isNullScope = data.scope_id === null;
