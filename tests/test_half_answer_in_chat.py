@@ -1,6 +1,7 @@
 """An answer that broke off stands in the chat once, however short, and only if its Turn ended on it."""
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -61,7 +62,8 @@ async def test_only_the_half_the_turn_ended_on(
     ("Hi.<silent>a</sil", "Hi."), ("Hi.\n</Silent", "Hi."), ('Hi.\n<envelope subject="a > b', "Hi."),
     ('Hi.\n<envelope subject="a" /', "Hi."), ("Hi.\n<enve", "Hi."), ('<envelope subject="a"', ""),
     # Not ours, not cut, or code: the text stays as written.
-    ("if a < b", "if a < b"), ("if a <b and c", "if a <b and c"), ("Use <details", "Use <details"),
+    ("if a < b", "if a < b"), ("if a <b and c", "if a <b and c"), ("if a <s", "if a <s"),
+    ("x <e", "x <e"), ("Use <details", "Use <details"),
     ('Hi.\n<envelope subject="a"/>', 'Hi.\n<envelope subject="a"/>'), ("Write `<silent>` and", "Write `<silent>` and"),
     ("```\n<envelope subject", "```\n<envelope subject"), ("Hi.", "Hi."), ("", ""),
 ])
@@ -83,6 +85,25 @@ async def test_a_stop_while_waiting_to_try_again_keeps_the_half(
     assert await harness.agent.handle_stop(request)
     await asyncio.wait_for(running, 5)
     assert _shown(harness) == (["Half."], []) and harness.controller.terminals[0]["settled_by"] == "stopped"
+
+
+async def test_a_clean_end_without_an_answer_leaves_the_half_in_activity(
+    engine, session, tmp_path, published, continuation_policy, monkeypatch,  # noqa: F811
+):
+    from core.agent_core.agent.events import RunEnded
+    from core.agent_core.agent.loop import Agent
+
+    resume = Agent.resume
+
+    async def ends_by_design(self, *args, **kwargs):
+        async for event in resume(self, *args, **kwargs):
+            yield replace(event, reason="ended_by_hook", cause=None) if isinstance(event, RunEnded) else event
+
+    monkeypatch.setattr(Agent, "resume", ends_by_design)
+    continuation_policy(initial_delay_s=0)
+    harness = _Harness(engine, tmp_path, "avibe", [_cut("Half."), _cut(again=False)])
+    await harness.agent.handle_message(harness.request("write"))
+    assert _shown(harness) == ([], ["Half."]) and not harness.controller.terminals[0]["is_error"]
 
 
 async def test_a_room_still_gets_each_text_once(

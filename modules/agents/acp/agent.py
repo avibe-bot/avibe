@@ -301,10 +301,8 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         request, terminal_emoji=STOPPED_REACTION_EMOJI if outcome == TurnOutcome.STOPPED else None
                     )
                 elif failure:
-                    if turn.reply_chunks:
-                        await emit_output(self.controller, request.context, Narration(
-                            text=strip_cut_controls("".join(turn.reply_chunks)), unfinished=True,
-                        ))
+                    if half := strip_cut_controls("".join(turn.reply_chunks)).strip():
+                        await emit_output(self.controller, request.context, Narration(text=half, unfinished=True))
                     # Peer-supplied RPC messages and transport exceptions can contain argv or credentials.
                     detail = (
                         "needs_sign_in"

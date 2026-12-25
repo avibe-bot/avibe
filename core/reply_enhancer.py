@@ -800,7 +800,7 @@ def strip_silent_blocks(text: str) -> str:
 
 #: A ``<silent>`` or ``<envelope/>`` control the text broke off inside, down to two characters of its name.
 _CUT_CONTROL_RE = re.compile(
-    r"</?(?:s(?:i(?:l(?:en?)?)?)?|e(?:n(?:v(?:e(?:l(?:op?)?)?)?)?)?|silent[^>\r\n]*|envelope(?![^\r\n]*/>)[^\r\n]*)\Z",
+    r"</?(?:si(?:l(?:en?)?)?|en(?:v(?:e(?:l(?:op?)?)?)?)?|silent[^>\r\n]*|envelope(?![^\r\n]*/>)[^\r\n]*)\Z",
     re.IGNORECASE,
 )
 

@@ -107,6 +107,22 @@ async def test_stop_and_next_turn_share_one_transport_and_settle_independently(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("said,shown", [
+    ("Half.", ["Half."]), ("Half.\n<silent>secret", ["Half."]), ("<silent>secret", []), ('<envelope subject="a', []),
+])
+async def test_only_the_visible_half_of_a_broken_answer_is_sent(tmp_path, said, shown):
+    agent, ctl, _ = adapter(tmp_path)
+    try:
+        await agent.handle_message(make_request(message="first", workdir=tmp_path))  # A fresh prompt has a prefix.
+        ctl.emitted.clear()
+        await agent.handle_message(make_request(message=f"say_then_break:{said}", workdir=tmp_path))
+        sent = [(text, opts["level"]) for _, text, opts in ctl.events("assistant")]
+        assert sent == [(text, "unfinished") for text in shown] and ctl.events("result")[-1][2]["is_error"]
+    finally:
+        await agent.shutdown_runtime()
+
+
+@pytest.mark.asyncio
 async def test_remote_caller_is_session_stable_and_new_authority_reopens(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_RUN_ID", "inherited-run")
     agent, ctl, _ = adapter(tmp_path)
