@@ -2306,6 +2306,8 @@ async def test_joined_room_stops_stay_silent_when_first_interrupt_accepts_late(
 ):
     gate, _, engine, _, _ = managers
     await _activate_with_backend(gate, engine, "claude")
+    # A durable join requires the first press to claim before signaling.
+    gate._probe_stop_writer = AsyncMock(return_value=None)
     entered, release, both_joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original_deliver = gate.deliver
     joins = 0
@@ -2344,6 +2346,51 @@ async def test_joined_room_stops_stay_silent_when_first_interrupt_accepts_late(
     signal.assert_awaited_once()
 
 
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_room_stops_wait_silently_for_an_early_interrupt_to_accept(managers, entry, monkeypatch):
+    gate, _, engine, _, _ = managers
+    tid = await _activate_with_backend(gate, engine, "claude")
+    gate._probe_stop_writer = AsyncMock(side_effect=asyncio.TimeoutError)
+    entered, release, both_waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    # A busy writer means the signal goes out under the Turn lock, before
+    # there is a durable claim to join. Observe both followers at that lock.
+    waiting = 0
+
+    async def observe_acquire():
+        nonlocal waiting
+        waiting += 1
+        if waiting == 2:
+            both_waiting.set()
+        return await acquire()
+
+    async def late_accept(_ctx):
+        entered.set()
+        await release.wait()
+        return True
+
+    signal = gate.controller.command_handler.handle_stop = AsyncMock(side_effect=late_accept)
+    press, send = _build_real_room_stop_press(gate, "en", "slack", entry, monkeypatch)
+    presses = [asyncio.create_task(press("m_first"))]
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        lock = gate._stop_locks[tid]
+        assert lock.locked()
+        acquire = lock.acquire
+        monkeypatch.setattr(lock, "acquire", observe_acquire)
+        presses.extend(asyncio.create_task(press(mid)) for mid in ("m_second", "m_third"))
+        await asyncio.wait_for(both_waiting.wait(), 3)
+        assert not any(task.done() for task in presses)
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*presses), 2)
+
+    if note := gate._early_stops.get(tid):
+        await asyncio.wait_for(asyncio.shield(note.task), 3)
+    send.assert_not_awaited()
+    signal.assert_awaited_once()
+
+
 @pytest.mark.parametrize("lang", ["en", "zh"])
 @pytest.mark.parametrize("platform", ["slack", "telegram"])
 @pytest.mark.parametrize("entry", ["slash", "inline"])
@@ -2356,6 +2403,8 @@ async def test_joined_room_stops_answer_once_per_press_on_hang_or_wait_fault_wit
 
     gate, _, engine, _, _ = managers
     await _activate_with_backend(gate, engine, backend)
+    # Exercise the durable join's deadline or read fault, not the early signal.
+    gate._probe_stop_writer = AsyncMock(return_value=None)
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def hanging_interrupt(_ctx):
