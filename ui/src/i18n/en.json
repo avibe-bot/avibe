@@ -6483,7 +6483,10 @@
         "groups_other": "{{count}} groups",
         "direct_one": "{{count}} direct chat",
         "direct_other": "{{count}} direct chats",
-        "groupsAndDirect": "{{groups}} and {{direct}}",
+        "topics_one": "{{count}} topic",
+        "topics_other": "{{count}} topics",
+        "comma": "{{first}}, {{second}}",
+        "and": "{{first}} and {{second}}",
         "commands_one": "{{count}} running command will be stopped and will not start again.",
         "commands_other": "{{count}} running commands will be stopped and will not start again."
       }

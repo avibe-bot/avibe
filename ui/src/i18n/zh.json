@@ -6483,7 +6483,10 @@
         "groups_other": "{{count}} 个群",
         "direct_one": "{{count}} 个私聊",
         "direct_other": "{{count}} 个私聊",
-        "groupsAndDirect": "{{groups}}和 {{direct}}",
+        "topics_one": "{{count}} 个话题",
+        "topics_other": "{{count}} 个话题",
+        "comma": "{{first}}、{{second}}",
+        "and": "{{first}}和 {{second}}",
         "commands_one": "{{count}} 个正在跑的命令会停掉，不会再开始。",
         "commands_other": "{{count}} 个正在跑的命令会停掉，不会再开始。"
       }
