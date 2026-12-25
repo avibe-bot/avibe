@@ -26,6 +26,7 @@ import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, 
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
+import { QuietLine } from './QuietLine';
 import type { ActiveFindMatch } from '../../lib/chatFind';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
@@ -196,8 +197,8 @@ interface TranscriptProps {
   /** The Agents a reply's recorded author is resolved against (``messageAuthorAgent``). */
   agents?: VibeAgentBrief[];
   working: boolean;
-  /** He has told it to stop, and it has not ended yet. */
-  stopping?: boolean;
+  /** What has become of his press of Stop, until the work has ended. */
+  stopPhase?: 'stopping' | 'failed' | null;
   modelRecovery?: SessionRuntimeState['model_recovery'];
   hasOlder: boolean;
   loadingOlder: boolean;
@@ -330,7 +331,7 @@ export const Transcript = memo(function Transcript({
   agentBackend = null,
   agents = NO_AGENTS,
   working,
-  stopping = false,
+  stopPhase = null,
   modelRecovery,
   hasOlder,
   loadingOlder,
@@ -380,7 +381,6 @@ export const Transcript = memo(function Transcript({
   const { instanceKind } = useInstanceAuthorization();
   const reviseLatestEnabled = useReviseLatestEnabled();
   const recovery = useModelHubRecovery(modelRecovery, working);
-  const workLabel = stopping ? t('chat.stopping') : recovery.label;
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
   const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
   const conversationBot = botForSession(session.id);
@@ -716,7 +716,8 @@ export const Transcript = memo(function Transcript({
   // a dropped turn.end that the idle poll recovered — invisible by construction.
   const liveActive = !!activity?.enabled && activity.liveRows.length > 0;
   const showActivityCard = shouldShowRunningCard(!!activity?.enabled, working, activity?.liveRows.length ?? 0);
-  const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
+  // Told to stop, its sign gives place at once to the line that 「已停止」 will take over.
+  const showThinking = working && stopPhase !== 'stopping' && (!lastIsAgentTerminal || recovery.active) && !liveActive;
   // Render one settled-turn chip (before/after its anchor message, or at the top).
   // Plain render helper (not a component) so it stays referentially simple. Next
   // to its message a chip is a transcript item of its own, keyed by its group for
@@ -1980,7 +1981,8 @@ export const Transcript = memo(function Transcript({
       readOnly,
       pendingIds,
       recovery.active,
-      workLabel,
+      recovery.label,
+      stopPhase,
       sentRowFollow,
       needsLatestReload,
       isForkedSession,
@@ -2349,7 +2351,7 @@ export const Transcript = memo(function Transcript({
               showToolCalls={activity.showToolCalls}
               onToggleTools={activity.onToggleTools}
               onDisableActivity={activity.onDisable}
-              statusLabel={workLabel}
+              statusLabel={recovery.label}
             />
           ) : showThinking ? (
             <ThinkingBubble
@@ -2357,10 +2359,11 @@ export const Transcript = memo(function Transcript({
               agentDisplayName={agentDisplayName}
               agentBackend={agentBackend}
               onShowActivity={!activity?.enabled ? activity?.onEnable : undefined}
-              statusLabel={workLabel}
+              statusLabel={recovery.label}
               onDepart={motion.depart}
             />
           ) : null}
+          {working && stopPhase && <div className="flex w-full"><QuietLine line={stopPhase === 'failed' ? 'stop_failed' : 'stopping'} /></div>}
           {footer}
         </div>
         </div>

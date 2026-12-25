@@ -7383,7 +7383,7 @@
     "turnInProgress": "A turn is already running — wait for the reply.",
     "stopNow": "Stop now",
     "stopping": "Stopping…",
-    "stopFailed": "Couldn't reach the agent to stop it — it may still be running.",
+    "stopFailed": "Could not stop; try again later",
     "source": {
       "scheduled": "Scheduled task",
       "watch": "Watch",

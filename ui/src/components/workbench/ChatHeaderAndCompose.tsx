@@ -301,8 +301,8 @@ export interface ChatHeaderBarProps {
   onOpenContextRewrite?: () => void;
   /** Stop what the Session is doing now, in whatever room. Given only while it works. */
   onStop?: () => void;
-  /** He has pressed it, and the work has not ended yet. */
-  stopping?: boolean;
+  /** What has become of his press, until the work has ended. */
+  stopPhase?: 'stopping' | 'failed' | null;
   /** Open the reset-conversation confirmation for a Bot's permanent Session. */
   onResetConversation?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
@@ -313,7 +313,7 @@ export interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, stopping = false, onResetConversation, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onStop, stopPhase = null, onResetConversation, titleFieldRef, topicPartner = null }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -416,10 +416,10 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         id: 'stop',
         group: 'stop',
         icon: StopSign,
-        label: t(stopping ? 'chat.stopping' : 'chat.stopNow'),
+        label: t(stopPhase === 'stopping' ? 'chat.stopping' : 'chat.stopNow'),
         danger: true,
-        disabled: stopping,
-        pending: stopping,
+        disabled: stopPhase === 'stopping',
+        pending: stopPhase === 'stopping',
         onSelect: onStop,
       }]
     : [];
@@ -481,7 +481,9 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             key={session.id}
             ref={titleFieldRef}
             title={session.title}
-            caption={topicPartner?.atWork ? (stopping ? t('chat.stopping') : t('bots.conversation.busy', { name: topicPartner.name })) : topicPartner?.name}
+            caption={topicPartner?.atWork ? (stopPhase
+              ? t(stopPhase === 'failed' ? 'chat.stopFailed' : 'chat.stopping')
+              : t('bots.conversation.busy', { name: topicPartner.name })) : topicPartner?.name}
             onCommit={(title) => onPatch({ title })}
             readOnly={readOnly || botConversation}
           />

@@ -1,5 +1,5 @@
 // What becomes of a Session's work and concerns him, in its main chat alone. He pressed Stop: one quiet
-// centred line with its time. An error in the middle: what was written stays, and its notice, with Retry,
+// centred line, 「正在停止…」 at once in place of the sign of work, then 「已停止」 with its time. An error in the middle: what was written stays, and its notice, with Retry,
 // opens with 「中断了」. Every sentence is made up.
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
@@ -19,17 +19,21 @@ const mainRows = [
 ];
 
 const ending = (type: string) => ({ ...botMessage('ses_main', 'm_end', 'system' as never, '', 2), author: 'system' as const, source: 'system' as const, type });
-const mainPhone = (name: string, title: string, rows: WorkbenchMessage[]) => ({
+const mainPhone = (name: string, title: string, rows: WorkbenchMessage[], running = false) => ({
   width: 390,
   height: 844,
   status: 'proposed' as const,
   name,
   title: `手机 · 主对话：${title}`,
   route: '/chat/ses_main',
-  fixtures: { ...teamFixtures, botStatus: {}, unreadBySession: {}, api: { ...agentsApi, ...botConversationApi(main, team, rows) } },
+  fixtures: { ...teamFixtures, botStatus: running ? { ses_main: 'running' } : {}, unreadBySession: {}, api: { ...agentsApi, ...botConversationApi(main, team, rows, running), 'POST /api/sessions/ses_main/cancel': { ok: true } } },
   render: () => <PhoneConversation />,
 });
 const designFrames = frames([
+  {
+    ...mainPhone('stopping-phone', '刚点了急停', mainRows, true),
+    click: ['[data-chat-header] >> role=button[name="{t:workbench.sessionActions}"]', 'role=button[name="{t:chat.stopNow}"]'],
+  },
   mainPhone('stopped-phone', '已停止', [...mainRows, ending('turn_stopped')]),
   mainPhone('broken-phone', '连接断了，写了一半', [
     ...mainRows,

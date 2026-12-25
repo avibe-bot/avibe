@@ -3,6 +3,9 @@ import { useTranslation } from 'react-i18next';
 import { formatLocalClockTime } from '../../lib/relativeTime';
 
 const LINES = {
+  // On its way, and not come about: said by the page alone, where the first will stand.
+  stopping: 'chat.stopping',
+  stop_failed: 'chat.stopFailed',
   turn_stopped: 'chat.endings.stopped',
 } as const;
 

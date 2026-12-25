@@ -334,15 +334,16 @@ describe('a topic with a partner', () => {
     expect(head()).toContain('bots.conversation.busy');
   });
 
-  it('takes "stopping" back when the press did not reach it', async () => {
+  it('says so where it said that it stops, when it did not, and offers the press again', async () => {
     mocks.partnerStatus = { ses_cso: 'running' };
     mocks.api.cancelSession.mockRejectedValue(new Error('offline'));
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     openMenu();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
-    expect(document.querySelector('[data-chat-header]')!.textContent).toContain('bots.conversation.busy');
-    expect(screen.getByText('offline')).toBeTruthy();
+    expect(document.querySelector('[data-chat-header]')!.textContent).toContain('chat.stopFailed');
+    openMenu();
+    expect(screen.getByRole('button', { name: 'chat.stopNow' }).getAttribute('aria-disabled')).toBeNull();
   });
 
   it('asks for the partner anew when nothing was running after all', async () => {
@@ -527,8 +528,9 @@ describe('a topic with a partner', () => {
     await screen.findByText('Go.');
     openMenu();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
-    // At its head there is no line: the sign of work says it.
-    expect(document.querySelector('[data-working]')?.textContent ?? document.body.textContent).toContain('chat.stopping');
+    // At its head there is no line: it stands where 「已停止」 will, and the dots are gone.
+    expect(document.querySelector('[data-quiet-line="stopping"]')?.textContent).toBe('chat.stopping');
+    expect(document.querySelector('.vr-typing-dot')).toBeNull();
     expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('sesplain00000');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });
