@@ -274,6 +274,7 @@ class _Refusals:
     then kept (``unsaved`` until the loop persists it). A refusal of a kind already demoted stands as the error.
     """
 
+    image_retries: int = 0  # shared by the conversation, tool steps and any checkpoint in this run
     resolves: int = 0
     rules: set[tuple[Optional[str], str, Optional[str]]] = field(default_factory=set)
     opaque: set[tuple[Optional[str], str]] = field(default_factory=set)
@@ -285,6 +286,9 @@ class _Refusals:
     def answer(self, refusal: Refusal) -> Optional[Literal["resolve", "portable", "same"]]:
         """How the next attempt answers ``refusal``, counted; None when the refusal stands as the error."""
         if refusal.kind == "image":
+            if self.image_retries >= 2:
+                return None
+            self.image_retries += 1
             return "same"
         if refusal.kind == "search_history":
             if refusal.source_identity in self.search_history:
@@ -1131,7 +1135,6 @@ class Agent:
             # otherwise end the Turn with nothing shown: refusals are rarely deterministic, and the attempt is never
             # context (invariant 4). A second refusal is the Turn's answer.
             refusal_retried = False
-            image_retries = 0
             omitted: dict[str | None, set[str]] = {}
             while True:
                 self._scope.check()
@@ -1272,7 +1275,7 @@ class Agent:
                         self._refusals.answer(terminal.refusal)
                         if isinstance(terminal, ProviderError)
                         and terminal.refusal is not None
-                        and (terminal.refusal.kind != "image" or (trial is not None and image_retries < 2))
+                        and (terminal.refusal.kind != "image" or trial is not None)
                         and (
                             search_recovery
                             or (not streamed and (terminal.partial is None or not terminal.partial.content))
@@ -1356,7 +1359,6 @@ class Agent:
                     await self._save_refusals()
                 if rerender == "same":
                     if terminal.refusal.kind == "image":
-                        image_retries += 1
                         trial.omitted.update(terminal.refusal.images)
                     selected = route
                     continue

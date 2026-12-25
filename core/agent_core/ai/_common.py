@@ -27,7 +27,7 @@ from core.agent_core.ai.errors import (
 )
 from core.agent_core.ai.hosted import MAX_HOSTED_COUNTERS
 from core.agent_core.ai.image_limits import LoadedImage, fit_image
-from core.agent_core.ai.image_recovery import unreadable
+from core.agent_core.ai.image_recovery import stream_refusal, unreadable
 from core.agent_core.ai.request_artifacts import (
     ARTIFACT_WAIT_S,
     RequestAttempt,
@@ -1984,6 +1984,18 @@ async def drive_sse_stream(
     # The request's bytes, kept until it succeeds (``request_artifacts``), when a capture scope is active.
     attempt: RequestAttempt | None = None
     request: httpx.Request | None = None
+    trial = endpoint.image_trial
+    image_error = None
+
+    async def observe_first(events):
+        # Only a terminal on the very first event qualifies. A lifecycle event also spends the opportunity.
+        nonlocal image_error
+        first = True
+        async for event in events:
+            image_error = stream_refusal(json_object(event.data) or {}, event.event) if first else None
+            first = False
+            yield event
+
     unclassified_http_error = False
 
     receipt = None
@@ -2125,16 +2137,10 @@ async def drive_sse_stream(
                                 await record_failure("http_error", candidate.kind)
                                 yield REFUSED
                                 return
-                            trial = endpoint.image_trial
-                            if (trial and trial.sent and not assembler.streamed and 400 <= response.status_code < 500
+                            if (trial and trial.sent and 400 <= response.status_code < 500
                                     and candidate.kind in ("invalid_request", "overflow")):
                                 error = (json_object(body or "") or {}).get("error")
-                                images = await asyncio.to_thread(
-                                    trial.refused, candidate.message, error if isinstance(error, dict) else {}, request.content
-                                )
-                                if images:
-                                    refusal = Refusal("image", endpoint.source_id, endpoint.source_identity, images=images)
-                                    candidate = replace(candidate, retryable=False, continuable=False, refusal=refusal)
+                                image_error = error if isinstance(error, dict) else {}
                             refused_payloads = opaque_refusal(body or "") if response.status_code == 400 else ()
                             if refused_payloads:
                                 # A replayed opaque payload this account cannot read, refused before any output: the
@@ -2173,7 +2179,8 @@ async def drive_sse_stream(
                         if successful_wires is not None:
                             receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
                                                      gateway=gateway, custom_resolver=resolver is not None)
-                        async for item in translate(iter_sse_events(response, cancel, capture=capture)):
+                        events = iter_sse_events(response, cancel, capture=capture)
+                        async for item in translate(observe_first(events) if trial and trial.sent else events):
                             if isinstance(item, (Done, ProviderError)):
                                 candidate = item
                                 break
@@ -2192,6 +2199,12 @@ async def drive_sse_stream(
                                 if cancel.cancelled
                                 else assembler.incomplete()
                             )
+            if (image_error is not None and isinstance(candidate, ProviderError) and not assembler.streamed
+                    and candidate.refusal is None and candidate.kind != "aborted"):
+                images = await asyncio.to_thread(trial.refused, candidate.message, image_error, request.content, endpoint.protocol)
+                if images:
+                    refusal = Refusal("image", endpoint.source_id, endpoint.source_identity, images=images)
+                    candidate = replace(candidate, retryable=False, continuable=False, refusal=refusal)
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except (OutputBudgetExceeded, SSEParseError, ToolIdentityError) as exc:

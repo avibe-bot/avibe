@@ -24,6 +24,14 @@ BROKEN = b"\x89PNG\r\n\x1a\n"
 GOOD = _png((40, 40))
 PROTOCOLS = ("anthropic", "google", "openai_chat", "openai_responses")
 ERROR = "Could not process image"
+# Verbatim errors from the isolated synthetic probe. The Responses failure is an HTTP 200.
+CLAUDE = ('{"type":"error","error":{"type":"invalid_request_error","message":"Could not process image",'
+          '"details":{"error_code":"media_processing_failed","paths":["messages.0.content.2","messages.1.content.2"]}},'
+          '"request_id":"req_011CiPGQNAj8YmQkizjUSMJ4"}')
+GPT = ('event: response.failed\ndata: {"response":{"created_at":1798239253,"error":{"code":"upstream_error",'
+       '"message":"input_image image_url could not parse image: unexpected end of file","type":"invalid_request_error"},'
+       '"id":"resp_23220922df0d4cb4968f891590ee68bc","model":"gpt-6.3-astra","object":"response","output":[],"status":"failed"},'
+       '"sequence_number":0,"type":"response.failed"}\n\n')
 NOTE = "[a picture that could not be read: walk2.png]"
 
 
@@ -50,8 +58,14 @@ async def run(protocol, media, store, errors, *, blocks=(), identity="first", tu
 
     def respond(wire):
         bodies.append(json.loads(wire.content))
-        if len(bodies) <= len(errors):
+        if callable(errors):
+            detail = errors(bodies[-1])
+            if detail:
+                return httpx.Response(status, json=model_hub_error(detail))
+        elif len(bodies) <= len(errors):
             error = errors[len(bodies) - 1]
+            if isinstance(error, httpx.Response):
+                return error
             return httpx.Response(status, json=error if isinstance(error, dict) else model_hub_error(error))
         events = _ANSWERED.get(protocol, ({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
                                                           "finishReason": "STOP"}]},))
@@ -215,6 +229,100 @@ async def test_structured_parameter_and_code_select_the_image(media):
     assert reason == "completed" and len(bodies) == 2 and sent(bodies[1], GOOD) and NOTE in json.dumps(bodies[1])
 
 
+@pytest.mark.parametrize("detail", [
+    "The image was specified using the image/jpeg media type, but the image appears to be a image/png image",
+    "image cannot be empty",
+    "You uploaded an unsupported image. Please make sure your image is valid.",
+])
+async def test_persistent_refusal_through_hub_keeps_phone_jpeg(media, detail):
+    from tests.agent_core.ai.test_jpeg_webp import _jpeg
+
+    phone = _jpeg((64, 64), stereo=True)
+    blocks = (await picture(media, GOOD, "bad", "image/jpeg"), await picture(media, phone, "phone", "image/jpeg"))
+    bodies, reason = await run("anthropic", media, InMemoryTranscriptStore(),
+                               lambda body: detail if sent(body, GOOD) else None, blocks=blocks)
+    assert reason == "completed" and len(bodies) == 2
+    assert sent(bodies[1], phone) and not sent(bodies[1], GOOD)
+
+
+async def test_new_place_on_second_refusal_beats_guessing_recent(media):
+    store = InMemoryTranscriptStore()
+    bad = (_png((11, 11)), _png((12, 12)))
+    for i, raw in enumerate(bad):
+        await store.consume_input(SESSION, str(i), UserMessage((text("test"), await picture(media, raw))))
+    await store.append_response(SESSION, assistant(), final=True)
+
+    def refuse(body):
+        for i, raw in enumerate(bad):
+            if sent(body, raw):
+                return f"messages.{i}.content.1.image.source.base64: {ERROR}"
+
+    bodies, reason = await run("anthropic", media, store, refuse, blocks=(await picture(media, GOOD),))
+    assert reason == "completed" and len(bodies) == 3 and all(sent(body, GOOD) for body in bodies)
+    assert not any(sent(bodies[2], raw) for raw in bad)
+
+
+@pytest.mark.parametrize("by_place", [True, False])
+async def test_nested_tool_result_place_or_encoded_byte_limit(media, by_place):
+    store = InMemoryTranscriptStore()
+    await store.consume_input(SESSION, "old", user("read"))
+    await store.append_response(SESSION, assistant("", calls=(ToolCallBlock("call", "read", {}),)), final=False)
+    raw = _png((256, 256))
+    images = (await picture(media, GOOD, "keep"), await picture(media, raw, "bad"))
+    await store.append_tool_result(SESSION, ToolResultMessage("call", "read", images), details={})
+    detail = (f"messages.2.content.0.tool_result.content.1.image.source.base64: {ERROR}" if by_place
+              else f"image exceeds {len(raw) + 1} bytes maximum")
+    bodies, reason = await run("anthropic", media, store, lambda body: detail if sent(body, raw) else None)
+    assert reason == "completed" and len(bodies) == 2 and sent(bodies[1], GOOD) and not sent(bodies[1], raw)
+
+
+async def test_multiple_claude_paths_take_precedence_over_local_suspicion(media):
+    store = InMemoryTranscriptStore()
+    for i in (0, 1):
+        image = await picture(media, _png((15 + i, 16)), f"named{i}")
+        await store.consume_input(SESSION, str(i), UserMessage((text("a"), text("b"), image)))
+    bodies, reason = await run("anthropic", media, store, [httpx.Response(400, text=CLAUDE)], blocks=(await picture(media),))
+    assert reason == "completed" and len(bodies) == 2
+    assert all(f"[a picture that could not be read: named{i}]" in json.dumps(bodies[1]) for i in (0, 1))
+    assert sent(bodies[1], BROKEN)  # the provider did not name this one
+
+
+def stream(body):
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+
+@pytest.mark.parametrize("protocol,detail", [
+    ("openai_responses", "input_image image_url could not parse image: unexpected end of file"),
+    ("google", "Unable to process input image"),
+])
+async def test_hub_retains_only_the_providers_words(protocol, detail, media):
+    bodies, reason = await run(protocol, media, InMemoryTranscriptStore(),
+                               lambda body: detail if sent(body, BROKEN) else None, blocks=(await picture(media),))
+    assert reason == "completed" and len(bodies) == 2 and NOTE in json.dumps(bodies[1])
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_first_invalid_request_stream_event_repairs_the_picture(protocol, media):
+    error = {"error": {"type": "invalid_request_error", "message": ERROR}}
+    body = GPT if protocol == "openai_responses" else "event: error\ndata: " + json.dumps(error) + "\n\n"
+    blocks = (await picture(media), await picture(media, GOOD, "keep"))
+    bodies, reason = await run(protocol, media, InMemoryTranscriptStore(), [stream(body)], blocks=blocks)
+    assert reason == "completed" and len(bodies) == 2
+    assert NOTE in json.dumps(bodies[1]) and not sent(bodies[1], BROKEN) and sent(bodies[1], GOOD)
+
+
+@pytest.mark.parametrize("body", [
+    GPT.replace("invalid_request_error", "server_error"),
+    GPT.replace("input_image image_url could not parse image", "could not parse input"),
+    'data: {"type":"response.created","response":{"id":"resp_a"}}\n\n' + GPT,
+    _sse("openai_responses", _ANSWERED["openai_responses"][:3]) + GPT,
+])
+async def test_no_stream_repair_without_first_event_typed_evidence(media, body):
+    bodies, reason = await run("openai_responses", media, InMemoryTranscriptStore(), [stream(body)],
+                               blocks=(await picture(media),))
+    assert reason == "error" and len(bodies) == 1 and sent(bodies[0], BROKEN)
+
+
 async def test_anthropic_can_continue_after_repair(media):
     from tests.agent_core.ai.test_thread_bootstrap import served
 
@@ -241,7 +349,8 @@ async def test_anthropic_can_continue_after_repair(media):
     assert [b.get("thread", {}).get("type", "full") for b in bodies[1:]] == ["full", "create", "continue"]
 
 
-async def test_threshold_checkpoint_also_repairs_a_picture(media):
+@pytest.mark.parametrize("also_refuse_chat", [False, True])
+async def test_threshold_checkpoint_also_repairs_a_picture(media, also_refuse_chat):
     from tests.agent_core.agent import test_compaction as compaction
     from tests.agent_core.ai.test_anthropic_prompt_cache import SUCCESS
 
@@ -251,6 +360,8 @@ async def test_threshold_checkpoint_also_repairs_a_picture(media):
         body = json.loads(wire.content)
         bodies.append(body)
         if len(bodies) == 1:
+            return httpx.Response(400, json=model_hub_error(f"messages.0.content.1: {ERROR}"))
+        if also_refuse_chat and len(bodies) >= 3:
             return httpx.Response(400, json=model_hub_error(ERROR))
         reply = compaction.CHECKPOINT if len(bodies) == 2 else "ok"
         return httpx.Response(200, text=SUCCESS.replace('"ok"', json.dumps(reply)))
@@ -264,8 +375,13 @@ async def test_threshold_checkpoint_also_repairs_a_picture(media):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         adapter = create_adapter("anthropic", client=client, media_loader=media)
         agent = compaction.make_agent(adapter, store=store, selection=selection)
-        events = await compaction.cross(agent)
-    assert events[-1].reason == "completed" and len(bodies) == 3
+        if also_refuse_chat:
+            msg = UserMessage((text(compaction.tokens(23_000)), await picture(media, GOOD[:-28]), await picture(media, GOOD)))
+            events = [event async for event in agent.run(AgentInput("next", msg), turn_id="next")]
+            assert events[-1].reason == "error" and len(bodies) == 4 and sent(bodies[3], GOOD)
+        else:
+            events = await compaction.cross(agent)
+            assert events[-1].reason == "completed" and len(bodies) == 3
     assert "<context-checkpoint-request>" in json.dumps(bodies[0])
     assert sent(bodies[0], BROKEN) and NOTE in json.dumps(bodies[1])
     assert any(row.kind == "compaction" and row.payload["mode"] == "normal" for row in await store.load(SESSION))

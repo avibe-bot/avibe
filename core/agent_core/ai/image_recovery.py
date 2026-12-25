@@ -17,10 +17,12 @@ from core.agent_core.ai.image_limits import MAX_DECODE_PIXELS, LoadedImage, fit_
 from core.agent_core.messages import ImageBlock
 
 _IMAGE_ERROR = re.compile(
-    r"\b(?:(?:could not|unable to|failed to) (?:process|decode) (?:the |input )?image|"
+    r"\b(?:input_image image_url could not parse image|(?:could not|unable to|failed to) (?:process|decode) (?:the |input )?image|"
     r"invalid image(?: data| format| file| bytes|(?=[.:,;!]|$))|unsupported image (?:format|type)|"
     r"image data you provided does not represent a valid image|image (?:is )?(?:not valid|too large)|"
     r"image (?:size |dimensions? )?exceeds?|image does not match the provided media type|"
+    r"image was specified using the image/[\w.+-]+ media type, but the image appears to be|"
+    r"image cannot be empty|you uploaded an unsupported image|"
     r"too many images|maximum (?:of |number of )?\d+ images|"
     r"invalid_image(?:_format|_data)?|image_too_large|image_parse_error|unsupported_image_format)\b", re.I,
 )
@@ -33,16 +35,18 @@ def unreadable(block: ImageBlock) -> LoadedImage:
     return LoadedImage(None, block.mime_type, f"[a picture that could not be read{': ' + name if name else ''}]")
 
 
-def _suspect(data: str, mime: str, limit: re.Match | None) -> bool:
+def _suspect(data: str, mime: str, limit: re.Match | None, *, encoded_limit: bool) -> bool:
     try:
         raw = base64.b64decode(data, validate=True)
         with Image.open(io.BytesIO(raw)) as image:
             if limit:
                 n, unit = int(limit[1]), limit[2].lower()
                 scale = {"mb": 1048576, "kb": 1024, "bytes": 1}.get(unit)
-                if (len(raw) > n * scale if scale else max(image.size) > n):
+                size = len(data) if encoded_limit else len(raw)
+                if (size > n * scale if scale else max(image.size) > n):
                     return True
-            if Image.MIME.get(image.format) not in (None, mime) or image.width * image.height > MAX_DECODE_PIXELS:
+            actual = "image/jpeg" if image.format == "MPO" else Image.MIME.get(image.format)
+            if actual not in (None, mime) or image.width * image.height > MAX_DECODE_PIXELS:
                 return True
             image.load()  # open alone accepts truncated pixel data
     except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
@@ -69,6 +73,21 @@ def _pictures(message: dict, path: str = ""):
                 for i, item in enumerate(items):
                     if isinstance(item, dict):
                         yield from _pictures(item, f"{path}.{key}.{i}".lstrip("."))
+
+
+def stream_refusal(chunk: dict, event: str | None) -> dict | None:
+    """Some providers transport an invalid request in the first event of a 200 response."""
+    kind = chunk.get("type", event)
+    if kind == "response.failed":
+        chunk = chunk.get("response", chunk)
+        if not isinstance(chunk, dict) or chunk.get("status", "failed") != "failed" or chunk.get("output"):
+            return None
+    elif kind not in (None, "message", "error") or chunk.get("choices") or chunk.get("candidates"):
+        return None
+    error = chunk.get("error")
+    if isinstance(error, dict) and error.get("type") in ("invalid_request", "invalid_request_error", "upstream_request_invalid"):
+        return error
+    return None
 
 
 @dataclass
@@ -100,22 +119,33 @@ class ImageTrial:
                 self.recent.add(digest)
         return image
 
-    def refused(self, detail: str, error: dict, wire: bytes) -> frozenset[str]:
+    def refused(self, detail: str, error: dict, wire: bytes, protocol: str) -> frozenset[str]:
         code = error.get("code")
         if not (_IMAGE_ERROR.search(detail) or isinstance(code, str) and _IMAGE_ERROR.fullmatch(code)):
             return frozenset()
         # A delta may carry none of the pictures prepared for the full history.
-        location = _PATH.search(f"{error.get('param')} {detail}".replace("[", ".").replace("]", ""))
-        images, named = {}, set()
-        for path, data in _pictures(json.loads(wire)):
+        details = error.get("details")
+        paths = details.get("paths") if isinstance(details, dict) else None
+
+        def normalize(path):
+            return path.replace("[", ".").replace("]", "").replace(".tool_result.", ".")
+
+        places = {normalize(p) for p in paths if isinstance(p, str)} if isinstance(paths, list) else set()
+        location = _PATH.search(normalize(f"{error.get('param')} {detail}"))
+        content = json.loads(wire)
+        images, explicit, named = {}, set(), set()
+        for path, data in _pictures(content):
             for digest, mime in self.sent.get(hashlib.sha256(data.encode()).digest(), ()):
                 images[digest] = data, mime
+                if path in places:
+                    explicit.add(digest)
                 if location and (path + ".").startswith(location[0] + "."):
                     named.add(digest)
-        if not self.omitted:
-            if len(named) == 1:
-                return frozenset(named)
-            limit = _LIMIT.search(detail)
-            if bad := {key for key, (data, mime) in images.items() if _suspect(data, mime, limit)}:
-                return frozenset(bad)
-        return frozenset(self.recent.intersection(images) or images)
+        if explicit:
+            return frozenset(explicit)
+        if len(named) == 1:
+            return frozenset(named)  # another refusal can identify a different bad picture
+        limit = _LIMIT.search(detail)
+        encoded_limit = protocol == "anthropic"
+        bad = {key for key, (data, mime) in images.items() if _suspect(data, mime, limit, encoded_limit=encoded_limit)}
+        return frozenset(bad or self.recent.intersection(images) or images)
