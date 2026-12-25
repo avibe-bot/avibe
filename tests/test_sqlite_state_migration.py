@@ -676,6 +676,8 @@ def test_accepted_steer_receipt_migration_preserves_upgrade_and_downgrade_invari
     engine = create_sqlite_engine(db_path)
     now = "2026-08-11T00:00:00Z"
     with engine.begin() as conn:
+        # Today's delivery code writes the fixture; 20261225_0148 accepts the column already present.
+        conn.exec_driver_sql("alter table message_deliveries add column room_id varchar")
         conn.exec_driver_sql(
             """
             insert into agent_sessions (
@@ -1733,6 +1735,7 @@ def test_scoped_native_message_identity_upgrade_preserves_accepted_delivery(
         # The fixture is written by today's delivery code, which selects the
         # current Message columns; 20261002_0063 accepts the column already present.
         conn.exec_driver_sql("alter table messages add column context_seq integer")
+        conn.exec_driver_sql("alter table message_deliveries add column room_id varchar")
         scope_id = upsert_scope(
             conn,
             platform="telegram",

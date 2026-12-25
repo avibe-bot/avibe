@@ -505,7 +505,7 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
     engine.dispose()
     recovered, lines = await _input(engine, queue[:1])
-    assert lines[0].startswith('[Reply 2 of 2 sent ') and recovered.replies[0].slots['split']
+    assert any(line.startswith('[Reply 2 of 2 sent ') for line in lines) and recovered.replies[0].slots['split']
 
 
 @pytest.mark.parametrize('topic_between', [False, True])

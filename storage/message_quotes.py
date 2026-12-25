@@ -6,7 +6,6 @@ import logging
 from sqlalchemy import func, select
 
 from storage import context_visibility, message_revisions, room_numbers
-from storage.agent_session_rows import is_partner_topic
 from storage.models import messages
 from storage.sender_identity import attach_sender_labels
 
@@ -39,7 +38,7 @@ def _sources(conn, targets):
         rows = conn.execute(stmt, {'ids': list({mid for _, mid in targets})})
         return {(r.session_id, r.id): dict(r._mapping) for r in rows
                 if (r.session_id, r.id) in targets
-                and not (r.unsent == 1 and r.author == 'user' and is_partner_topic(r.session_id))
+                and not (r.unsent == 1 and r.author == 'user')
                 and mask.message(r.session_id, r.id, r.context_seq)}
     finally:
         mask.close()
@@ -78,11 +77,6 @@ def capture(conn, sid, value, *, previous=None):
         row = _sources(conn, {(sid, mid)}).get((sid, mid))
         if not row:
             return False
-        if row['author'] == 'user' and is_partner_topic(sid):
-            from core.partner_topics import project_pending
-            project_pending(conn, sid, [row])
-            if row.get('delivery_pending'):
-                return False
         body = json.loads(row['content_json'] or '{}')
         text, attachments = _display(row, body)
         if not body.get('withdrawn') and (text or attachments):

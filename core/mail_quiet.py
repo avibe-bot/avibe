@@ -73,10 +73,13 @@ def read(conn, book, names, uid=None):
         earlier = select(c.id).select_from(refs).where(refs.c.peer_instance_id == row.peer_instance_id,
             *(refs.c[k] == v for k, v in book.scope.items())).join(
             letters, c.id == refs.c.row_id).where(c.route == "incoming", tuple_(c.date, c.id) < (row.date, row.id))
-        more = conn.scalar(_current(book.scope, func.count()).where(c.peer_instance_id == row.peer_instance_id)) - 1
+        older = conn.execute(_current(book.scope, c.id, func.count().over()).where(
+            c.peer_instance_id == row.peer_instance_id, tuple_(c.date, c.id) < (row.date, row.id),
+        ).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
         return dict(id=uid, **_sender(row), to=_bot(names, row.to_bot), at=row.date, verified=True,
-                    first=not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body, more=more,
-                    gone_on=datetime.fromisoformat(row.due_at).date().isoformat())
+                    first=not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
+                    older=older[0] if older else None, more=older[1] if older else 0,
+                    gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1

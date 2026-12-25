@@ -255,7 +255,7 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
     </MemoryRouter>,
   );
 };
-const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso' };
+const topic = { id: TOPIC, visibility: 'topic' as const, partner: 'cso', person_id: 'ses_cso' };
 
 beforeEach(() => {
   for (const name of ['ResizeObserver', 'IntersectionObserver']) {
@@ -569,14 +569,25 @@ describe('a topic with a partner', () => {
     });
   });
 
-  it('follows the status of the topic, which has no Turn of its own', async () => {
+  it('follows the Turn, the queue and the model of the partner, told under the id of its Session', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     expect(mocks.composer!.busy).toBe(false);
     mocks.api.getTurnState.mockResolvedValue(state('running'));
-    act(() => mocks.events!.onSessionStatus({ session_id: 'ses_cso', agent_status: 'running' }));
-    act(() => mocks.events!.onSessionStatus({ session_id: TOPIC, agent_status: 'running' }));
+    act(() => mocks.events!.onTurnStart({ session_id: 'ses_other' }));
+    expect(mocks.composer!.busy).toBe(false);
+    act(() => mocks.events!.onTurnStart({ session_id: 'ses_cso' }));
     await waitFor(() => expect(mocks.composer!.busy).toBe(true));
+    mocks.api.listSessionQueue.mockClear();
+    act(() => mocks.events!.onQueueUpdated({ session_id: 'ses_cso' }));
+    expect(mocks.api.listSessionQueue).toHaveBeenCalledWith(TOPIC, { cache: false });
+    mocks.api.getSession.mockClear();
+    act(() => mocks.events!.onSessionActivity({ session_id: 'ses_cso', event: 'updated', title: 'Not this room' } as never));
+    await waitFor(() => expect(mocks.api.getSession).toHaveBeenCalled());
+    expect(screen.queryByText('Not this room')).toBeNull();
+    mocks.api.getTurnState.mockResolvedValue(state('idle'));
+    act(() => mocks.events!.onTurnEnd({ session_id: 'ses_cso' } as never));
+    await waitFor(() => expect(mocks.composer!.busy).toBe(false));
   });
 
   it('offers no mention, which a partner could not be sent', async () => {

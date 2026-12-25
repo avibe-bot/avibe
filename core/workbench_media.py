@@ -489,7 +489,7 @@ def upload_cards(conn, sid, attachments):
             for row in _attachment_rows(conn, {sid}, attachments) if row['source'] == 'user_upload']
 
 
-def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) -> list[dict]:
+def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments, topic: str | None = None) -> list[dict]:
     """Resolve UI-sent attachment refs (media tokens) to agent-turn file specs.
 
     The browser only ever holds opaque tokens (never local paths); this maps each
@@ -498,27 +498,28 @@ def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) 
     the send path (→ dispatch payload) and the queue-flush path (→ rebuilt turn)
     so both carry the same uploaded files into the agent turn.
     """
-    return _resolve_attachment_specs(conn, {session_id}, attachments)
+    return [
+        {
+            "name": row.get("file_name"),
+            "token": row["token"],
+            # What the partner makes of a private file stays with the topic it was given in.
+            **({"topic_id": topic} if topic else {}),
+            "mimetype": row.get("content_type"),
+            "path": row.get("local_path"),
+            "size": row.get("size_bytes"),
+        }
+        for row in _attachment_rows(conn, {session_id}, attachments)
+    ]
 
 
 def resolve_delivery_attachments(conn: Connection, delivery, attachments) -> list[dict]:
     """The executor reads the files; only their originating history owns them."""
     if not attachments:
         return []
-    from storage import message_deliveries as store
+    from storage.rooms import topic_of
 
-    if not delivery['id'].startswith(store.TOPIC_INPUT):
-        return resolve_attachment_specs(conn, session_id=delivery['session_id'], attachments=attachments)
-    from core.partner_topics import origin
-
-    # Accepted inputs may have one merged content array and no snapshots.
-    # Authorize only the origins bound to this exact accepted Message.
-    owners = {origin(delivery)}
-    if delivery.get('message_id') and delivery.get('turn_id'):
-        owners = {origin(row) for row in store.deliveries_for_turn(conn, delivery['turn_id'])
-                  if row['message_id'] == delivery['message_id'] and row['state'] == 'accepted'}
-    owners.discard(None)
-    return _resolve_attachment_specs(conn, owners, attachments, topic=True)
+    topic = topic_of(delivery)
+    return resolve_attachment_specs(conn, session_id=topic or delivery["session_id"], attachments=attachments, topic=topic)
 
 
 def _attachment_rows(conn, owners, attachments):
@@ -532,22 +533,6 @@ def _attachment_rows(conn, owners, attachments):
         if not row or row.get("session_id") not in owners or row.get("revoked_at"):
             continue
         yield row
-
-
-def _resolve_attachment_specs(conn, owners, attachments, *, topic=False):
-    specs = []
-    for row in _attachment_rows(conn, owners, attachments):
-        specs.append(
-            {
-                "name": row.get("file_name"),
-                "token": row["token"],
-                **({"topic_id": row["session_id"]} if topic else {}),
-                "mimetype": row.get("content_type"),
-                "path": row.get("local_path"),
-                "size": row.get("size_bytes"),
-            }
-        )
-    return specs
 
 
 def file_attachments_from_specs(specs) -> list | None:
