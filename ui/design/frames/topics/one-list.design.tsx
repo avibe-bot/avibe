@@ -57,7 +57,7 @@ const words = {
   plus: pick('新建', 'New'),
   newTopic: pick('新话题', 'New topic'),
   newProject: pick('新项目', 'New project'),
-  menu: { move: pick('移到…', 'Move to…'), rename: pick('重命名', 'Rename'), pin: pick('置顶', 'Pin'), archive: pick('归档', 'Archive') },
+  menu: { move: pick('移到…', 'Move to…'), rename: pick('重命名', 'Rename'), pin: pick('置顶', 'Pin'), archive: pick('归档', 'Archive'), fork: pick('复刻话题', 'Fork topic'), hide: pick('隐藏到后台', 'Hide to background') },
   noProject: pick('不放进项目', 'No project'),
   ask: {
     title: (name: string) => pick(`移到「${name}」？`, `Move to ${name}?`),
@@ -436,7 +436,7 @@ const designFrames = frames([
     render: allOfAvibe({ firstDay: true, unread: busy, older: busyOlder }),
   },
   phone('phone-plus', '手机 · 一个加号：新话题、新项目', 844, {}, undefined, true),
-  phone('phone-row-menu', '手机 · 长按一个话题：移到…、重命名、置顶、归档', 844, { firstDay: true, open: AVIBE }, (list) => <TopicSheet topic={find(list, aChat)} words={words.menu} moveTo={HERE} />),
+  phone('phone-row-menu', '手机 · 一个话题的 ⋯ 或长按：移到…、重命名、置顶、归档，下面是复刻和隐藏', 844, { firstDay: true, open: AVIBE }, (list) => <TopicSheet topic={find(list, aChat)} words={words.menu} moveTo={HERE} />),
   phone('phone-move', '手机 · 移到…：先是「不放进项目」，然后是项目', 844, { firstDay: true, open: AVIBE }, (list) => <MoveSheet title={words.menu.move} places={places(find(list, aChat).home)} />),
   phone('phone-move-ask', '手机 · 移进别人也能看的项目之前问一次', 844, { firstDay: true, open: AVIBE }, () => (
     <MoveAsk title={words.ask.title('chainbot')} description={words.ask.text} confirm={words.ask.confirm} cancel={words.ask.cancel} />

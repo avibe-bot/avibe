@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronRight, FolderInput, Loader2 } from 'lucide-react';
 import clsx from 'clsx';
@@ -218,8 +218,8 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     }
   }, [archiveDialogOpen, onClose, restoreFocusToRow, step]);
 
-  // Exact four entries in Product's order: 移到…, rename, pin, archive.
-  // Everything else (reference, fork, visibility, ...) stays under ⋯ inside the chat.
+  // Product's order: 移到…, rename, pin, archive; under a hairline fork and hide, which
+  // the row's menu had before the one list. The rest stays under ⋯ inside the chat.
   const orderedEntries = useMemo<SessionActionDescriptor[]>(() => {
     const entries: SessionActionDescriptor[] = [];
     if (topic.capabilities.can_move && !isSessionReadOnly(topic)) {
@@ -235,10 +235,10 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     const rename = byId.get('rename');
     const pin = byId.get('pin');
     const archive = byId.get('archive');
+    const fork = byId.get('fork');
+    const visibility = byId.get('visibility');
 
-    if (rename) entries.push(rename);
-    if (pin) entries.push(pin);
-    if (archive) entries.push(archive);
+    for (const entry of [rename, pin, archive, fork, visibility]) if (entry) entries.push(entry);
     return entries;
   }, [sessionActions, t, topic]);
 
@@ -255,7 +255,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         onClose();
         return;
       }
-      if (entry.id === 'pin') {
+      if (entry.id === 'pin' || entry.id === 'fork' || entry.id === 'visibility') {
         entry.onSelect();
         closeMenu();
         return;
@@ -492,14 +492,17 @@ const TopicActionRows: React.FC<{
       {entries.map((entry, index) => {
         const Icon = entry.icon;
         const isMove = entry.id === 'move';
+        const below = index > 0 && entry.group === 'continue' && entries[index - 1].group !== 'continue';
         return (
+          <Fragment key={entry.id}>
+          {below && <div aria-hidden="true" className="my-1 h-px shrink-0 bg-border" />}
           <button
-            key={entry.id}
             ref={(node) => {
               buttonsRef.current[index] = node;
             }}
             type="button"
             disabled={entry.disabled}
+            title={entry.disabled ? entry.title : undefined}
             data-topic-action={entry.id}
             onClick={() => onSelect(entry)}
             onKeyDown={(event) => {
@@ -552,6 +555,7 @@ const TopicActionRows: React.FC<{
               <ChevronRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
             ) : null}
           </button>
+          </Fragment>
         );
       })}
     </div>
