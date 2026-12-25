@@ -87,60 +87,29 @@ import logoImg from '../../assets/logo.png';
 // already follow the theme; they are not interchangeable with the nav tokens.
 const SidebarNavRow: React.FC<{
   to: string;
-  end?: boolean;
-  active?: boolean;
+  active: boolean;
   icon: LucideIcon;
   label: string;
-}> = memo(({ to, end, active, icon: Icon, label }) => {
-  if (active !== undefined) {
-    return (
-      <Link
-        to={to}
-        aria-current={active ? 'page' : undefined}
-        className={clsx(
-          'group flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors',
-          active
-            ? 'border-(--nav-selected-border) bg-(--nav-selected-bg) text-foreground'
-            : 'border-transparent text-muted hover:bg-wash hover:text-foreground',
-        )}
-      >
-        <Icon
-          className={clsx(
-            'size-4 shrink-0',
-            active ? 'text-mint-ink' : 'text-muted group-hover:text-foreground',
-          )}
-        />
-        <span className="truncate">{label}</span>
-      </Link>
-    );
-  }
-  return (
-    <NavLink
-      to={to}
-      end={end}
-      className={({ isActive }) =>
-        clsx(
-          'group flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors',
-          isActive
-            ? 'border-(--nav-selected-border) bg-(--nav-selected-bg) text-foreground'
-            : 'border-transparent text-muted hover:bg-wash hover:text-foreground',
-        )
-      }
-    >
-      {({ isActive }) => (
-        <>
-          <Icon
-            className={clsx(
-              'size-4 shrink-0',
-              isActive ? 'text-mint-ink' : 'text-muted group-hover:text-foreground',
-            )}
-          />
-          <span className="truncate">{label}</span>
-        </>
+}> = memo(({ to, active, icon: Icon, label }) => (
+  <Link
+    to={to}
+    aria-current={active ? 'page' : undefined}
+    className={clsx(
+      'group flex items-center gap-2.5 rounded-lg border px-3 py-2 text-[13px] font-medium transition-colors',
+      active
+        ? 'border-(--nav-selected-border) bg-(--nav-selected-bg) text-foreground'
+        : 'border-transparent text-muted hover:bg-wash hover:text-foreground',
+    )}
+  >
+    <Icon
+      className={clsx(
+        'size-4 shrink-0',
+        active ? 'text-mint-ink' : 'text-muted group-hover:text-foreground',
       )}
-    </NavLink>
-  );
-});
+    />
+    <span className="truncate">{label}</span>
+  </Link>
+));
 SidebarNavRow.displayName = 'SidebarNavRow';
 
 // Session status dot colours. Maps the agent-runtime status to the user's
@@ -1164,14 +1133,15 @@ export const WorkbenchSidebar: React.FC<{ onOpenSearch?: () => void }> = memo(({
   const navigateRef = useLatestRef(navigate);
   const stableNavigate = useCallback((path: string) => navigateRef.current(path), [navigateRef]);
   const location = useLocation();
+  const activeSessionId = location.pathname.startsWith('/chat/')
+    ? location.pathname.slice('/chat/'.length)
+    : null;
+  // Settings lies over the page it was opened from, whose entry stays lit.
   const settingsOverlayOrigin = useSettingsOverlayOrigin(location);
   const surfacePathname =
     isSettingsEntryPath(location.pathname) && settingsOverlayOrigin
       ? settingsOverlayOrigin.location.pathname
       : location.pathname;
-  const activeSessionId = surfacePathname.startsWith('/chat/')
-    ? surfacePathname.slice('/chat/'.length)
-    : null;
   const surfaceActive = useRouteSurfaceActive();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const {
