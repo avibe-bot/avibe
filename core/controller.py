@@ -499,7 +499,7 @@ class Controller:
         self.runtime_work_supervisor = RuntimeWorkSupervisor(
             on_lease_lost=lambda: self.request_shutdown("service lease lost")
         )
-        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor)
+        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor, self._t)
         self._runtime_work_tokens = [
             self.runtime_work_supervisor.register(
                 RuntimeWorkLane.SESSION_DELIVERIES,

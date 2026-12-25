@@ -472,9 +472,9 @@ def _send_letter(args: argparse.Namespace) -> int:
     answers = payload.get("answers")
     answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
     if outcome == "accepted":
-        line = f"{format_sent_echo(shown, number, answers=answers)} It waits at avibe.bot for that Avibe, for up to 14 days."
+        line = f"{format_sent_echo(shown, number, answers=answers)} Its Avibe has not confirmed it yet; until then it waits at avibe.bot, for up to 14 days."
     elif outcome == "taken":
-        line = format_sent_echo(shown, number, answers=answers)
+        line = f"{format_sent_echo(shown, number, answers=answers)} Its Avibe has it."
     elif outcome == "waiting" and payload.get("attempted_at"):
         line = (
             f"Not certain: avibe.bot gave no clear answer, so {shown}/{number} may have been sent. "

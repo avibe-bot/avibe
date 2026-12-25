@@ -197,11 +197,36 @@ def test_reset_probe_reads_open_names_even_when_paused_without_creating_or_waiti
 
 
 def test_names_have_one_exact_spelling_and_no_implicit_handles():
-    for name in ("a", "", "9" * 33, "éx", "UP", "aa\n", "a_b", "-a", "a-", "postmaster", "abuse", "mailer-daemon", "noreply"):
-        with pytest.raises(mail_names.Refused):
+    for name in ("a", "", "9" * 33, "éx", "UP", "aa\n", "a_b", "-a", "a-"):
+        with pytest.raises(mail_names.Refused, match="name_invalid"):
             mail_names.check_name(name)
     for name in ("0a", "22", "0" + "-" * 30 + "1"):
         mail_names.check_name(name)
+
+
+def test_service_names_and_avibe_cannot_be_claimed_but_a_name_somebody_has_keeps_working(management_http):
+    now, data = datetime.now(timezone.utc), dict(bot="main", note="")
+    for name in ("postmaster", "hostmaster", "webmaster", "abuse", "mailer", "mailer-daemon", "noreply", "no-reply",
+                 "donotreply", "do-not-reply", "root", "avibe", "avibe-support", "my-avibe", "av-ibe"):
+        assert mail_names.reserved(name)
+        mail_names.check_name(name)  # Still a name: in a letter, in the inbox, in a friend's address.
+        with pytest.raises(mail_names.Refused, match="name_reserved"):
+            mail_names._claim(None, "main", name, None, True, now)
+    # The part behind the @ says whose they are.
+    assert not any(map(mail_names.reserved, ("support", "security", "billing", "rooty", "mailers")))
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_kind = "personal"
+    config.save()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+    with get_cached_sqlite_engine().begin() as conn:
+        # Open since before the rule: it can be renamed away and closed.
+        for name, writes in (("root", True), ("no-reply", False)):
+            conn.execute(models.mail_names.insert().values(name=name, bot="main", note="", writes_from=writes, removed=False,
+                                                           since=now.isoformat(), closed_at=None, generation=name))
+        mail_names.edit(conn, "close", dict(bot="main", name="no-reply"))
+        mail_names.edit(conn, "change", dict(data, name="root", new_name="desk"))
+        assert mail_names.writer(conn, "main") == "desk"
 
 
 def test_owner_mailbox_endpoints_refuse_without_preview_and_preserve_open_names(management_http):
