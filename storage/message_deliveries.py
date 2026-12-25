@@ -2735,11 +2735,12 @@ def terminalize_turn(
                 restart_cut=restart_cut, cancelled=cancelled,
             )
         carried = carry_accepted_inputs(conn, settled, accepted_inputs, quota_owned=bool(quota_owner))
-        if (quota_owner or outcome == "completed" or "quota_notice" in (turn.get("terminal_evidence_json") or "")
+        topic_failure = outcome == 'failed' and has_topic_input(accepted_inputs)
+        if (topic_failure or quota_owner or outcome == "completed" or "quota_notice" in (turn.get("terminal_evidence_json") or "")
                 or (turn.get("initial_delivery_id") or "").startswith("~quota_")):
             from storage import quota_episode
 
-            effect = quota_episode.finish(conn, turn, settled, accepted_inputs, quota_owner)
+            effect = quota_episode.finish(conn, turn, settled, accepted_inputs, quota_owner, topic_failure=topic_failure)
             if effect:
                 carried["quota_effect"] = effect
         if quota_owner:
@@ -4519,6 +4520,11 @@ def pending_steer_for_turn(conn: Connection, turn_id: str) -> dict[str, Any] | N
         .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(1),
     )
+
+
+def has_topic_input(rows):
+    # A steer can already be in the model's hands when its receipt is still outstanding.
+    return any(r['state'] in ('accepted', 'steering', 'reconciling_steer') and _owner_topic(r) for r in rows)
 
 
 def topic_only(conn, turn_id, *, read=False):

@@ -48,6 +48,23 @@ def is_backend_failure_notification(message_type: str | None, metadata: Any) -> 
     )
 
 
+def private_diagnostic(context: Any, turn_id: str | None = None) -> bool:
+    """Auth recovery and ordinary errors can both quote a private input, even before a steer receipt."""
+    from storage import message_deliveries as store
+    from storage.db import get_cached_sqlite_engine
+
+    spec = getattr(context, 'platform_specific', None) or {}
+    if str(spec.get('delivery_id') or '').startswith(store.TOPIC_INPUT):
+        return True
+    tid = turn_id or spec.get('turn_token')
+    target = spec.get('agent_session_target')
+    sid = spec.get('agent_session_id') or (target.get('id') if isinstance(target, dict) else None)
+    if not tid or not is_bot_session_id(sid or spec.get('workbench_session_id') or getattr(context, 'channel_id', None)):
+        return False
+    with get_cached_sqlite_engine().connect() as conn:
+        return store.has_topic_input(store.deliveries_for_turn(conn, tid))
+
+
 def _terminal_output(request: Any, output: MessageOutput | None) -> MessageOutput:
     if output is not None:
         return output
@@ -604,7 +621,8 @@ async def emit_backend_failure(
     # live behaviours switched off one at a time.
     auth_service = getattr(controller, "agent_auth_service", None)
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
-    if not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause):
+    if (not harness_run_id and callable(maybe_recover) and not is_model_hub_refusal(cause)
+            and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(
                 context,

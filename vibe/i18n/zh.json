@@ -2409,10 +2409,6 @@
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
   },
-  "partnerTopic": {
-    "quota": "{source} 额度已用完。你的消息还没有得到回答，恢复后再发一次。",
-    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。"
-  },
   "topicList": {
     "error": {
       "projectAccessDenied": "你没有权限在这个项目中创建话题。",

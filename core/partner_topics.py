@@ -206,28 +206,8 @@ def addressed(rows):
     return result
 
 
-def _quota_notice(turn, cut):
-    """Explain this ending only. A private answer never inherits the main chat's wait."""
-    from storage.quota_notices import future_reset
-
-    if (turn['terminal_outcome'] != 'failed' or turn.get('start_receipt_outcome') != 'accepted'
-            or not isinstance(cut, dict) or cut.get('cause') != 'quota_cut'
-            or cut.get('turn_id') != turn['id'] or cut.get('at') != turn['terminal_at']
-            or cut.get('backend') != turn['backend'] or not cut.get('source_id')):
-        return None
-    source = cut.get('source_label')
-    if not isinstance(source, str) or not source.strip():
-        return None
-    notice = {'source': source, 'waiting': False}
-    if future_reset(cut):
-        notice['reset_at'] = cut['reset_at']
-    return notice
-
-
-def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
-            prepared=None, quota_notice=None, person_stopped=False, answer_to=None):
+def _answer(conn, sid, source, inputs, text, *, silent=False, native=None, buttons=None, prepared=None, answer_to=None):
     from core.reply_enhancer import process_reply
-    from modules.agents.vibey.errors import error_text
 
     c = agent_sessions.c
     topic = conn.execute(select(c.metadata_json).where(c.id == sid, c.visibility == 'topic')).first()
@@ -243,36 +223,23 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
     match = [did for did in inputs if did in pending]
     if not native and not match:
         return None
-    lang = meta['language'] = pending[match[0]][1] if match else meta.get('language', 'en')
     for did in match:
         del pending[did]
     status = 'running' if pending else 'idle'
     update = agent_sessions.update().where(c.id == sid).values(agent_status=status, metadata_json=json.dumps(meta))
     row = None
-    if not silent:
-        parsed = None
-        if failed and (match or native) and (quota_notice or person_stopped):
-            from vibe.i18n import t
+    parsed = None if silent else process_reply(text, keep_file_links=True)
+    if parsed and parsed.text.strip():
+        body = parsed.text
+        if parsed.files:
+            from core.workbench_media import rewrite_agent_media
 
-            error = True
-            if quota_notice:
-                body = t('partnerTopic.quota', lang, source=quota_notice['source'])
-                content = {'quota_notice': quota_notice}
-            else:
-                body, content = t('partnerTopic.personStopped', lang), {}
-        else:
-            parsed = process_reply(text, keep_file_links=True)
-            error = failed or not parsed.text.strip()
-            body = error_text(None if failed else 'empty_response', lang) if error else parsed.text
-            if parsed.files and not error:
-                from core.workbench_media import rewrite_agent_media
-
-                body = rewrite_agent_media(conn, scope_id=None, session_id=sid, text=body, prepared=prepared)
-            options = buttons or [item.text for item in parsed.buttons]
-            content = {'quick_replies': options} if options and not error else {}
+            body = rewrite_agent_media(conn, scope_id=None, session_id=sid, text=body, prepared=prepared)
+        options = buttons or [item.text for item in parsed.buttons]
+        content = {'quick_replies': options} if options else {}
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
-            author_id=agent, author_name=handle, message_type='error' if error else 'result',
+            author_id=agent, author_name=handle, message_type='result',
             source='agent', metadata={'author_agent_id': agent, **({'answer_to': answer_to} if answer_to else {})},
             text=body, content=content, native_message_id=native)
         message_revisions.topic_receipt(conn, row, parsed)
@@ -288,15 +255,15 @@ def reply(conn, call, sid, receipt, text, reply_to, *, prepared=None):
     return speak(conn, call, sid, reply_to, text, key, native=receipt['message_id'], prepared=prepared)
 
 
-def _defer(conn, change, *, retired=None, push=True):
+def _defer(conn, change, *, retired=None):
     if change and PENDING in conn.info:
-        conn.info[PENDING].append((*change, retired, push))
+        conn.info[PENDING].append((*change, retired))
 
 
 def retire(conn, row, *, person_stopped=False):
     if sid := origin(row):
-        if change := _answer(conn, sid, row['session_id'], [row['id']], '', failed=True, person_stopped=person_stopped):
-            _defer(conn, change, retired=row['id'], push=not person_stopped)
+        if change := _answer(conn, sid, row['session_id'], [row['id']], '', silent=True):
+            _defer(conn, change, retired=row['id'])
 
 
 def _said(conn, turn):
@@ -340,23 +307,8 @@ def settle(conn, turn, rows):
     if not rooms:
         return
     facts = json.loads(turn['terminal_evidence_json'])
-    failed = turn['terminal_outcome'] != 'completed'
     text = facts.get('topic_media_text') or facts.get('result_text') or ''
-    silent = not failed and not text and facts.get('intentional_silence')
-    if silent:
-        # An answer in another topic makes an omitted topic a missed answer,
-        # not a deliberate silent end. Late receipts see earlier inputs too.
-        for sid, inputs in addressed(deliveries.deliveries_for_turn(conn, turn['id'])).items():
-            pending = conn.scalar(select(func.json_extract(agent_sessions.c.metadata_json, '$.pending_inputs'))
-                                  .where(agent_sessions.c.id == sid))
-            if inputs.difference(json.loads(pending or '{}')):
-                silent = False
-                break
-    ending = facts.get('ending')
-    quota_notice = _quota_notice(turn, ending)
-    # A system cancel can also settle as stopped. Only the originating control identifies a person.
-    person_stopped = (turn['terminal_outcome'] == 'canceled' and turn['settled_by'] == 'stopped'
-                      and ending == {'cause': 'person_stop', 'at': turn['terminal_at'], 'turn_id': turn['id']})
+    silent = turn['terminal_outcome'] != 'completed' or not text.strip()
     said = _said(conn, turn)
     for sid, inputs in rooms.items():
         for earlier in said:
@@ -364,23 +316,22 @@ def settle(conn, turn, rows):
             _defer(conn, _answer(conn, sid, turn['session_id'], heard, earlier.content_text,
                                  prepared=json.loads(earlier.media) if earlier.media else None))
             inputs = inputs - heard
-        last = dict(failed=failed, silent=silent, buttons=facts.get('topic_buttons'), prepared=facts.get('topic_media'),
-                    quota_notice=quota_notice, person_stopped=person_stopped)
+        last = dict(silent=silent, buttons=facts.get('topic_buttons'), prepared=facts.get('topic_media'))
         change = _answer(conn, sid, turn['session_id'], inputs, text, **last)
         native = f'end:{turn["id"]}'
-        if (not change and not silent and (failed or text.strip()) and len(rooms) == 1
+        if (not change and not silent and len(rooms) == 1
                 and deliveries.topic_only(conn, turn['id']) and _worked_on(conn, turn)
                 and not messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=native)):
             # A first word struck off his question; it must not swallow the result.
             change = _answer(conn, sid, turn['session_id'], (), text, native=native, **last)
-        _defer(conn, change, push=not person_stopped)
+        _defer(conn, change)
 
 
 def publish(engine, change):
     _publish(engine, *change)
 
 
-def _publish(engine, sid, status, row, retired=None, push=True):
+def _publish(engine, sid, status, row, retired=None):
     from core import message_mirror
 
     if retired:
@@ -394,10 +345,6 @@ def _publish(engine, sid, status, row, retired=None, push=True):
     try:
         with engine.connect() as conn:
             inbox = messages_service.get_inbox_session(conn, sid)
-        if not push:
-            if inbox is not None:
-                message_mirror._publish_event('inbox.session.updated', inbox)
-        else:
-            message_mirror.publish_inbox_answer(row, inbox)
+        message_mirror.publish_inbox_answer(row, inbox)
     except Exception:
         logging.getLogger(__name__).exception('Could not announce committed topic answer')

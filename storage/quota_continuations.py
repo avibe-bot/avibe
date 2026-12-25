@@ -170,7 +170,7 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         return None
     if all(row["id"].startswith(store.TOPIC_INPUT) for row in accepted):
         # The answer is the owner's alone. A continuation would go on in the
-        # shared chat; the topic has its failure sentence instead.
+        # shared chat, exposing the answer to its other readers.
         return None
     payloads = [store.execution_delivery_payload(conn, row) for row in accepted]
     first = payloads[0]

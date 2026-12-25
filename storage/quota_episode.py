@@ -325,22 +325,33 @@ def _same_wait(receipt: Row, initial: str, owner: str) -> bool:
     return receipt.get("owner") == owner or (initial.startswith("~quota_") and receipt.get("owner") == initial)
 
 
-def _held_notice(conn: Connection, turn: Row, *, existing_episode: bool) -> str | None:
+def _held_notice(conn: Connection, turn: Row, *, existing_episode=False, topic_only: bool | None = None) -> str | None:
+    from modules.agents.catalog import display_name_for_backend
     from storage import messages_service
     from storage.agent_session_rows import is_bot_session
     from vibe.i18n import t
 
     evidence = json.loads(turn["terminal_evidence_json"])
-    cut = evidence["ending"]
+    cut = evidence.get("ending") or {}
     sid = turn["session_id"]
-    if not cut.get("held_bot_ending") or not (existing_episode or is_bot_session(conn, sid)):
+    if topic_only is None and not (cut.get("held_bot_ending") and (existing_episode or is_bot_session(conn, sid))):
         return None
     notice = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
+    # Never copy a diagnostic, launch address, or the question to the shared chat.
+    meta = {"event": "backend_failure", "failure_id": notice.get("failure_id") or f"turn:{turn['id']}"}
+    if not topic_only:
+        meta["turn_id"] = turn["id"]  # Retry would put a topic-only answer in the shared chat.
+    lang = cut.get("notice_language") or evidence.get("notice_language") or "en"
+    source = cut.get("source_label")
+    if cut.get("cause") == "quota_cut" and cut.get("source_id") and isinstance(source, str) and source.strip():
+        text = t("modelHub.recovery.quota", lang, source=source)
+        if not cut.get("quota_delivery_id"):
+            meta["quota_notice"] = {"source": source, "language": lang, "reset_at": cut.get("reset_at")}
+    else:
+        text = t("vibeyAgent.error.generic", lang, backend=display_name_for_backend(turn["backend"]))
     row = messages_service.append(
         conn, scope_id=None, session_id=sid, platform="avibe", author="agent", source="agent", message_type="notify",
-        text=t("modelHub.recovery.quota", cut.get("notice_language", "en"), source=cut["source_label"]),
-        metadata={"event": "backend_failure", "turn_id": turn["id"],
-                  "failure_id": notice.get("failure_id") or f"turn:{turn['id']}"},
+        text=text, metadata=meta,
     )
     return row["id"]
 
@@ -389,7 +400,7 @@ def _release(conn: Connection, sid: str, mid: str) -> str | None:
     )["id"]
 
 
-def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: str | None) -> Row:
+def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: str | None, *, topic_failure=False) -> Row:
     """Run after the authoritative terminal CAS. A failed decision releases the original notice."""
     from storage import quota_notices
 
@@ -437,6 +448,18 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
             result = {"notice": released, "push": True}
             if released != staged:
                 return _record_effect(conn, turn, result)
+    elif topic_failure:
+        topic_only = not any(r['state'] == 'accepted' and not r['id'].startswith(store.TOPIC_INPUT) for r in inputs)
+        try:
+            with optional_step(conn):
+                if not quota_notices._notice_ids(conn, turn):
+                    staged = _held_notice(conn, turn, topic_only=topic_only)
+            if staged:
+                # No main-chat author in this Turn: never infer a push recipient from an older question.
+                result = {"notice": staged, "push": not topic_only}
+        except StepFailed:
+            logger.warning("Partner failure notice unavailable for Turn=%s", tid)
+            staged = None
     try:
         with optional_step(conn):
             if completed:

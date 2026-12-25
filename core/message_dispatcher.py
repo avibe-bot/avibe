@@ -3074,11 +3074,16 @@ class ConsolidatedMessageDispatcher:
         while len(self._harness_prompt_echo_order) > HARNESS_PROMPT_ECHO_MEMORY:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
-    def _topic_private(self, context, output):
+    def _topic_private(self, context, output, *, failure=False):
         from storage import message_deliveries as deliveries
         from storage.db import get_cached_sqlite_engine
 
         spec = context.platform_specific or {}
+        if failure and not output.detached:
+            from core.backend_failure import private_diagnostic
+
+            if private_diagnostic(context, output.metadata.get('turn_id')):
+                return True
         if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
             return False
         # The committed response is already classified in its writer. Otherwise
@@ -3200,7 +3205,8 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        topic_private = self._topic_private(context, output_semantics)
+        failure = (is_error or (canonical_type == 'notify' and output_semantics.metadata.get('event') == 'backend_failure'))
+        topic_private = self._topic_private(context, output_semantics, failure=failure)
         if topic_private and not mutates_turn_lifecycle:
             return None
 
@@ -3294,6 +3300,10 @@ class ConsolidatedMessageDispatcher:
                             }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
+                if topic_private:
+                    from core.backend_failure import _controller_language
+
+                    quota_evidence['notice_language'] = _controller_language(self.controller)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
                     output_semantics = replace(output_semantics, metadata={
                         **output_semantics.metadata,
