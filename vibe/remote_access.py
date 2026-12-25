@@ -7972,7 +7972,7 @@ def revoke_browser_session(payload: Mapping[str, Any]) -> bool:
     return recorded
 
 
-def revoke_browser_session_with_cleanup(payload: Mapping[str, Any]) -> tuple[bool, bool]:
+def revoke_browser_session_with_cleanup(payload: Mapping[str, Any], *, logout: bool = False) -> tuple[bool, bool]:
     """Durably sign one browser session out; report revocation and deferred cleanup separately.
 
     The revocation is kept until the session's absolute cap, the latest
@@ -7997,6 +7997,7 @@ def revoke_browser_session_with_cleanup(payload: Mapping[str, Any]) -> tuple[boo
             session_id,
             expires_at=expires_at,
             now=int(time.time()),
+            logout=logout,
         )
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)

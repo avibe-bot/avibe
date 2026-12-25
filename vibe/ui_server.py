@@ -3010,6 +3010,7 @@ def enforce_remote_access_cookie():
         if not identity.get('device_registered'):
             remote_access.register_device_session(config, identity, payload, request.headers)
         g.remote_session_payload = payload
+        g.proof_config = config
         g.remote_authorization_resolution = resolution
         _note_remote_path_use(identity, owner=context.is_instance_owner)
         if remote_access.session_needs_renewal(
@@ -4432,6 +4433,31 @@ def _is_conversation_prefetch_request() -> bool:
     )
 
 
+_UI_STARTED_AT = int(time.time())
+
+
+def _observe_device_proof(response, config, *, session_cookie=None, identity=None):
+    """Already authenticated. Never put proof bytes (or errors) on the auth path."""
+    try:
+        from storage import device_proofs
+        from vibe import remote_access
+
+        cloud = config.remote_access.vibe_cloud
+        if cloud.instance_kind != "personal":
+            return
+        if session_cookie is not None:
+            identity = remote_access.parse_session_identity(config, session_cookie, allow_revoked=True)
+        if identity is None or identity['_device_binding'] != remote_access.device_binding(config):
+            return
+        value = device_proofs.observe(cloud, identity, request.cookies.get(device_proofs.COOKIE), request.headers,
+                                      callback=session_cookie is not None, started=_UI_STARTED_AT)
+        if value is not None:
+            response.set_cookie(device_proofs.COOKIE, value, httponly=True, secure=True, samesite="Lax",
+                                path="/", max_age=device_proofs.LIFETIME)
+    except Exception:
+        pass  # Optional. Even the diagnostics must not include a cookie or digest.
+
+
 @app.after_request
 def renew_remote_access_cookie(response: Response) -> Response:
     # Logout handler explicitly clears the session cookie; never re-issue it.
@@ -4448,6 +4474,8 @@ def renew_remote_access_cookie(response: Response) -> Response:
         return response
     if _is_current_immutable_static_asset_request():
         return response
+    if response.status_code < 400 and getattr(g, "remote_session_payload", None) and _is_top_level_page_load():
+        _observe_device_proof(response, g.proof_config, identity=g.remote_session_identity)
     renew = getattr(g, "remote_session_renew", None)
     if not renew:
         return response
@@ -10293,6 +10321,7 @@ def remote_access_auth_callback():
         max_age=remote_access.session_cookie_max_age(session_cookie),
     )
     response.delete_cookie(REMOTE_OAUTH_COOKIE_NAME, path="/", secure=True, samesite="Lax")
+    _observe_device_proof(response, config, session_cookie=session_cookie)
     return response
 
 
@@ -11654,7 +11683,7 @@ def remote_access_logout():
     if identity is not None:
         # Read before recording: a session already signed out keeps its Push.
         signed_in = remote_access.session_identity_is_current(identity)
-        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(identity)
+        revocation_recorded, deferred = remote_access.revoke_browser_session_with_cleanup(identity, logout=True)
     if signed_in:
         body = request.json if isinstance(request.json, dict) else {}
         device_id = body.get("device_id")
@@ -11688,6 +11717,9 @@ def _clear_remote_browser_cookie(response):
 
     g.remote_session_renew = None
     g.remote_session_logout = True
+    from storage import device_proofs
+    if device_proofs.COOKIE in request.cookies:
+        response.delete_cookie(device_proofs.COOKIE, path="/", secure=True, httponly=True, samesite="Lax")
     response.delete_cookie(
         remote_access.SESSION_COOKIE_NAME,
         path="/",
