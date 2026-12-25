@@ -95,7 +95,7 @@ const STOPPED_STATUSES: ModelBotStatus[] = HEALTHY_STATUSES.map((row) =>
 );
 
 const NO_MODEL_STATUSES: ModelBotStatus[] = HEALTHY_STATUSES.map((row) =>
-  row.handle === 'pm' ? { ...row, model: null, reasoning_effort: null, state: 'interrupted', reason: 'no_model', current_source: null } : row,
+  row.handle === 'pm' ? { ...row, model: null, reasoning_effort: null, state: 'none', reason: 'no_model', current_source: null } : row,
 );
 
 const GATEWAY_OFF_STATUSES: ModelBotStatus[] = HEALTHY_STATUSES.map((row) => ({
