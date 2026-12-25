@@ -1445,9 +1445,15 @@ describe('ArchivedChatsPage (/archived)', () => {
         </I18nextProvider>,
       );
 
-      // Initial mount must fetch both pages (60 rows) before restoring scrollTop to 1200.
-      await waitFor(() => expect(screen.getByText('ret2 29')).toBeTruthy());
+      // Initial mount must fetch both pages (60 rows) and restore scrollTop to 1200
+      // synchronously when those rows commit (before paint and before passive effects).
+      let scrollWhenRowsLanded: number | null = null;
+      await waitFor(() => {
+        expect(screen.getByText('ret2 29')).toBeTruthy();
+        scrollWhenRowsLanded ??= scroller.scrollTop;
+      });
       expect(document.querySelectorAll('[data-archived-row]').length).toBe(60);
+      expect(scrollWhenRowsLanded).toBe(1200);
       expect(scroller.scrollTop).toBe(1200);
     } finally {
       scroller.remove();

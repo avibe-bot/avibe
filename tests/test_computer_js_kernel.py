@@ -22,7 +22,8 @@ from typing import Any, AsyncIterator
 import httpx
 import pytest
 
-from core import internal_server, session_turns
+from core import control_ipc, internal_server, session_turns
+from vibe import internal_client
 from core.computer_js_kernels import ComputerJsKernelManager
 from core.computer_script_sessions import ComputerScriptSessionManager
 from modules.im import MessageContext
@@ -140,19 +141,25 @@ async def _harness(
     controller.computer_script_sessions = ComputerScriptSessionManager(controller.session_turns)
     controller.computer_js_kernels = ComputerJsKernelManager(
         controller.computer_script_sessions,
-        endpoint_resolver=lambda: {"transport": "unix", "socket_path": str(socket_path)},
+        endpoint_resolver=lambda: internal_client.control_endpoint_payload(
+            internal_client.resolve_control_endpoint(socket_path)
+        ),
         node_resolver=lambda: Path(NODE),
         status_reader=lambda: SimpleNamespace(status=holder["h"].status, reason=None),
         **manager_options,
     )
     # create_app reuses these owners and wires the Turn-end listener.
-    app = internal_server.create_app(controller)
-    server = uvicorn.Server(uvicorn.Config(app, uds=str(socket_path), log_level="warning", lifespan="off"))
-    serving = asyncio.create_task(server.serve())
+    host = control_ipc.PosixUnixSocketHost(socket_path)
+    bound = host.bind()
+    host.publish(bound)
+    app = internal_server.create_app(controller, instance_id=host.instance_id, bearer_token=host.bearer_token)
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
+    serving = asyncio.create_task(server.serve(sockets=[bound.listener]))
     while not server.started:
         await asyncio.sleep(0.01)
     transport = httpx.AsyncHTTPTransport(uds=str(socket_path))
-    async with httpx.AsyncClient(transport=transport, base_url="http://controller", timeout=30) as client:
+    headers = internal_client.resolve_control_endpoint(socket_path).headers
+    async with httpx.AsyncClient(transport=transport, base_url="http://controller", headers=headers, timeout=30) as client:
         harness = _Harness(controller, client)
         holder["h"] = harness
         try:
@@ -161,6 +168,7 @@ async def _harness(
             await harness.close()
             server.should_exit = True
             await serving
+            host.cleanup(bound)
             shutil.rmtree(socket_directory, ignore_errors=True)
 
 

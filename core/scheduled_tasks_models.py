@@ -1208,8 +1208,12 @@ class TaskExecutionRequest:
         compare=False,
     )
 
+    # Admission response only; never serialize the recipient's current card with the Run.
+    message_when: str | None = field(default=None, repr=False, compare=False)
+
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(replace(self, observed_activation_identity=None))
+        payload.pop('message_when', None)
         payload.pop("observed_activation_identity", None)
         return payload
 

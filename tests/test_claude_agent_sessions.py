@@ -2850,6 +2850,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Claude Code quit unexpectedly", persist.call_args.args[2])
         terminal_call = controller.emit_agent_message.await_args
         self.assertIn("SIGABRT", terminal_call.kwargs["terminal_error"])
+        self.assertIs(terminal_call.kwargs["output"].metadata["process_ended"], True)
         self.assertFalse(agent._pending_requests.get(composite_key))
 
     async def test_receiver_eof_contained_teardown_skips_durable_failure_row(self):
