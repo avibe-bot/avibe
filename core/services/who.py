@@ -1224,6 +1224,28 @@ class Roster:
             return out
         return self.everyone(all_rows=all_rows)
 
+    def _all_live_ids(self) -> set[str]:
+        """All live Session ids from live-only partial indexes, uncapped for search."""
+        try:
+            live = set(quota_waits.candidates(self.conn, None))
+        except Exception:
+            logging.getLogger(__name__).warning("Quota wait view unavailable for search candidates")
+            live = set()
+        for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
+            live.update(
+                r["session_id"]
+                for r in self.query(f"SELECT session_id FROM session_turns WHERE {predicate}")
+            )
+        for state in ("queued", "pending", "running", "processing"):
+            live.update(
+                r["session_id"]
+                for r in self.query(
+                    f"SELECT DISTINCT session_id FROM agent_runs WHERE status=? AND session_id IS NOT NULL AND {_TURN_RUN}",
+                    state,
+                )
+            )
+        return live
+
     def search(self, query: str, *, all_rows: bool = False) -> dict:
         """Search strictly the caller's visible projection across all Sessions active in the last 24h (or live)."""
         words = [word.casefold() for word in query.split() if word]
@@ -1239,7 +1261,7 @@ class Roster:
                 cutoff,
             )
         }
-        _, _, live = self._activity_sets(cutoff)
+        live = self._all_live_ids()
         if self.caller and (caller_row := self.session(self.caller)):
             activity.setdefault(self.caller, caller_row["last_active_at"] or caller_row["created_at"])
         candidates = [
@@ -1249,7 +1271,11 @@ class Roster:
         ]
         batch = _DetailBatch()
         self._prefetch_sessions(candidates)
-        valid_rows = [row for sid in candidates if (row := self._sessions.get(sid)) is not None]
+        valid_rows = [
+            row
+            for sid in candidates
+            if (row := self._sessions.get(sid)) is not None and row["status"] == "active"
+        ]
         self._prefetch_own(valid_rows, batch)
         fresh_sids = {
             row["id"] for row in valid_rows if (own := self.own(row, _batch=batch)) and not own["possibly_stale"]

@@ -1258,8 +1258,11 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
     #    excludes `last` reply, raw messages, and private topics, and skips dangling live Runs without a Session!
     with BotService() as bots, bots.engine.begin() as conn:
         message(conn, "ses_6h", "m_reply_only", "result", "reply-only-needle", recent_2h)
-        # Dangling live Run pointing to a deleted Session must not crash search.
+        # Dangling live Run pointing to a deleted Session, and archived Session with in-flight Run, must not appear.
         run(conn, "r_dangling", "ses_deleted_missing", "agent_run", "running", None)
+        session(conn, "ses_archived_live", at=(now - timedelta(hours=1)).isoformat())
+        conn.exec_driver_sql("UPDATE agent_sessions SET status='archived', title='ArchivedLiveNeedle' WHERE id='ses_archived_live'")
+        run(conn, "r_arch_live", "ses_archived_live", "agent_run", "running", None)
         # Seed 105 newer Sessions so a 106th Session with "beyondcap" in its title sits past the 100-row --all cap.
         for i in range(105):
             sid = f"ses_pad_{i:03d}"
@@ -1276,6 +1279,7 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
     code, out = invoke("--q", "ses_pad_")
     assert code == 0 and "55 more matches not shown." in out
     assert invoke("--q", "reply-only-needle") == (0, "Nothing found.\n")
+    assert invoke("--q", "ArchivedLiveNeedle") == (0, "Nothing found.\n")
     assert invoke("--q", "raw-secret-needle-never-projected") == (0, "Nothing found.\n")
     assert invoke("--q", "SecretTopicPhrase") == (0, "Nothing found.\n")
     assert topic_id not in out

@@ -4715,6 +4715,13 @@ def _who_read_result(
     return False, render(payload)
 
 
+def _who_not_found(exc: Exception, args) -> str | None:
+    """The one plain sentence for an unknown address, the same from the running service and from here."""
+    if isinstance(exc, TaskCliError) and exc.code == "not_found" and not getattr(args, "json", False):
+        return str(exc)
+    return None
+
+
 def cmd_who(args) -> int:
     from core.services.who import Roster, WhoNotFound, set_line
     from vibe.who_output import render
@@ -4780,14 +4787,11 @@ def cmd_who(args) -> int:
             print(render(payload))
         return 0
     except Exception as exc:
-        if isinstance(exc, WhoNotFound):
-            if not setting and not getattr(args, "json", False):
-                print(str(exc), file=sys.stderr)
-                return 1
-            exc = TaskCliError(str(exc), code='not_found')
-        elif isinstance(exc, TaskCliError) and exc.code == "not_found" and not setting and not getattr(args, "json", False):
-            print(str(exc), file=sys.stderr)
+        if not setting and (sentence := _who_not_found(exc, args)):
+            print(sentence, file=sys.stderr)
             return 1
+        if isinstance(exc, WhoNotFound):
+            exc = TaskCliError(str(exc), code='not_found')
         _print_task_error(exc, help_command=help_command)
         return 1
 
