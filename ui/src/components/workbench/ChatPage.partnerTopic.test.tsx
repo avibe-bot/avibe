@@ -423,6 +423,17 @@ describe('a topic with a partner', () => {
         await waitFor(() => expect(mocks.api.removeQueuedMessage).toHaveBeenCalledExactlyOnceWith(TOPIC, 'u1', { quiet: true }));
       });
 
+      it('goes when the new one stands here, also if it was known to be unsent before its row was', async () => {
+        mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+        mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+        await screen.findByText('I looked.');
+        act(() => mocks.events!.onMessageUpdated(mine({ unsent: true })));
+        act(() => mocks.events!.onMessageNew(mine({ delivery_pending: true })));
+        act(() => mocks.events!.onMessageNew({ ...mine({ metadata: { client_message_id: 'resend:u1' } }), id: 'u2' }));
+        expect(unsent()).toBeNull();
+        expect(screen.getAllByText('Can you hear me?')).toHaveLength(1);
+      });
+
       it('sends a spoken message again as a spoken one', async () => {
         mocks.apiFetch.mockResolvedValue(accepted());
         mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });

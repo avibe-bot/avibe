@@ -1472,22 +1472,26 @@ export const ChatPage: React.FC = () => {
     else if (!removedRowsRef.current.has(id)) goneRowsRef.current.delete(id);
     setGoneRows(new Set(goneRowsRef.current));
   }, []);
+  const settledRows = useMemo(() => (
+    loadedRows.some((row) => row.delivery_pending && settledEarly.has(row.id))
+      ? loadedRows.map((row) => (row.delivery_pending && settledEarly.has(row.id)
+        ? { ...row, delivery_pending: undefined, ...(settledEarly.get(row.id) === 'unsent' ? { unsent: true } : {}) }
+        : row))
+      : loadedRows
+  ), [loadedRows, settledEarly]);
+  // Not on a saved copy: nothing reaches the instance from there.
+  const canSettleUnsent = partnerTopic && writable && offlineSessionId !== sessionId;
   // Sent again already, from here or another page: the new row speaks for both, also when the answer
   // to that send was lost.
   const resentRows = useMemo(() => {
-    const sent = new Set(loadedRows.map(clientMessageIdOf).filter((id) => id?.startsWith(RESEND_ID_PREFIX)));
+    const sent = new Set(settledRows.map(clientMessageIdOf).filter((id) => id?.startsWith(RESEND_ID_PREFIX)));
     return sent.size === 0 ? NO_IDS
-      : new Set(loadedRows.filter((row) => row.unsent && sent.has(RESEND_ID_PREFIX + row.id)).map((row) => row.id));
-  }, [loadedRows]);
+      : new Set(settledRows.filter((row) => row.unsent && sent.has(RESEND_ID_PREFIX + row.id)).map((row) => row.id));
+  }, [settledRows]);
   const transcriptRows = useMemo(() => {
     const away = (row: WorkbenchMessage) => goneRows.has(row.id) || resentRows.has(row.id);
-    const rows = loadedRows.some(away) ? loadedRows.filter((row) => !away(row)) : loadedRows;
-    return rows.some((row) => row.delivery_pending && settledEarly.has(row.id))
-      ? rows.map((row) => (row.delivery_pending && settledEarly.has(row.id)
-        ? { ...row, delivery_pending: undefined, ...(settledEarly.get(row.id) === 'unsent' ? { unsent: true } : {}) }
-        : row))
-      : rows;
-  }, [loadedRows, settledEarly, goneRows, resentRows]);
+    return settledRows.some(away) ? settledRows.filter((row) => !away(row)) : settledRows;
+  }, [settledRows, goneRows, resentRows]);
   // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
   // come from the strip's rows, which already leave out what the transcript shows.
   const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
@@ -3311,7 +3315,8 @@ export const ChatPage: React.FC = () => {
         || (text !== '' && row.author === 'user' && !uncertain.known.has(row.id) && `\n${row.text ?? ''}\n`.includes(`\n${text}\n`))) : -1;
       const answered = heldAt >= 0 && messagesRef.current.slice(heldAt + 1).some((row) => row.author === 'agent');
       const refused = queueRowsRef.current.some((row) => isUnconfirmedRow(row) && clientMessageIdOf(row) === uncertain?.clientId)
-        || messagesRef.current.some((row) => row.unsent && clientMessageIdOf(row) === uncertain?.clientId);
+        || messagesRef.current.some((row) => (row.unsent || settledEarly.get(row.id) === 'unsent')
+          && clientMessageIdOf(row) === uncertain?.clientId);
       const clientId = fixedClientId ?? (
         uncertain?.same === sameSend && !answered && !refused && Date.now() - uncertain.at <= SAME_SEND_MS
           ? uncertain.clientId
@@ -4039,13 +4044,13 @@ export const ChatPage: React.FC = () => {
   // An old row whose new one stands here is only tidied away, once.
   const tidiedRef = useRef(new Set<string>());
   useEffect(() => {
-    if (!sessionId || !writable) return;
+    if (!sessionId || !canSettleUnsent) return;
     for (const id of resentRows) {
       if (tidiedRef.current.has(id) || goneRowsRef.current.has(id)) continue;
       tidiedRef.current.add(id);
       void dismissSentAgain(sessionId, id);
     }
-  }, [dismissSentAgain, goneRows, resentRows, sessionId, writable]);
+  }, [canSettleUnsent, dismissSentAgain, goneRows, resentRows, sessionId]);
   const removeUnsent = useCallback(
     async (item: WorkbenchMessage) => {
       if (!sessionId || goneRowsRef.current.has(item.id)) return;
@@ -5046,8 +5051,6 @@ export const ChatPage: React.FC = () => {
     [heardByName, heardByAvatar, sessionTitle, t],
   );
   const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
-  // Not on a saved copy: neither could reach the instance.
-  const canSettleUnsent = partnerTopic && writable && offlineSessionId !== sessionId;
   const canShowRoutePicker = Boolean(writable && !partnerTopic && !(isBotTarget && !canManageBots));
   const composeActions = useMemo(
     () =>

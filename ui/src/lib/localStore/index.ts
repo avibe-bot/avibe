@@ -992,6 +992,7 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
       const writtenBySession = new Map<string, WorkbenchMessage[]>();
       const movedOutSessions = new Set<string>();
+      const removedBySession = new Map<string, string[]>();
 
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i]!;
@@ -1013,7 +1014,7 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
           tombstones.put({ id: row.id, sessionId, observedAt: ticket.observedAt } satisfies Tombstone);
           if (existing) {
             write.sessionDelta.set(existing.sessionId, (write.sessionDelta.get(existing.sessionId) ?? 0) - existing.bytes);
-            movedOutSessions.add(existing.sessionId);
+            removedBySession.set(existing.sessionId, [...(removedBySession.get(existing.sessionId) ?? []), row.id]);
           }
           continue;
         }
@@ -1055,12 +1056,20 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       for (const sessionId of writtenBySession.keys()) {
         finalRangesBySession.set(sessionId, rangesBySession.get(sessionId)?.ranges ?? []);
       }
-      return { writtenBySession, finalRangesBySession, movedOutSessions, sessionHasChrome };
+      return { writtenBySession, finalRangesBySession, movedOutSessions, removedBySession, sessionHasChrome };
     });
 
     if (!committed) continue;
-    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0) wroteAny = true;
+    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0 || committed.removedBySession.size > 0) wroteAny = true;
     if (generation === hotGeneration && getLocalSnapshotPrincipal() === reader) {
+      for (const [removedFrom, gone] of committed.removedBySession) {
+        // Out of memory at once, and out of a read that began before this: it finds a newer patch.
+        hotPatches.set(removedFrom, (hotPatches.get(removedFrom) ?? 0) + 1);
+        const held = hot.get(removedFrom);
+        if (!held) continue;
+        hot.set(removedFrom, { ...held, messages: held.messages.filter((message) => !gone.includes(message.id)) });
+        refreshHot(removedFrom);
+      }
       for (const movedSessionId of committed.movedOutSessions) {
         if (hot.has(movedSessionId)) refreshHot(movedSessionId);
       }
