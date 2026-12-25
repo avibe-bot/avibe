@@ -1,5 +1,7 @@
 name: Publish npm package
 
+# publish.yml starts this on a stable release tag once PyPI has that version. The tag names the
+# version published; the one in npm/avibe/package.json is never used.
 on:
   workflow_dispatch:
 
@@ -15,10 +17,15 @@ jobs:
       - name: Validate npm publish ref
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" != refs/heads/master && ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo '::error::npm publish requires master or a vX.Y.Z release tag.'
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo '::error::npm publish requires a vX.Y.Z release tag.'
             exit 1
           fi
+          echo "VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+
+      - name: Require the release on PyPI
+        # The launcher installs Avibe from there; a new release can take a moment to appear.
+        run: curl -fsS --retry 20 --retry-all-errors --retry-delay 15 -o /dev/null "https://pypi.org/pypi/avibe-os/$VERSION/json"
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -47,4 +54,10 @@ jobs:
 
       - name: Publish @avibe/cli
         working-directory: npm/avibe
-        run: npm publish --access public
+        run: |
+          if [ "$(npm view "@avibe/cli@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "@avibe/cli@$VERSION is already published."
+            exit 0
+          fi
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          npm publish --access public

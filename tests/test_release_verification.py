@@ -1151,6 +1151,13 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     dispatch = _step(stable, "Dispatch desktop Stage 2")
     assert dispatch["env"]["RELEASE_TAG"] == "${{ needs.resolve-tag.outputs.tag }}"
     assert dispatch["env"]["SOURCE_SHA"] == "${{ needs.resolve-tag.outputs.source_sha }}"
+    # npm's launcher installs Avibe from PyPI, so it follows that publication, for stable tags only.
+    launcher = _job("publish.yml", "dispatch-npm-launcher")
+    assert "publish-avibe-os" in launcher["needs"]
+    assert launcher["if"] == stable["if"]
+    dispatch = _step(launcher, "Dispatch @avibe/cli at this version")
+    assert dispatch["env"]["RELEASE_TAG"] == "${{ needs.resolve-tag.outputs.tag }}"
+    assert dispatch["run"].endswith('publish_npm.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG"')
     assert set(stage2) == {
         "stage-macos", "windows-uia", "windows-withheld",
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",

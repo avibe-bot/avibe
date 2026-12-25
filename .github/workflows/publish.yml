@@ -801,3 +801,16 @@ jobs:
         run: |
           gh workflow run desktop-release.yml --repo "$GITHUB_REPOSITORY" --ref master \
             -f tag="$RELEASE_TAG" -f source_sha="$SOURCE_SHA"
+
+  dispatch-npm-launcher:
+    needs: [resolve-tag, publish-avibe-os]
+    if: needs.resolve-tag.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch @avibe/cli at this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: gh workflow run publish_npm.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG"

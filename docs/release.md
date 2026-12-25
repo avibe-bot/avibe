@@ -426,6 +426,12 @@ Before pushing a stable tag, check on its RC's exact commit without publishing:
   (`vibe-remote`) trusted publishers match this repo, `publish.yml`, and their
   respective environments and tag access. No PyPI API-token secret is used;
   do not run a publish job to test the binding.
+- **npm:** After PyPI, `publish.yml` dispatches `publish_npm.yml` on the stable
+  tag, which publishes the `@avibe/cli` launcher at that version, without a
+  separate approval; RCs publish nothing there. The `npm` environment admits
+  only `v*` tags, and npm's trusted publisher names this repo,
+  `publish_npm.yml`, `npm` and direct `npm publish`. A failure leaves the
+  previous launcher, which still installs the latest stable: rerun it on the tag.
 - **Desktop signing:** Check `DESKTOP_UPDATER_STABLE=true` and
   `DESKTOP_UPDATER_PUBLIC_KEY` against `desktop/updater/public-key.txt`. In
   GitHub Settings check that `desktop-updater` has `TAURI_SIGNING_PRIVATE_KEY`,
