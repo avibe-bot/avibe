@@ -281,10 +281,12 @@ def _engine_adds_drop_block(full: dict) -> bool:
     On a delta CPA no longer sees the signed blocks that caused it to derive the create's fixed fields.
     Never invent this policy for unknown models, disabled thinking, explicit bindings or forced tool use.
     """
-    model = full["model"].lower().rsplit("/", 1)[-1].split("[", 1)[0]
+    model = full["model"].strip().lower().rsplit("/", 1)[-1].split("[", 1)[0]
     # Only identify provider IDs whose wire capability is known. Other models still try threads normally.
     families = (
         "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-fable-5-2",
         "claude-fable-5.2",
         "claude-fable-5-1",
@@ -301,7 +303,7 @@ def _engine_adds_drop_block(full: dict) -> bool:
     if not isinstance(thinking, dict) or "block_binding" in thinking:
         return False
     if thinking.get("type") != "adaptive" and not (
-        thinking.get("type") == "enabled" and ("opus" in model or "fable" in model)
+        thinking.get("type") == "enabled" and (model == "claude-opus-5-5" or model.startswith("claude-fable-"))
     ):
         return False
     choice = full.get("tool_choice")

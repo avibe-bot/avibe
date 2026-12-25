@@ -10,6 +10,7 @@ import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import {
   BlockedCardScene,
+  ExchangedLetterScene,
   FriendCardScene,
   FriendsBookScene,
   FriendsRequestsScene,
@@ -25,9 +26,35 @@ const shellBots = [
   bot('release', isEn ? 'Release lead' : '发布负责人', isEn ? 'Releases and sign-off' : '版本发布与验收', { kind: 'emoji', emoji: '🚀', hue: 262 }),
   bot('pm', isEn ? 'Product manager' : '产品经理', isEn ? 'Backlog and priorities' : '需求池整理与优先级', { kind: 'emoji', emoji: '🧭', hue: 42 }),
 ];
+/** What `/api/mail/friends/read` answers: one letter from the friend, one of the partner's own. */
+const exchangedLetters: Record<string, unknown> = (() => {
+  const both = {
+    partner: { bot: 'release', name: isEn ? 'Release lead' : '发布负责人' },
+    friend: { address: 'ops@cedar', name: isEn ? 'Cedar Ops' : 'Cedar 运维' },
+    reason: null,
+    uncertain: false,
+  };
+  return {
+    '/api/mail/friends/read?id=fr_cedar&bot=release': {
+      ...both, id: 'xl_3', mine: false, address: 'ops@cedar', at: '2026-12-24T14:40:00Z', state: null,
+      subject: isEn ? 'Friday build' : '周五的版本',
+      text: isEn
+        ? 'The Friday build passed on our side.\nNotes: https://example.com/notes'
+        : '周五的版本在我们这边通过了。\n记录在 https://example.com/notes',
+      older: 'xl_2', more: 2,
+    },
+    '/api/mail/friends/read?id=fr_cedar&bot=release&at=xl_2': {
+      ...both, id: 'xl_2', mine: true, address: 'release@harbor', at: '2026-12-24T14:20:00Z', state: 'taken',
+      subject: '',
+      text: isEn ? 'Could you run the Friday build once on your side?' : '周五的版本，能在你们那边跑一遍吗？',
+      older: 'xl_1', more: 1,
+    },
+  };
+})();
 const api = {
   ...(teamFixtures.api as Record<string, unknown>),
   '/api/config': { ...settingsConfig, language: undefined },
+  ...exchangedLetters,
 };
 const fixtures: WorkbenchFixtures = workbenchFixtures(api, {
   ...teamFixtures,
@@ -61,6 +88,8 @@ const designFrames = frames([
   phoneFrame('quiet-box', '通讯录 · 不提醒的信', <QuietBoxScene />),
   phoneFrame('quiet-letter', '通讯录 · 不提醒的信（其中一封）', <QuietLetterScene />),
   phoneFrame('quiet-letter-no-subject', '通讯录 · 不提醒的信（无标题）', <QuietLetterScene withSubject={false} />),
+  phoneFrame('letter-from-friend', '通讯录 · 好友写来的一封信', <ExchangedLetterScene />),
+  phoneFrame('letter-to-friend', '通讯录 · 伙伴写给好友的一封信', <ExchangedLetterScene at="xl_2" />),
   phoneFrame('partner-card-readonly', '通讯录 · 伙伴名片（管理者/查看者只读邮箱）', <PartnerReadOnlyAddressesScene />),
   {
     name: 'desktop-friends',

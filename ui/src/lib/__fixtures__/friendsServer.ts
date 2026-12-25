@@ -298,6 +298,10 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       rt.checkRefusal('count', makeError);
       return toCountSnapshot(state);
     },
+    // This fake keeps no letters; a test that opens one answers the path itself.
+    readLetter: async () => {
+      throw makeError(409, { error: 'changed' });
+    },
     getFriends: async () => {
       rt.checkRefusal('list', makeError);
       return toFriendsSnapshot(state);

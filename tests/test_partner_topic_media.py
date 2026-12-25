@@ -153,7 +153,6 @@ async def test_read_for_a_topic_does_not_publish_the_image(talk, partner, manage
     from core.agent_core.messages import ToolCallBlock
     from core.agent_core.tools.read import ReadTool
     from modules.agents.base import AgentRequest
-    from storage import message_deliveries as store
     from tests.agent_core.fakes import assistant
     from tests.test_partner_topic_talk import _as_agent
 
@@ -265,13 +264,9 @@ async def test_a_word_hosts_its_files_once_and_carries_no_controls(talk, managem
 
 
 @pytest.mark.parametrize('name', ['image.png', 'IMG_1234.png', 'Screenshot 2026-01-01.png'])
-def test_unnamed_image_has_no_english_title_but_invites_the_partner_once(talk, name):
-    from storage import message_deliveries as store
-
-    _, owner, wakes = talk
+def test_unnamed_image_has_no_english_title(talk, name):
+    _, owner, _ = talk
     sid = create(owner)
     pic = upload(owner, sid, name, 'image/png', _png_bytes(3, 4))
     assert post(owner, sid, [pic]).status_code == 202
     assert not owner('GET', f'/api/sessions/{sid}').get_json()['title']
-    send(owner, sid, 'Second')
-    assert [bool((store.delivery_admission_context(row) or {}).get('untitled_topic')) for row in wakes] == [True, False]

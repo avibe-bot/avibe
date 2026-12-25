@@ -11,9 +11,11 @@ from typing import Any, Mapping
 import unicodedata
 import uuid
 
-_HELP = """usage: vibe send ADDRESS [--text-file FILE] [--no-reply] [--when {now,next,later}]
+_HELP = """usage: vibe send [--edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
   ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), or product/50414 to answer that message
+  --edit            replace your latest message to the user in a topic, until they write below it; notifies nobody
+  --withdraw        take message N back: your latest one in a topic, or one the other has not read yet
   --text-file FILE  read the text from a UTF-8 file instead
   --no-reply        no answer and no read receipt wanted
   --when now        joins the running Turn, or starts one (default)
@@ -31,7 +33,7 @@ _HELP_MAILBOX = _HELP.replace(
 ).replace(
     "sesr3l8q5w2n7 (a Session), or product/50414",
     "sesr3l8q5w2n7 (a Session), qa@harbor (a friend on another Avibe), or product/50414",
-)
+).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
 #: Single shared confirmation echo for every ``vibe send`` (Session and partner room alike).
@@ -40,6 +42,7 @@ SENT_ECHO = "Sent as {address}/{number}{answering}."
 #: Room refusal sentences (Piece A / ``speaks_by_send``); every word lives in one catalog.
 ROOM_REFUSALS = {
     "room_not_found": "there is no topic {address}.",
+    "room_of_another": "{address} is a topic of {handle}, and only {handle} speaks there. To reach {handle}: vibe send {handle}",
     "room_no_live_turn": "{handle} can speak only while a Turn of {handle} is running.",
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
@@ -124,6 +127,9 @@ def add_send_parser(subparsers: Any) -> None:
                                    usage=_HELP.splitlines()[0].removeprefix("usage: "),
                                    exact_help=lambda: _HELP_MAILBOX if caller_has_mailbox() else _HELP,
                                    plain_error=_PARSE_ERROR, allow_abbrev=False)
+    change = parser.add_mutually_exclusive_group()
+    change.add_argument("--edit", action="store_true")
+    change.add_argument("--withdraw", action="store_true")
     parser.add_argument("address")
     parser.add_argument("extra", nargs="*", default=[])
     parser.add_argument("--text-file", metavar="FILE")
@@ -159,6 +165,8 @@ def _room_refusal_text(
     handle = str(data.get("handle") or "").strip()
     if code == "room_not_found":
         return ROOM_REFUSALS["room_not_found"].format(address=addr)
+    if code == "room_of_another":
+        return ROOM_REFUSALS["room_of_another"].format(address=addr, handle=handle)
     if code == "room_no_live_turn":
         if handle:
             return ROOM_REFUSALS["room_no_live_turn"].format(handle=handle)
@@ -290,7 +298,8 @@ def _is_own_room_target(target_name: str, speech_call: str) -> bool:
     return bool(own_handle and target_name == own_handle)
 
 
-def _try_read_text(text_file: str | None) -> tuple[str | None, str | None]:
+def _read_words(text_file: str | None) -> tuple[str, str | None]:
+    """The words given on standard input or in a file, or why there are none."""
     try:
         if text_file in (None, "-"):
             try:
@@ -304,20 +313,18 @@ def _try_read_text(text_file: str | None) -> tuple[str | None, str | None]:
             data = Path(text_file).read_bytes() if text_file else ""
         text = data.decode("utf-8") if isinstance(data, bytes) else data
     except UnicodeDecodeError:
-        return None, "Not sent: the text is not UTF-8."
+        return "", "the text is not UTF-8."
     except (OSError, ValueError) as exc:
-        return None, f"Not sent: the file cannot be read: {getattr(exc, 'strerror', None) or exc}."
-    if text.strip():
-        return text, None
-    return None, f"Not sent: {refusal_text('empty_message', '', None, '')}"
+        return "", f"the file cannot be read: {getattr(exc, 'strerror', None) or exc}."
+    return (text, None) if text.strip() else ("", refusal_text("empty_message", "", None, ""))
 
 
 def _read_text(text_file: str | None) -> str | int:
-    text, err = _try_read_text(text_file)
-    return _error(err) if err is not None else text
+    text, reason = _read_words(text_file)
+    return _error(f"Not sent: {reason}") if reason else text
 
 
-def _waiting_line(waiting: Any, remaining: Any = 0, *, today: date | None = None) -> str | None:
+def _waiting_line(address: str, waiting: Any, remaining: Any = 0, *, today: date | None = None) -> str | None:
     if not isinstance(waiting, list):
         return None
     today_date = today or datetime.now().astimezone().date()
@@ -333,7 +340,7 @@ def _waiting_line(waiting: Any, remaining: Any = 0, *, today: date | None = None
     if not shown:
         return None
     older = f" and {remaining} older" if type(remaining) is int and remaining > 0 else ""
-    return f"Still waiting there: {', '.join(shown)}{older}. To take one back: vibe outbox withdraw NUMBER"
+    return f"Still waiting there: {', '.join(shown)}{older}. To take one back: vibe send --withdraw {address}/NUMBER"
 
 
 def _is_letter_address(raw: str) -> bool:
@@ -423,8 +430,8 @@ def _send_letter(args: argparse.Namespace) -> int:
         return _error("Not sent: give one address and nothing behind it. The text goes on standard input or into --text-file.")
     if args.when != "now" or args.no_reply:
         return _error("Not sent: --when and --no-reply are for Bots and Sessions of this Avibe, not for letters.")
-    message, err = _try_read_text(args.text_file)
-    if err is not None:
+    message, reason = _read_words(args.text_file)
+    if reason:
         if not caller_has_mailbox():
             from core.send_address import AddressError, parse_address
 
@@ -433,7 +440,7 @@ def _send_letter(args: argparse.Namespace) -> int:
             except AddressError as exc:
                 if exc.code != "unknown_address":
                     return _refusal(exc.code, exc.name, exc.suffix, "")
-        return _error(err)
+        return _error(f"Not sent: {reason}")
     request = new_request("letter.send", {"address": args.address, "message": message})
     wait = OPERATION_WAIT_SECONDS.get("letter.send") or 90.0
     try:
@@ -582,12 +589,118 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     when_card = payload.get("when")
     if isinstance(when_card, str) and when_card.strip():
         print(f"{address.name}'s when: {_safe(when_card.strip())}")
-    if line := _waiting_line(payload.get("waiting"), payload.get("waiting_remaining", 0)):
+    if line := _waiting_line(address.name, payload.get("waiting"), payload.get("waiting_remaining", 0)):
         print(line)
     return 0
 
 
+#: Why a message to the user stays as it is, for ``--edit`` and ``--withdraw`` alike.
+_UNCHANGED = {
+    "not_partner": "only a Bot can change what it said to the user.",
+    "not_owner": "this Turn runs for somebody else than the owner of this Avibe.",
+    "not_running": "it can be done only while a Turn of yours is running.",
+    "stopped": "this Turn was stopped.",
+    "not_yours": "{ref} is not a message of yours to the user.",
+    "frozen": "the user has written below it.",
+    "superseded": "it is not your latest message there any more.",
+    "disabled": "topics are turned off in this Avibe, and changing a message with them.",
+    "im_not_editable": "this Turn has input from a chat app, and what you said in the main chat may stand there too.",
+    "unsupported_content": "a message with a file, a picture or a card cannot be changed, and none can be put into one.",
+    "empty": "the new text has no words to show.",
+    "too_long": "the new text has {count} characters; the limit is {limit}.",
+    "not_utf8": "the text is not UTF-8.",
+    "invalid_request": "say which message, as in product/50434.",
+    "service_unavailable": "the Avibe service did not accept the request.",
+    "deadline_expired": "the service was too busy to take it in time.",
+}
+_SAY_ANEW = frozenset({"frozen", "superseded", "im_not_editable"})
+
+
+def _is_own_room(name: str) -> bool:
+    from core.bots import bot_handle_for_session_id
+    from core.caller_context import caller_context_from_env
+    from storage.agent_session_rows import is_partner_topic
+
+    caller = caller_context_from_env()
+    return is_partner_topic(name) or bool(caller and name == bot_handle_for_session_id(caller.session_id))
+
+
+def _change(args: argparse.Namespace) -> int:
+    """``--edit`` and ``--withdraw``: the same message, by the number it got when it was sent."""
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+
+    refused = "Not withdrawn" if args.withdraw else "Not changed"
+    ref = args.address.strip()
+    name, _, number = ref.partition("/")
+    if args.extra or args.no_reply or args.when != "now" or (args.withdraw and args.text_file):
+        return _error(f"{refused}: give the message alone, as ADDRESS/NUMBER.")
+    if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
+        example = f"ADDRESS/{name}" if name.isdecimal() else f"{name or 'product'}/50434"
+        return _error(f"{refused}: say which message, as in {_safe(example)}.")
+    if not _is_own_room(name):
+        if args.withdraw:
+            from vibe.cli_box import cmd_box, parse_withdraw_target
+
+            try:
+                address, message = parse_withdraw_target(ref)
+            except argparse.ArgumentTypeError as exc:
+                return _error(f"{refused}: {exc}.")
+            return cmd_box(argparse.Namespace(box_op="outbox.withdraw", address=address, number=message))
+        return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
+                      f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
+    operation = "room.withdraw" if args.withdraw else "room.rewrite"
+    arguments = {"command": "room", "room_command": operation.partition(".")[2], "ref": ref}
+    if args.edit:
+        text, reason = _read_words(args.text_file)
+        if reason:
+            return _error(f"{refused}: {reason}")
+        arguments["text"] = text[:-2] if text.endswith("\r\n") else text.removesuffix("\n")
+    try:
+        response = internal_client.control_request_sync(
+            new_request(operation, arguments).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+    except internal_client.InternalServerUnavailable:
+        return _error(f"{refused}: the Avibe service is not running.")
+    except internal_client.InternalServerTimeout:
+        response = {"execution": "execution_unknown", "payload": {}}
+    payload = response["payload"]
+    code = str(payload.get("code") or "")
+    if response["execution"] == "execution_unknown" or code == "execution_unknown":
+        what = "withdrawn" if args.withdraw else "changed"
+        return _error(f"Not certain: no clear answer came from the service. Whether {_safe(ref)} was {what} is unknown; the same command again is safe.")
+    if payload.get("ok"):
+        if payload.get("replayed"):
+            print(f"{ref} is withdrawn already." if args.withdraw else f"{ref} says that already.")
+        else:
+            print(f"Withdrawn: {ref}. A notification already shown keeps the old words." if args.withdraw
+                  else f"Changed {ref}. The number stays; nobody was notified.")
+        return 0
+    if code == "invalid_text":
+        code = str(payload.get("reason") or "")
+    sentence = _UNCHANGED.get(code)
+    if sentence is None:
+        return _error(f"{refused}: {payload.get('error') or code or 'the request failed.'}")
+    anew = " Say it in a new message." if args.edit and code in _SAY_ANEW else ""
+    return _error(f"{refused}: " + sentence.format(ref=_safe(ref), count=payload.get("count"), limit=payload.get("limit")) + anew)
+
+
+def add_retired_room_parser(subparsers: Any) -> None:
+    """``vibe room rewrite | withdraw``: a partner with a long memory may still know it. Not listed."""
+    subparsers.add_parser("room", exact_help="This is now `vibe send --edit | --withdraw ADDRESS/N`.\n").add_argument(
+        "words", nargs=argparse.REMAINDER)
+
+
+def cmd_retired_room(args: argparse.Namespace) -> int:
+    verb, ref = (*args.words, "", "")[:2]
+    ref = _safe(ref) if ref and not ref.startswith("-") else "ADDRESS/N"
+    if verb == "withdraw":
+        return _error(f"Not withdrawn: this is now `vibe send --withdraw {ref}`.")
+    return _error(f"Not changed: this is now `vibe send --edit {ref}`, with the whole new text on standard input.")
+
+
 def cmd_send(args: argparse.Namespace) -> int:
+    if args.edit or args.withdraw:
+        return _change(args)
     if _is_letter_address(args.address) and (not (args.extra or args.when != "now" or args.no_reply) or caller_has_mailbox()):
         return _send_letter(args)
     return _send_local(args)

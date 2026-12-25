@@ -7349,6 +7349,7 @@
       "waiting": "等待重试…",
       "attempting": "正在重试…"
     },
+    "topicOpened": "开了新话题「<topic>{{topic}}</topic>」",
     "notifyLabel": "通知",
     "brokeOffLabel": "中断了",
     "retryRequested": "已重试",
@@ -11073,6 +11074,24 @@
         "failedGeneric": "没有完成，再试一次。"
       },
       "listLoadFailed": "暂时读不到好友名单，稍后再试。",
+      "exchanged": {
+        "fromFriend": "你的好友 · 地址经过验证。",
+        "waiting": "还没寄出。",
+        "uncertain": "还不知道有没有寄到。",
+        "accepted": "放在 avibe.bot 等对方。",
+        "taken": "对方的 Avibe 收下了。",
+        "noMailbox": "没寄出：对方没有邮箱。",
+        "full": "没寄出：对方满了。",
+        "refused": "没送到：对方不收。",
+        "unreadable": "没送到：对方打不开。",
+        "keyReplaced": "没送到：对方换了钥匙。",
+        "keyChanged": "没寄出：对方换了钥匙。",
+        "expired": "14 天没有确认。",
+        "notSent": "没寄出。",
+        "unknown": "不知道有没有寄到。",
+        "more_one": "更早的还有 {{count}} 封。",
+        "more_other": "更早的还有 {{count}} 封。"
+      },
       "quiet": {
         "rowLabel": "不提醒的信",
         "title": "不提醒的信",

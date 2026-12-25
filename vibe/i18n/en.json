@@ -2418,6 +2418,7 @@
     "topic": "{name} went back to the restore point from {time} and no longer remembers what was said here after it."
   },
   "partnerTopic": {
+    "opened": "Opened a new topic",
     "notSent": "A message in a topic was not sent.",
     "startFailed": "Couldn't start. A message in a topic was not sent."
   },

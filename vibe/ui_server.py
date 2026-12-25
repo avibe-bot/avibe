@@ -6753,6 +6753,7 @@ def _mail_owner(context) -> None:
 @app.post("/api/mail/friends/block", include_in_schema=False)
 @app.get("/api/mail/friends", include_in_schema=False)
 @app.get("/api/mail/friends/count", include_in_schema=False)
+@app.get("/api/mail/friends/read", include_in_schema=False)
 @app.post("/api/mail/friends/add", include_in_schema=False)
 @app.post("/api/mail/friends/answer", include_in_schema=False)
 @app.post("/api/mail/friends/withdraw", include_in_schema=False)
@@ -6778,9 +6779,9 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
-            if action in ("suggest", "letter"):
-                field = "id" if action == "letter" else "bot"
-                if len(query.multi_items()) != 1 or field not in query:
+            if fields := {"suggest": {"bot"}, "letter": {"id"}, "read": {"id", "bot", "at"}}.get(action):
+                # `at` is the one optional field. Never let a repeated one hide another.
+                if len(query.multi_items()) != len(query) or not fields - {"at"} <= query.keys() <= fields:
                     raise InstanceAuthorizationError("owner")
             elif query:
                 raise InstanceAuthorizationError("owner")
@@ -6788,7 +6789,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count", "quiet", "letter"):
+                if action not in ("suggest", "count", "quiet", "letter", "read"):
                     action = "list"
             else:
                 data = await request.load_json()
@@ -15801,14 +15802,14 @@ async def sessions_messages_create(session_id: str):
                 # Only the live Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{where.person}"
             else:
-                untitled = topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs) if where.topic else {}
+                if where.topic and topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs):
+                    # Every list that shows it hears its first name.
+                    switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None)
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
-                    admission_context={**({revision_replies.FACTS: True} if witnessed else {}), **untitled} or None,
+                    admission_context={revision_replies.FACTS: True} if witnessed else None,
                 ).delivery
-                if untitled:  # Its first words named it: every list that shows it hears so.
-                    switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
                 if witnessed:
                     try:
                         reply.freeze(conn, row, reserved_answer)

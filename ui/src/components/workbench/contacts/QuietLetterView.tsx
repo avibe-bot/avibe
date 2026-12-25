@@ -1,8 +1,6 @@
 // 「不提醒的信：其中一封」 (One quiet letter, read-only) (`spec-contacts.md`: quiet-letter 1-5, 8;
 // `kit/abilities.tsx` QuietLetter adapted to M2c blocked-friend letters).
-// Security: letter subject (optional—subjectless is normal) and body are rendered strictly as
-// plain text inside a framed `<article>` labeled with the sender's address—never Markdown,
-// never clickable links, never images loaded.
+// The letter itself is drawn by `LetterPaper`.
 // Guards against late answers after leaving the letter (`AbortController` + monotonic `reqSeqRef`),
 // preserves loaded content on a failed retry, and re-reads the letter after `changed` or no answer
 // on 「交给」 to report truthfully whether it is still waiting or already gone.
@@ -22,8 +20,8 @@ import {
   daysUntilExpiry,
   formatShortLocalDate,
   resolvePartnerDisplayName,
-  sanitizeDisplayText,
 } from './friendsModel';
+import { LetterPaper } from './LetterPaper';
 
 export interface QuietLetterViewProps {
   letterId: string;
@@ -224,8 +222,6 @@ export function QuietLetterView({
       ? t('contacts.mailFriends.quiet.letter.factsBlockedFirstUnverified')
       : t('contacts.mailFriends.quiet.letter.factsBlockedUnverified');
 
-  const cleanSubject = sanitizeDisplayText(letter.subject).trim();
-  const cleanBody = sanitizeDisplayText(letter.text);
   const daysLeft = daysUntilExpiry(letter.gone_at, letter.gone_on, now);
   const goneDate = formatShortLocalDate(letter.gone_at ?? letter.gone_on, i18n.language, now) ?? letter.gone_on;
   const autoDeleteLine =
@@ -318,76 +314,17 @@ export function QuietLetterView({
     <div className="flex w-full flex-col gap-4">
       {backButton}
 
-      <div className="flex flex-col gap-1">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          {onOpenSender ? (
-            <button
-              type="button"
-              onClick={() => onOpenSender(letter.address)}
-              className="min-w-0 break-all text-left font-mono text-base font-semibold text-foreground underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {letter.address}
-            </button>
-          ) : (
-            <span className="min-w-0 break-all font-mono text-base font-semibold text-foreground">
-              {letter.address}
-            </span>
-          )}
-          {rel ? <span className="shrink-0 text-xs text-muted">{rel}</span> : null}
-        </div>
-        <span className="text-sm text-muted">
-          {t('contacts.mailFriends.quiet.letter.writtenTo', { partner: partnerLabel })}
-        </span>
-      </div>
-
-      <p className="rounded-lg bg-field px-3 py-2.5 text-xs leading-relaxed text-muted">
-        {factsLine}
-      </p>
-
-      <article
-        data-quiet-letter-frame=""
-        aria-label={t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address: letter.address })}
-        className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0"
-      >
-        <span className="text-xs text-muted">
-          {t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address: letter.address })}
-        </span>
-        {cleanSubject ? (
-          <h3 className="break-words text-base font-semibold leading-snug text-foreground">
-            <bdi>{cleanSubject}</bdi>
-          </h3>
-        ) : null}
-        <div
-          data-quiet-letter-body=""
-          className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground"
-        >
-          <bdi>{cleanBody}</bdi>
-        </div>
-      </article>
-
-      {letter.more > 0 ? (
-        letter.older && onOpenOlderLetter ? (
-          <button
-            type="button"
-            onClick={() => onOpenOlderLetter(letter.older!)}
-            className="self-start text-xs text-muted underline-offset-4 hover:text-foreground hover:underline"
-          >
-            {t('contacts.mailFriends.quiet.letter.more', { count: letter.more })}
-          </button>
-        ) : onOpenQuietBox ? (
-          <button
-            type="button"
-            onClick={onOpenQuietBox}
-            className="self-start text-xs text-muted underline-offset-4 hover:text-foreground hover:underline"
-          >
-            {t('contacts.mailFriends.quiet.letter.more', { count: letter.more })}
-          </button>
-        ) : (
-          <span className="text-xs text-muted">
-            {t('contacts.mailFriends.quiet.letter.more', { count: letter.more })}
-          </span>
-        )
-      ) : null}
+      <LetterPaper
+        address={letter.address}
+        onOpenAddress={onOpenSender ? () => onOpenSender(letter.address) : undefined}
+        time={rel}
+        to={partnerLabel}
+        facts={factsLine}
+        subject={letter.subject}
+        text={letter.text}
+        more={letter.more}
+        onOpenMore={letter.older && onOpenOlderLetter ? () => onOpenOlderLetter(letter.older!) : onOpenQuietBox}
+      />
 
       {isHandedOver ? (
         <div

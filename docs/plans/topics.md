@@ -1,4 +1,4 @@
-# Topics Contract (T1: Store, HTTP API, Event, CLI)
+# Topics Contract (T1: Store, HTTP API, Event)
 
 ## Overview & Switches
 
@@ -63,26 +63,3 @@ If a `POST /api/topics` or `POST /api/topics/{id}/messages` commit succeeds but 
 - **Name**: `topic.updated`
 - **Payload**: `{"topic_id": "top_...", "seq": int, "direction": "in"|"out"}`
 - **Rules**: emitted only for inbound owner messages and outbound Bot replies (not rename, archive/unarchive, or mark-read). Refetch hint only; delivered to owner subscribers only.
-
-## CLI Contract (`vibe topic`)
-
-- **Boundary**: owner-only outside Agent Sessions (`owner_only` inside a Session); service-only over the private control channel, no offline SQLite fallback.
-- **Parser (`vibe/topic_cli.py`)**: `add_topic_parser` + `render_response`; `allow_abbrev=False` everywhere; `--json` on every leaf; positional `ID` maps to `args.id`.
-
-```text
-vibe topic list [--state open|archived] [--bot HANDLE] [--limit N] [--cursor TOKEN] [--json]
-vibe topic show ID [--limit N] [--before SEQ | --after SEQ] [--json]
-vibe topic new --bot HANDLE --text TEXT [--json]
-vibe topic send ID --text TEXT [--json]
-vibe topic rename ID --title TITLE [--json]
-vibe topic archive ID [--json]
-vibe topic unarchive ID [--json]
-vibe topic read ID --seq N [--json]
-```
-
-Defaults: `--state open`, `--limit 50` (1..200). `show` does not mark messages read; `read` is monotonic.
-
-- **Success (`--json`)**: `{"schema_version": 1, "ok": true, "kind": "topic.<verb>", ...}` plus HTTP result fields. `topic.new` also includes `dispatch` (same shape as `send`), and human output prints both `topic_id` and `bot_session_id`.
-- **Errors (`--json`)**: `{"schema_version": 1, "ok": false, "kind": "error", "code": "<code>", "error": "<message>", ...}`. CLI-only codes: `service_unavailable`, `owner_only`, `execution_unknown` (plus `task_command_failed` on transport/control errors).
-- **Post-commit `bot_unavailable`**: includes `saved: true`, `topic_id`, and `message_id`; human and JSON error text tells the owner the message was saved and not to resend, pointing to `vibe topic show <topic_id>`.
-- **Uncertain calls & safety**: `execution_unknown` and `task_command_failed` direct the caller to inspect state before retrying on mutations (read-only `list`/`show` may be repeated). Human output escapes `Cc`/`Cf`/`Zl`/`Zp` characters.
