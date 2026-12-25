@@ -11,10 +11,12 @@ from dataclasses import asdict
 from time import monotonic as _monotonic
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import Engine
 
 from config.v2_config import V2Config
-from core import mail_names, mail_notice
+from core import mail, mail_box, mail_names, mail_notice
 from core.bots import is_valid_handle
 from core.mail import (
     _LABEL,
@@ -128,6 +130,65 @@ def _deliver_remote(
     return payload
 
 
+def _numbered(store, session_id, args):
+    from vibe.mailboxes import availability
+    authority = mail_box.owner()
+    with store.engine.connect() as conn:
+        if not mail_names.letters_released(conn):
+            raise MailError("not_offered")
+    try:
+        config = store.config or V2Config.load(recover=False, persist_migrations=False)
+    except (OSError, ValueError):
+        raise MailError("not_paired") from None
+    if reason := availability(authority, config):
+        raise MailError(reason)
+    bot = store.require_writer(session_id)
+    name, label, answer = mail_box.parse(args.address)
+    target = Address(name, label)
+    with store._connection(history=True) as conn:
+        if label in (instance_label(config), "local"):
+            local = mail_names.recipient(conn, name)
+            raise MailError("this_avibe", bot=local, own=local == bot)
+        parent = mail_box.parent(conn, bot, f"{name}@{label}", answer) if answer else None
+    return target, parent, answer
+
+
+def _send_numbered(exchange, store, sid, target, body, parent, answer, **queue):
+    # Runs on the mail-send worker, including the read after the exchange commit.
+    reply = _deliver_remote(exchange, sid, target, str(target), "", body, parent, "send", **queue)
+    address = reply.get("to_addr", str(target)).removesuffix(mail._SUFFIX)
+    code = reply.get("outcome") or reply.get("code")
+    fields = dict(address=address)
+    if uid := reply.get("id"):
+        try:
+            with store._connection(history=True) as conn:
+                bot = mail._sender(conn, sid)
+                number = conn.scalar(select(mail.mail_numbers.c.number).join_from(
+                    mail.mail_numbers, mail.letters, mail.letters.c.id == mail.mail_numbers.c.row_id,
+                ).where(mail.letters.c.id == uid, mail.letters.c.route == "outgoing", mail.letters.c.from_bot == bot))
+        except (MailError, SQLAlchemyError):
+            number = None
+        if number is None:
+            # The exchange may have committed. Never turn a lost receipt into a refusal.
+            return dict(ok=True, outcome="unknown", **fields)
+        fields["number"] = number
+    if code not in ("accepted", "taken", "waiting", "not_confirmed", "unknown"):
+        if answer and code == "unread_answer":
+            return dict(ok=False, code=code, address=address, number=answer)
+        if answer and code in ("not_found", "reply_address"):
+            return dict(ok=False, code="wrong_answer", address=address, number=answer)
+        for key in ("hops", "max_hops", "retry_after", "name"):
+            if key in reply:
+                fields[key] = reply[key]
+        return dict(ok=False, code=code, avibe=target.label, **fields)
+    if answer:
+        fields["answers"] = answer
+    for key in ("attempted_at", "answers_quiet"):
+        if key in reply:
+            fields[key] = reply[key]
+    return dict(ok=True, outcome=code, **fields)
+
+
 def _execute(
     store: MailStore,
     session_id: str,
@@ -138,9 +199,19 @@ def _execute(
     send_executor: Any = None,
 ):
     verb = args.mail_command
-    if verb == "propose":
+    if verb in ("propose", "retract"):
         from vibe.mail_friends import propose
         return propose(store, session_id, args)
+    if verb == "letter":
+        try:
+            target, parent, answer = _numbered(store, session_id, args)
+        except MailError as exc:
+            if exc.code == "mailbox_disabled":
+                return _error_response(MailError("not_offered"))
+            address = args.address.partition("/")[0]
+            return {**_error_response(exc), "address": address, "avibe": address.partition("@")[2].removesuffix(mail._SUFFIX)}
+        deliver = functools.partial(_send_numbered, exchange, store, session_id, target, args.message, parent, answer)
+        return _submit(deliver, str(target), "send", defer_remote, send_executor)
     if verb == "addresses":
         return {"addresses": store.addresses(session_id)}
     if verb in ("send", "reply"):
@@ -204,37 +275,31 @@ def _execute(
     if is_remote:
         if exchange is None:
             return _no_exchange(fallback_to_addr)
-        if defer_remote:
-            # Acquire the dedicated pool and record queue entry here on the worker thread;
-            # _finish runs on the controller loop and must not take WarmCliStores._lock.
-            executor = send_executor() if callable(send_executor) else send_executor
-            if executor is None:
-                return _no_exchange(fallback_to_addr)
-            queued_at = _monotonic()
-            queue_budget = _remote_queue_budget(verb)
-
-            async def _finish() -> dict:
-                loop = asyncio.get_running_loop()
-                ctx = contextvars.copy_context()
-                try:
-                    future = loop.run_in_executor(
-                        executor,
-                        ctx.run,
-                        functools.partial(
-                            _deliver_remote,
-                            exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb,
-                            queued_at=queued_at, queue_budget=queue_budget,
-                        ),
-                    )
-                except RuntimeError:
-                    return _no_exchange(fallback_to_addr)
-                return await future
-
-            return _finish
-        return _deliver_remote(exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb)
+        deliver = functools.partial(_deliver_remote, exchange, session_id, remote, fallback_to_addr,
+                                    subject, args.body, reply_to, verb)
+        return _submit(deliver, fallback_to_addr, verb, defer_remote, send_executor)
     sent = store.create(session_id, to, subject, args.body, reply_to=reply_to)
     mail_notice.notify_arrival(store.engine, sent.to_bot)
     return {"id": sent.id, "message_id": sent.message_id, "hops": sent.hops}
+
+
+def _submit(deliver, address, verb, defer_remote, send_executor):
+    if not defer_remote:
+        return deliver()
+    # Acquire the pool on the worker; _finish runs on the controller loop.
+    executor = send_executor() if callable(send_executor) else send_executor
+    if executor is None:
+        return _no_exchange(address)
+    job = functools.partial(deliver, queued_at=_monotonic(), queue_budget=_remote_queue_budget(verb))
+
+    async def _finish():
+        try:
+            future = asyncio.get_running_loop().run_in_executor(executor, contextvars.copy_context().run, job)
+        except RuntimeError:
+            return _no_exchange(address)
+        return await future
+
+    return _finish
 
 
 def execute_mail(
@@ -259,6 +324,6 @@ def execute_mail(
         return _error_response(exc)
     if callable(result):
         return result
-    if "schema_version" in result:
+    if "schema_version" in result or args.mail_command == "letter":
         return result
     return {"schema_version": 1, "ok": True, "kind": f"mail.{args.mail_command}", **result}

@@ -3860,6 +3860,7 @@ pub fn run() {
             notifications::desktop_notifications_open_settings,
             updater::desktop_update_prereleases_set,
             updater::desktop_update_auto_update_set,
+            updater::desktop_update_rollback_dismiss,
             updater::desktop_update_remote_decline,
             pet::pet_ready,
             pet::pet_context_menu,

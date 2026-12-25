@@ -89,7 +89,7 @@ from storage.background import (
 )
 from storage.session_delegations import turn_took_person_input
 from vibe.i18n import t as i18n_t
-from vibe.message_types import TRANSCRIPT_COPY_KEY
+from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -4469,6 +4469,7 @@ class ConsolidatedMessageDispatcher:
                 narration.text,
                 quick_replies=[b.text for b in _written_buttons(narration.buttons, citations)] or None,
                 citations=citations,
+                metadata={UNFINISHED_KEY: existing_row_id or True} if level == "unfinished" else None,
                 presentation=decision,
             )
         # Persist the intermediate log row BEFORE the mute filter so muted

@@ -1215,10 +1215,17 @@ class Roster:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
             if not bot:
                 raise WhoNotFound(f"No Bot @<bot:{handle}>. vibe bot list shows the Bots.")
-            return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
+            card = self.bot(bot, detail=True, all_rows=all_rows)
+            from core.mail_box import describe
+            describe(self.conn, card, bot.handle, own=bot.session_id == self.caller)
+            return {"bot": card}
         if self.caller and self.session(self.caller):
             out = self.tree(all_rows=all_rows)
             tree_ids = out.pop("_ids")
+            if self.caller in self.bots:
+                from core.mail_box import describe
+                handle = self.bots[self.caller].handle
+                describe(self.conn, out["you"], handle, own=True, group=out if all_rows else None)
             if all_rows:
                 out.update(self.everyone(all_rows=True, exclude=tree_ids))
             return out

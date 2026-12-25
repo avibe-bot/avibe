@@ -18,7 +18,7 @@ from core.caller_context import (
     environment_without_caller_context,
 )
 from core.managed_skills import managed_skill_environment, managed_skill_project_base
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     mark_prewrite_recovery_required,
@@ -322,10 +322,13 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         display = t("errors.assistantRecoveryPending", language)
                     elif isinstance(failure, SelectionError) and str(failure) == "model_selection_missing":
                         display = t("errors.agentModelRequired", language, backend=self.name)
+                    output = terminal_output_for(request)
                     if s and not s.client.is_alive:
                         s.exit_failure = (detail, display)
+                        output = process_ended(output) if s.client.exited else output
                     await emit_backend_failure(
-                        self.controller, request.context, self.name, detail, display_text=display, request=request
+                        self.controller, request.context, self.name, detail, display_text=display, request=request,
+                        output=output,
                     )
                     await self._remove_ack_reaction(request)
                 elif reason == "end_turn":

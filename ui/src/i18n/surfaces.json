@@ -1391,6 +1391,7 @@
     "update.status.restartBlocked",
     "update.status.autoUpdatePaused",
     "update.status.verifying",
+    "update.status.rolledBack",
     "update.status.updated",
     "update.status.updatedTo",
     "update.status.updatedNamed",

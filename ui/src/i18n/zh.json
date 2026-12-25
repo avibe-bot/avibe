@@ -9786,6 +9786,7 @@
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",
       "autoUpdatePaused": "自动更新没有成功，已暂停。可以点「更新」再试一次。",
       "verifying": "正在确认新版本…",
+      "rolledBack": "Avibe {{version}} 没能启动，已自动换回现在这个版本，没有删除任何数据。",
       "updated": "更新已安装",
       "updatedTo": "已更新到 {{version}}",
       "updatedNamed": "{{name}} 已更新",

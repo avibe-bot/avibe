@@ -19,7 +19,7 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from storage.device_registry import pairing_retired
 from vibe.account_session_revoke import pairing_epoch
-from vibe.authorization import AuthorizationContext, require_room_owner
+from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context, require_room_owner
 from vibe.mailboxes import availability, owner_access
 from vibe.remote_access import device_binding
 from vibe.system_secrets import (
@@ -94,9 +94,15 @@ def _book(conn, store, config):
 
 
 def propose(store: MailStore, session_id: str, args) -> dict:
-    store.require_writer(session_id)
-    if (vars(args).keys() != {"mail_command", "address", "note"} or not isinstance(args.address, str)
-            or not isinstance(args.note, str)):
+    authority = current_invocation_authority() or instance_owner_context()
+    require_room_owner(authority)
+    retract = args.mail_command == "retract"
+    if retract:
+        store.caller(session_id, history=True)
+    else:
+        store.require_writer(session_id)
+    required = {"mail_command", "address"} if retract else {"mail_command", "address", "note"}
+    if vars(args).keys() != required or not all(isinstance(v, str) for v in vars(args).values()):
         raise MailError("invalid_arguments")
     with mail.transaction(store.engine, outer=config_file_lock()) as conn:
         reserve_write_lock(conn)
@@ -106,9 +112,12 @@ def propose(store: MailStore, session_id: str, args) -> dict:
             config = V2Config.load(recover=False, persist_migrations=False)
         except (OSError, ValueError):
             raise MailError("not_paired") from None
-        if reason := availability(AuthorizationContext(), config):
+        if reason := availability(authority, config):
             raise MailError(reason)
-        return settings.propose(conn, _book(conn, store, config), session_id, args.address, args.note)
+        book = _book(conn, store, config)
+        if retract:
+            return settings.retract(conn, book, session_id, args.address)
+        return settings.propose(conn, book, session_id, args.address, args.note)
 
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:

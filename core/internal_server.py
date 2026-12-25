@@ -14,7 +14,7 @@ Three properties matter:
    second uvicorn worker, no thread bridge.
 2. **Local-only.** POSIX binds a Unix socket. Windows binds an authenticated
    ephemeral listener on the literal IPv4 loopback address.
-3. **Restrictive discovery.** Unix sockets and Windows endpoint descriptors
+3. **Restrictive discovery.** Unix sockets and endpoint descriptors
    use the narrowest practical current-user permissions.
 
 The endpoint set is intentionally tiny; follow-ups can grow it without
@@ -39,6 +39,7 @@ from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
 from core import control_ipc
@@ -92,6 +93,27 @@ class _RequestBodyTooLarge(RuntimeError):
     """An internal request exceeded its route-specific hard limit."""
 
 
+def _unix_http_protocol():
+    from uvicorn.protocols.http.auto import AutoHTTPProtocol
+
+    class UnixHTTPProtocol(AutoHTTPProtocol):
+        def connection_made(self, transport):
+            super().connection_made(transport)
+            # Uvicorn copies state into each request. Share one lazy lookup
+            # across this connection, never across different connections.
+            from functools import cache
+
+            sock = transport.get_extra_info("socket")
+
+            @cache
+            def earlier_caller():
+                return control_ipc.earlier_unix_caller(sock)
+
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller}
+
+    return UnixHTTPProtocol
+
+
 def _create_controller_loop_server(config: Any) -> Any:
     """Create a uvicorn server without taking over process signal handlers."""
 
@@ -129,6 +151,41 @@ def default_socket_path() -> Path:
     return control_ipc.default_unix_socket_path()
 
 
+def _control_auth(instance_id: str, bearer_token: str):
+    """Wrap all HTTP routes, including refusals, without buffering streams."""
+
+    def middleware(app):
+        async def authenticate(scope, receive, send):
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            values = Headers(scope=scope).getlist("authorization")
+            earlier = scope.get("state", {}).get("avibe_earlier_caller")
+            if not values and earlier is not None and earlier():
+                return await app(scope, receive, send)
+            scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
+            if not (
+                separator
+                and scheme.lower() == "bearer"
+                and credential.isascii()
+                and hmac.compare_digest(credential, bearer_token)
+            ):
+                refusal = JSONResponse(
+                    status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
+                )
+                return await refusal(scope, receive, send)
+
+            async def stamped(message):
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
+                await send(message)
+
+            return await app(scope, receive, stamped)
+
+        return authenticate
+
+    return middleware
+
+
 def create_app(
     controller: "Controller",
     *,
@@ -154,35 +211,17 @@ def create_app(
         openapi_url=None,
     )
     if (instance_id is None) != (bearer_token is None):
-        raise ValueError("Windows control IPC requires both instance ID and bearer token")
+        raise ValueError("control IPC requires both instance ID and bearer token")
     if instance_id is not None and bearer_token is not None:
 
         @app.exception_handler(Exception)
-        async def _windows_control_ipc_server_error(_request: Request, _exc: Exception):
+        async def _control_ipc_server_error(_request: Request, _exc: Exception):
             return PlainTextResponse(
                 "Internal Server Error",
                 status_code=500,
                 headers={control_ipc.CONTROL_IPC_INSTANCE_HEADER: instance_id},
             )
 
-        @app.middleware("http")
-        async def _authenticate_windows_control_ipc(request: Request, call_next):
-            scheme, separator, credential = request.headers.get("authorization", "").partition(" ")
-            authorized = (
-                separator == " "
-                and scheme.lower() == "bearer"
-                and bool(credential)
-                and hmac.compare_digest(credential, bearer_token)
-            )
-            if not authorized:
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "unauthorized"},
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            response = await call_next(request)
-            response.headers[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
-            return response
     from core.skill_observability import SkillObservationRecorder
 
     skill_recorder = SkillObservationRecorder()
@@ -2575,6 +2614,9 @@ def create_app(
         in_flight=in_flight,
     )
 
+    # Last registered is outermost, including the browser channel's AccountOutput.
+    if instance_id is not None and bearer_token is not None:
+        app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
 
@@ -2616,9 +2658,7 @@ async def serve(
 ) -> None:
     """Run the internal server forever on the current event loop.
 
-    Returns when the underlying uvicorn server exits. POSIX pre-binds the
-    existing restrictive UDS endpoint. Windows pre-binds an authenticated
-    ephemeral loopback listener and atomically publishes its descriptor before
+    Both hosts pre-bind their listener and publish a private descriptor before
     uvicorn starts accepting requests.
     """
 
@@ -2646,14 +2686,17 @@ async def serve(
             log_config=None,
             access_log=False,
             loop="asyncio",
+            http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
         )
         server = _create_controller_loop_server(config)
         server.listening = getattr(controller, "_internal_server_listening", None)
-        bound = host.bind()
+        unix = isinstance(host, control_ipc.PosixUnixSocketHost)
+        bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
         try:
-            host.publish(bound)
+            if not unix:
+                host.publish(bound)
             _write_internal_server_status("ready")
             # Freeze the warmed controller heap once, by default. Armed only once this
             # listener is published, so the unfreeze command is reachable for as long

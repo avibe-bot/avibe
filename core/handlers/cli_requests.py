@@ -150,6 +150,11 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
 
 
 def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[str, Any]) -> Namespace:
+    if operation in ('letter.send', 'letter.retract', 'mail.propose'):
+        required = {'letter.send': {'address', 'message'}, 'mail.propose': {'address', 'note'}, 'letter.retract': {'address'}}
+        if arguments.keys() != required[operation] or not all(isinstance(v, str) for v in arguments.values()):
+            raise ValueError('invalid_request')
+        return Namespace(mail_command=operation.split('.')[1] if operation != 'letter.send' else 'letter', **arguments)
     if path[0] in ('inbox', 'outbox'):
         return Namespace(**arguments)  # exact schema checked by execute_box
     if path[0] == 'room':
@@ -486,6 +491,13 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
             with invocation_authority(authority):
                 try:
                     cli._require_command_path_admission(path)
+                    if request.operation in ("letter.send", "letter.retract", "mail.propose"):
+                        from core.mail_box import owner
+                        from vibe.authorization import InstanceAuthorizationError
+                        try:
+                            owner()
+                        except InstanceAuthorizationError as exc:
+                            raise cli.TaskCliError(str(exc), code=exc.code) from exc
                 except cli.TaskCliError as exc:
                     return result(cli._task_error_payload(exc), execution="not_executed"), None
                 if request.expired:
@@ -766,12 +778,12 @@ def is_allowed_fast_cli_argv(argv: list[str]) -> bool:
             if expect_value:
                 expect_value = False
                 continue
-            if token in {"--bot", "--session-id"}:
+            if token in {"--bot", "--session-id", "--q"}:
                 expect_value = True
                 continue
-            if token.startswith(("--bot=", "--session-id=")):
+            if token.startswith(("--bot=", "--session-id=", "--q=")):
                 continue
-            if token in {"--", "set"}:
+            if token in {"--", "set", "add", "remove", "-h", "--help"}:
                 return False
         return True
     return len(argv) >= 2 and (first, argv[1]) in _FAST_CLI_TWO_TOKEN_COMMANDS
@@ -877,6 +889,7 @@ async def handle_fast_cli_dispatch(
         with cli._capture_parser_io(
             stderr_encoding=stderr_encoding,
             terminal_columns=terminal_columns,
+            caller_env=caller_env,
         ) as (out_buf, err_buf):
             try:
                 args = parser.parse_args(argv)

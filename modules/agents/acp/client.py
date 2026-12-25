@@ -283,6 +283,11 @@ class AcpClient:
             raise AcpTransportError("ACP process reap unconfirmed")
 
     @property
+    def exited(self) -> bool:
+        """The process is known to have ended by itself, not merely to have stopped answering."""
+        return self._process is not None and self._process.returncode is not None
+
+    @property
     def is_alive(self) -> bool:
         if self._process is None or self._process.returncode is not None:
             return False

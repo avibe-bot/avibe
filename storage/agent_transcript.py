@@ -88,6 +88,7 @@ from core.agent_core.harness.fork import ForkPointError, fork_point, latest_cut
 from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.harness.runtime import RunTranscript
 from core.agent_core.harness.store import ContextEntry, EntryKind
+from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import (
     AssistantMessage,
     HostedRecord,
@@ -118,6 +119,7 @@ from storage.models import (
 )
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
+from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation")
 # A final response is ``result``, or ``error`` when ``final_outcome`` says it failed:
@@ -1005,6 +1007,52 @@ _STOP_TOOLS = text(
     "(SELECT count(*) FROM agent_events INDEXED BY ix_agent_events_turn_sequence_id "
     "WHERE turn_id = :tid AND event_type = 'tool_result' AND context_seq IS NOT NULL)"
 )
+
+
+_LAST_BUBBLE = text(
+    f"SELECT content_text, json_extract(metadata_json, '$.{UNFINISHED_KEY}') AS half FROM messages "
+    "WHERE session_id = :sid AND type = 'interim' ORDER BY created_at DESC, id DESC LIMIT 1"
+)
+#: A Turn tries at most six times in a row; the answer before them says whether a search is still open.
+_LAST_RESPONSES = text(
+    f"SELECT id, {MESSAGE_TURN_ID_SQL} AS turn_id, json_extract(content_json, '$.model.message') AS message "
+    "FROM messages INDEXED BY uq_messages_session_context_seq "
+    "WHERE session_id = :sid AND context_seq IS NOT NULL AND author = 'agent' ORDER BY context_seq DESC LIMIT 8"
+)
+
+
+def append_shown_half(conn: Connection, turn: Mapping[str, Any]) -> bool:
+    """The half answer a Turn ended on enters the context as the model's own, in the words the person was shown.
+
+    The response that broke off stays out of every request, as before: it can end inside a tool call or a
+    signature. This is a row of its own behind it, so nothing already sent changes. An input always follows it.
+    """
+    shown = conn.execute(_LAST_BUBBLE, {"sid": turn["session_id"]}).first()
+    if shown is None or not isinstance(shown.half, str) or not (shown.content_text or "").strip():
+        return False
+    origin = None
+    rows = conn.execute(_LAST_RESPONSES, {"sid": turn["session_id"]}).all()
+    for row in rows:
+        if row.turn_id != turn["id"]:
+            break
+        message = message_from_dict(json.loads(row.message))
+        origin = message.origin if row.id == shown.half else origin
+        if message.stop_reason not in _UNFINISHED_STOP_REASONS:
+            if pending_hosted(message):
+                return False  # A server search still open would take this row for its answer.
+            break
+    if origin is None:
+        return False  # The bubble is an earlier Turn's.
+    half = AssistantMessage((TextBlock(text=shown.content_text),), origin, "stop")
+    conn.execute(messages.insert().values(
+        id=f"half:{turn['id']}", session_id=turn["session_id"], platform="avibe", author="agent", source="agent",
+        type="assistant", content_json=json.dumps({"model": {"version": PAYLOAD_VERSION, "message": message_to_dict(half)}}),
+        # The chat already shows these words. Not the Turn's ``turn_id``: this is no work of the Turn.
+        metadata_json=json.dumps({TRANSCRIPT_COPY_KEY: "interim", "half_of_turn": turn["id"]}),
+        created_at=turn["terminal_at"], updated_at=turn["terminal_at"], read_at=turn["terminal_at"],
+        context_seq=_next_context_seq(conn, turn["session_id"]),
+    ))
+    return True
 
 
 def append_stop_fact(conn: Connection, turn: Mapping[str, Any], model_text: str, *, tools_settled: bool = False) -> bool:
