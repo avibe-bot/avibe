@@ -879,6 +879,8 @@ export const ChatPage: React.FC = () => {
   // ``working`` = a turn is in flight for this session (from our send, or any
   // other origin we observe). Drives the thinking bubble + the Send→Stop swap.
   const [working, setWorking] = useState(false);
+  // The Session he has just told to stop, until its Turn has ended: a stop may take a moment.
+  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
   // Mirror ``working`` into a ref so recovery paths (reconcile) can tell the
   // activity resync whether a turn is still in flight without re-running on it.
   const workingRef = useRef(working);
@@ -3895,8 +3897,6 @@ export const ChatPage: React.FC = () => {
   // topic that is the partner's own Session.
   const topicPartnerSessionId = topicPartner ? botForHandle(topicPartner)?.session_id ?? null : null;
   const refreshPartners = botsState.refresh;
-  // The Session he has just told to stop, until its Turn has ended: a stop may take a moment.
-  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
   const stopMessage = useCallback(async () => {
     const target = partnerTopic ? topicPartnerSessionId : sessionId;
     if (!sessionId || !target) return;
