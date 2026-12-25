@@ -11,7 +11,7 @@ from storage import message_deliveries as store, messages_service, quota_continu
 from storage.background import run_update_event_transaction
 from storage.models import agent_sessions, messages
 from tests.test_partner_topic_talk import (  # noqa: F401
-    _start_topic, accept, create, main_delivery, queue_wake, send, start, status, talk,
+    _start_topic, accept, create, main_delivery, send, start, status, talk,
 )
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quota_continuation import _evidence
@@ -163,36 +163,6 @@ def test_only_topic_agent_errors_are_unread_and_seek_the_topic_range(talk, manag
     assert owner('GET', f'/api/topic-list/row/{sid}').get_json()['row']['unread'] == 0
 
 
-@pytest.mark.asyncio
-async def test_bound_wake_quota_cut_has_only_the_run_failure_receipt(talk):
-    from types import SimpleNamespace
-    from core.delivery_evidence import DeliveryEvidence
-    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
-
-    engine, owner, _ = talk
-    sid, wake, _, context = await queue_wake(talk)
-    tid = start(engine, [wake], 'wake_cut')
-    with engine.begin() as conn:
-        assert accept(conn, tid)
-    assert _finish(engine, tid)
-    with engine.connect() as conn:
-        assert json.loads(store.get_turn(conn, tid)['terminal_evidence_json'])['ending']['cause'] == 'quota_cut'
-        assert not quota_continuations.pending(conn, 'ses_main')
-    requests = TaskExecutionStore()
-    service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
-                                   store=ScheduledTaskStore(), request_store=requests)
-    service.store.load()
-    run = requests.get_run(context.platform_specific['task_execution_id'])
-    notice = {'independent_failure_source': 'ses_main', 'failure_id': tid}
-    for _ in range(2):
-        evidence = DeliveryEvidence()
-        assert await service._emit_failure_notice(run, notice, evidence) and evidence.delivered
-    _, _, failure = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
-    assert failure['type'] == 'error' and failure['id'] == evidence.persisted_row['id']
-    assert 'quota_continuation' not in failure['content']
-    assert not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
-
-
 def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk):
     engine, owner, wakes = talk
     sid = create(owner, 'main')
@@ -215,3 +185,66 @@ def test_topic_steer_settling_after_a_main_chat_cut_never_borrows_its_wait(talk)
     assert answer['content']['quota_notice'] == {'source': 'Fixture', 'waiting': False}
     assert 'quota_continuation' not in answer['content']
     assert status(owner, sid) == 'idle'
+
+
+async def _first_word_then_work(engine, sid, tid):
+    """`reply`, and another tool begun after it: his question is struck off, the result is still to come."""
+    from storage.agent_transcript import SQLiteTranscriptStore
+    from core.agent_core.messages import ToolCallBlock
+    from tests.agent_core.fakes import assistant
+    from tests.test_avibe_rooms import reply
+
+    assert (await reply(engine, 'avibe::channel::' + sid, 'I am looking', turn=tid))['ok']
+    await SQLiteTranscriptStore(engine).append_response(
+        'ses_main', assistant('narration', calls=(ToolCallBlock('work', 'echo', {}),)), final=False, turn_id=tid)
+
+
+@pytest.mark.asyncio
+async def test_a_quota_cut_after_the_first_word_still_names_the_quota(talk, published, monkeypatch):
+    engine, owner, wakes = talk
+    monkeypatch.setattr('vibe.ui_server._request_ui_language', lambda: 'zh')
+    sid = create(owner, 'main')
+    send(owner, sid)
+    tid = start(engine, wakes)
+    with engine.begin() as conn:
+        assert accept(conn, tid)
+    from tests.test_partner_topic_talk import consume_topic
+    await consume_topic(engine, wakes[0]['id'])
+    await _first_word_then_work(engine, sid, tid)
+    assert status(owner, sid) == 'idle'
+    assert _finish(engine, tid) and not _finish(engine, tid)
+    _, first, line = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert first['text'] == 'I am looking' and line['text'] == t('partnerTopic.quota', 'zh', source='Fixture')
+    assert line['type'] == 'error' and 'private diagnostics' not in str(line)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('worked', [True, False])
+async def test_his_stop_after_the_first_word_is_named_as_his(talk, monkeypatch, worked):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from tests.test_avibe_rooms import reply
+    from tests.test_partner_topic_talk import consume_topic
+    from tests.test_quota_episode import _manager
+
+    engine, owner, wakes = talk
+    monkeypatch.setattr('vibe.ui_server._request_ui_language', lambda: 'zh')
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == 'ses_main').values(
+            agent_backend='vibey', model='fixture-model'))
+    sid = create(owner, 'main')
+    send(owner, sid)
+    gate = _manager(engine)
+    gate.controller.command_handler = SimpleNamespace(handle_stop=AsyncMock(return_value=True))
+    _, tid = await _start_topic(gate, engine, 'ses_main', wakes[0])
+    await consume_topic(engine, wakes[0]['id'])
+    if worked:
+        await _first_word_then_work(engine, sid, tid)
+    else:
+        assert (await reply(engine, 'avibe::channel::' + sid, 'I am looking', turn=tid))['ok']
+    assert (await gate.cancel('ses_main', person_stop=True))['ok']
+    with run_update_event_transaction(engine) as conn:
+        store.terminalize_turn(conn, tid, outcome='canceled', settled_by='stopped', evidence_kind='terminal_result')
+    texts = [row['text'] for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']][1:]
+    assert texts == ['I am looking', *([t('partnerTopic.personStopped', 'zh')] if worked else [])]

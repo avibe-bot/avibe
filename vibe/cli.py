@@ -271,6 +271,7 @@ class VibeArgumentParser(argparse.ArgumentParser):
         self.error_help_command = kwargs.pop("error_help_command", None)
         self.error_hint = kwargs.pop("error_hint", None)
         self.exact_help = kwargs.pop("exact_help", None)
+        self.plain_error = kwargs.pop("plain_error", None)
         super().__init__(*args, **kwargs)
 
     def format_help(self):
@@ -319,17 +320,26 @@ class VibeArgumentParser(argparse.ArgumentParser):
         # argparse reports leftover unknown flags on the root parser rather
         # than this leaf; generation promises a stable, actionable help hint.
         previous_help = self.error_help_command
+        previous_plain = self.plain_error
         if self.prog == "vibe" and parsed_args[:2] == ["vault", "generate"]:
             self.error_help_command = "vibe vault generate --help"
+        if self.prog == "vibe" and parsed_args[:1] == ["send"]:
+            self.plain_error = "Not sent: {message}. See `vibe send --help`."
         try:
             parsed = super().parse_args(parsed_args, namespace)
         finally:
             self.error_help_command = previous_help
+            self.plain_error = previous_plain
         if lifted_attribute is not None:
             setattr(parsed, lifted_attribute, lifted_command)
         return parsed
 
     def error(self, message):
+        if self.plain_error is not None:
+            from vibe.cli_send import _safe
+
+            reason = _safe(" ".join(message.splitlines())).rstrip(".")
+            self.exit(2, self.plain_error.format(message=reason) + "\n")
         payload = {
             "schema_version": 1,
             "ok": False,
@@ -3008,6 +3018,7 @@ _CLI_OMITTED_RUN_FIELDS = (
 #: ids, and copies of fields the Run prints at the top level.
 _CLI_INTERNAL_RUN_METADATA_KEYS = frozenset(
     {
+        "message_number", "message_sender", "failed_message_number", "failed_message_target",
         "delivery_intent",
         "delivery_outcome",
         "delivered_reports",
@@ -3899,11 +3910,6 @@ def _definition_metadata_with_scope(
     session_workdir: Optional[str] = None,
 ) -> dict:
     metadata = _definition_creation_metadata_from_caller(caller_context)
-    if caller_context:
-        from core.partner_topics import definition_topic
-
-        if topic := definition_topic(caller_context.session_id):
-            metadata['wake_topic_id'] = topic
     if scope_id:
         metadata["session_scope_id"] = scope_id
     if session_workdir:
@@ -4492,6 +4498,12 @@ def _agent_payload(agent, *, brief: bool = False) -> dict:
     return payload
 
 
+def _run_message_number(run: dict) -> int | None:
+    metadata = run.get("metadata")
+    number = metadata.get("message_number") if isinstance(metadata, dict) else None
+    return number if type(number) is int and number > 0 else None
+
+
 def _run_payload(run: dict, *, brief: bool = False) -> dict:
     """One Run for the CLI: the ``vibe runs list`` row when ``brief``, else full detail."""
     from storage.background import normalize_run_status
@@ -4499,6 +4511,8 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
     from storage.message_deliveries import public_message_metadata
 
     normalized = dict(run)
+    if number := _run_message_number(run):
+        normalized["number"] = number
     normalized["status"] = normalize_run_status(normalized.get("status"))
     activity_at = normalized.get("last_activity_at") or normalized.get("started_at")
     activity_basis = (
@@ -4510,6 +4524,7 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
         return _present_fields(
             {
                 "id": normalized.get("id"),
+                "number": normalized.get("number"),
                 "run_type": normalized.get("run_type") or normalized.get("request_type"),
                 "status": normalized.get("status"),
                 "wait_state": normalized.get("wait_state"),
@@ -4580,6 +4595,8 @@ def _cli_run_result_payload(
     # Turn. Only say the Turn replied to the user if we saw their accepted input.
     if privacy is TurnResultPrivacy.PERSON_INPUT and status in TERMINAL_RUN_STATUSES:
         safe_run["error" if brief else "result_text"] = private_turn_result_message(status)
+    if number := _run_message_number(run):
+        safe_run["number"] = number
     payload = _run_payload(safe_run, brief=brief)
     if privacy is TurnResultPrivacy.UNKNOWN:
         payload["result_withheld"] = True
@@ -16208,10 +16225,12 @@ def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
+    from vibe.cli_send import add_send_parser
     from vibe.mail_cli import add_mail_parser
     from vibe.room_cli import add_room_parser
     from vibe.topic_cli import add_topic_parser
 
+    add_send_parser(subparsers)
     add_topic_parser(subparsers)
     add_device_parser(subparsers, account_browser=account_browser)
     add_mail_parser(subparsers)
@@ -19072,6 +19091,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("models", "usage"): "member",
     ("models", "status"): "member",
     ("agent", "run"): "member",
+    ("send",): "member",
     ("agent", "create"): "member",
     ("agent", "update"): "member",
     ("agent", "enable"): "member",
@@ -19523,6 +19543,10 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         from vibe.cli_device_channel import cmd_device
 
         sys.exit(cmd_device(args))
+    if args.command == "send":
+        from vibe.cli_send import cmd_send
+
+        sys.exit(cmd_send(args))
     if args.command == "topic":
         sys.exit(_control_command(f"topic.{args.topic_command}", args))
     if args.command == "mail":

@@ -6682,6 +6682,10 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/quiet", include_in_schema=False)
+@app.get("/api/mail/quiet/letter", include_in_schema=False)
+@app.post("/api/mail/quiet/hand_over", include_in_schema=False)
+@app.post("/api/mail/friends/block", include_in_schema=False)
 @app.get("/api/mail/friends", include_in_schema=False)
 @app.get("/api/mail/friends/count", include_in_schema=False)
 @app.post("/api/mail/friends/add", include_in_schema=False)
@@ -6709,8 +6713,9 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
-            if action == "suggest":
-                if len(query.multi_items()) != 1 or "bot" not in query:
+            if action in ("suggest", "letter"):
+                field = "id" if action == "letter" else "bot"
+                if len(query.multi_items()) != 1 or field not in query:
                     raise InstanceAuthorizationError("owner")
             elif query:
                 raise InstanceAuthorizationError("owner")
@@ -6718,13 +6723,13 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count"):
+                if action not in ("suggest", "count", "quiet", "letter"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            if path.startswith("/api/mail/friends"):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
@@ -15182,6 +15187,11 @@ def _load_workbench_send_target(engine, session_id: str, *, continuing: bool = F
     return session, user_context
 
 
+def _taken_message(body: dict, *, pending: bool = True):
+    """An uncertain wake does not undo a durable send."""
+    return jsonify({**body, **({'dispatch_pending': True} if pending else {})}), 200
+
+
 @app.route("/api/sessions/<session_id>/messages", methods=["POST"])
 async def sessions_messages_create(session_id: str):
     """Persist a user message and fire-and-forget the agent turn.
@@ -15233,18 +15243,30 @@ async def sessions_messages_create(session_id: str):
         if delivery['state'] not in ('accepted', 'retired'):
             row['delivery_pending'] = True
         draft = {'draft': _session_draft_payload(row.pop('_draft')), 'draft_advanced': row.pop('_draft_advanced', False)}
+        # The user row and its Delivery already committed. Neither a missed
+        # live event nor an uncertain controller reply is a reason to resend.
+        pending = False
         if not row.pop('duplicate', False):
-            if answered := row.pop('_answered', None):
-                broker.publish('message.updated', answered)
-            broker.publish('message.new', row)
-            broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
-            broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            answered = row.pop('_answered', None)
+            try:
+                if answered:
+                    broker.publish('message.updated', answered)
+                broker.publish('message.new', row)
+                broker.publish('session.activity', {'session_id': session_id, 'event': 'user_message'})
+                broker.publish('session.status', {'session_id': session_id, 'agent_status': 'running'})
+            except Exception as exc:
+                pending = True
+                logger.warning('Committed topic publication failed: %s', type(exc).__name__)
         if delivery['state'] in ('queued', 'reserved'):
             try:
-                await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
-            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
-                return jsonify({**row, **draft, 'dispatch_error': 'dispatch_pending'}), 503
-        return jsonify({**row, **draft, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']}), 200
+                wake = await internal_client.dispatch_async({'session_id': delivery['session_id'], 'user_message_id': delivery['id']})
+                if wake['status_code'] != 202 or wake['body'].get('ok') is not True:
+                    pending = True
+            except Exception as exc:
+                pending = True
+                logger.warning('Committed topic wake pending recovery: %s', type(exc).__name__)
+        return _taken_message({**row, **draft, 'delivery_id': delivery['id'], 'delivery_state': delivery['state']},
+                              pending=pending)
     retry_for = payload.get("retry_for")
     # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
