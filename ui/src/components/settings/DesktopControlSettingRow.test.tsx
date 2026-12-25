@@ -157,7 +157,10 @@ it('shows Avibe Desktop runtime unavailability and prevents enabling it', async 
   expect(screen.getByText(/Avibe Desktop is not running/)).toBeTruthy();
 });
 
-it('explains when the saved desktop setting cannot be verified', async () => {
+it.each([
+  ['en', 'Avibe could not verify the Computer Use state on this computer.'],
+  ['zh', 'Avibe 无法确认这台电脑上的电脑操作状态。'],
+] as const)('explains in %s when the saved desktop setting cannot be verified', async (lng, expected) => {
   apiFetch.mockImplementation(async (path: string) => {
     if (path === '/api/settings/computer-use/full-desktop') {
       return answer({
@@ -169,9 +172,64 @@ it('explains when the saved desktop setting cannot be verified', async () => {
     return answer({ enabled: false, supported: false });
   });
 
-  await page('en');
+  await page(lng);
 
-  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
+  const toggle = await screen.findByRole('switch');
   expect((toggle as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByText(/could not verify the Computer Use state/)).toBeTruthy();
+  const status = screen.getByRole('status');
+  expect(status.textContent).toBe(expected);
+  expect(status.textContent).not.toContain('Mac');
+});
+
+it('re-reads on refreshKey change without unmounting and ignores a stale re-read after save starts', async () => {
+  const i18n = createInstance();
+  await i18n.init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } } });
+
+  let resolveStaleRead!: (value: Response) => void;
+  let resolveSave!: (value: Response) => void;
+  let getCount = 0;
+
+  apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+    if (path !== '/api/settings/computer-use/full-desktop') {
+      return Promise.resolve(answer({ enabled: false, supported: false }));
+    }
+    if (init?.method === 'PUT') {
+      return new Promise<Response>((resolve) => { resolveSave = resolve; });
+    }
+    getCount += 1;
+    if (getCount === 1) {
+      return Promise.resolve(answer({ supported: true, available: true, enabled: false, reason: null }));
+    }
+    return new Promise<Response>((resolve) => { resolveStaleRead = resolve; });
+  });
+
+  const { rerender } = render(
+    <I18nextProvider i18n={i18n}><DesktopControlSettingRow refreshKey="ready::true:0" /></I18nextProvider>,
+  );
+
+  const rowNode = await screen.findByTestId('computer-use-full-desktop');
+  const toggle = screen.getByRole('switch', { name: 'Allow full desktop control' });
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+  // Trigger a background re-read that stays in flight while the user clicks save.
+  rerender(
+    <I18nextProvider i18n={i18n}><DesktopControlSettingRow refreshKey="ready::true:1" /></I18nextProvider>,
+  );
+  await waitFor(() => expect(getCount).toBe(2));
+  expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowNode);
+
+  // User enables full desktop control while the earlier GET is still unresolved.
+  fireEvent.click(toggle);
+  await waitFor(() => expect(resolveSave).toBeDefined());
+
+  // Resolve the save first, then resolve the stale GET with old enabled: false (simulating a transport ignoring AbortSignal).
+  resolveSave(answer({ supported: true, available: true, enabled: true, reason: null }));
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+
+  resolveStaleRead(answer({ supported: true, available: true, enabled: false, reason: null }));
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+  expect(screen.getByTestId('computer-use-full-desktop')).toBe(rowNode);
 });

@@ -14803,9 +14803,9 @@ def cmd_remote_direct(args):
             return 1
         enabled = args.trial_state == "on"
         from vibe.connection_settings import ConnectionError, adopt_host_enrollment, enroll_from_host, journal as connection_journal
-        from config.v2_config import config_file_lock
+        from vibe.system_secrets import remote_config_lock
 
-        with config_file_lock():
+        with remote_config_lock():
             # Consume a released true *before* the first explicit off; neither
             # CLI off nor a Web write can revoke or establish enrollment.
             adopt_host_enrollment()
@@ -14838,7 +14838,7 @@ def cmd_remote_direct(args):
 
         from vibe.authorization import current_invocation_authority
         from vibe.connection_settings import ConnectionError, journal as connection_journal
-        from config.v2_config import config_file_lock
+        from vibe.system_secrets import remote_config_lock
 
         authority = current_invocation_authority()
         if authority is not None:
@@ -14856,7 +14856,7 @@ def cmd_remote_direct(args):
             else:
                 print('Direct setting accepted.' if result['accepted'] else 'Direct setting saved.')
             return 0
-        with config_file_lock():
+        with remote_config_lock():
             config = update_config_fields(apply)
             connection_journal.legacy_supersede(config, {"direct"})
         result = remote_access.status(config)
@@ -15427,6 +15427,11 @@ def cmd_upgrade():
         return 1
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
+    if runtime_was_running:
+        from vibe.restart_supervisor import remote_upgrade_refusal
+        if refusal := remote_upgrade_refusal(current_vibe_path):
+            print(refusal['message'], file=sys.stderr)
+            return 3
 
     # Use a stable directory as cwd to avoid issues when running from a
     # directory that uv may delete during upgrade (e.g. inside the uv tool venv).
@@ -15513,6 +15518,10 @@ def cmd_upgrade():
                         prepare_show_runtime=not should_skip_show_runtime_prepare(),
                         **({"python_executable": str(restart_python)} if restart_python else {}),
                     )
+                    if isinstance(restart, dict) and restart.get('ok') is False:
+                        message = restart['message']
+                        restart = None
+                        raise RuntimeError(message)
                 except Exception as exc:
                     restart_error = exc
                     record_install_blocked_locked()
@@ -15994,7 +16003,7 @@ def _ensure_cloudflared_during_prepare(offline: bool | None = None, force: bool 
     try:
         config = V2Config.load()
         cloud = config.remote_access.vibe_cloud
-        if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.tunnel_token):
+        if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.has_credential('tunnel_token')):
             return {"ok": True, "skipped": True, "reason": "remote_access_disabled"}
         from vibe import remote_access
 
@@ -16317,6 +16326,9 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
         return 3
 
     result = schedule_restart(delay_seconds=delay_seconds, vibe_path=launcher, trigger="cli")
+    if result.get('ok') is False:
+        print(result['message'], file=sys.stderr)
+        return 3
     print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}." if delay_seconds else "Restart scheduled.")
     _print_restart_job(result)
     if delay_seconds:
@@ -16599,7 +16611,7 @@ def build_parser(*, account_browser: bool = False):
         ),
         (
             "desktop",
-            "Observe every display and the window stack on an opted-in Mac",
+            "Observe every display and the window stack when full desktop control is on",
         ),
     ):
         leaf = computer_observe_subparsers.add_parser(
@@ -16619,7 +16631,7 @@ def build_parser(*, account_browser: bool = False):
         ("hotkey", "Press a key combination"),
         ("scroll", "Scroll an observed target"),
         ("drag", "Drag an observed target"),
-        ("desktop-input", "Send a typed action against a recent desktop frame on an opted-in Mac"),
+        ("desktop-input", "Send a typed action against a recent desktop frame when full desktop control is on"),
         ("set-value", "Set an observed control value"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),
@@ -18261,7 +18273,7 @@ def build_parser(*, account_browser: bool = False):
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
             "    Session summary: latest Vibey checkpoint (mind, memo, now; text holds all three), else first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
-            "  transcript(session_id, at, role, kind, text, turn_id, message_id)   role: user, agent, harness\n"
+            "  transcript(session_id, at, role, kind, text, turn_id, message_id, number)   role: user, agent, harness; number: 50431 in product/50431\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
             "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
             "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"

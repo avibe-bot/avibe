@@ -225,7 +225,7 @@ def _quota_notice(turn, cut):
 
 
 def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, native=None, buttons=None,
-            prepared=None, quota_notice=None, person_stopped=False):
+            prepared=None, quota_notice=None, person_stopped=False, answer_to=None):
     from core.reply_enhancer import process_reply
     from modules.agents.vibey.errors import error_text
 
@@ -273,7 +273,7 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
         handle = sessions.partner_handles(conn, {agent}).get(agent) or meta['partner']
         row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
             author_id=agent, author_name=handle, message_type='error' if error else 'result',
-            source='agent', metadata={'author_agent_id': agent},
+            source='agent', metadata={'author_agent_id': agent, **({'answer_to': answer_to} if answer_to else {})},
             text=body, content=content, native_message_id=native)
         message_revisions.topic_receipt(conn, row, parsed)
         update = update.values(last_active_at=row['created_at'], updated_at=row['created_at'])
@@ -282,17 +282,10 @@ def _answer(conn, sid, source, inputs, text, *, failed=False, silent=False, nati
 
 
 def reply(conn, call, sid, receipt, text, reply_to, *, prepared=None):
-    turn = conn.scalar(select(func.json_extract(messages.c.metadata_json, '$.turn_id')).where(
-        messages.c.id == call.response_id, messages.c.session_id == call.session_id))
-    rows = deliveries.deliveries_for_turn(conn, turn) if turn else []
-    if reply_to and not conn.scalar(select(messages.c.id).where(messages.c.session_id == sid,
-                                                                messages.c.native_message_id == reply_to)):
-        raise Refused('unknown_reply_to')
-    inputs = {did for did in addressed(rows).get(sid, ()) if (_heard(conn, did) or call.response_seq) < call.response_seq}
-    change = _answer(conn, sid, call.session_id, inputs, text, native=receipt['message_id'], prepared=prepared)
-    if not change:
-        raise Refused('not_bound')
-    return change
+    from core.speech import speak
+
+    key = 'reply:' + json.dumps([call.response_id, call.tool_call_id], separators=(',', ':'))
+    return speak(conn, call, sid, reply_to, text, key, native=receipt['message_id'], prepared=prepared)
 
 
 def _defer(conn, change, *, retired=None, push=True):
@@ -392,7 +385,8 @@ def _publish(engine, sid, status, row, retired=None, push=True):
 
     if retired:
         publish_accepted(engine, retired)
-    message_mirror._publish_event('session.status', {'session_id': sid, 'agent_status': status})
+    if status is not None:
+        message_mirror._publish_event('session.status', {'session_id': sid, 'agent_status': status})
     if not row:
         return
     message_mirror._publish_session_message(row)

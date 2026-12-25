@@ -89,21 +89,32 @@ def _fail_turn(conn):
     )
 
 
-def test_retiring_one_replayed_member_keeps_only_its_sibling_with_the_response(engine):
+@pytest.mark.parametrize('opaque', [False, True])
+def test_retiring_one_replayed_member_keeps_its_sibling_with_the_response(engine, opaque):
     from tests.test_agent_transcript import _assistant, _user
 
     sid = 'ses_authority'
     with engine.begin() as conn:
         _batch(conn, ['left request', 'right request'], [[], []])
     transcript = SQLiteTranscriptStore(engine)
-    asyncio.run(transcript.consume_input(sid, 'left', _user('left request\n\n---\n\nright request')))
+    original = _user('left request / right request' if opaque else 'left request\n\n---\n\nright request')
+    asyncio.run(transcript.consume_input(sid, 'left', original))
     asyncio.run(transcript.append_response(sid, _assistant('noted'), final=False, turn_id='turn'))
     with engine.begin() as conn:
         _fail_turn(conn)
+        if opaque:
+            # An old mixed input with neither member receipts nor a recognizable separator.
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id.in_(IDS)).values(
+                delivery_history_json='{"version":1,"events":[]}'
+            ))
         assert deliveries.retire_for_run_cancellation(conn, sid, 'left~carry')
     [request] = [r.message for r in asyncio.run(transcript.load_for_run(sid)).entries if r.kind == 'input']
-    assert request.content[-1].text.endswith('right request')
-    assert 'left request' not in request.content[-1].text
+    if opaque:
+        assert request == original
+        return
+    [sibling, note] = request.content
+    assert sibling.text.endswith('right request') and 'left request' not in sibling.text
+    assert note.text == '[A message was here. It was withdrawn after the work below had begun.]'
 
 
 def test_projection_floor_is_sql_only_and_does_not_change_fork_mask(engine, monkeypatch):

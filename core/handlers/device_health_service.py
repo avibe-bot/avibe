@@ -9,7 +9,8 @@ import time
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core.handlers import devices, device_schedule as schedule, device_health_transaction as tx
 from core.handlers.mobile_health import reconcile_live_owner
 from core.mobile_health_authority import HEALTH_AUTHORITY_REQUIRED, admitted_health_command

@@ -4007,12 +4007,37 @@ class SessionTurnManager:
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
+        room_input_entries = ()
+        speaks_by_send = False
         with self._sqlite_engine().connect() as conn:
+            leader = deliveries[0]
+            leader_turn_id = leader.get("turn_id") or leader.get("current_target_turn_id")
+            target_sid = receiver_session_id or str(leader["session_id"])
+            from storage.agent_session_rows import is_bot_session_id
+
+            if leader_turn_id and is_bot_session_id(target_sid):
+                try:
+                    from storage import turn_speech
+
+                    speaks_by_send = turn_speech.marked(conn, leader_turn_id)
+                except Exception:
+                    logger.warning("Could not read speaks_by_send mark for Turn=%s", leader_turn_id, exc_info=True)
+                    speaks_by_send = False
+            if speaks_by_send:
+                from core.agent_input import resolve_room_inputs
+
+                room_input_entries = resolve_room_inputs(
+                    conn,
+                    target_sid,
+                    deliveries,
+                    payloads,
+                    first=first,
+                    speaks_by_send=True,
+                )
             if (not topic_batch and first.get('platform') == 'avibe' and _scheduled_provenance(first) is not None
                     and not context.platform_specific['bot_im_origins']):
-                leader = deliveries[0]
                 context.room_ref = message_revisions.offer(
-                    conn, leader['session_id'], leader.get('turn_id') or leader.get('current_target_turn_id'),
+                    conn, leader['session_id'], leader_turn_id,
                 )
             specs = [file for row, payload in zip(deliveries, payloads)
                      for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
@@ -4054,6 +4079,18 @@ class SessionTurnManager:
             if carry_line:
                 harness_hints.insert(0, carry_line)
         context.files = file_attachments_from_specs(specs)
+        context.platform_specific.pop("room_input_entries", None)
+        context.platform_specific.pop("speaks_by_send", None)
+        context.platform_specific.pop("system_authored_input", None)
+        if speaks_by_send:
+            context.platform_specific["speaks_by_send"] = True
+            if harness_sources and all(
+                str(spec.get("task_trigger_kind") or "").strip() in {"quota_continuation", "mail"}
+                for spec in harness_sources
+            ):
+                context.platform_specific["system_authored_input"] = True
+        if room_input_entries:
+            context.platform_specific["room_input_entries"] = room_input_entries
         context.platform_specific.update(
             {
                 "delivery_id": str(deliveries[0]["id"]),
@@ -4105,7 +4142,9 @@ class SessionTurnManager:
                 # One sender label per Delivery, in FIFO order: a merged batch of Agent
                 # Runs or callbacks shares a merge key but not a sender, and the leader's
                 # provenance alone would attribute every body to the first one.
-                "harness_sources": [harness_source(spec) for spec in harness_sources],
+                "harness_sources": [
+                    harness_source(spec, speaks_by_send=speaks_by_send) for spec in harness_sources
+                ],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
                 "late_input_hints": late_inputs,

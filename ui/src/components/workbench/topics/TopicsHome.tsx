@@ -31,6 +31,7 @@ import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { useLatestRef } from '@/lib/useLatestRef';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { BotStrip } from '../bots/BotStrip';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
@@ -383,6 +384,8 @@ export function TopicsHome({
             {t('projects.loadFailed')}
           </button>
         )}
+
+        <ArchivedChatsRow variant="phone" onOpen={captureListForReturn} />
 
         <NewTopicPicker ref={pickerRef} presentation="sheet" onLeave={captureListForReturn} />
 
