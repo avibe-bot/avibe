@@ -119,6 +119,46 @@ def test_root_chat_create_and_dispatch_without_project(management_http, tmp_path
         assert sid in {r['session_id'] for r in client('GET', '/api/search/messages?q=uniquereply').get_json()['sessions']}
 
 
+def test_unscoped_page_keeps_root_access_pins_and_inbox_counts_when_disabled(management_http, tmp_path):
+    owner, member, viewer = (management_http(role) for role in ("owner", "member", "viewer"))
+    url = "/api/sessions?unscoped=1"
+    empty = {"sessions": [], "next_before_id": None}
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        project = _create(conn, tmp_path / "placed")
+        placed = _chat(conn, project)
+        pinned, latest, lower_id, higher_id = sorted(_chat(conn) for _ in range(4))
+        _answer(conn, pinned, "one")
+        _answer(conn, pinned, "two")
+        _answer(conn, latest, "already read", read_at="2026-03-02")
+        c = agent_sessions.c
+        conn.execute(agent_sessions.update().where(c.id == pinned).values(pinned=1, last_active_at="2026-01-01"))
+        conn.execute(agent_sessions.update().where(c.id == latest).values(last_active_at="2026-03-01"))
+        conn.execute(agent_sessions.update().where(c.id.in_([lower_id, higher_id])).values(
+            last_active_at=None, created_at="2026-02-01"))
+        topic_list_setting.update_settings(conn, {"enabled": True})
+    assert member("GET", url).get_json() == empty
+    frame = member("GET", "/api/topic-list").get_json()
+    expected = [pinned, latest, higher_id, lower_id]
+    assert {row["id"] for row in frame["root"]["rows"]} == set(expected)
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": False})
+    assert viewer("GET", url).get_json() == empty
+    assert owner("GET", f"{url}&project_id={project['id']}").get_json() == empty
+    assert placed in {s["id"] for s in owner("GET", "/api/sessions").get_json()["sessions"]}
+    inbox = member("GET", "/api/inbox").get_json()["unread_by_session"]
+    assert inbox[pinned] == 2 and inbox.get(latest, 0) == 0
+    cursor = ""
+    for sid in expected:
+        page = member("GET", f"{url}&limit=1&before_id={cursor}").get_json()
+        row, = page["sessions"]
+        assert row["id"] == sid and row["unread"] == inbox.get(sid, 0)
+        cursor = page["next_before_id"]
+        assert cursor == sid
+    assert member("GET", f"{url}&before_id={cursor}").get_json() == empty
+    assert [s["id"] for s in owner("GET", url).get_json()["sessions"]] == expected
+
+
 def test_root_chat_uses_non_temp_default(monkeypatch):
     from storage import sessions_service
 
@@ -274,8 +314,14 @@ def test_omitted_chats_are_not_addressable_or_movable(isolated_state):
                 topic_list.move(conn, owner, sid, {"project_id": None}, None)
         frame = topic_list.snapshot(conn, owner)
         assert not frame["unread_projects"] and not frame["root"]["rows"]
+        standalone = _chat(conn)
         with pytest.raises(topic_list.ListError, match="project_archived"):
-            topic_list.move(conn, owner, _chat(conn), {"project_id": project["id"]}, None)
+            topic_list.move(conn, owner, standalone, {"project_id": project["id"]}, None)
+        topic_list_setting.update_settings(conn, {"enabled": False})
+        topic = _chat(conn)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == topic).values(visibility="topic"))
+        page = sessions.list_sessions(conn, unscoped=True, status="all", authorization_context=owner)
+        assert [row["id"] for row in page["sessions"]] == [standalone]
 
 
 def _create(conn, folder):
