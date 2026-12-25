@@ -21,7 +21,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
 from core.agent_session_context import session_speed_for_context
-from core.handlers.model_hub.member_declarations import route_metadata
+from core.handlers.model_hub.member_declarations import listed_context, route_metadata
 from core.handlers.model_hub.capability_evidence import identity_digest
 from core.handlers.model_hub.native_refusal import NativeRefusal, PendingFirstBind
 from core.handlers.model_hub.fast_mode import normalized_speed
@@ -1383,6 +1383,10 @@ class ModelHubRuntimeRouter:
         max_output_tokens = model.max_output_tokens if model is not None else None
         if backend == "vibey" and hub and is_openrouter_source(source) and max_output_tokens is not None:
             max_output_tokens = min(max_output_tokens, OPENROUTER_MAX_OUTPUT_TOKENS)
+        context_window = model.context_window if model is not None else None
+        if backend == "vibey" and context_window is None:
+            # Vibey budgets the Turn itself. A native CLI knows its models, or keeps its own default.
+            context_window = listed_context(source, resolution.target_model)
         # Capability read only: the resolver already chose this exact Source and transport member.
         metadata = route_metadata(resolution) if hub else {}
         levels = metadata.get("family_efforts")
@@ -1395,7 +1399,7 @@ class ModelHubRuntimeRouter:
             backend=backend, channel="hub" if hub else "native_cli",
             requested_model=requested_model, target_model=resolution.target_model,
             runtime_model=resolution.target_model, source_id=source.id,
-            context_window=model.context_window if model is not None else None,
+            context_window=context_window,
             max_output_tokens=max_output_tokens,
             supports_tools=model.supports_tools if model is not None else None,
             supports_reasoning=True if levels else model.supports_reasoning if model is not None else None,

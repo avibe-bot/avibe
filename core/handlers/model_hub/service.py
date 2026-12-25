@@ -1027,9 +1027,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # first price-table read never runs on the loop and every call is tiered.
         self.usage_writer = UsageWriter(self.usage, price_table=self.price_table)
         self.native_oauth_adapter = native_oauth_adapter or UnavailableNativeOAuthAdapter()
-        # The context lengths each Source's last listing stated. In memory, because releases before this one refuse a
-        # stored Source model with a field they do not know; an Agent's row keeps the length it took (_fill_context).
-        self._listed_context: dict[str, dict[str, int]] = {}
         self.oauth_flows = oauth_flows or OAuthFlowRegistry(
             paths.get_state_dir() / "model_hub_oauth_flows.json",
             now=now,
@@ -1741,23 +1738,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         await self._engine_call(self.adapter.sync_sources(bindings))
         self._engine_preparation_failed = False
 
-    def _fill_context(self, config: ModelHubConfig) -> None:
-        """Give an added model that nobody described the context length its Sources list, the smallest of several.
-
-        An Agent budgets a row without one with a default, which is too much for a small model and too little for a
-        large one. A length a row has stands, and models.dev may still add the rest (backfill_models_dev_limits).
-        """
-
-        if not any(self._listed_context.values()):
-            return
-        for backend in MODEL_HUB_BACKENDS:
-            for model in config.agents[backend].models:
-                if model.origin == "provider" and model.models_dev_id is None and model.context_window is None:
-                    model.context_window = min((
-                        length for hop in self._matching_menu_model_hops(config, backend, model.id)
-                        if (length := self._listed_context.get(hop.source_id, {}).get(hop.model_id)) is not None
-                    ), default=None)
-
     async def _commit_synced(
         self,
         previous: ModelHubConfig,
@@ -1774,7 +1754,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """
 
         updated = ModelHubConfig.from_payload(updated.to_payload())
-        self._fill_context(updated)
         previous_bindings = self._bindings(previous)
         updated_bindings = self._bindings(updated)
         # SourceBinding order is the engine-config serialization order. Agent
@@ -2618,14 +2597,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 id=model_id,
                 supported_parameters=model.supported_parameters,
                 reasoning_efforts=model.reasoning_efforts,
-                context_window=model.context_window,
             )
             for model, model_id in zip(discovered, canonical)
             if model_id is not None
         ]
-        self._listed_context[source.id] = {
-            model.id: model.context_window for model in canonical_models if model.context_window is not None
-        }
         discovered_at = self.now().isoformat()
         manual_model_ids = {model.id for model in manual_models}
         existing_by_id = {model.id: model for model in source.models}
@@ -4141,7 +4116,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     Literal["anthropic", "openai_responses", "openai_chat", "google"],
                     observation.protocol,
                 )
+            listing: Sequence[DiscoveredModel] | None = None
             if observation is not None and observation.discovery is ObservationDiscovery.SUCCEEDED:
+                listing = observation.models
                 self._apply_discovered_models(
                     source,
                     manual_models,
@@ -4181,7 +4158,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     except ModelHubError:
                         pass
                     else:
-                        source = candidate
+                        source, listing = candidate, discovered
 
             # AC-29 requires the canonical Source validator to run before any
             # permanent credential is provisioned. The placeholder is never saved.
@@ -4246,6 +4223,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 async with self._mutation_lock:
                     await self._commit_new_source_locked(source)
                     persisted = True
+                    if listing is not None:
+                        await run_owned_in_thread(record_listing, source, listing)
                 return self._source_creation_result(source.to_payload())
             except asyncio.CancelledError:
                 persisted = self._persisted_credential(

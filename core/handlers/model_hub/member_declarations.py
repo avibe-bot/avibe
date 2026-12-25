@@ -96,11 +96,46 @@ def _document(source: ModelHubSourceConfig) -> dict:
     return {}
 
 
+def _context_path(source: ModelHubSourceConfig) -> Path:
+    return get_state_dir() / "model-hub" / "listed-context" / (source.id + ".json")
+
+
+@lru_cache(maxsize=128)
+def _load_context(path, signature):
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    return doc["source"], {mid: size for mid, size in doc["models"].items() if type(size) is int and size > 0}
+
+
+def listed_context(source: ModelHubSourceConfig, model_id: str) -> int | None:
+    """The context length this exact credential's last listing stated for ``model_id``.
+
+    Beside the config, not in it: earlier releases refuse a stored Source model with a field they do not know.
+    """
+    path = _context_path(source)
+    try:
+        stat = path.stat()
+        identity, lengths = _load_context(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    return lengths.get(model_id) if identity == identity_digest(source) else None
+
+
+def _record_context(source: ModelHubSourceConfig, listing) -> None:
+    lengths = {canonical_model_id(row.id): row.context_window for row in listing if row.context_window}
+    path = _context_path(source)
+    try:
+        if lengths or path.exists():
+            write_state_document(path, {"source": identity_digest(source), "models": lengths})
+    except OSError:
+        logging.getLogger(__name__).warning("Could not retain listed context lengths for %s", source.id)
+
+
 def evidence(source):
     return _document(source)
 
 
 def record_listing(source: ModelHubSourceConfig, listing):
+    _record_context(source, listing)
     path = _path(source)
     if path is None:
         return

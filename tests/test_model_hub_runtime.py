@@ -3736,6 +3736,16 @@ def test_model_inventory_keeps_the_context_length_a_listing_states(member, resul
     assert [(model.id, model.context_window) for model in projected[result_index]] == [("stated", kept), ("silent", None)]
 
 
+def test_model_inventory_takes_the_smallest_of_several_lengths_and_the_last_word_of_each_field() -> None:
+    projected = client_module._project_model_inventory(io.BytesIO(
+        b'{"data":[{"id":"a","context_length":32000,"max_model_len":1000,"max_model_len":1000000},'
+        b'{"id":"b","context_length":32000,"max_model_len":1000,"max_model_len":false},'
+        b'{"id":"c","context_length":1000000},{"id":"c","context_length":32000}]}'
+    ))
+    assert projected is not None
+    assert [(model.id, model.context_window) for model in projected[2]] == [("a", 32000), ("b", 32000), ("c", 32000)]
+
+
 @pytest.mark.parametrize(
     ("member", "result_index"),
     (("data", 2), ("models", 5)),
