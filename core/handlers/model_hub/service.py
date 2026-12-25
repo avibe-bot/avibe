@@ -5236,8 +5236,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         discovered = await self._discover(asked)  # Starting a CLI takes seconds, so not under the lock.
         listed = [model.id for model in discovered]
         backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[asked.vendor])
-        described = await asyncio.to_thread(
-            self._models_dev_descriptions, listed, [replace(asked, models=discovered)], fetch_catalog=False)
+        answer = replace(asked, models=[ModelHubModelConfig(id=name, provenance="discovered") for name in listed])
+        described = await asyncio.to_thread(self._models_dev_descriptions, listed, [answer], fetch_catalog=False)
         withdrawn = await asyncio.to_thread(self._withdrawn_builtin_model_ids, backend)
         async with self._mutation_lock:
             previous = self.store.load()

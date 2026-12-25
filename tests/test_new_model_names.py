@@ -261,6 +261,20 @@ def test_a_name_enters_the_menu_only_because_the_cli_lists_it(native, monkeypatc
     assert service.adapter.synced == []
 
 
+@pytest.mark.parametrize("native", VENDORS, indirect=True)
+def test_what_models_dev_says_of_a_name_the_cli_lists_reaches_the_menu(native, monkeypatch):
+    service, backend, names = native.service, native.backend, NEW[native.backend]
+    chat = {"tool_call": True, "modalities": {"input": ["text"], "output": ["text"]}}
+    monkeypatch.setattr("vibe.models_dev_catalog.cached_models_dev_catalog", lambda **_: {
+        "a-reseller": {"models": {name: {**chat, "limit": {"context": 1000, "output": 100}} for name in names}},
+        VENDORS[backend]: {"models": {name: {**chat, "limit": {"context": 321000, "output": 4000}} for name in names}}})
+    native.cli.lists(*names)
+    asyncio.run(service.refresh_source(SOURCE))
+    rows = {row.id: row for row in service.store.load().agents[backend].models}
+    for name in names:
+        assert (rows[name].models_dev_id, rows[name].context_window) == (f"{VENDORS[backend]}/{name}", 321000)
+
+
 @pytest.mark.parametrize("native", ["claude"], indirect=True)
 @pytest.mark.parametrize("account", [
     {}, {"apiProvider": "bedrock"}, {"apiKeySource": "x"}, {"tokenSource": "CLAUDE_CODE_OAUTH_TOKEN"},
