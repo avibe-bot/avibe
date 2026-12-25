@@ -325,6 +325,34 @@ def _same_wait(receipt: Row, initial: str, owner: str) -> bool:
     return receipt.get("owner") == owner or (initial.startswith("~quota_") and receipt.get("owner") == initial)
 
 
+def failed_topic_start(conn, turn, delivery, reason, lang):
+    """One main-chat notice, with a private push address but no Retry or diagnostic."""
+    from core.partner_topics import origin
+    from modules.agents.catalog import display_name_for_backend
+    from storage import messages_service
+    from vibe.i18n import t
+
+    try:
+        with optional_step(conn):
+            sid, tid = turn['session_id'], turn['id']
+            native = delivery['dedupe_key'].rsplit(':', 1)[-1]
+            original = conn.scalar(select(messages.c.id).where(messages.c.platform == 'avibe', messages.c.scope_id.is_(None),
+                messages.c.native_message_id == native, messages.c.session_id == origin(delivery), messages.c.author == 'user'))
+            key = {'model_hub_disabled': 'errors.modelHubDisabled', 'model_supply_refusal': 'errors.agentModelRequired',
+                   'agent_unavailable': 'errors.assistantRecoveryPending',
+                   'agent_unavailable_no_alternative': 'errors.assistantRecoveryPending'}.get(reason)
+            text = t('partnerTopic.startFailed', lang)
+            if key:
+                text = t(key, lang, backend=display_name_for_backend(turn['backend'])) + ' ' + t('partnerTopic.notSent', lang)
+            row = messages_service.append(conn, scope_id=None, session_id=sid, platform='avibe', author='agent',
+                source='agent', message_type='notify', text=text, metadata={'event': 'backend_failure',
+                    'failure_id': f'turn:{tid}', '_web_push_topic_input': original})
+            _first(conn, sid, row['id'], turn['terminal_at'])
+            return _record_effect(conn, turn, {'notice': row['id'], 'push': bool(original)})
+    except StepFailed:
+        logger.warning('Could not announce partner start failure for Turn=%s', turn['id'])
+
+
 def _held_notice(conn: Connection, turn: Row, *, existing_episode: bool) -> str | None:
     from storage import messages_service
     from storage.agent_session_rows import is_bot_session

@@ -491,6 +491,7 @@ def test_person_stop_retires_unwritten_topic_privately(talk, management_http, pu
         assert not store.list_queued(conn, partner_id, include_steering=True)
     assert status(owner, sid) == 'idle'
     assert history(engine, sid) == [('user', quote)]  # also readable on downgrade
+    assert not owner('GET', f'/api/sessions/{partner_id}/messages').get_json()['messages']
     assert original['delivery_pending'] and 'unsent' not in original
     assert ('queue.updated', {'session_id': sid}) not in published
     item, = [data for event, data in published if event == 'message.updated' and data['id'] == original['id']]
@@ -517,21 +518,33 @@ def test_person_stop_retires_unwritten_topic_privately(talk, management_http, pu
     assert status(owner, sid) == 'running'
 
 
-@pytest.mark.parametrize('case', ['refused', 'forced', 'exhausted', 'unknown'])
-def test_topic_only_final_proven_no_write_is_unsent(talk, published, case):
+@pytest.mark.parametrize('case', ['refused', 'forced', 'exhausted', 'unknown', 'mixed', 'disabled'])
+def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monkeypatch, management_http):
     from tests.test_session_delivery_fsm import SessionTurnManager, _Controller, _context
+    from tests.test_partner_topic_media import path_of, post, upload
+    from storage import messages_service
 
     engine, owner, wakes = talk
-    sid = create(owner)
-    question = send(owner, sid)
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, 'maybe_notify_inbox_message', push)
+    sid = create(owner, 'main')
+    if case == 'refused':
+        card = upload(owner, sid)
+        question = post(owner, sid, [card]).get_json()
+        path_of(engine, card['token']).unlink()
+    else:
+        question = send(owner, sid)
     delivery, = wakes
     did = delivery['id']
     manager = SessionTurnManager(_Controller(), build_context=_context)
     manager._engine = engine
     if case == 'refused':
         with run_update_event_transaction(engine) as conn:
+            assert not path_of(engine, card['token']).exists()
             assert store.retire_not_written(conn, delivery['session_id'], did, reason='invalid_input_before_fifo_claim')
     else:
+        if case == 'mixed':
+            wakes.append(main_delivery(engine))
         tid = start(engine, wakes)
         if case == 'unknown':
             with engine.begin() as conn:
@@ -541,24 +554,47 @@ def test_topic_only_final_proven_no_write_is_unsent(talk, published, case):
             assert asyncio.run(manager.cancel(delivery['session_id'], person_stop=True))['ok']
         elif case == 'forced':
             manager._settle_durable_prewrite_failure(tid, outcome='invalid_input', failure_evidence={'retire_input': True})
+        elif case == 'disabled':
+            manager.controller.config.language = 'zh'
+            manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', failure_evidence={
+                'requires_explicit_retry': True, 'reason': 'model_hub_disabled', 'terminal_error': 'private detail'})
         else:
             for attempt in range(3):
-                manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result')
+                manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', resume_successors=False)
                 if attempt < 2:
+                    assert not push.called and not owner('GET', '/api/sessions/ses_main/messages').get_json()['messages']
                     assert status(owner, sid) == 'running'
                     with engine.connect() as conn:
-                        retry = store.get_delivery(conn, did)
-                    assert retry['state'] == 'queued'
-                    tid = start(engine, [retry], tid=f'retry_{attempt}')
+                        batch = [store.get_delivery(conn, r['id']) for r in wakes]
+                    assert all(r['state'] == 'queued' for r in batch)
+                    tid = start(engine, batch, tid=f'retry_{attempt}')
     assert status(owner, sid) == 'idle'
     row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'][0]
     assert row['id'] == question['id'] and not row.get('delivery_pending')
     assert bool(row.get('unsent')) == (case != 'unknown')
     if case != 'unknown':
-        assert history(engine, sid) == [('user', 'A question')]
+        assert [kind for kind, _ in history(engine, sid)] == ['user']
         assert any(e == 'message.updated' and r.get('unsent') for e, r in published)
     with engine.connect() as conn:
         assert store.get_delivery(conn, did)['state'] == 'retired'
+    shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    if case not in ('exhausted', 'disabled'):
+        assert not shared and not push.called
+        return
+    line, = shared
+    assert line['type'] == 'notify' and line['metadata']['failure_id'] == 'turn:' + tid
+    assert 'turn_id' not in line['metadata'] and '_web_push_' not in str(line)
+    assert all(secret not in str(line) for secret in (sid, question['id'], 'A question', 'private detail'))
+    if case == 'disabled':
+        assert '模型网关' in line['text'] and line['text'].endswith('话题里有消息没有发出。')
+    else:
+        assert line['text'] == "Couldn't start. Something you sent in a topic was not sent."
+    assert [r['id'] for e, r in published if e == 'message.new' and r.get('type') == 'notify'] == [line['id']]
+    assert [call.args[0]['id'] for call in push.call_args_list] == [line['id']]
+    with engine.connect() as conn:
+        assert messages_service.session_unread_summary(conn, 'ses_main')['unread_count'] == 1
+        assert web_push_notifications._web_push_user_keys_for_message(conn, line['id']) == [
+            json.loads(conn.scalar(select(messages.c.metadata_json).where(messages.c.id == question['id'])))['_web_push_user_key']]
 
 
 @pytest.mark.parametrize('claimed', [False, True])
