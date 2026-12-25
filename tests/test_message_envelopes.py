@@ -88,6 +88,25 @@ async def test_codex_result_keeps_title_out_of_inbox_and_push(ctx, engine):
 
 
 @pytest.mark.asyncio
+async def test_chat_strips_retired_declaration_and_hosts_the_file_once(ctx, engine, tmp_path):
+    from storage.models import media_objects
+
+    dispatcher = ConsolidatedMessageDispatcher(_StubController("avibe"))
+    tag = '<envelope subject="Ask"/>'
+    await dispatcher.emit_agent_message(ctx, "result", tag)
+    with engine.connect() as conn:
+        assert conn.execute(select(messages)).first() is None
+    doc = tmp_path / "report.txt"
+    doc.write_text("report")
+    await dispatcher.emit_agent_message(ctx, "result", f"Ready: [notes]({doc.as_uri()})\n{tag}")
+    with engine.connect() as conn:
+        token = conn.execute(select(media_objects.c.token)).scalar_one()
+        row = conn.execute(select(messages)).one()
+    assert row.content_text == f"Ready: [notes](/api/media/{token})"
+    assert "envelope" not in json.loads(row.content_json)
+
+
+@pytest.mark.asyncio
 async def test_im_chunks_are_clean_and_no_envelope_is_stored(ctx, engine):
     ctx.platform = "telegram"
     controller = _StubController("telegram")
