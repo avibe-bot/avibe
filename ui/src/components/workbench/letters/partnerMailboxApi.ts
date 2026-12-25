@@ -256,7 +256,7 @@ export const recoverableMailboxNames = (
 ): PartnerMailboxName[] =>
   entry?.open
     ? entry.names.filter((item) => {
-        if (item.closed_at === null) return false;
+        if (item.closed_at === null || isReservedMailboxName(item.name)) return false;
         if (!item.back_until) return true;
         const untilMs = Date.parse(item.back_until);
         return !Number.isFinite(untilMs) || untilMs > nowMs;

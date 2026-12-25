@@ -290,7 +290,7 @@ def test_block_precedes_the_cap_is_private_and_explicit_add_reverses_it(homes):
     assert _only(two).state == "ended" and not _rows(two, "blocked") and not _rows(two, "incoming")
 
 
-@pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim"])
+@pytest.mark.parametrize("fault", ["label", "pair", "control", "closed", "claim", "service"])
 def test_stranger_cannot_override_the_directory_or_local_destination(homes, fault):
     one, two = _two(homes)
     server = homes.relay
@@ -301,11 +301,14 @@ def test_stranger_cannot_override_the_directory_or_local_destination(homes, faul
         server.keys["One"] = replace(server.keys["One"], label="changed")
     elif fault == "pair":
         server.keys["One"] = replace(server.keys["Two"], instance_id="One", label="one")
-    elif fault == "control":
+    elif fault in ("control", "service"):
         from vibe.mail_custody import encode_field
         row, = server.rows.values()
         opened = homes.pipes.letters[row.row["sealed"]][2]
-        opened["content"] = encode_field(_content(homes, row)[:-6] + b"x\nbody")
+        content = _content(homes, row)
+        assert content.count(b"alice") == 1
+        # Only a changed client writes from a name that no Avibe lets a partner claim.
+        opened["content"] = encode_field(content.replace(b"alice", b"avibe") if fault == "service" else content[:-6] + b"x\nbody")
     elif fault == "closed":
         with two.store.engine.begin() as conn:
             mail_names.edit(conn, "close", {"bot": "bob"})
