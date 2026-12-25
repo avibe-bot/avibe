@@ -127,6 +127,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
       if (!state.avibe) throw makeError(409, { error: 'not_paired' });
       const nowIso = new Date(nowFn()).toISOString();
       const entry = findOrCreateBot(bot);
+      if (entry.open) throw makeError(409, { error: 'changed' });
 
       if (name === undefined) {
         const returning = entry.names.filter((item) => item.returns === true);

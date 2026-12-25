@@ -18,9 +18,11 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { isComposingKey } from '@/lib/imeComposition';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { cn } from '@/lib/utils';
 
 import {
+  activeMailboxNames,
   formatFullAddress,
   formatMailboxHeldUntil,
   MAILBOX_NAME_MAX_LENGTH,
@@ -43,6 +45,9 @@ const isNameRefusal = (r: MailboxRefusal | null): r is NameRefusal =>
 
 const isAvailRefusal = (r: MailboxRefusal | null): boolean =>
   r !== null && (r.error === 'not_paired' || r.error === 'pair_again' || r.error === 'not_offered');
+
+const isChangedForBot = (r: MailboxRefusal | null, bot: string): boolean =>
+  r !== null && (r.error === 'changed' || (r.error === 'name_taken' && r.bot === bot));
 
 function formatNameProblem(
   refusal: NameRefusal,
@@ -176,6 +181,7 @@ export interface OpenMailboxSheetProps {
   partnerName: string;
   snapshot: PartnerMailboxesSnapshot | null;
   first: boolean;
+  uncertainPending?: boolean;
   resolveBotName: (handle: string) => string;
   suggestName: (signal?: AbortSignal) => Promise<string | null>;
   onSubmit: (name: string) => Promise<MailboxActionResult>;
@@ -184,7 +190,7 @@ export interface OpenMailboxSheetProps {
 }
 
 function OpenMailboxSheetBody({
-  onOpenChange, bot, partnerName, snapshot, first, resolveBotName, suggestName, onSubmit, onCompleted, onNavigate,
+  onOpenChange, bot, partnerName, snapshot, first, uncertainPending = false, resolveBotName, suggestName, onSubmit, onCompleted, onNavigate,
 }: Omit<OpenMailboxSheetProps, 'open'>) {
   const { t } = useTranslation();
   const [name, setName] = useState('');
@@ -218,12 +224,19 @@ function OpenMailboxSheetBody({
     return () => { active = false; controller.abort(); };
   }, [bot, suggestName, blocked]);
 
-  const activeNameRefusal = validateMailboxName(name, snapshot, bot) ?? (isNameRefusal(effective) ? effective : null);
+  const selfChanged = isChangedForBot(effective, bot);
+  const activeNameRefusal =
+    validateMailboxName(name, snapshot, bot) ?? (!selfChanged && isNameRefusal(effective) ? effective : null);
   const errorText =
-    refusalRec?.timedOut ? t('contacts.mailFriends.refusal.timedOut')
-      : effective?.error === 'allow' ? t('letters.mailbox.open.allowKeychain')
-        : effective && !isNameRefusal(effective) && !isAvailRefusal(effective) ? t('letters.mailbox.open.failed')
-          : null;
+    refusalRec?.timedOut
+      ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : null)
+      : selfChanged
+        ? t('contacts.mailFriends.refusal.changed')
+        : effective?.error === 'allow'
+          ? t('letters.mailbox.open.allowKeychain')
+          : effective && !isNameRefusal(effective) && !isAvailRefusal(effective)
+            ? t('letters.mailbox.open.failed')
+            : null;
   const canSubmit = !submitting && !blocked && name.length > 0 && activeNameRefusal === null;
 
   const handleSubmit = async (e: FormEvent) => {
@@ -338,24 +351,27 @@ export interface CloseMailboxSheetProps {
   partnerName: string;
   sentOpen?: number;
   last: boolean;
+  uncertainPending?: boolean;
   onConfirm: () => Promise<MailboxActionResult>;
   onCompleted?: () => void;
 }
 
 function CloseMailboxSheetBody({
-  onOpenChange, partnerName, sentOpen, last, onConfirm, onCompleted,
+  onOpenChange, partnerName, sentOpen, last, uncertainPending = false, onConfirm, onCompleted,
 }: Omit<CloseMailboxSheetProps, 'open'>) {
   const { t } = useTranslation();
   const listId = useId();
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ message: string; uncertain: boolean } | null>(null);
   const mountedRef = useMountedRef();
+
+  const errorText = errorState && (!errorState.uncertain || uncertainPending) ? errorState.message : null;
 
   const handleClose = async () => {
     if (submitting) return;
     setSubmitting(true);
-    setErrorText(null);
+    setErrorState(null);
     const result = await onConfirm();
     if (result.ok) {
       onCompleted?.();
@@ -367,9 +383,13 @@ function CloseMailboxSheetBody({
     }
     if (!mountedRef.current) return;
     setSubmitting(false);
-    setErrorText(
-      result.timedOut ? t('contacts.mailFriends.refusal.timedOut') : t('letters.mailbox.close.failed'),
-    );
+    if (result.timedOut) {
+      setErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+    } else if (result.refusal.error === 'changed') {
+      setErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+    } else {
+      setErrorState({ message: t('letters.mailbox.close.failed'), uncertain: false });
+    }
   };
 
   return (
@@ -416,35 +436,53 @@ export interface AddNameSheetProps {
   bot: string;
   partnerName: string;
   snapshot: PartnerMailboxesSnapshot | null;
+  uncertainPending?: boolean;
   resolveBotName: (handle: string) => string;
   onSubmit: (name: string, note: string) => Promise<MailboxActionResult>;
 }
 
-function AddNameSheetBody({ onOpenChange, bot, partnerName, snapshot, resolveBotName, onSubmit }: Omit<AddNameSheetProps, 'open'>) {
+function AddNameSheetBody({
+  onOpenChange, bot, partnerName, snapshot, uncertainPending = false, resolveBotName, onSubmit,
+}: Omit<AddNameSheetProps, 'open'>) {
   const { t } = useTranslation();
   const noteInputId = useId();
   const noteHintId = useId();
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [submittedName, setSubmittedName] = useState<string | null>(null);
   const [serverError, setServerError] = useState<{ refusal: MailboxRefusal; timedOut?: boolean } | null>(null);
   const mountedRef = useMountedRef();
 
+  // Close the sheet once a follow-up read confirms the submitted name now stands with this partner.
+  const botEntry = snapshot?.bots.find((b) => b.bot === bot) ?? null;
+  const submittedNowPresent =
+    submittedName !== null && activeMailboxNames(botEntry).some((item) => item.name === submittedName);
+  useEffect(() => {
+    if (submittedNowPresent) onOpenChange(false);
+  }, [onOpenChange, submittedNowPresent]);
+
   const serverRefusal = serverError?.refusal ?? null;
-  const activeNameRefusal = validateMailboxName(name, snapshot, bot) ?? (isNameRefusal(serverRefusal) ? serverRefusal : null);
+  const selfChanged = isChangedForBot(serverRefusal, bot);
+  const activeNameRefusal =
+    validateMailboxName(name, snapshot, bot) ?? (!selfChanged && isNameRefusal(serverRefusal) ? serverRefusal : null);
   const submitErrorText = serverError?.timedOut
-    ? t('contacts.mailFriends.refusal.timedOut')
-    : serverRefusal && !isNameRefusal(serverRefusal)
-      ? t('letters.mailbox.addName.failed')
-      : null;
+    ? (uncertainPending ? t('contacts.mailFriends.refusal.timedOut') : null)
+    : selfChanged
+      ? t('contacts.mailFriends.refusal.changed')
+      : serverRefusal && !isNameRefusal(serverRefusal)
+        ? t('letters.mailbox.addName.failed')
+        : null;
   const canSubmit = !submitting && name.length > 0 && activeNameRefusal === null;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
+    const targetName = name;
     setSubmitting(true);
+    setSubmittedName(targetName);
     setServerError(null);
-    const result = await onSubmit(name, note.trim());
+    const result = await onSubmit(targetName, note.trim());
     if (!mountedRef.current) return;
     setSubmitting(false);
     if (result.ok) onOpenChange(false);
@@ -464,7 +502,7 @@ function AddNameSheetBody({ onOpenChange, bot, partnerName, snapshot, resolveBot
         label={t('letters.mailbox.addName.nameLabel')}
         placeholder={t('letters.mailbox.addName.namePlaceholder')}
         value={name}
-        onChange={(v) => { setName(v); if (serverError) setServerError(null); }}
+        onChange={(v) => { setName(v); setSubmittedName(null); if (serverError) setServerError(null); }}
         disabled={submitting}
         nameRefusal={activeNameRefusal}
         resolveBotName={resolveBotName}
@@ -508,6 +546,8 @@ export interface NameDetailSheetProps {
   avibe: string | null;
   item: PartnerMailboxName | null;
   activeCount: number;
+  uncertainPending?: boolean;
+  writesFromUncertain?: boolean;
   onChangeName: (input: { name: string; note?: string; writes_from?: boolean }) => Promise<MailboxActionResult>;
   onDeleteName: (name: string) => Promise<MailboxActionResult>;
   onRefresh?: () => void;
@@ -515,7 +555,7 @@ export interface NameDetailSheetProps {
 }
 
 function NameDetailSheetBody({
-  onOpenChange, avibe, item, activeCount, onChangeName, onDeleteName, onRefresh, onDeleted,
+  onOpenChange, avibe, item, activeCount, uncertainPending = false, writesFromUncertain = false, onChangeName, onDeleteName, onRefresh, onDeleted,
 }: Omit<NameDetailSheetProps, 'open' | 'item'> & { item: PartnerMailboxName }) {
   const { t } = useTranslation();
   const noteInputId = useId();
@@ -525,28 +565,37 @@ function NameDetailSheetBody({
   const confirmBoxRef = useRef<HTMLDivElement | null>(null);
   const confirmTitleRef = useRef<HTMLHeadingElement | null>(null);
   const keepBtnRef = useRef<HTMLButtonElement | null>(null);
+  const itemRef = useLatestRef(item);
   const mountedRef = useMountedRef();
   const copyFeedback = useCopyAddressFeedback();
 
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
+  const [submittedNote, setSubmittedNote] = useState<{ value: string; item: PartnerMailboxName } | null>(null);
   const [savingNote, setSavingNote] = useState(false);
   const [savingWritesFrom, setSavingWritesFrom] = useState(false);
-  // Remember the exact `item` object reference after a "no answer" on `writes_from`:
-  // do not draw the Switch until the follow-up GET /api/mail/mailboxes replaces `item`.
-  const [writesFromUncertainItem, setWritesFromUncertainItem] = useState<PartnerMailboxName | null>(null);
   const [writesFromHint, setWritesFromHint] = useState<string | null>(null);
-  const [changeError, setChangeError] = useState<string | null>(null);
+  const [changeErrorState, setChangeErrorState] = useState<{ message: string; uncertain: boolean } | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteErrorState, setDeleteErrorState] = useState<{ message: string; uncertain: boolean } | null>(null);
 
-  const writesFromUncertain = writesFromUncertainItem === item;
   const [prevWritesFrom, setPrevWritesFrom] = useState(item.writes_from);
   if (prevWritesFrom !== item.writes_from) {
     setPrevWritesFrom(item.writes_from);
-    if (changeError !== null) setChangeError(null);
+    if (changeErrorState !== null) setChangeErrorState(null);
   }
+  // Close the note editor once a follow-up read replaces `item` with the note the user wrote.
+  if (editingNote && submittedNote !== null && item !== submittedNote.item && item.note === submittedNote.value) {
+    setEditingNote(false);
+    setSubmittedNote(null);
+    if (changeErrorState !== null) setChangeErrorState(null);
+  }
+
+  const changeError =
+    changeErrorState && (!changeErrorState.uncertain || uncertainPending) ? changeErrorState.message : null;
+  const deleteError =
+    deleteErrorState && (!deleteErrorState.uncertain || uncertainPending) ? deleteErrorState.message : null;
 
   useEffect(() => {
     if (!confirmDeleteOpen) return;
@@ -563,34 +612,55 @@ function NameDetailSheetBody({
   const handleSaveNote = async (e?: FormEvent) => {
     e?.preventDefault();
     if (savingNote) return;
+    const trimmed = noteDraft.trim();
+    const targetItem = item;
     setSavingNote(true);
-    setChangeError(null);
-    const result = await onChangeName({ name: item.name, note: noteDraft.trim() });
+    setChangeErrorState(null);
+    const result = await onChangeName({ name: targetItem.name, note: trimmed });
     if (!mountedRef.current) return;
     setSavingNote(false);
-    if (result.ok) setEditingNote(false);
-    else if (result.timedOut) setChangeError(t('contacts.mailFriends.refusal.timedOut'));
-    else setChangeError(t('letters.mailbox.nameDetail.changeFailed'));
+    if (result.ok) {
+      setEditingNote(false);
+      setSubmittedNote(null);
+    } else if (result.timedOut) {
+      if (itemRef.current !== targetItem && itemRef.current.note === trimmed) {
+        setEditingNote(false);
+        setSubmittedNote(null);
+      } else {
+        setSubmittedNote({ value: trimmed, item: itemRef.current });
+        setChangeErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+      }
+    } else if (result.refusal.error === 'changed') {
+      if (itemRef.current !== targetItem && itemRef.current.note === trimmed) {
+        setEditingNote(false);
+        setSubmittedNote(null);
+      } else {
+        setSubmittedNote({ value: trimmed, item: itemRef.current });
+        setChangeErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+      }
+    } else {
+      setChangeErrorState({ message: t('letters.mailbox.nameDetail.changeFailed'), uncertain: false });
+    }
   };
 
   const handleToggleWritesFrom = async (next: boolean) => {
     if (savingWritesFrom || writesFromUncertain) return;
     if (!next && item.writes_from) { setWritesFromHint(writesGuard()); return; }
-    const targetItem = item;
     setWritesFromHint(null);
-    setChangeError(null);
+    setChangeErrorState(null);
     setSavingWritesFrom(true);
-    const result = await onChangeName({ name: targetItem.name, writes_from: true });
+    const result = await onChangeName({ name: item.name, writes_from: true });
     if (!mountedRef.current) return;
     setSavingWritesFrom(false);
     if (!result.ok) {
       if (result.timedOut) {
-        setWritesFromUncertainItem(targetItem);
-        setChangeError(t('contacts.mailFriends.refusal.timedOut'));
+        setChangeErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+      } else if (result.refusal.error === 'changed') {
+        setChangeErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
       } else if (result.refusal.error === 'last_name') {
         setWritesFromHint(writesGuard());
       } else {
-        setChangeError(t('letters.mailbox.nameDetail.changeFailed'));
+        setChangeErrorState({ message: t('letters.mailbox.nameDetail.changeFailed'), uncertain: false });
       }
     }
   };
@@ -598,7 +668,7 @@ function NameDetailSheetBody({
   const handleDeleteConfirm = async () => {
     if (deleting || item.writes_from) return;
     setDeleting(true);
-    setDeleteError(null);
+    setDeleteErrorState(null);
     const result = await onDeleteName(item.name);
     if (result.ok) {
       onDeleted?.();
@@ -610,10 +680,17 @@ function NameDetailSheetBody({
     }
     if (!mountedRef.current) return;
     setDeleting(false);
-    if (result.timedOut) setDeleteError(t('contacts.mailFriends.refusal.timedOut'));
-    else if (result.refusal.error === 'writes_from') setDeleteError(t('letters.mailbox.nameDetail.deleteConfirmMustSwitch'));
-    else if (result.refusal.error === 'last_name') setDeleteError(t('letters.mailbox.nameDetail.deleteConfirmLastName'));
-    else setDeleteError(t('letters.mailbox.nameDetail.deleteFailed'));
+    if (result.timedOut) {
+      setDeleteErrorState({ message: t('contacts.mailFriends.refusal.timedOut'), uncertain: true });
+    } else if (result.refusal.error === 'changed') {
+      setDeleteErrorState({ message: t('contacts.mailFriends.refusal.changed'), uncertain: false });
+    } else if (result.refusal.error === 'writes_from') {
+      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteConfirmMustSwitch'), uncertain: false });
+    } else if (result.refusal.error === 'last_name') {
+      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteConfirmLastName'), uncertain: false });
+    } else {
+      setDeleteErrorState({ message: t('letters.mailbox.nameDetail.deleteFailed'), uncertain: false });
+    }
   };
 
   const copied = copyFeedback.copiedKey === item.name;
@@ -625,7 +702,7 @@ function NameDetailSheetBody({
         if (isComposingKey(e)) { e.preventDefault(); return; }
         if (editingNote) {
           e.preventDefault();
-          if (!savingNote) { setEditingNote(false); setChangeError(null); }
+          if (!savingNote) { setEditingNote(false); setSubmittedNote(null); setChangeErrorState(null); }
         }
       }}
       className="max-w-md"
@@ -639,7 +716,7 @@ function NameDetailSheetBody({
               <Input
                 id={noteInputId}
                 value={noteDraft}
-                onChange={(e) => setNoteDraft(e.target.value)}
+                onChange={(e) => { setNoteDraft(e.target.value); setSubmittedNote(null); }}
                 onKeyDown={preventComposingEnter}
                 maxLength={MAILBOX_NOTE_MAX_LENGTH}
                 placeholder={t('letters.mailbox.addName.notePlaceholder')}
@@ -649,7 +726,7 @@ function NameDetailSheetBody({
               />
               <div className="flex items-center gap-2">
                 <Button type="submit" variant="secondary" size="xs" disabled={savingNote}>{t('letters.mailbox.nameDetail.saveNote')}</Button>
-                <Button type="button" variant="ghost" size="xs" disabled={savingNote} onClick={() => { setEditingNote(false); setChangeError(null); }}>
+                <Button type="button" variant="ghost" size="xs" disabled={savingNote} onClick={() => { setEditingNote(false); setSubmittedNote(null); setChangeErrorState(null); }}>
                   {t('letters.mailbox.nameDetail.cancelEdit')}
                 </Button>
               </div>
@@ -657,7 +734,7 @@ function NameDetailSheetBody({
           ) : (
             <button
               type="button"
-              onClick={() => { setNoteDraft(item.note); setChangeError(null); setEditingNote(true); }}
+              onClick={() => { setNoteDraft(item.note); setSubmittedNote(null); setChangeErrorState(null); setEditingNote(true); }}
               className="-mx-3.5 -my-2.5 flex items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-surface-wash active:bg-surface-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <span className="w-20 shrink-0 text-xs text-muted">{t('letters.mailbox.nameDetail.noteLabel')}</span>
@@ -706,7 +783,7 @@ function NameDetailSheetBody({
           <span>{copied ? t('letters.mailbox.nameDetail.copied') : t('letters.mailbox.nameDetail.copy')}</span>
         </Button>
         {canDeleteName ? (
-          <Button type="button" variant="ghost" size="sm" className="ml-auto text-destructive-ink" onClick={() => { setChangeError(null); setDeleteError(null); setConfirmDeleteOpen(true); }}>
+          <Button type="button" variant="ghost" size="sm" className="ml-auto text-destructive-ink" onClick={() => { setChangeErrorState(null); setDeleteErrorState(null); setConfirmDeleteOpen(true); }}>
             {t('letters.mailbox.nameDetail.deleteAction')}
           </Button>
         ) : null}
@@ -727,7 +804,7 @@ function NameDetailSheetBody({
                 <Button type="button" variant="secondary" size="sm" className="text-destructive-ink" disabled={deleting} onClick={() => void handleDeleteConfirm()}>
                   {t('letters.mailbox.nameDetail.deleteConfirm')}
                 </Button>
-                <Button ref={keepBtnRef} type="button" variant="secondary" size="sm" disabled={deleting} onClick={() => { setConfirmDeleteOpen(false); setDeleteError(null); }}>
+                <Button ref={keepBtnRef} type="button" variant="secondary" size="sm" disabled={deleting} onClick={() => { setConfirmDeleteOpen(false); setDeleteErrorState(null); }}>
                   {t('letters.mailbox.nameDetail.deleteKeep')}
                 </Button>
               </div>

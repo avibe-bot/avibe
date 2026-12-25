@@ -1,6 +1,7 @@
 // Partner mailbox hook + shared copy-with-selection-fallback hook.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { useLatestRef } from '@/lib/useLatestRef';
 import { copyTextToClipboard } from '@/lib/utils';
 
 import { LettersApiError } from './lettersWire';
@@ -76,30 +77,65 @@ export function usePartnerMailbox(bot: string) {
   });
   const { act, enabled, snapshot } = resource;
 
+  const entry = useMemo(() => snapshot?.bots.find((item) => item.bot === bot) ?? null, [snapshot, bot]);
+  const entryRef = useLatestRef(entry);
+  const snapshotRef = useLatestRef(snapshot);
+
+  // Remember the exact `entry` object (or `snapshot` when unopened) standing at the moment
+  // a mutation fails without a server answer. Holds across sheet close/reopen and across all
+  // names of this partner until the follow-up GET replaces that object.
+  const [uncertainMark, setUncertainMark] = useState<{
+    entry: PartnerMailboxBot | null;
+    snapshot: PartnerMailboxesSnapshot | null;
+    hidesSwitch: boolean;
+  } | null>(null);
+
   const runBotMutation = useCallback(
     async (
       dedupeKey: string,
       task: () => Promise<PartnerMailboxBot>,
+      options?: { hidesSwitch?: boolean },
     ): Promise<MailboxActionResult> => {
       // One serial queue per partner (`bot:<bot>`) so cross-name mutations such as
       // switching `writes_from` across two names always execute in tap order.
       let noServerAnswer = false;
+      let entryAtNoAnswer: PartnerMailboxBot | null = null;
+      let snapshotAtNoAnswer: PartnerMailboxesSnapshot | null = null;
       const res = await act(
         { dedupeKey, mark: `bot:${bot}`, serialize: true },
         async () => {
           try {
             return await task();
           } catch (err) {
-            if (!(err instanceof LettersApiError) || err.noServerAnswer) noServerAnswer = true;
+            if (!(err instanceof LettersApiError) || err.noServerAnswer) {
+              noServerAnswer = true;
+              entryAtNoAnswer = entryRef.current;
+              snapshotAtNoAnswer = snapshotRef.current;
+            }
             throw err;
           }
         },
         mergeBotEntry,
       );
       if (res.ok) return { ok: true, entry: res.data };
-      return noServerAnswer ? { ok: false, refusal: res.refusal, timedOut: true } : res;
+      if (noServerAnswer) {
+        setUncertainMark((prev) => {
+          const sameAnchor =
+            prev !== null &&
+            (entryAtNoAnswer !== null
+              ? prev.entry === entryAtNoAnswer
+              : prev.entry === null && prev.snapshot === snapshotAtNoAnswer);
+          return {
+            entry: entryAtNoAnswer,
+            snapshot: snapshotAtNoAnswer,
+            hidesSwitch: (sameAnchor && prev.hidesSwitch) || options?.hidesSwitch === true,
+          };
+        });
+        return { ok: false, refusal: res.refusal, timedOut: true };
+      }
+      return res;
     },
-    [act, bot],
+    [act, bot, entryRef, snapshotRef],
   );
 
   const suggestName = useCallback(
@@ -151,6 +187,7 @@ export function usePartnerMailbox(bot: string) {
       runBotMutation(
         `change:${JSON.stringify({ bot, ...input })}`,
         () => defaultPartnerMailboxClient.changeName({ bot, ...input }),
+        { hidesSwitch: input.writes_from !== undefined },
       ),
     [bot, runBotMutation],
   );
@@ -171,7 +208,14 @@ export function usePartnerMailbox(bot: string) {
     [bot, runBotMutation],
   );
 
-  const entry = useMemo(() => snapshot?.bots.find((item) => item.bot === bot) ?? null, [snapshot, bot]);
+  const uncertainPending =
+    enabled &&
+    uncertainMark !== null &&
+    (uncertainMark.entry !== null
+      ? uncertainMark.entry === entry
+      : entry === null && uncertainMark.snapshot === snapshot);
+  const writesFromUncertain = uncertainPending && uncertainMark.hidesSwitch;
+
   const isFirstMailbox = useMemo(() => !hasAnyOpenMailbox(snapshot), [snapshot]);
   const isLastMailbox = useMemo(() => isLastOpenMailbox(snapshot, bot), [snapshot, bot]);
 
@@ -181,6 +225,8 @@ export function usePartnerMailbox(bot: string) {
     entry,
     loading: resource.loading,
     loadError: resource.loadError,
+    uncertainPending,
+    writesFromUncertain,
     isFirstMailbox,
     isLastMailbox,
     registering: snapshot?.registering === true || entry?.registering === true,
