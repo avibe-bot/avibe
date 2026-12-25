@@ -707,6 +707,10 @@ def test_vibey_budgets_a_model_nobody_describes_with_the_length_its_source_lists
         monkeypatch.setattr(adapter, "discover_models", listing)
         asyncio.run(service._refresh_source_in_background(first.id))
         assert budget("zephyr-1") == 300_000
+    with patch("core.handlers.model_hub.member_declarations.write_state_document") as written:
+        monkeypatch.setattr(adapter, "discover_models", again)
+        asyncio.run(service._refresh_source_in_background(first.id))
+    assert not written.called and budget("zephyr-1") == 300_000
     # Where the new lengths cannot be kept, the old ones go; another key has yet to list anything.
     with patch("core.handlers.model_hub.member_declarations.write_state_document", side_effect=OSError):
         lists(first, zephyr_1=100_000)

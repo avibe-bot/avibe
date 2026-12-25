@@ -107,24 +107,30 @@ def _load_context(path, signature):
     return doc["source"], {mid: size for mid, size in doc["models"].items() if type(size) is int and size > 0}
 
 
-def listed_context(source: ModelHubSourceConfig, model_id: str) -> int | None:
-    """The context length this exact credential's last listing stated for ``model_id``.
-
-    Beside the config, not in it: earlier releases refuse a stored Source model with a field they do not know.
-    """
+def _kept_context(source: ModelHubSourceConfig) -> dict[str, int]:
     path = _context_path(source)
     try:
         stat = path.stat()
         identity, lengths = _load_context(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return None
-    return lengths.get(model_id) if identity == identity_digest(source) else None
+        return {}
+    return lengths if identity == identity_digest(source) else {}
+
+
+def listed_context(source: ModelHubSourceConfig, model_id: str) -> int | None:
+    """The context length this exact credential's last listing stated for ``model_id``.
+
+    Beside the config, not in it: earlier releases refuse a stored Source model with a field they do not know.
+    """
+    return _kept_context(source).get(model_id)
 
 
 def record_context(source: ModelHubSourceConfig, listing) -> None:
     """Replace what is kept for ``source`` with the lengths ``listing``, already admitted, states; none leaves none."""
     lengths = {canonical_model_id(row.id): row.context_window for row in listing if row.context_window}
     path = _context_path(source)
+    if lengths and lengths == _kept_context(source):
+        return  # Callers hold the Hub's lock, and most listings say nothing new.
     try:
         if lengths:
             write_state_document(path, {"source": identity_digest(source), "models": lengths})
