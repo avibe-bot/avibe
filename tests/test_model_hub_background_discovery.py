@@ -308,7 +308,7 @@ def test_schedule_covers_hub_and_native_sources_and_skips_waiting_credentials(tm
     service, store, adapter, clock = _background(
         tmp_path, [api_key, oauth, expired, native], ListingAdapter((MENU_MODEL, "gpt-5.5")),
     )
-    service.ask_source_cli = AsyncMock(return_value=["claude-new-model"])
+    service.ask_source_cli = AsyncMock(return_value={"claude-new-model": None})
     store.load().enabled = enabled
 
     _refresh(service)

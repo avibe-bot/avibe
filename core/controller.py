@@ -4310,7 +4310,7 @@ class Controller:
             rename_model_selections=rename_selections,
         )
 
-        async def ask_source_cli(backend: str, source_id: str) -> list[str]:
+        async def ask_source_cli(backend: str, source_id: str) -> dict[str, tuple[str, ...] | None]:
             from core.native_inventory_refresh import ask_source_cli as ask
 
             return await ask(self, backend, source_id)

@@ -1083,8 +1083,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             lambda _backend, _source: True
         )
         # Asks the CLI behind a native Source for its models; the controller, which may start that CLI, installs it.
-        self.ask_source_cli: Callable[[BackendName, str], Awaitable[list[str]]] | None = None
-        self._native_asks: dict[asyncio.Future[list[str]], BackendName] = {}
+        self.ask_source_cli: (
+            Callable[[BackendName, str], Awaitable[Mapping[str, tuple[str, ...] | None]]] | None
+        ) = None
+        self._native_asks: dict[asyncio.Future[Mapping[str, tuple[str, ...] | None]], BackendName] = {}
         self._native_sign_ins: list[BackendName] = []
         self._mutation_lock = asyncio.Lock()
         # Which (Source, model) attempts offer a vendor's fast tier; read off the
@@ -2106,9 +2108,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if backend in self._native_sign_ins:
             raise ModelHubError("discovery_failed", status=502)
 
-        async def listing() -> list[str]:
+        async def listing() -> Mapping[str, tuple[str, ...] | None]:
             ready = self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source)
-            return await self.ask_source_cli(backend, source.id) if ready else []
+            return await self.ask_source_cli(backend, source.id) if ready else {}
 
         ask = asyncio.ensure_future(listing())
         self._native_asks[ask] = backend
@@ -2125,7 +2127,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             logger.info("Native Source %s did not list its models (%s)", source.id, type(error).__name__)
         if ask.cancelled() or error is not None or not ask.result():
             raise ModelHubError("discovery_failed", status=502)
-        return [DiscoveredModel(id=model_id) for model_id in ask.result()]
+        return [DiscoveredModel(id=mid, reasoning_efforts=efforts) for mid, efforts in ask.result().items()]
 
     def _guess_native_models(
         self, source: ModelHubSourceConfig,
@@ -2609,6 +2611,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             DiscoveredModel(
                 id=model_id,
                 supported_parameters=model.supported_parameters,
+                reasoning_efforts=model.reasoning_efforts,
             )
             for model, model_id in zip(discovered, canonical)
             if model_id is not None
@@ -2637,6 +2640,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 supported_parameters=(
                     metadata.supported_parameters if metadata is not None else None
                 ),
+                declared_efforts=metadata.reasoning_efforts if metadata is not None else None,
                 existing_efforts=model.reasoning_efforts,
                 existing_source=model.reasoning_efforts_source,
                 catalog_efforts_by_model=catalog_efforts_by_model,

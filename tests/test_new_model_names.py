@@ -77,11 +77,11 @@ class _NativeCli:
 
         monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", Client)
 
-    def lists(self, *names):
-        # What the CLIs say today, with no word about what the model can do.
+    def lists(self, *names, **stated):
+        # What the CLIs say today; unless ``stated``, with no word about what the model can do.
         self.answer.write_text(json.dumps({"models": [
             {"slug": name, "visibility": "list", "priority": index, "value": f"choice-{index}",
-             "resolvedModel": f"{name}[1m]"}
+             "resolvedModel": f"{name}[1m]", **stated}
             for index, name in enumerate(names)
         ]}))
 
@@ -122,11 +122,11 @@ def _menu(service, backend):
     return [entry["value"] for entry in menu["models"]]
 
 
-def _switch_a_session(engine, service, backend, name, capsys):
+def _switch_a_session(engine, service, backend, name, capsys, *flags):
     _seed(engine, "sesaaa", backend=backend, model="earlier")
     with patch.object(lent, "model_hub_service", service):
         code, payload = _run(
-            cli.cmd_session_update, ["session", "update", "--session-id", "sesaaa", "--model", name], capsys)
+            cli.cmd_session_update, ["session", "update", "--session-id", "sesaaa", "--model", name, *flags], capsys)
     assert code == 0, payload
     assert _row(engine, "sesaaa")[0] == name
 
@@ -158,6 +158,22 @@ def test_a_model_only_the_cli_lists_is_chosen_and_run_under_its_own_name(native,
     assert "high" in launch.reasoning_efforts
     if backend == "claude":
         assert normalize_claude_reasoning_effort(name, "high", list(launch.reasoning_efforts)) == "high"
+
+
+@pytest.mark.usefixtures("in_process_cli_control")
+@pytest.mark.parametrize("native", VENDORS, indirect=True)
+def test_the_efforts_a_cli_states_for_a_new_model_are_the_ones_offered(native, capsys):
+    backend, service, name = native.backend, native.service, NEW[native.backend][0]
+    efforts = ["high", "persistent"]  # Neither the protocol's list nor any of ours has this pair.
+    native.cli.lists(name, supportedEffortLevels=efforts, supported_reasoning_levels=[{"effort": e} for e in efforts])
+    asyncio.run(service.refresh_source(SOURCE))
+    assert asyncio.run(service.reconcile_source_reasoning_tiers()) == []  # A restart derives nothing else.
+
+    menu = api.route_menu_options(backend, hub_agent_reader=service.get_agent_sources)
+    assert [entry["reasoning_efforts"] for entry in menu["models"] if entry["value"] == name] == [efforts]
+    _switch_a_session(native.engine, service, backend, name, capsys, "--reasoning-effort", "persistent")
+    assert _row(native.engine, "sesaaa")[1] == "persistent"
+    assert asyncio.run(native.router.resolve(backend, name)).reasoning_efforts == tuple(efforts)
 
 
 def _sign_in_again(native):
@@ -251,7 +267,7 @@ def test_an_answer_that_arrives_after_another_sign_in_is_dropped(native):
         config = service._clone_config(service.store.load())
         config.sources[0].credential_generation = "vp_" + "0" * 32
         await service._save_config(config)
-        return ["gpt-9"]
+        return {"gpt-9": None}
 
     service.ask_source_cli = answer
     with pytest.raises(ModelHubError):

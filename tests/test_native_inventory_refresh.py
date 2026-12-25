@@ -242,7 +242,8 @@ async def test_a_source_is_listed_once_its_sign_in_lets_go_of_the_credential(tmp
     config.save()
     monkeypatch.setattr(refresh, "_binary", lambda *_: "/fixture/claude")
     monkeypatch.setattr(refresh, "discover", AsyncMock(return_value=[
-        PickerModel("default", resolved_model="claude-new[1m]"), PickerModel("new", resolved_model="claude-new"),
+        PickerModel("default", resolved_model="claude-new[1m]", reasoning_efforts=("high",)),
+        PickerModel("new", resolved_model="claude-new", reasoning_efforts=("high",)),
         PickerModel("future"),
     ]))
     controller = SimpleNamespace(agent_service=SimpleNamespace(wait_backend_ready=AsyncMock()))
@@ -250,7 +251,7 @@ async def test_a_source_is_listed_once_its_sign_in_lets_go_of_the_credential(tmp
         asking = asyncio.create_task(refresh.ask_source_cli(controller, "claude", "src_native0001"))
         await asyncio.sleep(0.1)
         refresh.discover.assert_not_awaited()
-    assert await asking == ["claude-new", "future"]
+    assert await asking == {"claude-new": ("high",), "future": None}
     with NativeCredentialLease(("claude",)):  # The question gave the credential back.
         pass
     with pytest.raises(NativeMigrationBlockedError):  # A Source that is gone asks nobody.
@@ -269,4 +270,4 @@ async def test_codex_names_are_taken_as_listed(tmp_path, monkeypatch):
     monkeypatch.setattr(refresh, "discover", AsyncMock(return_value=[PickerModel("default"), PickerModel("new[1m]")]))
     monkeypatch.setattr(refresh.NativeCredentialLease, "assert_auth_custody", lambda *_, **__: None)
     controller = SimpleNamespace(agent_service=SimpleNamespace(wait_backend_ready=AsyncMock()))
-    assert await refresh.ask_source_cli(controller, "codex", "src_native0001") == ["default", "new[1m]"]
+    assert await refresh.ask_source_cli(controller, "codex", "src_native0001") == {"default": None, "new[1m]": None}

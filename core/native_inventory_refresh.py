@@ -56,8 +56,8 @@ def _binary(config, backend):
     return binary if binary and os.path.isfile(binary) and os.access(binary, os.X_OK) else None
 
 
-async def ask_source_cli(controller, backend, source_id) -> list[str]:
-    """The model IDs the CLI behind a Hub ``native_cli`` Source offers its sign-in now."""
+async def ask_source_cli(controller, backend, source_id) -> dict[str, tuple[str, ...] | None]:
+    """The models the CLI behind a Hub ``native_cli`` Source offers its sign-in now, with the efforts it states for each."""
 
     async def answer():
         # A sign-in reports success a moment before it lets go of the credential and its backend is back.
@@ -84,10 +84,10 @@ async def ask_source_cli(controller, backend, source_id) -> list[str]:
 
     rows = await asyncio.wait_for(answer(), timeout=_ANSWER_TIMEOUT)
     if backend != "claude":
-        return [row.id for row in rows]
+        return {row.id: row.reasoning_efforts for row in rows}
     # Claude Code lists selectors (``opus``) with the model each stands for; ``[1m]`` is a context choice, not a model.
-    return list(dict.fromkeys((row.resolved_model or row.id).removesuffix("[1m]") for row in rows
-                              if row.resolved_model or row.id != "default"))
+    return {(row.resolved_model or row.id).removesuffix("[1m]"): row.reasoning_efforts for row in rows
+            if row.resolved_model or row.id != "default"}
 
 
 def _source(config, backend, directory):
