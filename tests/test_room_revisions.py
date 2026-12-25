@@ -11,7 +11,7 @@ from storage import message_deliveries as deliveries
 from storage.db import get_cached_sqlite_engine
 from tests.test_revise_latest import _head, _put, bot, isolated_state  # noqa: F401
 from tests.test_revision_owner import SID, _accept, _post, queue  # noqa: F401
-from tests.two_rooms import open_topic
+from tests.two_rooms import open_topic, said_before_the_one_road
 
 
 def _call(engine, ref, text=None, *, session=SID):
@@ -218,11 +218,12 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
             deliveries.insert_delivery(conn, delivery_id='topic:msg_words', session_id=SID, state='queued', priority='p1',
                                        snapshot=snapshot, dispatch_text='words')
             ids.append('topic:msg_words')
-        if kind in ('im', 'merged_im', 'topic'):
-            topic = kind == 'topic'
-            origin = {'platform': 'avibe' if topic else 'slack', 'sender_id': 'owner' if topic else 'member',
-                      'room': 'channel', 'message_id': 'external', 'role': 'admin', 'is_reply': False, 'body_chars': 5}
-            ids.append(admit_room_input(conn, SID, origin, 'external', 'words', 'room', owner_topic=topic).delivery['id'])
+        if kind == 'topic':
+            ids.append(said_before_the_one_road(conn, SID, 'top_' + '0' * 26, 'words')['id'])
+        if kind in ('im', 'merged_im'):
+            origin = {'platform': 'slack', 'sender_id': 'member', 'room': 'channel', 'message_id': 'external', 'role': 'admin',
+                      'is_reply': False, 'body_chars': 5}
+            ids.append(admit_room_input(conn, SID, origin, 'external', 'words', 'room').delivery['id'])
         turn = _accept(conn, ids)
         if kind == 'partner_topic':
             from storage import message_revisions

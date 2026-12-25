@@ -3665,41 +3665,6 @@ async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partn
     assert json.loads(notice['metadata_json'])['event'] == 'backend_failure'
 
 
-def test_legacy_topics_exclude_partner_speech_until_the_last_marked_turn_ends(engine, session, tmp_path):
-    from storage import rooms_setting, turn_speech
-    from storage.models import state_meta
-
-    legacy = state_meta.c.key == 'experimental.topics'
-    with engine.begin() as conn:
-        _insert_session(conn, 'ses_main', _SCOPES['avibe'])
-        conn.execute(state_meta.insert().values(key='experimental.topics', value_json='{"enabled":true}', updated_at=NOW))
-        with pytest.raises(ValueError, match='Turn off experimental.topics'):
-            turn_speech.set_enabled(conn, 'ses_main', True)
-        assert rooms_setting.topics_enabled(conn)
-        assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
-        rooms_setting.set_topics_enabled(conn, False)
-        turn_speech.set_enabled(conn, 'ses_main', True)
-        with pytest.raises(ValueError, match='Turn off partner speech'):
-            rooms_setting.set_topics_enabled(conn, True)
-        assert json.loads(conn.scalar(select(state_meta.c.value_json).where(legacy))) == {'enabled': False}
-
-    harness = _Harness(engine, tmp_path, 'avibe', [], session_id='ses_main')
-    request = harness.request('start')
-    with engine.begin() as conn:
-        turn_speech.set_enabled(conn, 'ses_main', False)
-        assert turn_speech.marked(conn, _turn(request.context))
-        with pytest.raises(ValueError, match='marked Turns'):
-            rooms_setting.set_topics_enabled(conn, True)
-        # A direct hand edit bypasses the setter, but cannot reactivate legacy rooms.
-        conn.execute(state_meta.update().where(legacy).values(value_json='{"enabled":true}'))
-        assert not rooms_setting.topics_enabled(conn)
-        rooms_setting.set_topics_enabled(conn, False)
-    _owner_settled(engine, request)
-    with engine.begin() as conn:
-        rooms_setting.set_topics_enabled(conn, True)
-        assert rooms_setting.topics_enabled(conn)
-
-
 @pytest.mark.parametrize('missing', [
     'core.speech.spoken', 'storage.message_deliveries.quiet_end', 'core.speech._say', 'core.speech_route.send_room',
     'storage.agent_messages.speech_stamp', 'storage.job_watch_privacy.owner_command',

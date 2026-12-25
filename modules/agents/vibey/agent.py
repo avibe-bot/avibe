@@ -467,9 +467,7 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        offer_reply = await asyncio.to_thread(
-            has_bound_room, self._engine, session_id, include_topics=not speaks_by_send,
-        )
+        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
         self._start_agent(turn, cwd, environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment,
@@ -1591,9 +1589,7 @@ class VibeyAgent(BaseAgent):
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
             request, session_id, router, cwd, environment,
-            offer_reply=await asyncio.to_thread(
-                has_bound_room, self._engine, session_id, include_topics=not speaks_by_send,
-            ),
+            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
             speaks_by_send=speaks_by_send,
         )
         prepared = await self._prepare_prompt(

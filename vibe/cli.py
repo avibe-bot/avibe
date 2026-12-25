@@ -1511,7 +1511,6 @@ _BOT_SPEAKING_REFUSALS = {
     "partner_caller": "Refused: a partner cannot change this setting.",
     "not_found": 'Refused: there is no partner "{handle}".',
     "wrong_backend": "Refused: {handle} runs on {backend}, not Vibey; this setting only works on Vibey.",
-    "legacy_topics_enabled": "Refused: turn off experimental.topics before enabling this for {handle}.",
     "not_ready": "Refused: this Avibe cannot do it yet.",
     "unsupported_operation": "Refused: the running Avibe service does not support this command yet.",
     "service_unavailable": "Refused: the Avibe service is not running.",
@@ -19569,7 +19568,7 @@ def _room_operation(args, invocation: _ServiceInvocation):
 
 def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     from core.bots import bot_session_id
-    from storage import agent_session_rows as sessions, message_deliveries, rooms_setting, turn_speech
+    from storage import agent_session_rows as sessions, message_deliveries, turn_speech
     from storage.models import agent_sessions, agents
     from storage.project_access_service import partner_topic_owner
     from vibe.authorization import current_invocation_authority, instance_owner_context
@@ -19603,7 +19602,7 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
             try:
                 turn_speech.set_enabled(conn, sid, args.value == 'on')
             except ValueError:
-                return dict(ok=False, code='legacy_topics_enabled' if rooms_setting.topics_enabled(conn) else 'not_ready')
+                return dict(ok=False, code='not_ready')
             enabled = turn_speech.chosen(conn, sid)  # Topics keep it on, whatever this partner's own switch says.
         turn = message_deliveries.active_turn(conn, sid)
         deferred = turn is not None and turn_speech.marked(conn, turn['id']) != enabled

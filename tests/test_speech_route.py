@@ -64,7 +64,7 @@ def speaking(talk, capsys):
 
 @pytest.mark.asyncio
 async def test_speaking_refusals_precede_any_change(talk, speaking, monkeypatch):
-    from storage import rooms_setting, turn_speech
+    from storage import turn_speech
     from storage.models import agent_sessions
 
     engine, _, _ = talk
@@ -73,11 +73,6 @@ async def test_speaking_refusals_precede_any_change(talk, speaking, monkeypatch)
         for value in ('on', 'off'):
             assert (await speaking(value, caller=caller))['code'] == 'partner_caller'
     assert (await speaking('on', handle='missing'))['code'] == 'not_found'
-    with engine.begin() as conn:
-        rooms_setting.set_topics_enabled(conn, True)
-    assert (await speaking('on'))['code'] == 'legacy_topics_enabled'
-    with engine.begin() as conn:
-        rooms_setting.set_topics_enabled(conn, False)
     assert (await speaking('on'))['changed']
     with monkeypatch.context() as patch:
         patch.setattr(turn_speech, '_ready', lambda: False)
@@ -110,8 +105,6 @@ async def test_speaking_can_always_clear_a_retained_mark(talk, partner, speaking
     assert (await speaking(handle=bot.handle, caller='ses_main'))['enabled']
     assert (await speaking('off', handle=bot.handle))['changed']
     assert not (await speaking(handle=bot.handle))['enabled']
-    with engine.connect() as conn:
-        assert not turn_speech.in_use(conn)
 
 
 @pytest.mark.asyncio
