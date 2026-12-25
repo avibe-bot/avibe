@@ -42,6 +42,8 @@ const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
   dropDisabled: undefined as boolean | undefined,
   insertTarget: undefined as unknown,
+  canManageBots: true,
+  partnerStatus: {} as Record<string, 'running' | 'idle'>,
   capabilities: {
     can_chat: true,
     can_manage_instance: false,
@@ -105,6 +107,8 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       enabled: true,
       loaded: true,
       listed: true,
+      canManage: mocks.canManageBots,
+      statusBySession: mocks.partnerStatus,
       bots: mocks.bot ? [mocks.bot] : [],
       displayName: (one: Bot) => one.display_name,
       botForHandle: (handle: string | null | undefined) => (mocks.bot && handle === mocks.bot.handle ? mocks.bot : undefined),
@@ -286,18 +290,51 @@ afterEach(async () => {
   cleanup();
   vi.unstubAllGlobals();
   mocks.bot = null;
+  mocks.canManageBots = true;
+  mocks.partnerStatus = {};
   setLocalSnapshotPrincipal(null);
   await clearLocalSnapshots();
 });
 
+const openMenu = () => fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+
 describe('a topic with a partner', () => {
-  it('names the partner, and offers no Stop and no Agent to choose, also while it works', async () => {
+  it('stops the partner from its menu while it works, here or in another room', async () => {
+    mocks.partnerStatus = { ses_cso: 'running' };
+    mocks.api.cancelSession.mockResolvedValue({ ok: true });
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    const entries = [...screen.getByText('chat.stopNow').closest('[role="group"]')!.querySelectorAll('button')];
+    expect(entries.map((entry) => entry.textContent)).toEqual([expect.stringContaining('chat.find.menuAction'), 'chat.stopNow']);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    // The partner's own Session, which is the one that works.
+    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('ses_cso');
+    // The menu closes: there was no question to answer.
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('has no 急停 while the partner rests, nor for somebody who does not manage it', async () => {
+    mocks.partnerStatus = { ses_cso: 'idle' };
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
+    await screen.findByText('I looked.');
+    openMenu();
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+    cleanup();
+
+    mocks.canManageBots = false;
+    mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
+    await screen.findByText('I looked.');
+    openMenu();
+    expect(screen.queryByText('chat.stopNow')).toBeNull();
+  });
+
+  it('names the partner, and offers no Agent to choose, also while it works', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })], 'running');
     await screen.findByText('I looked.');
 
     expect(screen.getByRole('img', { name: 'Security' })).toBeTruthy();
     expect(mocks.composer).toMatchObject({ busy: true, disabled: false });
-    expect(mocks.composer!.onStop).toBeUndefined();
     expect(mocks.composer!.voiceTarget).toMatchObject({ name: 'Security' });
     expect(screen.queryByTestId('route-picker')).toBeNull();
     expect(screen.queryByTestId('show-page-launch')).toBeNull();
@@ -337,11 +374,11 @@ describe('a topic with a partner', () => {
     expect(screen.queryByText(code)).toBeNull();
   });
 
-  it('stands under its title and the name of the partner, and has no menu: the title renames it', async () => {
+  it('stands under its title and the name of the partner, the title renames it and the menu stands behind it', async () => {
     mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     const header = document.querySelector('[data-chat-header]')!;
-    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity']);
+    expect([...header.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['', 'AuditSecurity', '', '']);
     fireEvent.click(screen.getByRole('button', { name: /Audit/ }));
     expect((header.querySelector('input') as HTMLInputElement).value).toBe('Audit');
   });
@@ -559,7 +596,9 @@ describe('a topic with a partner', () => {
       message('m1', 'sesplain00000', { text: 'Done.' }),
     ], 'running');
     await screen.findByText('Done.');
-    expect(mocks.composer!.onStop).toBeTypeOf('function');
+    openMenu();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' })); });
+    expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('sesplain00000');
     expect(screen.getByTestId('route-picker')).toBeTruthy();
   });
 });

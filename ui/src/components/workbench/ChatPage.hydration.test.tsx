@@ -162,6 +162,12 @@ const deferred = <T,>(): Deferred<T> => {
   return { promise, resolve, reject };
 };
 
+/** 「急停」 stands in the ⋯ beside the title. */
+const pressStop = () => {
+  fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+  fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' }));
+};
+
 const idleTurnState: SessionRuntimeState = {
   in_flight: false,
   foreground: 'idle',
@@ -2301,7 +2307,8 @@ describe('ChatPage transcript hydration', () => {
       if (activity) expect(screen.getByText('existing tool narration')).toBeTruthy();
       else expect(container.querySelectorAll('.vr-typing-dot')).toHaveLength(3);
 
-      await act(async () => mocks.composer?.onStop?.());
+      pressStop();
+      await act(async () => {});
       expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('session-new');
       expect(mocks.composer?.busy).toBe(true);
       expect(screen.getByText('chat.modelRecovery.waitingSeconds')).toBeTruthy();
@@ -2912,9 +2919,10 @@ describe('ChatPage transcript hydration', () => {
       // Stop releases a stale turn -> forces activity refresh via syncTurnState.
       mocks.api.cancelSession.mockResolvedValueOnce({ ok: true, status: 'stale_released' });
       mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      act(() => { vi.advanceTimersByTime(5_000); });
+      pressStop();
       await act(async () => {
-        vi.advanceTimersByTime(5_000);
-        await mocks.composer?.onStop?.();
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });
@@ -2929,10 +2937,7 @@ describe('ChatPage transcript hydration', () => {
       await act(async () => {
         vi.advanceTimersByTime(5_000);
       });
-      let stopCall: Promise<void> | undefined;
-      act(() => {
-        stopCall = mocks.composer?.onStop?.();
-      });
+      pressStop();
       act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
       await flushPromises();
       // onTurnEnd triggers direct scheduleActivityRefresh + reconcile -> 2 coalesced reads (2 -> 4).
@@ -2940,7 +2945,7 @@ describe('ChatPage transcript hydration', () => {
 
       await act(async () => {
         pendingCancel.resolve({ ok: false, code: 'not_in_flight' });
-        await stopCall;
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });

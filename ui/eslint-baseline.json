@@ -398,7 +398,7 @@
     },
     "src/components/workbench/Composer.tsx": {
       "avibe/localized-user-text": 1,
-      "react-hooks/set-state-in-effect": 3
+      "react-hooks/set-state-in-effect": 2
     },
     "src/components/workbench/EditorApp.tsx": {
       "avibe/localized-user-text": 2,

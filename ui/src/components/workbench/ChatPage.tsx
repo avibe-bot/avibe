@@ -362,7 +362,8 @@ export const ChatPage: React.FC = () => {
   // A Bot's permanent conversation (docs/plans/bots.md D5): the header shows the
   // Bot, and the Session cannot be archived or renamed. The id namespace says so
   // before the Bot list has answered; the list supplies the face.
-  const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = useBots();
+  const botsState = useBots();
+  const { bots, listed: botsListed, canManage: canManageBots, displayName: botDisplayName, botForSession, botForHandle } = botsState;
   const botConversation = isBotSessionId(sessionId);
   const [sessionCanChat, setSessionCanChat] = useState(false);
   const canChat = capabilities.can_chat && sessionCanChat;
@@ -432,7 +433,7 @@ export const ChatPage: React.FC = () => {
   const archiveRestoreUiEnabled = useArchiveRestoreUiEnabled();
   const writable = canChat && !readOnly;
   // A topic with a partner: the partner answers here and works in its own main chat, so
-  // this chat has nothing running to stop, retry, fork or route, and no page of its own.
+  // this chat has nothing of its own to retry, fork or route, and no page of its own.
   const topicPartner = session?.visibility === 'topic' ? session.partner ?? null : null;
   const partnerTopic = session?.visibility === 'topic';
   const metadataWritable = sessionCanChat && !readOnly;
@@ -3930,10 +3931,14 @@ export const ChatPage: React.FC = () => {
     flushSync(() => setMessages((current) => applyMessageUpdateById(current, fresh)));
   }, [sessionId, api]);
 
+  // 「急停」 ends the running Turn of the Session behind this chat, whatever room it works for: from a
+  // topic that is the partner's own Session.
+  const topicPartnerSessionId = topicPartner ? botForHandle(topicPartner)?.session_id ?? null : null;
   const stopMessage = useCallback(async () => {
-    if (!sessionId || !working) return;
+    const target = partnerTopic ? topicPartnerSessionId : sessionId;
+    if (!sessionId || !target) return;
     try {
-      const res = await api.cancelSession(sessionId);
+      const res = await api.cancelSession(target);
       // Drop a stale response after a chat switch — it must not clear B's
       // working or stamp A's error on B (Codex P2).
       if (sessionId !== sessionIdRef.current) return;
@@ -3950,7 +3955,8 @@ export const ChatPage: React.FC = () => {
           activityRecoverySeqRef.current += 1;
           setWorking(false);
           void syncTurnState();
-        } else {
+        } else if (res.code !== 'successor_running') {
+          // (That code: the pressed Turn was over already, and the work after it is left alone.)
           // The stop didn't reach the backend (e.g. 503); the turn may still be
           // live, so keep Stop available + surface the failure.
           setError(res.detail ? String(res.detail) : t('chat.stopFailed'));
@@ -3960,7 +3966,7 @@ export const ChatPage: React.FC = () => {
       // The cancel request itself threw (network) — surface it; keep Stop.
       if (sessionId === sessionIdRef.current) setError(errorMessage(err) ?? String(err));
     }
-  }, [api, sessionId, working, t, syncTurnState]);
+  }, [api, sessionId, partnerTopic, topicPartnerSessionId, t, syncTurnState]);
 
   const removeQueued = useCallback(
     async (messageId: string) => {
@@ -5055,6 +5061,13 @@ export const ChatPage: React.FC = () => {
     [heardByName, heardByAvatar, sessionTitle, t],
   );
   const showRoutePickerSkeleton = Boolean(chatSnapshotView && !session?.agent_name);
+  // A partner is stopped by who manages it. In a topic it also works for its other rooms, which this
+  // chat only knows from the partner's own status. Read here alone: whoever reads it redraws with
+  // every partner that starts or ends.
+  const canStop = writable && offlineSessionId !== sessionId && (partnerTopic
+    ? canManageBots && topicPartnerSessionId !== null
+      && (working || botsState.statusBySession?.[topicPartnerSessionId] === 'running')
+    : working && !(isBotTarget && !canManageBots));
   const canShowRoutePicker = Boolean(writable && !partnerTopic && !(isBotTarget && !canManageBots));
   const composeActions = useMemo(
     () =>
@@ -5324,6 +5337,7 @@ export const ChatPage: React.FC = () => {
           onOpenFind={chatFind.openFind}
           onOpenRestorePoints={canUseRestorePoints ? openRestorePoints : undefined}
           onOpenContextRewrite={canUseContextRewrite ? openContextRewrite : undefined}
+          onStop={canStop ? stopMessage : undefined}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           titleFieldRef={titleFieldRef}
         />
@@ -5495,7 +5509,6 @@ export const ChatPage: React.FC = () => {
           readVoiceContext={readVoiceContext}
           readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
-          onStop={partnerTopic || (isBotTarget && !canManageBots) ? undefined : stopMessage}
           busy={working}
           sessionId={sessionId ?? ''}
           initialDraft={initialDraft}
