@@ -804,6 +804,105 @@ async def test_first_input_only_invites_its_partner_to_title_once(talk, partner,
     assert not harness_hints(store.scheduled_delivery_provenance(store.delivery_payload(wakes[-1]))['platform_specific'])
 
 
+@pytest.mark.parametrize('from_phone', [True, False])
+def test_topic_take_back_across_owner_devices(talk, from_phone):
+    """MESSAGE-DELIVERY-022: strict author ids differ between the owner's two authenticated entry points."""
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe import ui_server
+
+    engine, phone, _ = talk
+    client = ui_server.app.test_client()
+    base = 'http://127.0.0.1:5123'
+    headers = csrf_headers(client, base_url=base)
+
+    def local(method, route, *, payload=None):
+        return client.request(method, route, json=payload, headers=headers, base_url=base,
+                              environ_base={'REMOTE_ADDR': '127.0.0.1'})
+
+    sender, other = (phone, local) if from_phone else (local, phone)
+    sid = create(phone)
+    row = send(sender, sid)
+    route = f"/api/sessions/{sid}/queue/{row['id']}"
+    with engine.begin() as conn:
+        m = messages.c
+        author = conn.scalar(select(m.author_id).where(m.id == row['id']))
+        assert author == ('remote:owner' if from_phone else 'local')
+        conn.execute(messages.update().where(m.id == row['id']).values(author_id='remote:someone-else'))
+    assert other('DELETE', route).status_code == 404
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(m.id == row['id']).values(author_id=author))
+    resend = 'resend:' + row['id']
+    sent = [send(device, sid, key=resend) for device in (sender, other)]
+    assert sent[0]['id'] == sent[1]['id'] and sent[0]['delivery_id'] == sent[1]['delivery_id']
+    for device in (other, sender):
+        response = device('DELETE', route)
+        assert response.status_code == 200 and response.get_json()['removed']
+    remaining, = phone('GET', f'/api/sessions/{sid}/messages').get_json()['messages']
+    assert remaining['id'] == sent[0]['id'] and remaining['metadata']['client_message_id'] == resend
+
+
+def test_topic_take_back_hides_only_own_waiting_row(talk, management_http, monkeypatch):
+    """MESSAGE-DELIVERY-022: withdrawal wins before claim; retain the number, not the visible words."""
+    from pathlib import Path
+    from storage import messages_service, room_numbers
+    from storage.read_only_query import run_read_only_query
+    from vibe.sse_broker import broker
+
+    engine, owner, wakes = talk
+    sid, other = create(owner), create(owner)
+    url = f'/api/sessions/{sid}'
+    keep = send(owner, sid, 'Leave this one')
+    row = send(owner, sid, 'privatewalnut', key='second')
+    mid, delivery = row['id'], wakes[1]
+    route = url + '/queue/' + mid
+    events = []
+    monkeypatch.setattr(broker, 'publish', lambda name, data: events.append((name, data)))
+    for denied in (management_http('member'), management_http('owner', access_source='organization_group')):
+        assert denied('DELETE', route).status_code == 404
+    owner = management_http('owner')  # the group case above changed the grant for this same subject
+    assert owner('DELETE', route.replace(sid, other)).status_code == 404
+    assert owner('DELETE', url + '/queue/' + delivery['id']).status_code == 404
+    assert owner('POST', route + '/send-now').status_code == 409
+    with engine.begin() as conn:
+        m = messages.c
+        author, native = conn.execute(select(m.author_id, m.native_message_id).where(m.id == mid)).one()
+        number = room_numbers.number_for(conn, sid, mid)
+        assert author and number
+        conn.execute(messages.update().where(m.id == mid).values(author_id='another-person'))
+    assert owner('DELETE', route, payload={'author_id': 'another-person'}).status_code == 404
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(m.id == mid).values(author_id=author))
+    reads = [url + '/messages', url + '/bootstrap', url + '/messages/find?q=privatewalnut',
+             '/api/search/messages?q=privatewalnut']
+    for path in reads:
+        assert mid in owner('GET', path).text, path
+    for page in (owner, management_http('owner')):
+        response = page('DELETE', route)
+        assert response.status_code == 200 and response.get_json()['removed']
+    assert [data for name, data in events if name == 'message.updated'] == [
+        {'session_id': sid, 'id': mid, 'removed': True}]
+    for path in reads:
+        response = owner('GET', path)
+        assert response.status_code == 200 and mid not in response.text and 'privatewalnut' not in response.text
+    assert [r['id'] for r in owner('GET', url + '/messages').get_json()['messages']] == [keep['id']]
+    assert status(owner, sid) == 'running'
+    with pytest.raises(RuntimeError, match='claim lost'):
+        start(engine, [delivery])
+    with engine.connect() as conn:
+        retired = store.get_delivery(conn, delivery['id'])
+        assert retired['state'] == 'retired' and retired['snapshot_json'] == delivery['snapshot_json']
+        assert conn.scalar(select(m.content_text).where(m.id == mid)) == 'privatewalnut'
+        assert room_numbers.number_for(conn, sid, mid) == number
+        assert messages_service.get_message(conn, mid) is None
+        assert messages_service.get_native_message(conn, platform='avibe', scope_id=None, native_message_id=native) is None
+        assert [r['id'] for r in messages_service.list_session_messages(conn, session_id=sid)['messages']] == [keep['id']]
+    result = run_read_only_query(f"SELECT text FROM transcript WHERE session_id='{sid}'",
+                                 db_path=Path(engine.url.database), page_request=None)
+    assert result.rows == [{'text': 'Leave this one'}]
+    assert owner('DELETE', url + '/queue/' + keep['id']).status_code == 200
+    assert status(owner, sid) == 'idle'
+
+
 def test_waiting_is_a_read_projection_of_unaccepted_inputs_only(talk, published):
     engine, owner, wakes = talk
     sid = create(owner)
@@ -811,8 +910,11 @@ def test_waiting_is_a_read_projection_of_unaccepted_inputs_only(talk, published)
     send(owner, sid, 'Another', key='two')
     assert first['delivery_pending'] is True
     tid = start(engine, wakes[:1])
+    route = f"/api/sessions/{sid}/queue/{first['id']}"
+    assert owner('DELETE', route).status_code == 409  # claimed: no longer safe even before acceptance
     with engine.begin() as conn:
         accept(conn, tid)
+    assert owner('DELETE', route).status_code == 409
     from core.partner_topics import publish_accepted
     publish_accepted(engine, wakes[0]['id'])
     assert any(e == 'message.updated' and r.get('id') == first['id'] and not r.get('delivery_pending')
