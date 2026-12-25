@@ -62,3 +62,39 @@ def test_a_topic_of_somebody_else_is_refused_before_anybody_is_asked(talk, ask, 
         assert ask('A_KEY', '--topic', topic) != 0
         assert json.loads(capsys.readouterr().err)['code'] == 'room_not_found'
     assert not cards(owner)
+
+
+def test_a_handover_gets_its_topic_without_touching_older_ones(tmp_path):
+    import sqlite3
+    from pathlib import Path
+
+    from alembic import command
+    from storage import migrations
+    from storage.migration_policy import classify_migration_source, startup_migration_problem
+
+    parent, revision = '20261225_0148', '20261226_0149'
+    source = (Path(__file__).parents[1] / f'storage/alembic/versions/{revision}_browser_handover_topic.py').read_text()
+    assert classify_migration_source(source).permitted == 'additive' and startup_migration_problem(source) is None
+    path = tmp_path / 'cards.db'
+    migrations.run_migrations(path, revision=parent)
+
+    def add(db, table, row_id, **extra):
+        needed = {row[1]: row_id for row in db.execute(f'PRAGMA table_info({table})') if row[3] and row[4] is None}
+        values = {**needed, 'id': row_id, **extra}
+        db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' * len(values))})", list(values.values()))
+
+    tables = ('browser_handover_requests', 'browser_handover_grants')
+    with sqlite3.connect(path) as db:
+        for table in tables:
+            add(db, table, 'before')
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        for table in tables:
+            add(db, table, 'after', topic_id='topk7m2x9qf4c')
+            add(db, table, 'older-version')
+    command.downgrade(migrations.alembic_config(path), parent)
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        for table in tables:
+            assert dict(db.execute(f'SELECT id, topic_id FROM {table}')) == {
+                'before': None, 'after': 'topk7m2x9qf4c', 'older-version': None}

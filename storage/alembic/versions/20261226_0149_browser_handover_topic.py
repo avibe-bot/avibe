@@ -9,13 +9,12 @@ depends_on = None
 MIGRATION_SAFETY = "additive"
 MIGRATION_COMPATIBILITY = "additive"
 
-_TABLES = ("browser_handover_requests", "browser_handover_grants")
-
 
 def upgrade() -> None:
-    for table in _TABLES:
-        if "topic_id" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}:
-            op.add_column(table, sa.Column("topic_id", sa.String()))
+    if "topic_id" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("browser_handover_requests")}:
+        op.add_column("browser_handover_requests", sa.Column("topic_id", sa.String()))
+    if "topic_id" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("browser_handover_grants")}:
+        op.add_column("browser_handover_grants", sa.Column("topic_id", sa.String()))
 
 
 def downgrade() -> None:

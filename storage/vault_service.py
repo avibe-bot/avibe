@@ -69,6 +69,7 @@ from storage.models import (
     message_deliveries,
     session_turns,
 )
+from storage.rooms import TOPIC_INPUT
 from storage.vault_addresses import derive_addresses
 from storage.vault_crypto import Sealed
 from storage.vault_temporary import MAX_TEMPORARY_MINUTES, MIN_TEMPORARY_MINUTES
@@ -1867,14 +1868,14 @@ def _public_requester_payload(requester: Any) -> Any:
 
     if not isinstance(requester, dict):
         return requester
-    if RESOURCE_USER_CONTEXT_METADATA_KEY not in requester and "topic" not in requester:
-        return requester
     # A copy: the row's own payload stays intact for the internal consumers that
     # read it after this projection has been handed out.
     public = dict(requester)
     public.pop(RESOURCE_USER_CONTEXT_METADATA_KEY, None)
     # The card's place is told to who may read that topic, as ``session``.
     public.pop("topic", None)
+    if isinstance(public.get("message_id"), str):  # The id a page knows the message by, in every room.
+        public["message_id"] = public["message_id"].removeprefix(TOPIC_INPUT)
     return public
 
 

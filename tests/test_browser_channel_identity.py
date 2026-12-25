@@ -3446,7 +3446,7 @@ def test_concurrent_writers_grant_a_device_to_only_one_request(account_socket):
     ready = threading.Barrier(2)
 
     def accept(request_id):
-        request = {"id": request_id, "session_id": "fixture-chat", "run_chain_id": request_id}
+        request = {"id": request_id, "session_id": "fixture-chat", "run_chain_id": request_id, "topic_id": None}
         click = browser_channel.Click(request_id, "fixture-target", "accept", _RECOVERY_NONCE)
         ready.wait(timeout=3)
         with settings_writer() as db:
