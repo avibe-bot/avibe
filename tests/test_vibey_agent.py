@@ -2530,6 +2530,23 @@ async def test_user_metadata_cannot_trigger_vibey_resume(
     assert harness.controller.im_client.sent[-1] == "answered"
 
 
+async def test_restored_chat_uses_its_original_transcript(engine, session, tmp_path, published):
+    from storage.workbench_sessions_service import archive_session, restore_session
+
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("a plum"))], [Done(assistant("still a plum"))]])
+    first = harness.request("pick a fruit")
+    await harness.agent.handle_message(first)
+    with engine.begin() as conn:
+        message_deliveries.terminalize_turn(conn, _turn(first.context), outcome="completed",
+                                           settled_by="terminal_result", evidence_kind="terminal_result")
+        archive_session(conn, session)
+    with engine.begin() as conn:
+        restore_session(conn, session)
+    await harness.new_agent().handle_message(harness.request("which fruit?"))
+    sent = str(harness.provider.requests[1].messages)
+    assert "pick a fruit" in sent and "a plum" in sent and "which fruit?" in sent
+
+
 async def test_a_transient_failure_shows_one_notice_after_five_continuations(
     engine, session, tmp_path, published, continuation_policy
 ) -> None:
@@ -2980,6 +2997,29 @@ _FOLLOWED = {
         {"model": "other-model", "reasoning_effort": "low", "speed": "fast"}, ("sub-model", "high", "fast"),
     ),
 }
+
+
+async def test_running_bot_follows_agent_edit_including_cleared_effort(engine, session, tmp_path, published):
+    from core.bots import BotService
+
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Echo", model="test-model", reasoning_effort="low")
+
+        async def edit(arguments, ctx):
+            bots.store.update(bot.agent.name, model="other-model", reasoning_effort=None)
+            return ToolResult((text("a.py"),))
+
+        harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), tools=[FakeTool("echo", execute=edit)],
+                           session_id=bot.session_id)
+        harness.controller.hub_limits.update(supports_reasoning=True, reasoning_efforts=("low", "high"))
+        request = harness.request("list files")
+        request.vibe_agent_id = bot.agent.id
+        request.vibe_agent_reasoning_effort = request.vibe_agent_inherited_reasoning_effort = "low"
+        await harness.agent.handle_message(request)
+        assert [(r.endpoint.model_id, r.reasoning_effort) for r in harness.provider.requests] == [
+            ("test-model", "low"), ("other-model", None),
+        ]
+        assert harness.controller.hub_speeds == [None, None]
 
 
 @pytest.mark.parametrize("case", list(_FOLLOWED))

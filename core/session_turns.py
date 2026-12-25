@@ -463,6 +463,7 @@ def _scheduled_merge_key(row: dict[str, Any]) -> Optional[tuple[str, ...]]:
         # A batch has one reply-policy hint. Never let an informational input
         # suppress an ordinary request (or inherit its instruction to report).
         str(spec.get("no_reply") is True),
+        str(spec.get('wake_topic_id') or ''),
     )
 
 
@@ -1396,6 +1397,11 @@ class SessionTurnManager:
                 evidence = {}
         except (TypeError, ValueError, json.JSONDecodeError):
             evidence = {}
+        if str(turn.get("initial_delivery_id") or "").startswith(delivery_store.TOPIC_INPUT):
+            with self._sqlite_engine().connect() as conn:
+                if delivery_store.topic_only(conn, turn_id):
+                    # As in the dispatcher: the answer stands in the topic, not in the Runs everybody may list.
+                    evidence["result_text"] = ""
         try:
             accepts_retire_job = False
             if not retire_job:
@@ -3887,16 +3893,12 @@ class SessionTurnManager:
         )
         from core.workbench_media import (
             file_attachments_from_specs,
-            resolve_attachment_specs,
+            resolve_delivery_attachments,
         )
 
         attachments = (payload.get("content") or {}).get("attachments") or []
         with self._sqlite_engine().connect() as conn:
-            specs = resolve_attachment_specs(
-                conn,
-                session_id=str(delivery["session_id"]),
-                attachments=attachments,
-            )
+            specs = resolve_delivery_attachments(conn, delivery, attachments)
         context.files = file_attachments_from_specs(specs)
         context.is_original_human_attachment = bool(
             context.message_kind == "original" and context.files
@@ -3939,12 +3941,12 @@ class SessionTurnManager:
             return quota.executable(delivery, payload)
         if delivery_store.is_vibey_resume_payload(payload):
             return True
-        from core.workbench_media import resolve_attachment_specs
+        from core.workbench_media import resolve_delivery_attachments
 
-        specs = resolve_attachment_specs(
+        specs = resolve_delivery_attachments(
             conn,
-            session_id=str(delivery["session_id"]),
-            attachments=(payload.get("content") or {}).get("attachments") or [],
+            delivery,
+            (payload.get("content") or {}).get("attachments"),
         )
         return delivery_store.has_substantive_content(
             delivery,
@@ -3981,13 +3983,16 @@ class SessionTurnManager:
         ]
         from core.workbench_media import (
             file_attachments_from_specs,
-            resolve_attachment_specs,
+            resolve_delivery_attachments,
         )
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
         harness_sources = [] if delivery_store.continues_context(deliveries[0]) else _batch_harness_sources(
             first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads,
         )
+        from core.partner_topics import wake_topic
+
+        wake = delivery_store.delivery_admission_context(deliveries[0]) if wake_topic(deliveries) else None
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         context.room_ref = None
@@ -3998,11 +4003,8 @@ class SessionTurnManager:
                 context.room_ref = message_revisions.offer(
                     conn, leader['session_id'], leader.get('turn_id') or leader.get('current_target_turn_id'),
                 )
-            specs = resolve_attachment_specs(
-                conn,
-                session_id=str(deliveries[0]["session_id"]),
-                attachments=attachments,
-            )
+            specs = [file for row, payload in zip(deliveries, payloads)
+                     for file in resolve_delivery_attachments(conn, row, (payload.get("content") or {}).get("attachments"))]
             run_ids = list(
                 dict.fromkeys(
                     run_id
@@ -4092,7 +4094,7 @@ class SessionTurnManager:
                 # One sender label per Delivery, in FIFO order: a merged batch of Agent
                 # Runs or callbacks shares a merge key but not a sender, and the leader's
                 # provenance alone would attribute every body to the first one.
-                "harness_sources": [harness_source(spec) for spec in harness_sources],
+                "harness_sources": [harness_source(spec, wake=wake) for spec in harness_sources],
                 # And where each one's result goes, named once per distinct hint (``harness_hints``).
                 "harness_hints": harness_hints,
                 "late_input_hints": late_inputs,
@@ -4225,21 +4227,17 @@ class SessionTurnManager:
         self._publish_queue_update(str(deliveries[0]["session_id"]))
         denied_ids: set[str] = set()
         try:
-            from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
+            from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
 
-            attachments = [
-                attachment
-                for row in deliveries
-                for attachment in ((delivery_store.delivery_payload(row).get("content") or {}).get("attachments") or [])
-            ]
+            refs = [(delivery_store.delivery_payload(row).get("content") or {}).get("attachments") or []
+                    for row in deliveries]
             with self._sqlite_engine().connect() as conn:
-                specs = resolve_attachment_specs(
-                    conn, session_id=str(deliveries[0]["session_id"]), attachments=attachments
-                )
+                specs = [file for row, items in zip(deliveries, refs)
+                         for file in resolve_delivery_attachments(conn, row, items)]
             files = tuple(file_attachments_from_specs(specs) or ())
             # Never accept the text while silently losing one of its attachments.
             # Resolve only session-bound tokens, never caller-supplied local paths.
-            if len(files) != len(attachments) or any(not Path(file.local_path).is_file() for file in files):
+            if len(files) != sum(map(len, refs)) or any(not Path(file.local_path).is_file() for file in files):
                 return await self._finish_steer(
                     delivery_id,
                     steer_result(SteerOutcome.REFUSED, reason="attachments_unavailable"),
@@ -8864,6 +8862,18 @@ class SessionTurnManager:
         start_deferred = False
         linked_activation_deferred = False
         claimed_successor_was_linked = False
+        if (evidence or {}).get('topic_media_text'):
+            from core.workbench_media import prepare_reply_media
+
+            # A direct Bot answer needs this only if a topic joined by steer.
+            with self._sqlite_engine().connect() as reader:
+                topic_input = any(row['id'].startswith(delivery_store.TOPIC_INPUT)
+                                  for row in delivery_store.deliveries_for_turn(reader, turn_id))
+            evidence = dict(evidence)
+            if topic_input:
+                evidence['topic_media'] = prepare_reply_media(evidence['topic_media_text'])
+            else:
+                del evidence['topic_media_text']
         with run_update_event_transaction(self._sqlite_engine()) as conn:
             if try_write_lock:
                 if not _try_reserve_write_lock(conn):
@@ -15025,6 +15035,7 @@ class SessionTurnManager:
         backend: str,
         reason: str,
         notify_interrupted: bool = False,
+        resume_successors: bool = True,
     ) -> bool:
         """Nonblocking terminal-fail for an exact durable owner whose backend restore failed."""
 
@@ -15061,10 +15072,12 @@ class SessionTurnManager:
                     evidence={"backend": backend, "reason": reason},
                     abandon_unaccepted_start=True,
                     is_delivered_outcome=False,
+                    resume_successors=resume_successors,
                 ),
             )
         else:
             session_id = pending.session_id
+            pending.resume_successors = pending.resume_successors and resume_successors
         result = await self._join_terminal_cleanup(turn_id)
         if self._pending_terminals.get(turn_id) is pending:
             raise RuntimeError(f"durable terminal completion is unresolved: {turn_id}")

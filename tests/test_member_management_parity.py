@@ -223,6 +223,7 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/bots/set"),
     ("POST", "/api/bots/handle-suggestion"),
     ("PATCH", "/api/bots/{handle}"),
+    ("GET", "/api/bots/{handle}/remove-preview"),
     ("DELETE", "/api/bots/{handle}"),
     ("PUT", "/api/bots/{handle}/avatar"),
     # Browser policy stays Owner-only. Exact device routes use the independent
@@ -511,11 +512,18 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
+    # + 1 Member chat restore.
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
     # + 6 direct Owner mailbox methods.
     # + 1 Member read of model supply for visible Bots.
-    assert len(endpoints) == 511
+    # + 1 Owner-only Bot removal preview.
+    # + 1 Viewer archived chat list.
+    assert len(endpoints) == 514
+    assert ("GET", "/api/archived-chats") in endpoints
+    assert http_authorization_policy("GET", "/api/archived-chats").minimum_role == "viewer"
+    assert ("POST", "/api/sessions/{session_id}/restore") in endpoints
+    assert http_authorization_policy("POST", "/api/sessions/ses_test/restore").minimum_role == "member"
     assert ("GET", "/api/bots/{handle}/card") in endpoints
     assert ("GET", "/api/models/bots") in endpoints
     assert http_authorization_policy("GET", "/api/models/bots").minimum_role == "member"
@@ -691,6 +699,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/web-push/live-activities/example": "viewer",
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
+        "GET /api/archived-chats": "viewer",
         "GET /api/topic-list": "viewer",
         "GET /api/topic-list/page": "viewer",
         "GET /api/topic-list/row/example": "viewer",

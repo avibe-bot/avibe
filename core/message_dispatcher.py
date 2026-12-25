@@ -3331,6 +3331,12 @@ class ConsolidatedMessageDispatcher:
                 raw_text.strip() and not strip_silent_blocks(raw_text).strip()
             ):
                 quota_evidence['intentional_silence'] = True
+            if enhanced and enhanced.files and context.platform == 'avibe':
+                from storage.agent_session_rows import is_bot_session_id
+
+                # A topic may also have joined a direct Bot Turn by steer.
+                if topic_private or is_bot_session_id((context.platform_specific or {}).get('agent_session_id')):
+                    quota_evidence['topic_media_text'] = materialize_citations(enhanced.visible_text, citations)
             if enhanced and enhanced.buttons:
                 quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
@@ -3855,9 +3861,14 @@ class ConsolidatedMessageDispatcher:
                 )
                 if pending and pending.get("quota_staged"):
                     return None
+            send_text = im_notify_text
+            if not persists_without_delivery and isinstance(output_metadata, dict) and output_metadata.get("quota_notice"):
+                from storage import quota_notices
+
+                send_text = quota_notices.send_plain_text(output_metadata["quota_notice"]) or im_notify_text
             try:
                 message_id = await im_client.send_message(
-                    target_context, im_notify_text, parse_mode=parse_mode
+                    target_context, send_text, parse_mode=parse_mode
                 )
             except Exception as err:
                 logger.error("Failed to send notify message: %s", err, exc_info=True)

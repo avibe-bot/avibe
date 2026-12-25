@@ -1,4 +1,19 @@
 {
+  "bots": {
+    "changedBy": {
+      "session": "另一个对话",
+      "other": {
+        "name": "{actor}把「{old}」改名为「{new}」",
+        "avatar": "{actor}给「{old}」换了头像",
+        "both": "{actor}把「{old}」改名为「{new}」，还换了头像"
+      },
+      "self": {
+        "name": "{actor}给自己改名为「{new}」",
+        "avatar": "{actor}换了自己的头像",
+        "both": "{actor}给自己改名为「{new}」，还换了头像"
+      }
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Agent 是谁",
@@ -615,6 +630,7 @@
     }
   },
   "error": {
+    "botChatNotReady": "这个伙伴的对话还没有建好，暂时不能调整速度。",
     "settingsConflict": {
       "message": "这些设置打开后，Agent 路由已发生变化。",
       "hint": "请重新加载设置后再次修改。"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
@@ -136,7 +137,7 @@ class Letter(Envelope):
 RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
-def outbox_end(conn: Connection, where, reason: str | None, **values) -> None:
+def outbox_end(conn: Connection, where, reason: str | None, *, taken: bool = False, **values) -> None:
     """End one or many receipts and change the sender's unseen set under the same writer."""
     c = mail_outbox.c
     # Only crossing the failed boundary changes membership. In particular, a
@@ -145,10 +146,11 @@ def outbox_end(conn: Connection, where, reason: str | None, **values) -> None:
     affected = select(letters.c.from_bot, letters.c.id, letters.c.date).join(mail_outbox, c.row_id == letters.c.id).where(
         where, crossing, letters.c.route == "outgoing")
     mail_failures.reconcile(conn, affected, failed_at=_now().isoformat() if reason is not None else None)
-    state = "accepted" if reason is None else "failed"
+    state = "failed" if reason is not None else "taken" if taken else "accepted"
     if reason is not None and reason not in RELAY_NOTES:
         reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
-    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, **values))
+    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, sealed=None,
+                                                         sealed_for=None, sealed_at=None, **values))
 
 
 @dataclass(frozen=True)
@@ -292,11 +294,26 @@ def _sender(conn: Connection, session_id: str) -> str:
 
 
 @contextmanager
-def transaction(engine: Engine) -> Iterator[Connection]:
+def transaction(engine: Engine, *, durable: bool = False) -> Iterator[Connection]:
     """Coalesce failure hints per transaction and never publish one on rollback."""
-    with engine.begin() as conn:
-        yield conn
-        wake = conn.get_execution_options().get("mail_notice_wake") and mailbox_enabled(conn)
+    with engine.connect() as conn:
+        # The exchange already uses synchronous=FULL. On macOS ask SQLite for
+        # the stronger device flush only across this commit, never for the pool.
+        restore = False
+        try:
+            with conn.begin():
+                if durable and sys.platform == "darwin" and not conn.exec_driver_sql("PRAGMA fullfsync").scalar_one():
+                    restore = True
+                    conn.exec_driver_sql("PRAGMA fullfsync=ON")
+                yield conn
+                wake = conn.get_execution_options().get("mail_notice_wake") and mailbox_enabled(conn)
+        finally:
+            if restore and not conn.invalidated:
+                try:
+                    conn.exec_driver_sql("PRAGMA fullfsync=OFF")
+                except BaseException:
+                    conn.invalidate()
+                    raise
     if wake:
         from core.mail_notice import wake_lane
         wake_lane()
@@ -310,14 +327,14 @@ class MailStore:
         self.config = config
 
     @contextmanager
-    def _connection(self, *, write: bool = False, history: bool = False) -> Iterator[Connection]:
+    def _connection(self, *, write: bool = False, history: bool = False, durable: bool = False) -> Iterator[Connection]:
         def check(conn: Connection) -> None:
             if not mail_names.letters_released(conn):
                 raise MailError("mailbox_disabled")
             if not history and mail_names.open_generation(conn) is None:
                 raise MailError("no_own_mailbox")
 
-        with transaction(self.engine) as conn:
+        with transaction(self.engine, durable=durable) as conn:
             check(conn)
             if write:
                 # Off takes no writer slot. Recheck under the reservation before
@@ -514,7 +531,7 @@ class MailStore:
                 # Keep the receipt for 14 relay days plus seven for a failure note.
                 now = _now()
                 recent = (c.state == "accepted") & (c.accepted_at > (now - timedelta(days=21)).isoformat())
-                # A lost response can leave an equally live failure-note window.
+                # A lost response or a local expiry may still have news due.
                 deadlines = mail_open_limits.c
                 uncertain = select(deadlines.entry_id).where(
                     deadlines.backend_origin == c.backend_origin, deadlines.local_instance_id == c.local_instance_id,

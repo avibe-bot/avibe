@@ -2414,6 +2414,8 @@
         "title": "Balance",
         "relay": "Relay",
         "thisKey": "This key",
+        "keyOf": "Key of {{name}}",
+        "plan": "Plan",
         "relaySources": "Sources on this relay",
         "models_one": "{{model}}",
         "models_other": "{{model}} and others, {{count}} in all",
@@ -2433,6 +2435,9 @@
           "amountDays_other": "{{amount}} left, about {{count}} days.",
           "amountUnderADay": "{{amount}} left, less than a day.",
           "stale": "The balance could not be read. These figures are from {{ago}}.",
+          "amountOld": "{{amount}} left, figure from {{ago}}.",
+          "limit": "{{name}} {{left}}.",
+          "limitClock": "{{name}} {{left}}, {{clock}}.",
           "limitsOnly": "The relay reports the limits of these keys, not a balance.",
           "limitsOnlyOne": "The relay reports the limits of this key, not a balance.",
           "nothing": "The relay does not report a balance."
@@ -2452,6 +2457,8 @@
           "left": "{{pct}}% left",
           "spent": "Used up",
           "unlimited": "Unlimited, {{used}} used",
+          "spentInline": "used up",
+          "unlimitedInline": "unlimited, {{used}} used",
           "back": "back {{time}}",
           "resets": "resets {{time}}",
           "tomorrow": "tomorrow {{time}}"
@@ -4512,7 +4519,7 @@
     },
     "balance": {
       "error": {
-        "refused": "The provider refused this key",
+        "refused": "This key was refused",
         "rate_limited": "Checks are limited. This will be checked again later.",
         "unsupported": "The provider doesn't report what is left for this key",
         "unavailable": "Can't check what is left right now",
@@ -6465,7 +6472,21 @@
     "removeFailed": "Could not remove this Bot",
     "removeConfirm": {
       "title": "Remove {{name}} from Bots?",
-      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off."
+      "body": "Its conversation and memory are kept, and it returns to the Agents list. Make it a Bot again to pick up where you left off.",
+      "stops": {
+        "waits_one": "The {{count}} Task or Watch it set stops",
+        "waits_other": "The {{count}} Tasks and Watches it set stop",
+        "waitsOnly": "{{waits}}.",
+        "waitsAndRooms": "{{waits}}, and no one answers any more in {{where}}.",
+        "roomsOnly": "No one answers any more in {{where}}.",
+        "groups_one": "{{count}} group",
+        "groups_other": "{{count}} groups",
+        "direct_one": "{{count}} direct chat",
+        "direct_other": "{{count}} direct chats",
+        "groupsAndDirect": "{{groups}} and {{direct}}",
+        "commands_one": "{{count}} running command will be stopped and will not start again.",
+        "commands_other": "{{count}} running commands will be stopped and will not start again."
+      }
     },
     "notForDefaultAgent": "It is the default Agent. Make another Agent the default first, then set it as a Bot.",
     "menu": {
@@ -6952,6 +6973,72 @@
       "weekdaySeparator": ", "
     }
   },
+  "waits": {
+    "title": "Timers & waits",
+    "subtitle": "What partners and sessions scheduled for themselves: wake on time, or wait for something to happen.",
+    "emptyAll": "Nothing scheduled yet. Tell a partner what you want to schedule or wait for.",
+    "kind": {
+      "task": "Timer",
+      "watch": "Wait"
+    },
+    "group": {
+      "problem": "Problems"
+    },
+    "row": {
+      "lastRunFailed": "Last run failed",
+      "repeatedFailures": "failed several times in a row"
+    },
+    "duration": {
+      "seconds": "{{value}}s",
+      "minutes": "{{value}}m",
+      "hours": "{{value}}h",
+      "days": "{{value}}d"
+    },
+    "when": {
+      "dateTime": "{{month}}/{{day}} {{time}}",
+      "yearDateTime": "{{year}}-{{month}}-{{day}} {{time}}"
+    },
+    "runsRow": "Run history",
+    "ownerFilter": {
+      "chip": "Only: {{name}}",
+      "clear": "Clear filter"
+    },
+    "createDialog": {
+      "kindLabel": "What to create"
+    },
+    "backToContacts": "Contacts",
+    "loadErrorInitial": "Couldn't load the list.",
+    "loadError": "Couldn't refresh the list; showing the last loaded items.",
+    "open": {
+      "loadError": "Couldn't load this item.",
+      "notFound": "This item could not be found; it may have been deleted.",
+      "when": "When",
+      "scheduleWithZone": "{{schedule}} ({{timezone}})",
+      "owner": "Owner",
+      "lastRuns": "Recent runs",
+      "noRuns": "No runs yet",
+      "runsLoadError": "Couldn't load recent runs.",
+      "runOk": "Succeeded",
+      "runFailed": "Failed",
+      "why": "Why it stopped or failed",
+      "consecutiveFailures": "Failed {{count}} times in a row.",
+      "lastExitCodeSentence": "Last exit code {{code}}.",
+      "more": "More",
+      "id": "ID",
+      "expand": "Show full text",
+      "collapse": "Show less"
+    },
+    "action": {
+      "pause": "Pause",
+      "resume": "Resume",
+      "runNow": "Run now",
+      "runningNow": "Starting…",
+      "runStarted": "Started running.",
+      "runQueued": "Its owner is busy; this run is queued behind it.",
+      "runFailed": "Couldn't start the run. Try again.",
+      "retry": "Retry"
+    }
+  },
   "chat": {
     "browserHandover": {
       "online": "Browser handover · Online",
@@ -7015,8 +7102,8 @@
         "public": "Fully public"
       },
       "sharingHelp": {
-        "private": "Only you can access this page",
-        "limited": "Only people in the list can access",
+        "private": "Only people with access to this Avibe can open it",
+        "limited": "People on the list and anyone with access to this Avibe can open it",
         "public": "Anyone can access without signing in"
       },
       "shareAudience": "People with access",
@@ -8855,6 +8942,10 @@
       "addTitle": "Add access",
       "editTitle": "Edit access",
       "dialogBody": "Assign Viewer or Member access for this Avibe.",
+      "reads": {
+        "viewer": "They can read your main chat with every Bot, every Show Page, and every Project you haven't restricted, including earlier content.",
+        "member": "They can read your main chat with every Bot, every Show Page, every Project, and chats outside Projects, including earlier content."
+      },
       "narrowTitle": "Confirm access reduction",
       "narrowBody": "Changing the principal or reducing its role removes existing access. Confirm this policy change before saving.",
       "emailPlaceholder": "name@example.com",
@@ -8870,6 +8961,7 @@
       "emptyBody": "This Avibe has not published any Projects yet.",
       "dialogTitle": "Project access · {{name}}",
       "dialogBody": "Choose who can open and use this Project.",
+      "reads": "Anyone who can open this Project can read every chat in it, including earlier ones.",
       "accessRule": "Access rule",
       "bindings": "Access bindings",
       "bindingRequired": "Add at least one binding for restricted access.",
@@ -8878,16 +8970,16 @@
       "modes": {
         "inherit": "Inherit Avibe access",
         "restricted": "Restricted",
-        "owner_only": "Owner only"
+        "owner_only": "Owner and Members"
       },
       "modeHelp": {
         "inherit": "Everyone who can use this Avibe can use the Project.",
-        "restricted": "Only the selected users, domains, and groups can use the Project.",
-        "owner_only": "Only the Avibe owner can use the Project."
+        "restricted": "Only the selected users, domains, and groups, plus the owner and Members, can use the Project. Its Show Pages are not covered by this rule.",
+        "owner_only": "Only the owner and Members can use the Project."
       },
       "audience": {
         "inherit": "Uses Avibe roles",
-        "owner_only": "Owner only"
+        "owner_only": "Owner and Members"
       },
       "narrowTitle": "Narrow Project access?",
       "narrowBody": "Some people may lose access as soon as this policy is applied."
@@ -10461,6 +10553,7 @@
     }
   },
   "topics": {
+    "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "all": "All {{count}}",
     "unreadCount": "{{count}} unread",
@@ -10595,6 +10688,41 @@
         "cancel": "Keep open",
         "failed": "Could not close the mailbox. Try again."
       }
+    }
+  },
+  "contacts": {
+    "title": "Contacts",
+    "friends": "Friends",
+    "none": "None",
+    "list": {
+      "loadFailed": "Cannot read the list right now; trying again soon."
+    },
+    "header": {
+      "nothingNew": "Nothing new.",
+      "problemWaits_one": "{{count}} timer has a problem.",
+      "problemWaits_other": "{{count}} timers have a problem."
+    },
+    "partner": {
+      "lastTurnFailed": "Last turn failed"
+    },
+    "waitsRow": {
+      "label": "Timers and waits",
+      "problem": "{{count}} failing"
+    },
+    "card": {
+      "openConversation": "Open conversation",
+      "settings": "Settings",
+      "doing": "Working on now",
+      "writtenByItself": "In its own words",
+      "writtenByItselfWithTime": "In its own words · {{time}}",
+      "interrupt": "What may interrupt it",
+      "interruptEmpty": "It has not written this yet. To have it write a line, tell it.",
+      "interruptHint": "Other Bots see this when they message it. Your messages always arrive at once. To change it, just tell it.",
+      "waits": "Waiting on",
+      "allWaits": "All {{count}}",
+      "runningSessions": "Running sessions",
+      "loadFailed": "Could not load this card. Try again in a moment.",
+      "notFound": "This Bot is not in your contacts."
     }
   }
 }
