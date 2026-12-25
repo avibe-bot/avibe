@@ -695,6 +695,8 @@ class ClaudeAgent(BaseAgent):
                 return
             runtime_base_session_id = getattr(client, "_vibe_runtime_base_session_id", runtime_base_session_id)
             runtime_session_key = getattr(client, "_vibe_runtime_session_key", runtime_session_key)
+            # Before the first wait below: a Stop during it has won this input.
+            admission_stop_epoch = self._steering_stop_epoch(runtime_session_key)
             from modules.agents import native_quota
 
             if not native_quota.admit(context, await native_quota.claude_account(client)):
@@ -708,7 +710,6 @@ class ClaudeAgent(BaseAgent):
             # Prepare message with file attachment info if present
             message = self._prepare_message_with_files(request)
             message = self.render_input(message, getattr(request, "input_metadata", None))
-            admission_stop_epoch = self._steering_stop_epoch(runtime_session_key)
 
             try:
                 # A direct teardown can detach a client during its last write.
