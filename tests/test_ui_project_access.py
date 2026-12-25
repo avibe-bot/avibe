@@ -189,6 +189,58 @@ def _get(client, path: str):
     return client.get(path, base_url=REMOTE_ORIGIN, environ_base=REMOTE_PEER)
 
 
+def test_on_screen_only_holds_the_readers_own_unread_reply(monkeypatch, tmp_path):
+    from sqlalchemy import select
+
+    from core import web_push_notifications as push
+    from storage.models import messages, runtime_records
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    config, ids = _setup_state(tmp_path)
+    client = _remote_client(config, role='viewer', email='alice@example.com')
+    engine = create_sqlite_engine()
+    a, b = ids['session_a'], ids['session_b']
+    with engine.connect() as conn:
+        replies = dict(conn.execute(select(messages.c.session_id, messages.c.id)).all())
+
+    def report(sid, mids):
+        return client.post(
+            f'/api/sessions/{sid}/mark-read', base_url=REMOTE_ORIGIN, environ_base=REMOTE_PEER,
+            headers=csrf_headers(client, REMOTE_ORIGIN),
+            json={'mark_read': False, 'on_screen': mids, 'user_key': 'local'},
+        )
+
+    assert report(b, [replies[b]]).status_code == 404
+    assert report(a, [replies[a]] * 21).status_code == 200
+    with engine.connect() as conn:
+        records = select(runtime_records.c.id).where(runtime_records.c.record_type == 'on_screen')
+        assert not conn.execute(records).all()
+    # A Turn can commit while the access snapshot is open. Upgrading that stale
+    # snapshot would immediately lose the hint; sequential reports miss this race.
+    from core.services import sessions
+
+    get_session = sessions.get_session
+
+    def commit_after_access(*args, **kwargs):
+        result = get_session(*args, **kwargs)
+        with engine.begin() as writer:
+            writer.execute(agent_sessions.update().where(agent_sessions.c.id == a).values(
+                title=agent_sessions.c.title + 'x'))
+        return result
+
+    monkeypatch.setattr(sessions, 'get_session', commit_after_access)
+    for _window in range(2):
+        assert report(a, [replies[a], replies[b]]).get_json()['updated'] == 0
+    owner = 'remote:user-viewer-alice@example.com'
+    with engine.connect() as conn:
+        assert conn.execute(records).one()
+        assert conn.scalar(select(messages.c.read_at).where(messages.c.id == replies[a])) is None
+        assert push._on_screen(conn, a, replies[a], [owner, 'local'], '9999') == {owner}
+        assert not push._on_screen(conn, a, replies[a], [owner], '1970')  # reported after the cutoff
+        assert not push._on_screen(conn, b, replies[b], [owner], '9999')
+    engine.dispose()
+
+
 def test_mark_read_badge_change_schedules_best_effort_owner_reconciliation(
     monkeypatch,
     tmp_path,

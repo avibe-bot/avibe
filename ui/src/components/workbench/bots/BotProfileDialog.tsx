@@ -9,8 +9,9 @@ import { useBots, type BotProfileRequest } from '../../../context/BotsContext';
 import { useToast } from '../../../context/ToastContext';
 import { errorMessage } from '@/lib/errorMessage';
 import { agentDisplayLabel } from '@/lib/agentBackends';
+import { effortLabel } from '@/lib/effortLabel';
 import { displayEffortForMenu } from '@/lib/effortOptions';
-import { useKnownEffortMenus } from '@/lib/modelLabelMemory';
+import { useKnownEffortMenus, useRememberedModelLabel } from '@/lib/modelLabelMemory';
 import { BOT_HANDLE_RE, botRole, botSessionPath, eligibleForBot, type Bot, type BotEmojiAvatarInput, type BotLimit } from '@/lib/bots';
 import { Button } from '../../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
@@ -69,7 +70,7 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
   const api = useApi();
   const navigate = useNavigate();
   const { showToast } = useToast();
-  const { mainBot, botForHandle, displayName, afterWrite, limit, atLimit } = useBots();
+  const { bots, mainBot, botForHandle, displayName, afterWrite, limit, atLimit } = useBots();
   const editing = request.kind === 'edit' ? botForHandle(request.handle) ?? null : null;
   const [tab, setTab] = useState<'new' | 'agent'>(request.kind === 'create' ? request.tab ?? 'new' : 'new');
   const [agents, setAgents] = useState<VibeAgentBrief[] | null>(null);
@@ -101,28 +102,39 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
     () => (agents && mainBot ? agents.find((agent) => agent.name === mainBot.agent_name) ?? null : null),
     [agents, mainBot],
   );
-  const mainEffortMenus = useKnownEffortMenus(mainAgent?.backend);
+  // Matches core/bots.py::create_bot: without an explicit model, a new Bot copies the main
+  // Bot's model & effort, or built-in Vibey's while the main Bot has none set yet.
+  const mainHasOwnModel = Boolean(mainAgent?.model?.trim());
+  const inheritedAgent = useMemo(() => {
+    if (mainAgent?.model?.trim()) return mainAgent;
+    return agents?.find((agent) => agent.backend === 'vibey' && agent.source === 'builtin' && !agent.bot && agent.model?.trim()) ?? null;
+  }, [agents, mainAgent]);
+  const mainEffortMenus = useKnownEffortMenus(inheritedAgent?.backend ?? mainAgent?.backend);
+  const inheritedModelId = inheritedAgent?.model?.trim() || null;
+  const effectiveCustomModelId = route ? (route.model?.trim() || inheritedModelId) : null;
+  const inheritedModelLabel = useRememberedModelLabel(inheritedAgent?.backend ?? '', inheritedModelId) ?? inheritedModelId;
+  const customModelLabel = useRememberedModelLabel(inheritedAgent?.backend ?? mainAgent?.backend ?? '', effectiveCustomModelId) ?? effectiveCustomModelId;
   const eligibleAgents = useMemo(() => (agents ?? []).filter(eligibleForBot), [agents]);
   // The default Agent is listed but cannot be picked: the server refuses it until
   // another Agent is the default, so the row says so instead of failing on submit.
   const pickedAgent = eligibleAgents.find((agent) => agent.name === agentName && agent.name !== defaultAgentName) ?? null;
 
+  // BotsProvider already subscribes to bots.changed and onConnected and replaces `bots`
+  // on each refresh; tie the create/new tab's agent read to `bots` without opening a second stream listener.
+  const createRefreshSignal = request.kind === 'create' && tab === 'new' ? bots : null;
   useEffect(() => {
+    void createRefreshSignal;
     let live = true;
-    api
-      .listVibeAgents({ cache: false })
-      .then((result) => {
+    api.listVibeAgents({ cache: false }).then(
+      (result) => {
         if (!live) return;
         setAgents(result.agents ?? []);
         setDefaultAgentName(result.default_agent_name ?? null);
-      })
-      .catch(() => {
-        if (live) setAgents([]);
-      });
-    return () => {
-      live = false;
-    };
-  }, [api]);
+      },
+      () => { if (live) setAgents((prev) => prev ?? []); },
+    );
+    return () => { live = false; };
+  }, [api, createRefreshSignal]);
 
   // The existing-Agent tab's display name starts as the Agent's name until the user types one.
   const nameTouchedRef = useRef(Boolean(editing));
@@ -558,13 +570,24 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
             >
               <ChevronRight className={clsx('size-3.5 transition-transform', advancedOpen && 'rotate-90')} />
               {route
-                ? t('bots.dialog.advancedModel', {
-                  model: [route.model, displayEffortForMenu(route.reasoning_effort, route.model, mainEffortMenus)].filter(Boolean).join(' · '),
-                })
-                : t('bots.dialog.advancedFollows', {
-                  name: mainName,
-                  model: [mainAgent.model, displayEffortForMenu(mainAgent.reasoning_effort, mainAgent.model, mainEffortMenus)].filter(Boolean).join(' · ') || t('newSession.defaultAgent'),
-                })}
+                ? (() => {
+                    const eff = displayEffortForMenu(route.reasoning_effort, effectiveCustomModelId, mainEffortMenus);
+                    const summary = [customModelLabel, eff ? effortLabel(t, eff) : null].filter(Boolean).join(' · ');
+                    return summary
+                      ? t('bots.dialog.advancedModel', { model: summary })
+                      : t('bots.dialog.advancedPlain');
+                  })()
+                : (() => {
+                    const eff = displayEffortForMenu(inheritedAgent?.reasoning_effort, inheritedModelId, mainEffortMenus);
+                    const summary = [inheritedModelLabel, eff ? effortLabel(t, eff) : null].filter(Boolean).join(' · ');
+                    if (mainHasOwnModel && summary) {
+                      return t('bots.dialog.advancedFollows', { name: mainName, model: summary });
+                    }
+                    if (summary) {
+                      return t('bots.dialog.advancedInherited', { model: summary });
+                    }
+                    return t('bots.dialog.advancedPlain');
+                  })()}
             </button>
             {advancedOpen && (
               <div className="flex flex-col gap-1.5 pl-5">
@@ -576,8 +599,8 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
                     agent_name: mainAgent.name,
                     agent_backend: mainAgent.backend,
                     agent_variant: mainAgent.backend,
-                    model: route ? route.model : mainAgent.model,
-                    reasoning_effort: route ? route.reasoning_effort : mainAgent.reasoning_effort,
+                    model: route ? effectiveCustomModelId : inheritedModelId,
+                    reasoning_effort: route ? route.reasoning_effort : (inheritedAgent?.reasoning_effort ?? null),
                   }}
                   agents={[mainAgent]}
                   agentLocked
@@ -585,10 +608,10 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
                   onNavigateAway={onClose}
                   onChange={(patch: AgentRoutePatch) => {
                     setRoute({
-                      model: patch.model ?? (route ? route.model : mainAgent.model),
+                      model: patch.model ?? (route ? route.model : inheritedModelId),
                       reasoning_effort: patch.reasoning_effort !== undefined
                         ? patch.reasoning_effort
-                        : route ? route.reasoning_effort : mainAgent.reasoning_effort,
+                        : route ? route.reasoning_effort : (inheritedAgent?.reasoning_effort ?? null),
                     });
                   }}
                   triggerClassName="max-w-full"

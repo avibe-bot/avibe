@@ -87,7 +87,7 @@ export function usePendingSends(
   sessionId: string | undefined,
   liveMessages: WorkbenchMessage[],
   serverQueue: WorkbenchMessage[],
-  { steeringInTranscript = false }: { steeringInTranscript?: boolean } = {},
+  { steeringInTranscript = false, waiting = EMPTY_MESSAGES }: { steeringInTranscript?: boolean; waiting?: WorkbenchMessage[] } = {},
 ) {
   const [pending, setPending] = useState<PendingSend[]>([]);
 
@@ -139,7 +139,7 @@ export function usePendingSends(
   }, [serverQueue, liveMessages]);
   // A Bot conversation's user rows being steered in are drawn in the transcript, once: not where
   // the Message they become (same client id) is already shown.
-  const { messages, queue, steeringIds } = useMemo(() => {
+  const { messages: withSteering, queue, steeringIds } = useMemo(() => {
     if (!steeringInTranscript || !liveQueue.some(isUserSteering)) {
       return { messages: liveMessages, queue: liveQueue, steeringIds: EMPTY_STRING_ARRAY };
     }
@@ -155,6 +155,27 @@ export function usePendingSends(
       steeringIds: steering.length > 0 ? steering.map((row) => row.id) : EMPTY_STRING_ARRAY,
     };
   }, [steeringInTranscript, liveMessages, liveQueue]);
+  // So are messages the server holds until it can hand them over, with the mark that says so when it lasts.
+  const messages = useMemo(() => {
+    if (waiting.length === 0) return withSteering;
+    const shownIds = new Set<string>();
+    for (const row of withSteering) {
+      shownIds.add(row.id);
+      const clientId = clientMessageIdOf(row);
+      if (clientId) shownIds.add(clientId);
+    }
+    const held = waiting.filter((row) => !shownIds.has(row.id) && !shownIds.has(clientMessageIdOf(row) ?? ''));
+    if (held.length === 0) return withSteering;
+    // Where they were sent, which is where they stay once handed over: before anything that came later.
+    const placed = [...withSteering];
+    for (const row of held) {
+      const at = Date.parse(row.created_at);
+      let index = placed.length;
+      while (index > 0 && Date.parse(placed[index - 1]!.created_at) > at) index -= 1;
+      placed.splice(index, 0, { ...row, type: 'user', author: 'user', delivery_pending: true } as WorkbenchMessage);
+    }
+    return placed;
+  }, [waiting, withSteering]);
   const shown = useMemo(() => {
     if (pending.length === 0) return EMPTY_PENDING_SENDS;
     const confirmed = new Set<string>();

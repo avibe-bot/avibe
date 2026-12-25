@@ -1,4 +1,19 @@
 {
+  "bots": {
+    "changedBy": {
+      "session": "另一个对话",
+      "other": {
+        "name": "{actor}把「{old}」改名为「{new}」",
+        "avatar": "{actor}给「{old}」换了头像",
+        "both": "{actor}把「{old}」改名为「{new}」，还换了头像"
+      },
+      "self": {
+        "name": "{actor}给自己改名为「{new}」",
+        "avatar": "{actor}换了自己的头像",
+        "both": "{actor}给自己改名为「{new}」，还换了头像"
+      }
+    }
+  },
   "systemBlocks": {
     "agent-identity": {
       "title": "Agent 是谁",
@@ -394,9 +409,11 @@
         "queueHoldExpired": "[Avibe Harness] 本次 run 在所属 session 的 turn 队列后面排队过久，始终没有开始执行。请检查该 session 是否有卡住的 turn，然后重新触发这次 run。"
       },
       "privateCallback": {
-        "ended": "本次运行已结束。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "failed": "本次运行失败。接手这条消息的回合回复的是用户，没有给你写回内容。",
-        "canceled": "本次运行已取消。接手这条消息的回合回复的是用户，没有给你写回内容。"
+        "ended": "本次运行已结束。",
+        "failed": "本次运行失败。",
+        "canceled": "本次运行已取消。",
+        "personInput": "这一轮里也有用户发来的消息，所以这里不显示它的文字。",
+        "unknown": "这一轮里可能也有用户发来的消息，所以这里不显示它的文字。"
       },
       "fallbackResult": {
         "canceled": "本次 run 在产出结果前被取消，因此没有结果。",
@@ -615,6 +632,7 @@
     }
   },
   "error": {
+    "botChatNotReady": "这个伙伴的对话还没有建好，暂时不能调整速度。",
     "settingsConflict": {
       "message": "这些设置打开后，Agent 路由已发生变化。",
       "hint": "请重新加载设置后再次修改。"
@@ -822,6 +840,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code 意外退出了（{reason}）。对话还在，可以重试。",
     "claudeProcessTerminatedResumable": "Claude Code 意外退出了（{reason}）。对话还在。",
     "claudeProcessTerminatedUnproved": "Claude Code 意外退出了（{reason}）。它可能不记得前面说过的话，请再发一次消息。",
+    "backendProcessTerminatedRetryable": "{backend} 意外退出了，可以重试。",
+    "backendProcessTerminated": "{backend} 意外退出了。",
     "agentPidsLimit": "共享 Agent cgroup 记录到进程/线程上限事件（{current}/{limit}）；并发 Agent 进程可能受到影响。",
     "agentPidsCurrentUnavailable": "未知",
     "agentPidsLimitUnavailable": "未知或不限",
@@ -1153,6 +1173,7 @@
     },
     "stop": {
       "noActiveSession": "此频道没有要停止的活动会话。",
+      "noActiveSessionSlackSlash": "此频道没有要停止的活动会话。Slack 不会告诉 Avibe /stop 是在哪个线程里输入的；要停止线程里的工作，请在那里 @Avibe 并写上「stop」。",
       "waitCanceled": "已停止，额度恢复后不会自动继续。"
     }
   },
@@ -1602,9 +1623,15 @@
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",
       "quota": "{source} 额度已用完。",
-      "quota_reset": "{source} 额度已用完，预计 {month} 月 {day} 日 {time} 恢复。",
+      "quota_reset": "{source} 额度已用完，{duration}恢复。",
       "quota_continue": "{source} 额度已用完，恢复后自动继续。",
-      "quota_continue_reset": "{source} 额度已用完，预计 {month} 月 {day} 日 {time} 恢复，届时自动继续。",
+      "quota_continue_reset": "{source} 额度已用完，{duration}恢复，届时自动继续。",
+      "quota_duration_few_minutes": "几分钟后",
+      "quota_duration_minutes": "约 {count} 分钟后",
+      "quota_duration_hour": "约 1 小时后",
+      "quota_duration_hours": "约 {count} 小时后",
+      "quota_duration_day": "约 1 天后",
+      "quota_duration_days": "约 {count} 天后",
       "ended": "本次模型请求未完成，自动恢复已结束。你可以稍后重试或切换模型。"
     },
     "launch": {
@@ -2379,6 +2406,10 @@
     "compactRestartFailed": "离线压缩重启失败。",
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
+  },
+  "partnerTopic": {
+    "quota": "{source} 额度已用完。你的消息还没有得到回答，恢复后再发一次。",
+    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。"
   },
   "topicList": {
     "error": {

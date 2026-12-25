@@ -14,10 +14,12 @@ import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicRowData } from '@/lib/topicList/types';
 
 import { TextLine } from '../mobileProjectCardsSkeleton';
+import { SessionActionsTrigger } from '../sessionActions';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { TopicCount } from './TopicCount';
 import { TopicFace } from './TopicFace';
 import { swallowClickAfterLongPress } from './longPressGuard';
+import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 
 export { TOPIC_LONG_PRESS_MS };
@@ -101,8 +103,8 @@ function TopicRowRenameEditor({
 /**
  * A topic row on a phone (ui/design: topics/one-list/phone-project-open).
  * Fixed 2-line height (`min-h-[3.375rem]`) with or without a sentence; face 24px
- * carrying the running dot; no standing ⋯ (opened by long press via `onMenu`).
- * For screen readers, the entire row is one link announcing title, responder, unread, and time.
+ * carrying the running dot; its menu opens by ⋯ at the end and by a long press (`onMenu`).
+ * For screen readers, the row is one link announcing title, responder, unread, and time, then the ⋯.
  */
 export const TopicRow = memo(function TopicRow({
   topic,
@@ -237,10 +239,10 @@ export const TopicRow = memo(function TopicRow({
   };
 
   return (
+    <div data-flip-id={topic.id} className="flex items-center">
     <Link
       ref={linkRef}
       to={`/chat/${encodeURIComponent(topic.id)}`}
-      data-flip-id={topic.id}
       data-topic={topic.id}
       aria-label={ariaLabel}
       draggable={false}
@@ -252,7 +254,7 @@ export const TopicRow = memo(function TopicRow({
       onContextMenu={handleContextMenu}
       onKeyDown={handleKeyDown}
       className={clsx(
-        'press press-surface flex min-h-[3.375rem] min-w-0 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left [-webkit-touch-callout:none] hover:bg-wash active:bg-wash-press',
+        'press press-surface flex min-h-[3.375rem] min-w-0 flex-1 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left [-webkit-touch-callout:none] hover:bg-wash active:bg-wash-press',
       )}
     >
       <TopicFace topic={topic} size={24} className="pointer-events-none" />
@@ -284,6 +286,16 @@ export const TopicRow = memo(function TopicRow({
         ) : null}
       </span>
     </Link>
+    {onMenu && hasTopicRowMenuActions(topic) && (
+      <SessionActionsTrigger
+        label={t('workbench.sessionActions')}
+        open={false}
+        variant="bar"
+        className="size-8"
+        onClick={(event) => onMenu(topic, event.currentTarget, 'sheet')}
+      />
+    )}
+    </div>
   );
 });
 

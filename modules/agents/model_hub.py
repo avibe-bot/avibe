@@ -106,6 +106,18 @@ _CONTEXT_MODE_ATTR = "_vibe_model_hub_turn_mode"
 _CONTEXT_FAILURE_RECORDED_ATTR = "_vibe_model_hub_failure_recorded"
 #: ``resolve_model_hub_launch(speed=...)``: the tier is the one dispatch copied onto the context.
 _CONTEXT_SPEED: Any = object()
+# Older native clients sometimes expose only a terminal sentence. These are
+# entire diagnostics, never substrings of an exception or a quoted tool log.
+_NATIVE_TERMINALS = {
+    "quota exhausted": "quota_exhausted",
+    "usage quota exceeded": "quota_exhausted",
+    "The usage limit has been reached": "quota_exhausted",
+    "429 rate limit": "rate_limited",
+    "503 server error": "server_error",
+}
+_NATIVE_DELAYS = {"quota_exhausted": 300, "rate_limited": 60, "server_error": 30, "network": 30}
+
+# Legacy gateway-less Hub launches only. Never search native diagnostics.
 _NATIVE_QUOTA_RE = re.compile(
     r"(?:quota|usage|credit|billing).{0,32}(?:exhaust|exceed|limit|deplet|insufficient)|"
     r"(?:exhaust|exceed|limit|deplet|insufficient).{0,32}(?:quota|usage|credit|billing)|"
@@ -1686,7 +1698,11 @@ class ModelHubRuntimeRouter:
             setattr(context, _CONTEXT_FAILURE_RECORDED_ATTR, True)
             return False
         decision: ResolutionDecision | None
-        if _NATIVE_QUOTA_RE.search(diagnostic):
+        if launch.channel == "native_cli":
+            reason = error_kind if error_kind is not None else _NATIVE_TERMINALS.get(diagnostic.strip())
+            delay = _NATIVE_DELAYS.get(reason)
+            decision = ResolutionDecision("fallback", reason=reason, cooldown_seconds=delay) if delay else None
+        elif _NATIVE_QUOTA_RE.search(diagnostic):
             decision = ResolutionDecision("fallback", reason="quota_exhausted", cooldown_seconds=300)
         elif _NATIVE_RATE_RE.search(diagnostic):
             decision = ResolutionDecision("fallback", reason="rate_limited", cooldown_seconds=60)

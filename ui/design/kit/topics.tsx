@@ -12,7 +12,7 @@
 //   TopicsPage      all topics of one place (the root, or a Project), a page of its own
 //   TopicLine       in a partner's main chat: the one quiet line into a topic
 //   TopicsPlus      the one plus and what it offers: a topic, a Project
-//   TopicSheet      a topic's menu on a phone (a long press): move, rename, pin, archive
+//   TopicSheet      a topic's menu on a phone (its ⋯, or a long press): move, rename, pin, archive, fork, hide
 //   MoveSheet       where it can go: no Project, or one of them
 //   MoveAsk         asked only when others can read the Project it moves into
 //   NewTopicWho     above the input of a new, still empty topic: who answers and, for a fresh Agent,
@@ -21,7 +21,7 @@
 //                   and `drag` draw a row's menu and the moment of dragging
 //   UnreadCount     the one sign for unread, also on the folded section's heading
 // UNREAD (the owner's rule): counted ONCE, at the nearest place he can see. A topic's row carries its
-// own. What is unread in topics behind a row for all stands on that row. A closed Project carries its
+// own. A closed Project carries its
 // total and an open one none. The folded section carries the total on its heading. Every number counts
 // unread answers, so the numbers of the rows add up to the Project's and to the Inbox's.
 // Sizes are the product's tokens of the same size as the shipped rows this list stands among.
@@ -35,10 +35,12 @@ import {
   ChevronRight,
   CornerDownRight,
   Ellipsis,
+  EyeOff,
   Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
+  GitFork,
   MessageSquarePlus,
   Pencil,
   Pin,
@@ -54,6 +56,7 @@ import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { BackendAvatar } from '@/components/visual/BackendIcon';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
 import { BotFace } from '@/components/workbench/bots/BotFace';
+import { TopicMoreRow } from '@/components/workbench/topics/TopicMoreRow';
 import type { BotAvatar } from '@/lib/bots';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
@@ -82,23 +85,18 @@ export interface GroupView {
   total: number;
   /** What is unread in it. Its row carries this only while it is closed. */
   unread: number;
-  /** Open: what is unread in topics that are not among `rows`; the row for all carries it. */
-  unreadRest: number;
   open: boolean;
   /** Its newest topics, drawn while it is open. Closed, nothing stands below it. */
   rows: TopicView[];
   toggleTo: string;
-  allTo: string;
   newTo: string;
 }
 
-/** The topics in no Project: the newest, how many there are, and what is unread behind the row for all. */
+/** The topics in no Project: the newest, and how many there are. */
 export interface RootView {
   rows: TopicView[];
   total: number;
   unread: number;
-  unreadRest: number;
-  allTo: string;
 }
 
 export interface PlaceView {
@@ -154,15 +152,16 @@ function Face({ topic, small }: { topic: TopicView; small?: boolean }) {
   );
 }
 
-/** A row on a phone. Its menu opens with a long press; nothing stands on the row for it. */
+/** A row on a phone. Its menu opens with the ⋯ at its end, and with a long press. */
 export function TopicRow({ topic }: { topic: TopicView }) {
   const { t } = useTranslation();
   return (
+    <div className="flex items-center">
     <Link
       to={chatOf(topic)}
       data-topic={topic.sessionId}
       draggable={false}
-      className="press press-surface flex min-w-0 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-wash active:bg-wash-press"
+      className="press press-surface flex min-w-0 flex-1 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left hover:bg-wash active:bg-wash-press"
     >
       <Face topic={topic} />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -173,6 +172,10 @@ export function TopicRow({ topic }: { topic: TopicView }) {
         {topic.sentence ? <span className="truncate text-scope-body text-muted">{topic.sentence}</span> : null}
       </span>
     </Link>
+    <span className="grid size-8 shrink-0 place-items-center text-muted">
+      <Ellipsis className="size-3.5" />
+    </span>
+    </div>
   );
 }
 
@@ -180,21 +183,8 @@ const card = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-el
 /** A count at the right end of a centred line, in the column where the rows carry theirs. */
 const atRowEnd = 'absolute inset-y-0 right-3 flex items-center';
 
-/** The row that opens all topics of a place. What is unread behind it stands in the rows' own column. */
-const AllRow = ({ to, label, unread }: { to: string; label: string; unread: number }) => (
-  <Link to={to} data-topics-all="" className="relative flex items-center justify-center gap-1 rounded-lg px-3 py-2.5 text-scope-body font-medium text-cyan-ink hover:bg-cyan/5">
-    {label}
-    <ChevronRight className="size-3.5" />
-    {unread > 0 ? (
-      <span className={atRowEnd}>
-        <UnreadCount value={unread} />
-      </span>
-    ) : null}
-  </Link>
-);
-
 /** A Project on a phone: a group of topics. */
-export function TopicGroup({ group, allLabel }: { group: GroupView; allLabel: (n: number) => string }) {
+export function TopicGroup({ group, more }: { group: GroupView; more: string }) {
   const Icon = group.open ? FolderOpen : Folder;
   return (
     <div data-topic-group={group.id} className={card}>
@@ -216,7 +206,7 @@ export function TopicGroup({ group, allLabel }: { group: GroupView; allLabel: (n
           {group.rows.map((topic) => (
             <TopicRow key={topic.sessionId} topic={topic} />
           ))}
-          {group.total > group.rows.length ? <AllRow to={group.allTo} label={allLabel(group.total)} unread={group.unreadRest} /> : null}
+          {group.total > group.rows.length ? <TopicMoreRow label={more} flipId={`more:${group.id}`} onMore={() => {}} /> : null}
         </div>
       ) : null}
     </div>
@@ -261,14 +251,15 @@ export function TopicsPlus({ open, to, topicTo, projectTo, label, topicLabel, pr
 }
 
 /** The section on the phone's Workbench tab. */
-export function TopicsHome({ title, plus, root, groups, allLabel }: {
+export function TopicsHome({ title, plus, root, groups, more }: {
+  /** The words of the button at the end of a place. */
+  more: string;
   title: string;
   /** The one plus, with its menu. */
   plus: ReactNode;
   /** Topics in no Project. Nothing is drawn for none: the section then starts with the Projects. */
   root: RootView;
   groups: GroupView[];
-  allLabel: (n: number) => string;
 }) {
   return (
     <>
@@ -279,12 +270,12 @@ export function TopicsHome({ title, plus, root, groups, allLabel }: {
             {root.rows.map((topic) => (
               <TopicRow key={topic.sessionId} topic={topic} />
             ))}
-            {root.total > root.rows.length ? <AllRow to={root.allTo} label={allLabel(root.total)} unread={root.unreadRest} /> : null}
+            {root.total > root.rows.length ? <TopicMoreRow label={more} flipId="more:root" onMore={() => {}} /> : null}
           </div>
         </div>
       ) : null}
       {groups.map((group) => (
-        <TopicGroup key={group.id} group={group} allLabel={allLabel} />
+        <TopicGroup key={group.id} group={group} more={more} />
       ))}
     </>
   );
@@ -352,12 +343,14 @@ export interface TopicMenuWords {
   rename: string;
   pin: string;
   archive: string;
+  fork: string;
+  hide: string;
 }
 
 const sheetRow = 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-sm hover:bg-wash active:bg-wash-press';
 const ink = 'text-foreground';
 
-/** A topic's menu on a phone: a sheet from below, opened by a long press on its row. Everything else of
+/** A topic's menu on a phone: a sheet from below, opened by the ⋯ of its row or a long press. Everything else of
  *  today's menu of a chat stays under the menu inside the topic. */
 export function TopicSheet({ topic, words, moveTo }: { topic: TopicView; words: TopicMenuWords; moveTo: string }) {
   return (
@@ -382,6 +375,15 @@ export function TopicSheet({ topic, words, moveTo }: { topic: TopicView; words: 
         <span className={clsx(sheetRow, ink)}>
           <Archive className="size-4.5 text-muted" />
           {words.archive}
+        </span>
+        <span className="my-1 h-px shrink-0 bg-border" />
+        <span className={clsx(sheetRow, ink)}>
+          <GitFork className="size-4.5 text-muted" />
+          {words.fork}
+        </span>
+        <span className={clsx(sheetRow, ink)}>
+          <EyeOff className="size-4.5 text-muted" />
+          {words.hide}
         </span>
       </DialogContent>
     </Dialog>
@@ -477,14 +479,7 @@ function SidebarTopicRow({ topic, inGroup, selected, menu }: { topic: TopicView;
   );
 }
 
-const sidebarAll = 'flex items-center gap-1 rounded-md py-1.5 pr-2.5 text-scope-meta font-medium text-muted transition-colors hover:bg-wash hover:text-foreground';
 const menuRow = 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence hover:bg-wash';
-/** What is unread behind a row for all: at the right edge, in the column of the rows' own counts. */
-const AllCount = ({ value }: { value: number }) => (
-  <span className="ml-auto flex items-center">
-    <UnreadCount value={value} />
-  </span>
-);
 
 export interface SidebarMenu {
   /** The row whose menu is open (the ⋯ under the pointer, or a right click). */
@@ -539,6 +534,15 @@ function RowMenu({ menu }: { menu: SidebarMenu }) {
               <Archive className="size-3.5 text-muted" />
               {menu.words.archive}
             </span>
+            <span className="my-1 block h-px bg-border" />
+            <span className={clsx(menuRow, ink)}>
+              <GitFork className="size-3.5 text-muted" />
+              {menu.words.fork}
+            </span>
+            <span className={clsx(menuRow, ink)}>
+              <EyeOff className="size-3.5 text-muted" />
+              {menu.words.hide}
+            </span>
           </>
         )}
       </PopoverContent>
@@ -548,10 +552,10 @@ function RowMenu({ menu }: { menu: SidebarMenu }) {
 
 /** The one list in the desktop sidebar, under the shipped section heading (which keeps search, then the
  *  one plus, then the chevron that folds the section; folded, the heading carries an UnreadCount). */
-export function SidebarTopics({ root, groups, allLabel, selected, menu, drag }: {
+export function SidebarTopics({ root, groups, more, selected, menu, drag }: {
+  more: string;
   root: RootView;
   groups: GroupView[];
-  allLabel: (n: number) => string;
   /** The topic that is open in the main area. */
   selected?: string;
   menu?: SidebarMenu;
@@ -578,11 +582,7 @@ export function SidebarTopics({ root, groups, allLabel, selected, menu, drag }: 
         <div className={clsx('flex flex-col gap-0.5 rounded-md', drag ? 'outline-dashed outline-1 outline-muted/40' : '')}>
           {root.rows.map((topic) => row(topic, false))}
           {root.total > root.rows.length ? (
-            <Link to={root.allTo} data-topics-all="" className={clsx(sidebarAll, 'pl-9')}>
-              {allLabel(root.total)}
-              <ChevronRight className="size-3" />
-              {root.unreadRest > 0 ? <AllCount value={root.unreadRest} /> : null}
-            </Link>
+            <TopicMoreRow label={more} sidebar inGroup={false} flipId="more:root" onMore={() => {}} />
           ) : null}
         </div>
       ) : drag ? (
@@ -613,11 +613,7 @@ export function SidebarTopics({ root, groups, allLabel, selected, menu, drag }: 
             ) : null}
             {group.open ? group.rows.map((topic) => row(topic, true)) : null}
             {group.open && group.total > group.rows.length ? (
-              <Link to={group.allTo} data-topics-all="" className={clsx(sidebarAll, 'pl-13')}>
-                {allLabel(group.total)}
-                <ChevronRight className="size-3" />
-                {group.unreadRest > 0 ? <AllCount value={group.unreadRest} /> : null}
-              </Link>
+              <TopicMoreRow label={more} sidebar flipId={`more:${group.id}`} onMore={() => {}} />
             ) : null}
           </div>
         );

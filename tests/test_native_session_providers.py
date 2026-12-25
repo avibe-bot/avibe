@@ -304,7 +304,7 @@ def test_opencode_title_provider_derives_from_first_user_message(tmp_path: Path)
             first_user_message="帮我修一下登录页面的报错",
         )
         assert title is not None
-        assert title.title == "帮我修一下登录页面的"
+        assert title.title == "帮我修一下登录页面的报错"
         assert title.source == "derived_first_prompt"
         assert title.confidence == "low"
 
@@ -404,7 +404,7 @@ def test_codex_title_provider_prefers_derived_first_message_over_thread_title(tm
     title = provider.get_title(native_session_id="thread_with_first_message", working_path="/repo")
 
     assert title is not None
-    assert title.title == "帮我检查 Codex"
+    assert title.title == "帮我检查 Codex session title"
     assert title.source == "derived_first_prompt"
     assert title.confidence == "low"
 
@@ -439,7 +439,7 @@ def test_codex_title_provider_derives_when_thread_title_is_first_message(tmp_pat
     title = provider.get_title(native_session_id="thread_prompt_title", working_path="/repo")
 
     assert title is not None
-    assert title.title == "帮我 实现 sess"
+    assert title.title == "帮我 实现 session title 回填"
     assert title.source == "derived_first_prompt"
     assert title.confidence == "low"
 
@@ -539,17 +539,17 @@ def test_codex_title_provider_preserves_title_when_first_message_column_empty(tm
     assert title.confidence == "high"
 
 
-def test_claude_title_provider_derives_first_10_visible_chars(tmp_path: Path) -> None:
+def test_claude_title_provider_folds_first_prompt_before_footer(tmp_path: Path) -> None:
     provider = ClaudeNativeSessionProvider(root=str(tmp_path / "projects"), history_path=str(tmp_path / "history.jsonl"))
 
     title = provider.get_title(
         native_session_id="claude-1",
         working_path="/repo",
-        first_user_message="  帮我\n实现 session title 回填  ",
+        first_user_message="  帮我\r\n实现 session title 回填  \r\n---\r\nfooter",
     )
 
     assert title is not None
-    assert title.title == "帮我 实现 sess"
+    assert title.title == "帮我 实现 session title 回填"
     assert title.source == "derived_first_prompt"
     assert title.confidence == "low"
 

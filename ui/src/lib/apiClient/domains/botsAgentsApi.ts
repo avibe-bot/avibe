@@ -3,15 +3,23 @@ import type { NativeCliBackend } from '../../agentBackends';
 import type { AgentGraphParams, AgentGraphResult } from '../../agentGraph';
 import { apiFetch } from '../../apiFetch';
 import {
+  BOT_SESSION_ID_PREFIX,
   parseBot,
+  parseBotRooms,
+  parseBotTurnError,
   type Bot,
   type BotEmojiAvatarInput,
+  type BotRemovalCounts,
 } from '../../bots';
 import type { CustomAssistant, TrialProgressEvent, TrialResult } from '../../customAssistants';
 import { mcpPath } from '../../mcpPath';
 import { ApiError, type ApiTransport } from '../transport';
 import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
+  BotCard,
+  BotCardWait,
+  BotCardWaitOwner,
+  BotCardWaitRuntime,
   McpError,
   McpOAuthMutationResult,
   McpResult,
@@ -46,12 +54,12 @@ export function createBotsAgentsApi(transport: ApiTransport) {
   // The Bot routes answer a refusal with a coded, already-localized body
   // (``_bot_error_response``). Read it here and reject with it, without the global
   // toast: the dialog that asked shows the refusal in place.
-  const botRequest = async (path: string, init: RequestInit): Promise<Record<string, unknown>> => {
+  const botRequest = async (path: string, init: RequestInit, writes = true): Promise<Record<string, unknown>> => {
     const { res, payloadJson } = await requestJson<Record<string, unknown>>(
       path,
       init,
       path,
-      { handleError: false },
+      { handleError: false, clearCache: writes },
     );
     if (!res.ok || payloadJson?.ok === false) {
       const parsed = payloadJson && typeof payloadJson === 'object'
@@ -68,8 +76,135 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     return bot;
   };
 
+  const parseWaitOwner = (value: unknown): BotCardWaitOwner | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    return {
+      session_id: typeof raw.session_id === 'string' ? raw.session_id : null,
+      title: typeof raw.title === 'string' ? raw.title : null,
+      handle: typeof raw.handle === 'string' ? raw.handle : null,
+      deleted: raw.deleted === true,
+    };
+  };
+
+  const parseWaitRuntime = (value: unknown): BotCardWaitRuntime | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    const running = typeof raw.running === 'boolean' ? raw.running : null;
+    return { running };
+  };
+
+  const parseBotCardWait = (value: unknown): BotCardWait | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    if ((raw.kind !== 'task' && raw.kind !== 'watch') || typeof raw.id !== 'string' || !raw.id) {
+      return null;
+    }
+    const lifecycleState =
+      raw.lifecycle_state === 'running' ||
+      raw.lifecycle_state === 'waiting' ||
+      raw.lifecycle_state === 'paused' ||
+      raw.lifecycle_state === 'finished'
+        ? raw.lifecycle_state
+        : null;
+    const health =
+      raw.health === 'healthy' ||
+      raw.health === 'degraded' ||
+      raw.health === 'failing' ||
+      raw.health === 'unknown'
+        ? raw.health
+        : null;
+    const consecutiveFailures =
+      typeof raw.consecutive_failures === 'number' && Number.isFinite(raw.consecutive_failures)
+        ? raw.consecutive_failures
+        : null;
+    return {
+      kind: raw.kind,
+      id: raw.id,
+      name: typeof raw.name === 'string' ? raw.name : '',
+      owner: parseWaitOwner(raw.owner),
+      lifecycle_state: lifecycleState,
+      health,
+      consecutive_failures: consecutiveFailures,
+      problem: raw.problem === true,
+      next_run_at: typeof raw.next_run_at === 'string' ? raw.next_run_at : null,
+      waiting_since: typeof raw.waiting_since === 'string' ? raw.waiting_since : null,
+      finished_at: typeof raw.finished_at === 'string' ? raw.finished_at : null,
+      runtime: parseWaitRuntime(raw.runtime),
+    };
+  };
+
+  const parseBotCard = (value: unknown): BotCard => {
+    if (!value || typeof value !== 'object') {
+      throw new ApiError('The server returned no Bot card', 0, null);
+    }
+    const raw = value as Record<string, unknown>;
+    if (typeof raw.handle !== 'string' || !raw.handle) {
+      throw new ApiError('The server returned no Bot card', 0, null);
+    }
+    const sessionId =
+      typeof raw.session_id === 'string' && raw.session_id
+        ? raw.session_id
+        : `${BOT_SESSION_ID_PREFIX}${raw.handle}`;
+    const when = raw.when === null ? null : undefined;
+    const line = 'line' in raw
+      ? (typeof raw.line === 'string' ? raw.line : raw.line === null ? null : undefined)
+      : undefined;
+    const lineSetAt = 'line_set_at' in raw
+      ? (typeof raw.line_set_at === 'string' ? raw.line_set_at : raw.line_set_at === null ? null : undefined)
+      : undefined;
+    const lastTurnFailed = typeof raw.last_turn_failed === 'boolean' ? raw.last_turn_failed : undefined;
+    const lastTurnError = 'last_turn_error' in raw ? parseBotTurnError(raw.last_turn_error) : undefined;
+    const rooms = 'rooms' in raw ? parseBotRooms(raw.rooms) : undefined;
+    const waits = Array.isArray(raw.waits)
+      ? raw.waits.map(parseBotCardWait).filter((item): item is BotCardWait => item !== null)
+      : undefined;
+    const waitCount =
+      typeof raw.wait_count === 'number' && Number.isFinite(raw.wait_count) ? raw.wait_count : undefined;
+    const runningCount = 'running_count' in raw
+      ? (typeof raw.running_count === 'number' && Number.isFinite(raw.running_count)
+          ? raw.running_count
+          : raw.running_count === null
+            ? null
+            : undefined)
+      : undefined;
+    const directory = 'directory' in raw
+      ? (typeof raw.directory === 'string' ? raw.directory : raw.directory === null ? null : undefined)
+      : undefined;
+    return {
+      handle: raw.handle,
+      session_id: sessionId,
+      ...(when === null ? { when } : {}),
+      ...(line !== undefined ? { line } : {}),
+      ...(lineSetAt !== undefined ? { line_set_at: lineSetAt } : {}),
+      ...(lastTurnFailed !== undefined ? { last_turn_failed: lastTurnFailed } : {}),
+      ...(lastTurnError !== undefined ? { last_turn_error: lastTurnError } : {}),
+      ...(rooms !== undefined ? { rooms } : {}),
+      ...(waits !== undefined ? { waits } : {}),
+      ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
+      ...(runningCount !== undefined ? { running_count: runningCount } : {}),
+      ...(directory !== undefined ? { directory } : {}),
+    };
+  };
+
   return {
     ...createInitialBotsAgentsApi(transport),
+    getBotCard: async (
+      handle: string,
+      opts?: { cache?: boolean; handleError?: boolean },
+    ): Promise<BotCard> => {
+      const path = `/api/bots/${encodeURIComponent(handle)}/card`;
+      const payload = opts?.cache === false
+        ? await botRequest(path, { method: 'GET' })
+        : await getCachedJson<Record<string, unknown>>(path, 1500, { handleError: opts?.handleError ?? false });
+      if (!payload || payload.ok === false || !payload.card) {
+        const parsed = payload && typeof payload === 'object'
+          ? selectApiErrorFields(payload, `Request failed: ${path}`)
+          : null;
+        throw new ApiError(parsed?.fallback ?? `Request failed: ${path}`, 0, parsed?.code ?? null);
+      }
+      return parseBotCard(payload.card);
+    },
     createBot: async (payload: {
       display_name: string;
       handle?: string | null;
@@ -99,6 +234,21 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     })),
+    /** What stops with the Bot. An older server or a failed read throws: nothing is known then. */
+    getBotRemovalCounts: async (handle: string): Promise<BotRemovalCounts> => {
+      const { counts } = await botRequest(`/api/bots/${encodeURIComponent(handle)}/remove-preview`, { cache: 'no-store' }, false) as { counts?: Record<string, unknown> };
+      if (!counts || typeof counts !== 'object') throw new ApiError('The server returned no counts', 0, null);
+      const read = (key: string) => (typeof counts[key] === 'number' ? counts[key] : 0);
+      // The server counts a Watch on a running command among the Watches; it ends for good, the others pause.
+      const stoppedCommands = read('stopped_commands');
+      return {
+        waits: Math.max(0, read('tasks') + read('watches') - stoppedCommands),
+        stoppedCommands,
+        groups: read('groups'),
+        direct: read('direct'),
+        topics: read('topics'),
+      };
+    },
     removeBot: async (handle: string): Promise<void> => {
       await botRequest(`/api/bots/${encodeURIComponent(handle)}`, { method: 'DELETE' });
     },

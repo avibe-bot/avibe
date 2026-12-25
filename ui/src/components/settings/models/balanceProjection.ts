@@ -21,10 +21,6 @@ export const balanceDays = (balance: AccountBalance): number | null => (
   balance.days_left === null ? null : Math.floor(balance.days_left)
 );
 
-export const balanceIsLow = (balance: AccountBalance): boolean => (
-  balance.amount <= 0 || (balance.days_left !== null && balance.days_left < BALANCE_LOW_DAYS)
-);
-
 /**
  * The balances worth naming. An account asked directly may hold a second, empty
  * currency, which says nothing beside a full one; an empty wallet on a relay does.
@@ -65,6 +61,21 @@ export function resetClock(at: number, now: number, locale: string, tomorrow: (t
 export const keyRefused = (source: BalanceSource): boolean => source.state !== 'ok' && source.error_key === 'models.balance.error.refused';
 
 export const limitWasReset = (limit: BalanceLimit, now: number): boolean => limit.resets_at !== null && Date.parse(limit.resets_at) <= now;
+
+/** When a used-up limit comes back; one without a time counts as the latest, or the other's return would be a promise. */
+const comesBack = (limit: BalanceLimit): number => (limit.resets_at === null ? Infinity : Date.parse(limit.resets_at));
+
+/** The limit that ends first: the least left; of several used up, the one that comes back last. */
+export function tightestLimit(source: BalanceSource, now: number): BalanceLimit | null {
+  let tightest: { limit: BalanceLimit; left: number } | null = null;
+  for (const limit of source.limits) {
+    const left = limitLeftPct(limit, now);
+    if (left === null) continue;
+    if (tightest === null || left < tightest.left
+      || (left === 0 && tightest.left === 0 && comesBack(limit) > comesBack(tightest.limit))) tightest = { limit, left };
+  }
+  return tightest?.limit ?? null;
+}
 
 /** What is left of a limit, in whole percent; a reset that has passed gave it back. Null is unlimited. */
 export function limitLeftPct(limit: BalanceLimit, now: number): number | null {

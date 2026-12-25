@@ -1,7 +1,7 @@
-import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { Check, ChevronLeft, ChevronRight, Loader2, Plus, Search, Sparkles, TriangleAlert, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Loader2, Plus, Search, Sparkles, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
@@ -41,7 +41,9 @@ import { BackendAvatar } from '../visual/BackendIcon';
 import { agentDisplayLabel, isConfiguredAssistantId } from '@/lib/agentBackends';
 import { isConversationShortcutBlocked } from './chatShortcuts';
 import { NewModelsLine, NewModelsOpened } from './VibeyNewModelsHint';
-import { AgentRouteTrigger, FastMark } from './AgentRouteTrigger';
+import { AgentRouteTrigger } from './AgentRouteTrigger';
+import { FastToggle, FastUnconfirmedNote } from './FastToggle';
+export { FastToggle };
 import {
   useAgentRouteTriggerData,
   type AgentRoutePatch,
@@ -1288,12 +1290,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
             )}
             {/* Not a hover detail: the Session pays for a tier it may not be
                 getting, so every device reads it while Fast is on. */}
-            {fastUnconfirmed && (
-              <p className="flex items-start gap-1 pt-1.5 text-[10px] leading-snug text-gold-ink">
-                <TriangleAlert aria-hidden className="mt-px size-3 shrink-0" />
-                <span>{t('chat.picker.fastUnconfirmedNote')}</span>
-              </p>
-            )}
+            {fastUnconfirmed && <FastUnconfirmedNote />}
           </div>
         )}
         {keyboardNavActive && (
@@ -1625,56 +1622,5 @@ export const ModelName: React.FC<{ label: string }> = ({ label }) => {
         <span className="text-muted">{label.slice(0, cut + 1)}</span>
         {label.slice(cut + 1)}
     </>
-  );
-};
-
-// The Fast toggle beside the effort heading. Hover or keyboard focus explains
-// it; a click's focus does not, so the tip never lingers over the model list.
-// It stays switchable where the last fast response did not confirm the tier: a
-// user may try it, or stop paying for it. Only a model whose hop offers no fast
-// tier keeps the choice without changing it here.
-export const FastToggle: React.FC<{
-  on: boolean;
-  offered: boolean;
-  unconfirmed: boolean;
-  active: boolean;
-  disabled?: boolean;
-  onToggle: () => void;
-}> = ({ on, offered, unconfirmed, active, disabled, onToggle }) => {
-  const { t } = useTranslation();
-  const tipId = useId();
-  return (
-    <span className="group/fast relative ml-auto">
-      <button
-        type="button"
-        aria-pressed={on}
-        aria-describedby={tipId}
-        disabled={disabled || !(offered || unconfirmed)}
-        onClick={onToggle}
-        className={clsx(
-          'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold transition-colors',
-          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
-          active ? 'border-gold/30 bg-gold-soft text-gold-ink/80' : 'border-edge text-muted hover:text-foreground bg-field',
-        )}
-      >
-        <FastMark hollow={on && unconfirmed} className={active ? (unconfirmed ? 'text-gold/70' : 'text-gold/60') : undefined} />
-        {t('chat.picker.fast')}
-      </button>
-      <span
-        id={tipId}
-        role="tooltip"
-        className="pointer-events-none absolute bottom-full right-0 z-50 mb-1.5 w-56 rounded-md bg-foreground px-2.5 py-2 text-[11px] leading-snug text-background opacity-0 shadow-elevation-2 transition-opacity group-hover/fast:opacity-100 group-has-[:focus-visible]/fast:opacity-100"
-      >
-        <span className="block font-semibold">{t('chat.picker.fastTitle')}</span>
-        <span className="block">{t('chat.picker.fastDescription')}</span>
-        <span className="block text-background/65">
-          {offered
-            ? t('chat.picker.fastScope')
-            : unconfirmed
-              ? t('chat.picker.fastUnconfirmed')
-              : t('chat.picker.fastUnavailable')}
-        </span>
-      </span>
-    </span>
   );
 };

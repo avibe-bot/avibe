@@ -198,7 +198,12 @@ def _promote(conn: Connection, mid: str) -> str | None:
     accepted = store.get_delivery(conn, mid)["materialized_at"]
     promoted = conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "agent_initiated")
                             .values(type="harness", content_text=label, delivered_at=accepted))
-    return mid if promoted.rowcount == 1 else None
+    if promoted.rowcount != 1:
+        return None
+    from storage import room_numbers
+
+    room_numbers.promoted(conn, mid)
+    return mid
 
 
 def _first(conn: Connection, sid: str, mid: str, cut: str) -> Row:
@@ -366,6 +371,9 @@ def _release(conn: Connection, sid: str, mid: str) -> str | None:
         with optional_step(conn):
             if conn.execute(update(messages).where(*pending).values(type="notify")).rowcount != 1:
                 raise RuntimeError("pending notice disappeared")
+            from storage import room_numbers
+
+            room_numbers.promoted(conn, mid)
         return mid
     except StepFailed:
         logger.warning("Could not promote quota notice for Message=%s", mid)
@@ -541,6 +549,13 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
             conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic"))
             _forget(conn, tid, mid)
             return None
+        if waiting_for is None:
+            ending = store._json_object(turn["terminal_evidence_json"]).get("ending") or {}
+            if (ending.get("cause") == "quota_cut" and ending.get("turn_id") == tid
+                    and ending.get("quota_delivery_id") and ending.get("at") == turn["terminal_at"]):
+                body = quota_notices.send_plain_text(ending) or body
+            else:
+                body = quota_notices.send_plain_text(store._json_object(row["metadata_json"]).get("quota_notice")) or body
         _put_due(conn, tid, {**due, "attempts": attempts + 1, "moved": not same, "owner": waiting_for})
         return body
 

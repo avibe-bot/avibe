@@ -1686,13 +1686,7 @@ class VibeyAgent(BaseAgent):
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
             body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
-            if (
-                run.committed_display is not None
-                and citations is None
-                and process_reply(
-                    render_text(final), include_quick_replies=False, keep_file_links=True,
-                ).envelope is None
-            ):
+            if run.committed_display is not None and citations is None:
                 body = run.committed_display
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
@@ -2199,7 +2193,7 @@ class VibeyAgent(BaseAgent):
         Only Turns this backend ran count, so history from an earlier backend of the
         same Session never enters the context.
         """
-        from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
+        from core.workbench_media import file_attachments_from_specs, resolve_delivery_attachments
 
         with self._engine.connect() as conn:
             # CROSS JOIN fixes SQLite's loop order: start with indexed live
@@ -2230,12 +2224,10 @@ class VibeyAgent(BaseAgent):
                     continue
                 seen.add(row["id"])
                 content = _json_object(row["content_json"])
-                specs = resolve_attachment_specs(
-                    conn, session_id=session_id, attachments=list(content.get("attachments") or [])
-                )
                 delivery = delivery_store.get_delivery(conn, row["delivery_id"])
                 if delivery is None:
                     continue
+                specs = resolve_delivery_attachments(conn, delivery, content.get('attachments'))
                 # A Turn's initial input is sent as the Turn's dispatch text, which the Turn owner
                 # derived from its Delivery batch (attachment notes, merged scheduled inputs) and
                 # keeps after acceptance; the row's display text omits that.
@@ -2278,7 +2270,8 @@ class VibeyAgent(BaseAgent):
                 try:
                     images.append(
                         await self.media.snapshot_file(
-                            attachment.local_path, mime, session_id=session_id, name=attachment.name or None
+                            attachment.local_path, mime, session_id=attachment.media_topic_id or session_id,
+                            name=attachment.name or None
                         )
                     )
                     if attachment.media_token:

@@ -218,7 +218,7 @@ async def test_restored_poll_does_not_resend_a_persisted_superseded_reply(monkey
     assert _reply_emits(restored) == [] and _assistant_emits(restored) == []
 
 
-async def test_envelope_only_superseded_reply_is_emitted_for_its_close_and_not_replayed(monkeypatch):
+async def test_envelope_only_superseded_reply_is_not_emitted(monkeypatch):
     monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
     envelope = '<envelope closes="Old"/>'
     persisted: dict = {}
@@ -227,54 +227,8 @@ async def test_envelope_only_superseded_reply_is_emitted_for_its_close_and_not_r
     final_text = await _live_poll(_turn(envelope, "Callbacks noted."), agent)
 
     assert final_text == "Callbacks noted."
-    assert envelope in [call.args[2] for call in agent.controller.emit_agent_message.await_args_list]
-    assert "reply-a" in persisted.get("emitted_assistant_messages", [])
-
-
-async def test_earlier_reply_opens_subject_before_envelope_only_settlement_closes_it(monkeypatch):
-    monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
-    opening = 'Proceed?\n<envelope subject="Old"/>'
-    closing = '<envelope closes="Old"/>'
-    persisted: dict = {}
-    agent = _agent([], persisted)
-    agent.controller.emit_agent_message = AsyncMock(return_value="delivered-a")
-    final_text = await _live_poll(_turn(opening, closing), agent)
-
-    assert _reply_emits(agent) == [opening]
-    assert final_text == closing
-    assert "reply-a" in persisted["emitted_assistant_messages"]
-
-
-@pytest.mark.parametrize("path", ["live", "restored"])
-async def test_silent_settlement_does_not_defer_an_ask_past_its_close(monkeypatch, path):
-    monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
-    opening = 'Proceed?\n<envelope subject="Old"/>'
-    closing = '<envelope closes="Old"/>'
-    messages = [*_turn(opening, closing), _user("steer-3", "noted"), _assistant("reply-c", SILENT)]
-    persisted: dict = {}
-    results: list[str] = []
-    agent = _agent(results, persisted)
-    agent.controller.emit_agent_message = AsyncMock(
-        side_effect=lambda _ctx, kind, text, **kwargs: "delivered-a" if kind == "result" and text == opening else None
-    )
-
-    if path == "live":
-        final_text = await _live_poll(messages, agent)
-    else:
-        final_text = await _restored_poll(messages, agent, results)
-
-    calls = [call for call in agent.controller.emit_agent_message.await_args_list if call.args[1] == "result"]
-    assert [(call.kwargs["output"].idempotency_key, call.args[2]) for call in calls] == [
-        ("reply-a", opening), ("reply-b", closing),
-    ]
-    assert final_text == SILENT
-    emitted = persisted["emitted_assistant_messages"]
-    assert set(emitted) == {"reply-a", "reply-b"}
-
-    replay_results: list[str] = []
-    replay = _agent(replay_results)
-    assert await _restored_poll(messages, replay, replay_results, emitted=emitted) == SILENT
-    assert _reply_emits(replay) == []
+    assert envelope not in [call.args[2] for call in agent.controller.emit_agent_message.await_args_list]
+    assert "reply-a" not in persisted.get("emitted_assistant_messages", [])
 
 
 async def test_an_undelivered_reply_is_not_recorded_as_emitted(monkeypatch):

@@ -165,6 +165,7 @@ from modules.agents.subagent_router import list_codex_subagents
 from core.vibe_agents import (
     AgentAlwaysEnabledError,
     AgentBotLockedError,
+    BotChatNotReady,
     AgentArchivedEditError,
     AgentArchiveError,
     AssistantSettingsRequired,
@@ -2344,21 +2345,35 @@ def set_workbench_prefs(
     return get_workbench_prefs()
 
 
-def _catalog_agent_payloads(store, agents, *, brief=False):
+def _catalog_agent_payloads(store, agents, *, brief=False, connection=None):
     """Project human labels after the caller has filtered the exact Agent rows."""
+    from storage.agent_session_rows import SYSTEM_BOT_HANDLES, decode_metadata_object, session_speed
+    from storage.models import agent_sessions
+
     rows = [_vibe_agent_payload(agent, brief=brief) for agent in agents]
-    _attach_catalog_assistant_labels(store, rows)
+    bots = {}
+    for row in rows:
+        if row["bot"] and row["bot"]["handle"] not in SYSTEM_BOT_HANDLES:
+            row["speed"] = None
+            bots["ses_" + row["bot"]["handle"]] = row
+    if bots:
+        c = agent_sessions.c
+        with contextlib.nullcontext(connection) if connection is not None else store.engine.connect() as conn:
+            for sid, owner, raw in conn.execute(select(c.id, c.agent_id, c.metadata_json).where(c.id.in_(bots))):
+                if bots[sid]["id"] == owner:
+                    bots[sid]["speed"] = session_speed(decode_metadata_object(raw))
+    _attach_catalog_assistant_labels(store, rows, connection=connection)
     return rows
 
 
-def _attach_catalog_assistant_labels(store, rows):
+def _attach_catalog_assistant_labels(store, rows, *, connection=None):
     """Add only presentation fields to rows already authorized for this response."""
     from storage.configured_assistants import configured_id, display_names
 
     keys = {row["backend"] for row in rows if configured_id(row.get("backend"))}
     if not keys:
         return
-    with store.engine.connect() as conn:
+    with contextlib.nullcontext(connection) if connection is not None else store.engine.connect() as conn:
         names = display_names(conn, keys)
     for row in rows:
         backend = row.get("backend")
@@ -2443,7 +2458,7 @@ def get_vibe_agents(
                 except VibeAgentAccessError:
                     default_agent = None
             configured = picker_metadata(conn, {agent.backend for agent in agents})
-        rows = _catalog_agent_payloads(store, agents, brief=True)
+            rows = _catalog_agent_payloads(store, agents, brief=True, connection=conn)
         for row in rows:
             capabilities = configured.get(row["backend"])
             if capabilities is not None:
@@ -2606,6 +2621,7 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
         "description",
         "model",
         "reasoning_effort",
+        "speed",
         "effort",
         "system_prompt",
         "metadata",
@@ -2613,6 +2629,8 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
         "enabled",
     }
     kwargs: dict[str, object] = {}
+    if "speed" in payload:
+        kwargs["speed"] = payload["speed"]
     if "description" in payload:
         kwargs["description"] = payload.get("description")
     if "model" in payload:
@@ -2655,9 +2673,12 @@ def update_vibe_agent(name: str, payload: dict, *, user_context: Any = None) -> 
             return _agent_archive_error(exc)
         except (AgentArchivedEditError, AgentAlwaysEnabledError, AgentBotLockedError) as exc:
             return _agent_lifecycle_error(exc)
+        except BotChatNotReady:
+            return {"ok": False, "code": "bot_chat_not_ready",
+                    "message": backend_t("error.botChatNotReady", _configured_backend_language())}
         except AgentReferenceRewriteError as exc:
             return _agent_reference_rewrite_error(exc)
-        return {"ok": True, "agent": _vibe_agent_payload(agent)}
+        return {"ok": True, "agent": _catalog_agent_payloads(store, [agent])[0]}
     finally:
         store.close()
 

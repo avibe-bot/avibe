@@ -302,7 +302,8 @@ def _advance(record, *, open_source=None):
     from core import device_channel_release, mail, mail_names
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
-                                mail_addresses, mail_changes, mail_decisions, mail_friends, mail_held, mail_open_limits, mail_outbox,
+                                mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_open_limits,
+                                mail_outbox,
                                 mail_peer_refs, mail_pins, mail_retired_keys,
                                 remote_access_authorizations, remote_device_sessions, state_meta)
     from sqlalchemy import select
@@ -329,19 +330,32 @@ def _advance(record, *, open_source=None):
         with mail.transaction(get_cached_sqlite_engine()) as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
+            # A session may have expired (and been pruned) before this whole-root reset.
+            # After the first write: an optional step needs the transaction it must not lose.
+            from storage import device_proofs
+            device_proofs.end(conn, int(time.time()))
             conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,
             # key, binding or retry payload. A replay of reset is idempotent.
-            mail_names.close_mailbox(conn, None, mail._now())
+            if mail_names.close_mailbox(conn, None, mail._now()):
+                conn.execution_options(mailboxes_changed=True)
             mail.outbox_end(conn, mail_outbox.c.state.in_(("waiting", "held")), "pairing_reset")
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))
-            for table in (mail_addresses, mail_changes, mail_friends, mail_held, mail_open_limits,
+            for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_open_limits,
                           mail_peer_refs, mail_pins, mail_retired_keys):
-                conn.execute(table.delete())
+                deletion = table.delete()
+                if table is mail_friend_work:
+                    # Preserve only anonymous local letter expiry. References
+                    # to the old pairing are still cleared in this transaction.
+                    deletion = deletion.where((table.c.kind != "quiet") | (table.c.backend_origin != "")
+                                              | (table.c.local_instance_id != ""))
+                removed = conn.execute(deletion)
+                if table in (mail_friends, mail_friend_work) and removed.rowcount:
+                    conn.execution_options(mail_friends_changed=True)
         for generation in generations | {record['registry']}:
             epoch = pairing_epoch(cfg) if generation == record['registry'] else None
             device_registry.retire_binding(generation, epoch=epoch, now=int(time.time()))

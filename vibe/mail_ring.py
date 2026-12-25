@@ -135,16 +135,17 @@ class MailRing:
         self._fetch_at = 0.0
         self._retry = 30
         self._thread: threading.Thread | None = None
-        self._nudged = False
+        self._nudged = self._edited = False
 
     def start(self) -> None:
         self.nudge()
 
-    def nudge(self) -> None:
-        """Re-read local admission, starting the worker if it went dormant."""
+    def nudge(self, *, wake: bool = False) -> None:
+        """Re-read local admission. Only committed edits also prompt reconciliation."""
         with self._lock:
             if self._closed:
                 return
+            self._edited |= wake
             self._nudged = True
             if self._thread is not None:
                 self._event.set()
@@ -206,18 +207,23 @@ class MailRing:
             return False
         except Exception:
             binding = None
+        cancel = None
         with self._lock:
             if self._closed:
                 return False
             if self._binding != binding:
+                cancel = self._transport
                 self._binding = binding
                 self._fetch_at = 0
                 self._retry = 30
                 self._keys = None
             if self._keys and now >= self._keys.until:
                 self._keys = None
-            if not binding or now < self._fetch_at or self._transport is not None:
-                return True
+            busy = self._transport is not None or now < self._fetch_at
+        if cancel:
+            cancel.set()
+        if not binding or busy:
+            return True
         from core.mail_relay import RelayStop
 
         # Keep serving the previous set during a slow refresh. Only one
@@ -231,7 +237,9 @@ class MailRing:
         try:
             self._fetcher.start()
         except RuntimeError:
-            self._transport = None
+            with self._lock:
+                if self._transport is stop:
+                    self._transport = None
         return True
 
     def _fetch(self, binding: MailScope, now: float, stop) -> None:
@@ -241,6 +249,8 @@ class MailRing:
         try:
             import jwt
 
+            if stop.is_set() or self._closed:
+                return
             entries = sign_in_keys(binding.backend_origin, stop, lambda: not self._closed and binding == _binding())
             public = {}
             seen = set()
@@ -262,8 +272,9 @@ class MailRing:
             pass  # Retry on the timer, never on a request.
         finally:
             with self._lock:
-                self._transport = None
-                if not self._closed and binding == self._binding:
+                if self._transport is stop:
+                    self._transport = None
+                if not self._closed and not stop.is_set() and binding == self._binding:
                     if replacement:
                         self._keys = replacement
                         self._fetch_at = replacement.until - 3600
@@ -271,6 +282,10 @@ class MailRing:
                     else:
                         self._fetch_at = now + self._retry
                         self._retry = min(300, 2 * self._retry) if self._retry < 120 else 300
+                elif not self._closed and self._binding and self._thread and not self._fetch_at:
+                    # A replacement pairing or close/reopen raced the old request.
+                    self._nudged = True
+                    self._event.set()
 
     def _run(self) -> None:
         from vibe.connection_settings import suspend_elapsed
@@ -283,9 +298,16 @@ class MailRing:
                 if self._closed:
                     return
                 nudged, self._nudged = self._nudged, False
+                edited, self._edited = self._edited, False
             now = suspend_elapsed()
             if nudged or now >= check_at:
-                if not self._refresh(now):
+                active = self._refresh(now)
+                if edited and not self._closed:
+                    # Even a last close must wake the controller to withdraw.
+                    from vibe.internal_client import wake_mail_exchange
+
+                    wake_mail_exchange()
+                if not active:
                     with self._lock:
                         # A local open racing the last read must not lose its
                         # nudge between the worker's decision and its exit.

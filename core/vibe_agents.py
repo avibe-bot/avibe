@@ -29,7 +29,7 @@ from modules.agents.catalog import (
     implicit_default_rank,
     is_builtin_backend,
 )
-from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import (
     SqliteInvalidationProbe,
     create_sqlite_engine,
@@ -157,6 +157,10 @@ class AgentAlwaysEnabledError(ValueError):
     def __init__(self, *, agent_name: str) -> None:
         super().__init__(self.code)
         self.agent_name = str(agent_name)
+
+
+class BotChatNotReady(ValueError):
+    """A Bot with no conversation yet has nowhere to save its speed."""
 
 
 class AgentBotLockedError(ValueError):
@@ -1201,6 +1205,7 @@ class VibeAgentStore:
         description: Any = _UNSET,
         model: Any = _UNSET,
         reasoning_effort: Any = _UNSET,
+        speed: Any = _UNSET,
         system_prompt: Any = _UNSET,
         metadata: Any = _UNSET,
         enabled: Any = _UNSET,
@@ -1238,6 +1243,29 @@ class VibeAgentStore:
                 values["model"] = _clean_optional(model) or recommended_agent_model(existing.backend)
             if reasoning_effort is not _UNSET:
                 values["reasoning_effort"] = _clean_optional(reasoning_effort)
+            record = agent_bot_record(existing)
+            if record and record["handle"] in SYSTEM_BOT_HANDLES:
+                record = None
+            route_changed = False
+            if record and any(v is not _UNSET for v in (model, reasoning_effort, speed)):
+                from core.bots import bot_session_id
+                from storage.workbench_sessions_service import sync_bot_route
+                from vibe.authorization import require_instance_role
+
+                require_instance_role(resolve_resource_access_context(user_context), "owner")
+                changes = {key: values[key] for key in ("model", "reasoning_effort") if key in values}
+                if speed is not _UNSET:
+                    changes["speed"] = speed
+                route_changed = sync_bot_route(conn, bot_session_id(record["handle"]), agent_id=existing.id,
+                                               seed=only_if_model_unset, **changes)
+                if route_changed is not None:
+                    values.pop("reasoning_effort", None)
+                elif speed is not _UNSET:
+                    raise BotChatNotReady
+                if route_changed is not None or not values.get("model"):
+                    values.pop("model", None)
+            elif speed is not _UNSET:
+                raise ValueError("Unsupported Agent fields: speed")
             if system_prompt is not _UNSET:
                 values["system_prompt"] = _clean_optional(system_prompt)
             if metadata is not _UNSET:
@@ -1253,6 +1281,8 @@ class VibeAgentStore:
                 if not enabled and is_bot_agent(existing):
                     raise AgentBotLockedError(agent_name=existing.name)
                 values["enabled"] = 1 if bool(enabled) else 0
+            if record and len(values) == 1 and not route_changed:
+                return existing
             result = conn.execute(
                 agents.update()
                 .where(agents.c.id == existing.id)
@@ -1266,8 +1296,8 @@ class VibeAgentStore:
             ).mappings().one()
             agent = self._from_row(updated)
         # The Bot role is its Agent description, including edits through Agent APIs/CLI.
-        record = agent_bot_record(agent)
-        if record is not None and agent.description != existing.description:
+        if record is not None and (agent.description != existing.description or route_changed
+                                   or (agent.model, agent.reasoning_effort) != (existing.model, existing.reasoning_effort)):
             from core.inbox_events import publish_bots_changed
 
             publish_bots_changed(str(record["handle"]))

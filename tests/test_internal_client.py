@@ -262,13 +262,14 @@ def test_cancel_dispatch_round_trip(socket_path):
     assert result["body"] == {"ok": True, "session_id": "ses_abc", "status": "cancel_requested"}
 
 
-def test_cancel_dispatch_forwards_exact_run_guard(socket_path):
+@pytest.mark.parametrize('guard', [{'run_id': 'run_exact'}, {'archive_turn_id': 'archived_turn'}])
+def test_cancel_dispatch_forwards_exact_guard(socket_path, guard):
     app = FastAPI()
     captured: dict = {}
 
     @app.post("/internal/cancel/{session_id}")
-    async def _cancel(session_id: str, run_id: str | None = None):
-        captured.update(session_id=session_id, run_id=run_id)
+    async def _cancel(session_id: str, run_id: str | None = None, archive_turn_id: str | None = None):
+        captured.update(session_id=session_id, run_id=run_id, archive_turn_id=archive_turn_id)
         return {"ok": True, "session_id": session_id, "status": "run_detached"}
 
     async def _go():
@@ -279,13 +280,13 @@ def test_cancel_dispatch_forwards_exact_run_guard(socket_path):
         ):
             return await internal_client.cancel_dispatch(
                 "ses_shared",
-                run_id="run_exact",
                 socket_path=socket_path,
+                **guard,
             )
 
     result = asyncio.run(_go())
 
-    assert captured == {"session_id": "ses_shared", "run_id": "run_exact"}
+    assert captured == {"session_id": "ses_shared", "run_id": None, "archive_turn_id": None, **guard}
     assert result["status_code"] == 200
     assert result["body"]["status"] == "run_detached"
 

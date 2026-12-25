@@ -18,7 +18,7 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds, mail_names
+from core import mail, mail_friends, mail_holds, mail_names, mail_quiet
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, blocked, remember_local, validate_peer
@@ -32,6 +32,13 @@ from storage.models import (
 PEER_HOURLY = 30
 PEER_DAILY = 200
 OPENS_PER_MINUTE = 60
+_RETRY_WINDOW = timedelta(days=1)
+_SEND_WINDOW = timedelta(days=14)
+
+
+def retry_deadline(queued_at: str, waiting_since: str) -> datetime:
+    return min(datetime.fromisoformat(queued_at) + _SEND_WINDOW,
+               datetime.fromisoformat(waiting_since) + _RETRY_WINDOW)
 
 
 @dataclass(frozen=True)
@@ -47,7 +54,7 @@ class Opened:
 
 @dataclass(frozen=True)
 class Decision:
-    """Only reason crosses the service boundary. Both stored and held mean ACK."""
+    """Only the refusal or receipt crosses the relay boundary. Held means ACK with null."""
 
     action: Literal["stored", "held", "dropped", "discarded", "refused"]
     reason: Literal["unreadable", "refused"] | None = None
@@ -62,6 +69,11 @@ class Wait:
     """No disposition. Defer the relay row until this deadline, without another open."""
 
     retry_at: datetime
+
+
+@dataclass(frozen=True)
+class Sealed:
+    data: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -104,6 +116,11 @@ def _arrival_limit(conn: Connection, binding: Binding, peer: Peer, now: datetime
         if oldest:
             retry = max(retry, datetime.fromisoformat(oldest) + window)
     return Wait(retry) if retry > now else None
+
+
+@dataclass(frozen=True)
+class _Submission(Outgoing):
+    answers_quiet: bool = False
 
 
 class PeerMailStore:
@@ -161,7 +178,7 @@ class PeerMailStore:
     def receive(self, opened: Opened, content: bytes, *, relay_row_id: str) -> Decision | Wait:
         """The decision, receipt, any friendship transition and delivery commit together."""
         identity = dict(**asdict(self.binding), kind=opened.kind, sender_id=opened.sender_id, letter_id=opened.letter_id)
-        with self.store._connection(write=True) as conn:
+        with self.store._connection(write=True, durable=True) as conn:
             if opened.kind != 1 or opened.sender_id == self.binding.local_instance_id:
                 return Decision("refused", "unreadable")
             # Older versions could record one result per receiving slot. Retain
@@ -197,7 +214,7 @@ class PeerMailStore:
 
     def _follow(self, conn: Connection, peer: Peer) -> bool:
         try:
-            mail_holds.follow_friend(conn, self.binding, self.local_label, peer, mail._now())
+            mail_friends.follow(conn, self.binding, self.local_label, peer, mail._now())
         except MailError as exc:
             if exc.code != "retired_key":
                 raise
@@ -209,15 +226,26 @@ class PeerMailStore:
             value = parse_content(content, letter_id=opened.letter_id)
         except (ValueError, RecursionError):
             return Decision("refused", "unreadable")
-        if value.type != "letter" or (friend.state == "asked" and value.request != friend.request):
+        if value.type != "letter" or (friend.state == "asked" and (
+                value.request != friend.request or mail_friends.expired(friend, now))):
             return Decision("refused", "refused")
+        confirmation = not value.body
+        if confirmation and len(value.subject) > 64:
+            return Decision("refused", "unreadable")
         bot = mail_names.recipient(conn, value.to_name)
         if not bot or not mail._recipient_enabled(conn, bot):
             return Decision("refused", "refused")
         if not self._follow(conn, peer):
             return Decision("refused", "unreadable")
         if friend.state == "asked":
-            conn.execute(friends.update().filter_by(**asdict(self.binding), instance_id=peer.instance_id).values(state="friend"))
+            mail_friends.promote(conn, self.binding, peer.instance_id, now, display_name=value.subject if confirmation else None)
+        elif confirmation and value.subject and friend.request == value.request and friend.display_name is None:
+            # A real letter may have established the friendship before its yes.
+            conn.execute(friends.update().filter_by(**asdict(self.binding), instance_id=peer.instance_id)
+                         .values(display_name=value.subject))
+            mail_friends.changed(conn)
+        if confirmation:
+            return Decision("discarded", receipt=value.receipt)
         return self._store(conn, peer, value, bot, now)
 
     def _store(self, conn: Connection, peer: Peer, value: Content, bot: str, now: datetime) -> Decision:
@@ -233,10 +261,16 @@ class PeerMailStore:
             from_bot=f"{value.from_name}@{peer.instance_id}", to_bot=bot, subject=value.subject,
             date=now.isoformat(), created_at=now.isoformat(), hops=value.hops, size_bytes=len(value.body.encode()),
         )
+        friend = self._friend(conn, peer.instance_id)
+        if friend and friend.blocked_at:
+            envelope = replace(envelope, quiet="blocked")
         empty = not mail._has_unread(conn, bot)
         conn.execute(letters.insert().values(**asdict(envelope), body=value.body, peer_instance_id=peer.instance_id,
                                             peer_message_id=value.message_id, claimed_date=value.date))
         conn.execute(refs.insert().values(**scope, row_id=uid, wire_id=value.message_id))
+        if envelope.quiet:
+            mail_quiet.keep(conn, uid, now)
+            return Decision("stored", row_id=uid, receipt=value.receipt)
         mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
         return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_name), receipt=value.receipt)
 
@@ -246,6 +280,8 @@ class PeerMailStore:
             now = mail._now()
             conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note").where(
                 limits.c.expires_at <= now.isoformat()))
+            # Hourly local cleanup also runs on failed/paused exchange rounds.
+            mail_quiet.expire(conn, now)
             return mail_holds.expire(conn, self.binding, now)
 
     def has_held(self, recipient_key_id: str) -> bool:
@@ -308,9 +344,11 @@ class PeerMailStore:
             author = None
             if reply_to is not None:
                 sender = mail._sender(conn, session_id)
-                parent = conn.execute(select(letters.c.peer_instance_id, letters.c.from_addr).filter_by(
-                    id=reply_to, route="incoming", to_bot=sender)).first()
-                if not parent or not parent.peer_instance_id:
+                parent = conn.execute(select(letters.c.peer_instance_id, letters.c.from_addr, letters.c.route).filter_by(
+                    id=reply_to, to_bot=sender)).first()
+                if parent and parent.route == "local" and address is not None:
+                    raise MailError("reply_address", to=str(address))
+                if not parent or parent.route != "incoming" or not parent.peer_instance_id:
                     raise LookupError(reply_to)
                 author = parent.peer_instance_id
                 bot, _, domain = parent.from_addr.partition("@")
@@ -326,20 +364,20 @@ class PeerMailStore:
                     raise MailError(mail_holds.BLOCKED)
                 friend = self._friend(conn, author)
             else:
-                matches = conn.execute(select(friends).filter_by(**asdict(self.binding), label=address.label).where(
-                    friends.c.state.in_(("asked", "friend"))).limit(2)).all()
-                friend = matches[0] if len(matches) == 1 else None
+                friend = mail_friends.resolve(conn, self.binding, address.label)
             self._require_friend(friend, address.label)
             return address, friend.instance_id
 
     @staticmethod
     def _require_friend(friend, label: str) -> None:
-        if not friend or friend.state != "friend":
+        if not friend or friend.state not in ("friend", "stopped"):
             raise MailError("asked" if friend and friend.state == "asked" else "not_a_friend", avibe=label)
 
     def _draft(self, conn: Connection, session_id: str, target: Address, subject: str, body: str,
                reply_to: str | None, instance_id: str | None) -> tuple[Envelope, str, str | None, str | None]:
         sender = mail._sender(conn, session_id)
+        if not body.strip():
+            raise MailError("no_text")
         to_bot = target.bot
         try:
             mail_names.check_name(to_bot)
@@ -397,35 +435,42 @@ class PeerMailStore:
         return envelope, qualified, wire_parent, wire_thread
 
     def queue(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
-              *, reply_to: str | None = None) -> Queued:
-        """Queue against a fresh, validated directory result. This is not the CLI send path."""
+              *, reply_to: str | None = None, from_pin: bool = False) -> Queued:
+        """A changed pair commits the stop but never a new letter."""
         with self.store._connection(write=True, history=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
             if blocked(conn, self.binding, peer.instance_id):
                 raise MailError(mail_holds.BLOCKED)
+            friend = self._friend(conn, peer.instance_id)
+            self._require_friend(friend, peer.label)
+            peer = mail_friends.display_peer(conn, self.binding, self.local_label, peer, friend)
             envelope, qualified, wire_parent, wire_thread = self._draft(
                 conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id,
             )
-            friend = self._friend(conn, peer.instance_id)
-            self._require_friend(friend, peer.label)
-            uid = envelope.id
-            # Freeze wire references so purging the parent cannot change a retry.
-            if peer.keys() != (friend.seal_key, friend.sign_key, friend.key_id) or not self._follow(conn, peer):
-                raise MailError("key_changed")
-            state = "waiting"
-            status = Outgoing(state, None, envelope.date, uid, waiting_since=envelope.date)
-            view = mail.OutgoingEnvelope(**asdict(envelope), outgoing=status)
-            queued = Queued(str(uuid4()), view, state)
-            conn.execute(letters.insert().values(asdict(envelope) | dict(
-                body=body, to_bot=qualified, peer_instance_id=peer.instance_id,
-            )))
-            conn.execute(outbox.insert().values(
-                **asdict(self.binding), letter_id=queued.letter_id, row_id=uid, state=queued.state,
-                target_id=peer.instance_id, queued_at=envelope.date, waiting_since=envelope.date,
-                peer_json=json.dumps(asdict(peer)), request=friend.request, receipt=secrets.token_urlsafe(32),
-                wire_parent=wire_parent, wire_thread=wire_thread,
-            ))
-            return queued
+            if from_pin and (friend.state != "friend" or peer.keys() != (friend.seal_key, friend.sign_key, friend.key_id)):
+                raise MailError("directory_unusable")
+            if mail_friends.observed(conn, self.binding, peer, friend, mail._now()):
+                if not self._follow(conn, peer):
+                    raise MailError("key_changed")
+                return self._queue(conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body)
+        raise MailError("key_changed")
+
+    def _queue(self, conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body) -> Queued:
+        # Freeze wire references so purging the parent cannot change a retry.
+        uid = envelope.id
+        status = Outgoing("waiting", None, envelope.date, uid, waiting_since=envelope.date)
+        view = mail.OutgoingEnvelope(**asdict(envelope), outgoing=status)
+        queued = Queued(str(uuid4()), view, "waiting")
+        conn.execute(letters.insert().values(asdict(envelope) | dict(
+            body=body, to_bot=qualified, peer_instance_id=peer.instance_id,
+        )))
+        conn.execute(outbox.insert().values(
+            **asdict(self.binding), letter_id=queued.letter_id, row_id=uid, state=queued.state,
+            target_id=peer.instance_id, queued_at=envelope.date, waiting_since=envelope.date,
+            peer_json=json.dumps(asdict(peer)), request=friend.request, receipt=secrets.token_urlsafe(32),
+            wire_parent=wire_parent, wire_thread=wire_thread,
+        ))
+        return queued
 
     def status(self, letter_id: str, *, session_id: str | None = None) -> Outgoing | None:
         """No Session means the trusted exchange service, not an anonymous Bot."""
@@ -443,6 +488,11 @@ class PeerMailStore:
                                     (c.local_instance_id == self.binding.local_instance_id)))
             else:
                 sender = mail._sender(conn, session_id)
+                if answering:
+                    f = mail_friends.friends.c
+                    quiet = select(f.instance_id).where(f.backend_origin == c.backend_origin,
+                        f.local_instance_id == c.local_instance_id, f.instance_id == c.target_id, f.blocked_at.is_not(None))
+                    query = query.add_columns(quiet.exists())
                 query = query.add_columns(letters.c.to_addr).join(letters, letters.c.id == c.row_id).where(
                     letters.c.route == "outgoing", letters.c.from_bot == sender)
             row = conn.execute(query).first()
@@ -450,7 +500,9 @@ class PeerMailStore:
                 return None, None
         if answering and session_id is not None and row.state == "failed":
             self.store.acknowledge_failures(sender, session_id, [row.row_id], listed=False)
-        return (Outgoing(*row[:-1]), row.to_addr) if session_id is not None else (Outgoing(*row), None)
+        if session_id is None:
+            return Outgoing(*row), None
+        return (_Submission if answering else Outgoing)(*row[:-1]), row.to_addr
 
     def last_accepted(self) -> datetime | None:
         """Newest acceptance awaiting a possible failure note for this binding."""
@@ -477,16 +529,20 @@ class PeerMailStore:
                 **asdict(self.binding), state="waiting").order_by(outbox.c.row_id).limit(max(0, limit)))
             return [(row.letter_id, Peer(**json.loads(row.peer_json))) for row in rows]
 
-    def _sending_pair(self, conn: Connection, row, letter) -> tuple[str, str, str] | None:
+    def _sending_pair(self, conn: Connection, row, letter, directory: Peer | None = None) -> tuple[str, ...] | None:
         """A retry cannot cross a friendship or substitute a different writing name."""
         if mail_names.recipient(conn, letter.from_addr.partition("@")[0]) != letter.from_bot:
             return None
         friend = self._friend(conn, row.target_id)
-        if not friend or friend.state != "friend" or row.request != friend.request:
+        if not friend or friend.state not in ("stopped", "friend") or row.request != friend.request:
             return None
+        if directory:
+            mail_friends.observed(conn, self.binding, directory, friend, mail._now())
+        elif friend.state == "stopped":
+            return ()  # Changed since prepare; distinct from a revoked grant or writing name.
         return friend.seal_key, friend.sign_key, friend.key_id
 
-    def prepare(self, letter_id: str, directory: Peer) -> bytes | None:
+    def prepare(self, letter_id: str, directory: Peer) -> bytes | Sealed | None:
         """Recheck continuity on every attempt, including retries. None means do not send."""
         with self.store._connection(write=True) as conn:
             row = conn.execute(select(outbox).filter_by(**asdict(self.binding), letter_id=letter_id, state="waiting")).first()
@@ -512,13 +568,21 @@ class PeerMailStore:
             if blocked(conn, self.binding, directory.instance_id):
                 mail.outbox_end(conn, target, mail_holds.BLOCKED)
                 return None
-            pair = self._sending_pair(conn, row, letter)
+            pair = self._sending_pair(conn, row, letter, directory)
             if pair is None:
                 mail.outbox_end(conn, target, "withdrawn")
                 return None
             if directory.keys() != pair or not self._follow(conn, directory):
                 mail.outbox_end(conn, target, "key_changed")
                 return None
+            reusable = row.sealed and row.sealed_at and row.sealed_for == directory.key_id
+            if row.attempted_at and not reusable:
+                # Older queues may have recorded departure without retaining the
+                # envelope. Never reconstruct one that could have been sent.
+                mail.outbox_end(conn, target, "not_confirmed")
+                return None
+            if reusable:
+                return Sealed(row.sealed)
             name = letter.from_addr.partition("@")[0]
             # A relay may accept a send whose response is lost. A reply can
             # arrive before finish(), so install the mapping before the attempt.
@@ -529,15 +593,26 @@ class PeerMailStore:
                 letter.message_id, row.wire_parent, row.wire_thread, letter.body, self.local_label, row.request, row.receipt,
             ))
 
-    def attempting(self, letter_id: str, *, waiting_since: str | None = None, peer: Peer | None = None) -> Dispatch | None:
-        """Reserve uncertainty under the writer at the last boundary before sending."""
+    def save_seal(self, letter_id: str, peer: Peer, sealed: bytes) -> bool:
+        """Remember even a pre-connect failure. Sealing itself never holds a writer."""
         with self.store._connection(write=True) as conn:
+            c = outbox.c
+            save = outbox.update().filter_by(**asdict(self.binding), letter_id=letter_id, target_id=peer.instance_id,
+                                             state="waiting", attempted_at=None)
+            save = save.where(c.sealed_for.is_(None) | (c.sealed_for != peer.key_id))
+            return bool(conn.execute(save.values(sealed=sealed, sealed_for=peer.key_id,
+                                                 sealed_at=mail._now().isoformat())).rowcount)
+
+    def attempting(self, letter_id: str, sealed: bytes, *, waiting_since: str | None = None,
+                   peer: Peer | None = None) -> Dispatch | None:
+        """Reserve uncertainty under the writer at the last boundary before sending."""
+        with self.store._connection(write=True, durable=True) as conn:
             scope = asdict(self.binding)
             row = conn.execute(select(outbox).filter_by(
                 **scope, letter_id=letter_id, state="waiting")).first()
             now = mail._now()
             if (not row or (waiting_since is not None and waiting_since != row.waiting_since)
-                    or now >= datetime.fromisoformat(row.waiting_since) + timedelta(hours=24)):
+                    or now >= retry_deadline(row.queued_at, row.waiting_since)):
                 return None
             target = outbox.c.letter_id == letter_id
             if not row.receipt or not row.request:
@@ -551,6 +626,8 @@ class PeerMailStore:
             pair = self._sending_pair(conn, row, letter)
             if peer.keys() != pair:
                 mail.outbox_end(conn, target, "withdrawn" if pair is None else "key_changed")
+                return None
+            if not sealed or row.sealed != sealed or row.sealed_for != peer.key_id or not row.sealed_at:
                 return None
             note = dict(**scope, kind="note", entry_id=letter_id)
             prior = conn.scalar(select(limits.c.expires_at).filter_by(**note))
@@ -586,17 +663,95 @@ class PeerMailStore:
                 conn.execute(outbox.update().filter_by(**attempt).values(
                     attempted_at=None, reason=case((outbox.c.reason == "not_confirmed", ended), else_=outbox.c.reason)))
 
+    def expire_waiting(self, letter_id: str | None = None) -> None:
+        """Renew only certainly local mail, once per elapsed day. Never extend its original lifetime."""
+        c = outbox.c
+        now = mail._now()
+        final = (now - _SEND_WINDOW).isoformat()
+        # Filter before limiting: younger retries must not hide older work during an outage.
+        due = select(c.letter_id).filter_by(**asdict(self.binding), state="waiting").where(
+            (c.waiting_since <= (now - _RETRY_WINDOW).isoformat()) | (c.queued_at <= final))
+        if letter_id is not None:
+            due = due.where(c.letter_id == letter_id)
+        with self.store._connection() as conn:
+            if not conn.scalar(due.limit(1)):
+                return
+        with self.store._connection(write=True) as conn:
+            ids = conn.scalars(due.limit(20)).all()
+            if not ids:
+                return
+            page = c.letter_id.in_(ids)
+            mail.outbox_end(conn, page & ((c.queued_at <= final) | c.attempted_at.is_not(None)), "given_up")
+            conn.execute(outbox.update().where(page, c.state == "waiting").values(
+                waiting_since=now.isoformat(), sealed=None, sealed_for=None, sealed_at=None))
+
+    def _keep_collecting(self, conn: Connection, letter_id: str, until: datetime) -> None:
+        # Once the row leaves the accepted index, this protects it from purge
+        # and keeps polling for receipts from other copies of the same letter.
+        conn.execute(insert(limits).values(**asdict(self.binding), kind="note", entry_id=letter_id,
+                     expires_at=until.isoformat()).on_conflict_do_nothing())
+
+    def _news_deadline(self, conn: Connection, letter_id: str, row) -> datetime | None:
+        if not (row.accepted_at or row.attempted_at):
+            return None
+        if row.state != "accepted":
+            # An unanswered retry moves the deadline, not the first attempt stamp.
+            expiry = conn.scalar(select(limits.c.expires_at).filter_by(
+                **asdict(self.binding), kind="note", entry_id=letter_id))
+            if expiry:
+                return datetime.fromisoformat(expiry)
+        return datetime.fromisoformat(row.accepted_at) + timedelta(days=21) if row.accepted_at else None
+
+    def expire_acceptances(self) -> None:
+        """An empty relay queue does not establish delivery. Leave a week for late news."""
+        c = outbox.c
+        scope = asdict(self.binding)
+        now = mail._now()
+        due = select(c.letter_id, c.accepted_at).filter_by(**scope, state="accepted").where(
+            c.accepted_at <= (now - timedelta(days=14)).isoformat()).order_by(c.accepted_at).limit(64)
+        with self.store._connection() as conn:
+            if not conn.execute(due.limit(1)).first():
+                return
+        with self.store._connection(write=True) as conn:
+            rows = conn.execute(due).all()
+            if not rows:
+                return
+            for row in rows:
+                until = datetime.fromisoformat(row.accepted_at) + timedelta(days=21)
+                if until > now:
+                    self._keep_collecting(conn, row.letter_id, until)
+            mail.outbox_end(conn, c.letter_id.in_([r.letter_id for r in rows]), "expired")
+
+    def confirm(self, letter_id: str, receipt: str) -> None:
+        """Only the exact return value of a departed letter can settle it positively."""
+        if len(receipt) != 43 or not receipt.isascii():
+            return
+        with self.store._connection(write=True, durable=True) as conn:
+            scope = asdict(self.binding)
+            c = outbox.c
+            row = conn.execute(select(c.receipt, c.state, c.accepted_at, c.attempted_at).filter_by(
+                **scope, letter_id=letter_id)).first()
+            if not row or row.state == "taken" or not row.receipt or not secrets.compare_digest(row.receipt, receipt):
+                return
+            until = self._news_deadline(conn, letter_id, row)
+            if not until or mail._now() >= until:
+                return
+            conn.execute(limits.delete().filter_by(**scope, kind="note", entry_id=letter_id))
+            mail.outbox_end(conn, c.letter_id == letter_id, None, taken=True, attempted_at=None)
+
     def finish(self, letter_id: str, *, reason: str | None = None) -> None:
         """Relay acceptance, or a terminal failure (including a later failure note)."""
-        with self.store._connection(write=True) as conn:
-            row = conn.execute(select(outbox).filter_by(**asdict(self.binding), letter_id=letter_id)).first()
+        c = outbox.c
+        with self.store._connection(write=True, durable=reason in mail.RELAY_NOTES) as conn:
+            row = conn.execute(select(c.state, c.reason, c.row_id, c.accepted_at, c.attempted_at).filter_by(
+                **asdict(self.binding), letter_id=letter_id)).first()
             if not row:
                 return
             allowed = ("waiting", "held", "accepted") if reason else ("waiting",)
             if row.state not in allowed:
                 # A definitive note can still arrive after local abandonment.
                 # A block cannot recall a send already in flight.
-                note = row.reason == "not_confirmed" and reason in mail.RELAY_NOTES
+                note = row.reason in ("not_confirmed", "expired") and reason in mail.RELAY_NOTES and reason != row.reason
                 acceptance = (not reason and row.reason in (mail_holds.BLOCKED, "not_confirmed") and conn.scalar(
                     select(refs.c.row_id).filter_by(row_id=row.row_id)))
                 if not (note or acceptance):
@@ -604,8 +759,14 @@ class PeerMailStore:
             if not conn.scalar(select(letters.c.id).where(letters.c.id == row.row_id)):
                 reason = "missing_letter"
             outcome = {}
-            if not reason or reason in mail.RELAY_NOTES:
+            if not reason:
                 conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note", entry_id=letter_id))
-                outcome["attempted_at"] = None  # The answer is now known.
-            mail.outbox_end(conn, outbox.c.letter_id == letter_id, reason, **outcome,
-                            accepted_at=row.accepted_at if reason else mail._now().isoformat())
+                outcome.update(accepted_at=mail._now().isoformat(), attempted_at=None)
+            elif reason in mail.RELAY_NOTES and (row.accepted_at or row.attempted_at):
+                until = self._news_deadline(conn, letter_id, row)
+                if not until or mail._now() >= until:
+                    return
+                if row.state == "accepted":
+                    self._keep_collecting(conn, letter_id, until)
+                outcome.update(accepted_at=row.accepted_at or row.attempted_at, attempted_at=None)
+            mail.outbox_end(conn, c.letter_id == letter_id, reason, **outcome)
