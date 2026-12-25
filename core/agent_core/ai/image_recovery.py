@@ -60,14 +60,16 @@ def _pictures(message: dict, path: str = ""):
     """Walk message parts only: neither tool arguments nor plain text are pictures."""
     kind = message.get("type")
     if kind == "image":
-        yield path, (message.get("source") or {}).get("data") or ""
+        source = message.get("source") or {}
+        yield path, source.get("media_type"), source.get("data") or ""
     elif kind in ("image_url", "input_image"):
         url = message.get("image_url")
-        yield path, (url if isinstance(url, str) else (url or {}).get("url") or "").partition(";base64,")[2]
+        header, _, data = (url if isinstance(url, str) else (url or {}).get("url") or "").partition(";base64,")
+        yield path, header.removeprefix("data:"), data
     elif "functionResponse" in message:
         yield from _pictures(message["functionResponse"], path + ".functionResponse")
     elif "inlineData" in message:
-        yield path, message["inlineData"]["data"]
+        yield path, message["inlineData"]["mimeType"], message["inlineData"]["data"]
     else:
         for key in (("content", "parts", "output") if path else ("messages", "contents", "input")):
             items = message.get(key)
@@ -97,7 +99,7 @@ class ImageTrial:
     omitted: set[str]
     confirmed: set[str]
     named: set[str] = field(default_factory=set)
-    sent: dict[bytes, set[tuple[str, str]]] = field(default_factory=dict)
+    sent: dict[tuple[str, bytes], set[str]] = field(default_factory=dict)
     recent: set[str] = field(default_factory=set)
     skipped: set[str] = field(default_factory=set)
     records: Callable | None = None
@@ -116,7 +118,8 @@ class ImageTrial:
             return set()  # optional evidence must not lose a request or an answer
 
     def fit(self, block, raw, mime, deadline, known, recent):
-        digest = hashlib.sha256(raw).hexdigest()
+        # A corrected MIME declaration makes the same bytes a different input to the provider.
+        digest = f"{mime}:{hashlib.sha256(raw).hexdigest()}"
         if digest in self.confirmed or digest in known:
             return unreadable(block)
         if digest in self.omitted:
@@ -125,7 +128,7 @@ class ImageTrial:
         image = fit_image(raw, mime, deadline)
         if image.data is not None:
             key = hashlib.sha256(image.data.encode()).digest()
-            self.sent.setdefault(key, set()).add((digest, image.mime_type))
+            self.sent.setdefault((image.mime_type, key), set()).add(digest)
             if recent:
                 self.recent.add(digest)
         return image
@@ -145,8 +148,8 @@ class ImageTrial:
         location = _PATH.search(normalize(f"{error.get('param')} {detail}"))
         content = json.loads(wire)
         images, explicit = {}, set()
-        for path, data in _pictures(content):
-            for digest, mime in self.sent.get(hashlib.sha256(data.encode()).digest(), ()):
+        for path, mime, data in _pictures(content):
+            for digest in self.sent.get((mime, hashlib.sha256(data.encode()).digest()), ()):
                 images.pop(digest, None)  # for count limits, order duplicates by their newest occurrence
                 images[digest] = data, mime
                 if path in places:

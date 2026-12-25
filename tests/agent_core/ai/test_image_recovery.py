@@ -244,6 +244,21 @@ def test_records_are_bounded_and_independent_of_the_transcript(media):
     assert len(media.refused_images("first")) == 511 and media.refused_images("second") == {"f" * 64}
 
 
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+async def test_same_bytes_with_corrected_type_survive_beside_refusal_and_after_restart(protocol, media):
+    bad = await picture(media, GOOD, "wrong.jpg", "image/jpeg")
+    good = await picture(media, GOOD, "right.png")
+    path = {"google": "contents[0].parts[1]", "openai_responses": "input[0].content[1]",
+            "openai_chat": "messages[1].content[1].image_url"}.get(protocol, "messages.0.content.1.source")
+    bodies, reason = await run(protocol, media, InMemoryTranscriptStore(), [f"{path}: {ERROR}"], blocks=(bad, good))
+    assert reason == "completed" and len(bodies) == 2
+    assert sent(bodies[1], GOOD) and "image/jpeg" not in json.dumps(bodies[1])
+    fresh = MediaSnapshots(media._engine, media._root)
+    bodies, _ = await run(protocol, fresh, InMemoryTranscriptStore(), [], blocks=(bad, good))
+    assert sent(bodies[0], GOOD) and "[a picture that could not be read: wrong.jpg]" in json.dumps(bodies[0])
+    assert "image/jpeg" not in json.dumps(bodies[0])
+
+
 async def test_structured_parameter_and_code_select_the_image(media):
     error = {"error": {"code": "invalid_image", "message": "Invalid input", "param": "input[0].content[1].image_url"}}
     blocks = (await picture(media, _png((10, 10))), await picture(media, GOOD, "keep"))
