@@ -4009,6 +4009,34 @@ async def test_stop_without_runtime_waits_for_send_now_but_not_new_input(manager
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("busy", [True, False])
+async def test_send_now_releases_a_stop_even_when_the_attempt_does_not_write(managers, busy):
+    """MESSAGE-DELIVERY-022: a refused steer or a failed start must not resurrect Stop."""
+    manager, restarted, engine, _, starts = managers
+    sid = "ses_fsm"
+    first = await manager.deliver(DeliveryRequest(sid, "p3", "first"), context=_context())
+    manager._active_identity = lambda *_: None
+    assert (await manager.cancel(sid, person_stop=True))["ok"]
+    if busy:
+        context = _context()
+        other = await manager.deliver(DeliveryRequest(sid, "p3", "second"), context=context)
+        context.platform_specific.update(turn_token=other.turn_id, agent_runtime_turn_token="runtime")
+        manager._active_identity = lambda backend, session, logical: (logical, "runtime")
+        manager.on_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+        manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.REFUSED, reason="run_closed"))
+    sent = await manager.send_now(sid, expected_delivery_id=first.delivery_id)
+    if busy:
+        assert sent["status"] == "queued"
+        assert await manager.terminalize_turn(other.turn_id)
+    else:
+        assert sent["status"] == "claimed"
+        manager._settle_durable_prewrite_failure(starts[-1][0], outcome=SETTLED_BY_NO_TERMINAL_RESULT)
+        await restarted.recover_durable_delivery_state(sid)
+    assert [text for _, text in starts] == ["first", "second" if busy else "first", "first"]
+    assert _row(engine, first.delivery_id)["turn_id"] == starts[-1][0]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("remove", [False, True])
 async def test_stopped_batch_preserves_individual_inputs_and_releases_task(managers, remove):
     """MESSAGE-DELIVERY-022: one Send Now for the batch, individual recall and deletion."""

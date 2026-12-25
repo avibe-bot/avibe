@@ -180,6 +180,7 @@ scenarios:
     test:
       - tests/test_session_delivery_fsm.py::test_stop_cancels_a_starting_turn_before_native_write
       - tests/test_session_delivery_fsm.py::test_stop_without_runtime_waits_for_send_now_but_not_new_input
+      - tests/test_session_delivery_fsm.py::test_send_now_releases_a_stop_even_when_the_attempt_does_not_write
       - tests/test_session_delivery_fsm.py::test_stopped_batch_preserves_individual_inputs_and_releases_task
       - tests/test_held_failure_retry.py::test_stopped_input_does_not_block_a_later_failure_retry
   - id: MESSAGE-DELIVERY-023

@@ -536,12 +536,18 @@ def failure_retry_state(delivery: dict[str, Any]) -> str:
 
 def explicit_start_retry_receipt(delivery: Mapping[str, Any]) -> dict[str, Any] | None:
     """Read the durable hold, never caller-supplied Message metadata."""
-    completed_no_write = False
+    completed_no_write = steered = False
     for event in reversed(_history(delivery.get("delivery_history_json"))["events"]):
         if event.get("kind") == FAILURE_RETRY_HISTORY_KIND:
             return None
+        if event.get("kind") == "steer":
+            steered = True
         if event.get("kind") == "start":
             receipt = event.get("receipt") or {}
+            # Send Now releases a Stop, even if its steer was refused or its
+            # first start failed. Failure holds below still grant one attempt.
+            if receipt.get("reason") == STOPPED_BEFORE_START and (steered or completed_no_write):
+                return None
             if (
                 event.get("outcome") == "not_written"
                 and receipt.get("requires_explicit_retry") is True
@@ -3015,8 +3021,8 @@ def stopped_head_successor(conn: Connection, session_id: str) -> dict[str, Any] 
     """Skip stopped heads for recovery, before applying its separate carry/outage rules.
 
     Mirror queued_head_id's indexed probes only when the first row is stopped.
-    A hold can survive a failed Send Now, so inspecting only the last event in
-    SQL would disagree with the automatic FIFO.
+    Reuse the FIFO's receipt check rather than inferring an active hold
+    from a substring in the history.
     """
     c = message_deliveries.c
     queued = select(c.id, c.session_id, c.delivery_history_json, c.version).where(
