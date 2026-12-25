@@ -5894,7 +5894,11 @@
     "headerSummaryPlatform": "{{platform}} · {{active}} active · {{discovered}} discovered",
     "noChannelsForSearch": "No groups match your search.",
     "discordNeedsGuild": "Pick a Discord guild from the Discord tab to see channels here.",
-    "platformDisabled": "Platform disabled — enable it in Settings to see groups."
+    "platformDisabled": "Platform disabled — enable it in Settings to see groups.",
+    "filteredByBot": "Showing groups bound to {{name}}",
+    "clearBotFilter": "Show all",
+    "moreDirectChats_one": "{{count}} direct chat more",
+    "moreDirectChats_other": "{{count}} direct chats more"
   },
   "summary": {
     "eyebrow": "Summary",
@@ -6173,7 +6177,11 @@
     "remarkHintCustom": "Custom",
     "remarkReset": "Clear remark",
     "remarkClear": "Clear remark name",
-    "remarkSaveFailed": "Failed to save remark name"
+    "remarkSaveFailed": "Failed to save remark name",
+    "filteredByBot": "Showing direct chats bound to {{name}}",
+    "clearBotFilter": "Show all",
+    "moreGroups_one": "{{count}} group more",
+    "moreGroups_other": "{{count}} groups more"
   },
   "bindCode": {
     "title": "Bind Codes",
@@ -6507,16 +6515,16 @@
       "avatar": "Choose an avatar",
       "role": "What it handles",
       "rolePlaceholder": "e.g. Audits dependencies and permissions, and reports every Monday",
-      "roleHint": "Goes into its instructions; you can change it later on the Agents page.",
+      "roleHint": "Goes into its instructions; you can change it later in Edit profile.",
       "handleGenerating": "Generating a handle…",
       "handleHint": "Generated for @ mentions and the CLI",
       "handleLocked": "The Agent name, locked while it is a Bot",
       "handleFrozen": "Fixed once the Bot exists",
       "handleEdit": "Edit handle",
       "handleInvalid": "Use 2 to 24 lowercase letters, digits, or hyphens, starting with a letter and not ending with a hyphen.",
-      "advancedFollows": "Advanced: model follows {{name}} ({{model}})",
+      "advancedFollows": "Advanced: same model {{name}} uses now ({{model}})",
       "advancedModel": "Advanced: model {{model}}",
-      "followMain": "Follow {{name}}'s model",
+      "followMain": "Use the same as {{name}}",
       "chatHint": "You can also ask {{name}} to add one, e.g. “Add a Bot that handles security.”",
       "fromAgentHint": "Only Vibey Agents that are not Bots yet are listed.",
       "noEligibleAgents": "No Vibey Agent can be set as a Bot. Create one on the Agents page first.",
@@ -6607,6 +6615,13 @@
       "setAsBot": "Set as Bot",
       "openConversation": "Open conversation",
       "editProfile": "Edit profile"
+    },
+    "settings": {
+      "memoryFolder": "Memory folder",
+      "chatApps": "Chat apps",
+      "noBoundRooms": "None",
+      "noChatAppsConnected": "No chat apps connected",
+      "readFailed": "Unavailable right now"
     }
   },
   "editor": {

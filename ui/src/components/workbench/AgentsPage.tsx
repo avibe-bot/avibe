@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronRight,
   ExternalLink,
@@ -33,7 +33,10 @@ import { useBots } from '../../context/BotsContext';
 import { BotAvatar } from '../ui/bot-avatar';
 import { botRole, botSessionPath, eligibleForBot, liveBotAgentNames } from '../../lib/bots';
 import { BotLimitReason } from './bots/BotLimitReason';
+import { PartnerSettingsRows } from './bots/PartnerSettingsRows';
 import { RemoveBotDialog } from './bots/RemoveBotDialog';
+import { usePartnerSettingsMeta } from './bots/usePartnerSettingsMeta';
+import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { AgentGlyph, AgentsPageView } from './AgentsPageView';
 import { AgentGraphTab } from './AgentGraphTab';
 import { useToast } from '../../context/ToastContext';
@@ -1904,12 +1907,15 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
   const locked = isSystemAgent(agent) || !canEdit;
   const system = isSystemAgent(agent);
   const navigate = useNavigate();
+  const location = useLocation();
   const bots = useBots();
   // A Bot's Agent is drawn as the Bot (docs/plans/bots.md D1): the live Bot list
   // decides once it has answered, so a Bot removed here turns back into an Agent.
   const liveBotAgents = liveBotAgentNames(bots);
   const isBot = liveBotAgents ? liveBotAgents.has(agent.name) : Boolean(agent.bot);
   const bot = isBot ? bots.botForAgent(agent.name) : undefined;
+  const botHandle = isBot ? (bot?.handle ?? agent.bot?.handle ?? null) : null;
+  const partnerMeta = usePartnerSettingsMeta(botHandle);
   // A partner's model, effort and speed are Owner-only on the server (#6232),
   // even for members who may manage ordinary Agents.
   const canEditRoute = canEdit && (!isBot || bots.canManage);
@@ -2618,6 +2624,20 @@ export const AgentDetailPanel: React.FC<DetailProps> = ({ agent, isDefault, canE
           )}
           {fastUnconfirmed && <FastUnconfirmedNote />}
         </Field>
+      )}
+
+      {isBot && (
+        <PartnerSettingsRows
+          memoryFolder={partnerMeta.memoryFolder}
+          chatApps={partnerMeta.chatApps}
+          onNavigate={(href) => {
+            if (href.startsWith('/settings/')) {
+              navigate(href, { state: settingsOverlayContinuationState(location) });
+            } else {
+              navigate(href);
+            }
+          }}
+        />
       )}
 
       {/* System prompt: collapsed by default. Token

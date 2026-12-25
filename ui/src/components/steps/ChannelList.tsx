@@ -19,9 +19,11 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useApi } from '../../context/ApiContext';
+import { useBots } from '../../context/BotsContext';
 import { useToast } from '../../context/ToastContext';
 import { FolderBrowser } from '../ui/folder-browser';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { ContactsActionLink } from '../workbench/contacts/contactsPrimitives';
 import clsx from 'clsx';
 import { getEnabledPlatforms, platformSupportsChannels, platformSupportsToolcallDelivery } from '../../lib/platforms';
 import { hasUsableSecret } from '../../lib/secretFields';
@@ -114,6 +116,9 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
+  const { botForHandle, displayName: botDisplayName } = useBots();
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { showToast } = useToast();
   const [loading, setLoading] = useState(false);
   const [channels, setChannels] = useState<any[]>([]);
@@ -1245,6 +1250,16 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       ? tabPlatforms.flatMap(buildRowsForPlatform)
       : buildRowsForPlatform(pageTab);
 
+    const botFilter = searchParams.get('bot')?.trim() || null;
+    const filteredBot = botFilter ? botForHandle(botFilter) : undefined;
+    const botFilterName = filteredBot ? botDisplayName(filteredBot) : botFilter ? `@${botFilter}` : '';
+    const otherDirectCount = filteredBot?.rooms?.direct ?? 0;
+    const clearBotFilter = () => {
+      const next = new URLSearchParams(searchParams);
+      next.delete('bot');
+      setSearchParams(next, { replace: true });
+    };
+
     const lowerQuery = searchQuery.trim().toLowerCase();
     const visibleRows = rawRows
       .filter((r) => {
@@ -1253,6 +1268,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         // "Show inactive" hides unconfigured rows, but never the unavailable
         // rows the user explicitly opted to review via "Show unavailable".
         if (!showInactive && !enabled && !isUnavailable) return false;
+        if (botFilter && r.config.routing?.bot_handle !== botFilter) return false;
         if (!lowerQuery) return true;
         const name = String(r.channel.name || r.channel.id || '').toLowerCase();
         const id = String(r.channel.id || '').toLowerCase();
@@ -1312,6 +1328,31 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
               )}
             </div>
           </div>
+
+          {/* Partner filter bar when opened from a partner's settings (?bot=<handle>) */}
+          {botFilter && (
+            <div
+              data-bot-filter={botFilter}
+              className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-edge bg-surface-2/60 px-3.5 py-2.5 text-xs shadow-elevation-0"
+            >
+              <span className="font-medium text-foreground">
+                {t('channelList.filteredByBot', { name: botFilterName })}
+              </span>
+              {otherDirectCount > 0 && (
+                <ContactsActionLink
+                  href={`/settings/platforms/users?bot=${encodeURIComponent(botFilter)}`}
+                  onNavigate={(href) => navigate(href, { state: location.state })}
+                  className="font-medium text-mint-ink hover:underline"
+                >
+                  {t('channelList.moreDirectChats', { count: otherDirectCount })}
+                </ContactsActionLink>
+              )}
+              <div className="flex-1" />
+              <Button type="button" variant="ghost" size="xs" onClick={clearBotFilter}>
+                {t('channelList.clearBotFilter')}
+              </Button>
+            </div>
+          )}
 
           {/* Platform Tabs */}
           <div className="flex items-end gap-1 overflow-x-auto border-b border-border">

@@ -9,8 +9,9 @@ import { useBots, type BotProfileRequest } from '../../../context/BotsContext';
 import { useToast } from '../../../context/ToastContext';
 import { errorMessage } from '@/lib/errorMessage';
 import { agentDisplayLabel } from '@/lib/agentBackends';
+import { effortLabel } from '@/lib/effortLabel';
 import { displayEffortForMenu } from '@/lib/effortOptions';
-import { useKnownEffortMenus } from '@/lib/modelLabelMemory';
+import { useKnownEffortMenus, useRememberedModelLabel } from '@/lib/modelLabelMemory';
 import { BOT_HANDLE_RE, botRole, botSessionPath, eligibleForBot, type Bot, type BotEmojiAvatarInput, type BotLimit } from '@/lib/bots';
 import { Button } from '../../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../ui/dialog';
@@ -101,7 +102,16 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
     () => (agents && mainBot ? agents.find((agent) => agent.name === mainBot.agent_name) ?? null : null),
     [agents, mainBot],
   );
-  const mainEffortMenus = useKnownEffortMenus(mainAgent?.backend);
+  // Matches core/bots.py::create_bot: without an explicit model, a new Bot copies the main
+  // Bot's model & effort, or built-in Vibey's while the main Bot has none set yet.
+  const inheritedAgent = useMemo(() => {
+    if (mainAgent?.model?.trim()) return mainAgent;
+    const vibeyBuiltin = agents?.find((agent) => agent.backend === 'vibey' && agent.source === 'builtin' && !agent.bot && agent.model?.trim());
+    return vibeyBuiltin ?? mainAgent;
+  }, [agents, mainAgent]);
+  const mainEffortMenus = useKnownEffortMenus(inheritedAgent?.backend);
+  const inheritedModelLabel = useRememberedModelLabel(inheritedAgent?.backend ?? '', inheritedAgent?.model) ?? inheritedAgent?.model ?? null;
+  const customModelLabel = useRememberedModelLabel(mainAgent?.backend ?? '', route?.model) ?? route?.model ?? null;
   const eligibleAgents = useMemo(() => (agents ?? []).filter(eligibleForBot), [agents]);
   // The default Agent is listed but cannot be picked: the server refuses it until
   // another Agent is the default, so the row says so instead of failing on submit.
@@ -558,13 +568,19 @@ const BotProfileForm: React.FC<{ request: BotProfileRequest; onClose: () => void
             >
               <ChevronRight className={clsx('size-3.5 transition-transform', advancedOpen && 'rotate-90')} />
               {route
-                ? t('bots.dialog.advancedModel', {
-                  model: [route.model, displayEffortForMenu(route.reasoning_effort, route.model, mainEffortMenus)].filter(Boolean).join(' · '),
-                })
-                : t('bots.dialog.advancedFollows', {
-                  name: mainName,
-                  model: [mainAgent.model, displayEffortForMenu(mainAgent.reasoning_effort, mainAgent.model, mainEffortMenus)].filter(Boolean).join(' · ') || t('newSession.defaultAgent'),
-                })}
+                ? (() => {
+                    const eff = displayEffortForMenu(route.reasoning_effort, route.model, mainEffortMenus);
+                    return t('bots.dialog.advancedModel', {
+                      model: [customModelLabel, eff ? effortLabel(t, eff) : null].filter(Boolean).join(' · '),
+                    });
+                  })()
+                : (() => {
+                    const eff = displayEffortForMenu(inheritedAgent?.reasoning_effort, inheritedAgent?.model, mainEffortMenus);
+                    return t('bots.dialog.advancedFollows', {
+                      name: mainName,
+                      model: [inheritedModelLabel, eff ? effortLabel(t, eff) : null].filter(Boolean).join(' · ') || t('newSession.defaultAgent'),
+                    });
+                  })()}
             </button>
             {advancedOpen && (
               <div className="flex flex-col gap-1.5 pl-5">

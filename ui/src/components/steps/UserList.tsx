@@ -3,7 +3,8 @@ import { isComposingKey } from '@/lib/imeComposition';
 import type { TFunction } from 'i18next';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { ContactsActionLink } from '../workbench/contacts/contactsPrimitives';
 import {
   Bot,
   Check,
@@ -659,6 +660,9 @@ export const UserList: React.FC = () => {
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
   const api = useApi();
+  const { botForHandle, displayName: botDisplayName } = useBots();
+  const navigate = useNavigate();
+  const location = useLocation();
   const { showToast } = useToast();
   const [savingRows, setSavingRows] = useState<Record<string, number>>({});
   const [newSessionRows, setNewSessionRows] = useState<Record<string, boolean>>({});
@@ -780,11 +784,22 @@ export const UserList: React.FC = () => {
     );
   }, [usersByPlatform, t, unnamedOrdinalByKey]);
 
+  const botFilter = searchParams.get('bot')?.trim() || null;
+  const filteredBot = botFilter ? botForHandle(botFilter) : undefined;
+  const botFilterName = filteredBot ? botDisplayName(filteredBot) : botFilter ? `@${botFilter}` : '';
+  const otherGroupsCount = filteredBot?.rooms?.groups ?? 0;
+  const clearBotFilter = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('bot');
+    setSearchParams(next, { replace: true });
+  };
+
   // Filtered and search-applied list
   const visibleUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return aggregated.filter((u) => {
       if (!showDisabled && !u.config.enabled) return false;
+      if (botFilter && u.config.routing?.bot_handle !== botFilter) return false;
       if (!q) return true;
       const real = (realDisplayName(u.config.display_name, u.userId) || '').toLowerCase();
       const title = displayNameForUser(u, t, unnamedOrdinalByKey).toLowerCase();
@@ -792,7 +807,7 @@ export const UserList: React.FC = () => {
       const id = u.userId.toLowerCase();
       return real.includes(q) || title.includes(q) || platformTitle.includes(q) || id.includes(q);
     });
-  }, [aggregated, searchQuery, showDisabled, t, unnamedOrdinalByKey]);
+  }, [aggregated, botFilter, searchQuery, showDisabled, t, unnamedOrdinalByKey]);
 
   // Each edit sends only what it changed on one user; the stored row it gets
   // back replaces the local one unless a newer edit of that user is in flight.
@@ -1058,6 +1073,31 @@ export const UserList: React.FC = () => {
             </Button>
           </div>
         </div>
+
+        {/* Partner filter bar when opened from a partner's settings (?bot=<handle>) */}
+        {botFilter && (
+          <div
+            data-bot-filter={botFilter}
+            className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-edge bg-surface-2/60 px-3.5 py-2.5 text-xs shadow-elevation-0"
+          >
+            <span className="font-medium text-foreground">
+              {t('userList.filteredByBot', { name: botFilterName })}
+            </span>
+            {otherGroupsCount > 0 && (
+              <ContactsActionLink
+                href={`/settings/platforms/groups?bot=${encodeURIComponent(botFilter)}`}
+                onNavigate={(href) => navigate(href, { state: location.state })}
+                className="font-medium text-mint-ink hover:underline"
+              >
+                {t('userList.moreGroups', { count: otherGroupsCount })}
+              </ContactsActionLink>
+            )}
+            <div className="flex-1" />
+            <Button type="button" variant="ghost" size="xs" onClick={clearBotFilter}>
+              {t('userList.clearBotFilter')}
+            </Button>
+          </div>
+        )}
 
         {/* Bind code card */}
         {canManageAccessMembers && <BindCodeCard

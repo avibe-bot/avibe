@@ -7,6 +7,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
 import type { VibeAgentBrief } from '../../../context/ApiContext';
 import type { Bot } from '../../../lib/bots';
+import { rememberModelLabels } from '../../../lib/modelLabelMemory';
 import { BotProfileDialog } from './BotProfileDialog';
 
 const mocks = vi.hoisted(() => ({
@@ -35,7 +36,7 @@ vi.mock('../AgentRoutePicker', () => ({ AgentRoutePicker: () => <div data-testid
 
 const mainBot: Bot = {
   handle: 'main',
-  display_name: 'Vibey',
+  display_name: '阿白',
   avatar: null,
   role: 'Main partner',
   agent_name: 'main',
@@ -65,6 +66,7 @@ const makeBotsState = (bots: Bot[]): BotsState => ({
   botForSession: (sid) => bots.find((b) => b.session_id === sid),
   displayName: (b) => b.display_name || 'Vibey',
   holdOrder: () => () => {},
+  setHideDetails: vi.fn().mockResolvedValue(true),
 });
 
 const makeMainAgent = (model: string, reasoning_effort: string): VibeAgentBrief => ({
@@ -107,8 +109,9 @@ describe('BotProfileDialog main partner model refresh', () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText(/claude-opus-5-5 · medium/)).toBeTruthy(),
+      expect(screen.getByText(/bots\.dialog\.advancedFollows.*"name":"阿白".*claude-opus-5-5 · chat\.picker\.effortOptions\.medium/)).toBeTruthy(),
     );
+    expect(screen.getByText('bots.dialog.roleHint')).toBeTruthy();
 
     // BotsProvider publishes a fresh `bots` array after bots.changed / onConnected.
     current = makeMainAgent('gpt-6-astra', 'high');
@@ -121,7 +124,47 @@ describe('BotProfileDialog main partner model refresh', () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText(/gpt-6-astra · high/)).toBeTruthy(),
+      expect(screen.getByText(/gpt-6-astra · chat\.picker\.effortOptions\.high/)).toBeTruthy(),
+    );
+  });
+
+  it('names the friendly inherited model that create_bot will actually take (falling back to built-in vibey when main has no model yet)', async () => {
+    rememberModelLabels('vibey', { 'claude-opus-5-6': 'Claude Opus 5.6' });
+    const mainWithoutModel: VibeAgentBrief = {
+      ...makeMainAgent('', ''),
+      model: null,
+      reasoning_effort: null,
+    };
+    const vibeyBuiltin: VibeAgentBrief = {
+      id: 'agent-vibey',
+      name: 'vibey',
+      display_name: 'vibey',
+      description: '',
+      backend: 'vibey',
+      model: 'claude-opus-5-6',
+      reasoning_effort: 'high',
+      enabled: true,
+      archived: false,
+      archived_at: null,
+      source: 'builtin',
+      updated_at: '2026-12-24T00:00:00Z',
+    };
+    mocks.api.listVibeAgents.mockResolvedValue({
+      ok: true,
+      agents: [mainWithoutModel, vibeyBuiltin],
+      default_agent_name: 'vibey',
+    });
+
+    render(
+      <BotsContext.Provider value={makeBotsState([mainBot])}>
+        <MemoryRouter>
+          <BotProfileDialog request={{ kind: 'create', tab: 'new' }} onClose={vi.fn()} />
+        </MemoryRouter>
+      </BotsContext.Provider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/bots\.dialog\.advancedFollows.*"name":"阿白".*Claude Opus 5\.6 · chat\.picker\.effortOptions\.high/)).toBeTruthy(),
     );
   });
 

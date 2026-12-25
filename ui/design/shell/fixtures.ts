@@ -156,10 +156,23 @@ export function apiResponses(fixtures: WorkbenchFixtures = {}): Record<string, u
     responses['/api/bots'] = { ok: true, bots: [] };
   }
   // Every Bot Session is read for its status dot; idle unless the frame says otherwise.
-  for (const { session_id: sessionId, builtin } of fixtures.bots ?? []) {
+  for (const bot of fixtures.bots ?? []) {
+    const { session_id: sessionId, builtin, handle } = bot;
     const status = fixtures.botStatus?.[sessionId] ?? 'idle';
     const row = session(sessionId, '', '', { scope_id: null, project_id: null, agent_status: status });
     responses[`/api/sessions/${sessionId}`] = row;
+    responses[`/api/bots/${handle}/card`] = {
+      ok: true,
+      card: {
+        handle,
+        session_id: sessionId,
+        ...(isOwner ? { directory: `~/.avibe/bots/${handle}/` } : {}),
+        rooms: bot.rooms ?? { groups: 0, direct: 0 },
+        running_count: 0,
+        wait_count: 0,
+        waits: [],
+      },
+    };
     // The main Bot's conversation is also read through `/api/sessions/main`, which is owner-only.
     if (builtin && isOwner && !fixtures.mainBotUnavailable) responses['/api/sessions/main'] = { session: row };
   }

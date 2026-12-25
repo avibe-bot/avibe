@@ -68,6 +68,24 @@ const modelMenus: Record<string, unknown> = {
     models: ['claude-opus-5-5', 'claude-sonnet-5-5'],
     reasoning_options: { 'claude-opus-5-5': efforts('low', 'medium', 'high', 'max'), 'claude-sonnet-5-5': efforts('low', 'medium', 'high') },
   },
+  '/api/config': { platform: 'slack', platforms: { enabled: ['slack'] } },
+  ...Object.fromEntries(
+    demoBots.map((bot) => [
+      `/api/bots/${bot.handle}/card`,
+      {
+        ok: true,
+        card: {
+          handle: bot.handle,
+          session_id: bot.session_id,
+          directory: `~/.avibe/bots/${bot.handle}/`,
+          rooms: { groups: bot.handle === 'cso' ? 2 : 0, direct: bot.handle === 'cso' ? 1 : 0 },
+          running_count: 0,
+          wait_count: 0,
+          waits: [],
+        },
+      },
+    ]),
+  ),
 };
 
 const team: WorkbenchFixtures = { projects: demoProjects, bots: demoBots, api: modelMenus };
