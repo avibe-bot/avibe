@@ -2746,6 +2746,7 @@ TURN_CARRY_LINES = {
         "The user stopped the previous Turn. The messages below arrived during it. "
         "Do not resume the stopped work unless one of them asks for it."
     ),
+    "refreshed": "An earlier Turn was cut short when its Agent restarted. The messages below may already have been handled.",
     # An Agent canceled its Run, or nothing recorded who stopped it.
     "stopped_unattributed": (
         "The previous Turn was stopped. The messages below arrived during it. "
@@ -2841,6 +2842,8 @@ def _carry_reason(turn: dict[str, Any]) -> str | None:
         ending = _json_object(turn.get("terminal_evidence_json")).get("ending")
         by_person = {"cause": "person_stop", "at": turn.get("terminal_at"), "turn_id": turn["id"]}
         return "stopped" if ending == by_person else "stopped_unattributed"
+    if turn.get("settled_by") == "backend_refresh":
+        return "refreshed"
     # Any failure that ended a Turn with accepted inputs, whatever recorded it: a
     # terminal result, a restart that found no runtime, a native terminal (#4010 review).
     if turn.get("terminal_outcome") == "failed":
@@ -3534,7 +3537,8 @@ def carry_accepted_inputs(
             continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
-            (not owns_outage_failure or reason in ("stopped", "stopped_unattributed")) and row["id"] != turn["initial_delivery_id"] and not prior
+            (not owns_outage_failure or reason in {"stopped", "stopped_unattributed", "refreshed"})
+            and row["id"] != turn["initial_delivery_id"] and not prior
         )
         # A late-bound initial batch already ran as one prompt. A missing
         # terminal result must not dispatch its other members a second time.

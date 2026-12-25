@@ -285,7 +285,7 @@ def harness_source(spec: Mapping[str, Any]) -> str:
     # so it is named as the Bot.
     session = _token(spec.get("source_session_id")) or (_token(actor) if source_kind == "agent" else "")
     bot = _BOT_SESSION.fullmatch(session)
-    origin = f"from {_address(session)[0]}" if session else ""
+    origin = f"from {_mention(session)}" if session else ""
     if trigger == "watch":
         parts = ["Watch", definition, name]
     elif trigger == "scheduled":
@@ -336,12 +336,30 @@ def harness_source(spec: Mapping[str, Any]) -> str:
     return " ".join(part for part in parts if part)
 
 
-def _address(session: str) -> tuple[str, str]:
-    """How a Session is named in a hint, and the command that messages it."""
+def _mention(session: str) -> str:
+    """How a Session is named in a label."""
     bot = _BOT_SESSION.fullmatch(session)
-    if bot:
-        return f"@<bot:{bot.group(1)}>", f"vibe agent run --bot {bot.group(1)} --message-file - <<'MSG_END'"
-    return f"#<{session}>", f"vibe agent run --session-id {session} --message-file - <<'MSG_END'"
+    return f"@<bot:{bot.group(1)}>" if bot else f"#<{session}>"
+
+
+def send_command(address: str, *, number: Any = None) -> str:
+    """The command that writes to a Session, or answers its message ``number``.
+
+    ``address`` is what ``core.send_address.sender_address`` found for that Session, else its id:
+    a handle read off the id alone may reach another Session.
+    """
+    if type(number) is int and number > 0:
+        address = f"{address}/{number}"
+    return f"`vibe send {address} <<'MSG_END'`"
+
+
+def no_reply_hint(*, has_sender: bool) -> str:
+    """The marker of a message that wants no answer.
+
+    The plain words kept Agents silent even about work they had not done. They remain where
+    no Session sent the message, so that nobody can be told.
+    """
+    return "No reply needed. If you do not do it, tell the sender." if has_sender else "No reply needed."
 
 
 def is_workbench_owner(platform: str | None, user_id: str | None, metadata: Any) -> bool:
@@ -387,18 +405,35 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     source_kind = _token(spec.get("source_kind"))
     if source_kind not in {"agent", "cli"}:
         return ""
-    if spec.get("no_reply") is True:
-        return "No reply needed."
     receiver = _token(receiver)
     sender = _token(spec.get("source_actor")) if source_kind == "agent" else ""
-    if not sender or sender == receiver:
+    if sender == receiver:
+        sender = ""
+    if spec.get("no_reply") is True:
+        return no_reply_hint(has_sender=bool(sender))
+    if not sender or spec.get("suppress_report_hint") is True:
         return ""
-    if spec.get("suppress_report_hint") is True:
-        return ""
-    name, command = _address(sender)
+    command = send_command(_token(spec.get("message_sender")) or sender, number=spec.get("message_number"))
+    return (
+        f"Write back with {command} when the work is done, when you need a decision, "
+        "or when a problem changes the plan; not for progress."
+    )
+
+
+def released_harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
+    """``harness_hint`` as releases before ``vibe send`` guidance wrote it, to recognize it in stored inputs."""
+    hint = harness_hint(spec, receiver=receiver)
+    if hint.startswith("No reply needed."):
+        return no_reply_hint(has_sender=False)
+    if not hint.startswith("Write back with "):
+        return hint
+    sender = _token(spec.get("source_actor"))
+    bot = _BOT_SESSION.fullmatch(sender)
+    target = f"--bot {bot.group(1)}" if bot else f"--session-id {sender}"
     return (
         "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-        f"not for progress. Report to {name} with `{command}`."
+        f"not for progress. Report to {_mention(sender)} with "
+        f"`vibe agent run {target} --message-file - <<'MSG_END'`."
     )
 
 

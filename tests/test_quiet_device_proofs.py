@@ -153,6 +153,13 @@ def test_desktop_opt_in_and_counts_for_returning_sign_ins(cfg, monkeypatch):
             c.set_cookie(COOKIE, value, domain="alex.avibe.bot")
         login(c, cfg, monkeypatch, headers=headers)
         assert get(c) and get(c) != value
+    # A browser header alone isn't a Desktop callback. A previously
+    # cookie-held proof can move to app custody without a second issue.
+    login(c, cfg, monkeypatch, headers={**CHROME, "X-Avibe-Device-Proof": "1"})
+    old = get(c)
+    assert old and rows()[-1].custody == "cookie"
+    login(c, cfg, monkeypatch, headers=CAPABLE)
+    assert get(c) == old and rows()[-1].custody == "app"
     write("UPDATE remote_device_proofs SET revoked_at=1")
     login(c, cfg, monkeypatch)
     assert counts() == [{"desktop_without": {"app_without": 1, "none": 1}, "desktop_with": {"unknown": 1},
@@ -197,13 +204,15 @@ def test_only_page_issues_for_prior_session_and_no_extra_fetch_queries(cfg, monk
     ("address", {0, 2, 3}), ("unbind", {0, 1, 2, 3}), ("re_pair", {0, 1, 2, 3}),
     ("new_owner", {0, 1, 2, 3}), ("email_owner", set()), ("first_owner", set()),
     ("hand_over", set()), ("external", set()), ("expiry", set()),
+    ("desktop_logout", {1}), ("keep", set()), ("keep_after_address", {0, 2, 3}),
 ])
 def test_proof_end_scope(cfg, monkeypatch, action, ended):
     clients = [browser() for _ in range(4)]
     for i, c in enumerate(clients):
-        login(c, cfg, monkeypatch, "bob" if i == 3 else "alice", "member" if i == 3 or action == "first_owner" else "owner")
+        login(c, cfg, monkeypatch, "bob" if i == 3 else "alice", "member" if i == 3 or action == "first_owner" else "owner",
+              headers=CAPABLE if i == 1 else CHROME)
     a, b, expired, _ = clients
-    assert len(rows()) == 4
+    assert [p.custody for p in rows()] == ["cookie", "app", "cookie", "cookie"]
     if action in ("one_device", "own_others"):
         assert report(a, "shared").status_code == report(b, "shared").status_code == 200
     before = [r.id for r in rows()]
@@ -213,7 +222,20 @@ def test_proof_end_scope(cfg, monkeypatch, action, ended):
     with get_cached_sqlite_engine().begin() as conn:
         device_registry.prune(conn, now)
     binding = remote_access.device_binding(cfg)
-    if action == "logout":
+    if action in ("address", "keep_after_address"):
+        monkeypatch.setattr(instance_address, "_receipt_key", lambda: bytes(32))
+        instance_address._end_sessions(instance_address._binding_from_config(cfg), "alex.avibe.bot")
+    if action in ("keep", "keep_after_address", "desktop_logout"):
+        old, proof = held(b), get(b)
+        keep = action != "desktop_logout"
+        headers = {**csrf_headers(b, ORIGIN), "X-Avibe-Device-Proof": "keep" if keep else "1"}
+        assert b.post("/auth/logout", base_url=ORIGIN, headers=headers, json={}).status_code == 200
+        assert held(b) is None and remote_access.parse_session_identity(cfg, old) is None
+        assert get(b) == (proof if keep else None)
+        if keep:
+            login(b, cfg, monkeypatch, role="owner", headers=CAPABLE)
+            assert get(b) == proof
+    elif action == "logout":
         assert a.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(a, ORIGIN), json={}).status_code == 200
         assert not get(a)
     elif action == "one_device":
@@ -223,10 +245,6 @@ def test_proof_end_scope(cfg, monkeypatch, action, ended):
         assert sign_out(a, "sign-out-others").status_code == 200
     elif action == "host_all":
         device_registry.sign_out(binding, None, owner=True, caller=None, device_id=None, now=now, lifetime=90 * DAY)
-    elif action == "address":
-        write("UPDATE remote_device_proofs SET custody='app' WHERE id=?", (before[1],))
-        monkeypatch.setattr(instance_address, "_receipt_key", lambda: bytes(32))
-        instance_address._end_sessions(instance_address._binding_from_config(cfg), "alex.avibe.bot")
     elif action == "unbind":
         from vibe import binding_reset, direct_certificates
         monkeypatch.setattr(remote_access, "stop", lambda _: {"ok": True})
@@ -393,6 +411,7 @@ def test_random_lifecycle_with_three_mutation_controls(cfg, monkeypatch):
     cloud = cfg.remote_access.vibe_cloud
     sessions = {}
     controls = set()
+    app_keys = set()
 
     def check(observed):
         assert len(observed) == len(expected), "eligibility"
@@ -400,16 +419,19 @@ def test_random_lifecycle_with_three_mutation_controls(cfg, monkeypatch):
             assert [subject, binding] == expected[key][:2], "scope"
             assert (revoked is None) == expected[key][2], "lifetime"
 
-    for action in ["member", "expiry", "viewer"] + rng.choices(
-            ["member", "viewer", "support", "member", "visit", "expiry", "logout", "re-pair"], k=45):
-        index = rng.randrange(3) if len(controls) == 3 else 0
+    for action in ["member", "expiry", "viewer", "desktop", "keep", "address"] + rng.choices(
+            ["member", "viewer", "support", "desktop", "visit", "expiry", "logout", "keep", "address", "re-pair"], k=45):
+        index = rng.randrange(3) if len(controls) == 3 and action not in ("keep", "desktop") else 0
         c = clients[index]
-        if action in ("member", "viewer", "support"):
+        if action in ("member", "viewer", "support", "desktop"):
             person = rng.choice(["alice", "bob"])
             old = get(c)
             before = set(expected)
-            login(c, cfg, monkeypatch, person, "owner" if action == "support" else action, source="email")
-            if action == "member":
+            role = {"support": "owner", "desktop": "member"}.get(action, action)
+            login(c, cfg, monkeypatch, person, role, source="email", headers=CAPABLE if action == "desktop" else CHROME)
+            if role == "member":
+                if action == "desktop":
+                    app_keys.add(get(c))
                 binding = remote_access.device_binding(cfg)
                 same = old and expected[old] == [person, binding, True]
                 if same:
@@ -421,13 +443,18 @@ def test_random_lifecycle_with_three_mutation_controls(cfg, monkeypatch):
             else:
                 assert get(c) == old
             sessions[index] = action
-        elif action == "re-pair":
-            device_registry.retire_binding(remote_access.device_binding(cfg), now=int(time.time()))
-            for facts in expected.values():
-                facts[2] = False
+        elif action in ("re-pair", "address"):
+            if action == "address":
+                device_registry.sign_out(remote_access.device_binding(cfg), None, owner=True, caller=None,
+                                         device_id=None, now=int(time.time()), lifetime=90 * DAY, address_change=True)
+            else:
+                device_registry.retire_binding(remote_access.device_binding(cfg), now=int(time.time()))
+                cloud.session_secret += "z"
+                cfg.save()
+            for key, facts in expected.items():
+                if action != "address" or key not in app_keys:
+                    facts[2] = False
             sessions.clear()
-            cloud.session_secret += "z"
-            cfg.save()
             for client in clients:
                 client._client.cookies.delete(remote_access.SESSION_COOKIE_NAME)
         elif index in sessions:
@@ -441,11 +468,15 @@ def test_random_lifecycle_with_three_mutation_controls(cfg, monkeypatch):
                     device_registry.prune(conn, int(time.time()))
                 c._client.cookies.delete(remote_access.SESSION_COOKIE_NAME)
                 del sessions[index]
-            elif action == "logout":
-                if get(c) in expected:
+            elif action in ("logout", "keep"):
+                headers = csrf_headers(c, ORIGIN)
+                if action == "keep":
+                    headers["X-Avibe-Device-Proof"] = "keep"
+                elif get(c) in expected:
                     expected[get(c)][2] = False
                 sessions.pop(index)
-                assert c.post("/auth/logout", base_url=ORIGIN, headers=csrf_headers(c, ORIGIN), json={}).status_code == 200
+                assert c.post("/auth/logout", base_url=ORIGIN, headers=headers, json={}).status_code == 200
+                assert not held(c)
         # Derive the independent lookup from the private cookie, not the link left on the SID.
         keys = {hmac.digest(cloud_secret.encode(), b"device-proof:v1:" + key.encode(), "sha256").hex(): key
                 for key, cloud_secret in issued.items()}
