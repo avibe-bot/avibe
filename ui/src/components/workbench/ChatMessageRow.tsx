@@ -386,7 +386,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     );
   }
 
-  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness' && row.kind !== 'goesOn') {
+  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
     return (
       <div
         data-message-id={message.id}
@@ -745,19 +745,6 @@ const MessageRowInner = memo(function MessageRowInner({
     );
   }
 
-  // ----- The Session goes on by itself after a failed run: the same quiet line -----
-  if (row.kind === 'goesOn') {
-    const goesOnTime = formatLocalClockTime(message.created_at);
-    return (
-      <div data-message-id={message.id} data-goes-on="" className={rowClass('my-1 justify-center')}>
-        <span className="inline-flex max-w-[min(92%,640px)] flex-wrap items-center justify-center gap-x-2 text-center text-[11px] text-muted">
-          <span className="break-words">{t('chat.source.turnCarry.goesOn')}</span>
-          {goesOnTime && <time dateTime={message.created_at} className="shrink-0 tabular-nums">{goesOnTime}</time>}
-        </span>
-      </div>
-    );
-  }
-
   // ----- Partner profile change: quiet centered line with server-supplied text -----
   if (isBotProfileChangedNotice(message)) {
     const body = (message.text || resultPresentation.body).trim();
@@ -812,7 +799,7 @@ const MessageRowInner = memo(function MessageRowInner({
       : onFailureRetry;
     const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
     const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
-    // This chat's own work, ended by an error (ui/design: chat/stopped/broken-phone). The others stay
+    // This chat's own work, ended by an error. The others stay
     // notices: a used-up quota may go on by itself, a restart says in its own words what became of the
     // work, and a notice from another Session or a task in the background is not about this work.
     const brokeOff = isBackendFailureNotice(message)

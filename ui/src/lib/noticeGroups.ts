@@ -9,7 +9,7 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
 import { isBotProfileChangedNotice, isConversationResetNotice } from './chatMessageTypes';
 import { chatRowKind } from './chatRowKind';
-import { isRetryInput } from './chatTrigger';
+import { isUnshownInput } from './chatTrigger';
 import type { TranscriptItem } from './harnessGroups';
 import { readHealthRequest } from './healthRequests';
 
@@ -78,7 +78,7 @@ export function groupNoticeRuns<M extends Message>(
   for (const item of items) {
     if (
       item.kind === 'message'
-      && isRetryInput(item.message)
+      && isUnshownInput(item.message)
       && !hasBeforeActivity?.(item.message.id)
       && !hasAfterActivity?.(item.message.id)
     ) {
