@@ -437,8 +437,7 @@ const NewTopicPageInner: React.FC<{ partnerHandle: string | null; initialProject
             ref={composerRef}
             stageMedia
             layout="stacked"
-            // A partner answers as itself, and takes no files here yet.
-            attachable={who === null}
+            // A partner answers as itself.
             actions={who !== null ? null : (
               <AgentRoutePicker
                 presentation="compact"

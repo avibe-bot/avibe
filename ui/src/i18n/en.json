@@ -10548,6 +10548,7 @@
     }
   },
   "topics": {
+    "partnerGoneUnsent": "This Bot is no longer here, so it wasn't sent.",
     "title": "Topics",
     "all": "All {{count}}",
     "unreadCount": "{{count}} unread",
