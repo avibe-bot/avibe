@@ -77,7 +77,7 @@ def execute_box(operation: str, args: Namespace, invocation) -> dict:
             incoming = operation == 'inbox.list'
             options.update(incoming=incoming, q=args.q, all_rows=args.all)
             if not letters_only:
-                result, _ = store.list_box(conn, sid, **options, budget=budget, rank_senders=bool(include_letters))
+                result, _ = store.list_box(conn, sid, **options, budget=budget)
             elif incoming and (args.q or '').split():
                 result['unsearched'] = 0
             elif incoming and not args.all:

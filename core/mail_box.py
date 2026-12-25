@@ -6,7 +6,6 @@ from sqlalchemy import case, func, literal_column, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from core import mail, mail_failures, mail_names
-from storage.agent_mailbox import LIST_LIMIT
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, runtime_records
 from config.v2_config import V2Config
@@ -164,12 +163,14 @@ def _state(row, now):
     return "not_certain", reason if reason in mail.UNCERTAIN else "unknown"
 
 
-def _newest(result, rows):
-    # A message below its store's cut cannot make the combined page either.
-    if len(rows) > LIST_LIMIT:
-        result["remaining"] += len(rows) - LIST_LIMIT
-        rows.sort(key=lambda item: item["number"])
-        del rows[:-LIST_LIMIT]
+def _newest(result, ranked):
+    # Never displace a local message. Rank only the letter half, by priority
+    # then by unique admission number, before merging in display order.
+    if len(ranked) > 50:
+        result["remaining"] += len(ranked) - 50
+        result["letters_cut"] = True
+        ranked = sorted(ranked, reverse=True)[:50]
+    return [item for _, _, item in ranked]
 
 
 def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, owed):
@@ -177,16 +178,23 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
     words = (q or "").casefold().split()
     history = all_rows or bool(words)
     query = _source(bot, incoming, address, number, live=not history)
+    ranked = []
     if incoming and not history:
+        # One name per friend before any friend's second name. Resolve the
+        # peer of the latest use, even if an address changed hands.
         groups = query.where(mail._unread()).with_only_columns(
-            c.from_addr, func.max(numbers.c.number), func.count(), func.min(c.date)).group_by(c.from_addr)
-        senders = result["senders"]
-        for sender, latest, count, since in conn.execute(groups):
-            senders.append(dict(number=latest, address=sender.removesuffix(mail._SUFFIX), count=count, since=since))
-            result["unread"] += count
-        _newest(result, senders)
-        for item in senders:
-            del item["number"]
+            func.max(numbers.c.number).label("latest"), func.count().label("n"),
+            func.min(c.date).label("since")).group_by(c.from_addr).subquery()
+        seen = set()
+        senders = query.join(groups, groups.c.latest == numbers.c.number).add_columns(
+            c.peer_instance_id, groups.c.n, groups.c.since).order_by(numbers.c.number.desc())
+        for row in conn.execute(senders):
+            item = dict(address=row.address.removesuffix(mail._SUFFIX), count=row.n, since=row.since)
+            ranked.append((row.peer_instance_id not in seen, row.number, item))
+            seen.add(row.peer_instance_id)
+            result["unread"] += row.n
+        result["senders"].extend(_newest(result, ranked))
+        result["senders"].sort(key=lambda item: item["since"])
         return result
     if history:
         query = query.where(c.date >= (now - timedelta(days=30)).isoformat())
@@ -234,9 +242,10 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
             item["reason"] = reason
         if not incoming and notice:
             debts[row.number] = (row.id, row.reason, row.ended_at)
-        result["items"].append(item)
-    _newest(result, result["items"])
-    shown = {i["number"]: i for i in result["items"] if i.get("letter") and i["state"] not in ("unread", "blocked")}
+        ranked.append((not incoming or not row.quiet, row.number, item))
+    page = _newest(result, ranked)
+    result["items"].extend(page)
+    shown = {i["number"]: i for i in page if i["state"] not in ("unread", "blocked")}
     owed.extend(debts[n] for n in shown if n in debts)
     if shown:
         bodies = select(numbers.c.number, c.body).join_from(numbers, letters, c.id == numbers.c.row_id)
@@ -278,28 +287,43 @@ def _ordered(result):
 
 def add_read(conn, bot, result, *, address, number, now, budget, sid):
     c = letters.c
-    query = _source(bot, True, address, number).add_columns(c.body, c.subject, c.quiet, c.read_at, c.size_bytes)
+    query = _source(bot, True, address, number)
     if not number:
         query = query.where(mail._unread())
     items, changed = result["items"], []
-    full = False
-    for row in conn.execute(query.order_by(c.date, numbers.c.number)):
-        if full or len(items) >= 100 or (items and row.size_bytes > budget):
-            full = True
-            result["remaining"] += 1
-            continue
-        item = _item(row, "read")
+    # The writer is reserved. Count by metadata, and fetch text only for the
+    # prefix that fits the bytes and slots left by ordinary messages.
+    total = conn.scalar(query.with_only_columns(func.count()))
+    if not total:
+        return dict(ok=False, code="not_to_you", number=number) if number else _ordered(result)
+    selected = {}
+    if len(items) < 100 and budget > 0:
+        page = query.add_columns(c.size_bytes).order_by(c.date, numbers.c.number).limit(100 - len(items))
+        for row in conn.execute(page):
+            if (items or selected) and row.size_bytes > budget:
+                break
+            selected[row.id] = _item(row, "read")
+            budget -= row.size_bytes
+    result["remaining"] += total - len(selected)
+    if not selected:
+        return _ordered(result)
+    parent = letters.alias()
+    answer = select(numbers.c.number).join_from(parent, numbers, parent.c.id == numbers.c.row_id).where(
+        parent.c.message_id == c.in_reply_to, parent.c.peer_instance_id == c.peer_instance_id,
+        parent.c.route == "outgoing", parent.c.from_bot == bot).scalar_subquery()
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, answer.label("answers")).where(c.id.in_(list(selected)))
+    for row in conn.execute(bodies):
+        item = selected[row.id]
         item["text"] = row.body
+        if row.answers:
+            item["answers"] = row.answers
         if row.subject:
             item["subject"] = row.subject
         if row.quiet:
             item["blocked"] = True
         items.append(item)
-        budget -= row.size_bytes
         if not row.read_at:
             changed.append(row.id)
-    if number and not items:
-        return dict(ok=False, code="not_to_you", number=number)
     if changed:
         conn.execute(letters.update().where(c.id.in_(changed)).values(read_at=now.isoformat(), read_by_session=sid))
         unread = select(c.id).where(mail._inbox(bot), mail._unread()).exists()

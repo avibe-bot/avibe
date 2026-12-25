@@ -17,14 +17,13 @@ from core.handlers import agent_mailbox, cli_requests
 from core.handlers.mail import execute_mail
 from core.mail_peer import PeerMailStore
 from storage import agent_mailbox as messages, models
-from storage.agent_session_rows import create_agent_session_row
 from storage.db import create_sqlite_engine
 from tests.test_agent_mailbox import box, keep, read, withdraw
 from tests.test_mail import NOW, _seed
 from tests.test_mail_exchange import homes  # noqa: F401
 from tests.test_mail_friends import _two
 from tests.test_mail_friend_settings import _api
-from tests.test_mail_peer import BINDING, BOB, HEADER, HOME, _frame, _friend, _receive
+from tests.test_mail_peer import BINDING, BOB, HEADER, HOME, OTHER, _frame, _friend, _receive
 from vibe import cli
 from vibe.authorization import AuthorizationContext, invocation_authority
 
@@ -90,45 +89,61 @@ def test_one_snapshot_marks_only_returned_items_with_one_shared_byte_budget(clie
     assert second["items"][0] == dict(number=1, address="bob@there", letter=True, at=NOW.isoformat(), state="read",
                                       subject="hi", text="hello")
     assert [i["text"] for i in box(db, ALICE, q="HELLO")["items"]] == ["hello"]
-    assert sum("mail_numbers" in q for q in sql) == sum(q.startswith("UPDATE mail_letters") for q in sql) == 1
+    assert sum("mail_letters.body" in q for q in sql) == sum(q.startswith("UPDATE mail_letters") for q in sql) == 1
     assert sum(q.startswith("DELETE FROM runtime_records") for q in sql) == 1
     assert client.store.unread_count("alice") == 0
 
 
-def test_newest_fifty_by_admission_share_one_cut_for_rows_and_sender_groups(client, monkeypatch):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_fifty_letters_cannot_hide_a_local_message_or_another_friends_unread_sender(client, monkeypatch, blocked):
     db = client.store.engine
     assert keep(db, "first", CAROL, ALICE)["number"] == 1
-    assert _receive(client).action == "stored"
     with db.begin() as conn:
-        for i in range(51):
-            sender = f"sesextra{i}"
-            create_agent_session_row(conn, session_id=sender, session_anchor=sender, scope_id=None,
-                                     agent_id=None, agent_backend="vibey", workdir=".")
-            assert messages.keep_message(conn, sender, ALICE, "another")["number"] == i+3
-    monkeypatch.setattr(mail, "_now", lambda: NOW - timedelta(seconds=1))
-    assert keep(db, "last", CAROL, ALICE)["number"] == 54
-    assert _receive(client, message_id="peer-2").action == "stored"
+        _friend(conn, OTHER)
+        if blocked:
+            conn.execute(models.mail_friends.update().filter_by(instance_id=BOB.instance_id).values(blocked_at=NOW.isoformat()))
+    assert _receive(client, OTHER).action == "stored"
+    for hour in (1, 2):
+        monkeypatch.setattr(mail, "_now", lambda: NOW + timedelta(hours=hour))
+        for i in range(25):
+            assert _receive(client, **{"from": f"sender{hour}-{i}"}).action == "stored"
     summary = box(db, ALICE)
-    assert summary["unread"] == 55 and summary["remaining"] == 3 and len(summary["senders"]) == 50
-    assert all(set(i) == {"address", "since", "count"} for i in summary["senders"])
-    assert {i["address"] for i in summary["senders"] if i["count"] == 2} == {"bob@there", "carol"}
+    names = {i["address"] for i in summary["senders"]}
+    assert {"carol", "bob@away"} <= names
+    assert all(set(i) == {"address", "count", "since"} for i in summary["senders"])
+    if blocked:
+        assert "letters_cut" not in summary
+        assert summary["unread"] == 2 and summary["remaining"] == 0 and len(names) == 2
+        assert read(db, "52", ALICE)["items"][0]["blocked"]
+    else:
+        assert summary["letters_cut"] is True
+        assert summary["unread"] == 52 and summary["remaining"] == 1 and len(names) == 51
+        assert "sender2-24@there" in names and "sender1-0@there" not in names
     page = box(db, ALICE, all=True)
-    assert page["remaining"] == 5 and [i["number"] for i in page["items"]] == [54, 55, *range(6, 54)]
-    assert all("text" not in i for i in page["items"])
+    assert page["letters_cut"] is True and page["remaining"] == 1 and len(page["items"]) == 51
+    assert page["items"][0]["address"] == "carol" and page["items"][-1]["number"] == 52
+    if blocked:
+        assert page["items"][1]["address"] == "bob@away"
+        assert sum(i["state"] == "blocked" for i in page["items"]) == 48
 
 
-def test_unshown_failure_is_still_owed_after_a_mixed_outbox_page(client):
+def test_two_outbox_cuts_add_their_counts_and_only_acknowledge_visible_failures(client, monkeypatch):
     db = client.store.engine
     client.finish(_queue(client, "first"), reason="failed")
     with db.begin() as conn:
         for i in range(51):
             assert messages.keep_message(conn, ALICE, CAROL, "other")["number"] == i+2
-    client.finish(_queue(client, "last"), reason="failed")
+    assert "letters_cut" not in box(db, ALICE, "outbox.list", q="other")
+    for hour in range(1, 6):
+        monkeypatch.setattr(mail, "_now", lambda: NOW + timedelta(hours=hour))
+        for _ in range(10):
+            client.finish(_queue(client, "other"), reason="failed")
     page, statements = _trace(db, lambda: box(db, ALICE, "outbox.list"))
-    assert page["remaining"] == 3 and [i["number"] for i in page["items"]] == list(range(4, 54))
-    assert page["items"][-1]["text"] == "last"
+    assert page["letters_cut"] is True
+    assert page["remaining"] == 2 and [i["number"] for i in page["items"]] == list(range(3, 103))
+    assert page["items"][-1]["text"] == "other"
     bodies, = [s for s in statements if "mail_letters.body" in s]
-    assert "mail_numbers.number IN (?)" in bodies  # only the visible letter
+    assert bodies.count("?") == 50  # only the visible letters
     with db.connect() as conn:
         assert mail_failures.count(conn, "alice") == 1
     assert _sent(db, q="first")[0]["number"] == 1
@@ -175,10 +190,34 @@ def test_shared_item_limit_never_marks_the_hundred_and_first(client):
     with db.begin() as conn:
         for i in range(100):
             assert messages.keep_message(conn, CAROL, ALICE, str(i))["ok"]
-    page = read(db, sid=ALICE)
+    page, sql = _trace(db, lambda: read(db, sid=ALICE))
     assert len(page["items"]) == 100 and page["remaining"] == 1
+    assert not any("mail_letters.body" in q for q in sql)
     assert client.store.list_for("alice", letter_id=incoming.row_id)[0].read_at is None
     assert read(db, sid=ALICE)["items"][0]["number"] == 1
+
+
+def test_only_selected_bodies_are_fetched_under_the_read_lock(client):
+    db = client.store.engine
+    for i in range(12):
+        assert _receive(client, content=_frame(HEADER, b"x" * 8000)).action == "stored"
+    queries = []
+
+    def capture(conn, cursor, stmt, params, *args):
+        if "mail_letters.body" in stmt:
+            queries.append((stmt, params))
+
+    event.listen(db, "before_cursor_execute", capture)
+    try:
+        page = read(db, sid=ALICE)
+    finally:
+        event.remove(db, "before_cursor_execute", capture)
+    assert [i["number"] for i in page["items"]] == [1, 2] and page["remaining"] == 10
+    (sql, params), = queries
+    with db.connect() as conn:
+        assert len(conn.exec_driver_sql(sql, params).all()) == 2
+        plan = [r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        assert any("SEARCH mail_letters" in s and "id=?" in s for s in plan), plan
 
 
 def test_another_bot_cannot_guess_or_change_quiet_mail_even_after_close(client):
@@ -230,6 +269,15 @@ def test_attempt_and_sender_withdrawal_are_exclusive(client):
         assert not mail_failures.has_unseen(conn, "alice")
 
 
+def test_answer_header_never_discloses_another_bots_number(client):
+    db = client.store.engine
+    assert client.prepare(_queue(client), BOB)
+    parent, = client.store.list_for("alice", sent=True)
+    assert _receive(client, to_bot="carol", in_reply_to=parent.message_id, thread_id=parent.message_id, hops=1).action == "stored"
+    item, = read(db, sid=CAROL)["items"]
+    assert item["number"] == 2 and "answers" not in item
+
+
 def test_numbered_answers_and_end_of_failure_window(client, monkeypatch):
     db = client.store.engine
     original = _queue(client)
@@ -245,7 +293,7 @@ def test_numbered_answers_and_end_of_failure_window(client, monkeypatch):
     parent = client.store.list_for("alice", sent=True)[0]
     incoming = _receive(client, in_reply_to=parent.message_id, thread_id=parent.message_id, hops=1)
     assert _sent(db, all=True)[0]["state"] == "answered"
-    read(db, sid=ALICE)
+    assert read(db, sid=ALICE)["items"][0]["answers"] == 1
     key = _queue(client, reply_to=incoming.row_id)
     assert box(db, ALICE, all=True)["items"][0]["state"] == "answered"
     assert withdraw(db, 3, ALICE)["ok"]
