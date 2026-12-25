@@ -3558,6 +3558,65 @@ async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
         assert facts['delegation_receipt_eligible'] is not bool(mark)
 
 
+@pytest.mark.parametrize('watch_steer', [False, True])
+@pytest.mark.parametrize('restart', [False, True])
+async def test_existing_partner_transitions_once_on_real_task_or_watch_before_letter_and_person(
+    engine, session, tmp_path, published, watch_steer, restart,
+):
+    from core.agent_input import SPEAKING_TRANSITION_LINE
+    from storage import turn_speech
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+        messages_service.append(conn, scope_id=_SCOPES['avibe'], session_id=sid, platform='avibe',
+                                author='agent', message_type='result', text='earlier visible answer')
+        turn_speech.set_enabled(conn, sid, True)
+    h = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(''))] for _ in range(3)], session_id=sid)
+    _wire_recovery_metadata(h, engine)
+    trigger = 'watch' if watch_steer else 'scheduled'
+    spec = {'task_trigger_kind': trigger, 'task_definition_id': 'nightly', 'task_execution_id': 'first_run'}
+    metadata = {'scheduled_provenance': {'platform_specific': spec}}
+    if watch_steer:
+        # The steer receipt wins before the starter's acceptance materializes.
+        first = h.request('starter')
+        tid = _turn(first.context)
+        with engine.begin() as conn:
+            assert message_deliveries.bind_native_start(conn, tid, expected_version=message_deliveries.get_turn(conn, tid)['version'],
+                runtime_key='runtime', runtime_turn_id=tid, native_turn_id='native')
+        did, attempt = h.open_steer('nightly work', tid, 'native', author='harness', metadata=metadata)
+        h.accept_steer(did, attempt, tid)
+        with engine.begin() as conn:
+            assert message_deliveries.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+        # Resume consumes the accepted inputs via the real metadata reader.
+    else:
+        first = h.request('nightly work', author='harness', author_name=trigger, metadata=metadata)
+        did = first.context.platform_specific['delivery_id']
+        with engine.connect() as conn:
+            delivery = message_deliveries.get_delivery(conn, did)
+        first.input_metadata = await h.agent._input_metadata(delivery)
+        await h.agent.handle_message(first)
+    if restart:
+        h.new_agent()
+    letter = h.request('a letter', author='harness', author_name='agent_run', metadata={'scheduled_provenance': {
+        'platform_specific': {'task_trigger_kind': 'agent_run', 'source_kind': 'agent', 'source_actor': SESSION,
+                              'task_execution_id': 'second_run'}}})
+    with engine.connect() as conn:
+        delivery = message_deliveries.get_delivery(conn, letter.context.platform_specific['delivery_id'])
+    letter.input_metadata = await h.agent._input_metadata(delivery)
+    await h.agent.handle_message(letter)
+    await h.agent.handle_message(h.request('a person writes'))
+    inputs = [b.text for m in h.provider.requests[-1].messages if isinstance(m, UserMessage)
+              for b in m.content if isinstance(b, TextBlock)]
+    label = 'Watch' if watch_steer else 'Task'
+    [transition] = [body for body in inputs if SPEAKING_TRANSITION_LINE in body]
+    assert transition.startswith(f'{SPEAKING_TRANSITION_LINE}\n[Harness: {label} nightly]')
+    assert 'nightly work' in transition and transition.count(SPEAKING_TRANSITION_LINE) == 1
+    assert any('a letter' in body for body in inputs) and any('a person writes' in body for body in inputs)
+    with engine.connect() as conn:
+        assert turn_speech.first_input(conn, did)
+
+
 @pytest.mark.parametrize('reason', ['refusal', 'safety'])
 @pytest.mark.parametrize('body', ['', 'never show this refusal'])
 async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partner, tmp_path, published, reason, body):

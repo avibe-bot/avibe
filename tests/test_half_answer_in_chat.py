@@ -29,13 +29,26 @@ def _cut(half=None, *, again=True):
 def _shown(harness):
     """The chat's own rows of the Turn, in order, and what Activity shows after a reload."""
     with harness.engine.connect() as conn:
-        groups = agent_activity_service.list_turn_groups(conn, session_id=SESSION)["groups"]
+        groups = agent_activity_service.list_turn_groups(conn, session_id=harness.session_id)["groups"]
         activity = [row["text"] for group in groups for row in agent_activity_service.get_turn_group(
-            conn, session_id=SESSION, group_id=group["id"])["rows"]]
+            conn, session_id=harness.session_id, group_id=group["id"])["rows"]]
     rows = [row for kind in ("interim", "result", "notify", "error") for row in harness.rows(kind)]
     chat = [row["type"] if row["type"] == "notify" else row["content_text"]
             for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))]
     return chat, activity
+
+
+async def test_marked_half_stays_in_activity(engine, session, tmp_path, published, continuation_policy):  # noqa: F811
+    from storage import turn_speech
+    from tests.test_vibey_agent import _insert_session, _SCOPES
+
+    with engine.begin() as conn:
+        _insert_session(conn, 'ses_main', _SCOPES['avibe'])
+        turn_speech.set_enabled(conn, 'ses_main', True)
+    continuation_policy(initial_delay_s=0)
+    h = _Harness(engine, tmp_path, 'avibe', [_cut('Half.', again=False)], session_id='ses_main')
+    await h.agent.handle_message(h.request('write'))
+    assert _shown(h) == (['notify'], ['Half.'])
 
 
 @pytest.mark.parametrize("scripts,chat,activity", [
