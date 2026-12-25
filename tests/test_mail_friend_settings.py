@@ -304,15 +304,22 @@ def test_preview_bound_to_the_avibe_not_the_mailbox_and_add_reuses_only_a_recent
     from vibe import mail_friends
 
     one, _ = _two(homes)
-    clock = [monotonic()]
+    from types import SimpleNamespace
+    from core import mail_relay
+
+    # The relay compares the lookup deadline to its own clock. Keep the two
+    # on one time base without patching the process-wide clock.
+    clock = [1000.0]
     monkeypatch.setattr(mail_friends, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mail_relay, "time", SimpleNamespace(monotonic=mail_friends.monotonic))
     server = homes.relay
     before = server.calls["lookup"]
     assert _api(homes, "One", "find", address="bob@one") == {"result": "self"}
     assert _api(homes, "One", "find", address="absent@two") == dict(result="found", avibe="two", same_owner=None)
+    clock[0] = 1059.0
     assert _api(homes, "One", "find", address="bob@two")["result"] == "found"
     assert server.calls["lookup"] == before + 1
-    clock[0] += 60
+    clock[0] = 1061.0
     server.override["lookup"] = 200, dict(**vars(server.keys["Two"]), same_owner=False)
     assert _api(homes, "One", "find", address="desk@two")["same_owner"] is False
     sent = _api(homes, "One", "add", address="bob@two", name="Mine")

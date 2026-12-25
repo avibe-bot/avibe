@@ -295,6 +295,16 @@ describe('P1: last observed wins, per row', () => {
     expect(await ids('ses_b')).toEqual([6]);
   });
 
+  it('forgets a row that was taken away, and no older answer brings it back', async () => {
+    await tail(rows(1, 5), null, Date.now() - 3000);
+    const older = beginLocalStoreRead('ses_a', Date.now() - 2000);
+    // The event names the row; it need not carry it.
+    await recordLocalStoreStreamRow({ id: 'msg_003', session_id: 'ses_a', removed: true } as WorkbenchMessage);
+    expect(await ids()).toEqual([1, 2, 4, 5]);
+    await recordLocalStorePage(older, { kind: 'tail' }, { messages: rows(1, 5), next_before_id: null });
+    expect(await ids()).toEqual([1, 2, 4, 5]);
+  });
+
   it('does not let a streamed row land after a newer page that left it out', async () => {
     await tail(rows(1, 5), null, Date.now() - 3000);
     // A tail whose request went out after row 6 arrived, without it, lands first.

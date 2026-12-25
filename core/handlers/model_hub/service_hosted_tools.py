@@ -18,7 +18,7 @@ from config.v2_config import (
 )
 from core.agent_core.messages import HostedCost
 from core.agent_core.tools.hosted import image_model_names
-from vibe.backend_model_catalog import ImageModelSpec, executor_wire_protocol, native_google_image
+from vibe.backend_model_catalog import ImageModelSpec, native_google_image
 from vibe.i18n import t as i18n_t
 from vibe.model_hub_runtime.api_key_vendors import catalog_api_key_vendor_label
 
@@ -29,6 +29,7 @@ from .classification import machine_codes_name_model, names_model_refusal
 from .config_store import ModelHubError
 from .evidence_rules import LearnedEvidence
 from .hosted_admission import HostedContent
+from .provenance import has_readable_provider_detail
 from .hosted_executor import (
     ExecutorCall,
     ExecutorCallRefused,
@@ -111,7 +112,7 @@ def _executor_failure(outcome: RawCallOutcome | None, say: Callable[..., str], *
             outcome.error_code,
         ) if part
     )
-    if outcome.upstream_detail:
+    if has_readable_provider_detail(outcome.upstream_detail):
         detail = f"{detail}: {outcome.upstream_detail}" if detail else outcome.upstream_detail
     if svc.classify_outcome(replace(outcome, stream_started=False)).reason == "server_error":
         # An overload or server error is transient: the provider did not refuse the call.
@@ -161,11 +162,7 @@ class _ExecutorAttempt:
         return "metered" if self.kind == "service" else self.source.billing
 
     def execution(self) -> dict[str, Any]:
-        protocol = (
-            "search_api"
-            if self.kind == "service"
-            else executor_wire_protocol(self.source.vendor, self.source.protocol, self.source.kind, self.model_id)
-        )
+        protocol = "search_api" if self.kind == "service" else self.source.protocol
         execution: dict[str, Any] = {
             "mode": "proxy",
             "executor_origin": {
@@ -466,7 +463,7 @@ class _ModelHubHostedToolsMixin:
         """
 
         prices = self.usage_writer.held_prices
-        protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
+        protocol = source.protocol
         priced = _service().hosted_response_cost(
             billing=source.billing,
             reported_usd=reported_usd,
@@ -973,7 +970,7 @@ class _ModelHubHostedToolsMixin:
         source = called.source
         outcome = called.outcome
         failed = _executor_failure(outcome, say, refused=called.refused)
-        protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
+        protocol = source.protocol
         if reader is not None:
             result = await asyncio.to_thread(responses_result, tool, reader.readout, say, failed=failed)
         elif failed is not None:

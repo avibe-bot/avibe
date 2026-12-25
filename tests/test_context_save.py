@@ -90,12 +90,25 @@ async def test_enabled_payload_and_busy(editor, session, engine, transcript, mon
         assert not restore_points.points(conn, session)
 
 
-async def test_order_mask_and_round_trip(ready, engine, session, transcript):
+async def test_order_mask_and_round_trip(ready, engine, session, transcript, monkeypatch):
+    from storage import room_numbers
+
+    # The editor bulk insert bypasses append. Capture the new display ids at
+    # the real allocator boundary; this ordinary project must not get numbers.
+    allocated = []
+    record = room_numbers.record
+
+    def observe(conn, row):
+        record(conn, row)
+        allocated.append(row['id'])
+
+    monkeypatch.setattr(room_numbers, 'record', observe)
     first = (await _view(transcript, session)).units[0].lead.row_id
     answer = await transcript.append_response(session, assistant('answer retired'), final=True)
     other = await _turn(engine, transcript, session, 'middle')
     last = await _turn(engine, transcript, session, 'last')
     before = _capture(engine, session)
+    allocated.clear()
     result = await save(ready, session, insert('first', first), change(first, 'rephrased', 1),
                         insert('extra', answer.row_id, 'assistant'), change(answer.row_id, 'corrected'),
                         {'op': 'delete', 'id': other.row_id}, insert('end'))
@@ -121,6 +134,8 @@ async def test_order_mask_and_round_trip(ready, engine, session, transcript):
         rows = page()
         assert [r['text'] for r in rows] == expected
         assert all(row.get('edited') for row in rows[:4] + rows[-1:])
+        assert allocated == [row['id'] for row in rows[:4] + rows[-1:]]
+        assert all('number' not in row for row in rows)
         assert rows[-2]['id'] == last.row_id and 'edited' not in rows[-2]
         assert page(before_id=rows[3]['id'], limit=2) == rows[1:3]
         assert page(after_id=rows[3]['id'], limit=2) == rows[4:6]
@@ -170,7 +185,7 @@ async def test_return_ignores_retired_field_after_verifying_format_one_body(read
     assert _capture(engine, session).body == before.body
     with engine.connect() as conn:
         assert all('overrides' not in json.loads(body) for body, in conn.exec_driver_sql(
-            'SELECT body FROM context_versions WHERE id<>?', (extra.id,)))
+            'SELECT body FROM context_versions WHERE id<>?', (extra.id,)).all())
 
 
 @pytest.mark.parametrize(('provider', 'protocol', 'signature', 'proof'), [
@@ -530,3 +545,19 @@ async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, ses
     assert doc['activity_events'] and context_view(entries).messages == (await _view(transcript, session)).messages
     assert (await back(ready, session, edited['saved_point_id']))['ok']
     assert groups() == original
+
+
+def test_context_edit_and_public_text_keep_image_attachment_suffix_immutable():
+    from core.agent_core.messages import ImageBlock
+    from modules.agents.vibey.context_edit import Block
+    from modules.agents.vibey.context_save import _public_text
+
+    suffix = "\n\n[User Attachments]\n- Image: /fixture/pic.png (image/png, 42 bytes)"
+    old_msg = UserMessage((text("look at this" + suffix), ImageBlock("image/png", "tok1")))
+    block = Block("m1", "user", (old_msg,))
+    parts = block.detail()["parts"]
+    assert parts[0]["editable"] is True and parts[0]["edit_text"] == "look at this"
+    edited = block.edited({0: "updated"})
+    assert edited.messages[0].content[0].text == "updated" + suffix
+    assert _public_text(edited.messages[0], old_msg, {"input": {"typed": "look at this"}}) == "updated"
+    assert _public_text(edited.messages[0], old_msg, {"input": {"typed": None}}) == "updated"

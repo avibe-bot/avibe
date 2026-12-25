@@ -27,6 +27,7 @@ from core.citations import (
     unresolved_refs,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.run_settlement import SETTLED_BY_STOPPED
 from core.reply_enhancer import add_reply_attachments, strip_silent_blocks
 from modules.agents.codex.search_history import (
     SAFE_THREAD_ID_RE,
@@ -130,7 +131,7 @@ class CodexEventHandler:
         else:
             logger.debug("Unhandled Codex notification: %s", method)
 
-    def _release_stream_turn(self, context) -> None:
+    def _release_stream_turn(self, context, *, stopped_by_user: bool = False) -> None:
         """Release turn state for terminal paths that do not emit a result.
 
         Result emits settle both the web-Chat SSE stream and the shared backend
@@ -140,7 +141,10 @@ class CodexEventHandler:
         """
         mark = getattr(self._agent.controller, "mark_turn_complete", None)
         if callable(mark):
-            mark(context)
+            if stopped_by_user:
+                mark(context, settled_by=SETTLED_BY_STOPPED)
+            else:
+                mark(context)
         service = getattr(self._agent.controller, "agent_service", None)
         release = getattr(service, "release_runtime_turn", None)
         if callable(release):
@@ -207,9 +211,9 @@ class CodexEventHandler:
                     cleanup_request,
                     terminal_emoji=STOPPED_REACTION_EMOJI if stopped_by_user else None,
                 )
-            # Turn ended without a result — release any web-Chat stream waiter
-            # (token-guarded, so a superseded turn won't close a newer stream).
-            self._release_stream_turn(tracked_request.context)
+            # The first release settles the waiter. The Stop RPC's silent result
+            # may arrive too late to tell it why this Turn ended.
+            self._release_stream_turn(tracked_request.context, stopped_by_user=stopped_by_user)
             return
 
         if status == "failed":
@@ -219,16 +223,15 @@ class CodexEventHandler:
             # What the turn narrated before it failed is still what happened, and
             # it belongs ahead of the error rather than lost behind it.
             await self._drain_narration(turn_state, force=True)
-            error_msg = turn_state.terminal_error if turn_state else None
-            already_notified = turn_state.terminal_error_notified if turn_state else False
+            error_obj = turn_obj.get("error", {})
+            error_msg = turn_state.terminal_error or self._extract_error_message(error_obj)
+            already_notified = turn_state.terminal_error_notified
             error_was_user_visible = already_notified
-            if not error_msg:
-                error_obj = turn_obj.get("error", {}) if isinstance(turn_obj, dict) else {}
-                error_msg = self._extract_error_message(error_obj)
-            await self._record_model_hub_native_failure(
-                tracked_request.context,
-                error_msg or "Unknown error",
-            )
+            # An earlier error notification has already classified this Turn.
+            if turn_state.terminal_error is None:
+                await self._record_model_hub_native_failure(
+                    tracked_request.context, error_msg or "Unknown error", error_obj,
+                )
 
             if should_emit_terminal_error and not already_notified:
                 message = f"❌ Codex turn failed: {error_msg}"
@@ -691,10 +694,13 @@ class CodexEventHandler:
             if isinstance(item, dict) and item.get("type") == "imageGeneration":
                 self._persist_generated_image(params, item)
 
-    async def _record_model_hub_native_failure(self, context: Any, diagnostic: str) -> None:
+    async def _record_model_hub_native_failure(self, context: Any, diagnostic: str, error: Any) -> None:
+        from modules.agents.native_failure import bind_native_failure, codex_failure_reason
+
+        kind = bind_native_failure(context, "codex", codex_failure_reason(error))
         recorder = getattr(self._agent, "_record_model_hub_native_failure", None)
         if recorder is not None:
-            await recorder(context, diagnostic)
+            await recorder(context, diagnostic, error_kind=kind)
 
     async def _on_error(self, params: dict[str, Any], request: AgentRequest) -> None:
         error = params.get("error", {})
@@ -706,13 +712,14 @@ class CodexEventHandler:
             logger.info("Suppressing transient Codex error for turn %s: %s", turn_id or "<unknown>", message)
             return
 
-        await self._record_model_hub_native_failure(request.context, message)
-
         if turn_id:
             turn_state = self._agent._turn_registry.get_turn(turn_id)
             if not turn_state:
                 logger.info("Ignoring Codex error for unknown turn %s: %s", turn_id, message)
                 return
+            request = turn_state.request
+            if turn_state.terminal_error is None:
+                await self._record_model_hub_native_failure(request.context, message, error)
 
             # A terminal error ends the turn, so the wait ends with it. A
             # ``willRetry`` error returned above: the turn is still running.
@@ -737,6 +744,13 @@ class CodexEventHandler:
                 logger.info("Logging inactive Codex turn error for %s: %s", turn_id, message)
             return
 
+        # A thread-only notification may have been routed to the latest
+        # request. Preserve Hub handling but don't charge a guessed native Turn.
+        from modules.agents.model_hub import launch_for_context
+
+        launch = launch_for_context(request.context)
+        if launch is not None and launch.channel == "hub":
+            await self._record_model_hub_native_failure(request.context, message, error)
         text = f"❌ Codex error: {message}"
         await emit_backend_failure(
             self._agent.controller,

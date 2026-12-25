@@ -49,6 +49,27 @@ def _row(engine, mid):
     return {**row, 'content': json.loads(row['content_json'])}
 
 
+async def test_private_harness_wake_can_change_main_chat_without_an_offer(live):
+    """An old private wake lacks im_origin, unlike a human topic input."""
+    engine, mid = live
+    did = deliveries.TOPIC_INPUT + deliveries.new_delivery_id()
+    turn = _start(engine, did=did, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+    prepared = await _start_facts(engine, turn)
+    assert prepared.room_ref is None
+    assert _call(engine, f'{mid}@1', 'private')['changed']
+    assert _row(engine, mid)['content_text'] == 'private'
+
+
+async def test_marked_wake_omits_an_otherwise_available_offer(live):
+    engine, mid = live
+    turn = _start(engine, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+    assert (await _start_facts(engine, turn)).room_ref == f'{mid}@1'
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE session_turns SET terminal_evidence_json=? WHERE id=?',
+                             ('{"speaks_by_send":true}', turn))
+    assert (await _start_facts(engine, turn)).room_ref is None
+
+
 async def test_command_serializes_rewrites_and_replays_only_the_matching_receipt(live):
     """Two different replacements of the same base must not both win or notify twice."""
     engine, mid = live
@@ -143,7 +164,7 @@ async def test_command_revalidates_caller_route_and_live_head(live, bot, case):
         await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
     result = _call(engine, f'{mid}@1', 'attempt', session={'other': 'ses_other', 'missing': None}.get(case, SID))
     expected = {'im': 'im_not_editable', 'nested': 'im_not_editable', 'off': 'disabled',
-                'generation': 'superseded', 'later': 'superseded'}.get(case, 'inactive')
+                'generation': 'superseded', 'later': 'superseded', 'idle': 'not_running'}.get(case, 'not_partner')
     assert result['code'] == expected and result['changed'] is False and 'current_ref' not in result
     assert _row(engine, mid)['content_text'] == 'original'
 
@@ -282,7 +303,7 @@ async def test_next_task_after_silent_turn_respects_people_below_the_result(live
         turn = _accept(conn, ids)
         if kind == 'partner_topic':
             from storage import message_revisions
-            assert not message_revisions.web_only(conn, SID, turn, require_input=True)
+            assert message_revisions.web_only(conn, SID, turn, require_input=True)
             assert not message_revisions.offer(conn, SID, turn)
         assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
                                            evidence_kind='terminal_result')['changed']
@@ -407,7 +428,7 @@ async def test_pending_quota_notice_is_not_an_editable_reply(live, text):
 
     _start(engine, did='other-task')
     assert _call(engine, f'{mid}@1', text)['changed']
-    assert _call(engine, f"{notice['id']}@1", text)['code'] == 'inactive'
+    assert _call(engine, f"{notice['id']}@1", text)['code'] == 'not_yours'
     with engine.connect() as conn:
         assert quota.pending(conn, SID) == wait
         ending = messages_service.get_message(conn, notice['id'], session_id=SID)
@@ -552,8 +573,8 @@ async def test_named_operations_have_closed_inputs_and_replay_after_turn_end(liv
     with engine.begin() as conn:
         deliveries.terminalize_turn(conn, turn, outcome='failed', settled_by='result', evidence_kind='test')
     assert await send('rewrite', text='next') == {**first, 'changed': False, 'replayed': True}
-    assert (await send('rewrite', text='different'))['code'] == 'inactive'
-    assert (await send('rewrite', text='next', session='ses_other'))['code'] == 'inactive'
+    assert (await send('rewrite', text='different'))['code'] == 'not_running'
+    assert (await send('rewrite', text='next', session='ses_other'))['code'] == 'not_partner'
     assert _row(engine, mid)['content']['withdrawn']
 
 
@@ -592,11 +613,11 @@ async def test_scope_is_rechecked_even_for_a_committed_receipt(live):
     _start(engine)
     ref = f'{mid}@1'
     assert _call(engine, ref, 'new')['changed']
-    assert _call(engine, 'msg_unknown@1', 'new') == dict(ok=False, changed=False, code='inactive', ref='msg_unknown@1')
+    assert _call(engine, 'msg_unknown@1', 'new') == dict(ok=False, changed=False, code='not_yours', ref='msg_unknown@1')
     with engine.begin() as conn:
         conn.exec_driver_sql('UPDATE agents SET enabled=0 WHERE id=?', (_head(engine)['author_agent_id'],))
-    assert _call(engine, ref, 'new') == dict(ok=False, changed=False, code='inactive', ref=ref)
-    assert _call(engine, ref, 'different')['code'] == 'inactive'
+    assert _call(engine, ref, 'new') == dict(ok=False, changed=False, code='not_partner', ref=ref)
+    assert _call(engine, ref, 'different')['code'] == 'not_partner'
 
 
 async def test_unsupported_source_never_graduates_by_command(live, bot):
@@ -632,8 +653,7 @@ async def test_command_rejects_unrepresentable_displays_before_touching_the_head
         answer = _call(engine, f'{mid}@1', text)
         assert (answer['code'], answer['reason']) == ('invalid_text', reason)
     assert (answer['count'], answer['limit']) == (30001, 30000)
-    for text in ['[file](file:///file)', '![image](https://example.test)', '/api/media/x', '$<key>',
-                 '<envelope subject="x"/>\nwords']:
+    for text in ['[file](file:///file)', '![image](https://example.test)', '/api/media/x', '$<key>']:
         assert _call(engine, f'{mid}@1', text)['code'] == 'unsupported_content'
     for value in ['@1', f'{mid}@0', f'{mid}@9223372036854775808', f'{mid}@01', f'{mid}@1\n']:
         assert _call(engine, value)['code'] == 'invalid_request'

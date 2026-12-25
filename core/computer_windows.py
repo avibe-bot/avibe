@@ -14,6 +14,43 @@ from pathlib import Path
 from core.private_fs import windows_security
 
 
+def windows_config_stamp(path: Path) -> list[int]:
+    """Same handle fields as the driver's windows_config_stamp, not stat's
+    filesystem/version-dependent inode and ctime (creation vs change time).
+    """
+    class FileInfo(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD), ("created", wintypes.FILETIME),
+            ("accessed", wintypes.FILETIME), ("written", wintypes.FILETIME),
+            ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD), ("size_low", wintypes.DWORD),
+            ("links", wintypes.DWORD), ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD),
+        ]
+
+    def timestamp(value: wintypes.FILETIME) -> tuple[int, int]:
+        ticks = value.dwHighDateTime << 32 | value.dwLowDateTime
+        seconds, remainder = divmod(ticks, 10_000_000)
+        return seconds - 11_644_473_600, remainder * 100
+
+    kernel = windows_security().kernel32
+    # Share delete so observing the config never prevents an atomic Off save.
+    handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = FileInfo()
+        get_info = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandle
+        get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(FileInfo)]
+        get_info.restype = wintypes.BOOL
+        if not get_info(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.attributes & 0x410:  # DIRECTORY | REPARSE_POINT
+            raise OSError("Desktop configuration must be a regular file")
+        return [info.volume, info.index_high << 32 | info.index_low, info.size_high << 32 | info.size_low,
+                *timestamp(info.written), *timestamp(info.created)]
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def read_state_text(path: Path) -> str:
     """Read one generation without blocking the shell's atomic replacement."""
     import io

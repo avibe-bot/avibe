@@ -19,7 +19,8 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
 from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
@@ -70,6 +71,7 @@ class Outcome(str, Enum):
     WAITING = "waiting"
     GIVEN_UP = "given_up"
     WITHDRAWN = "withdrawn"
+    TAKEN_BACK = "taken_back"
     KEY_CHANGED = "key_changed"
     PAIRING_RESET = "pairing_reset"
     NOT_CONFIRMED = "not_confirmed"
@@ -204,6 +206,13 @@ class _InHand:
             del self.sealed[next(iter(self.sealed))]
 
 
+def _check_custody(*errors):
+    if 'remote_access_credentials_locked' in errors:
+        raise _Pause(State.KEYCHAIN)
+    if any(errors):
+        raise _Pause(State.CUSTODY)
+
+
 @dataclass(frozen=True)
 class _Delay:
     until: float = 0
@@ -221,7 +230,8 @@ class _Round:
             if not letters_released(conn):
                 raise _Pause(State.OFF)
         self.config = V2Config.load(recover=False)
-        cloud = self.config.remote_access.vibe_cloud
+        cloud, status = resolve_remote_access(self.config)
+        _check_custody(status.error)
         credentials = cloud.runtime_credentials()
         if not credentials and cloud.is_runtime_paired():
             raise _Pause(State.AUTH)
@@ -230,7 +240,17 @@ class _Round:
         origin, instance, _ = credentials
         if cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
             raise _Pause(State.UNPAIRED)
-        self.scope = identity.MailScope(origin, instance, pairing_epoch(self.config), device_binding(self.config))
+        self._credentials = credentials
+        self._session_secret = cloud.session_secret
+        self._public_url = cloud.public_url
+        try:
+            epoch = pairing_epoch(self.config)
+            binding = device_binding(self.config)
+        except RemoteCredentialUnavailable as exc:
+            raise _Pause(State.KEYCHAIN if str(exc) == 'remote_access_credentials_locked' else State.CUSTODY) from None
+        if not epoch:
+            raise _Pause(State.CUSTODY)
+        self.scope = identity.MailScope(origin, instance, epoch, binding)
         self.label = mail.instance_label(self.config)
         self.binding = Binding(origin, instance)
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
@@ -261,10 +281,11 @@ class _Round:
                 raise _Pause(State.OFF)
             if reset_in_progress() or pairing_retired(conn, binding=self.scope.device_binding, epoch=self.scope.pairing_epoch):
                 raise _Pause(State.UNPAIRED)
-            live = V2Config.read_network(recover=False).remote_access.vibe_cloud
-            cloud = self.config.remote_access.vibe_cloud
-            if (live.runtime_credentials() != cloud.runtime_credentials() or live.session_secret != cloud.session_secret
-                    or live.public_url != cloud.public_url):
+            live, current = resolve_remote_access(V2Config.read_network(recover=False))
+            _check_custody(current.error)
+            if (live.runtime_credentials() != self._credentials
+                    or live.session_secret != self._session_secret
+                    or live.public_url != self._public_url):
                 raise _Pause(State.UNPAIRED)
             if self.generation != open_generation(conn):
                 raise _Pause(State.RETRY)

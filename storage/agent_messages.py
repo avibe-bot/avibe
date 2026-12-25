@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 from typing import Any
 
@@ -12,8 +13,31 @@ from config.json_time import json_dumps
 from storage.background_turn_runs import enqueue_run_in_connection
 
 
+# Only the controller's admission worker sets this, never Run metadata.
+speech_call = ContextVar('speech_call', default=None)
+
+
+def speech_stamp(conn: Connection, sender: str, number: int) -> None:
+    if not (token := speech_call.get()):
+        return
+    from core.speech_route import live_shell
+
+    if binding := live_shell(token):
+        from storage import message_deliveries, turn_speech
+
+        tid, call = binding
+        if (sender == call.session_id and (message_deliveries.active_turn(conn, sender) or {}).get('id') == tid
+                and turn_speech.marked(conn, tid)):
+            if conn.exec_driver_sql('''UPDATE agent_messages SET sender_turn_id=?, call_seq=?
+                WHERE number=? AND sender_session_id=? AND room_message_id IS NULL''',
+                (tid, call.response_seq, number, sender)).rowcount != 1:
+                raise ValueError('message_run_conflict')
+
+
 class WrongAnswer(ValueError):
     """No message with this number joins these exact Sessions in reverse."""
+
+    code = 'wrong_answer'
 
 
 # This is the first write for an ordinary async send. Guard the Run upsert in
@@ -30,7 +54,21 @@ _INSERT = text("""
 """)
 
 
-def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
+def reserve_number(conn: Connection) -> int:
+    """Allocate in the caller's transaction for a record stored elsewhere.
+
+    Only the AUTOINCREMENT high-water mark survives. A rollback undoes the
+    allocation together with the caller's record; never publish before commit.
+    """
+    number = conn.exec_driver_sql(
+        "INSERT INTO agent_messages(receiver_session_id, wished, reply_wanted, created_at) "
+        "VALUES ('', '', 0, '')"
+    ).lastrowid
+    conn.exec_driver_sql("DELETE FROM agent_messages WHERE number=?", (number,))
+    return number
+
+
+def enqueue_message_run(conn: Connection, values: dict[str, Any], *, admitted_at: str | None = None) -> int | None:
     """Replace the ordinary upsert inside enqueue_run's run_update_event_transaction.
 
     The caller has checked live authority and the pinned Agent. Only direct
@@ -54,13 +92,19 @@ def enqueue_message_run(conn: Connection, values: dict[str, Any]) -> int | None:
     row = conn.execute(_INSERT, {
         "run_id": values["id"], "sender": sender, "receiver": values["session_id"],
         "wished": "next" if metadata.get("delivery_intent") == "queue" else "now",
-        "reply_wanted": not metadata.get("no_reply"), "answers": answers, "created_at": values["created_at"],
+        "reply_wanted": not metadata.get("no_reply"), "answers": answers, "created_at": admitted_at or values["created_at"],
     })
     if row.rowcount != 1:
         if answers is not None:
-            raise WrongAnswer(answers)
+            from config.json_time import utc_now
+            from storage.agent_mailbox import answer_error
+
+            error = WrongAnswer(answers)
+            error.code = answer_error(conn, sender, values['session_id'], answers, utc_now()) or error.code
+            raise error
         raise ValueError("message_run_conflict")
     number = row.lastrowid
+    speech_stamp(conn, sender, number)
     metadata["message_number"] = number
     enqueue_run_in_connection(conn, {**values, "metadata_json": json_dumps(metadata)})
     return number

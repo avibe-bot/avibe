@@ -195,6 +195,7 @@ class GoogleAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
             terminal = assembler.terminal(prepared)
@@ -508,7 +509,10 @@ def build_google_payload(
     loaded_images: Mapping[str, LoadedImage] | None = None,
 ) -> dict[str, Any]:
     model = request.endpoint.model_id
-    payload: dict[str, Any] = {"contents": _contents(messages, model, request.supports_images, loaded_images)}
+    subscription = request.endpoint.google_subscription
+    payload: dict[str, Any] = {
+        "contents": _contents(messages, model, request.supports_images, loaded_images, subscription=subscription),
+    }
     if request.system:
         payload["systemInstruction"] = {"parts": [{"text": request.system}]}
     # A hosted tool this hop runs natively is sent as Gemini's own tool in its spec's place (§4.1), and Gemini runs a
@@ -530,7 +534,7 @@ def build_google_payload(
     if native:
         payload["toolConfig"] = {"includeServerSideToolInvocations": True}
     generation: dict[str, Any] = {"maxOutputTokens": request.max_tokens}
-    thinking = _thinking_config(model, _effort(request.reasoning_effort or ""))
+    thinking = _thinking_config(model, _effort(request.reasoning_effort or ""), subscription=subscription)
     if thinking is not None:
         generation["thinkingConfig"] = thinking
     payload["generationConfig"] = generation
@@ -560,10 +564,12 @@ def _contents(
     model: str,
     supports_images: bool,
     loaded_images: Mapping[str, LoadedImage] | None,
+    *, subscription: bool,
 ) -> list[dict[str, Any]]:
     # Gemini validates the signatures of the current turn: everything after the last user message.
     turn_start = max((index for index, message in enumerate(messages) if isinstance(message, UserMessage)), default=-1)
-    multimodal_results = _major_version(model) is None or (_major_version(model) or 0) >= 3
+    separate = subscription and not _GEMINI_MODEL.match(model.lower())
+    multimodal_results = not separate and (_major_version(model) or 3) >= 3
     contents: list[dict[str, Any]] = []
     # Gemini before 3 reads a result's images only from a user content of their own, which must follow the whole
     # step's results: a content between two of them splits a parallel batch, and Gemini refuses that.
@@ -571,7 +577,7 @@ def _contents(
 
     def flush_images() -> None:
         if deferred_images:
-            contents.append({"role": "user", "parts": [{"text": "Tool result image:"}, *deferred_images]})
+            contents.append({"role": "user", "parts": list(deferred_images)})
             deferred_images.clear()
 
     for position, message in enumerate(messages):
@@ -594,6 +600,10 @@ def _contents(
             else:
                 contents.append({"role": "user", "parts": [response]})
             if images and not multimodal_results:
+                if separate:
+                    deferred_images.append({"text": f"Tool result image for {message.tool_call_id}:"})
+                elif not deferred_images:
+                    deferred_images.append({"text": "Tool result image:"})
                 deferred_images.extend(images)
         else:
             raise TypeError(f"unsupported message {type(message).__name__}")
@@ -693,10 +703,14 @@ def _major_version(model: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _thinking_config(model: str, effort: str | None) -> dict[str, Any] | None:
+def _thinking_config(model: str, effort: str | None, *, subscription: bool) -> dict[str, Any] | None:
     """Thoughts are always asked for on a thinking model; the effort sets its level or budget."""
 
     name = model.lower()
+    if subscription and not _GEMINI_MODEL.match(name):
+        # The subscription also serves non-Gemini families. Its executor converts a declared level
+        # to the selected model's budget where needed; public keys and relays do not promise this.
+        return {"includeThoughts": effort != "none", "thinkingLevel": effort} if effort else None
     if not _GEMINI_MODEL.match(name) or _NO_THINKING_MODEL.match(name):
         return None
     config: dict[str, Any] = {"includeThoughts": True}
@@ -746,12 +760,12 @@ def _effort(effort: str) -> str | None:
     return None if not value or value in {"off", "disabled"} else value
 
 
-def sent_effort(model_id: str, effort: str) -> str | None:
+def sent_effort(model_id: str, effort: str, *, subscription: bool = False) -> str | None:
     """The effort token a request to ``model_id`` carries for ``effort``: its thinking level, or the effort its thinking
     budget stands for. Model Hub keys effort evidence by it, and the gateway reads it back from the request
     (``wire_effort``), so a refusal governs every effort that sends the same thing."""
 
-    return _wire_effort((_thinking_config(model_id, _effort(effort)) or {}))
+    return _wire_effort((_thinking_config(model_id, _effort(effort), subscription=subscription) or {}))
 
 
 def wire_effort(request: Mapping[str, Any]) -> str | None:

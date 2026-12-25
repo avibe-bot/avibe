@@ -1021,6 +1021,9 @@ def cmd_agent_run(args):
     home = cli._invocation_home(args)
     if home is not None:
         arguments["invocation_home"] = home
+    speech_call = cli.os.environ.get("AVIBE_SPEECH_CALL", "")
+    if speech_call:
+        arguments["speech_call"] = speech_call
     request = new_request("agent.run", arguments)
     wait = getattr(args, "wait_timeout", None)
     wait = wait if isinstance(wait, (int, float)) and math.isfinite(wait) else 1800.0
@@ -1069,6 +1072,7 @@ def _enqueue_agent_run(
     )
     from core.send_address import AddressError, resolve_run_address, sender_address, unknown_address
     from core.scheduled_tasks import UnresolvableSessionTarget
+    from storage.agent_mailbox import keep_message, older_waiting
     from storage.agent_messages import WrongAnswer
     from storage.db import get_cached_sqlite_engine
     from vibe import cli
@@ -1078,6 +1082,17 @@ def _enqueue_agent_run(
     request = None
     address = None
     sending = hasattr(args, "send_address")
+    kept = None
+
+    def waiting(number):
+        if number and source_actor:
+            try:
+                with get_cached_sqlite_engine(read_only=True).connect() as conn:
+                    return older_waiting(conn, source_actor, session_id, number)
+            except Exception:
+                cli.logger.warning('Could not check older waiting messages after admission')
+        return None
+
     try:
         address = resolve_run_address(args)
         bot_target = bool((getattr(args, "bot", None) or "").strip())
@@ -1278,6 +1293,21 @@ def _enqueue_agent_run(
                     authorization_context=caller_authorization,
                 )
         source_kind, source_actor, parent_run_id, provenance_metadata = _agent_run_source_from_caller(caller_context)
+        if sending and args.later:
+            from core.services.sessions import require_session_turn_authority
+            from storage.agent_session_rows import reserve_write_lock
+
+            if not source_actor:
+                return dict(ok=False, code='needs_session'), None
+            with get_cached_sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                require_session_turn_authority(conn, source_actor)
+                require_session_turn_authority(conn, session_id)
+                response = keep_message(conn, source_actor, session_id, message, answers=address.answers, no_reply=args.no_reply)
+            kept = response.get('number') if response['ok'] else None
+            if older := waiting(kept):
+                response.update(older)
+            return response, None
         if address and address.answers is not None:
             provenance_metadata["answers"] = address.answers
         if source_actor:
@@ -1344,6 +1374,10 @@ def _enqueue_agent_run(
                 }
             ),
         }
+        if line := getattr(request, 'message_when', None):
+            (payload if sending else payload['run'])['when'] = line
+        if older := waiting(request.metadata.get('message_number')):
+            (payload if sending else payload['run']).update(older)
         return cli._cli_payload("agent_run", **payload, **override_fields), callback_session_id
     except Exception as exc:
         if reserved_session_id:
@@ -1351,13 +1385,13 @@ def _enqueue_agent_run(
                 reserved_session_id,
                 reason="Agent Run enqueue failed before its Session reservation was adopted",
             )
-        if sending and request is not None:
+        if sending and (request is not None or kept):
             # The Run is committed. A failed projection cannot turn it into a refusal.
             from core.send_address import SendConfirmationLost
 
             raise SendConfirmationLost from exc
         if isinstance(exc, WrongAnswer) and address:
-            raise cli.TaskCliError(refusal_text("wrong_answer", address.name, address.answers), code="wrong_answer") from exc
+            raise cli.TaskCliError(refusal_text(exc.code, address.name, address.answers), code=exc.code) from exc
         if sending:
             code = getattr(exc, "code", None)
             if isinstance(exc, UnresolvableSessionTarget):

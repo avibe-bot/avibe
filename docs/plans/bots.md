@@ -131,11 +131,12 @@ own. A Session has none of these; a Bot has all three.
   shaped delivery machinery.
 - **Progressive disclosure, not system prompt guidance.** The line after a
   dispatched Run's `[Harness: ...]` label says where an answer goes: when the
-  receiver may need to answer, it says `Write back when the work is done, when
-  you need a decision, or when a problem changes the plan; not for progress.
-  Report to X with ...` (updated 2026-12-23 to drop the rigid opening template); a sender-Session's own dispatched
+  receiver may need to answer, it says ``Write back with `vibe send
+  <address>/<number> <<'MSG_END'` when the work is done, when you need a decision,
+  or when a problem changes the plan; not for progress.``; a sender-Session's own dispatched
   work keeps the PREFIX suppression rule. `--no-reply` is only for an existing
-  Session or Bot and changes the line to `[No reply needed.]`; it opens no
+  Session or Bot and changes the line to
+  `[No reply needed. If you do not do it, tell the sender.]`; it opens no
   delegation and sends no read receipt. It rejects `--sync` and new/forked
   Sessions. Ordinary and no-reply Deliveries do not share a merged input batch,
   so each keeps its own reply-policy hint; they may join the same running Turn.
@@ -175,8 +176,9 @@ own. A Session has none of these; a Bot has all three.
   without calling it a queue. Messages from Agents and Bots (`--bot`, Harness
   input) use the same delivery policy as ordinary Session dispatches: steer by
   default, queue only when requested. A person's unwritten Bot input keeps
-  P1 and its original id across a refusal, target change, or prewrite Stop.
-  It starts the next Turn before queued Harness work. A missing receipt on
+  P1 and its original id across a refusal or target change, ahead of queued
+  Harness work. A person's Stop retires the current proven unwritten start
+  instead; the Web composer retains it for explicit resend. A missing receipt on
   a live owner is unknown, never a rejection; a possibly written input is
   not blindly replayed. A Bot may receive several
   senders' messages inside a Turn started for other work; Harness labels and
@@ -586,7 +588,7 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   `--no-reply` is an exception for an existing Session or Bot: it is durable on
   the Run and Delivery, opens no pair, and does not re-arm a reverse pair. It
   still closes an existing reverse pair, just like any other Agent-authored
-  return. The receiver sees `[No reply needed.]` instead of a report hint, and the
+  return. The receiver sees `[No reply needed. ...]` instead of a report hint, and the
   safety net emits no read receipt for that input.
   Any Agent-authored return, including progress and `--no-reply`, closes the reverse pair without
   opening another delegation. Once B answers A, B's progress, final, and follow-up
@@ -673,7 +675,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), continue an existing Session with `--session-id <id>`, or start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`. `vibe send sesabc1234567 <<'MSG_END'` writes to a Session, `main` to a Bot, `main/50414` answers its message 50414; add `--no-reply` to mere news, `--when later` if it can wait in their `vibe inbox`. Start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model`). Load `use-avibe-harness` for forks and read receipts.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.
@@ -707,7 +709,7 @@ Other Bots and Agents also message you there. Their inputs begin with a `[Harnes
 ## Your memory
 Your working directory is your home and long-term memory; curating it is part of your job. Treat it as a living, **evergreen knowledge base** with **progressive disclosure** and a **single source of truth**:
 
-- **Hot path (`AGENTS.md`)**: Only this file loads into your system prompt (edits take effect after a pause or compaction; until then they are already in the conversation). Keep it lean: current state you need every Turn and an index to deeper notes—no changelogs, no finished clutter.
+- **Hot path (`AGENTS.md`)**: Only this file loads into your system prompt (this copy is renewed after a pause or compaction; until then, the file on disk counts). Keep it lean: current state you need every Turn and an index to deeper notes—no changelogs, no finished clutter.
 - **Structure fits the domain**: Organize everything else however best fits your role and ongoing work (by topic, Project, or dedicated subfolder—note that a subfolder's `AGENTS.md` auto-loads for any Session dispatched into it).
 - **Synthesis, not transcripts**: Past conversations are already queryable via `vibe data query`, so do not copy them. Capture what raw logs cannot give back: decisions and their rationale, current state, and what you have learned about the user, the work, and yourself. Update notes in place and prune what is done.
 - **Agreements with rationale**: Record working agreements with why they exist. When an agreement or habit starts costing the user more than it saves, say so with evidence and propose a change.

@@ -60,33 +60,35 @@ def test_room_texts_match_product_literals_for_every_key():
     assert room_texts.HELP == {
         "room": (
             "usage: vibe room {rewrite,withdraw} ...\n"
-            "Change the last message you sent in your chat with the user, until they reply to it.\n"
-            "  rewrite REF --text-file -   Replace it with a new text\n"
-            "  withdraw REF                Take its text off the chat\n"
-            "REF names one message and its revision (msg_...@3). Avibe gives it to you with an input when a "
-            "change is possible, and again after each rewrite. A message sent to an IM app cannot be changed.\n"
+            "Change your latest message in a room until a person writes there after it.\n"
+            "  rewrite REF [--text-file PATH]   Replace it in place (reads standard input by default)\n"
+            "  withdraw REF                     Take its text off the chat\n"
+            "REF is the ADDRESS/NUMBER printed when you sent it (for example product/50434 or topk7m2x9qf4c/2); "
+            "msg_...@N also works. A message sent to an IM app cannot be changed.\n"
         ),
         "rewrite": (
-            "usage: vibe room rewrite REF --text-file PATH\n"
-            'Replace your last message in place. The whole new text, buttons included, is read from PATH, '
-            'or from standard input when PATH is "-". The user gets no notification. Refused once the user '
-            "has replied.\n"
+            "usage: vibe room rewrite REF [--text-file PATH]\n"
+            "Replace your latest message in a room in place. The whole new text, buttons included, is read from "
+            'standard input, or from PATH when --text-file is given ("-" also reads standard input). '
+            "No notification is sent. Refused once a person writes after it.\n"
             "Example:\n"
-            "vibe room rewrite msg_000648a1f3c2e0b19d4e7a2@3 --text-file - <<'REWRITE_END'\n"
+            "vibe room rewrite product/50434 <<'MSG_END'\n"
             "The new text.\n"
-            "REWRITE_END\n"
+            "MSG_END\n"
         ),
         "withdraw": (
             "usage: vibe room withdraw REF\n"
-            "Take the text and buttons of your last message off the chat. The row stays and says when it was "
-            "withdrawn. A notification already shown on a device keeps the old words. Refused once the user "
-            "has replied.\n"
+            "Take the text and buttons of your latest message in a room off the chat. The row stays and says when "
+            "it was withdrawn. A notification already shown on a device keeps the old words. Refused once a person "
+            "writes after it.\n"
+            "Example:\n"
+            "vibe room withdraw product/50434\n"
         ),
     }
     assert room_texts.DONE == {
         "rewritten": (
-            "Rewritten; it is now {ref}. The user's chat shows the new text in its place; the rewrite sent no "
-            "notification. A final message of this Turn would still be added below it; <silent>...</silent> adds none."
+            "Rewritten ({ref}). The user's chat shows the new text in its place; no notification was sent. "
+            "A final message of this Turn would still be added; <silent>...</silent> adds none."
         ),
         "withdrawn": (
             "Withdrawn ({ref}). Its text is off the user's chat; a notification already shown keeps the old "
@@ -95,26 +97,32 @@ def test_room_texts_match_product_literals_for_every_key():
     }
     assert room_texts.REPLAYED == {
         "rewritten": (
-            "An earlier run of this command already made the change, as {ref}. This run changed nothing. "
+            "Already made ({ref}); this run changed nothing. "
             "A final message of this Turn would still be added; <silent>...</silent> adds none."
         ),
         "withdrawn": (
-            "An earlier run of this command already withdrew it ({ref}). This run changed nothing. "
+            "Already withdrawn ({ref}); this run changed nothing. "
             "A final message of this Turn would still be added; <silent>...</silent> adds none."
         ),
     }
     assert room_texts.REFUSED == {
+        "not_partner": "Not changed. Only a partner's own Session can run vibe room.",
+        "not_owner": (
+            "Not changed. This requires the instance owner's authority; a member's Turn cannot change a sent message."
+        ),
+        "not_running": "Not changed. A partner can change a sent message only while its own Turn is running.",
+        "stopped": "Not changed. This Turn was stopped.",
+        "not_yours": "Not changed. {ref} is not an available room message of yours that can be changed.",
         "frozen": (
-            "Not changed. The user has replied, so that message can no longer be changed. "
+            "Not changed. A person has written in that room since, so that message can no longer be changed. "
             "What you write next is a new message."
         ),
-        "superseded": "Not changed. {ref} can no longer be changed. What you write next is a new message.",
+        "superseded": "Not changed. {ref} cannot be changed. What you write next is a new message.",
         "stale": "Not changed. {ref} is an older revision; the user's chat shows {current_ref}.",
-        "inactive": "Not changed. This needs a running Turn of the Bot that sent {ref}, in its own chat with the user.",
         "disabled": "Not changed. Changing a sent message is turned off in this Avibe.",
         "im_not_editable": (
-            "Not changed. This Turn has, or may have, input from an IM room; such a Turn cannot change a message. "
-            "What you write next is a new message."
+            "Not changed. This Turn has, or may have, input from a chat app, so main-chat messages cannot be changed "
+            "in it (topics still can). What you write next is a new message."
         ),
         "unsupported_content": (
             "Not changed. A message with an attachment, an image, a card or a Vault marker cannot be rewritten "
@@ -124,14 +132,17 @@ def test_room_texts_match_product_literals_for_every_key():
         "invalid_text.empty": "Not changed. The new text has no words to show.",
         "invalid_text.too_long": "Not changed. The new text has {count} characters; the limit is {limit}.",
         "invalid_text.not_utf8": "Not changed. The new text is not valid UTF-8.",
-        "invalid_request": "Not changed. Expected: vibe room rewrite REF --text-file PATH, or vibe room withdraw REF.",
+        "invalid_request": (
+            "Not changed. Expected: vibe room rewrite ADDRESS/NUMBER <<'MSG_END' (or --text-file PATH), "
+            "or vibe room withdraw ADDRESS/NUMBER."
+        ),
         "service_unavailable": (
             "This call changed nothing: a fault inside Avibe. The same command may work on a second try; "
             "if it fails again, what you write next is a new message."
         ),
         "execution_unknown": (
-            "It is not known whether the change was made. Running the same command again, with the same text, "
-            "is safe: the change is made at most once, and the answer names the revision it made."
+            "It is not known whether the change was made. If nothing else changed the message since, "
+            "running the same command again is safe."
         ),
     }
 
@@ -183,13 +194,13 @@ def test_room_rewrite_help_example_and_offer_commands_parse():
         if line.strip().startswith("vibe ")
     ]
     assert len(examples) == 1
-    assert examples[0].endswith("<<'REWRITE_END'")
-    cmd = re.sub(r"\s*<<'REWRITE_END'$", "", examples[0])
+    assert examples[0].endswith("<<'MSG_END'")
+    cmd = re.sub(r"\s*<<'MSG_END'$", "", examples[0])
     parsed = parser.parse_args(shlex.split(cmd)[1:])
     assert parsed.command == "room"
     assert parsed.room_command == "rewrite"
-    assert parsed.ref == REAL_REF
-    assert parsed.text_file == "-"
+    assert parsed.ref == "product/50434"
+    assert parsed.text_file in (None, "-")
 
     offer = room_texts.OFFER.format(ref=REAL_REF)
     offer_lines = offer.splitlines()
@@ -209,7 +220,7 @@ def test_room_rewrite_help_example_and_offer_commands_parse():
     [
         ["room"],
         ["room", "rewrite"],
-        ["room", "rewrite", REAL_REF],
+        ["room", "rewrite", REAL_REF, "extra"],
         ["room", "rewrite", REAL_REF, "--text", "-"],
         ["room", "rewrite", REAL_REF, "--text-file", "-", "--json"],
         ["room", "rewrite", REAL_REF, "--text-file", "-", "--session-id", "ses_main"],
@@ -282,8 +293,8 @@ def test_room_rewrite_reads_file_bytes_strips_one_final_newline_and_sends_exact_
         "ref": NEXT_REF,
         "withdrawn": False,
         "message": (
-            f"Rewritten; it is now {NEXT_REF}. The user's chat shows the new text in its place; "
-            "the rewrite sent no notification. A final message of this Turn would still be added below it; "
+            f"Rewritten ({NEXT_REF}). The user's chat shows the new text in its place; "
+            "no notification was sent. A final message of this Turn would still be added; "
             "<silent>...</silent> adds none."
         ),
     }
@@ -363,13 +374,13 @@ def test_room_withdraw_sends_exact_contract_and_formats_done(monkeypatch, capsys
         (
             "rewrite",
             False,
-            f"An earlier run of this command already made the change, as {NEXT_REF}. This run changed nothing. "
+            f"Already made ({NEXT_REF}); this run changed nothing. "
             "A final message of this Turn would still be added; <silent>...</silent> adds none.",
         ),
         (
             "withdraw",
             True,
-            f"An earlier run of this command already withdrew it ({NEXT_REF}). This run changed nothing. "
+            f"Already withdrawn ({NEXT_REF}); this run changed nothing. "
             "A final message of this Turn would still be added; <silent>...</silent> adds none.",
         ),
     ],
@@ -407,20 +418,36 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
     ("backend_payload", "expected_message"),
     [
         (
+            {"ok": False, "changed": False, "code": "not_partner"},
+            "Not changed. Only a partner's own Session can run vibe room.",
+        ),
+        (
+            {"ok": False, "changed": False, "code": "not_owner"},
+            "Not changed. This requires the instance owner's authority; a member's Turn cannot change a sent message.",
+        ),
+        (
+            {"ok": False, "changed": False, "code": "not_running"},
+            "Not changed. A partner can change a sent message only while its own Turn is running.",
+        ),
+        (
+            {"ok": False, "changed": False, "code": "stopped"},
+            "Not changed. This Turn was stopped.",
+        ),
+        (
+            {"ok": False, "changed": False, "code": "not_yours", "ref": REAL_REF},
+            f"Not changed. {REAL_REF} is not an available room message of yours that can be changed.",
+        ),
+        (
             {"ok": False, "changed": False, "code": "frozen"},
-            "Not changed. The user has replied, so that message can no longer be changed. What you write next is a new message.",
+            "Not changed. A person has written in that room since, so that message can no longer be changed. What you write next is a new message.",
         ),
         (
             {"ok": False, "changed": False, "code": "superseded", "ref": REAL_REF},
-            f"Not changed. {REAL_REF} can no longer be changed. What you write next is a new message.",
+            f"Not changed. {REAL_REF} cannot be changed. What you write next is a new message.",
         ),
         (
             {"ok": False, "changed": False, "code": "stale", "ref": REAL_REF, "current_ref": NEXT_REF},
             f"Not changed. {REAL_REF} is an older revision; the user's chat shows {NEXT_REF}.",
-        ),
-        (
-            {"ok": False, "changed": False, "code": "inactive", "ref": REAL_REF},
-            f"Not changed. This needs a running Turn of the Bot that sent {REAL_REF}, in its own chat with the user.",
         ),
         (
             {"ok": False, "changed": False, "code": "disabled"},
@@ -428,7 +455,7 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": False, "code": "im_not_editable"},
-            "Not changed. This Turn has, or may have, input from an IM room; such a Turn cannot change a message. What you write next is a new message.",
+            "Not changed. This Turn has, or may have, input from a chat app, so main-chat messages cannot be changed in it (topics still can). What you write next is a new message.",
         ),
         (
             {"ok": False, "changed": False, "code": "unsupported_content"},
@@ -448,7 +475,7 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": False, "code": "invalid_request"},
-            "Not changed. Expected: vibe room rewrite REF --text-file PATH, or vibe room withdraw REF.",
+            "Not changed. Expected: vibe room rewrite ADDRESS/NUMBER <<'MSG_END' (or --text-file PATH), or vibe room withdraw ADDRESS/NUMBER.",
         ),
         (
             {"ok": False, "changed": False, "code": "service_unavailable"},
@@ -456,7 +483,7 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": None, "code": "execution_unknown"},
-            "It is not known whether the change was made. Running the same command again, with the same text, is safe: the change is made at most once, and the answer names the revision it made.",
+            "It is not known whether the change was made. If nothing else changed the message since, running the same command again is safe.",
         ),
     ],
 )
@@ -714,8 +741,8 @@ def test_room_lost_answer_after_sending_returns_execution_unknown_without_contra
         "changed": None,
         "code": "execution_unknown",
         "message": (
-            "It is not known whether the change was made. Running the same command again, with the same text, "
-            "is safe: the change is made at most once, and the answer names the revision it made."
+            "It is not known whether the change was made. If nothing else changed the message since, "
+            "running the same command again is safe."
         ),
     }
     assert "Do not retry blindly" not in err

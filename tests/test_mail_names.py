@@ -87,6 +87,29 @@ def test_pending_friend_work_survives_migration_retry_and_is_private(tmp_path):
         run_read_only_query("SELECT * FROM mail_friend_work", page_request=None, db_path=path)
 
 
+def test_numbering_requires_no_history_rewrite_and_survives_a_retry(tmp_path):
+    path = tmp_path / "numbers.db"
+    parent, revision = "20261225_0146", "20261225_0147"
+    source = (Path(__file__).parents[1] / f"storage/alembic/versions/{revision}_mail_numbers.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    migrations.run_migrations(path, revision=parent)
+    with sqlite3.connect(path) as db:
+        history = db.execute("SELECT sql FROM sqlite_master WHERE tbl_name='mail_letters'").fetchall()
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        assert not db.execute("SELECT * FROM mail_numbers").fetchall()
+        db.execute("INSERT INTO mail_numbers(number,row_id) VALUES (7,'one')")
+    command.downgrade(migrations.alembic_config(path), parent)
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT sql FROM sqlite_master WHERE tbl_name='mail_letters'").fetchall() == history
+        assert db.execute("SELECT * FROM mail_numbers").fetchall() == [(7, "one", None)]
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO mail_numbers(number,row_id) VALUES (8,'one')")
+    with pytest.raises(ReadOnlyQueryError):
+        run_read_only_query("SELECT * FROM mail_numbers", page_request=None, db_path=path)
+
+
 def test_closed_name_reservation_is_per_bot_and_does_not_transfer_the_note(management_http, monkeypatch):
     with BotService() as bots:
         bots.ensure_main_bot()

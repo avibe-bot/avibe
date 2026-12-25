@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
     getSession: vi.fn(),
     getSessionActivity: vi.fn(),
     getSessionActivityGroup: vi.fn(),
+    probeShowPageAccess: vi.fn(),
     getSessionBootstrap: vi.fn(),
     getTurnState: vi.fn(),
     getWorkbenchPrefs: vi.fn(),
@@ -131,6 +132,8 @@ vi.mock('./useShowPageAnnotation', () => ({
   }),
 }));
 
+vi.mock('./ShowPageLaunchControl', () => ({ ShowPageLaunchControl: () => null }));
+
 vi.mock('./Composer', () => ({
   Composer: (props: ComposerProps) => {
     mocks.composer = props;
@@ -157,6 +160,12 @@ const deferred = <T,>(): Deferred<T> => {
     reject = fail;
   });
   return { promise, resolve, reject };
+};
+
+/** 「急停」 stands in the ⋯ beside the title. */
+const pressStop = () => {
+  fireEvent.click(screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0]);
+  fireEvent.click(screen.getByRole('button', { name: 'chat.stopNow' }));
 };
 
 const idleTurnState: SessionRuntimeState = {
@@ -387,9 +396,99 @@ describe('ChatPage transcript hydration', () => {
     }
   });
 
+  it('reads what comes by a sign of life and not by standing open, and tells the server that nobody has moved', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      mocks.realInbox = true;
+      document.hasFocus = () => true;
+      const handlers: WorkbenchEventHandlers[] = [];
+      mocks.api.connectWorkbenchEvents.mockImplementation((events: WorkbenchEventHandlers) => { handlers.push(events); return () => {}; });
+      mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+      mocks.api.getSessionBootstrap.mockResolvedValue(bootstrapPayload('session-new'));
+      mocks.api.listInbox.mockResolvedValue({ sessions: [], next_cursor: null, unread_by_session: {} });
+      mocks.api.markSessionRead.mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {} });
+      render(
+        <WorkbenchInboxProvider>
+          <MemoryRouter initialEntries={['/chat/session-new']}>
+            <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+          </MemoryRouter>
+        </WorkbenchInboxProvider>,
+      );
+      await waitFor(() => expect(mocks.composer).toBeTruthy());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      const arrives = (id: string, unread: number) => act(async () => {
+        const row = { session_id: 'session-new', unread_count: unread, last_activity_at: new Date().toISOString() };
+        for (const events of handlers) {
+          events.onMessageNew?.({ ...projectedMessage(id, `words of ${id}`), author: 'agent', source: 'agent', type: 'result', created_at: new Date().toISOString() });
+          events.onInboxSessionUpdated?.(row as InboxSession);
+        }
+      });
+      const calls = () => mocks.api.markSessionRead.mock.calls.map(([, , options]) => options?.onScreen ?? 'read');
+
+      // He has just used the window: read at once, as ever.
+      window.dispatchEvent(new Event('keydown'));
+      await arrives('while-there', 1);
+      await waitFor(() => expect(calls()).toEqual(['read']));
+
+      // He has gone. It stands there unread, and the server hears that nobody has moved.
+      vi.setSystemTime(Date.now() + 60_000);
+      await arrives('while-away', 1);
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away']]));
+
+      // An older row that a read fills in is no news.
+      await act(async () => {
+        for (const events of handlers) events.onMessageNew?.({ ...projectedMessage('old', 'words of long ago'), author: 'agent', source: 'agent', type: 'result', created_at: '2026-08-14T00:00:00Z' });
+      });
+      expect(calls()).toEqual(['read', ['while-away']]);
+
+      // He is back at the mouse.
+      act(() => { window.dispatchEvent(new Event('pointerdown')); });
+      await waitFor(() => expect(calls()).toEqual(['read', ['while-away'], 'read']));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { order: 'before', early: true },
+    { order: 'after', early: false },
+  ])('reads a chat without a Show Page, told so $order the chat itself has loaded', async ({ early }) => {
+    window.dispatchEvent(new Event('keydown')); // Somebody is there.
+    mocks.realInbox = true;
+    mocks.authorizationCapabilities.can_use_show_pages = true;
+    document.hasFocus = () => true;
+    mocks.api.connectWorkbenchEvents.mockImplementation(() => () => {});
+    mocks.api.getSession.mockResolvedValue({ id: 'session-new' });
+    mocks.api.listInbox.mockResolvedValue({ sessions: [], next_cursor: null, unread_by_session: { 'session-new': 1 } });
+    mocks.api.markSessionRead.mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {} });
+    const access = deferred<unknown>();
+    mocks.api.probeShowPageAccess.mockReturnValue(access.promise);
+    const settle = () => act(async () => {
+      for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const answers = [
+      () => access.resolve({ status: 'denied', access: null }),
+      () => bootstrap.resolve(bootstrapPayload('session-new')),
+    ];
+    render(
+      <WorkbenchInboxProvider>
+        <MemoryRouter initialEntries={['/chat/session-new']}>
+          <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+        </MemoryRouter>
+      </WorkbenchInboxProvider>,
+    );
+    await settle();
+    for (const answer of early ? answers : answers.reverse()) {
+      answer();
+      await settle();
+    }
+    expect(mocks.api.markSessionRead).toHaveBeenCalledExactlyOnceWith('session-new', undefined, { handleError: false });
+  });
+
   it('waits for a new count or a read elsewhere before marking a chat read again after the write is refused', async () => {
     // The Inbox clears the count at once and puts it back when the write is
     // refused; the open chat must not read that as a new unread and re-send.
+    window.dispatchEvent(new Event('keydown')); // Somebody is there.
     mocks.realInbox = true;
     document.hasFocus = () => true;
     const handlers: WorkbenchEventHandlers[] = [];
@@ -2208,7 +2307,8 @@ describe('ChatPage transcript hydration', () => {
       if (activity) expect(screen.getByText('existing tool narration')).toBeTruthy();
       else expect(container.querySelectorAll('.vr-typing-dot')).toHaveLength(3);
 
-      await act(async () => mocks.composer?.onStop?.());
+      pressStop();
+      await act(async () => {});
       expect(mocks.api.cancelSession).toHaveBeenCalledExactlyOnceWith('session-new');
       expect(mocks.composer?.busy).toBe(true);
       expect(screen.getByText('chat.modelRecovery.waitingSeconds')).toBeTruthy();
@@ -2819,9 +2919,10 @@ describe('ChatPage transcript hydration', () => {
       // Stop releases a stale turn -> forces activity refresh via syncTurnState.
       mocks.api.cancelSession.mockResolvedValueOnce({ ok: true, status: 'stale_released' });
       mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+      act(() => { vi.advanceTimersByTime(5_000); });
+      pressStop();
       await act(async () => {
-        vi.advanceTimersByTime(5_000);
-        await mocks.composer?.onStop?.();
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });
@@ -2836,10 +2937,7 @@ describe('ChatPage transcript hydration', () => {
       await act(async () => {
         vi.advanceTimersByTime(5_000);
       });
-      let stopCall: Promise<void> | undefined;
-      act(() => {
-        stopCall = mocks.composer?.onStop?.();
-      });
+      pressStop();
       act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
       await flushPromises();
       // onTurnEnd triggers direct scheduleActivityRefresh + reconcile -> 2 coalesced reads (2 -> 4).
@@ -2847,7 +2945,7 @@ describe('ChatPage transcript hydration', () => {
 
       await act(async () => {
         pendingCancel.resolve({ ok: false, code: 'not_in_flight' });
-        await stopCall;
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });

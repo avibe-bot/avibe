@@ -385,6 +385,14 @@ mail_friend_work = Table(
     Index("ix_mail_friend_work_due", "backend_origin", "local_instance_id", "kind", "due_at"),
 )
 
+mail_numbers = Table(
+    "mail_numbers", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("row_id", Text, nullable=False, unique=True),
+    Column("ended_at", String),
+    Index("ix_mail_numbers_ended", "ended_at", "row_id"),
+)
+
 mail_letters = Table(
     "mail_letters",
     metadata,
@@ -406,6 +414,7 @@ mail_letters = Table(
     Column("route", String, nullable=False),
     Column("verified", String, nullable=False),
     Column("read_at", String),
+    # Retain this column and ix_mail_letters_reads for older readers, not for hop inference.
     Column("read_by_session", String),
     Column("created_at", String, nullable=False),
     Column("peer_instance_id", String),
@@ -779,6 +788,14 @@ agent_messages = Table(
     Column("reply_wanted", Integer, nullable=False),
     Column("answers", Integer),
     Column("created_at", String, nullable=False),
+    Column("room_message_id", String),
+    Column("sender_turn_id", String),
+    Column("call_seq", Integer),
+    Column("operation_key", String),
+    Column("fingerprint", String),
+    Index("ix_agent_messages_room", "room_message_id", "receiver_session_id", unique=True, sqlite_where=text("room_message_id IS NOT NULL")),
+    Index("ix_agent_messages_turn", "sender_turn_id", "number", sqlite_where=text("sender_turn_id IS NOT NULL")),
+    Index("ix_agent_messages_operation", "operation_key", "sender_session_id", sqlite_where=text("operation_key IS NOT NULL")),
     Index("ix_agent_messages_in", "receiver_session_id", "held_state", "created_at"),
     Index("ix_agent_messages_out", "sender_session_id", "created_at"),
     Index("ix_agent_messages_pair", "sender_session_id", "receiver_session_id", "created_at"),

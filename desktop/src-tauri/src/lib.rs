@@ -1086,10 +1086,6 @@ fn claim_lifecycle_stop(activity: &AtomicU8, quit: bool) -> bool {
     }
 }
 
-fn claim_runtime_stop(activity: &AtomicU8) -> bool {
-    claim_lifecycle_stop(activity, false)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum QuitChoice {
     Stop,
@@ -2002,7 +1998,7 @@ fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate
 /// Yields bootstrap ownership to `ACTIVITY_ROLLBACK_WAIT` between rollback
 /// rounds so Quit (and session-end stop) can interrupt the wait without letting
 /// a second bootstrap, Stop Runtime, or uninstall steal ownership.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 async fn pause_between_rollback_rounds(app: &AppHandle, activity: &AtomicU8, wait: Duration) -> bool {
     if is_exiting(app) {
         let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
@@ -2084,7 +2080,7 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             app: app.clone(),
             latest,
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let status = {
             use avibe_runtime_host::update_rollback::RollbackDecision as D;
             let (mut collected_pending, mut retried) = (false, false);
@@ -2117,7 +2113,7 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
                 }
             }
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let status = host.bootstrap(&sink, trigger).await;
         if status.phase == BootstrapPhase::Ready {
             open_workbench(&app, &status, activity);
@@ -3860,6 +3856,7 @@ pub fn run() {
             notifications::desktop_notifications_open_settings,
             updater::desktop_update_prereleases_set,
             updater::desktop_update_auto_update_set,
+            updater::desktop_update_rollback_dismiss,
             updater::desktop_update_remote_decline,
             pet::pet_ready,
             pet::pet_context_menu,
@@ -4084,12 +4081,12 @@ mod tests {
             let expected = matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR);
             assert_eq!(stop_is_available(true, activity), expected);
             let state = AtomicU8::new(activity);
-            assert_eq!(claim_runtime_stop(&state), expected);
+            assert_eq!(claim_lifecycle_stop(&state, false), expected);
             assert_eq!(
                 state.load(Ordering::SeqCst),
                 if expected { ACTIVITY_STOP } else { activity }
             );
-            assert!(!claim_runtime_stop(&state));
+            assert!(!claim_lifecycle_stop(&state, false));
             assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(ACTIVITY_STOP)));
         }
     }

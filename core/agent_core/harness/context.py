@@ -242,7 +242,7 @@ The memo carries the user's own words, verbatim, into the next context. Each lin
 - Change only the brackets, for example "- [ ] (#1801)" to "- [x] (#1801)", and nothing else on the line. The checked messages total at most {memo_budget:,} tokens.
 
 4. Write your now in your final reply
-As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.
+As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.{full_reply}
 
 What each section of the mind holds:
 
@@ -1161,6 +1161,7 @@ def checkpoint_request(
     scratch: Optional[str] = None,
     window: Optional[int] = None,
     trimmed: bool = False,
+    speaks_by_send: bool = False,
 ) -> UserMessage:
     """The checkpoint request (section 11). ``memo`` is memo.md's lines (``MemoList.lines``), given whole at the end;
     with none, the file is empty and the request says to leave it so, showing no list. ``mind`` is what mind.md holds,
@@ -1169,6 +1170,11 @@ def checkpoint_request(
     scratch directory, where the two files are (``SCRATCH_UNAVAILABLE`` without one). The limits it states are those of
     a route of ``window`` tokens (``mind_limits``, ``memo_budget``), and with a previous mind it states what each
     section holds now (``mind_sizes``)."""
+    full_reply = ""
+    if speaks_by_send:
+        from core.speaking_texts import T15_CHECKPOINT_FULL_REPLY
+
+        full_reply = f" {T15_CHECKPOINT_FULL_REPLY}"
     limits = {f"limit_{index}": limit for index, limit in enumerate(mind_limits(window), start=1)}
     body = CHECKPOINT_REQUEST.format(
         look_back=(
@@ -1183,6 +1189,7 @@ def checkpoint_request(
         mind_current=f"\n\n{MIND_CURRENT}\n{mind}" if mind else "",
         mind_sizes=mind_sizes(mind, window),
         memo_budget=memo_budget(window),
+        full_reply=full_reply,
         **limits,
     )
     return UserMessage((text(f"{body}\n{CHECKPOINT_REQUEST_END}"),))

@@ -81,12 +81,42 @@ export type WorkbenchSession = {
   agent_status: 'idle' | 'running' | 'failed';
   /** Present and true only when this Session's context has been rewritten. */
   context_edited?: boolean;
+  /** Unread agent reply count carried on ``GET /api/sessions?unscoped=1`` rows. */
+  unread?: number;
   workdir: string | null;
   native_session_id: string | null;
   created_at: string;
   updated_at: string;
   last_active_at: string | null;
   metadata: Record<string, unknown>;
+  /** Optional server-provided restore hint on an archived session. */
+  restorable?: boolean;
+};
+
+export type ArchivePreview = {
+  tasks: number;
+  watches: number;
+  runs: number;
+  queued: number;
+  show_page_online?: boolean;
+};
+
+export type ArchivedChatRow = {
+  id: string;
+  title: string | null;
+  project_id: string | null;
+  project_name: string | null;
+  archived_at: string;
+  restorable: boolean;
+  code: string | null;
+  /** Partner handle when this archived row is a partner's topic; null for an ordinary chat. */
+  partner?: string | null;
+};
+
+export type ArchivedChatsPage = {
+  total: number;
+  rows: ArchivedChatRow[];
+  next: string | null;
 };
 
 export type WorkbenchSessionReadResult = {
@@ -193,7 +223,7 @@ export type WorkbenchEventHandlers = {
     scope_id: string | null;
     event: string;
     title?: string | null;
-    visibility?: 'foreground' | 'background';
+    visibility?: 'foreground' | 'background' | 'topic';
     pinned?: boolean;
     // Client-synthesized marker (never on a real backend event): a foreground
     // restore, so the projects tree grows its window to bring the row back.
@@ -267,6 +297,8 @@ export type WorkbenchMessage = {
   id: string;
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
+  /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
+  removed?: boolean;
   scope_id: string | null;
   session_id: string | null;
   platform: string;
@@ -307,6 +339,11 @@ export type WorkbenchMessage = {
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;
+  /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
+   *  on his own message: he stopped before the partner had it, and it never goes by itself. */
+  unsent?: boolean;
+  /** Why, on an `unsent` row, in the reader's language, where a person can do something about it. */
+  error?: { message?: string } | null;
   text: string;
   /** Present and true only when this message was modified by context rewrite. */
   edited?: boolean;

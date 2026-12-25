@@ -51,6 +51,9 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
    `TurnProvenance.served`, beside its `source_id`. An `api` different from the frontend protocol means the gateway
    converted. The agent records `provider`, `api`, `model` as the message `origin` (C-1); `source` is not part of it. The header value is at most 4096 bytes; a hop whose origin cannot be represented within that limit is
    refused before invocation with a controlled local error (no model call, no header). Identifiers are never truncated.
+   For an official Responses endpoint with a declared reasoning shape, the gateway separately sends
+   `x-avibe-responses-reasoning: part` or `parts`. The decoder follows this verified serving hop, not the
+   launch hop; the launch declaration controls only the outgoing request. Absence means no plaintext replay.
 5. **Conversion stays a fallback.** The agent speaks the primary hop's protocol. When failover reaches a hop with
    another protocol, the gateway converts (degraded, not broken) and the served-hop report says so.
 6. **No opaque payload crosses origins at failover.** The agent builds the request for the primary hop's origin, so it

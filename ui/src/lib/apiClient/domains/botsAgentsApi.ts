@@ -260,6 +260,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
         stoppedCommands,
         groups: read('groups'),
         direct: read('direct'),
+        topics: read('topics'),
       };
     },
     removeBot: async (handle: string): Promise<void> => {

@@ -70,6 +70,34 @@ def _capture_sql_and_plans(engine, fn):
         event.remove(engine, "before_cursor_execute", _record)
 
 
+def test_screen_hint_queries_seek_supplied_keys_and_expiry(monkeypatch, tmp_path):
+    from core import web_push_notifications as push
+    from storage.settings_service import upsert_scope
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    ensure_sqlite_state()
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope = upsert_scope(conn, platform='avibe', scope_type='project', native_id='proj_hint',
+                             now='2026-01-01T00:00:00Z')
+        _seed_ui_session(conn, 'ses_hint', scope)
+        row = messages_service.append(conn, scope_id=scope, session_id='ses_hint', platform='avibe',
+                                      author='agent', message_type='result', text='Done')
+
+    def report(conn):
+        push.record_on_screen(conn, 'ses_hint', 'local', [row['id']])
+        return push._on_screen(conn, 'ses_hint', row['id'], ['local'], '9999')
+
+    owners, plans = _capture_sql_and_plans(engine, report)
+    assert owners == {'local'}
+    steps = [step for _, _, plan in plans for step in plan]
+    assert any('SEARCH messages' in step and 'id=?' in step for step in steps), steps
+    assert any('ix_runtime_records_type_scope_expiry' in step and 'expires_at<' in step for step in steps), steps
+    assert any('SEARCH runtime_records' in step and '(id=?)' in step for step in steps), steps
+    assert not any('SCAN messages' in step or 'SCAN runtime_records' in step for step in steps), steps
+    engine.dispose()
+
+
 def _seed_parity_fixture(db_path: Path) -> dict[str, str]:
     """Seed a matrix covering every unread inclusion/exclusion edge case."""
     now = "2026-12-15T10:00:00Z"

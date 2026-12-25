@@ -174,7 +174,8 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
     """Publish the local index, apply newer intents, and ACK exact revisions."""
 
     config = config or V2Config.load()
-    cloud = config.remote_access.vibe_cloud
+    from vibe.system_secrets import resolve_remote_access
+    cloud, _ = resolve_remote_access(config)
     if not (
         cloud.enabled
         and cloud.backend_url

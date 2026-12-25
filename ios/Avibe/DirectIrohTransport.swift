@@ -1762,6 +1762,7 @@ final class DirectRendezvousWebViewSource {
             // overlapping replacement fetch cannot duplicate them and a failed
             // or cancelled fetch never reattaches them.
             let returns = DirectPathUse.shared.takePendingReturns(for: scope)
+            let turnCard = DirectPathUse.shared.takePendingTurnCards(for: scope)
             let answer = try await DirectRendezvousFetcher.fetch(
                 in: webView,
                 origin: origin,
@@ -1774,7 +1775,8 @@ final class DirectRendezvousWebViewSource {
                 publicFaults: publicFaults.map(\.json),
                 routeFallbacks: fallbacks.map(\.json),
                 pathGuard: pathGuard.json,
-                returns: returns
+                returns: returns,
+                turnCard: turnCard
             )
             self?.faultReport.answered(faults)
             SlowStoreRemovals.shared.answered(removals)

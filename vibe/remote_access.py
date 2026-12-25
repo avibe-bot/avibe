@@ -36,7 +36,8 @@ from jwt import PyJWKClient
 from config import paths
 from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
-from config.v2_config import CONFIG_LOCK, V2Config, config_file_lock, config_recovery_refusal
+from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
+from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
 from vibe.authorization import normalize_instance_role
@@ -692,7 +693,7 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
     cloud = config.remote_access.vibe_cloud
     environment = {
         **os.environ,
-        "TUNNEL_TOKEN": cloud.tunnel_token,
+        "TUNNEL_TOKEN": require_remote_access(config).tunnel_token,
         "TUNNEL_TRANSPORT_PROTOCOL": protocol,
         "TUNNEL_EDGE_IP_VERSION": _configured_edge_ip_version(config),
     }
@@ -763,7 +764,7 @@ def _runtime_signature(config: V2Config, binary: str) -> dict[str, str]:
         "provider": "vibe_cloud",
         "binary_path": binary,
         "public_url": cloud.public_url,
-        "tunnel_token_sha256": hashlib.sha256((cloud.tunnel_token or "").encode("utf-8")).hexdigest(),
+        "tunnel_token_sha256": hashlib.sha256((require_remote_access(config).tunnel_token or "").encode("utf-8")).hexdigest(),
         "transport_protocol": _configured_protocol(config),
         "edge_ip_version": _configured_edge_ip_version(config),
         "edge_bind_address": _configured_edge_bind_address(config),
@@ -903,7 +904,7 @@ def _authorization_revision_sync_configured(config: V2Config | None) -> bool:
     return bool(
         cloud.enabled
         and cloud.instance_id
-        and cloud.instance_secret
+        and cloud.has_credential('instance_secret')
         and cloud.backend_url
     )
 
@@ -922,7 +923,7 @@ def _authorization_revision_pairing_identity(
         bool(cloud.enabled),
         str(cloud.backend_url or "").strip().rstrip("/"),
         str(cloud.instance_id or "").strip(),
-        str(cloud.instance_secret or "").strip(),
+        str(require_remote_access(config).instance_secret or "").strip(),
     )
 
 
@@ -1400,7 +1401,7 @@ def status(
         "provider": "vibe_cloud",
         "enabled": bool(getattr(cloud, "enabled", False)),
         "public_url": getattr(cloud, "public_url", "") if cloud else "",
-        "paired": bool(getattr(cloud, "instance_id", "") and getattr(cloud, "tunnel_token", "")) if cloud else False,
+        "paired": bool(getattr(cloud, "instance_id", "") and cloud.has_credential('tunnel_token')) if cloud else False,
         "running": running,
         "pid": pid if running or pid_state == "unknown" else None,
         "pid_state": pid_state,
@@ -2006,7 +2007,7 @@ def _post_runtime_status(url: str, payload: dict[str, Any]) -> dict[str, Any]:
 def report_runtime_status(config: V2Config | None = None, event: str = "heartbeat", last_error: str | None = None) -> dict[str, Any]:
     try:
         config = config or V2Config.load()
-        cloud = config.remote_access.vibe_cloud
+        cloud, _ = resolve_remote_access(config)
         if not (cloud.instance_id and cloud.instance_secret and cloud.backend_url):
             return {"ok": False, "error": "remote_status_not_configured"}
         if urllib.parse.urlsplit(cloud.backend_url).scheme.lower() != "https":
@@ -2329,7 +2330,7 @@ def _mint_instance_cloud_token(
     *,
     timeout: float,
 ) -> dict[str, Any] | None:
-    cloud = config.remote_access.vibe_cloud
+    cloud, _ = resolve_remote_access(config)
     if not (cloud.enabled and cloud.instance_id and cloud.instance_secret and cloud.backend_url):
         return None
     try:
@@ -2440,7 +2441,7 @@ def _resource_acl_sync_configured(config: V2Config | None) -> bool:
     if config is None:
         return False
     cloud = config.remote_access.vibe_cloud
-    return bool(cloud.enabled and cloud.instance_id and cloud.instance_secret and cloud.backend_url)
+    return bool(cloud.enabled and cloud.instance_id and cloud.has_credential('instance_secret') and cloud.backend_url)
 
 
 def _resource_acl_device_url(config: V2Config, suffix: str) -> str:
@@ -2469,7 +2470,7 @@ def _device_json_request(
     headers = {
         "Accept": "application/json",
         "User-Agent": "avibe/dev",
-        "X-Vibe-Device-Secret": str(cloud.instance_secret),
+        "X-Vibe-Device-Secret": str(require_remote_access(config).instance_secret),
         **notice_headers(notice_language),
     }
     try:
@@ -4180,7 +4181,7 @@ def _run_tail_protocol_recovery(
                 live_config = V2Config.load()
                 if (
                     not live_config.remote_access.vibe_cloud.enabled
-                    or not live_config.remote_access.vibe_cloud.tunnel_token
+                    or not live_config.remote_access.vibe_cloud.has_credential('tunnel_token')
                     or _configured_protocol(live_config) != configured_protocol
                     or (
                         configured_protocol in {"quic", "http2"}
@@ -4339,7 +4340,7 @@ def _run_route_optimization(
         binary = _resolve_binary(loaded)
         active = _state_connector("active")
         active_pid = int(active.get("pid")) if active and isinstance(active.get("pid"), int) else _read_pid()
-        if not binary or not cloud.enabled or not cloud.tunnel_token or not _is_cloudflared_pid(active_pid):
+        if not binary or not cloud.enabled or not cloud.has_credential('tunnel_token') or not _is_cloudflared_pid(active_pid):
             raise RuntimeError("active_connector_unavailable")
         if manual and trigger != "availability":
             # The lane is already reserved, but the active connector stays in
@@ -4405,7 +4406,7 @@ def _run_route_optimization(
                 raise RuntimeError("route_optimization_cancelled")
             active = _state_connector("active")
             active_pid = int(active.get("pid")) if active and isinstance(active.get("pid"), int) else _read_pid()
-            if not binary or not cloud.tunnel_token or not _is_cloudflared_pid(active_pid):
+            if not binary or not cloud.has_credential('tunnel_token') or not _is_cloudflared_pid(active_pid):
                 raise RuntimeError("active_connector_unavailable")
             requested_protocol = str((active or {}).get("requested_protocol") or _initial_connector_protocol(loaded))
             if requested_protocol not in {"auto", "quic", "http2"}:
@@ -4578,7 +4579,7 @@ def _exited_connector_requested(config: V2Config | None) -> bool:
         return False
     cloud = config.remote_access.vibe_cloud
     # A path that is not a regular file (one a stop could not remove) is no request.
-    if not cloud.enabled or not cloud.tunnel_token or not _connector_requested_path().is_file():
+    if not cloud.enabled or not cloud.has_credential('tunnel_token') or not _connector_requested_path().is_file():
         return False
     from vibe.binding_health import connector_start_denial
     if connector_start_denial(config):
@@ -4608,6 +4609,11 @@ def _restart_exited_connector(
 
     if not _exited_connector_requested(config):
         schedule.due_at = None
+        return False
+    if resolve_remote_access(config)[1].error:
+        schedule.due_at = None
+        schedule.delay_seconds = QUALITY_SAMPLE_SECONDS
+        schedule.attempts = 0
         return False
     from vibe.connection_settings import journal
     with _RECOVERY_LOCK:
@@ -4866,7 +4872,7 @@ def _start_rollback_replacement(pending: dict[str, Any]) -> bool:
         if (
             _RECOVERY_CANCEL_EVENT.is_set()
             or not cloud.enabled
-            or not cloud.tunnel_token
+            or not cloud.has_credential('tunnel_token')
             or not binary
         ):
             return False
@@ -5303,15 +5309,30 @@ def rotate_session_secret(config: V2Config) -> None:
     transaction (#1458) so the rotation cannot revert a concurrent
     Settings save, and mirror the new secret onto the caller's live
     config object."""
-    from config.v2_config import update_config_fields
+    from vibe.system_secrets import SystemSecretStore
 
+    store = SystemSecretStore()
+    key = 'sys.remote.vibe_cloud.default.session_secret'
     new_secret = secrets.token_urlsafe(32)
-
-    def _apply(cfg: V2Config) -> None:
-        cfg.remote_access.vibe_cloud.session_secret = new_secret
-
-    update_config_fields(_apply)
-    config.remote_access.vibe_cloud.session_secret = new_secret
+    prepared = store.prepare_live({key: new_secret})
+    with config_file_lock():
+        cfg = V2Config.load()
+        cloud = cfg.remote_access.vibe_cloud
+        if (cloud.instance_id != config.remote_access.vibe_cloud.instance_id
+                or cloud.session_secret_generation != config.remote_access.vibe_cloud.session_secret_generation
+                or cloud.session_secret != config.remote_access.vibe_cloud.session_secret):
+            raise ValueError('local_binding_changed')
+        if cloud.session_secret_ref and store.allow_remote_access_sealing and not prepared.get(key):
+            raise ValueError('Cannot replace a stored credential without a compatible custody provider')
+        # Off-release rotation explicitly replaces the old credential. Retire
+        # its sidecars and envelope in the same transaction as the new value.
+        with store.publishing(cfg, cfg, prepared or {key: None}):
+            if not prepared:
+                cloud.session_secret = new_secret
+            cfg.save()
+        for suffix in ('', '_ref', '_generation', '_masked'):
+            name = 'session_secret' + suffix
+            setattr(config.remote_access.vibe_cloud, name, getattr(cloud, name))
 
 
 def start(config: V2Config | None = None) -> dict[str, Any]:
@@ -5349,7 +5370,7 @@ def _ensure_cloudflared_pin(config: V2Config | None) -> dict[str, Any] | None:
     from vibe.binding_health import connector_start_denial
 
     cloud = config.remote_access.vibe_cloud if config is not None else None
-    if cloud is None or not cloud.enabled or not cloud.tunnel_token or connector_start_denial(config):
+    if cloud is None or not cloud.enabled or not cloud.has_credential('tunnel_token') or connector_start_denial(config) or resolve_remote_access(config)[1].error:
         return None
     if not _cloudflared_pin_needed(config):
         return None
@@ -5388,7 +5409,8 @@ def _start(
         if not cloud.enabled:
             stop_result = halt(config)
             return {**stop_result, "ok": False, "error": "remote_access_disabled"}
-        if not cloud.tunnel_token:
+        cloud, custody = resolve_remote_access(config)
+        if not custody.error and not cloud.tunnel_token:
             # Unreachable from the restart, whose request check requires a token.
             stop_result = halt(config)
             return {**stop_result, "ok": False, "error": "missing_tunnel_token"}
@@ -5406,6 +5428,8 @@ def _start(
                 # The connector still starts; without the request the monitor
                 # just does not restart it if it exits.
                 logger.warning("Could not record the tunnel connector request", exc_info=True)
+        if custody.error:
+            return {'ok': False, 'error': custody.error, 'reason': custody.reason, 'started': False, 'status': 503}
         from vibe.binding_health import rejected_at
         if rejected_at(config) is not None:
             return {"ok": False, "error": "binding_rejected", "started": False}
@@ -6056,7 +6080,8 @@ def pairing_identity_settings_changed(previous: V2Config | None, candidate: V2Co
     target = candidate.remote_access.vibe_cloud
     return any(
         getattr(source, field) != getattr(target, field)
-        for field in _PAIRING_IDENTITY_FIELDS if field != "enabled"
+        for field in (*_PAIRING_IDENTITY_FIELDS, *(name + suffix for name in ('tunnel_token', 'session_secret', 'instance_secret')
+                                                   for suffix in ('_ref', '_generation'))) if field != 'enabled'
     )
 
 
@@ -6072,6 +6097,7 @@ def _pending_pairing_path() -> Path:
 
 
 def _pairing_identity_from_cloud(cloud: Any) -> dict[str, Any]:
+    cloud = require_remote_access(cloud)
     return {
         field: (
             bool(getattr(cloud, field, False))
@@ -6696,7 +6722,8 @@ def prepare_pairing_revocation(
     if (
         candidate_is_unpaired
         or previous_cloud is None
-        or _pairing_identity_from_cloud(previous_cloud) != _pairing_identity_from_cloud(current_cloud)
+        or (previous_cloud != current_cloud and
+            _pairing_identity_from_cloud(previous_cloud) != _pairing_identity_from_cloud(current_cloud))
     ):
         _stop_direct_lifecycle_before_pairing_discard(base_config)
         from vibe.direct_certificates import discard_direct_certificates
@@ -6762,8 +6789,8 @@ def complete_pairing_revocation(operation_id: str | None) -> bool:
 def _bound_http_pair_forbidden(config: V2Config, pending=None) -> bool:
     # Off is a connection preference, not a release of the existing authority.
     cloud = config.remote_access.vibe_cloud
-    return bool(config_recovery_refusal(config, "remote_access") or cloud.instance_id or cloud.instance_secret
-                or cloud.session_secret or cloud.client_id or cloud.tunnel_token
+    return bool(config_recovery_refusal(config, "remote_access") or cloud.instance_id or cloud.has_any_credential()
+                or cloud.client_id
                 or (pending and pending.get("source_instance_id")))
 
 
@@ -6918,9 +6945,9 @@ def pair_personal_claim(*, key: str, backend_url: str, device: str, revision: st
         if binding_disposition is not None:
             if (pending and not _issuer_replay_refused(pending) or
                     binding_disposition not in ("existing", "new") or not is_constrained_key(key)
-                    or not config.remote_access.vibe_cloud.instance_secret or not config.remote_access.vibe_cloud.instance_id):
+                    or not config.remote_access.vibe_cloud.has_credential('instance_secret') or not config.remote_access.vibe_cloud.instance_id):
                 return {"ok": False, "error": "local_binding_changed"}
-        elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.instance_secret or config.remote_access.vibe_cloud.instance_id:
+        elif key.startswith("vrp2_") or config.remote_access.vibe_cloud.has_any_credential() or config.remote_access.vibe_cloud.instance_id:
             return {"ok": False, "error": "local_binding_changed"}
         claim = _with_redeem_request(_new_pairing_claim(config, backend_url, device), backend_url, device, key)
         claim["personal_claim"] = {"claim_id": claim_id, "installation_id": installation, "account_id": subject,
@@ -7329,6 +7356,23 @@ def _persist_pairing_impl(
                 "detail": "the pending recovery was invalidated by a local unpair operation",
                 "pairing": {"ok": False, "recoverable": False},
             }
+        prepared = None
+        if phase == 'redeemed':
+            from vibe.system_secrets import REMOTE_FIELDS, SystemSecretStore
+            store = SystemSecretStore()
+            if store.allow_remote_access_sealing:
+                prepared = {item.key: record['pairing'][item.field] for item in REMOTE_FIELDS}
+
+    # The redeem receipt is durable. Do not hold the publisher lock over
+    # Keychain IPC; recheck both the receipt and source identity afterwards.
+    if prepared:
+        try:
+            prepared = store.prepare_live(prepared)
+        except Exception:
+            return {'ok': False, 'error': 'pairing_save_failed_after_redeem', 'pairing': {'recoverable': True}}
+    with _pairing_persist_lock():
+        if _read_pending_pairing_record() != (record, None):
+            return {'ok': False, 'error': 'pairing_superseded_after_redeem', 'status': 409}
         try:
             current_config = V2Config.load()
         except FileNotFoundError:
@@ -7386,7 +7430,13 @@ def _persist_pairing_impl(
                     # #4114 can restore a previously saved outbound interface
                     # even while it is offline. This is not a new network edit.
                     _check_pairing_home()
-                    config = api.save_config(payload, validate_remote_access_network=False) if pins else api.save_config(payload)
+                    options = {'validate_remote_access_network': False} if pins else {}
+                    if prepared is not None:
+                        options['_pairing_prepared'] = prepared
+                    config = api.save_config(payload, **options)
+                    if prepared and all(prepared.values()):
+                        from vibe.system_secrets import pin_pairing_publication
+                        pin_pairing_publication(config, prepared, record['pairing'])
             except Exception as exc:
                 logger.warning("pairing save failed after the redeem", exc_info=True)
                 return {
@@ -7786,7 +7836,7 @@ def make_session_cookie(
 ) -> str:
     """Issue a new session. ``previous`` (from :func:`same_browser_session`) is the session this
     browser already holds; the new one takes over its device row and it is signed out."""
-    cloud = config.remote_access.vibe_cloud
+    cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
     issued_at = int(time.time())
@@ -7841,7 +7891,7 @@ def make_session_cookie(
 def device_binding(config: V2Config) -> str:
     from vibe.device_metadata import binding_key
 
-    cloud = config.remote_access.vibe_cloud
+    cloud = require_remote_access(config)
     return binding_key(cloud.instance_id, cloud.session_secret)
 
 
@@ -7972,7 +8022,9 @@ def revoke_browser_session(payload: Mapping[str, Any]) -> bool:
     return recorded
 
 
-def revoke_browser_session_with_cleanup(payload: Mapping[str, Any]) -> tuple[bool, bool]:
+def revoke_browser_session_with_cleanup(
+    payload: Mapping[str, Any], *, logout: bool = False, proof: tuple[str, str] | None = None,
+) -> tuple[bool, bool]:
     """Durably sign one browser session out; report revocation and deferred cleanup separately.
 
     The revocation is kept until the session's absolute cap, the latest
@@ -7997,6 +8049,7 @@ def revoke_browser_session_with_cleanup(payload: Mapping[str, Any]) -> tuple[boo
             session_id,
             expires_at=expires_at,
             now=int(time.time()),
+            logout=logout, proof=proof,
         )
     except Exception:
         logger.warning("browser session revocation persistence failed", exc_info=True)
@@ -8061,7 +8114,7 @@ def parse_session_identity(
         return None
     if len(cookie_value.encode("utf-8")) > SESSION_COOKIE_MAX_VALUE_BYTES:
         return None
-    cloud = config.remote_access.vibe_cloud
+    cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         return None
     payload_text, signature = cookie_value.rsplit(".", 1)
@@ -8901,7 +8954,7 @@ def renew_session_cookie(
 ) -> str:
     """Slide browser identity without pretending cached claims were refreshed."""
 
-    cloud = config.remote_access.vibe_cloud
+    cloud, _ = resolve_remote_access(config)
     if not cloud.session_secret:
         raise ValueError("Remote access session secret is not configured")
     current = int(time.time()) if now is None else now

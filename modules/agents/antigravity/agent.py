@@ -31,12 +31,13 @@ from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
 )
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     mark_prewrite_recovery_required,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.reply_enhancer import strip_cut_controls
 from core.runtime_activation import RuntimeActivationIdentity
 from core.services.agent_steering import (
     ActiveSteerTarget,
@@ -1132,10 +1133,10 @@ class AntigravityAgent(AcpRuntimeBase):
             self._maybe_backfill_session_title(turn.request, session.native_session_id)
 
     async def _flush_partial_reply(self, turn: _ActiveTurn) -> None:
-        text = "".join(turn.reply_chunks).strip()
+        text = strip_cut_controls("".join(turn.reply_chunks)).strip()
         turn.reply_chunks.clear()
         if text and not is_antigravity_verification_required_reply(text):
-            await emit_output(self.controller, turn.request.context, Narration(text=text))
+            await emit_output(self.controller, turn.request.context, Narration(text=text, unfinished=True))
 
     async def _settle_turn_incomplete(
         self, session: _RuntimeSession, turn: _ActiveTurn, *, stop_reason: str,
@@ -1183,8 +1184,10 @@ class AntigravityAgent(AcpRuntimeBase):
         diagnostic, display_text, _ = self._classify_failure(error, language=self._language())
         # The chat text omits protocol detail (ACP code, capability name); keep it in the log.
         logger.warning("Antigravity turn failed: %s", diagnostic)
+        output = terminal_output_for(request)
         if session is not None and not session.client.is_alive:
             session.exit_failure = (diagnostic, display_text)
+            output = process_ended(output) if session.client.exited else output
             await self._close_session(session, intentional=False, retire_activation=True)
         await emit_backend_failure(
             self.controller,
@@ -1193,6 +1196,7 @@ class AntigravityAgent(AcpRuntimeBase):
             diagnostic,
             display_text=display_text,
             request=request,
+            output=output,
             cause=error,
         )
         await self._remove_ack_reaction(request)
@@ -1509,6 +1513,8 @@ class AntigravityAgent(AcpRuntimeBase):
         except Exception as exc:
             if turn.prompt_accepted:
                 await _mark_fork_handoff_delivered()
+            if turn.cancelled:  # Asked before the reclaim, which sets it too: a stopped answer leaves no half.
+                turn.reply_chunks.clear()
             await self._reclaim_orphaned_prompts(session, turn)
             await self._settle_turn_failure(session, turn, request, exc)
         finally:

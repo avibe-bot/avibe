@@ -137,6 +137,10 @@ def retire_session_delivery_owners(
         cancel_agent_runs_for_retired_deliveries_in_connection,
     )
 
+    from config.json_time import utc_now
+    from storage.agent_mailbox import archive_mailbox
+
+    archive_mailbox(conn, session_id, utc_now())
     retired = delivery_store.retire_for_archive(conn, session_id)
     canceled_run_ids = cancel_agent_runs_for_retired_deliveries_in_connection(
         conn,
