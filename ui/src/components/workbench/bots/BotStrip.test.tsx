@@ -31,6 +31,7 @@ vi.mock('../../ui/bot-avatar', async (importOriginal) => {
 
 const api = vi.hoisted(() => ({
   removeBot: vi.fn(),
+  getBotRemovalCounts: vi.fn(async () => ({ waits: 0, stoppedCommands: 0, groups: 0, direct: 0 })),
   listInbox: vi.fn(),
   listSessionMessages: vi.fn(),
   sendSessionMessage: vi.fn(),
@@ -246,7 +247,9 @@ describe('BotStrip', () => {
     expect(within(dialog).getByText('bots.removeConfirm.title:{"name":"Security lead"}')).toBeTruthy();
     expect(api.removeBot).not.toHaveBeenCalled();
 
-    fireEvent.click(within(dialog).getByRole('button', { name: 'bots.menu.remove' }));
+    const confirm = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'bots.menu.remove' });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('cso'));
     expect(showToast).toHaveBeenCalledWith('bots.removed:{"name":"Security lead"}', 'success');
     expect(value.afterWrite).toHaveBeenCalled();

@@ -140,6 +140,18 @@ def _result_uuid(message: object) -> Optional[str]:
     return value if isinstance(value, str) and value else None
 
 
+class _SteeringLock(asyncio.Lock):
+    """A retiring client cannot drop the admission fence under a live writer."""
+
+    retire_on_release: Callable[[], None] | None = None
+
+    def release(self) -> None:
+        super().release()
+        if self.retire_on_release is not None:
+            retire, self.retire_on_release = self.retire_on_release, None
+            retire()
+
+
 class ClaudeAgent(BaseAgent):
     """Existing Claude Code integration extracted into an agent backend."""
 
@@ -171,7 +183,7 @@ class ClaudeAgent(BaseAgent):
         self._pending_reactions: dict[str, list[tuple[str, str]]] = {}
         self._stop_interrupts: dict[str, asyncio.Future] = {}
         self._pending_requests: dict[str, list[AgentRequest]] = {}
-        self._steering_locks: dict[str, asyncio.Lock] = {}
+        self._steering_locks: dict[str, _SteeringLock] = {}
         self._steering_generations: dict[str, int] = {}
         # Monotonic admission epochs let a writer that was queued before Stop
         # distinguish Stop-owned prewrite rejection from an unrelated runtime
@@ -693,7 +705,13 @@ class ClaudeAgent(BaseAgent):
             admission_stop_epoch = self._steering_stop_epoch(runtime_session_key)
 
             try:
-                async with self._steering_lock(runtime_session_key):
+                # A direct teardown can detach a client during its last write.
+                # Drain that fence before looking up the replacement's lock.
+                retiring = self._steering_locks.get(runtime_session_key)
+                if retiring is not None and retiring.retire_on_release is not None:
+                    async with retiring:
+                        pass
+                async with self._client_steering_lock(runtime_session_key, client):
                     if (
                         self._steering_stop_epoch(runtime_session_key)
                         != admission_stop_epoch
@@ -1382,7 +1400,9 @@ class ClaudeAgent(BaseAgent):
             return
         cleanup_client = expected_client or current_client
         cleanup_lock = self._steering_lock(composite_key)
-        await self._prepare_steering_cleanup(composite_key)
+        # A late End must not fence a vacant key while the next client is connecting.
+        if expected_client is None or current_client is expected_client:
+            await self._prepare_steering_cleanup(composite_key)
         try:
             await self._cleanup_runtime_session_state(
                 composite_key,
@@ -1563,12 +1583,31 @@ class ClaudeAgent(BaseAgent):
             return None
         return f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
 
-    def _steering_lock(self, composite_key: str) -> asyncio.Lock:
+    def _steering_lock(self, composite_key: str) -> _SteeringLock:
         locks = getattr(self, "_steering_locks", None)
         if locks is None:
             locks = {}
             self._steering_locks = locks
-        return locks.setdefault(composite_key, asyncio.Lock())
+        return locks.setdefault(composite_key, _SteeringLock())
+
+    def _client_steering_lock(self, composite_key: str, client) -> asyncio.Lock:
+        lock = self._steering_lock(composite_key)
+
+        def retire() -> None:
+            self._retire_steering_state(composite_key, expected_lock=lock)
+
+        def detach() -> None:
+            # Drop unfinished words and tools before a successor can register.
+            self._clear_result_phase_state(composite_key)
+            self._suppressed_synthetic_results.discard(composite_key)
+            self._suppressed_synthetic_error_text.pop(composite_key, None)
+            if lock.locked():
+                lock.retire_on_release = retire
+            else:
+                retire()
+
+        client._vibe_retire_steering = detach
+        return lock
 
     def _steering_generation(self, composite_key: str) -> int:
         generations = getattr(self, "_steering_generations", None)
@@ -2192,6 +2231,7 @@ class ClaudeAgent(BaseAgent):
                 )
         await self._cleanup_runtime_session(
             composite_key,
+            expected_client=client,
             reason="running_agent_end",
         )
         return True
@@ -2226,7 +2266,7 @@ class ClaudeAgent(BaseAgent):
             composite_key = composite_key or f"{base_session_id}:{working_path}"
             if receiver_activation_identity is None:
                 receiver_activation_identity = self._client_activation_identity(client)
-            receiver_steering_lock = self._steering_lock(composite_key)
+            receiver_steering_lock = self._client_steering_lock(composite_key, client)
             receiver_stop_epoch = self._steering_stop_epoch(composite_key)
             self._set_activity_connection(
                 composite_key,
@@ -2774,6 +2814,11 @@ class ClaudeAgent(BaseAgent):
                         superseded_request = None
                         failure_disposition = None
                         async with self._steering_lock(composite_key):
+                            # Replay can outlive teardown; only an ambiguous primary retired itself.
+                            if not settling_ambiguous_primary and not self._receiver_generation_current(
+                                composite_key, client, receiver_activation_identity,
+                            ):
+                                return
                             self._pending_assistant_message.pop(composite_key, None)
                             if self._consume_suppressed_synthetic_result(
                                 composite_key,

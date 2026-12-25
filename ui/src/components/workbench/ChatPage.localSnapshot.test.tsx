@@ -1031,6 +1031,14 @@ describe('ChatPage opened with no cached copy', () => {
     expect(composer.getAttribute('data-instance')).toBe('1');
   });
 
+  it('offers no input, not even for a moment, where its topic row says this reader only reads', async () => {
+    mount(tree({ capabilities: { can_chat: false, can_move: false, can_edit: false } } as Partial<WorkbenchSession>));
+
+    expect(screen.getByText('Listed title')).toBeTruthy();
+    expect(screen.queryByTestId('composer')).toBeNull();
+    expect(mocks.sessionActionsWritable.at(-1)).toBe(false);
+  });
+
   it('opens a chat no list knows on a skeleton of the whole page, never a spinner', async () => {
     mount();
 

@@ -382,6 +382,16 @@ def _visible_bot_sessions():
     )
 
 
+def bot_route_row(conn: Connection, session_id: str):
+    from storage.models import agents
+
+    c = agent_sessions.c
+    return conn.execute(_visible_bot_sessions().where(c.id == session_id).add_columns(
+        c.model, c.reasoning_effort, c.metadata_json, c.title, c.visibility, c.pinned,
+        agents.c.model.label("agent_model"), agents.c.reasoning_effort.label("agent_effort"),
+    )).first()
+
+
 def visible_bot_session_ids(conn: Connection) -> set[str]:
     return set(conn.execute(_visible_bot_sessions()).scalars())
 

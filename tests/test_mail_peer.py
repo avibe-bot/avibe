@@ -291,6 +291,40 @@ def test_outbox_failure_and_sender_notice_are_one_commit(client):
         assert mail_notice._owed(conn, "alice", failed=True)
 
 
+def test_note_flushes_without_loading_the_envelope_and_releases_the_pool(client, monkeypatch):
+    from types import SimpleNamespace
+
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    assert client.save_seal(key, BOB, b"sealed") and client.attempting(key, b"sealed")
+    monkeypatch.setattr(mail, "sys", SimpleNamespace(platform="darwin"))
+    sql = []
+    event.listen(client.store.engine, "before_cursor_execute", lambda c, cur, stmt, *args: sql.append(stmt))
+    client.finish(key, reason="refused")
+    write = next(i for i, stmt in enumerate(sql) if stmt.startswith("UPDATE mail_outbox"))
+    assert "PRAGMA fullfsync=ON" in sql[:write] and "PRAGMA fullfsync=OFF" in sql[write:]
+    assert not any("mail_outbox.sealed" in stmt for stmt in sql if stmt.startswith("SELECT"))
+
+
+def test_interrupted_flush_restore_evicts_the_connection(client, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(mail, "sys", SimpleNamespace(platform="darwin"))
+    engine = client.store.engine
+
+    def interrupt(stmt):
+        if stmt == "PRAGMA fullfsync=OFF":
+            raise GeneratorExit
+        return execute(stmt)
+
+    evicted = []
+    event.listen(engine, "invalidate", lambda *args: evicted.append(True))
+    with pytest.raises(GeneratorExit), mail.transaction(engine, durable=True) as conn:
+        # Interrupt before SQLAlchemy takes responsibility for the statement.
+        execute = conn.exec_driver_sql
+        monkeypatch.setattr(conn, "exec_driver_sql", interrupt)
+    assert evicted
+
+
 def test_receipt_belongs_to_sender_even_without_original_pairing(client):
     queued = client.queue("ses_alice", BOB, "bob", "", "")
     for binding in (Binding("", ""), replace(BINDING, local_instance_id="another")):
@@ -302,17 +336,19 @@ def test_receipt_belongs_to_sender_even_without_original_pairing(client):
 
 def test_dispatch_checks_generation_and_undo_restores_the_previous_poll_window(client, monkeypatch):
     key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
-    assert client.attempting(key, waiting_since="old") is None
+    assert client.save_seal(key, BOB, b"sealed")
+    assert client.attempting(key, b"other") is None
+    assert client.attempting(key, b"sealed", waiting_since="old") is None
     assert client.last_note_source() is None and client.status(key).attempted_at is None
-    client.attempting(key)
+    client.attempting(key, b"sealed")
     _at(monkeypatch, minutes=20)
-    retry = client.attempting(key)
+    retry = client.attempting(key, b"sealed")
     assert client.last_note_source() == NOW + timedelta(minutes=20)
     client.declined(key, retry)
     assert client.status(key).attempted_at == NOW.isoformat() and client.last_note_source() == NOW
     client.finish(key)
     assert client.status(key).attempted_at is None
-    assert client.attempting(key) is None
+    assert client.attempting(key, b"sealed") is None
     assert client.last_note_source() == NOW + timedelta(minutes=20)
 
 
@@ -323,8 +359,11 @@ def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(clien
     _receive(client, thread_id="unseen")
     client.queue("ses_alice", BOB, "bob", "", "")
     client.pending()
+    client.expire_waiting()
+    client.expire_acceptances()
     client.ready_holds()
     client.last_note_source()
+    assert not any("mail_outbox.sealed" in sql for sql, _ in statements if sql.startswith("SELECT"))
     plans = []
     with client.store.engine.connect() as conn:
         for sql, params in statements.copy():
@@ -503,7 +542,7 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT peer_instance_id,peer_message_id,claimed_date FROM mail_letters").fetchall() == [(None,) * 3] * 2
-        subsequent = {models.mail_outbox: {"request", "receipt"}, models.mail_decisions: {"head_time", "receipt"}}
+        subsequent = {models.mail_outbox: {"request", "receipt", "sealed", "sealed_for", "sealed_at"}, models.mail_decisions: {"head_time", "receipt"}}
         for table in PRIVATE:
             original = set(table.c.keys()) - subsequent.get(table, set())
             assert {r[1] for r in db.execute(f"PRAGMA table_info({table.name})")} == original

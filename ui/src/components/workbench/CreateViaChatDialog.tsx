@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, Loader2, Sparkles } from 'lucide-react';
+import { ArrowRight, Clock, Eye, Loader2, Sparkles } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import type { WorkbenchProject } from '../../context/ApiContext';
@@ -9,11 +9,14 @@ import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../ui/dialog';
 import { Select } from '../ui/select';
 import { errorMessage } from '@/lib/errorMessage';
+import { cn } from '@/lib/utils';
 
 export type CreateViaChatKind = 'task' | 'watch';
 
 interface CreateViaChatDialogProps {
   kind: CreateViaChatKind;
+  /** When true, lets the user pick between 定时 and 等一件事 inside the dialog (starting on `kind`). */
+  chooseKind?: boolean;
   onClose: () => void;
 }
 
@@ -22,10 +25,12 @@ interface CreateViaChatDialogProps {
 // "Open chat" button creates a fresh session under the selected project
 // and seeds it with an intent-shaped first user message; the agent
 // finishes the job by calling `vibe task add` / `vibe watch add`.
-export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, onClose }) => {
+export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, chooseKind = false, onClose }) => {
   const { t } = useTranslation();
   const api = useApi();
   const navigate = useNavigate();
+  const [selectedKind, setSelectedKind] = useState<CreateViaChatKind>(kind);
+  const effectiveKind = chooseKind ? selectedKind : kind;
   const [projects, setProjects] = useState<WorkbenchProject[] | null>(null);
   const [projectId, setProjectId] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
@@ -63,18 +68,18 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
     setSubmitting(true);
     setError(null);
     try {
-      const titleKey = kind === 'task' ? 'workbench.createDialog.kindTask' : 'workbench.createDialog.kindWatch';
+      const titleKey = effectiveKind === 'task' ? 'workbench.createDialog.kindTask' : 'workbench.createDialog.kindWatch';
       // Omit agent_backend so the server routes through the default Agent
       // rather than a hard-coded backend.
       const session = await api.createSession({
         project_id: projectId,
-        title: t(`harness.createDialog.${kind === 'task' ? 'kindTask' : 'kindWatch'}`, {
+        title: t(`harness.createDialog.${effectiveKind === 'task' ? 'kindTask' : 'kindWatch'}`, {
           // titleKey is only here so the translation linter doesn't drop it
           defaultValue: t(titleKey, { defaultValue: 'Background work' }),
         }),
       });
       const prompt = t(
-        kind === 'task' ? 'harness.createDialog.promptTask' : 'harness.createDialog.promptWatch',
+        effectiveKind === 'task' ? 'harness.createDialog.promptTask' : 'harness.createDialog.promptWatch',
       );
       // Hand the seed prompt to ChatPage as router state; it replays the
       // message through the fire-and-forget compose path (plain POST →
@@ -115,6 +120,39 @@ export const CreateViaChatDialog: React.FC<CreateViaChatDialogProps> = ({ kind, 
           <div className="h-px w-full bg-border" />
           <p className="text-[11.5px] leading-[1.65] text-muted">{t('harness.createDialog.example')}</p>
         </div>
+
+        {chooseKind && (
+          <div className="flex w-full flex-col gap-1.5">
+            <span className="font-mono text-[10px] font-bold uppercase tracking-[0.16em] text-muted">
+              {t('waits.createDialog.kindLabel')}
+            </span>
+            <div role="radiogroup" aria-label={t('waits.createDialog.kindLabel')} className="grid grid-cols-2 gap-2">
+              {(['task', 'watch'] as const).map((option) => {
+                const active = selectedKind === option;
+                const Icon = option === 'task' ? Clock : Eye;
+                return (
+                  <button
+                    key={option}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={submitting}
+                    onClick={() => setSelectedKind(option)}
+                    className={cn(
+                      'flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-[13px] font-medium transition',
+                      active
+                        ? 'border-mint/50 bg-mint-soft text-mint-ink'
+                        : 'border-edge bg-field text-muted hover:text-foreground',
+                    )}
+                  >
+                    <Icon aria-hidden="true" className="size-4 shrink-0" />
+                    <span>{t(`waits.kind.${option}`)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="flex w-full flex-col gap-1.5">
           <label className="font-mono text-[10px] font-bold uppercase tracking-[0.16em] text-muted">

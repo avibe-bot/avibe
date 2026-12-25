@@ -246,7 +246,6 @@ class GoogleAdapter(ProviderAdapter):
                 translate=translate,
                 successful_wires=request.successful_wires,
                 stream_requests=request.stream_requests,
-                on_upload=request.on_upload,
             )
             del wire, prepared, transformed_messages, loaded_images
             try:
