@@ -838,6 +838,8 @@
     "claudeProcessTerminatedRetryable": "Claude Code quit unexpectedly ({reason}). The conversation is still here; you can retry.",
     "claudeProcessTerminatedResumable": "Claude Code quit unexpectedly ({reason}). The conversation is still here.",
     "claudeProcessTerminatedUnproved": "Claude Code quit unexpectedly ({reason}). It may not remember what was said before; please send your message again.",
+    "backendProcessTerminatedRetryable": "{backend} quit unexpectedly. You can retry.",
+    "backendProcessTerminated": "{backend} quit unexpectedly.",
     "agentPidsLimit": "The shared Agent cgroup recorded a thread/process limit event ({current}/{limit}); concurrent Agent processes may be affected.",
     "agentPidsCurrentUnavailable": "unknown",
     "agentPidsLimitUnavailable": "unknown or unlimited",
