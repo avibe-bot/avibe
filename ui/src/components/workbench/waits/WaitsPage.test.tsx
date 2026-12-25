@@ -15,6 +15,7 @@ import type {
   HarnessWatch,
   WorkbenchEventHandlers,
 } from '../../../context/ApiContext';
+import { ApiError } from '../../../context/ApiContext';
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
 import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import type { Bot } from '@/lib/bots';
@@ -53,6 +54,9 @@ vi.mock('../../../context/ApiContext', async () => {
   );
   return { ...actual, useApi: () => apiRef.current };
 });
+
+const showToast = vi.hoisted(() => vi.fn());
+vi.mock('../../../context/ToastContext', () => ({ useToast: () => ({ showToast }) }));
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -966,6 +970,19 @@ describe('WaitsPage', () => {
     expect(held('task:task_1')).toBe(false);
     expect(held('task:task_2')).toBe(true);
     await act(async () => deleted({ ok: true }));
+  });
+
+  it('says when a change on a row did not reach the server, and leaves a refusal to the request', async () => {
+    const api = createFakeApi();
+    api.setHarnessTaskEnabled.mockRejectedValueOnce(new ApiError('refused', 409, null)).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    apiRef.current = api;
+    renderWaitsPage();
+    await screen.findByText('每日同步检查');
+    const press = () => act(async () => { fireEvent.click(row('task:task_1').getByRole('button', { name: '暂停' })); });
+    await press();
+    expect(showToast).not.toHaveBeenCalled();
+    await press();
+    expect(showToast).toHaveBeenCalledExactlyOnceWith('Failed to fetch', 'error');
   });
 
   it('closes the column when the open one is deleted, and does not go back to one deleted before', async () => {
