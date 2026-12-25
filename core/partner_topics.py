@@ -340,6 +340,11 @@ def settle(conn, turn, rows):
     if not rooms:
         return
     facts = json.loads(turn['terminal_evidence_json'])
+    if facts.get('speaks_by_send'):
+        # Release accepted deliveries; no terminal text or outcome belongs to a topic.
+        for sid, inputs in rooms.items():
+            _defer(conn, _answer(conn, sid, turn['session_id'], inputs, '', silent=True))
+        return
     failed = turn['terminal_outcome'] != 'completed'
     text = facts.get('topic_media_text') or facts.get('result_text') or ''
     silent = not failed and not text and facts.get('intentional_silence')

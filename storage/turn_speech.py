@@ -8,7 +8,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
 from storage.agent_session_rows import is_bot_session, is_bot_session_id
-from storage.models import messages, session_turns, state_meta
+from storage.models import agent_runs, messages, session_turns, state_meta
 from storage.state_switches import _enabled, enabled_switches
 
 
@@ -18,22 +18,39 @@ _SWITCH = 'experimental.speaks_by_send.'
 def _ready() -> bool:
     try:
         from core.speech import _main, speak, spoken
+        from storage.job_watch_privacy import owner_command
         from core.speech_route import send_room
         from storage.agent_messages import speech_stamp
         from storage.message_deliveries import quiet_end
     except ImportError:
         return False
-    return all(callable(f) for f in (_main, speak, spoken, send_room, speech_stamp, quiet_end))
+    return all(callable(f) for f in (_main, speak, spoken, send_room, speech_stamp, quiet_end, owner_command))
+
+
+def in_use(conn: Connection) -> bool:
+    """The last marked Turn can outlive its partner's switch."""
+    from storage.message_deliveries import live_turn_predicate
+
+    switches = select(state_meta.c.value_json).where(state_meta.c.key.op('GLOB')(_SWITCH + '*'))
+    with conn.execute(switches) as rows:
+        if any(_enabled(raw) for raw in rows.scalars()):
+            return True
+    t = session_turns.c
+    live = select(t.id).where(live_turn_predicate(), func.json_type(t.terminal_evidence_json, '$.speaks_by_send') == 'true')
+    return conn.scalar(live.limit(1)) is not None
 
 
 def set_enabled(conn: Connection, session_id: str, enabled: bool) -> None:
     """Internal switch. An idempotent enable must not re-arm the first input."""
     from storage.agent_session_rows import reserve_write_lock
     from storage.message_deliveries import turn_now_iso
+    from storage.rooms_setting import TOPICS_KEY
 
     reserve_write_lock(conn)
     if type(enabled) is not bool or not is_bot_session(conn, session_id) or (enabled and not _ready()):
         raise ValueError('invalid speech setting')
+    if enabled and enabled_switches(conn, {TOPICS_KEY}):
+        raise ValueError('Turn off experimental.topics before enabling partner speech by send.')
     key = _SWITCH + session_id
     if bool(enabled_switches(conn, {key})) == enabled:
         return
@@ -98,6 +115,20 @@ def marked(conn: Connection, turn_id: str) -> bool:
 def read(engine, tid, key):
     with engine.connect() as conn:
         return _facts(conn, tid).get(key) is True
+
+
+def run_outcome(conn: Connection, run_id: str) -> dict | None:
+    from storage.session_delegations import dispatched_turn_query
+
+    turn = conn.execute(dispatched_turn_query(run_id)).mappings().first()
+    if not turn or not json.loads(turn['terminal_evidence_json']).get('speaks_by_send'):
+        return None
+    from core.speech import spoken
+
+    run = conn.execute(select(agent_runs).where(agent_runs.c.id == run_id)).mappings().one()
+    sender = run['source_actor'] if run['source_kind'] == 'agent' else None
+    numbers = [s.number for s in spoken(conn, turn['id']) if sender and s.kind == 'session' and s.destination == sender]
+    return {'handle': run['session_id'].removeprefix('ses_'), 'numbers': numbers, 'addressed': bool(sender)}
 
 
 # Only live calls are process-local. The controller runs the tools and the command

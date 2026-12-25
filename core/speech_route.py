@@ -16,11 +16,15 @@ def shell_call(env, turn_id, call):
     # Only the controller loop installs/removes bindings. Workers take a single
     # snapshot after acquiring the writer. Never hold a lock across execution.
     token = json.dumps([token_hex(16), call.session_id, call.response_id, call.response_seq, call.tool_call_id])
+    from storage import turn_speech
+
+    turn_speech.begin_call(turn_id, call)
     _shells[token] = (turn_id, call)
     try:
         yield {**env, ENV: token}
     finally:
         _shells.pop(token, None)
+        turn_speech.end_call(turn_id, call)
 
 
 def release_shell(env):

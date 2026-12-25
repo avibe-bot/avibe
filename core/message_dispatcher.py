@@ -3198,7 +3198,12 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        topic_private = self._topic_private(context, output_semantics)
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True
+        speech_end = marked and mutates_turn_lifecycle
+        main_notice = marked and canonical_type == 'notify' and output_semantics.metadata.get('event') == 'backend_failure'
+        topic_private = not (speech_end or main_notice) and self._topic_private(context, output_semantics)
+        if speech_end:
+            text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle:
             return None
 
@@ -3317,7 +3322,7 @@ class ConsolidatedMessageDispatcher:
         # (docs/plans/reply-and-turn-end.md, rule 5).
         ends_without_reply = mutates_turn_lifecycle and not (text and text.strip())
         turn_reply: Optional[str] = None
-        if ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
+        if not speech_end and ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
             turn_reply = await self._turn_last_reply(context)
         # Persist the exact terminal body in the Turn snapshot before delivery.
         # A steer accepted after this Turn settles can then complete its Agent Run

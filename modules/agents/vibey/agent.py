@@ -134,7 +134,7 @@ from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
 from modules.im.base import FileAttachment
-from storage import message_deliveries as delivery_store
+from storage import message_deliveries as delivery_store, turn_speech
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.agent_transcript import (
     INPUT_TYPES,
@@ -407,6 +407,10 @@ class VibeyAgent(BaseAgent):
         # Rows this Turn writes are the Turn's Agent's, from its request snapshot, even if the
         # Session's selected Agent changes while it runs.
         self.store.bind_agent(session_id, request.vibe_agent_name, turn_id=turn.turn_id)
+        if await asyncio.to_thread(turn_speech.read, self._engine, turn.turn_id, 'speaks_by_send'):
+            request.context.platform_specific['speaks_by_send'] = True
+        else:
+            request.context.platform_specific.pop('speaks_by_send', None)
         # A transcript resume (a Turn rerun after a restart) gives a job that survived the restart
         # the foreground wait its live call would have, so its real output becomes the call's result.
         resuming = (context.platform_specific or {}).get("vibey_resume") is True
@@ -445,14 +449,20 @@ class VibeyAgent(BaseAgent):
             return
         if turn.stop_requested:
             return await self._settle_stopped(turn)
-        sections, skill_catalog = await self._avibe_sections(request, cwd, model=turn.router.preflight.endpoint.model_id)
+        speaks_by_send = bool(context.platform_specific.get("speaks_by_send"))
+        sections, skill_catalog = await self._avibe_sections(
+            request, cwd, model=turn.router.preflight.endpoint.model_id, speaks_by_send=speaks_by_send,
+        )
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
-        self._start_agent(turn, cwd, environment, offer_reply=offer_reply)
+        offer_reply = await asyncio.to_thread(
+            has_bound_room, self._engine, session_id, include_topics=not speaks_by_send,
+        )
+        self._start_agent(turn, cwd, environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
         prompt_state = (await self._prepare_prompt(
-            turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
+            turn.agent, request, turn.router, sections, files, environment,
+            builtin_agent=builtin_agent, catalog=skill_catalog, speaks_by_send=speaks_by_send,
         )).state
         turn.instructions_notice = prompt_state.notice
         runtime.cwd = cwd
@@ -1369,12 +1379,13 @@ class VibeyAgent(BaseAgent):
         environment: Mapping[str, str],
         *,
         offer_reply: bool,
+        speaks_by_send: bool = False,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, offer_reply=offer_reply,
+            source_filter_hooks=hooks, offer_reply=offer_reply, speaks_by_send=speaks_by_send,
         )
         turn.cwd = cwd
 
@@ -1388,6 +1399,7 @@ class VibeyAgent(BaseAgent):
         *,
         offer_reply: bool,
         source_filter_hooks: LocalFilter | None = None,
+        speaks_by_send: bool = False,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
 
@@ -1401,7 +1413,8 @@ class VibeyAgent(BaseAgent):
 
         agent = Agent(
             session_id=session_id,
-            discard_blank_final=discard_blank_final,
+            discard_blank_final=None if speaks_by_send else discard_blank_final,
+            speaks_by_send=speaks_by_send,
             models=router,
             tools=(),
             hooks=(),
@@ -1421,7 +1434,7 @@ class VibeyAgent(BaseAgent):
         # Job-backed tools receive the loop's tracking wrapper, so Stop kills foreground commands.
         tools = mark_skill_loads(filter_local_tools(
             (
-                *hosted_tools(router, self._gateway_client),
+                *hosted_tools(router, self._gateway_client, speaks_by_send=speaks_by_send),
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
@@ -1437,7 +1450,7 @@ class VibeyAgent(BaseAgent):
     async def _prepare_prompt(
         self, agent: Agent, request: AgentRequest, router: HubModelRouter,
         blocks: Sequence[RenderedPromptBlock], files: Sequence[InstructionFile], environment: Mapping[str, str], *,
-        builtin_agent: bool, persist: bool = True, catalog: Optional[dict] = None,
+        builtin_agent: bool, persist: bool = True, catalog: Optional[dict] = None, speaks_by_send: bool = False,
     ) -> _PreparedPrompt:
         """Read, compare and publish optional prefix state off the loop, once per Turn."""
         # Preview uses the same carry-aware prefix decisions without publishing a capsule.
@@ -1450,6 +1463,7 @@ class VibeyAgent(BaseAgent):
             candidate = candidate_prefix(
                 tuple(agent.tools), endpoint, blocks, files, builtin_agent=builtin_agent,
                 rg=shutil.which("rg", path=environment.get("PATH", "")) is not None, catalog=catalog,
+                speaks_by_send=speaks_by_send,
             )
             previous = self.prompt_snapshots.load(agent.session_id)
             prefix = previous.snapshot.prefix if previous is not None else candidate
@@ -1552,16 +1566,28 @@ class VibeyAgent(BaseAgent):
 
         router = HubModelRouter(no_resolve, self._providers, first=selected)
         cwd = request.working_path
-        sections, _ = await self._avibe_sections(request, cwd, model=selected.endpoint.model_id)
+        def preview_policy():
+            tid = (request.context.platform_specific or {}).get('turn_token')
+            with self._engine.connect() as conn:
+                return turn_speech.marked(conn, tid) if tid else turn_speech.snapshot(conn, session_id, BACKEND) != '{}'
+
+        speaks_by_send = await asyncio.to_thread(preview_policy)
+        sections, _ = await self._avibe_sections(
+            request, cwd, model=selected.endpoint.model_id, speaks_by_send=speaks_by_send,
+        )
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
             request, session_id, router, cwd, environment,
-            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
+            offer_reply=await asyncio.to_thread(
+                has_bound_room, self._engine, session_id, include_topics=not speaks_by_send,
+            ),
+            speaks_by_send=speaks_by_send,
         )
         prepared = await self._prepare_prompt(
-            agent, request, router, sections, files, environment, builtin_agent=builtin_agent, persist=False,
+            agent, request, router, sections, files, environment,
+            builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
         )
         return agent, router, prepared
 
@@ -1584,7 +1610,8 @@ class VibeyAgent(BaseAgent):
                 # Delivered at the end of the run, which decides how the Turn settles.
                 run.final_row = event.message_id
             elif event.superseded:
-                await self._emit_reply(run, event.message_id)
+                if not run.request.context.platform_specific.get('speaks_by_send'):
+                    await self._emit_reply(run, event.message_id)
             else:
                 await self._emit_narration(run, event.message_id)
         elif isinstance(event, ToolStarted):
@@ -1676,6 +1703,16 @@ class VibeyAgent(BaseAgent):
         origin = cause.origin if cause is not None else None
         source = cause is not None and cause.origin == "source"
         final = run.responses.get(run.final_row) if run.final_row else None
+        if context.platform_specific.get('speaks_by_send') and (final or not run.stop_requested):
+            if final and run.stop_requested and reason == 'aborted':
+                reason = 'completed'
+            if reason not in _COMPLETED or (final and final.stop_reason == 'length'):
+                kind = kind or ('length' if final and final.stop_reason == 'length' else None)
+                self._log_failure(run, reason, kind, origin, diagnostic)
+                return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal,
+                                        source=source, cause=run.refusal_cause if run.refusal else None)
+            return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
+                                                  request=request, output=terminal_output_for(request))
         if final is not None:
             if run.stop_requested and reason == "aborted":
                 reason = "completed"
@@ -2340,7 +2377,7 @@ class VibeyAgent(BaseAgent):
         return strip_silent_blocks(value)
 
     async def _avibe_sections(
-        self, request: AgentRequest, cwd: str, *, model: str,
+        self, request: AgentRequest, cwd: str, *, model: str, speaks_by_send: bool = False,
     ) -> tuple[list[RenderedPromptBlock], Optional[dict]]:
         """Avibe's injected prompt sections, for the model the Turn's route resolved, and the skill catalog they offered.
 
@@ -2377,6 +2414,7 @@ class VibeyAgent(BaseAgent):
                 skills_project_base=managed_skill_project_base(context),
                 skill_catalog_sink=skill_catalog_sink,
                 model=model,
+                speaks_by_send=speaks_by_send,
             )
 
         sections = await asyncio.to_thread(build)
@@ -2511,6 +2549,7 @@ class VibeyAgent(BaseAgent):
         else:
             event = Narration(
                 body,
+                process_only=bool((run.request.context.platform_specific or {}).get('speaks_by_send')),
                 citations=citations,
                 output=MessageOutput(completes_turn=False, completes_run=False, persisted_row_id=row_id),
             )
@@ -2800,7 +2839,7 @@ class VibeyAgent(BaseAgent):
         # Watch/Task-only failures are routed by Harness as before. An exhausted
         # empty reply to a person who steered such a Turn also owes them a notice.
         direct_empty = bool(
-            kind == "empty_response" and turn_id
+            not context.platform_specific.get("speaks_by_send") and kind == "empty_response" and turn_id
             and await turn_owes_direct_reply(context, self._engine, turn_id)
         )
         if direct_empty:
@@ -2816,7 +2855,9 @@ class VibeyAgent(BaseAgent):
             request=request,
             output=output,
             cause=cause,
-            notify_conversation=direct_empty and bool(harness_failure_origin_run_id(context)),
+            notify_conversation=bool(context.platform_specific.get("speaks_by_send")) or (
+                direct_empty and bool(harness_failure_origin_run_id(context))
+            ),
         )
 
     async def _fail_preflight(self, request: AgentRequest, error: BaseException) -> None:

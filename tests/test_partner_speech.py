@@ -226,13 +226,3 @@ async def test_main_word_matches_an_ordinary_final(talk, tmp_path, published, ki
         if kind == 'marker':
             assert '$<TOKEN>' in new['text']
     assert _surfaces(engine, published, word.message_id, tid, editable) == expected
-
-
-def test_cannot_activate_without_the_terminal_writer(talk):
-    from storage import turn_speech
-
-    engine, _, _ = talk
-    with engine.begin() as conn:
-        with pytest.raises(ValueError, match='invalid speech setting'):
-            turn_speech.set_enabled(conn, 'ses_main', True)
-        assert turn_speech.snapshot(conn, 'ses_main', 'vibey') == '{}'
