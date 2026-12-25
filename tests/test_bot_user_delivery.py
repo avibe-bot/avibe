@@ -21,6 +21,7 @@ import pytest
 
 from core import internal_server
 from core.services.agent_steering import SteerOutcome, result as steer_result
+from core.session_turns import SessionTurnManager
 from storage import message_deliveries, messages_service
 from storage.db import create_sqlite_engine
 from tests.test_internal_server import _build_controller_double, _reserve_submission
@@ -342,7 +343,8 @@ def test_controller_read_before_queue_delete_cannot_start_withdrawn_send(isolate
 
     _, sid = _make_session(tmp_path, agent_backend="claude")
     controller = _build_controller_double()
-    manager = controller.session_turns
+    # The stand-in carries a mock here, which create_app replaces. Give it the real one before patching.
+    manager = controller.session_turns = SessionTurnManager(controller)
     submit = manager.submit
     removed = []
     started = []
