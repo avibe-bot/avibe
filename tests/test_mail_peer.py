@@ -571,7 +571,7 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT peer_instance_id,peer_message_id,claimed_date FROM mail_letters").fetchall() == [(None,) * 3] * 2
-        subsequent = {models.mail_outbox: {"request", "receipt", "sealed", "sealed_for", "sealed_at"}, models.mail_decisions: {"head_time", "receipt"},
+        subsequent = {models.mail_outbox: {"request", "receipt", "sealed", "sealed_for", "sealed_at", "stranger"}, models.mail_decisions: {"head_time", "receipt"},
                       models.mail_pins: {"key_since"}}
         for table in PRIVATE:
             original = set(table.c.keys()) - subsequent.get(table, set())

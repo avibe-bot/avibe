@@ -32,7 +32,7 @@ def due(now):
 def expire(conn, now):
     ids = list(conn.scalars(due(now)))
     if ids:
-        silent = letters.c.id.in_(ids) & (letters.c.quiet == "blocked")
+        silent = letters.c.id.in_(ids) & letters.c.quiet.is_not(None)
         for table in (mail_numbers, refs):
             conn.execute(table.delete().where(table.c.row_id.in_(select(letters.c.id).where(silent))))
         conn.execute(letters.delete().where(silent))

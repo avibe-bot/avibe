@@ -161,6 +161,7 @@ class Outgoing:
     row_id: str
     waiting_since: str
     attempted_at: str | None = None
+    stranger: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

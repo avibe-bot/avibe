@@ -25,6 +25,7 @@ from core import mail, mail_key_notices, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
+from core.mail_stranger_exchange import Hand, StrangerExchange
 from core.mail_exchange_work import binding_tag, read_marker
 from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
 from core.mail_pins import Binding, Peer
@@ -260,11 +261,13 @@ class _Round:
         self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
+        self.strangers = StrangerExchange(self)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
         self.target: Address | None = None
         self.author: str | None = None
+        self.stranger = False
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
             self.generation = open_generation(conn)
@@ -602,7 +605,7 @@ class _Round:
                                  content=b"\0", config=self.config)
 
     def preflight(self, session_id, address, subject, body, reply_to) -> None:
-        self.target, self.author = self.commit(
+        self.target, self.author, self.stranger = self.commit(
             self.store.preflight, session_id, address, subject, body, reply_to=reply_to)
 
     def unqueued(self, outcome: Outcome) -> Result:
@@ -612,8 +615,11 @@ class _Round:
         if self.author and peer.instance_id != self.author:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
-        queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
-                             from_pin=from_pin)
+        if self.stranger:
+            queued = self.commit(self.store.queue_stranger, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
+        else:
+            queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to,
+                                 from_pin=from_pin)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -623,6 +629,8 @@ class _Round:
         # from a historical alias; both current indexes must agree.
         with config_file_lock():
             self.preflight(session_id, address, subject, body, reply_to)
+            if self.stranger:
+                return self.unqueued(Outcome.UNAVAILABLE)  # Only the directory knows who that is.
             with self.engine.connect() as conn:
                 peer = mail_pins._pin(conn, self.binding, self.author)
                 if not peer or conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
@@ -638,7 +646,7 @@ class _Round:
         if len(recent) >= 10:
             raise MailError("rate_limited", retry_after=max(1, int(recent[0] - _now()) + 1))
         try:
-            peer = self.relay.lookup(instance_id=self.author)
+            peer = self.relay.lookup(instance_id=self.author) if self.author else self.relay.lookup(label=self.target.label)
             self.validate_target(peer)
             result = self.enqueue(session_id, peer, subject, body, reply_to)
         except (RelayError, MailError, LookupError, custody.MailCustodyError) as exc:
@@ -700,7 +708,8 @@ class _Round:
                     raw = custody.decode_field(sealed, len(sealed) * 3 // 4)
                     if not self.commit(self.store.save_seal, letter_id, peer, raw):
                         return
-                self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write)
+                self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write,
+                                stranger=status.stranger)
                 self.commit(self.store.finish, letter_id)
                 return
             except _NotWaiting:
@@ -838,6 +847,8 @@ class _Round:
         if not self.network_failed:
             self.work("friends", self.friends.run)
         self.work("outbox", self.outbox)
+        if not self.network_failed and not service.submitting.is_set():
+            self.work("strangers", self.strangers.run)
         if not self.network_failed:
             self.work("expiry", self.expire)
         return None
@@ -869,7 +880,8 @@ class MailExchange:
         self.delays: dict[tuple, _Delay] = {}
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
-        self.cleanup_at = self.quiet_until = 0.0
+        self.cleanup_at = self.quiet_until = self.strangers_at = 0.0
+        self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.lane_busy = False
         self._scope = None
@@ -910,7 +922,8 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = 0
+            self.strangers = None
             self.failures = 0
             self.delays.clear()
             self.limits.clear()
@@ -923,6 +936,7 @@ class MailExchange:
             self.delays = {key: delay for key, delay in self.delays.items() if not delay.network}
         if wake and self.polled_at is not None:
             self.next_pull = 0  # Only the ordinary poll. Leave every failure and rate deadline intact.
+            self.strangers_at = 0  # A ring says that something waits, not in which lane.
         if _future(self.retry_at):
             return None
         try:

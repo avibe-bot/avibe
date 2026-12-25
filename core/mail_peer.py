@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
@@ -27,7 +27,7 @@ from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import (
     mail_decisions as decisions, mail_held as held, mail_letters as letters, mail_open_limits as limits,
-    mail_friends as friends, mail_numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_friends as friends, mail_known as known, mail_numbers, mail_outbox as outbox, mail_peer_refs as refs,
 )
 
 PEER_HOURLY = 30
@@ -93,6 +93,11 @@ class Queued:
 
 def _ref_scope(binding: Binding, peer_id: str) -> dict[str, str]:
     return {**asdict(binding), "peer_instance_id": peer_id}
+
+
+def stranger_scope(peer: Peer) -> str:
+    """Threads with a stranger hold for one instance AND one key. No instance ID has a `#`."""
+    return f"{peer.instance_id}#{peer.key_id}"
 
 
 def _reference(conn: Connection, scope: dict[str, str], wire_id: str | None):
@@ -348,8 +353,11 @@ class PeerMailStore:
             return result
 
     def preflight(self, session_id: str, address: Address | None, subject: str, body: str,
-                  *, reply_to: str | None = None) -> tuple[Address, str]:
-        """Fix the friend's instance before any directory call. An answer follows its author."""
+                  *, reply_to: str | None = None) -> tuple[Address, str | None, bool]:
+        """Fix the friend's instance before any directory call. An answer follows its author.
+
+        The last value says that it goes as a stranger's letter. Then the instance of a
+        first letter is still open: the directory names it once, before it is queued."""
         with self.store._connection(history=True) as conn:
             author = None
             if reply_to is not None:
@@ -375,8 +383,15 @@ class PeerMailStore:
                 friend = self._friend(conn, author)
             else:
                 friend = mail_friends.resolve(conn, self.binding, address.label)
+            if self._stranger(conn, friend):
+                return address, author, True
             self._require_friend(friend, address.label)
-            return address, friend.instance_id
+            return address, friend.instance_id, False
+
+    @staticmethod
+    def _stranger(conn: Connection, friend) -> bool:
+        """A friend whose key changed, or whose answer is due, is none: that way has its own words."""
+        return (not friend or friend.state not in ("friend", "stopped", "asked")) and mail_names.strangers_released(conn)
 
     @staticmethod
     def _require_friend(friend, label: str) -> None:
@@ -406,6 +421,9 @@ class PeerMailStore:
         thread_id = wire_thread = message_id
         if reply_to is not None:
             scope = _ref_scope(self.binding, instance_id) if instance_id else asdict(self.binding)
+            held_by = conn.scalar(select(refs.c.peer_instance_id).filter_by(**asdict(self.binding), row_id=reply_to))
+            if instance_id and held_by and held_by.partition("#")[0] == instance_id:
+                scope["peer_instance_id"] = held_by  # It may have come as a stranger's letter.
             exchanged = select(refs.c.row_id).filter_by(**scope).where(refs.c.row_id == letters.c.id).exists()
             parent = conn.execute(select(
                 letters.c.hops, letters.c.message_id, letters.c.peer_message_id, letters.c.thread_id, letters.c.to_addr, letters.c.from_addr, letters.c.read_at,
@@ -465,6 +483,25 @@ class PeerMailStore:
                 return self._queue(conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body)
         raise MailError("key_changed")
 
+    def queue_stranger(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
+                       *, reply_to: str | None = None) -> Queued:
+        """To an Avibe that is no friend. The pair of this moment is the one it is for."""
+        with self.store._connection(write=True, history=True) as conn:
+            validate_peer(peer, self.binding, self.local_label)
+            if blocked(conn, self.binding, peer.instance_id):
+                raise MailError(mail_holds.BLOCKED)
+            friend = self._friend(conn, peer.instance_id)
+            if not self._stranger(conn, friend):
+                self._require_friend(friend, peer.label)
+                raise MailError("changed")
+            envelope, qualified, wire_parent, wire_thread = self._draft(
+                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id)
+            queued = self._queue(conn, peer, None, envelope, qualified, wire_parent, wire_thread, body)
+            conn.execute(insert(known).values(**asdict(self.binding), bot=envelope.from_bot, who=peer.instance_id,
+                         key_id=peer.key_id, since=envelope.date).on_conflict_do_update(set_=dict(
+                             key_id=peer.key_id, since=envelope.date), where=known.c.key_id != peer.key_id))
+            return queued
+
     def _queue(self, conn, peer, friend, envelope, qualified, wire_parent, wire_thread, body) -> Queued:
         # Freeze wire references so purging the parent cannot change a retry.
         uid = envelope.id
@@ -478,7 +515,8 @@ class PeerMailStore:
         conn.execute(outbox.insert().values(
             **asdict(self.binding), letter_id=queued.letter_id, row_id=uid, state=queued.state,
             target_id=peer.instance_id, queued_at=envelope.date, waiting_since=envelope.date,
-            peer_json=json.dumps(asdict(peer)), request=friend.request, receipt=secrets.token_urlsafe(32),
+            peer_json=json.dumps(asdict(peer)), request=friend.request if friend else queued.letter_id,
+            receipt=secrets.token_urlsafe(32), stranger=None if friend else True,
             wire_parent=wire_parent, wire_thread=wire_thread,
         ))
         return queued
@@ -492,7 +530,8 @@ class PeerMailStore:
         """Only a direct command result acknowledges a failure, never a service read."""
         with self.store._connection(history=session_id is not None) as conn:
             c = outbox.c
-            query = select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at).where(
+            query = select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at,
+                           func.coalesce(c.stranger, False).label("stranger")).where(
                 c.letter_id == letter_id)
             if session_id is None:
                 query = query.where(c.backend_origin.is_(None) | ((c.backend_origin == self.binding.backend_origin) &
@@ -518,7 +557,8 @@ class PeerMailStore:
     def last_accepted(self) -> datetime | None:
         """Newest acceptance awaiting a possible failure note for this binding."""
         with self.store._connection() as conn:
-            stamp = conn.scalar(select(outbox.c.accepted_at).filter_by(**asdict(self.binding), state="accepted")
+            # Nothing ever comes back for a stranger's letter.
+            stamp = conn.scalar(select(outbox.c.accepted_at).filter_by(**asdict(self.binding), state="accepted", stranger=None)
                                 .order_by(outbox.c.accepted_at.desc()).limit(1))
             return datetime.fromisoformat(stamp) if stamp else None
 
@@ -544,6 +584,8 @@ class PeerMailStore:
         """A retry cannot cross a friendship or substitute a different writing name."""
         if mail_names.recipient(conn, letter.from_addr.partition("@")[0]) != letter.from_bot:
             return None
+        if row.stranger:
+            return Peer(**json.loads(row.peer_json)).keys() if mail_names.strangers_released(conn) else None
         friend = self._friend(conn, row.target_id)
         if not friend or friend.state not in ("stopped", "friend") or row.request != friend.request:
             return None
@@ -583,7 +625,7 @@ class PeerMailStore:
             if pair is None:
                 mail.outbox_end(conn, target, "withdrawn")
                 return None
-            if directory.keys() != pair or not self._follow(conn, directory):
+            if directory.keys() != pair or not (row.stranger or self._follow(conn, directory)):
                 mail.outbox_end(conn, target, "key_changed")
                 return None
             reusable = row.sealed and row.sealed_at and row.sealed_for == directory.key_id
@@ -597,11 +639,13 @@ class PeerMailStore:
             name = letter.from_addr.partition("@")[0]
             # A relay may accept a send whose response is lost. A reply can
             # arrive before finish(), so install the mapping before the attempt.
-            conn.execute(insert(refs).values(**_ref_scope(self.binding, directory.instance_id),
+            scope = stranger_scope(directory) if row.stranger else directory.instance_id
+            conn.execute(insert(refs).values(**_ref_scope(self.binding, scope),
                          row_id=row.row_id, wire_id=letter.message_id).on_conflict_do_nothing())
             return build_content(Content(
                 name, letter.to_bot.partition("@")[0], letter.subject, letter.date, letter.hops,
-                letter.message_id, row.wire_parent, row.wire_thread, letter.body, self.local_label, row.request, row.receipt,
+                letter.message_id, row.wire_parent, row.wire_thread, letter.body, self.local_label, row.request,
+                None if row.stranger else row.receipt, type="stranger" if row.stranger else "letter",
             ))
 
     def save_seal(self, letter_id: str, peer: Peer, sealed: bytes) -> bool:
@@ -719,7 +763,7 @@ class PeerMailStore:
         c = outbox.c
         scope = asdict(self.binding)
         now = mail._now()
-        due = select(c.letter_id, c.row_id, c.accepted_at).filter_by(**scope, state="accepted").where(
+        due = select(c.letter_id, c.row_id, c.accepted_at).filter_by(**scope, state="accepted", stranger=None).where(
             c.accepted_at <= (now - timedelta(days=14)).isoformat()).order_by(c.accepted_at).limit(64)
         with self.store._connection() as conn:
             if not conn.execute(due.limit(1)).first():

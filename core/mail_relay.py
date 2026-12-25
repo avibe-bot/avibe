@@ -88,6 +88,16 @@ class Row:
 
 
 @dataclass(frozen=True)
+class Stranger:
+    """Who wrote it is known only from the sealed letter, never from the relay."""
+
+    id: str
+    lease_token: str
+    key_id: str
+    letter: dict[str, str] | None = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Pull:
     letters: tuple[Row, ...]
     poll_after_seconds: int
@@ -190,6 +200,14 @@ def _row(value, key_id: str) -> Row:
                None if request else _mark(value["sender"]), value.get("same_owner"))
 
 
+def _stranger(value, key_id: str) -> Stranger:
+    outer, inner = {"id", "lease_token", "key_id"}, {"letter_id", "sealed"}
+    _require(isinstance(value, _Object) and outer <= value.keys() <= outer | inner and value.repeated <= inner)
+    _require(value["key_id"] == key_id)
+    letter = None if value.repeated else custody.filter_untrusted_letter({k: value.get(k) for k in inner})
+    return Stranger(_uuid(value["id"]), _uuid(value["lease_token"]), key_id, letter)
+
+
 def _batch(obj, key):
     values = obj[key]
     _require(type(values) is list and len(values) <= BATCH)
@@ -200,7 +218,7 @@ def _error(status, obj, action, retry):
     # A pre-relay backend can return an HTML 404. Only an exact negative
     # directory answer may ever cause a refusal or a permanent send failure.
     if status == 404:
-        if action in ("send", "lookup") and obj == {"error": "no_mailbox"} and not obj.repeated:
+        if action.removeprefix("strangers/") in ("send", "lookup") and obj == {"error": "no_mailbox"} and not obj.repeated:
             return RelayError(Failure.NO_MAILBOX)
         return RelayError(Failure.ABSENT)
     known = {400: [Failure.INVALID], 401: [Failure.UNAUTHORIZED], 403: [Failure.FORBIDDEN],
@@ -213,6 +231,7 @@ def _error(status, obj, action, retry):
             _exact(obj, "error", "friends_state")
             return RelayError(Failure.FRIENDS, friends_state=_friends_state(obj["friends_state"]))
     conflicts = [Failure.REBIND]
+    action = action.removeprefix("strangers/")
     if action in ("put", "delete", "pull", "send", "ack", "refuse"):
         conflicts.append(Failure.STATE)
     if action == "put":
@@ -413,9 +432,10 @@ class Relay:
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"friends": PULL_BYTES, "send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(action, 2048)
+        cap = {"friends": PULL_BYTES, "send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
+            action.removeprefix("strangers/"), 2048)
         _require(not data or len(data) <= cap)
-        deadline = time.monotonic() + (_PULL_DEADLINE if action == "pull" else _DEADLINE)
+        deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _DEADLINE)
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
         self.check()
@@ -446,7 +466,8 @@ class Relay:
                     status = response.status
                     try:
                         # NOTES carries up to two full, independently capped batches.
-                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "notes": 32_768}.get(action, 16_384)
+                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "notes": 32_768}.get(
+                            action.removeprefix("strangers/"), 16_384)
                         obj = _read(response, limit, deadline)
                     except (RelayError, OSError, http.client.HTTPException):
                         if status == 404:
@@ -454,7 +475,7 @@ class Relay:
                         raise
                     if time.monotonic() >= deadline:
                         raise RelayError(Failure.NETWORK)
-                    if status == 200 or (status == 409 and action in ("ack", "refuse") and "results" in obj):
+                    if status == 200 or (status == 409 and action in ("ack", "refuse", "strangers/ack") and "results" in obj):
                         return status, obj
                     delay = response.getheader("Retry-After", "")
                     retry = min(int(delay.lstrip("0")[:5] or "0"), 3600) if re.fullmatch("[0-9]+", delay) else 0
@@ -483,10 +504,11 @@ class Relay:
     def lookup(self, *, label: str | None = None, instance_id: str | None = None) -> Peer:
         return self.lookup_entry(label=label, instance_id=instance_id)[0]
 
-    def lookup_entry(self, *, label: str | None = None, instance_id: str | None = None) -> tuple[Peer, bool | None]:
+    def lookup_entry(self, *, label: str | None = None, instance_id: str | None = None,
+                     action: str = "lookup") -> tuple[Peer, bool | None]:
         _require((label is None) != (instance_id is None))
         selector = {"label": label} if label is not None else {"instance_id": instance_id}
-        _, obj = self._call("lookup", selector)
+        _, obj = self._call(action, selector)
         _require(isinstance(obj, _Object))
         claim = None
         if "same_owner" in obj:
@@ -504,6 +526,10 @@ class Relay:
             raise RelayError(Failure.PROTOCOL) from None
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
         return Peer(**obj), claim
+
+    def lookup_stranger(self, instance_id: str) -> Peer:
+        """On a budget of its own: checking strangers must not use up what writing to friends needs."""
+        return self.lookup_entry(instance_id=instance_id, action="strangers/lookup")[0]
 
     def compare_friends(self, state: str, marks: set[Mark]) -> tuple[set[Mark], set[Mark]]:
         _, obj = self._call("friends", dict(state=state, all=[vars(m) for m in sorted(marks)]))
@@ -531,15 +557,33 @@ class Relay:
         _require(len(rows) == len({row.id for row in rows}) == len({row.lease_token for row in rows}))
         return Pull(rows, delay)
 
-    def send(self, key_id: str, peer: Peer, letter_id: str, sealed: str, *, before_write=None, request: bool = False) -> None:
+    def send(self, key_id: str, peer: Peer, letter_id: str, sealed: str, *, before_write=None, request: bool = False,
+             stranger: bool = False) -> None:
         payload = dict(key_id=key_id, recipient_id=peer.instance_id, recipient_key_id=peer.key_id,
                        letter_id=letter_id, sealed=sealed)
         if request:
             custody.decode_field(sealed, 4144)
             payload["request"] = True
-        _, obj = self._call("send", payload, before_write=before_write)
+        _, obj = self._call("strangers/send" if stranger else "send", payload, before_write=before_write)
         _exact(obj, "accepted")
         _require(obj["accepted"] is True)
+
+    def pull_strangers(self, key_id: str) -> tuple[tuple[Stranger, ...], int]:
+        """Asking is what lets strangers write here."""
+        _, obj = self._call("strangers/pull", {"key_id": key_id})
+        _exact(obj, "letters", "poll_after_seconds")
+        delay = obj["poll_after_seconds"]
+        _require(type(delay) is int and 10 <= delay <= 3600)
+        rows = tuple(_stranger(value, key_id) for value in _batch(obj, "letters"))
+        _require(len(rows) == len({row.id for row in rows}))
+        return rows, delay
+
+    def ack_strangers(self, key_id: str, rows: list[Stranger]) -> None:
+        """A row handed out again in the meantime comes back, and its decision is on record."""
+        _require(1 <= len(rows) <= BATCH)
+        _, obj = self._call("strangers/ack", dict(key_id=key_id, rows=[dict(id=r.id, lease_token=r.lease_token) for r in rows]))
+        _exact(obj, "results")
+        _require([r.get("id") for r in _batch(obj, "results")] == [r.id for r in rows])
 
     def settle(self, key_id: str, batch: list[Receipt]) -> set[str]:
         """Return the stale row IDs. Never rebind one result to a different lease."""
