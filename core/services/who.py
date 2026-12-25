@@ -1249,7 +1249,7 @@ class Roster:
         ]
         batch = _DetailBatch()
         self._prefetch_sessions(candidates)
-        valid_rows = [self._sessions[sid] for sid in candidates if sid in self._sessions]
+        valid_rows = [row for sid in candidates if (row := self._sessions.get(sid)) is not None]
         self._prefetch_own(valid_rows, batch)
         fresh_sids = {
             row["id"] for row in valid_rows if (own := self.own(row, _batch=batch)) and not own["possibly_stale"]

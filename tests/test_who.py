@@ -1255,9 +1255,11 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
     assert code == 1 and json.loads(err)["error"] == 'No Bot or Session "nosuch".'
 
     # 4. --q searches ALL visible 24h Sessions (not capped at 100), matches title/doing/project/matters,
-    #    excludes `last` reply, raw messages, and private topics!
+    #    excludes `last` reply, raw messages, and private topics, and skips dangling live Runs without a Session!
     with BotService() as bots, bots.engine.begin() as conn:
         message(conn, "ses_6h", "m_reply_only", "result", "reply-only-needle", recent_2h)
+        # Dangling live Run pointing to a deleted Session must not crash search.
+        run(conn, "r_dangling", "ses_deleted_missing", "agent_run", "running", None)
         # Seed 105 newer Sessions so a 106th Session with "beyondcap" in its title sits past the 100-row --all cap.
         for i in range(105):
             sid = f"ses_pad_{i:03d}"
@@ -1294,7 +1296,11 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
     help_text = who_parser.format_help()
     assert "ADDRESS: one Bot (product)" in help_text and "active in the last 24 hours" in help_text
 
-    # 7. _fast_cli falls back to slow path on exit code 2 for `vibe who`.
+    # 7. _fast_cli falls back to slow path on exit code 2 for `vibe who`, and warm fast dispatch
+    #    returns plain stderr for not_found without --json (JSON with --json).
+    import asyncio
+    from types import SimpleNamespace
+    from core.handlers.cli_requests import handle_fast_cli_dispatch
     from vibe import _fast_cli
 
     monkeypatch.setattr(_fast_cli, "_fast_path_disabled", lambda: False)
@@ -1305,3 +1311,17 @@ def test_who_address_q_compact_all_and_six_hour_headings(tmp_path, monkeypatch, 
         lambda *_a, **_k: (200, json.dumps({"version": _fast_cli.FAST_CLI_VERSION, "exit_code": 2, "stdout": "", "stderr": "old"})),
     )
     assert _fast_cli._try_fast_dispatch(["who", "product"]) is None
+
+    with BotService() as bots:
+        warm_controller = SimpleNamespace(
+            _fast_cli_stores=SimpleNamespace(read_only_session_engine=bots.engine),
+        )
+        base_req = {
+            "version": _fast_cli.FAST_CLI_VERSION,
+            "avibe_home": str(tmp_path.resolve()),
+            "caller_env": {"AVIBE_SESSION_ID": "ses_6h"},
+        }
+        status, resp = asyncio.run(handle_fast_cli_dispatch(warm_controller, {**base_req, "argv": ["who", "nosuch"]}))
+        assert status == 200 and resp["exit_code"] == 1 and resp["stderr"] == 'No Bot or Session "nosuch".\n'
+        status, resp = asyncio.run(handle_fast_cli_dispatch(warm_controller, {**base_req, "argv": ["who", "nosuch", "--json"]}))
+        assert status == 200 and resp["exit_code"] == 1 and json.loads(resp["stderr"])["error"] == 'No Bot or Session "nosuch".'
