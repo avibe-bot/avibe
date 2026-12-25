@@ -1178,6 +1178,25 @@ def test_unapproved_distinguishes_held_suspended_process_from_running_and_record
     assert obs_held["post_spawn_log_lines"] == []
     assert obs_held["core_services_ui_agent_windows"] == ["CoreServicesUIAgent(500,front=true):[Avibe]"]
 
+    # 1b. Incomplete/invalid CPU evidence (`["-", "0:00.00"]` or `["0:00.00", "-", "0:00.00"]`) must NEVER classify as held.
+    bad_cpu_snap = [held_snap[0], {**held_snap[1], "cputime": "-", "cputime_seconds": None}]
+    for seq, mono in (
+        ([bad_cpu_snap, held_snap], [0.0, 0.5, 1.0]),
+        ([held_snap, bad_cpu_snap, held_snap], [0.0, 0.4, 0.8, 1.2]),
+    ):
+        with (
+            mock.patch.object(gate, "_ps_diag_snapshot", side_effect=seq),
+            mock.patch.object(gate, "_window_snapshot", return_value="CoreServicesUIAgent(500,front=true):[Avibe];"),
+            mock.patch.object(gate.time, "monotonic", side_effect=mono),
+            mock.patch.object(gate.time, "sleep"),
+        ):
+            obs_incomplete = gate._observe_unapproved_post_exit(
+                "way_back_unapproved_exits_cleanly", sub_root, 100, {200}, home=home, observe_seconds=1.0, poll_interval=0.4
+            )
+        assert obs_incomplete["hard_case_outcome"] == "started_by_itself_hard_case_not_seen"
+        assert obs_incomplete["hard_case_observed"] is False
+        assert obs_incomplete["saw_invalid_cputime"] is True
+
     # 2. If CPU time grows across samples, classify as started_by_itself_hard_case_not_seen (never held).
     running_snap = [
         held_snap[0],
@@ -1247,6 +1266,31 @@ def test_unapproved_distinguishes_held_suspended_process_from_running_and_record
     assert timeout_err.value.detail["post_spawn_log_lines"] == ['2026-12-25T11:15:17Z runtime.prepare app="0.1.0" outcome="reused"']
     assert timeout_err.value.detail["desktop_samples"] == {"2799": "Call graph:\n  1000 start"}
 
+    # 4b. When /ready stays 503 throughout, timeout diagnostics still collect /health and /api/version probes.
+    with (
+        mock.patch.object(gate, "_ps_diag_snapshot", return_value=running_snap),
+        mock.patch.object(gate.base, "pid_alive", return_value=True),
+        mock.patch.object(gate.rc8, "_probe_ready_status", return_value=(503, {})),
+        mock.patch.object(
+            gate.intel_smoke,
+            "local_json",
+            side_effect=lambda p: {"managed_by": "desktop", "current": orig_spec.package_version} if p == "/api/version" else {"status": "ok"},
+        ),
+        mock.patch.object(gate, "_window_snapshot", return_value=""),
+        mock.patch.object(gate, "_read_quarantine_xattr", return_value="0081;1;Safari;"),
+        mock.patch.object(gate, "_sample_pid_head", return_value="Call graph:\n  1000 start"),
+        mock.patch.object(gate.time, "monotonic", side_effect=[0.0, 0.5, 2.0]),
+        mock.patch.object(gate.time, "sleep"),
+        pytest.raises(gate.GateError) as err_503,
+    ):
+        gate._wait_auto_restored_ready(
+            "way_back_unapproved_exits_cleanly", orig, orig_spec, sub_root, app_dest, 100, {200}, 2799, set(), home=home, timeout=1.0, poll_interval=0.5
+        )
+    assert err_503.value.code == "way_back_unapproved_exits_cleanly_auto_restored_ready_timeout"
+    assert err_503.value.detail["last_ready_probe"] == {"http_status": 503, "ready": None, "desktop_runtime_id": None}
+    assert err_503.value.detail["last_health_probe"] == {"status": "ok"}
+    assert err_503.value.detail["last_version_probe"] == {"managed_by": "desktop", "current": orig_spec.package_version}
+
     # 5. Single-row selection runs only way_back_unapproved_exits_cleanly, marks omissions, and rejects invalid rows.
     with pytest.raises(gate.GateError) as bad_row:
         gate.run_rollback("gh-v3.2.15rc21", "gh-v3.2.15rc22", tmp_path / "bad", tmp_path / "dl", token=None, rollback_row="bogus")
@@ -1290,12 +1334,37 @@ def test_unapproved_distinguishes_held_suspended_process_from_running_and_record
     last_line = capsys.readouterr().out.strip().splitlines()[-1]
     assert "single row only: way_back_unapproved_exits_cleanly; 6 rows omitted" in last_line
 
-    # 6. Held process with Gatekeeper prompt: clicking Open wakes it and passes; failed click fails loudly with diag.
+    # 5b. Failing single-row run AND pre-row failure both preserve selected_row/omitted_rows in JSON and last stdout line.
+    for ev_name, extract_side_effect, row_side_effect, expected_err in (
+        ("ev-single-fail", None, gate.GateError("way_back_unapproved_exits_cleanly_gatekeeper_open_click_failed", "product_failure"), "rollback_rows_failed"),
+        ("ev-single-prerow-fail", gate.GateError("dmg_download_failed", "product_failure"), None, "dmg_download_failed"),
+    ):
+        ev_fail = tmp_path / ev_name
+        monkeypatch.setattr(sys, "argv", ["prog", "--case", "rollback", "--evidence-dir", str(ev_fail)])
+        with (
+            mock.patch.object(gate, "_extract_signed_app", return_value=ref, side_effect=extract_side_effect),
+            mock.patch.object(gate, "_ps_diag_snapshot", return_value=[]),
+            mock.patch.object(gate, "_run_rollback_unapproved_exits_cleanly_row", side_effect=row_side_effect),
+            mock.patch.object(gate, "_run_rollback_way_back_row") as other_wb_f,
+        ):
+            assert gate.main() == 1
+        assert other_wb_f.call_count == 0
+        v_fail = json.loads((ev_fail / "verdict.json").read_text(encoding="utf-8"))
+        assert v_fail["status"] == "fail"
+        assert v_fail["error_code"] == expected_err
+        assert v_fail["result"]["selected_row"] == "way_back_unapproved_exits_cleanly"
+        assert len(v_fail["result"]["omitted_rows"]) == 6
+        fail_last_line = capsys.readouterr().out.strip().splitlines()[-1]
+        assert f"rollback gate fail ({expected_err}): single row only: way_back_unapproved_exits_cleanly; 6 rows omitted" == fail_last_line
+
+    # 6. Strict CPU token parser + Gatekeeper click pass/fail paths.
     assert gate._parse_ps_cputime_seconds("0:00.00") == 0.0
     assert gate._parse_ps_cputime_seconds("1:02.34") == 62.34
+    assert gate._parse_ps_cputime_seconds("187:31.25") == 11251.25
     assert gate._parse_ps_cputime_seconds("01:02:03") == 3723.0
     assert gate._parse_ps_cputime_seconds("2-01:02:03") == 176523.0
-    assert gate._parse_ps_cputime_seconds("bad") is None
+    for malformed in ("bad", "-", "", "0:00e2", "0:NaN", "0:inf", "0:60.00", "-1:00.00", "1-00:00", "1-25:00:00", "01:60:00", "0:1.00"):
+        assert gate._parse_ps_cputime_seconds(malformed) is None, malformed
 
     with (
         mock.patch.object(gate, "_osascript", return_value="clicked_window:Open"),

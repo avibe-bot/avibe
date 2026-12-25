@@ -196,29 +196,31 @@ def _ps_case(case_root: Path) -> list[dict[str, Any]]:
     return rows
 
 
+_PS_CPUTIME_RE = re.compile(r"^(?:(?P<days>\d+)-)?(?:(?P<hours>\d+):)?(?P<mins>\d+):(?P<secs>\d{2})(?:\.(?P<frac>\d{1,6}))?$")
+
+
 def _parse_ps_cputime_seconds(raw: str) -> float | None:
-    """Parse macOS `ps -o time=` (`MM:SS.cc`, `HH:MM:SS`, `D-HH:MM:SS`) into seconds."""
+    """Strictly parse macOS `ps -o time=` (`MM:SS.cc`, `HH:MM:SS`, `D-HH:MM:SS`) into
+    seconds, rejecting malformed/scientific/NaN or out-of-range fields as `None`."""
     text = (raw or "").strip()
-    if not text:
+    m = _PS_CPUTIME_RE.fullmatch(text)
+    if not m:
         return None
-    days = 0
-    if "-" in text:
-        d_part, rest = text.split("-", 1)
-        if not d_part.isdigit():
-            return None
-        days = int(d_part)
-        text = rest
-    parts = text.split(":")
-    try:
-        if len(parts) == 2:
-            minutes, secs = int(parts[0]), float(parts[1])
-            return round(days * 86400 + minutes * 60 + secs, 4)
-        if len(parts) == 3:
-            hours, minutes, secs = int(parts[0]), int(parts[1]), float(parts[2])
-            return round(days * 86400 + hours * 3600 + minutes * 60 + secs, 4)
-    except ValueError:
+    days_s, hours_s, mins_s, secs_s, frac_s = m.group("days", "hours", "mins", "secs", "frac")
+    if days_s is not None and hours_s is None:
         return None
-    return None
+    days = int(days_s) if days_s is not None else 0
+    hours = int(hours_s) if hours_s is not None else 0
+    mins = int(mins_s)
+    secs = int(secs_s)
+    frac = int(frac_s) / (10 ** len(frac_s)) if frac_s is not None else 0.0
+    if secs >= 60:
+        return None
+    if hours_s is not None and mins >= 60:
+        return None
+    if days_s is not None and hours >= 24:
+        return None
+    return round(days * 86400 + hours * 3600 + mins * 60 + secs + frac, 4)
 
 
 def _ps_diag_snapshot(case_root: Path, *, require_env: bool = True) -> list[dict[str, Any]] | None:
@@ -1481,6 +1483,8 @@ def _observe_unapproved_post_exit(
     saw_valid_snapshot = False
     last_snapshot_valid = False
     restored_sample_count = 0
+    valid_cputime_sample_count = 0
+    saw_invalid_cputime = False
     first_stat: str | None = None
     last_stat: str | None = None
     first_cputime: str | None = None
@@ -1540,9 +1544,15 @@ def _observe_unapproved_post_exit(
                 if first_cputime is None:
                     first_cputime = ct_val
                 last_cputime = ct_val
-                if first_cputime_s is None and isinstance(ct_s, (int, float)):
-                    first_cputime_s = float(ct_s)
-                last_cputime_s = float(ct_s) if isinstance(ct_s, (int, float)) else None
+                if isinstance(ct_s, (int, float)) and not isinstance(ct_s, bool):
+                    valid_cputime_sample_count += 1
+                    ct_float = float(ct_s)
+                    if first_cputime_s is None:
+                        first_cputime_s = ct_float
+                    last_cputime_s = ct_float
+                else:
+                    saw_invalid_cputime = True
+                    last_cputime_s = None
         else:
             last_snapshot_valid = False
         remaining = deadline - time.monotonic()
@@ -1561,14 +1571,20 @@ def _observe_unapproved_post_exit(
     csui_windows = _core_services_ui_agent_windows(win_snap)
     if len(seen_restored) == 1 and len(cur_restored) == 1:
         cputime_grew = (
-            first_cputime_s is None
+            saw_invalid_cputime
+            or first_cputime_s is None
             or last_cputime_s is None
             or last_cputime_s > first_cputime_s
         )
-        enough_samples = observe_seconds <= 0.0 or restored_sample_count >= 2
+        enough_valid_samples = (
+            valid_cputime_sample_count >= 1
+            if observe_seconds <= 0.0
+            else valid_cputime_sample_count >= 2
+        )
         held_with_process = (
             open_still_running
-            and enough_samples
+            and not saw_invalid_cputime
+            and enough_valid_samples
             and not cputime_grew
             and last_cputime_s is not None
             and last_cputime_s <= HELD_PROCESS_MAX_CPUTIME_SECONDS
@@ -1579,6 +1595,8 @@ def _observe_unapproved_post_exit(
             "open_still_running": open_still_running,
             "open_pids_observed": sorted(open_pids),
             "restored_process_sample_count": restored_sample_count,
+            "valid_cputime_sample_count": valid_cputime_sample_count,
+            "saw_invalid_cputime": saw_invalid_cputime,
             "restored_process_stat_first": first_stat,
             "restored_process_stat_last": last_stat,
             "restored_process_cputime_first": first_cputime,
@@ -1678,6 +1696,18 @@ def _wait_auto_restored_ready(
                 break
         time.sleep(poll_interval)
     else:
+        if not last_health_probe:
+            try:
+                health_diag = intel_smoke.local_json("/health")
+                last_health_probe = {"status": health_diag.get("status")} if isinstance(health_diag, dict) else {"raw_type": type(health_diag).__name__}
+            except Exception as exc:
+                last_health_probe = {"error": type(exc).__name__}
+        if not last_version_probe:
+            try:
+                ver_diag = intel_smoke.local_json("/api/version")
+                last_version_probe = {"managed_by": ver_diag.get("managed_by"), "current": ver_diag.get("current")} if isinstance(ver_diag, dict) else {"raw_type": type(ver_diag).__name__}
+            except Exception as exc:
+                last_version_probe = {"error": type(exc).__name__}
         diag = _rollback_timeout_diag(sub_root, app_dest, effective_home)
         raise GateError(
             f"{row_name}_auto_restored_ready_timeout",
@@ -2079,6 +2109,24 @@ def _run_rollback_quit_during_wait_row(
         _cleanup_rollback_row("quit_wait", sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
+def _rollback_scope_metadata(rollback_row: str) -> dict[str, Any]:
+    all_names = [
+        "way_back_unapproved_exits_cleanly",
+        "way_back_complete_no_quarantine",
+        "way_back_complete_approved",
+        "way_back_launched_service_stopped",
+        "refused_database_incompatible",
+        "refused_port_occupied",
+        "quit_during_30s_wait",
+    ]
+    if rollback_row == "all":
+        return {}
+    return {
+        "selected_row": rollback_row,
+        "omitted_rows": [name for name in all_names if name != rollback_row],
+    }
+
+
 def run_rollback(
     previous_tag: str,
     target_tag: str,
@@ -2091,18 +2139,24 @@ def run_rollback(
 ) -> dict[str, Any]:
     if rollback_row not in ALLOWED_ROLLBACK_ROWS:
         raise GateError("invalid_rollback_row", "input_error", {"rollback_row": rollback_row})
-    plan = plan_self_update(previous_tag, target_tag)
-    prev_spec, target_spec = plan["previous"], plan["target"]
-    ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
+    scope_meta = _rollback_scope_metadata(rollback_row)
     rows: dict[str, dict[str, Any]] = {}
     summary: dict[str, Any] = {
         "case": "c_rollback",
-        "previous_tag": prev_spec.tag,
-        "target_tag": target_spec.tag,
-        "check_action": plan["check_action"],
-        "target_dmg_sha256": ref["dmg_sha256"],
+        **scope_meta,
         "rows": rows,
     }
+    if scope_meta and on_row_done is not None:
+        on_row_done(summary)
+    plan = plan_self_update(previous_tag, target_tag)
+    prev_spec, target_spec = plan["previous"], plan["target"]
+    summary["previous_tag"] = prev_spec.tag
+    summary["target_tag"] = target_spec.tag
+    summary["check_action"] = plan["check_action"]
+    if scope_meta and on_row_done is not None:
+        on_row_done(summary)
+    ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
+    summary["target_dmg_sha256"] = ref["dmg_sha256"]
     # Run the unapproved-quarantine row first on the fresh runner before approved
     # rows teach LaunchServices/syspolicyd about the previous signed CDHash.
     all_specs: list[tuple[str, Path, Callable[[], dict[str, Any]]]] = [
@@ -2113,20 +2167,15 @@ def run_rollback(
     ]
     if ROLLBACK_DIAGNOSTIC_ONLY_WAY_BACK:
         summary["diagnostic_only_way_back"] = True
-        summary["omitted_rows"] = ["refused_database_incompatible", "refused_port_occupied", "quit_during_30s_wait"]
+        if rollback_row == "all":
+            summary["omitted_rows"] = ["refused_database_incompatible", "refused_port_occupied", "quit_during_30s_wait"]
     else:
         all_specs.extend([
             ("refused_database_incompatible", case_root / "row-refused-db", lambda: _run_rollback_refused_db_row(plan, ref, case_root / "row-refused-db", dl_dir, token=token)),
             ("refused_port_occupied", case_root / "row-refused-occupied", lambda: _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token)),
             ("quit_during_30s_wait", case_root / "row-quit-wait", lambda: _run_rollback_quit_during_wait_row(plan, ref, case_root / "row-quit-wait", dl_dir, token=token)),
         ])
-    if rollback_row != "all":
-        row_specs = [spec for spec in all_specs if spec[0] == rollback_row]
-        omitted = [spec[0] for spec in all_specs if spec[0] != rollback_row]
-        summary["selected_row"] = rollback_row
-        summary["omitted_rows"] = omitted + list(summary.get("omitted_rows", []))
-    else:
-        row_specs = all_specs
+    row_specs = [spec for spec in all_specs if spec[0] == rollback_row] if rollback_row != "all" else all_specs
     failed_rows: list[str] = []
     for idx, (name, row_sub_root, fn) in enumerate(row_specs):
         row_started = time.monotonic()
@@ -2169,12 +2218,19 @@ def _gate_last_line(verdict: dict[str, Any]) -> str | None:
     result = verdict.get("result")
     if not isinstance(result, dict):
         return None
+    status = verdict.get("status", "fail")
     hc = result.get("hard_case_summary")
+    omitted = result.get("omitted_rows")
+    selected = result.get("selected_row")
+    scoped = isinstance(selected, str) and isinstance(omitted, list) and bool(omitted)
+    scope_text = f"single row only: {selected}; {len(omitted)} rows omitted" if scoped else ""
     if isinstance(hc, str) and hc:
-        omitted = result.get("omitted_rows")
-        selected = result.get("selected_row")
-        suffix = f" (single row only: {selected}; {len(omitted)} rows omitted)" if isinstance(selected, str) and isinstance(omitted, list) and omitted else ""
-        return f"rollback gate {verdict.get('status', 'fail')}: {hc}{suffix}"
+        suffix = f" ({scope_text})" if scoped else ""
+        return f"rollback gate {status}: {hc}{suffix}"
+    if scoped:
+        err_code = verdict.get("error_code")
+        err_part = f" ({err_code})" if isinstance(err_code, str) and err_code else ""
+        return f"rollback gate {status}{err_part}: {scope_text}"
     return None
 
 
