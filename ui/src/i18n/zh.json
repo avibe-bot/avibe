@@ -1269,7 +1269,7 @@
       "items": {
         "askill": {
           "label": "askill",
-          "detail": "Agent Skills 运行时 —— 驱动 Skills 页面。"
+          "detail": "Agent Skills 运行时 —— 驱动「技能」页面。"
         },
         "avault": {
           "label": "avault",
@@ -6559,7 +6559,7 @@
       "followMain": "改回和{{name}}一样",
       "chatHint": "也可以直接跟{{name}}说「帮我加一个负责安全的伙伴」。",
       "fromAgentHint": "只列出 vibey 后端、还不是伙伴的 Agent。",
-      "noEligibleAgents": "没有可以设为伙伴的 Vibey Agent，可以先在 Agents 页新建一个。",
+      "noEligibleAgents": "没有可以设为伙伴的 Vibey Agent，可以先在「智能」的「Agent 模板」里新建一个。",
       "pickAgent": "请选择一个 Agent。",
       "create": "添加伙伴",
       "set": "设为伙伴",
@@ -6729,7 +6729,7 @@
     "empty": "还没有安装技能。可从 GitHub、.zip 或注册表添加。",
     "noSearchMatch": "没有匹配的技能。",
     "notInstalled": "尚未安装 askill",
-    "notInstalledHint": "askill 驱动 Skills 页面。可现在安装，或在 Avibe 更新时自动安装。",
+    "notInstalledHint": "askill 驱动「技能」页面。可现在安装，或在 Avibe 更新时自动安装。",
     "installAskill": "安装 askill",
     "installing": "安装中…",
     "installFailed": "安装 askill 失败。",
@@ -7047,6 +7047,7 @@
       "yearDateTime": "{{year}} 年 {{month}} 月 {{day}} 日 {{time}}"
     },
     "runsRow": "运行记录",
+    "emptyWaiting": "现在没有在等的事。",
     "ownerFilter": {
       "chip": "仅看：{{name}}",
       "clear": "清除筛选"
@@ -7221,7 +7222,7 @@
     },
     "titlePlaceholder": "会话标题",
     "pickAgent": "选择 Agent",
-    "noAgents": "暂无已启用的 Agent。请先在 Agents 页创建。",
+    "noAgents": "暂无已启用的 Agent。请先在「智能」的「Agent 模板」里新建。",
     "modelPlaceholder": "模型覆盖",
     "changesPersist": "下次回复时生效",
     "sessionOverrideHint": "新建会话直接进入,所有选项继承项目默认;在这里改即时生效,只覆盖本会话",

@@ -306,7 +306,11 @@ export function WaitsPageView({
             handoverClass,
           )}
         >
-          {isTrulyEmpty ? t('waits.emptyAll') : t('harness.noTaskMatches')}
+          {isTrulyEmpty
+            ? t('waits.emptyAll')
+            : group === 'waiting' && !hasActiveFilter
+              ? t('waits.emptyWaiting')
+              : t('harness.noTaskMatches')}
         </div>
       )}
 

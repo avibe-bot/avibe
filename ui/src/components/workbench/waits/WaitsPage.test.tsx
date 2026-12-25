@@ -912,6 +912,16 @@ describe('WaitsPage', () => {
     expect(screen.getByText('该横幅是实例共享设置，当前角色无法修改。')).toBeTruthy();
   });
 
+  it('says that nothing waits, and speaks of a filter only where there is one', async () => {
+    const none = makeWaitsResult([], { counts: { waiting: 0, problem: 0, paused: 25, finished: 73 } });
+    apiRef.current = createFakeApi(none);
+    renderWaitsPage();
+    expect(await screen.findByText('现在没有在等的事。')).toBeTruthy();
+    cleanup();
+    renderWaitsPage({ route: '/harness?owner=ses_pm' });
+    expect(await screen.findByText('当前视图没有匹配的任务。请清除筛选或搜索。')).toBeTruthy();
+  });
+
   it('says how many each group holds, once the server has said it', async () => {
     const api = createFakeApi(makeWaitsResult([makeWaitRow()], { counts: { waiting: 12, problem: 2, paused: 3, finished: 1156 } }));
     apiRef.current = api;
