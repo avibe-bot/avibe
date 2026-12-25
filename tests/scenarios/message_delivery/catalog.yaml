@@ -45,7 +45,8 @@ scenarios:
     layer: contract
     test:
       - tests/test_computer_script_interactions.py::test_script_words_carry_the_event_the_web_draws_as_an_agent_message
-      - "ui/src/components/workbench/ChatPage.hydration.test.tsx::Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
+      - "ui/src/components/workbench/ChatPage.hydration.test.tsx::ChatPage transcript hydration [ordinary] Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
+      - "ui/src/components/workbench/ChatPage.hydration.test.tsx::ChatPage transcript hydration [topic] Computer Use script notify with Activity enabled=true MESSAGE-DELIVERY-035 draws the script notify as a visible Agent message while the Turn runs"
   - id: MESSAGE-DELIVERY-001
     name: Scheduled result finalizes its delivery anchor
     status: covered

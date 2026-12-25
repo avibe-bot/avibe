@@ -11,14 +11,14 @@ import json
 from pathlib import Path
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 
 from core.agent_core.ai.provider import Done
 from core.agent_core.messages import ToolCallBlock, ToolResultMessage, UserMessage, text
 from core.tool_activity import project_response
 from storage import agent_activity_service, agent_events_service, messages_service, tool_activity_service
 from storage.agent_transcript import SQLiteTranscriptStore
-from storage.models import agent_events, agent_sessions, messages
+from storage.models import agent_events, agent_sessions, messages, session_turns
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from tests.agent_core.fakes import FakeTool, assistant
 from tests.test_vibey_agent import (  # noqa: F401 -- shared isolated real-store/Delivery harness
@@ -604,3 +604,37 @@ def test_data_query_help_explains_tool_calls_pending_and_started_at_fallback(cap
     assert "pending" in help_text
     assert "created_at" in help_text
     assert "started_at" in help_text
+
+
+@pytest.mark.parametrize("role,source", [("member", "email"), ("owner", "organization_group")])
+async def test_who_manages_the_instance_has_the_steps_and_figures_of_a_chat_he_may_read(engine, session, role, source):
+    """The views of a Turn for somebody else read whole rows, though SQL itself is given only the words of them."""
+    from storage import message_deliveries
+    from tests.test_internal_server import _reserve_submission
+    from vibe.authorization import AuthorizationContext
+
+    store = await _store(engine)
+    call = ToolCallBlock("one", "read", {"path": "a"})
+    await store.append_response(SESSION, assistant("", calls=(call,)), final=False, metadata={**_mark(), "turn_id": "turn-one"})
+    await store.append_tool_result(SESSION, ToolResultMessage(call.id, call.name, (text("found it"),)), details={})
+    somebody = AuthorizationContext(instance_role=role, subject="other", instance_id="i", is_remote=True, instance_access_source=source)
+
+    def rows(name, context=None):
+        return run_read_only_query(f"select * from {name}", db_path=Path(engine.url.database), page_request=None, user_context=context).rows
+
+    assert [(row["name"], row["status"]) for row in rows("tool_calls")] == [("read", "completed")]
+    for name in ("tool_calls", "_cache_rows", "cache_requests", "request_uploads", "skill_events"):
+        assert rows(name, somebody) == rows(name), name
+    assert rows("_cache_rows")
+    said = rows("messages", somebody)
+    assert said == [] or {row["content_json"] for row in said} == {None}
+
+    # A partner that speaks by sending: its steps are its Owner's, by SQL as on the page.
+    with engine.begin() as conn:
+        asked = _reserve_submission(conn, scope_id=None, session_id=SESSION, text="look")
+        message_deliveries.insert_turn(conn, turn_id="turn-one", session_id=SESSION, initial_delivery_id=asked["id"], state="active", backend="vibey")
+    assert len(rows("tool_calls", somebody)) == 1
+    with engine.begin() as conn:
+        speaks = {"terminal_evidence_json": '{"speaks_by_send": true}'}
+        conn.execute(update(session_turns).where(session_turns.c.id == "turn-one").values(speaks))
+    assert rows("tool_calls") and rows("tool_calls", somebody) == []

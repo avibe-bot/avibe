@@ -1361,6 +1361,9 @@ export const ChatPage: React.FC = () => {
   // A room of a partner shows its own words, but the work, the queue and the model are the partner's:
   // their events carry the id of its Session.
   const personIdRef = useLatestRef(session?.id === sessionId ? session?.person_id ?? sessionId : sessionId);
+  // Until the row of a topic is here the page cannot tell whose it is. Whom else it was told of since it asked is kept:
+  // if that is its partner, the answer may be older than what was told (see ``refresh``).
+  const toldOfOthersRef = useRef(new Set<string>());
   // The last known window of this chat, shown while its bootstrap is out (see
   // useChatSnapshot). It seeds the same state the bootstrap fills (the Session
   // row, can_chat, Agents, font size), so the chat renders fully formed and
@@ -2488,6 +2491,7 @@ export const ChatPage: React.FC = () => {
       // payload so remote links don't pay a tunnel round-trip per widget.
       const bootstrapIsCurrent = await sessionRowRefreshGateRef.current.begin();
       const epochAtRequest = turnEpochRef.current;
+      toldOfOthersRef.current.clear();
       const claimQueueSnapshot = beginQueueSnapshotRead(sessionId);
       const queueRead = queueReadGenerationRef.current;
       // When Agent Activity is already known to be enabled (e.g., switching
@@ -2521,6 +2525,8 @@ export const ChatPage: React.FC = () => {
       // answers with: opening this chat again is not a reason to show the route the
       // user has already clicked past. ``installServerSession`` re-applies it.
       const bootstrapRow = bootstrap.session;
+      const overtaken = Boolean(bootstrapRow?.person_id && toldOfOthersRef.current.has(bootstrapRow.person_id));
+      if (overtaken) turnEpochRef.current += 1;
       const rowFromSnapshot = rowFromSnapshotRef.current;
       rowFromSnapshotRef.current = false;
       if (bootstrapIsCurrent()) {
@@ -2645,6 +2651,10 @@ export const ChatPage: React.FC = () => {
         workingRef.current = false;
         setWorking(false);
       }
+      if (overtaken) {
+        void syncTurnState({ quiet: true });
+        void refreshQueue();
+      }
       // Reconcile only after restoring the live generation above, so a recovered
       // running turn's history request is tagged with the generation it belongs to.
       if (activityEnabled) {
@@ -2701,7 +2711,7 @@ export const ChatPage: React.FC = () => {
       // of its own loading state into a premature not-found / error view.
       if (requestIsCurrent()) setLoading(false);
     }
-  }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId, setCachedBootstrapConfig]);
+  }, [api, sessionId, markWorking, scheduleActivityRefresh, refreshSessionRow, syncTurnState, refreshQueue, beginTranscriptSnapshotRead, beginQueueSnapshotRead, installServerSession, beginChatSnapshotBootstrap, showQueuedSends, isSavedChatPainted, whenChatSnapshotRead, setOfflineSessionId, setCachedBootstrapConfig]);
   const { migrating: serviceMigrating } = useServiceReadiness();
   const wasMigratingRef = useRef(serviceMigrating);
   useEffect(() => {
@@ -2885,6 +2895,11 @@ export const ChatPage: React.FC = () => {
       void cb.syncTurnState({ quiet: true });
       void cb.refreshSessionRow();
     };
+    const isOurs = (id: string) => {
+      if (id === personIdRef.current) return true;
+      toldOfOthersRef.current.add(id);
+      return false;
+    };
     const disconnect = api.connectWorkbenchEvents({
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
@@ -2982,7 +2997,7 @@ export const ChatPage: React.FC = () => {
       onTurnStart: (data) => {
         // markWorking (not setWorking): bump the epoch so a syncTurnState idle
         // reading already in flight can't clear this freshly-started turn.
-        if (data.session_id === personIdRef.current) {
+        if (isOurs(data.session_id)) {
           const cb = workbenchEventsCallbacksRef.current;
           setRuntimeState((current) => ({ ...current, in_flight: true, foreground: 'running', model_recovery: [] }));
           // Agent Activity: a new turn begins → bump the generation (fresh empty
@@ -2996,7 +3011,7 @@ export const ChatPage: React.FC = () => {
         // The controller confirms the turn settled (terminal result, agent error,
         // or user cancel) — the authoritative end of the working state. There is
         // no turn-duration timeout, so this only fires on a REAL terminal signal.
-        if (data.session_id === personIdRef.current) {
+        if (isOurs(data.session_id)) {
           const cb = workbenchEventsCallbacksRef.current;
           cb.clearGraceResync();
           turnEpochRef.current += 1;
@@ -3027,11 +3042,11 @@ export const ChatPage: React.FC = () => {
       },
       onQueueUpdated: (data) => {
         // The send-while-busy queue changed (enqueue / flush / per-item delete).
-        if (data.session_id === personIdRef.current) void workbenchEventsCallbacksRef.current.refreshQueue();
+        if (isOurs(data.session_id)) void workbenchEventsCallbacksRef.current.refreshQueue();
       },
       onSessionActivity: (data) => {
         const cb = workbenchEventsCallbacksRef.current;
-        if (data.session_id === personIdRef.current && data.event === 'model_recovery') {
+        if (data.event === 'model_recovery' && isOurs(data.session_id)) {
           void cb.syncTurnState({ quiet: true });
           return;
         }

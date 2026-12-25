@@ -325,7 +325,7 @@ def test_cache_view_requires_member_access_for_audit_union(state_db: Path) -> No
     member = AuthorizationContext(instance_role="member")
     for view in ('cache_requests', 'request_uploads'):
         query = f"select * from {view}"
-        with pytest.raises(ReadOnlyQueryError, match="agent_events"):
+        with pytest.raises(ReadOnlyQueryError, match="prohibited"):
             run_read_only_query(query, db_path=state_db, page_request=PageRequest(), user_context=viewer)
         assert run_read_only_query(query, db_path=state_db, page_request=PageRequest(), user_context=member).columns
 
