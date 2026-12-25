@@ -666,8 +666,11 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
             "code": exc.code,
             "error": str(exc),
         }
-        if exc.hint:
-            payload["hint"] = exc.hint
+        hint = exc.hint
+        if not hint and exc.code == "approval_required" and (request_id := (exc.details or {}).get("request_id")):
+            hint = _card_stands(request_id).strip()
+        if hint:
+            payload["hint"] = hint
         if exc.example:
             payload["example"] = exc.example
         if exc.help_command or help_command:
@@ -6379,7 +6382,7 @@ def _vault_cli_session_id(args, *, caller_env=None) -> str | None:
 
 
 def _add_vault_topic_arg(parser) -> None:
-    parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...) instead of your main chat")
+    parser.add_argument("--topic", metavar="TOPIC", help="Show the card in this topic of yours (top...), not where the user spoke to you last")
 
 
 def _own_topic(conn, session_id: str | None, topic: str) -> str:
@@ -6390,6 +6393,23 @@ def _own_topic(conn, session_id: str | None, topic: str) -> str:
     if rooms.card_topic(conn, resolve_resource_access_context(), session_id, topic) is None:
         raise TaskCliError(f"{topic} is not an open topic of this Session", code="room_not_found")
     return topic
+
+
+def _card_stands(request_id: str) -> str:
+    """Where the user finds the card, told to a partner: the end of a line, or nothing."""
+    from storage import vault_service
+
+    try:
+        engine = _open_vault_engine(read_only=True)
+        try:
+            with engine.connect() as conn:
+                room = vault_service.request_stands_in(conn, request_id)
+        finally:
+            engine.dispose()
+    except Exception:  # The request stands. What goes wrong here never says otherwise.
+        logger.debug("could not look up where a vault card stands", exc_info=True)
+        return ""
+    return f" The card stands in {room}." if room else ""
 
 
 def _vault_card_topic(args, session_id: str | None) -> dict[str, str]:
@@ -7048,7 +7068,7 @@ def cmd_vault_remove(args):
         )
         _print_cli_payload(
             "vault_delete_request", request_id=request["id"], request=request,
-            message=f"Waiting for the user to approve deleting {args.name} in Avibe. {followup}",
+            message=f"Waiting for the user to approve deleting {args.name} in Avibe. {followup}{_card_stands(request['id'])}",
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -7295,7 +7315,7 @@ def cmd_vault_access(args):
             "vault_access_request",
             request_id=request["id"],
             request=request,
-            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies it"),
+            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies it") + _card_stands(request["id"]),
         )
         return 0
     except vault_service.SecretNotFoundError:
@@ -9104,7 +9124,7 @@ def _approval_wait_timeout_hint(args, request_id: str, *, caller_env=None) -> st
 def _print_vault_approval_wait_notice(request_id: str, *, timeout: float, operation: str) -> None:
     print(
         f"Waiting for Vault approval in the browser for {operation} "
-        f"(request {request_id}, timeout {timeout:g}s)...",
+        f"(request {request_id}, timeout {timeout:g}s)...{_card_stands(request_id)}",
         file=sys.stderr,
         flush=True,
     )
@@ -9299,6 +9319,8 @@ def cmd_vault_request(args):
             return 0
         wait_seconds = getattr(args, "wait", None)
         if wait_seconds:
+            if stands := _card_stands(req["id"]):
+                print(stands.strip(), file=sys.stderr, flush=True)
             waited = _wait_for_provision(req["id"], timeout=float(wait_seconds))
             if waited:
                 # The wait delivered a terminal outcome synchronously, so suppress the
@@ -9373,7 +9395,7 @@ def cmd_vault_request(args):
                 req,
                 has_spec=bool(spec),
                 callback_enabled=not _vault_callback_disabled(args) and bool(_vault_cli_session_id(args)),
-            ),
+            ) + _card_stands(req["id"]),
         )
         return 0
     except TaskCliError as exc:
@@ -9489,7 +9511,8 @@ def cmd_vault_sign(args):
             "vault_sign_request",
             request_id=request["id"],
             request=request,
-            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies the signature"),
+            message=_vault_request_followup_message(args, request["id"], resolved_verb="approves or denies the signature")
+            + _card_stands(request["id"]),
         )
         return 0
     except vault_service.SecretNotFoundError:

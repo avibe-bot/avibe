@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from storage.agent_session_rows import is_partner_topic, visible_bot_session_agent_id
+from storage.agent_session_rows import is_bot_session_id, is_partner_topic, visible_bot_session_agent_id
 from storage.models import agent_sessions, message_deliveries
 
 TOPIC_INPUT = "topic:"
@@ -63,7 +63,7 @@ def open_topic(conn: Connection, person: str | None, topic: object) -> str | Non
 
 
 def card_topic(conn: Connection, reader, person: str | None, topic: object) -> str | None:
-    """Where a card stands when its partner named a topic, for ``reader``: who asks for it, or who looks at it.
+    """The topic a card stands in, for ``reader``: who asks for it, or who looks at it.
 
     None is one answer for a topic that is not there and one he may not see. For showing only: what the card
     asks for, grants or wakes stays with the person's Session.
@@ -71,6 +71,31 @@ def card_topic(conn: Connection, reader, person: str | None, topic: object) -> s
     from storage import project_access_service
 
     return open_topic(conn, person, topic) if topic and project_access_service.can_read_partner_topic(conn, reader) else None
+
+
+def where_he_spoke(conn: Connection, person: str | None) -> str | None:
+    """The topic a person spoke in last during this partner's running Turn, so where he waits for a card nobody placed.
+
+    None is the main chat, also when nobody spoke in this Turn, or none is running.
+    """
+    from storage.message_deliveries import active_turn, person_input
+
+    turn = active_turn(conn, person) if is_bot_session_id(person) else None
+    if not turn:
+        return None
+    d = message_deliveries.c
+    rows = conn.execute(select(message_deliveries).where(d.turn_id == turn["id"]).order_by(d.turn_position.desc())).mappings()
+    return next((topic_of(row) for row in map(dict, rows) if person_input(conn, row)), None)
+
+
+def card_stands_in(conn: Connection, reader, person: str | None, topic: object) -> str | None:
+    """What a partner is told: the topic its card stands in, or its handle. None where the reader has no topics to tell of."""
+    from core.bots import bot_handle_for_session_id
+    from storage import project_access_service
+
+    if not is_bot_session_id(person) or not project_access_service.can_read_partner_topic(conn, reader):
+        return None
+    return card_topic(conn, reader, person, topic) or bot_handle_for_session_id(person)
 
 
 def queue_of(conn: Connection, room: str) -> str | None:

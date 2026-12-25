@@ -1066,7 +1066,7 @@ def add_device_parser(subparsers, *, account_browser: bool = False) -> None:
             action = actions.add_parser(verb, help=help_text)
             action.add_argument("target", metavar=target)
             if verb == "request":
-                action.add_argument("--topic", metavar="TOPIC", help="Show the hand-over in this topic of yours (top...) instead of your main chat")
+                action.add_argument("--topic", metavar="TOPIC", help="Show the hand-over in this topic of yours (top...), not where the user spoke to you last")
         if account_browser:
             actions.add_parser("snapshot", help="Read the handed-over tab as text").add_argument(
                 "target", metavar="HOLD_ID",
