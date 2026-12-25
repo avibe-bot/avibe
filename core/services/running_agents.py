@@ -904,6 +904,8 @@ async def _settle_workbench_turn(
         # before there is any durable control for cancel() to join.
         if signals := getattr(manager, "_signaling_stops", None):
             owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+            if hasattr(manager, "end_lost_its_hold") and manager.end_lost_its_hold(session_id):
+                return {"ok": False, "error": "stop_failed"}
             if owner and owner["id"] in signals:
                 return {"ok": True, "action": "stopped", "unconfirmed": owner["id"]}
         result = await manager.cancel(session_id, person_stop=True)
@@ -1156,6 +1158,7 @@ async def _stop_active_agent(
         return settled
 
     manager = getattr(controller, "session_turns", None) if session_id else None
+    hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
     with manager.defer_room_during_stop(session_id) if manager is not None else nullcontext():
         # A busy retirement writer must not hold up the runtime interrupt.
         result = await _stop_runtime_agent(
@@ -1171,7 +1174,7 @@ async def _stop_active_agent(
         try:
             await asyncio.to_thread(
                 quota_continuations.cancel_queued, manager._sqlite_engine(), session_id,
-                stopped_by=PERSON,
+                stopped_by=PERSON, matches=hold.allows_wait_retirement if hold else None,
             )
         except Exception:
             # The final check must rule out continuation before reporting success.
