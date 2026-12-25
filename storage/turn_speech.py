@@ -133,6 +133,33 @@ def private_retry(conn: Connection, turn_id: str) -> bool:
         for row in rows)
 
 
+def private_question(conn: Connection, turn_id: str) -> str | None:
+    """The topic message this work answers, also through a Retry or a wait for the quota."""
+    from storage import message_deliveries as store, quota_continuations
+    from storage.quota_episode import topic_question
+
+    turns, seen = [turn_id], set()
+    while turns and len(seen) < 9:
+        tid = turns.pop()
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+        turn = store.get_turn(conn, tid)
+        if not turn:
+            continue
+        rows = store.deliveries_for_turn(conn, tid)
+        initial = turn['initial_delivery_id']
+        if not any(row['id'] == initial for row in rows):
+            if detached := store.get_delivery(conn, initial):
+                rows.insert(0, detached)
+        for row in rows:
+            if row['id'].startswith(store.TOPIC_INPUT):
+                return topic_question(conn, row)
+            turns.append((store.failure_retry_binding(row) or {}).get('source_turn_id'))
+            turns += [cut.get('cut_turn_id') for cut in quota_continuations.cuts(row)]
+    return None
+
+
 def run_outcome(conn: Connection, run_id: str) -> dict | None:
     from storage.session_delegations import dispatched_turn_query
 

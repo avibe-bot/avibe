@@ -144,18 +144,6 @@ def _row_to_payload(
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
         content.pop("retry_done", None)
-        if row.get('type') == 'error' and row.get('author') == 'agent' and is_partner_topic(row.get('session_id')):
-            # A topic's stored quota error can explain the cut, never grant an action.
-            content.pop('quota_continuation', None)
-            notice = content.pop('quota_notice', None)
-            if isinstance(notice, dict) and notice.get('waiting') is False:
-                from storage.quota_notices import future_reset
-
-                source = notice.get('source')
-                if isinstance(source, str) and source.strip():
-                    content['quota_notice'] = {'source': source, 'waiting': False}
-                    if future_reset(notice):
-                        content['quota_notice']['reset_at'] = notice['reset_at']
         # The public payload (also used for revision receipts) still has both spellings.
         if row.get("content_text") is not None:
             content.setdefault("text", row["content_text"])
@@ -1322,7 +1310,12 @@ def append(
         from storage.turn_speech import private_retry
 
         if private_retry(conn, row_metadata.get('turn_id')):
-            row_metadata['retry_owner_only'] = True
+            from storage.quota_episode import UNREAD
+            from storage.turn_speech import private_question
+
+            # He asked in a topic and this line is all he hears. Tell him, not an earlier main-chat author.
+            row_metadata.update({'retry_owner_only': True, UNREAD: True,
+                                 '_web_push_topic_input': private_question(conn, row_metadata['turn_id'])})
     payload = {
         "id": (TOPIC_INPUT if private_topic else "") + _new_message_id(),
         "scope_id": scope_id,
@@ -2028,18 +2021,7 @@ def _bot_ending_predicate():
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
 
-def _topic_error_predicate():
-    # In a private topic an error takes the place of the answer. Seek the
-    # reserved range after all four equality keys of ix_messages_unread_session.
-    from storage.agent_session_rows import SESSION_ID_ALPHABET
-
-    c = messages.c
-    return and_(c.type == 'error', c.author == 'agent', c.read_at.is_(None),
-                c.session_id >= 'top', c.session_id < 'toq',
-                c.session_id.op('GLOB')('top' + f'[{SESSION_ID_ALPHABET}]' * 10))
-
-
-def unread_message_predicates(only_session: str | None = None, *, topics=True) -> tuple[Any, ...]:
+def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
     Do not combine these with SQL OR: SQLite can choose a platform/history walk.
@@ -2047,8 +2029,6 @@ def unread_message_predicates(only_session: str | None = None, *, topics=True) -
     reserved Session before inspecting metadata. Consumers sum the branch counts.
     """
     catalog = _unread_catalog_predicates()
-    if topics and 'error' not in _UNREAD_TYPES and (not only_session or is_partner_topic(only_session)):
-        catalog = (*catalog, _topic_error_predicate())
     workspace = _workspace_notice_unread_predicate()
     if workspace is None:
         return catalog
@@ -2190,7 +2170,7 @@ def unread_counts_by_session(
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
     # The branches are disjoint: one statement, and each arm still seeks its own index.
-    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session, topics=topics)]
+    arms = [query.where(predicate) for predicate in unread_message_predicates(only_session)]
     counts: dict[str, int] = {}
     for session_id, count in conn.execute(union_all(*arms)).all():
         counts[session_id] = counts.get(session_id, 0) + int(count)
@@ -2256,8 +2236,6 @@ def unread_summary(
     ]
     workspace_predicate = _workspace_notice_unread_predicate()
     special = [_bot_ending_predicate()] if workspace_predicate is not None else []
-    if topics and 'error' not in _UNREAD_TYPES:
-        special.append(_topic_error_predicate())
     for predicate in special:
         arms.append(
             select(literal(0).label("is_catalog"), literal(None).label("scope_id"),
@@ -2378,7 +2356,7 @@ def session_unread_summary(
     first_key: tuple[str, str] | None = None
     first_id: str | None = None
 
-    for predicate in unread_message_predicates(session_id, topics=topics):
+    for predicate in unread_message_predicates(session_id):
         count = int(
             conn.execute(
                 select(func.count()).select_from(messages).where(*base_filters, predicate)
@@ -2559,7 +2537,7 @@ def list_inbox_sessions(
         # A post-commit card publisher may be on an autocommit connection. Its
         # preview and count must come from one statement, not two snapshots.
         probes = []
-        for predicate in unread_message_predicates(topics=topics):
+        for predicate in unread_message_predicates():
             probe = select(func.count()).where(messages.c.session_id == session_id_column, predicate)
             if platform is not None:
                 probe = probe.where(messages.c.platform == platform)

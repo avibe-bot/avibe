@@ -340,11 +340,12 @@ async def test_scripted_reply_lands_only_once_and_only_in_owner_inbox(talk, part
     await h.agent.handle_message(_as_agent(request, bot.agent))
     assert status(owner, sid) == 'idle'
     assert end(engine, tid, 'failed' if failure else 'completed') and not end(engine, tid)
-    assert not [e for e, row in published if row.get('session_id') == bot.session_id
-                and e not in {'turn.start', 'turn.end', 'session.status'}]
+    assert not [row for _, row in published if row.get('session_id') == bot.session_id
+                and ('Private narration' in str(row) or 'Here it is.' in str(row))]
     for read in (owner, management_http('member')):
         transcript = read('GET', f'/api/sessions/{bot.session_id}/messages').get_json()
-        assert transcript['messages'] == []
+        assert [r['type'] for r in transcript['messages']] == (['notify'] if failure else [])
+        assert 'private provider failure' not in str(transcript)
         activity = read('GET', f'/api/sessions/{bot.session_id}/activity')
         assert 'Here it is.' not in activity.text and 'Private narration' not in activity.text
     assert history(engine, sid) == [('user', 'A question'), ('result', 'Here it is.')]
@@ -472,9 +473,8 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
         assert accept(conn, again)
 
 
-@pytest.mark.parametrize('outcome,text,kind', [('completed', 'visible', 'result'), ('completed', '', 'error'),
-                                               ('failed', 'private failure', 'error')])
-def test_restart_terminal_covers_each_unanswered_room_once(talk, outcome, text, kind):
+@pytest.mark.parametrize('text', ['visible', ''])
+def test_restart_terminal_only_delivers_actual_words_once(talk, text):
     engine, owner, wakes = talk
     rooms = [create(owner), create(owner)]
     for sid in rooms:
@@ -483,12 +483,9 @@ def test_restart_terminal_covers_each_unanswered_room_once(talk, outcome, text, 
     with engine.begin() as conn:
         assert len(accept(conn, tid)) == 2
     engine.dispose()  # nothing in a live tool or adapter can supply the destination
-    assert end(engine, tid, outcome, text) and not end(engine, tid, outcome, text)
+    assert end(engine, tid, text=text) and not end(engine, tid, text=text)
     for sid in rooms:
-        question, answer = history(engine, sid)
-        assert answer[0] == kind and answer[1] and 'private failure' not in answer[1]
-        if kind == 'result':
-            assert answer[1] == text
+        assert history(engine, sid)[1:] == ([('result', text)] if text else [])
         assert status(owner, sid) == 'idle'
 
 
@@ -576,7 +573,7 @@ def test_person_input_never_replayed_after_stop_or_provider_failure(talk, stoppe
                                settled_by='stopped' if stopped else 'terminal_result', evidence_kind='terminal_result',
                                evidence={'output_provenance': {'error_kind': 'network', 'turn_id': tid}})
         assert not store.list_queued(conn, wakes[0]['session_id'])
-    assert history(engine, sid)[1][0] == 'error' and status(owner, sid) == 'idle'
+    assert len(history(engine, sid)) == 1 and status(owner, sid) == 'idle'
 
 
 def test_person_stop_retires_unwritten_topic_privately(talk, management_http, published):
@@ -688,17 +685,13 @@ def test_topic_only_final_proven_no_write_is_unsent(talk, published, case, monke
     row = owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages'][0]
     assert row['id'] == question['id'] and not row.get('delivery_pending')
     assert bool(row.get('unsent')) == (case != 'unknown')
+    assert [kind for kind, _ in history(engine, sid)] == ['user']
     if case != 'unknown':
-        assert [kind for kind, _ in history(engine, sid)] == ['user']
         assert any(e == 'message.updated' and r.get('unsent') for e, r in published)
     with engine.connect() as conn:
         assert store.get_delivery(conn, did)['state'] == 'retired'
     shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
-    if case == 'unknown':
-        # Existing uncertain-write reporting is separate from a failed start.
-        assert not shared and all(call.args[0]['session_id'] == sid for call in push.call_args_list)
-        return
-    if case in ('refused', 'forced', 'mixed'):
+    if case in ('refused', 'forced', 'mixed', 'unknown'):
         assert not shared and not push.called
         return
     line, = shared
@@ -729,8 +722,8 @@ def test_retiring_an_unwritten_delivery_settles_the_topic(talk, claimed, publish
         current = store.get_delivery(conn, wakes[0]['id'])
         assert store.cas_delivery(conn, current['id'], expected_states=[current['state']],
                                   expected_version=current['version'], values={'state': 'retired', 'turn_id': None, 'turn_role': None, 'turn_position': None})
-    assert status(owner, sid) == 'idle' and history(engine, sid)[1][0] == 'error'
-    assert any(e == 'message.new' and row.get('type') == 'error' for e, row in published)
+    assert status(owner, sid) == 'idle' and len(history(engine, sid)) == 1
+    assert not any(e == 'message.new' and row.get('type') == 'error' for e, row in published)
     assert any(e == 'message.updated' and row.get('id') == question['id'] and not row.get('delivery_pending')
                for e, row in published)
 
@@ -860,7 +853,7 @@ async def test_two_topics_one_explicit_answer_silent_end_and_button(talk):
         mid, body = conn.execute(select(messages.c.id, messages.c.content_json).where(
             messages.c.session_id == sid, messages.c.type == 'result')).one()
         assert json.loads(body)['quick_replies'] == ['yes', 'no']
-    assert history(engine, forgotten)[1][0] == 'error'
+    assert len(history(engine, forgotten)) == 1
     payload = {'text': 'yes', 'metadata': {'quick_reply_for': mid}, 'revision': revision(['yes', 'no']),
                'operation_id': 'press'}
     url = f'/api/sessions/{sid}/messages'
@@ -1197,8 +1190,11 @@ async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(
         assert bool(wait) is marked
     if not wait:
         got = management_http("member")("GET", "/api/sessions/ses_main/messages")
-        assert got.status_code == 200 and not got.get_json()["messages"]
-        assert status(owner, sid) == "idle" and history(engine, sid)[1][0] == "error"
+        assert got.status_code == 200 and 'PrivateQuestion' not in got.text
+        line, = got.get_json()['messages']
+        assert line['content']['quota_notice'] == {'source': 'Fixture0', 'waiting': False}
+        assert 'turn_id' not in line['metadata']
+        assert status(owner, sid) == 'idle' and len(history(engine, sid)) == 1
         return
     if later:
         send(owner, create(owner, 'main'), 'OtherTopic', 'two')
