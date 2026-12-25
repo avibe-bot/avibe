@@ -36,6 +36,10 @@ const MIXED_OR_NATIVE_APPROVED_KIT_FRAMES = new Map([
     'Web pages are shipped; the 4 approved frames draw iOS-native sheet gestures and RuntimeFailed from kit/mobile-instance-sheet.tsx.',
   ],
   [
+    'remote-access/avault-recovery',
+    'macOS draws the menu and notification',
+  ],
+  [
     'show-pages/desktop-native-controls',
     'AppKit native title bar stand-in (kit/desktop-native-show-controls.tsx) has no web component; popovers and Show below are shipped.',
   ],

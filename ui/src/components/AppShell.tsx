@@ -7,7 +7,7 @@ import { DesktopWindowChrome } from './DesktopWindowChrome';
 import { canBringDesktopAppForward, desktopDragRegion, isDesktopShell, isNativeAppWindow } from '../lib/desktopShell';
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
+import { AlertTriangle, FolderTree, Grid2x2, Inbox, KeyRound, LayoutGrid, LoaderCircle, RotateCcw, RotateCw, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
@@ -19,7 +19,7 @@ import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/NewSessionSheetContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
-import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
+import { useApi, type MacOSLoginSessionStatus, type RuntimeManager } from '../context/ApiContext';
 import { useStatus } from '../context/StatusContext';
 import { PendingVaultRequestsProvider } from '../context/PendingVaultRequestsProvider';
 import { PendingDeviceRequestsProvider } from '../context/PendingDeviceRequestsProvider';
@@ -96,41 +96,141 @@ import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
+import { useSystemCredentialsHealth } from '../lib/useSystemCredentialsHealth';
+import type { ReachUnlockFailure } from './devices/types';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
 
+const isDevicesSettingsPath = (pathname: string) =>
+  pathname === '/settings/remote-access'
+  || pathname.startsWith('/settings/remote-access/')
+  || pathname === '/settings/devices'
+  || pathname.startsWith('/settings/devices/');
+
+const BANNER_UNLOCK_FAILURES = new Set<ReachUnlockFailure>([
+  'not_completed',
+  'timed_out',
+  'avault_missing',
+  'avault_upgrade_required',
+  'failed',
+]);
+
+function normalizeBannerFailure(reason: string | null | undefined): ReachUnlockFailure {
+  return reason && BANNER_UNLOCK_FAILURES.has(reason as ReachUnlockFailure)
+    ? (reason as ReachUnlockFailure)
+    : 'failed';
+}
+
+// ui/design: remote-access/avault-recovery/banner, banner-unlocking, banner-phone.
+export const RemoteAccessPausedNotice: React.FC<{
+  unlocking?: boolean;
+  failure?: ReachUnlockFailure;
+  overlay?: boolean;
+  titlebarInset?: boolean;
+  noticeRef?: React.Ref<HTMLDivElement>;
+  onUnlock?: () => void;
+}> = ({ unlocking = false, failure, overlay = false, titlebarInset = false, noticeRef, onUnlock }) => {
+  const { t } = useTranslation();
+  const body = unlocking
+    ? t('devices.reach.held.bannerUnlockingBody')
+    : failure
+      ? t(`devices.reach.held.failureReason.${failure}`)
+      : t('devices.reach.held.bannerBody');
+  return (
+    <div
+      ref={noticeRef}
+      role="alert"
+      className={clsx(
+        'flex shrink-0 flex-col gap-3 rounded-xl border border-gold/40 bg-gold/10 px-4 py-3 text-[13px] leading-snug text-foreground md:flex-row md:items-center md:gap-4',
+        overlay
+          ? 'fixed inset-x-0 top-0 z-50 m-0 rounded-none border-x-0 border-t-0 px-4 pb-3 pt-[calc(0.75rem+env(safe-area-inset-top))] md:hidden'
+          : clsx(
+            'mx-4 mb-4 mt-3 md:mx-10',
+            titlebarInset ? 'md:mt-[calc(var(--shell-titlebar-inset)+0.75rem)]' : 'md:mt-4',
+          ),
+      )}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-3">
+        <KeyRound className="mt-0.5 size-4 shrink-0 text-gold-ink" />
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold">
+            {t(!unlocking && failure ? 'devices.reach.held.failedLead' : 'devices.reach.held.bannerTitle')}
+          </div>
+          <p className="mt-0.5 text-pretty text-[12px] leading-relaxed text-muted">{body}</p>
+        </div>
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        disabled={unlocking}
+        onClick={onUnlock}
+        className="shrink-0 self-start max-md:ml-7 md:self-auto"
+      >
+        {unlocking ? <LoaderCircle className="motion-safe:animate-spin" /> : <KeyRound />}
+        {t(!unlocking && failure ? 'devices.reach.held.tryAgain' : 'devices.reach.held.unlockAction')}
+      </Button>
+    </div>
+  );
+};
+
 // `overlay`: a full-screen page on a phone lies under the notice. `above`: a page as tall as the
 // window stands below it. Both pages give up what the notice takes (`MACOS_SESSION_NOTICE_HEIGHT_VAR`).
 // `toolbar`: the Desktop app's fixed chat toolbar covers the top of the page; the notice stands below it.
-const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; toolbar?: boolean }> = ({
+const MacOSLoginSessionNotice: React.FC<{
+  overlay?: boolean;
+  above?: boolean;
+  toolbar?: boolean;
+  hideRemotePausedBanner?: boolean;
+  titlebarInset?: boolean;
+}> = ({
   overlay = false,
   above = false,
   toolbar = false,
+  hideRemotePausedBanner = false,
+  titlebarInset = false,
 }) => {
   const { t, i18n } = useTranslation();
   const api = useApi();
+  const { remote } = useInstanceAuthorization();
   const [state, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
+  const [runtimeManager, setRuntimeManager] = useState<RuntimeManager | undefined>(undefined);
+  // Localhost-only: a browser elsewhere that can open the Workbench is proof
+  // that remote access works, so it never reads or shows a remote-paused notice.
+  const {
+    health: credentialHealth,
+    approvalRunning,
+    approvalFailure,
+    approveMacPermission,
+  } = useSystemCredentialsHealth({ enabled: !remote });
+
+  const readLoginSession = useCallback(() => {
+    if (document.visibilityState !== 'visible') return;
+    void api.getMacOSLoginSessionStatus().then((result) => {
+      setState(result.state);
+      setRuntimeManager(result.runtime_manager);
+    }).catch(() => {
+      // A diagnostic notice must not make the Workbench unavailable.
+    });
+  }, [api]);
 
   useEffect(() => {
-    let active = true;
-    const read = () => {
-      if (document.visibilityState !== 'visible') return;
-      void api.getMacOSLoginSessionStatus().then((result) => {
-        if (active) setState(result.state);
-      }).catch(() => {
-        // A diagnostic notice must not make the Workbench unavailable.
-      });
-    };
-    read();
-    const interval = window.setInterval(read, MACOS_SESSION_NOTICE_REFRESH_MS);
-    const stopReactivation = onPageReactivated(read);
+    readLoginSession();
+    const interval = window.setInterval(readLoginSession, MACOS_SESSION_NOTICE_REFRESH_MS);
+    const stopReactivation = onPageReactivated(readLoginSession);
     return () => {
-      active = false;
       window.clearInterval(interval);
       stopReactivation();
     };
-  }, [api]);
+  }, [readLoginSession]);
+
+  // If an unlock attempt discovers the service is in a stale/headless session, refresh the
+  // login-session notice immediately so it takes over cleanly.
+  useEffect(() => {
+    if (approvalFailure?.reason === 'no_gui_session' || approvalFailure?.reason === 'stale_login_session') {
+      readLoginSession();
+    }
+  }, [approvalFailure?.reason, readLoginSession]);
 
   // Inside the iPhone App, the device-link probe lights this after its three back-offs; in a
   // computer browser tab or Desktop app, the page's existing `/api/version` read lights it directly.
@@ -139,19 +239,39 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
   // Keychain is out of reach, so that one is a warning. The restart sentence is a warning too.
   // Any other state shows nothing.
   const stale = state === 'stale_login_session';
-  const message = stale
-    ? t('errors.stale_login_session')
-    : state === 'outside_gui_session'
-      ? t('errors.outside_gui_session')
-      : restartHint
-        ? restartHint[appLanguageFor(i18n.resolvedLanguage ?? i18n.language)]
-        : null;
+  const outside = state === 'outside_gui_session';
+  const desktopManaged = runtimeManager === 'desktop' || (runtimeManager === undefined && credentialHealth?.desktop_managed === true);
+  const sessionBaseMessage = stale
+    ? t(desktopManaged ? 'errors.stale_login_session_desktop' : 'errors.stale_login_session')
+    : outside
+      ? t(desktopManaged ? 'errors.outside_gui_session_desktop' : 'errors.outside_gui_session')
+      : null;
+  const appendRemotePaused = (stale || outside) && credentialHealth?.remote_access === 'outside_gui_session';
+  const sessionMessage = sessionBaseMessage
+    ? appendRemotePaused
+      ? t('errors.with_remote_access_paused', { message: sessionBaseMessage })
+      : sessionBaseMessage
+    : null;
+  // Unrelated restartHint must NOT suppress the remote-access paused banner; only stale/outside
+  // session notices outrank it.
+  const showRemotePausedBanner = !remote
+    && !sessionMessage
+    && credentialHealth?.remote_access === 'needs_mac_approval'
+    && !hideRemotePausedBanner;
+  const message = sessionMessage
+    ?? (!showRemotePausedBanner && restartHint
+      ? restartHint[appLanguageFor(i18n.resolvedLanguage ?? i18n.language)]
+      : null);
+  const bannerFailure = approvalFailure
+    ? normalizeBannerFailure(approvalFailure.reason)
+    : undefined;
+  const noticeVisible = showRemotePausedBanner || Boolean(message);
   const noticeRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     const notice = noticeRef.current;
     const main = notice?.closest('main');
-    if (!(overlay || above) || !message || !notice || !main) return undefined;
+    if (!(overlay || above) || !noticeVisible || !notice || !main) return undefined;
 
     const updateHeight = () => {
       const box = notice.getBoundingClientRect();
@@ -168,8 +288,25 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean; above?: boolean; to
       observer?.disconnect();
       main.style.removeProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR);
     };
-  }, [overlay, above, toolbar, message]);
+  }, [overlay, above, toolbar, noticeVisible, showRemotePausedBanner]);
 
+  if (showRemotePausedBanner) {
+    const banner = (
+      <RemoteAccessPausedNotice
+        noticeRef={noticeRef}
+        overlay={overlay}
+        titlebarInset={!toolbar && titlebarInset}
+        unlocking={approvalRunning}
+        failure={bannerFailure}
+        onUnlock={() => void approveMacPermission()}
+      />
+    );
+    // Keep the banner's top/bottom margins inside a BFC (`flow-root`) so they never collapse
+    // through `<main>` on desktop pages without `toolbar` and push full-height chat layouts down.
+    return overlay
+      ? banner
+      : <div className={clsx('flow-root shrink-0', toolbar && 'pt-[var(--desktop-chat-toolbar-h)]')}>{banner}</div>;
+  }
   if (!message) return null;
   const line = (
     <div
@@ -1101,7 +1238,13 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 : undefined
         )}
       >
-        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} above={(isChat || isNewTopic) && isDesktop} toolbar={windowChrome} />
+        <MacOSLoginSessionNotice
+          overlay={(isChat || isNewTopic || isSearch) && !isDesktop}
+          above={(isChat || isNewTopic) && isDesktop}
+          toolbar={windowChrome}
+          hideRemotePausedBanner={isDevicesSettingsPath(location.pathname) || isDevicesSettingsPath(surfaceLocation.pathname)}
+          titlebarInset={!chromeless && desktopDragRegion() !== undefined}
+        />
         <div className={clsx(
           'w-full',
           isFullHeightApp

@@ -8,9 +8,9 @@
 //! notification identity; [`available`] is false there and callers keep the
 //! plugin path.
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use avibe_runtime_host::notifications::{
     AnswerRequest, NotificationDecision, NotificationDecisionLog, NotificationObservation, NotificationReceipt,
@@ -39,6 +39,9 @@ use super::{AnswerCatalog, NotificationCopy};
 const OPENS_KEY: &str = "avibe_opens";
 /// The `userInfo` key holding the question an answer action answers.
 const QUESTION_KEY: &str = "avibe_question";
+/// The `userInfo` key naming a shell action on click (e.g. triggering Keychain unlock).
+const ACTION_KEY: &str = "avibe_action";
+pub(super) const ACTION_UNLOCK_REMOTE_ACCESS: &str = "unlock_remote_access";
 const CHOICE_ACTION: &str = "avibe.choice.";
 const REPLY_ACTION: &str = "avibe.reply";
 /// Categories are registered as one set; only the recent option sets stay.
@@ -194,6 +197,7 @@ struct Extra {
     opens: Option<String>,
     category: Option<String>,
     question: Option<String>,
+    action: Option<String>,
 }
 
 fn content(copy: &NotificationCopy, extra: &Extra) -> Retained<UNMutableNotificationContent> {
@@ -209,7 +213,11 @@ fn content(copy: &NotificationCopy, extra: &Extra) -> Retained<UNMutableNotifica
     if let Some(category) = &extra.category {
         content.setCategoryIdentifier(&NSString::from_str(category));
     }
-    let entries = [(OPENS_KEY, &extra.opens), (QUESTION_KEY, &extra.question)]
+    let entries = [
+        (OPENS_KEY, &extra.opens),
+        (QUESTION_KEY, &extra.question),
+        (ACTION_KEY, &extra.action),
+    ]
         .into_iter()
         .filter_map(|(key, value)| {
             value
@@ -523,6 +531,99 @@ pub(super) fn notice(
     );
 }
 
+#[derive(Default)]
+struct RemovableNoticeState {
+    next: u64,
+    active: HashMap<String, u64>,
+}
+
+#[derive(Default)]
+struct RemovableNoticeGenerations(Mutex<RemovableNoticeState>);
+
+impl RemovableNoticeGenerations {
+    fn register(&self, identifier: &str) -> u64 {
+        let mut state = self.0.lock().expect("removable notice generation lock");
+        state.next += 1;
+        let generation = state.next;
+        state.active.insert(identifier.to_owned(), generation);
+        generation
+    }
+
+    fn is_active(&self, identifier: &str, generation: u64) -> bool {
+        let state = self.0.lock().expect("removable notice generation lock");
+        state.active.get(identifier) == Some(&generation)
+    }
+
+    fn withdraw(&self, identifier: &str) {
+        let mut state = self.0.lock().expect("removable notice generation lock");
+        state.active.remove(identifier);
+    }
+}
+
+fn removable_generations() -> &'static RemovableNoticeGenerations {
+    static GENERATIONS: OnceLock<RemovableNoticeGenerations> = OnceLock::new();
+    GENERATIONS.get_or_init(RemovableNoticeGenerations::default)
+}
+
+/// Posts a shell notice under an explicit identifier so recovery can withdraw
+/// it cleanly, even across Desktop relaunches or while the initial macOS
+/// permission prompt is still open. Calls `on_refused` if macOS refuses
+/// submission of a still-wanted notice so the caller can roll back any
+/// persisted dedup state.
+pub(super) fn post_removable_notice(
+    identifier: String,
+    copy: NotificationCopy,
+    opens: Option<String>,
+    action: Option<String>,
+    decision_log: NotificationDecisionLog,
+    observation: Arc<NotificationObservation>,
+    on_refused: Box<dyn Fn() + Send + Sync>,
+) {
+    let generation = removable_generations().register(&identifier);
+    let wanted_id = identifier.clone();
+    let extra = Extra {
+        opens,
+        action,
+        ..Extra::default()
+    };
+    post(
+        identifier,
+        copy,
+        extra,
+        Outcome {
+            still_wanted: Box::new(move || removable_generations().is_active(&wanted_id, generation)),
+            posted: Box::new({
+                let decision_log = decision_log.clone();
+                let observation = observation.clone();
+                move || {
+                    decision_log.record(&observation, NotificationDecision::Delivered, "system_accepted");
+                }
+            }),
+            refused: Box::new(move |failure| {
+                // Only roll back dedup state when macOS refused a still-wanted post; a
+                // withdrawn or superseded notice already owns its state transition.
+                if !matches!(failure, PostFailure::NoLongerWanted) {
+                    on_refused();
+                }
+                decision_log.record(&observation, NotificationDecision::Suppressed, failure.reason());
+            }),
+        },
+    );
+}
+
+/// Withdraws one explicit shell notice by its stable identifier and cancels any
+/// deferred delivery still waiting on macOS notification permission.
+pub(super) fn withdraw_identifier(identifier: String) {
+    removable_generations().withdraw(&identifier);
+    if !available() {
+        return;
+    }
+    let key = NSString::from_str(&identifier);
+    let keys = NSArray::from_retained_slice(&[key]);
+    center().removeDeliveredNotificationsWithIdentifiers(&keys);
+    center().removePendingNotificationRequestsWithIdentifiers(&keys);
+}
+
 /// Reconciles the snapshot with what macOS still shows: retired posts are
 /// removed, and posts confirmed absent are forgotten after their grace.
 pub(super) fn withdraw(receipts: NotificationSnapshot, registry: Arc<Mutex<NotificationRegistry>>) {
@@ -677,9 +778,13 @@ define_class!(
             let action = response.actionIdentifier();
             // SAFETY: a framework constant string.
             if action.isEqualToString(unsafe { UNNotificationDefaultActionIdentifier }) {
-                match carried(response, OPENS_KEY) {
-                    Some(link) => crate::receive_native_deep_link(app, [link]),
-                    None => crate::focus_or_restore_main_window(app),
+                if carried(response, ACTION_KEY).as_deref() == Some(ACTION_UNLOCK_REMOTE_ACCESS) {
+                    crate::open_remote_access_devices_and_unlock(app);
+                } else {
+                    match carried(response, OPENS_KEY) {
+                        Some(link) => crate::receive_native_deep_link(app, [link]),
+                        None => crate::focus_or_restore_main_window(app),
+                    }
                 }
             } else if let Some(question) =
                 carried(response, QUESTION_KEY).and_then(|question| serde_json::from_str::<Question>(&question).ok())
@@ -852,5 +957,26 @@ pub(super) mod tests {
         }
         assert_eq!(permission(UNAuthorizationStatus::Denied), Permission::Refused);
         assert_eq!(permission(UNAuthorizationStatus(99)), Permission::Refused);
+    }
+
+    #[test]
+    fn withdrawing_or_superseding_a_removable_notice_cancels_deferred_delivery() {
+        let tracker = RemovableNoticeGenerations::default();
+        let id = "avibe:remote-access-paused";
+
+        let first = tracker.register(id);
+        assert!(tracker.is_active(id, first));
+
+        // Recovery before permission prompt resolves cancels deferred delivery.
+        tracker.withdraw(id);
+        assert!(!tracker.is_active(id, first));
+
+        // A later pause incident supersedes an earlier pending notice cleanly.
+        let second = tracker.register(id);
+        let third = tracker.register(id);
+        assert!(!tracker.is_active(id, second));
+        assert!(tracker.is_active(id, third));
+        tracker.withdraw(id);
+        assert!(!tracker.is_active(id, third));
     }
 }

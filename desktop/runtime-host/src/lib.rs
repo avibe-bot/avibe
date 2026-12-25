@@ -37,6 +37,7 @@ pub mod origin;
 pub mod pet;
 pub mod private_runtime;
 pub mod receipt;
+pub mod remote_access_health;
 pub mod selection;
 pub mod show_entry;
 pub mod status;

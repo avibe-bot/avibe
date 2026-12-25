@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useEffect, useSyncExternalStore } from 'react';
@@ -61,6 +61,9 @@ const api = vi.hoisted(() => ({
   getConfig: vi.fn(),
   getVersion: vi.fn(),
   getMacOSLoginSessionStatus: vi.fn(),
+  getSystemCredentialsHealth: vi.fn(),
+  getAvaultAuthorization: vi.fn(),
+  authorizeAvault: vi.fn(),
   getAuthSession: vi.fn(),
   signOut: vi.fn(),
   // The shell's read of the Vault requests waiting on the reader: none here.
@@ -410,6 +413,225 @@ describe('AppShell macOS login session notice', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(copy));
   });
 
+  it('splits outside_gui_session and stale_login_session copy for desktop runtime_manager and appends remote_access pause sentence', async () => {
+    instanceAuth.remote = false;
+    api.getMacOSLoginSessionStatus.mockResolvedValue({
+      ok: true,
+      state: 'outside_gui_session',
+      runtime_manager: 'desktop',
+    });
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'outside_gui_session',
+      affected_platforms: [],
+      remote_access: 'outside_gui_session',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/" element={<div>workbench</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('errors.with_remote_access_paused');
+    // Only one notice, never a duplicate remote-paused banner.
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    instanceAuth.remote = true;
+  });
+
+  it('shows localhost-only remote-access paused banner on non-Devices routes, hides on remote sessions and /settings/remote-access, and runs unlock', async () => {
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'healthy', runtime_manager: 'cli' });
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: [],
+      remote_access: 'needs_mac_approval',
+    });
+    api.authorizeAvault.mockResolvedValue({
+      ok: true,
+      required: true,
+      detected_at: '2026-12-23T00:00:00Z',
+      attempt: { state: 'running', started_at: '2026-12-23T00:00:01Z' },
+    });
+
+    // Remote session: NEVER shown.
+    instanceAuth.remote = true;
+    const remoteView = render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/" element={<div>workbench</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(api.getMacOSLoginSessionStatus).toHaveBeenCalled());
+    expect(screen.queryByRole('alert')).toBeNull();
+    remoteView.unmount();
+
+    // Local session on /settings/remote-access: hidden (Devices card already shows the button).
+    instanceAuth.remote = false;
+    const devicesView = render(
+      <MemoryRouter initialEntries={['/settings/remote-access']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/settings/remote-access" element={<div>devices</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(api.getSystemCredentialsHealth).toHaveBeenCalled());
+    expect(screen.queryByText('devices.reach.held.bannerTitle')).toBeNull();
+    devicesView.unmount();
+
+    // Local session on /: shown with flat unlock button, switches to unlocking body on click.
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/" element={<div>workbench</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('devices.reach.held.bannerTitle')).toBeTruthy();
+    expect(screen.getByText('devices.reach.held.bannerBody')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'devices.reach.held.unlockAction' }));
+    await waitFor(() => expect(api.authorizeAvault).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('devices.reach.held.bannerUnlockingBody')).toBeTruthy();
+    instanceAuth.remote = true;
+  });
+
+  it('shows unlock failure reason and Try again directly in the top banner', async () => {
+    instanceAuth.remote = false;
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'healthy', runtime_manager: 'cli' });
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: [],
+      remote_access: 'needs_mac_approval',
+    });
+    api.authorizeAvault.mockResolvedValue({
+      ok: true,
+      required: true,
+      detected_at: '2026-12-23T00:00:00Z',
+      attempt: { state: 'failed', reason: 'not_completed' },
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/" element={<div>workbench</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'devices.reach.held.unlockAction' }));
+    expect(await screen.findByText('devices.reach.held.failedLead')).toBeTruthy();
+    expect(screen.getByText('devices.reach.held.failureReason.not_completed')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'devices.reach.held.tryAgain' })).toBeTruthy();
+    instanceAuth.remote = true;
+  });
+
+  it('does not let an unrelated restartHint hide the paused banner, and rebinds overlay height measurement on transition', async () => {
+    instanceAuth.remote = false;
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'healthy', runtime_manager: 'cli' });
+    let resolveHealth!: (value: { state: 'needs_mac_approval'; affected_platforms: string[]; remote_access: 'needs_mac_approval' }) => void;
+    api.getSystemCredentialsHealth.mockImplementation(
+      () => new Promise((resolve) => { resolveHealth = resolve; }),
+    );
+    setDeviceChannelRestartHint({
+      en: 'Restart Avibe once to use phone features.',
+      zh: '重启一次 Avibe，手机功能就能用了。',
+    });
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const isPausedBanner = this.textContent?.includes('devices.reach.held.bannerTitle') ?? false;
+      const height = isPausedBanner ? 56 : 32;
+      return {
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 390,
+        bottom: height,
+        width: 390,
+        height,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+    try {
+      const { unmount } = render(
+        <MemoryRouter initialEntries={['/chat/session-2']}>
+          <Routes>
+            <Route element={<AppShell />}>
+              <Route path="/chat/:sessionId" element={<div data-testid="chat-surface" />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+
+      // Phase 1: restartHint mounts first with height 32px.
+      await screen.findByText('Restart Avibe once to use phone features.');
+      expect(document.querySelector('main')?.style.getPropertyValue('--macos-stale-login-session-notice-h')).toBe('32px');
+
+      // Phase 2: health resolves to needs_mac_approval -> swaps DOM node to paused banner (56px).
+      act(() => {
+        resolveHealth({
+          state: 'needs_mac_approval',
+          affected_platforms: [],
+          remote_access: 'needs_mac_approval',
+        });
+      });
+
+      await screen.findByText('devices.reach.held.bannerTitle');
+      const alert = screen.getByRole('alert');
+      expect(alert.className).toContain('fixed inset-x-0 top-0 z-50');
+      expect(document.querySelector('main')?.style.getPropertyValue('--macos-stale-login-session-notice-h')).toBe('56px');
+      unmount();
+    } finally {
+      rectSpy.mockRestore();
+      setDeviceChannelRestartHint(null);
+      instanceAuth.remote = true;
+    }
+  });
+
+  it('falls back to generic failure copy in top banner when no_gui_session occurs without a session notice taking over', async () => {
+    instanceAuth.remote = false;
+    api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'healthy', runtime_manager: 'cli' });
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: [],
+      remote_access: 'needs_mac_approval',
+    });
+    api.authorizeAvault.mockResolvedValue({
+      ok: true,
+      required: true,
+      detected_at: '2026-12-23T00:00:00Z',
+      attempt: { state: 'failed', reason: 'no_gui_session' },
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Routes>
+          <Route element={<AppShell />}>
+            <Route path="/" element={<div>workbench</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'devices.reach.held.unlockAction' }));
+    expect(await screen.findByText('devices.reach.held.failedLead')).toBeTruthy();
+    expect(screen.getByText('devices.reach.held.failureReason.failed')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'devices.reach.held.tryAgain' })).toBeTruthy();
+    instanceAuth.remote = true;
+  });
+
   it('reserves notice space on full-height app surfaces', async () => {
     api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'stale_login_session' });
 
@@ -475,6 +697,48 @@ describe('AppShell macOS login session notice', () => {
       sheet.remove();
     }
   });
+
+  it.each(['/chat/session-2', '/topics/new'])(
+    'wraps the desktop RemoteAccessPausedNotice on %s in a flow-root shrink-0 container so top margins never collapse through main',
+    async (path) => {
+      viewport.isDesktop = true;
+      instanceAuth.remote = false;
+      api.getMacOSLoginSessionStatus.mockResolvedValue({ ok: true, state: 'healthy' });
+      api.getSystemCredentialsHealth.mockResolvedValue({
+        state: 'needs_mac_approval',
+        affected_platforms: [],
+        remote_access: 'needs_mac_approval',
+      });
+      const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (this.getAttribute('role') === 'alert') {
+          return new DOMRect(0, 16, 800, 56);
+        }
+        return new DOMRect(0, 0, 800, 900);
+      });
+      const sheet = document.head.appendChild(document.createElement('style'));
+      sheet.textContent = '[role="alert"] { margin-bottom: 16px; }';
+      try {
+        render(
+          <MemoryRouter initialEntries={[path]}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="*" element={<div>page</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>,
+        );
+        const notice = await screen.findByRole('alert');
+        expect(notice.parentElement?.className).toContain('flow-root');
+        expect(notice.parentElement?.className).toContain('shrink-0');
+        // 16px top offset (contained inside flow-root) + 56px banner + 16px bottom margin = 88px.
+        expect(document.querySelector('main')?.style.getPropertyValue('--macos-stale-login-session-notice-h')).toBe('88px');
+      } finally {
+        box.mockRestore();
+        sheet.remove();
+        instanceAuth.remote = true;
+      }
+    },
+  );
 
   it('rechecks the state while the Workbench stays visible', async () => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });

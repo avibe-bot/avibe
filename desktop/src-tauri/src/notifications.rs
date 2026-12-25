@@ -37,6 +37,8 @@ pub struct NativeNotificationCatalog {
     run_failed: NotificationCopy,
     run_canceled: NotificationCopy,
     answer_requested: NotificationCopy,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    remote_access_paused: NotificationCopy,
     // Answering from a notification exists on macOS only.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     answer: AnswerCatalog,
@@ -572,6 +574,90 @@ fn notice_copy(app: &AppHandle, copy: NotificationCopy, opens: Option<String>) {
             eprintln!("The desktop notification could not be submitted to the operating system.");
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn show_remote_access_paused_notice(
+    app: &AppHandle,
+    identifier: String,
+    on_refused: Box<dyn Fn() + Send + Sync>,
+) {
+    let Some(notifications) = app.try_state::<Notifications>() else {
+        on_refused();
+        return;
+    };
+    let observation = NotificationObservation::shell_notice();
+    if !notifications.enabled() {
+        on_refused();
+        notifications.decision_log().record(
+            &observation,
+            NotificationDecision::Suppressed,
+            "desktop_notifications_disabled",
+        );
+        return;
+    }
+    let copy = native_catalog_for_locales(sys_locale::get_locales())
+        .notifications
+        .remote_access_paused;
+    if macos::available() {
+        macos::post_removable_notice(
+            identifier,
+            copy,
+            Some(crate::REMOTE_ACCESS_DEVICES_DEEP_LINK.to_owned()),
+            Some(macos::ACTION_UNLOCK_REMOTE_ACCESS.to_owned()),
+            notifications.decision_log().clone(),
+            observation,
+            on_refused,
+        );
+    } else if native::notice(
+        app,
+        copy,
+        Some(crate::REMOTE_ACCESS_DEVICES_DEEP_LINK.to_owned()),
+        notifications.decision_log().clone(),
+        observation,
+    )
+    .is_err()
+    {
+        on_refused();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn withdraw_remote_access_paused_notice(identifier: String) {
+    macos::withdraw_identifier(identifier);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn show_remote_access_paused_notice(
+    _app: &AppHandle,
+    _identifier: String,
+    on_refused: Box<dyn Fn() + Send + Sync>,
+) {
+    on_refused();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn withdraw_remote_access_paused_notice(_identifier: String) {}
+
+pub(crate) fn is_enabled(app: &AppHandle) -> bool {
+    app.try_state::<Notifications>()
+        .is_some_and(|notifications| notifications.enabled())
+}
+
+pub(crate) fn state_directory_path(app: &AppHandle) -> Option<PathBuf> {
+    app.try_state::<Notifications>()
+        .map(|notifications| notifications.state_directory().to_path_buf())
+}
+
+/// Only a focused window showing THIS local Mac's instance suppresses the local
+/// remote-access pause notification (matching `NativeSink::gate`). Focusing a
+/// remote instance must not hide the local Mac's Keychain pause notice.
+pub(crate) fn main_window_is_focused(app: &AppHandle) -> bool {
+    crate::instance_client::local_selected(app)
+        && crate::instance_client::foreground_local(app)
+        && app
+            .get_window(MAIN_WINDOW)
+            .is_some_and(|window| window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false))
 }
 
 pub fn start(app: &AppHandle, origin: LoopbackOrigin) {

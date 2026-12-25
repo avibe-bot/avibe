@@ -336,6 +336,7 @@ export function ConnectionPageView({
 }: ConnectionPageViewProps) {
   const { t, i18n } = useTranslation();
   const unbindBusy = unbind?.state === 'unbinding' || unbind?.state === 'needsRepair';
+  const damagedRebind = rebind?.state === 'damaged';
   // While an unbinding runs or is left for this computer to sort out, the tunnel's own settings and
   // 「优化线路」 have nothing to act on.
   const unbinding = unbindBusy;
@@ -375,13 +376,13 @@ export function ConnectionPageView({
           {/* 「更改域名」 and 「解除绑定」: the same place and the same weight, the owner's. Neither while
               an unbinding runs or this computer has to sort its binding out. */}
           <div className="flex shrink-0 flex-wrap justify-end gap-1">
-            {address?.eligible && !unbindBusy && (
+            {address?.eligible && !unbindBusy && !damagedRebind && (
               <Button variant="ghost" size="compact" className="text-destructive-ink" onClick={actions.onChangeDomain}>
                 {t('devices.connection.changeDomain')}
               </Button>
             )}
             {/* Refused as not eligible, it is not offered again: nothing here would change that. */}
-            {(unbind?.state === 'ready' || unbind?.state === 'failed') && (
+            {!damagedRebind && (unbind?.state === 'ready' || unbind?.state === 'failed') && (
               <Button variant="ghost" size="compact" className="text-destructive-ink" disabled={unbind.busy} onClick={actions.onUnbind}>
                 {unbind.busy && <LoaderCircle className="motion-safe:animate-spin" />}
                 {t('devices.unbind.action')}

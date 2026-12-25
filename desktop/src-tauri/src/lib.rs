@@ -134,6 +134,8 @@ const ACTIVITY_ROLLBACK_WAIT: u8 = 5;
 
 const TRAY_ID: &str = "avibe-runtime";
 const OPEN_MENU_ID: &str = "open-avibe";
+const REMOTE_ACCESS_PAUSED_STATUS_MENU_ID: &str = "remote-access-paused-status";
+const REMOTE_ACCESS_UNLOCK_MENU_ID: &str = "remote-access-unlock";
 const STOP_MENU_ID: &str = "stop-runtime";
 const QUIT_MENU_ID: &str = "quit-avibe";
 const LOGIN_MENU_ID: &str = "start-at-login";
@@ -145,6 +147,7 @@ const COMPUTER_USE_MENU_ID: &str = "computer-use";
 /// has no Workbench able to open Settings in place.
 const SETTINGS_DEEP_LINK: &str = "avibe://settings";
 const SHORTCUT_SETTINGS_DEEP_LINK: &str = "avibe://settings/shortcuts";
+pub(crate) const REMOTE_ACCESS_DEVICES_DEEP_LINK: &str = "avibe://settings/remote-access";
 /// The in-page request to open Settings, read by `ui/src/lib/desktopShell.ts`.
 /// A Workbench that handles it cancels it; an uncancelled one falls back to
 /// loading the deep link's destination.
@@ -278,6 +281,8 @@ struct NativeTrayCatalog {
     busy_message: String,
     failure_title: String,
     login_failure: String,
+    remote_access_paused: String,
+    remote_access_unlock: String,
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
@@ -458,6 +463,8 @@ struct Shell {
     exit_authorized: AtomicBool,
     exit_cleanup_started: AtomicBool,
     bootstrap_url: Arc<Mutex<Option<Url>>>,
+    remote_access_unlock_in_flight: AtomicBool,
+    remote_access_health_poller: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 impl Shell {
@@ -474,6 +481,8 @@ impl Shell {
             exit_authorized: AtomicBool::new(false),
             exit_cleanup_started: AtomicBool::new(false),
             bootstrap_url: Arc::new(Mutex::new(None)),
+            remote_access_unlock_in_flight: AtomicBool::new(false),
+            remote_access_health_poller: Mutex::new(None),
         }
     }
 
@@ -572,6 +581,9 @@ struct NativeMenus {
     tray: Menu<tauri::Wry>,
     application: Option<Submenu<tauri::Wry>>,
     status: MenuItem<tauri::Wry>,
+    remote_access_status: MenuItem<tauri::Wry>,
+    remote_access_unlock: MenuItem<tauri::Wry>,
+    remote_access_paused_present: AtomicBool,
     stop: MenuItem<tauri::Wry>,
     settings: MenuItem<tauri::Wry>,
     login: CheckMenuItem<tauri::Wry>,
@@ -588,6 +600,20 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     let catalog = native_tray_catalog();
     let open = MenuItem::with_id(app, OPEN_MENU_ID, &catalog.open, true, None::<&str>)?;
     let status = MenuItem::with_id(app, "runtime-status", &catalog.starting, false, None::<&str>)?;
+    let remote_access_status = MenuItem::with_id(
+        app,
+        REMOTE_ACCESS_PAUSED_STATUS_MENU_ID,
+        &catalog.remote_access_paused,
+        false,
+        None::<&str>,
+    )?;
+    let remote_access_unlock = MenuItem::with_id(
+        app,
+        REMOTE_ACCESS_UNLOCK_MENU_ID,
+        &catalog.remote_access_unlock,
+        true,
+        None::<&str>,
+    )?;
     let stop = MenuItem::with_id(app, STOP_MENU_ID, &catalog.stop, true, None::<&str>)?;
     // Enabled by `refresh_runtime_tray` once the window shows a Workbench.
     let settings = MenuItem::with_id(app, SETTINGS_MENU_ID, &catalog.settings, false, Some("CmdOrCtrl+,"))?;
@@ -700,6 +726,9 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
         tray,
         application,
         status,
+        remote_access_status,
+        remote_access_unlock,
+        remote_access_paused_present: AtomicBool::new(false),
         stop,
         settings,
         login,
@@ -991,8 +1020,13 @@ fn refresh_native_controls(app: &AppHandle, requested: Option<TrayRuntimeState>)
             menus.status.set_text(&label)?;
             menus.settings.set_enabled(settings)?;
             if owned != menus.stop_present.load(Ordering::SeqCst) {
+                let stop_index = if menus.remote_access_paused_present.load(Ordering::SeqCst) {
+                    4
+                } else {
+                    2
+                };
                 if owned {
-                    menus.tray.insert(&menus.stop, 2)?;
+                    menus.tray.insert(&menus.stop, stop_index)?;
                     if let Some(submenu) = &menus.application {
                         submenu.insert(&menus.stop, 2)?;
                     }
@@ -1043,6 +1077,242 @@ fn refresh_computer_use_control(app: &AppHandle) {
             eprintln!("failed to refresh native Computer Use control");
         }
     });
+}
+
+fn set_remote_access_paused_menu(app: &AppHandle, paused: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(menus) = handle.try_state::<NativeMenus>() else {
+            return;
+        };
+        if menus.remote_access_paused_present.swap(paused, Ordering::SeqCst) == paused {
+            return;
+        }
+        // Tray icon stays untouched; only the two lines right under the Runtime status line appear/disappear.
+        if paused {
+            let _ = menus.tray.insert(&menus.remote_access_status, 2);
+            let _ = menus.tray.insert(&menus.remote_access_unlock, 3);
+        } else {
+            let _ = menus.tray.remove(&menus.remote_access_unlock);
+            let _ = menus.tray.remove(&menus.remote_access_status);
+        }
+    });
+}
+
+fn active_local_origin(app: &AppHandle) -> Option<LoopbackOrigin> {
+    app.try_state::<Shell>()
+        .and_then(|shell| shell.active_origin.lock().ok().and_then(|origin| origin.clone()))
+}
+
+static REMOTE_ACCESS_TRACKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn set_remote_access_unlock_enabled(app: &AppHandle, enabled: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(menus) = handle.try_state::<NativeMenus>() {
+            let _ = menus.remote_access_unlock.set_enabled(enabled);
+        }
+    });
+}
+
+struct RemoteAccessUnlockGuard {
+    app: AppHandle,
+}
+
+impl Drop for RemoteAccessUnlockGuard {
+    fn drop(&mut self) {
+        if let Some(shell) = self.app.try_state::<Shell>() {
+            shell.remote_access_unlock_in_flight.store(false, Ordering::SeqCst);
+        }
+        set_remote_access_unlock_enabled(&self.app, true);
+    }
+}
+
+fn stop_remote_access_health_poller(app: &AppHandle) {
+    if let Some(shell) = app.try_state::<Shell>() {
+        if let Ok(mut guard) = shell.remote_access_health_poller.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+    set_remote_access_paused_menu(app, false);
+}
+
+fn apply_remote_access_health_observation(
+    app: &AppHandle,
+    observation: &avibe_runtime_host::remote_access_health::RemoteAccessHealthObservation,
+) {
+    use avibe_runtime_host::remote_access_health::{
+        NotificationAction, RemoteAccessCredentialState, RemoteAccessNotificationTracker,
+    };
+
+    let paused = observation.state == RemoteAccessCredentialState::NeedsMacApproval;
+    set_remote_access_paused_menu(app, paused);
+    let Some(state_dir) = notifications::state_directory_path(app) else {
+        return;
+    };
+    let focused = notifications::main_window_is_focused(app);
+    let enabled = notifications::is_enabled(app);
+    let action = {
+        let _guard = REMOTE_ACCESS_TRACKER_LOCK
+            .lock()
+            .expect("remote access tracker lock");
+        let mut tracker = RemoteAccessNotificationTracker::load(&state_dir);
+        tracker.observe(observation, focused, enabled)
+    };
+    match action {
+        NotificationAction::None => {}
+        NotificationAction::Notify {
+            identifier,
+            incident_key,
+        } => {
+            let rollback_dir = state_dir.clone();
+            let on_refused = Box::new(move || {
+                let _guard = REMOTE_ACCESS_TRACKER_LOCK
+                    .lock()
+                    .expect("remote access tracker lock");
+                let mut tracker = RemoteAccessNotificationTracker::load(&rollback_dir);
+                tracker.revert_notified(&incident_key);
+            });
+            notifications::show_remote_access_paused_notice(app, identifier, on_refused);
+        }
+        NotificationAction::Withdraw { identifier } => {
+            notifications::withdraw_remote_access_paused_notice(identifier);
+        }
+    }
+}
+
+fn spawn_remote_access_unlock(app: AppHandle, open_devices_first: bool) {
+    if open_devices_first {
+        receive_native_deep_link(&app, [REMOTE_ACCESS_DEVICES_DEEP_LINK]);
+    }
+    let Some(shell) = app.try_state::<Shell>() else {
+        return;
+    };
+    if shell
+        .remote_access_unlock_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let guard = RemoteAccessUnlockGuard { app: app.clone() };
+    set_remote_access_unlock_enabled(&app, false);
+    let activity = shell.activity.clone();
+    let generation = shell.monitor_generation.clone();
+    let observed_generation = generation.load(Ordering::SeqCst);
+    let Some(origin) = active_local_origin(&app) else {
+        drop(guard);
+        if !open_devices_first {
+            receive_native_deep_link(&app, [REMOTE_ACCESS_DEVICES_DEEP_LINK]);
+        }
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        use avibe_runtime_host::remote_access_health::{
+            build_loopback_client, fetch_remote_access_health, poll_avault_authorization_until_settled,
+            AuthorizationOutcome, RemoteAccessCredentialState, RemoteAccessHealthObservation,
+            AUTHORIZATION_DEADLINE, AUTHORIZATION_POLL_INTERVAL,
+        };
+        let is_cancelled = || {
+            activity.load(Ordering::SeqCst) != ACTIVITY_MONITOR
+                || generation.load(Ordering::SeqCst) != observed_generation
+        };
+        if is_cancelled() {
+            return;
+        }
+        let Ok(client) = build_loopback_client() else {
+            if !open_devices_first && !is_cancelled() {
+                receive_native_deep_link(&app, [REMOTE_ACCESS_DEVICES_DEEP_LINK]);
+            }
+            return;
+        };
+        let outcome = poll_avault_authorization_until_settled(
+            &client,
+            &origin,
+            AUTHORIZATION_POLL_INTERVAL,
+            AUTHORIZATION_DEADLINE,
+            &is_cancelled,
+        )
+        .await;
+        if is_cancelled() || outcome == AuthorizationOutcome::Cancelled {
+            return;
+        }
+        match outcome {
+            AuthorizationOutcome::Succeeded => {
+                let obs = fetch_remote_access_health(&client, &origin)
+                    .await
+                    .unwrap_or(RemoteAccessHealthObservation {
+                        state: RemoteAccessCredentialState::Ok,
+                        since: None,
+                    });
+                if !is_cancelled() {
+                    apply_remote_access_health_observation(&app, &obs);
+                }
+            }
+            AuthorizationOutcome::Failed(_)
+            | AuthorizationOutcome::RequestFailed
+            | AuthorizationOutcome::Started { .. } => {
+                // Tray menu action only brings the window forward to Settings · Devices when unlock fails.
+                if !open_devices_first && !is_cancelled() {
+                    receive_native_deep_link(&app, [REMOTE_ACCESS_DEVICES_DEEP_LINK]);
+                }
+            }
+            AuthorizationOutcome::Cancelled => {}
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_remote_access_devices_and_unlock(app: &AppHandle) {
+    if app_lock::defer_kind(app, app_lock::EntryKind::Command, open_remote_access_devices_and_unlock) {
+        return;
+    }
+    spawn_remote_access_unlock(app.clone(), true);
+}
+
+fn spawn_remote_access_health_poller(
+    app: AppHandle,
+    origin: LoopbackOrigin,
+    activity: Arc<AtomicU8>,
+    generation: Arc<AtomicU64>,
+    observed_generation: u64,
+) {
+    let poller_app = app.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        use avibe_runtime_host::remote_access_health::{
+            build_loopback_client, fetch_remote_access_health, POLL_INTERVAL,
+        };
+        let Ok(client) = build_loopback_client() else {
+            return;
+        };
+        loop {
+            if activity.load(Ordering::SeqCst) != ACTIVITY_MONITOR
+                || generation.load(Ordering::SeqCst) != observed_generation
+            {
+                // Never clear the menu on superseded exit: a newer generation owns it.
+                break;
+            }
+            if let Some(observation) = fetch_remote_access_health(&client, &origin).await {
+                if activity.load(Ordering::SeqCst) != ACTIVITY_MONITOR
+                    || generation.load(Ordering::SeqCst) != observed_generation
+                {
+                    break;
+                }
+                apply_remote_access_health_observation(&poller_app, &observation);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    });
+    if let Some(shell) = app.try_state::<Shell>() {
+        if let Ok(mut guard) = shell.remote_access_health_poller.lock() {
+            if let Some(previous) = guard.replace(handle) {
+                previous.abort();
+            }
+        }
+    }
 }
 
 fn refresh_latest_tray(app: &AppHandle) {
@@ -1162,6 +1432,7 @@ pub(crate) fn is_exiting(app: &AppHandle) -> bool {
 fn authorize_exit(app: &AppHandle) {
     instance_client::retire_claim_presentation(app);
     notifications::stop(app);
+    stop_remote_access_health_poller(app);
     app_windows::close_all(app);
     app.state::<Shell>().exit_authorized.store(true, Ordering::SeqCst);
 }
@@ -1470,6 +1741,7 @@ fn stop_runtime(app: AppHandle, quit: bool) {
     }
     refresh_runtime_tray(&app, TrayRuntimeState::Stopping);
     notifications::stop(&app);
+    stop_remote_access_health_poller(&app);
     #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]
     if let Some(controller) = app.try_state::<computer_use::Controller>() {
         controller.runtime_stopped();
@@ -2350,6 +2622,13 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
     let host = app.state::<Shell>().host.clone();
     let generation = app.state::<Shell>().monitor_generation.clone();
     let observed_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    spawn_remote_access_health_poller(
+        app.clone(),
+        origin.clone(),
+        activity.clone(),
+        generation.clone(),
+        observed_generation,
+    );
 
     tauri::async_runtime::spawn(async move {
         let mut readiness_loss = ReadinessLoss::default();
@@ -2376,6 +2655,7 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
                 if ready {
                     TrayRuntimeState::Serving(origin.clone())
                 } else {
+                    set_remote_access_paused_menu(&app, false);
                     TrayRuntimeState::Unreachable
                 },
             );
@@ -2386,7 +2666,10 @@ fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<A
                 }
                 if recover_after_readiness_loss(
                     || restore_bootstrap_view(&app),
-                    || notifications::stop(&app),
+                    || {
+                        notifications::stop(&app);
+                        stop_remote_access_health_poller(&app);
+                    },
                     || spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery),
                     || {
                         activity
@@ -2437,6 +2720,7 @@ fn return_to_bootstrap(app: &AppHandle) -> bool {
         return false;
     }
     notifications::stop(app);
+    stop_remote_access_health_poller(app);
     true
 }
 
@@ -2473,6 +2757,7 @@ pub(crate) fn return_to_bootstrap_page(app: &AppHandle) -> bool {
     }
     let _ = set_active_origin(app, None);
     notifications::stop(app);
+    stop_remote_access_health_poller(app);
     true
 }
 
@@ -3541,6 +3826,7 @@ fn request_private_runtime_removal(app: AppHandle) {
                     || login_app.autolaunch().disable().map_err(|error| error.to_string()),
                     || async move {
                         notifications::stop(&confirmation_app);
+                        stop_remote_access_health_poller(&confirmation_app);
                         let consent_app = confirmation_app.clone();
                         let consent_catalog = removal_catalog.clone();
                         remove_private_runtime_with_consent(&host, active_origin.as_ref(), || {
@@ -3627,6 +3913,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
     }
     match id {
         OPEN_MENU_ID => focus_or_restore_main_window(app),
+        REMOTE_ACCESS_UNLOCK_MENU_ID => spawn_remote_access_unlock(app.clone(), false),
         SETTINGS_MENU_ID => open_workbench_settings(app),
         updater::MENU_ID => {
             let _ = open_desktop_updates(app);

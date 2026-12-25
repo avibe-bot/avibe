@@ -282,6 +282,35 @@ describe('per-platform credential health cards', () => {
     await waitFor(() => expect(screen.getByTestId('embed-discord')).toBeTruthy());
   });
 
+  it('uses platform_state and platform_affected independently when remote_access is worse', async () => {
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: [],
+      remote_access: 'needs_mac_approval',
+      platform_state: 'needs_reentry',
+      platform_affected: ['discord'],
+    });
+    renderPage({ can_manage_instance: true, can_manage_access_members: true });
+
+    expect(await screen.findByText(en.platform.credentialHealth.needsReentryBody)).toBeTruthy();
+    expect(screen.queryByText(en.platform.credentialHealth.needsApprovalBody)).toBeNull();
+  });
+
+  it('shows no platform warning when only remote_access needs Mac approval', async () => {
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_mac_approval',
+      affected_platforms: [],
+      remote_access: 'needs_mac_approval',
+      platform_state: 'ok',
+      platform_affected: [],
+    });
+    renderPage({ can_manage_instance: true, can_manage_access_members: true });
+
+    await screen.findAllByText('Slack');
+    expect(screen.queryByText(en.platform.credentialHealth.needsApprovalBody)).toBeNull();
+    expect(screen.queryByText(en.platform.credentialHealth.needsReentryBody)).toBeNull();
+  });
+
   it('keeps user-facing copy free of internal component names and retired role words in both EN and ZH', () => {
     const banned = /avault|envelope|信封|\bAAD\b|vibe doctor|~\/\.avibe|管理员/i;
     const collectStrings = (node: unknown): string[] => {

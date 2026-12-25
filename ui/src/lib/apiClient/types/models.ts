@@ -101,14 +101,32 @@ export type AvaultAuthorizationStatus = {
   login_session_state?: MacOSLoginSessionStatus['state'];
 };
 
+export type SystemCredentialState =
+  | 'ok'
+  | 'needs_mac_approval'
+  | 'outside_gui_session'
+  | 'needs_reentry';
+
+export type RuntimeManager = 'cli' | 'desktop';
+
+export type RemoteAccessStorageMode = 'sealed' | 'plain' | 'plain_headless';
+
 export type SystemCredentialsHealth = {
-  state: 'ok' | 'needs_mac_approval' | 'needs_reentry';
+  state: SystemCredentialState;
   affected_platforms: string[];
+  platform_state?: SystemCredentialState;
+  platform_affected?: string[];
+  outside_gui_session?: string[];
+  remote_access?: SystemCredentialState;
+  remote_access_since?: string | null;
+  remote_access_storage?: RemoteAccessStorageMode;
+  desktop_managed?: boolean;
 };
 
 export type MacOSLoginSessionStatus = {
   ok: boolean;
   state: 'healthy' | 'stale_login_session' | 'no_gui_session' | 'outside_gui_session' | 'unknown' | 'not_applicable';
+  runtime_manager?: RuntimeManager;
 };
 
 export type DependenciesResult = {

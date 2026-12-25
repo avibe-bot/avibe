@@ -362,15 +362,16 @@ export const SettingsPlatformsPage: React.FC = () => {
           const description = platformText(t, id, 'desc', descriptor?.description_key);
           const runnable = platformHasRunnableConfig(config, id);
           const enabled = enabledPlatforms.includes(id);
+          const platformCredentialState = credentialHealth?.platform_state ?? credentialHealth?.state;
+          const platformAffected = credentialHealth?.platform_affected ?? credentialHealth?.affected_platforms ?? [];
           const pausedState =
             // ui/design: settings/platforms/credential-needs-approval,
             // settings/platforms/credential-needs-approval-member,
             // settings/platforms/credential-needs-reentry
             enabled &&
-            credentialHealth &&
-            credentialHealth.state !== 'ok' &&
-            credentialHealth.affected_platforms.includes(id)
-              ? credentialHealth.state
+            (platformCredentialState === 'needs_mac_approval' || platformCredentialState === 'needs_reentry') &&
+            platformAffected.includes(id)
+              ? platformCredentialState
               : null;
           // ui/design: settings/platform-identity/connected-all,
           // settings/platform-identity/no-name-yet, settings/platform-identity/disconnected,

@@ -51,6 +51,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLinkTarget> {
         ("settings", "") => "/settings/general".to_owned(),
         ("settings", "/computer-use") => "/settings/computer-use".to_owned(),
         ("settings", "/shortcuts") => "/settings/shortcuts".to_owned(),
+        ("settings", "/remote-access") | ("settings", "/devices") => "/settings/remote-access".to_owned(),
         ("vaults", path) => {
             let identifier = path.strip_prefix("/request/")?;
             if !valid_identifier(identifier) {
@@ -433,6 +434,8 @@ mod tests {
         ("avibe://settings", "/settings/general"),
         ("avibe://settings/computer-use", "/settings/computer-use"),
         ("avibe://settings/shortcuts", "/settings/shortcuts"),
+        ("avibe://settings/remote-access", "/settings/remote-access"),
+        ("avibe://settings/devices", "/settings/remote-access"),
         ("avibe://vaults/request/req.A_b-9", "/vaults?request_id=req.A_b-9"),
     ];
 

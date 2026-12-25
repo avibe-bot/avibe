@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 
 import { AuthGuard } from './App';
+import { ApiError } from './lib/apiClient/transport';
 import { PetWindow } from './pet/PetWindow';
 import { Summary } from './components/steps/Summary';
 import { useInstanceAuthorization } from './context/InstanceAuthorizationContext';
@@ -1244,6 +1245,34 @@ describe('AuthGuard during service startup and database migration', () => {
     });
     expect(screen.getByText('setup wizard')).toBeTruthy();
     fetchSpy.mockRestore();
+  });
+
+  it.each([
+    ['remote_access_credentials_locked', undefined],
+    ['remote_access_outside_gui_session', 'desktop'],
+    ['remote_access_credentials_corrupt', undefined],
+  ] as const)('surfaces HTTP 503 %s from /api/session directly to AccessBlocked', async (code, runtimeManager) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const blocked503 = new ApiError(
+      `Request failed: /api/session (503)`,
+      503,
+      code,
+      runtimeManager ? { ok: false, error: code, runtime_manager: runtimeManager } : { ok: false, error: code },
+    );
+    api.getAuthSession.mockRejectedValue(blocked503);
+
+    renderRoutes();
+
+    const expectedTitle = code === 'remote_access_credentials_corrupt'
+      ? 'accessBlocked.remoteCredentialsCorrupt.title'
+      : code === 'remote_access_outside_gui_session'
+        ? 'accessBlocked.remoteOutsideGuiSession.title'
+        : 'accessBlocked.remoteCredentialsLocked.title';
+    expect(await screen.findByText(expectedTitle)).toBeTruthy();
+    if (runtimeManager === 'desktop') {
+      expect(screen.getByText('accessBlocked.remoteOutsideGuiSession.hintDesktop')).toBeTruthy();
+    }
+    expect(screen.queryByText('remoteLogin.action')).toBeNull();
   });
 });
 

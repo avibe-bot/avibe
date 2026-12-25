@@ -2,7 +2,17 @@
 // (`./wire.ts` maps them). A refusal is thrown as `DevicesApiError` with the instance's code; a
 // response that never arrived is thrown as `LostAnswer`, which is not a failure of the change.
 import { apiFetch } from '@/lib/apiFetch';
-import type { RemoteAccessSettings, RemoteAccessStatus, TunnelConnectivityDiagnostics, TunnelNetworkInterface } from '@/context/ApiContext';
+import type {
+  AvaultAuthorizationStatus,
+  MacOSLoginSessionStatus,
+  RemoteAccessSettings,
+  RemoteAccessStatus,
+  RemoteAccessStorageMode,
+  SystemCredentialState,
+  SystemCredentialsHealth,
+  TunnelConnectivityDiagnostics,
+  TunnelNetworkInterface,
+} from '@/context/ApiContext';
 import {
   activityFromWire, addressFromWire, connectionFromWire, devicesFromWire, rebindFromWire, rebindUnavailable, renameDeviceFromWire,
   signedOutFromWire, type DevicesSnapshot,
@@ -136,10 +146,58 @@ export type RenamePreview = {
   devices: RenameDevice[];
 };
 
+const CREDENTIAL_STATES = new Set<SystemCredentialState>([
+  'ok',
+  'needs_mac_approval',
+  'outside_gui_session',
+  'needs_reentry',
+]);
+
+function parseCredentialState(value: unknown): SystemCredentialState | undefined {
+  return typeof value === 'string' && CREDENTIAL_STATES.has(value as SystemCredentialState)
+    ? (value as SystemCredentialState)
+    : undefined;
+}
+
+function parseStorageMode(value: unknown): RemoteAccessStorageMode | undefined {
+  return value === 'sealed' || value === 'plain' || value === 'plain_headless' ? value : undefined;
+}
+
 export const devicesApi = {
   status: () => get<RemoteAccessStatus>('/api/remote-access/status'),
   start: () => post<RemoteAccessStatus>('/api/remote-access/start'),
   stop: () => post<RemoteAccessStatus>('/api/remote-access/stop'),
+  health: async (): Promise<SystemCredentialsHealth | null> => {
+    const body = await get<Record<string, unknown>>('/api/health');
+    const health = body.system_credentials && typeof body.system_credentials === 'object'
+      ? body.system_credentials as Record<string, unknown>
+      : null;
+    const state = parseCredentialState(health?.state);
+    if (body.ok !== true || !health || !state || !Array.isArray(health.affected_platforms)) return null;
+    const remoteAccess = parseCredentialState(health.remote_access);
+    const platformState = parseCredentialState(health.platform_state);
+    const storage = parseStorageMode(health.remote_access_storage);
+    return {
+      state,
+      affected_platforms: health.affected_platforms.filter((id): id is string => typeof id === 'string'),
+      ...(platformState !== undefined ? { platform_state: platformState } : {}),
+      ...(Array.isArray(health.platform_affected)
+        ? { platform_affected: health.platform_affected.filter((id): id is string => typeof id === 'string') }
+        : {}),
+      ...(Array.isArray(health.outside_gui_session)
+        ? { outside_gui_session: health.outside_gui_session.filter((id): id is string => typeof id === 'string') }
+        : {}),
+      ...(remoteAccess !== undefined ? { remote_access: remoteAccess } : {}),
+      ...(typeof health.remote_access_since === 'string' || health.remote_access_since === null
+        ? { remote_access_since: health.remote_access_since }
+        : {}),
+      ...(storage !== undefined ? { remote_access_storage: storage } : {}),
+      ...(typeof health.desktop_managed === 'boolean' ? { desktop_managed: health.desktop_managed } : {}),
+    };
+  },
+  loginSession: () => get<MacOSLoginSessionStatus>('/api/macos/login-session'),
+  avaultAuthorization: () => get<AvaultAuthorizationStatus>('/api/vault/avault-authorization'),
+  authorizeAvault: () => post<AvaultAuthorizationStatus>('/api/vault/avault-authorization', {}),
 
   devices: async (language?: string): Promise<DevicesSnapshot> =>
     devicesFromWire(await get('/api/devices', language ? { 'Accept-Language': language } : undefined)),
@@ -253,6 +311,20 @@ export const devicesApi = {
   reset: async (id: string, confirmationId: string, action: ResetAction): Promise<'unpaired' | 'resetting' | 'unbinding'> => {
     const body = await post(`/api/remote-access/rebind/claims/${encodeURIComponent(id)}/reset${resetPath[action]}`, { confirmation_id: confirmationId });
     return body.state === 'unpaired' ? 'unpaired' : body.state === 'unbinding' ? 'unbinding' : 'resetting';
+  },
+
+  /** Local-only reset when sealed remote credentials are damaged or missing (`needs_reentry`). */
+  previewDamagedReset: async (): Promise<{ confirmationId: string; hasSyncedHealthData: boolean }> => {
+    const body = await post('/api/remote-access/rebind/damaged-reset/preview', {});
+    if (typeof body.confirmation_id !== 'string') throw new LostAnswer();
+    return {
+      confirmationId: body.confirmation_id,
+      hasSyncedHealthData: body.has_synced_health_data === true,
+    };
+  },
+  damagedReset: async (confirmationId: string): Promise<'unpaired' | 'resetting'> => {
+    const body = await post('/api/remote-access/rebind/damaged-reset', { confirmation_id: confirmationId });
+    return body.state === 'unpaired' ? 'unpaired' : 'resetting';
   },
 
   /** 「解除绑定」: a single-use confirmation, then the instance takes it over (202). */

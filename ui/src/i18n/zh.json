@@ -204,7 +204,9 @@
       "busyTitle": "应用正忙",
       "busyMessage": "运行时正在启动，或另一个生命周期操作正在进行。请等待完成后重试。",
       "failureTitle": "无法完成操作",
-      "loginFailure": "无法读取或更改登录启动设置。请检查操作系统的登录设置后重试。"
+      "loginFailure": "无法读取或更改登录启动设置。请检查操作系统的登录设置后重试。",
+      "remoteAccessPaused": "远程访问：已暂停",
+      "remoteAccessUnlock": "解锁钥匙串并恢复…"
     },
     "computerUse": {
       "off": "电脑操作",
@@ -258,6 +260,10 @@
       "answerRequested": {
         "title": "新回复",
         "body": "Agent 在等你回复。"
+      },
+      "remoteAccessPaused": {
+        "title": "远程访问已暂停",
+        "body": "点按解锁这台 Mac 的钥匙串，远程访问会自己连上。本机的 Avibe 照常使用。"
       },
       "answer": {
         "reply": "回复…",
@@ -1704,6 +1710,10 @@
     "diagnosticsTitle": "诊断",
     "diagnosticsSubtitle": "运行健康检查、查看告警，并在需要时跳转到实时日志。",
     "diagnosticsDoctorTitle": "健康检查",
+    "remoteAccessStorage": {
+      "title": "远程访问",
+      "description": "这台 Mac 曾在没人登录桌面时提供过远程访问。那时打不开钥匙串，所以绑定信息留在 Avibe 的配置文件里。"
+    },
     "offlineHistory": {
       "title": "离线历史",
       "description": "本机打开过的会话保存在这里，再次打开时立即显示，没有网络也能阅读。",
@@ -4532,7 +4542,23 @@
     "body": "Avibe 在运行，但不在这个地址打开。",
     "hint": "到运行 Avibe 的那台电脑上打开它。这个 Avibe 绑定了账号的话，也可以在 avibe.bot 登录后从你的列表里打开。",
     "code": "原因：{{code}}",
-    "retry": "重试"
+    "retry": "重试",
+    "remoteCredentialsLocked": {
+      "title": "远程访问已暂停",
+      "body": "运行 Avibe 的那台 Mac 的钥匙串锁着，这个地址暂时打不开。",
+      "hint": "在那台 Mac 上打开 Avibe，点「解锁钥匙串并恢复」，这一页就会自己打开。那台电脑仍然绑定着，不用重新绑定。"
+    },
+    "remoteOutsideGuiSession": {
+      "title": "远程访问已暂停",
+      "body": "那台 Mac 上的 Avibe 现在读不到钥匙串，这个地址暂时打不开。",
+      "hintCli": "在那台 Mac 桌面的「终端」里运行 vibe restart，这一页就会自己打开。那台电脑仍然绑定着，不用重新绑定。",
+      "hintDesktop": "在那台 Mac 上退出 Avibe 桌面端，再重新打开，这一页就会自己打开。那台电脑仍然绑定着，不用重新绑定。"
+    },
+    "remoteCredentialsCorrupt": {
+      "title": "远程访问已停止",
+      "body": "运行 Avibe 的那台电脑读不出它的绑定信息，这个地址打不开。",
+      "hint": "在那台电脑上打开 Avibe，到「设置 · 设备」重新绑定；那台电脑上的工作区和对话都在。"
+    }
   },
   "errors": {
     "sandbox_integrity_failed": "无法验证受保护保险库的安全代码，已阻止打开。请检查网络并更新 Avibe 后重试，不要绕过验证或重新创建通行密钥。",
@@ -4553,8 +4579,14 @@
     "vault_secret_access_denied": "只有实例所有者可以执行此保险库操作。",
     "avault_authorization_required": "avault 需要在运行 Avibe 的 Mac 上完成一次性的 macOS 钥匙串授权。请选择「授权 avault」，然后在那台 Mac 上回应对话框。",
     "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
+    "stale_login_session_desktop": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请退出 Avibe 桌面端，再重新打开。请不要重复重试此操作。",
     "restart_to_link_phone": "重启一次 Avibe，手机功能就能用了。",
     "outside_gui_session": "Avibe 运行在桌面会话之外，钥匙串里的凭据（GitHub CLI、Vault）不可用。请在这台 Mac 桌面的终端里重启 Avibe。",
+    "outside_gui_session_desktop": "Avibe 运行在桌面会话之外，钥匙串里的凭据（GitHub CLI、Vault）不可用。请退出 Avibe 桌面端，再重新打开。",
+    "with_remote_access_paused": "{{message}}远程访问也因此暂停。",
+    "remote_access_credentials_locked": "运行 Avibe 的那台 Mac 的钥匙串锁着，这个地址暂时打不开。",
+    "remote_access_outside_gui_session": "那台 Mac 上的 Avibe 现在读不到钥匙串，这个地址暂时打不开。",
+    "remote_access_credentials_corrupt": "运行 Avibe 的那台电脑读不出它的绑定信息，这个地址打不开。",
     "invalid_field_name": "字段名须为 1–64 个小写字母、数字或下划线，且以字母开头。",
     "cache_ttl_unsupported": "此路由不支持该缓存时长。请使用内置估计或符合供应商能力的值。",
     "field_exists": "此字段名已存在，请使用其他名称。",
@@ -9976,6 +10008,41 @@
       "optimizing": "已连接，正在优化线路",
       "connecting": "正在连接…",
       "connected": "已连接",
+      "held": {
+        "unlockAction": "解锁钥匙串并恢复",
+        "tryAgain": "再试一次",
+        "restoredToast": "远程访问已恢复",
+        "bannerTitle": "远程访问已暂停",
+        "bannerBody": "这台 Mac 的钥匙串锁着，解锁后会自己连上。本机照常使用。",
+        "bannerUnlockingBody": "macOS 的对话框已经弹出：输入这台 Mac 的登录密码，并选「始终允许」。",
+        "statusLocked": "已暂停，等这台 Mac 的钥匙串解锁",
+        "statusOutside": "已暂停，Avibe 运行在桌面会话之外",
+        "statusStale": "已暂停，Avibe 还在一次已结束的登录会话里",
+        "statusDamaged": "已停止，绑定信息读不出来",
+        "lockedLead": "这台电脑仍然绑定着，不用重新绑定",
+        "lockedBody": "本机的 Avibe 照常使用。解锁钥匙串后，远程访问会自己连上，不用重启 Avibe。",
+        "unlockingLead": "在这台 Mac 的屏幕上完成解锁",
+        "unlockingBody": "macOS 的对话框已经弹出：输入这台 Mac 的登录密码，并选「始终允许」。这一页会自己更新。",
+        "failedLead": "钥匙串还没有解锁",
+        "failedStillBound": "这台电脑仍然绑定着。",
+        "failureReason": {
+          "not_completed": "如果刚才点了「拒绝」或关掉了对话框，macOS 大约 2 分钟内不会再弹出。过一会儿再试。",
+          "timed_out": "10 分钟内没有人回应对话框。能操作这台 Mac 时再试。",
+          "avault_missing": "avault 还没有安装。先在「设置 → 依赖」里安装，再试。",
+          "avault_upgrade_required": "这个版本的 avault 解锁不了。先在「设置 → 依赖」里更新，再试。",
+          "failed": "这次没有成功。再试一次。"
+        },
+        "outsideLeadCli": "在这台 Mac 桌面的「终端」里运行 <code>vibe restart</code>",
+        "outsideLeadDesktop": "退出 Avibe 桌面端，再重新打开",
+        "outsideCause": "Avibe 现在运行在桌面会话之外（例如通过 SSH 启动），读不到钥匙串，也弹不出解锁窗口。",
+        "staleCause": "Avibe 还运行在一次已经结束的 macOS 登录会话里，读不到钥匙串。",
+        "outsideAfterCli": "运行后远程访问会自己连上。",
+        "outsideAfterDesktop": "重新打开后远程访问会自己连上。",
+        "outsideStillBound": "这台电脑仍然绑定着，不用重新绑定。",
+        "damagedLead": "需要重新绑定这台电脑",
+        "damagedBody": "绑定信息坏了或丢了，解锁也恢复不了。重新绑定后地址会换新的，旧地址可以试着领回。工作区和对话都在。",
+        "damagedAction": "去重新绑定"
+      },
       "appDirectPageTunnel": "App 已连上{{path}} · {{ms}}；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。",
       "appRelayPageTunnel": "App 已连上中继 · {{ms}}；这个页面还走 Cloudflare 隧道。",
       "notMeasured": "没能测"
@@ -10467,8 +10534,11 @@
         "whose": "这台电脑绑定的 Avibe 属于另一个账号（{{hint}}）。",
         "whosePlain": "这台电脑绑定的 Avibe 属于另一个账号。",
         "refusedLead": "avibe.bot 没有接受这次删除：这台电脑保存的钥匙已经不能用了。",
+        "damagedLead": "这台电脑保存的绑定信息坏了或丢了，原来的绑定接不回来。",
         "localAction": "只清除这台电脑上的绑定"
       },
+      "damagedReason": "这台电脑保存的绑定信息坏了或丢了，只能作为一台新电脑重新绑定。",
+      "damagedBeforeAction": "地址会换新的，旧地址可以试着领回。工作区和对话都在。",
       "resetDoneTitle": "这台电脑已不再绑定",
       "resetDone": "完成。这台电脑不再绑定任何 Avibe，电脑上的内容原样保留。",
       "nameBack": {
@@ -10512,6 +10582,7 @@
       "lostAccess": "别人对这个 Avibe 的访问权限、已配对的手机连接和推送都会删掉，不能复原。",
       "lostHealth": "这台电脑上已同步的健康数据会清掉，之后要在 iPhone 上重新连接健康。",
       "lostLetters": "邮箱会全部关掉，好友要重新加。信都留在这台电脑上。",
+      "lostHealthDamaged": "手机同步到这台电脑的健康数据会清空。",
       "nameKept": "{{host}} 在你的账号下保留到 {{date}}，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_one": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
       "nameKeptDays_other": "{{host}} 在你的账号下保留 {{count}} 天，这期间可以在这台或别的电脑上领回。",
