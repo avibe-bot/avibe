@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
@@ -466,6 +466,7 @@ describe('an unconfirmed typed message', () => {
     expect(url).toBe(`/api/sessions/${SESSION}/messages`);
     const body = JSON.parse(String(init.body));
     expect(body.text).toBe('also add the concurrency limits');
+    expect(body.metadata.client_message_id).toBe('resend:u1');
     // Not the composer's submit: the draft typed there stays.
     expect(body.keep_draft).toBe(true);
     expect(body.content.attachments).toEqual([
@@ -512,5 +513,129 @@ describe('an unconfirmed typed message', () => {
     await act(async () => screen.getByRole('button', { name: 'chat.queue.sendNow' }).click());
 
     expect(mocks.api.sendQueuedNow).toHaveBeenCalledWith(SESSION, 'q1');
+  });
+
+  it('uses a stable client_message_id derived from the unsent row across two pages, and a fresh id if a newer row is stopped again', async () => {
+    mocks.apiFetch.mockResolvedValue({ ok: true, status: 202, json: async () => ({ id: 'u2', queued: true, state: 'queued' }) });
+    const rowOne = unconfirmed({ id: 'dlv_stop_1', unsent: true, text: '「quote」 check this', content: { attachments: files } });
+
+    // Page A presses Send again on dlv_stop_1.
+    const pageA = mount([rowOne]);
+    await screen.findByText('「quote」 check this');
+    await act(async () => sendsAgain().click());
+    const bodyA = JSON.parse(String((mocks.apiFetch.mock.calls[0] as [string, RequestInit])[1].body));
+    pageA.unmount();
+
+    // Page B (opened before dismissal) also presses Send again on the same dlv_stop_1 row.
+    const pageB = mount([rowOne]);
+    await screen.findByText('「quote」 check this');
+    await act(async () => sendsAgain().click());
+    const bodyB = JSON.parse(String((mocks.apiFetch.mock.calls[1] as [string, RequestInit])[1].body));
+    pageB.unmount();
+
+    expect(bodyA.metadata.client_message_id).toBe('resend:dlv_stop_1');
+    expect(bodyB.metadata.client_message_id).toBe('resend:dlv_stop_1');
+    expect(bodyA.text).toBe('「quote」 check this');
+    expect(bodyA.content.attachments).toHaveLength(1);
+
+    // If the resend itself becomes a new unsent row (dlv_stop_2), Send again gets a fresh id.
+    const rowTwo = unconfirmed({ id: 'dlv_stop_2', unsent: true, text: '「quote」 check this' });
+    mount([rowTwo]);
+    await screen.findByText('「quote」 check this');
+    await act(async () => sendsAgain().click());
+    const bodySecond = JSON.parse(String((mocks.apiFetch.mock.calls[2] as [string, RequestInit])[1].body));
+    expect(bodySecond.metadata.client_message_id).toBe('resend:dlv_stop_2');
+  });
+
+  it('dismisses a stale unsent row cleanly when another page already resent it and that resend retired', async () => {
+    mocks.apiFetch.mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ id: 'dlv_stop_2', state: 'retired', duplicate: true, dispatch_error: 'dispatch_failed' }),
+    });
+    mount([unconfirmed({ id: 'dlv_stop_1', unsent: true })]);
+
+    await screen.findByText('also add the concurrency limits');
+    await act(async () => sendsAgain().click());
+
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'dlv_stop_1');
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+  });
+
+  it('deduplicates two live pages pressing Send again into one message and one bubble per page, while hand-typed words afterwards get a fresh id', async () => {
+    const rowOne = unconfirmed({
+      id: 'dlv_stop_1',
+      unsent: true,
+      text: '「quote」 check this',
+      metadata: { client_message_id: 'orig-c1' },
+      content: { attachments: files },
+    });
+    const byClientId = new Map<string, WorkbenchMessage>();
+    let createdMessages = 0;
+    const listeners: Array<NonNullable<typeof mocks.events>> = [];
+    mocks.api.connectWorkbenchEvents.mockImplementation((events) => {
+      listeners.push(events);
+      return () => {};
+    });
+    mocks.apiFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const cid = String(body.metadata?.client_message_id ?? '');
+      const existing = byClientId.get(cid);
+      if (existing) {
+        return { ok: true, status: 200, json: async () => ({ ...existing, duplicate: true }) };
+      }
+      createdMessages += 1;
+      const created = row(`msg_created_${createdMessages}`, {
+        type: 'user',
+        state: undefined,
+        text: body.text,
+        content: body.content ?? {},
+        metadata: body.metadata,
+      });
+      byClientId.set(cid, created);
+      return { ok: true, status: 200, json: async () => created };
+    });
+
+    const pageA = mount([rowOne]);
+    const pageB = mount([rowOne]);
+    await within(pageA.container).findByText('「quote」 check this');
+    await within(pageB.container).findByText('「quote」 check this');
+
+    // Page A presses Send again first; Page B also observes the broadcast message before pressing.
+    await act(async () => {
+      within(pageA.container).getByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ }).click();
+    });
+    const sentRow = byClientId.get('resend:dlv_stop_1');
+    expect(sentRow).toBeTruthy();
+    await act(async () => {
+      for (const listener of listeners) listener.onMessageNew(sentRow!);
+    });
+
+    // Page B presses Send again on its still-open copy of dlv_stop_1.
+    await act(async () => {
+      within(pageB.container).getByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ }).click();
+    });
+
+    expect(createdMessages).toBe(1);
+    const postedA = JSON.parse(String((mocks.apiFetch.mock.calls[0] as [string, RequestInit])[1].body));
+    const postedB = JSON.parse(String((mocks.apiFetch.mock.calls[1] as [string, RequestInit])[1].body));
+    expect(postedA.metadata.client_message_id).toBe('resend:dlv_stop_1');
+    expect(postedB.metadata.client_message_id).toBe('resend:dlv_stop_1');
+    expect(postedA.metadata.client_message_id).not.toBe(rowOne.id);
+    expect(postedA.metadata.client_message_id).not.toBe('orig-c1');
+    expect(pageA.container.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(pageB.container.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(within(pageA.container).getAllByText('「quote」 check this')).toHaveLength(1);
+    expect(within(pageB.container).getAllByText('「quote」 check this')).toHaveLength(1);
+
+    // Typing the exact same words by hand afterwards still gets a fresh client_message_id of its own.
+    await act(async () => {
+      await mocks.composer?.onSend('「quote」 check this', [], [], undefined);
+    });
+    const postedManual = JSON.parse(String((mocks.apiFetch.mock.calls[2] as [string, RequestInit])[1].body));
+    expect(postedManual.metadata.client_message_id).toBeTruthy();
+    expect(postedManual.metadata.client_message_id).not.toBe('resend:dlv_stop_1');
+    expect(postedManual.metadata.client_message_id).not.toBe('orig-c1');
+    expect(createdMessages).toBe(2);
   });
 });
