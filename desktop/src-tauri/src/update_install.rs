@@ -92,13 +92,206 @@ impl avibe_runtime_host::update_rollback::SwapFs for MacOsSwapFs {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacOsTranslocation {
+    NotTranslocated,
+    Original(PathBuf),
+    Unresolved,
+}
+
+#[cfg(target_os = "macos")]
+fn is_app_translocation_path(path: &Path) -> bool {
+    path.components()
+        .any(|component| component == std::path::Component::Normal(std::ffi::OsStr::new("AppTranslocation")))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct SecTranslocateFns {
+    is_translocated_url: unsafe extern "C" fn(*const std::ffi::c_void, *mut u8, *mut *const std::ffi::c_void) -> u8,
+    create_original_path_for_url:
+        unsafe extern "C" fn(*const std::ffi::c_void, *mut *const std::ffi::c_void) -> *const std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+fn sec_translocate_fns() -> Option<SecTranslocateFns> {
+    use std::sync::OnceLock;
+    static FNS: OnceLock<Option<SecTranslocateFns>> = OnceLock::new();
+    *FNS.get_or_init(|| {
+        // SAFETY: `dlopen` loads Apple's system Security.framework by absolute path and
+        // keeps the handle for the process lifetime inside `OnceLock`; `dlsym` returns
+        // null if an SPI symbol is absent on a future OS.
+        unsafe {
+            let handle = libc::dlopen(
+                c"/System/Library/Frameworks/Security.framework/Security".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let is_sym = libc::dlsym(handle, c"SecTranslocateIsTranslocatedURL".as_ptr());
+            let orig_sym = libc::dlsym(handle, c"SecTranslocateCreateOriginalPathForURL".as_ptr());
+            if is_sym.is_null() || orig_sym.is_null() {
+                return None;
+            }
+            Some(SecTranslocateFns {
+                is_translocated_url: std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn(*const std::ffi::c_void, *mut u8, *mut *const std::ffi::c_void) -> u8,
+                >(is_sym),
+                create_original_path_for_url: std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn(
+                        *const std::ffi::c_void,
+                        *mut *const std::ffi::c_void,
+                    ) -> *const std::ffi::c_void,
+                >(orig_sym),
+            })
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_translocation(bundle: &Path) -> MacOsTranslocation {
+    use std::ffi::{c_void, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *const c_void;
+        fn CFURLGetFileSystemRepresentation(
+            url: *const c_void,
+            resolve_against_base: u8,
+            buffer: *mut u8,
+            max_buf_len: isize,
+        ) -> u8;
+        fn CFRelease(object: *const c_void);
+    }
+
+    struct CfOwned(*const c_void);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was obtained via a CoreFoundation Create rule or CFError out-parameter.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    let fallback = || {
+        if is_app_translocation_path(bundle) {
+            MacOsTranslocation::Unresolved
+        } else {
+            MacOsTranslocation::NotTranslocated
+        }
+    };
+    let Some(fns) = sec_translocate_fns() else {
+        return fallback();
+    };
+    let bytes = bundle.as_os_str().as_bytes();
+    let Ok(buf_len) = isize::try_from(bytes.len()) else {
+        return fallback();
+    };
+    if buf_len == 0 {
+        return fallback();
+    }
+    // SAFETY: `bytes` is valid for `buf_len` bytes; returned CFURL is owned and released by `CfOwned`.
+    let url = CfOwned(unsafe { CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), buf_len, 1) });
+    if url.0.is_null() {
+        return fallback();
+    }
+    let mut is_translocated: u8 = 0;
+    let mut err: *const c_void = std::ptr::null();
+    // SAFETY: `url.0` is a valid CFURLRef; `is_translocated` and `err` are valid out-pointers.
+    let ok = unsafe { (fns.is_translocated_url)(url.0, &mut is_translocated, &mut err) };
+    let _err_guard = CfOwned(err);
+    if ok == 0 || is_translocated == 0 {
+        return fallback();
+    }
+    let mut orig_err: *const c_void = std::ptr::null();
+    // SAFETY: `url.0` is a valid translocated CFURLRef; returned CFURL and CFError are owned by `CfOwned`.
+    let orig_url = CfOwned(unsafe { (fns.create_original_path_for_url)(url.0, &mut orig_err) });
+    let _orig_err_guard = CfOwned(orig_err);
+    if orig_url.0.is_null() {
+        return MacOsTranslocation::Unresolved;
+    }
+    let mut out = vec![0u8; 4096];
+    // SAFETY: `orig_url.0` is a valid CFURLRef and `out` has capacity `out.len()` bytes.
+    let wrote = unsafe { CFURLGetFileSystemRepresentation(orig_url.0, 1, out.as_mut_ptr(), out.len() as isize) };
+    if wrote == 0 {
+        return MacOsTranslocation::Unresolved;
+    }
+    let Some(nul) = out.iter().position(|&b| b == 0).filter(|&pos| pos > 0) else {
+        return MacOsTranslocation::Unresolved;
+    };
+    MacOsTranslocation::Original(PathBuf::from(OsStr::from_bytes(&out[..nul])))
+}
+
+#[cfg(target_os = "macos")]
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_parent_for_macos_bundle(
+    bundle: &Path,
+    resolve: impl FnOnce(&Path) -> MacOsTranslocation,
+) -> Option<PathBuf> {
+    match resolve(bundle) {
+        MacOsTranslocation::NotTranslocated => {
+            if is_app_translocation_path(bundle) {
+                return None;
+            }
+            bundle.parent().map(Path::to_path_buf)
+        }
+        MacOsTranslocation::Original(orig) => {
+            if !orig.is_absolute()
+                || is_app_translocation_path(&orig)
+                || orig.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                || !orig.extension().is_some_and(|e| e == "app")
+                || orig.file_name() != bundle.file_name()
+                || !is_real_dir(&orig)
+                || !is_real_dir(&orig.join("Contents"))
+                || !is_real_file(&orig.join("Contents/Info.plist"))
+            {
+                return None;
+            }
+            let parent = orig.parent()?;
+            is_real_dir(parent).then(|| parent.to_path_buf())
+        }
+        MacOsTranslocation::Unresolved => None,
+    }
+}
+
+/// Parent directory for Ready-time rollback backup/staging cleanup. When macOS runs
+/// a quarantined bundle under AppTranslocation, resolves its real on-disk bundle
+/// location so `.avibe-rollback-previous.app` beside the real app is still swept.
+#[cfg(target_os = "macos")]
 pub(crate) fn current_rollback_app_parent() -> Option<PathBuf> {
-    current_macos_bundle().ok()?.parent().map(Path::to_path_buf)
+    let bundle = current_macos_bundle().ok()?;
+    cleanup_parent_for_macos_bundle(&bundle, resolve_macos_translocation)
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn find_rollback_backup() -> Option<PathBuf> {
-    current_rollback_app_parent().map(|p| p.join(avibe_runtime_host::update_rollback::MACOS_ROLLBACK_BACKUP_NAME))
+    current_macos_bundle()
+        .ok()?
+        .parent()
+        .map(|p| p.join(avibe_runtime_host::update_rollback::MACOS_ROLLBACK_BACKUP_NAME))
 }
 
 #[cfg(target_os = "macos")]
@@ -1044,5 +1237,144 @@ mod tests {
             "detached open must lead its own process group so launchd Start at Login does not kill it"
         );
         assert_ne!(child_pgid, parent_pgid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sec_translocate_loads_and_reports_non_translocated_for_real_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("Avibe.app");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        std::fs::write(bundle.join("Contents/Info.plist"), b"<plist/>").unwrap();
+
+        assert!(
+            sec_translocate_fns().is_some(),
+            "Security.framework SecTranslocate symbols should resolve on macOS"
+        );
+        assert_eq!(
+            resolve_macos_translocation(&bundle),
+            MacOsTranslocation::NotTranslocated
+        );
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(&bundle, resolve_macos_translocation),
+            Some(root.path().to_path_buf())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cleanup_parent_resolves_translocated_bundle_and_sweeps_real_backup() {
+        use avibe_runtime_host::update_rollback::{
+            cleanup_on_ready, UpdateRollbackRecord, UpdateRollbackState, UpdateRollbackStore,
+            MACOS_ROLLBACK_BACKUP_NAME, UPDATE_ROLLBACK_FILE,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let real_parent = root.path().join("Applications");
+        let real_bundle = real_parent.join("Avibe.app");
+        std::fs::create_dir_all(real_bundle.join("Contents")).unwrap();
+        std::fs::write(real_bundle.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        let backup = real_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("marker"), b"old").unwrap();
+        let stale_stage = real_parent.join(".avibe-update-stale");
+        std::fs::create_dir_all(&stale_stage).unwrap();
+
+        let translocated =
+            Path::new("/private/var/folders/td/x/T/AppTranslocation/81731DF8-E494-4285-A452-9F787DB63DC6/d/Avibe.app");
+        let resolved_parent =
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(real_bundle.clone()));
+        assert_eq!(resolved_parent.as_deref(), Some(real_parent.as_path()));
+
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        let rec = UpdateRollbackRecord::pending("3.2.15-rc.22", "3.2.15-rc.24", None)
+            .transition(UpdateRollbackState::RolledBack);
+        store.write(&rec).unwrap();
+
+        cleanup_on_ready(&store, "3.2.15-rc.22", resolved_parent.as_deref());
+        assert!(!backup.exists(), "rollback backup beside real bundle must be deleted");
+        assert!(
+            !stale_stage.exists(),
+            "stale update staging dir beside real bundle must be deleted"
+        );
+        assert!(real_bundle.exists(), "real bundle itself must stay intact");
+        assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cleanup_parent_rejects_ephemeral_symlink_and_malformed_translocation_targets() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real_parent = root.path().join("Applications");
+        let real_bundle = real_parent.join("Avibe.app");
+        std::fs::create_dir_all(real_bundle.join("Contents")).unwrap();
+        std::fs::write(real_bundle.join("Contents/Info.plist"), b"<plist/>").unwrap();
+
+        let translocated = Path::new("/private/var/folders/td/x/T/AppTranslocation/UUID/d/Avibe.app");
+
+        // Unresolved or false-NotTranslocated on an AppTranslocation path never returns the mount.
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Unresolved),
+            None
+        );
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::NotTranslocated),
+            None
+        );
+        // Still-translocated, relative, parent-traversal, wrong bundle name, or non-.app are rejected.
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(
+                translocated.to_path_buf()
+            )),
+            None
+        );
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(PathBuf::from(
+                "Avibe.app"
+            ))),
+            None
+        );
+        let traversal = real_parent.join("sub/../Avibe.app");
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(traversal)),
+            None
+        );
+        let other_name = real_parent.join("Other.app");
+        std::fs::create_dir_all(other_name.join("Contents")).unwrap();
+        std::fs::write(other_name.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(other_name)),
+            None
+        );
+
+        // Symlinked bundle, symlinked parent, and symlinked Contents/Info.plist are all rejected.
+        let link_bundle = root.path().join("Avibe.app");
+        symlink(&real_bundle, &link_bundle).unwrap();
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(link_bundle)),
+            None
+        );
+        let link_parent = root.path().join("ApplicationsLink");
+        symlink(&real_parent, &link_parent).unwrap();
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(
+                link_parent.join("Avibe.app")
+            )),
+            None
+        );
+        let bad_plist_parent = root.path().join("BadPlistApps");
+        let bad_plist_bundle = bad_plist_parent.join("Avibe.app");
+        std::fs::create_dir_all(bad_plist_bundle.join("Contents")).unwrap();
+        symlink(
+            real_bundle.join("Contents/Info.plist"),
+            bad_plist_bundle.join("Contents/Info.plist"),
+        )
+        .unwrap();
+        assert_eq!(
+            cleanup_parent_for_macos_bundle(translocated, |_| MacOsTranslocation::Original(bad_plist_bundle)),
+            None
+        );
     }
 }
