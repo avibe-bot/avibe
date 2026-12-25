@@ -2102,6 +2102,7 @@ def unread_counts_by_session(
     include_visible_bots: bool = False,
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
+    session_ids: Iterable[str] | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: count}`` for unread agent communication.
 
@@ -2118,6 +2119,8 @@ def unread_counts_by_session(
     )
     if only_session:
         query = query.where(messages.c.session_id == only_session)
+    if session_ids is not None:
+        query = query.where(messages.c.session_id.in_(list(session_ids)))
     if readable_sessions is not None:
         query = query.where(
             messages.c.session_id.in_(

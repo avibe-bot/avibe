@@ -12701,11 +12701,15 @@ def sessions_list():
     before_id = request.args.get("before_id") or None
     # ``q`` powers the chat composer ``#``-mention global title search.
     title_query = request.args.get("q") or None
+    unscoped = request.args.get("unscoped") == "1"
 
     engine = _projects_engine()
     with track_read_op("ui_sessions_list") as span, engine.connect() as conn:
+        if unscoped:
+            conn.exec_driver_sql("BEGIN")  # same snapshot for switch, page and unread
         result = workbench_sessions_service.list_sessions(
             conn,
+            unscoped=unscoped,
             scope_id=scope_id,
             status=status,
             limit=limit,
@@ -12818,17 +12822,32 @@ def sessions_create():
                 if not _has_runtime_management_access(context):
                     raise workbench_sessions_service.ProjectAccessDeniedError
                 if not agent_id and not agent_name:
-                    default = ensure_default_agent_access(conn, user_context=context, missing_is_error=True)
+                    default = ensure_default_agent_access(conn, user_context=context)
+                    if default is None:
+                        return _coded_error_response(
+                            "root_chat_default_agent_missing", t("error.rootChatDefaultAgentMissing", _request_ui_language()), 404,
+                        )
                     agent_id = default.id
-                workdir = sessions_service.root_chat_workdir()
             if agent_id or agent_name:
                 identity = _workbench_selected_identity(conn, None if root else project_id, agent_id, agent_name)
                 agent_id = identity["id"]
                 agent_name = identity["name"]
                 agent_backend = identity["backend"]
+            if root:
+                from config.workdirs import ensure_workdir
+
+                try:
+                    workdir = sessions_service.root_chat_workdir()
+                    ensure_workdir(workdir)
+                except (OSError, RuntimeError) as err:
+                    return _coded_error_response(
+                        "root_chat_workdir_unavailable", t("error.rootChatWorkdirUnavailable", _request_ui_language()),
+                        403 if isinstance(err, PermissionError) else 500,
+                    )
             session = workbench_sessions_service.create_session(
                 conn,
                 scope_id=scope_id,
+                workdir_prepared=root,
                 agent_backend=agent_backend,
                 agent_id=agent_id,
                 agent_name=agent_name,
