@@ -1129,6 +1129,7 @@ class Roster:
                 recent_hours=hours,
                 recent=[self.detail(i, _batch=detail_batch) for i in shown_recent if self.session(i)],
             )
+            return self._with_when(out, sid)
         return out
 
     def _activity_sets(self, cutoff: str):
@@ -1186,6 +1187,12 @@ class Roster:
             self._task_owners = None
             self._bodies.clear()
 
+    def _with_when(self, detail, sid):
+        line = self.conn.exec_driver_sql('SELECT line FROM session_message_when WHERE session_id=?', (sid,)).scalar()
+        if line:
+            detail['when'] = line
+        return detail
+
     def _snapshot(self, *, session_id, handle, address, query, all_rows):
         if query is not None and query.strip():
             return self.search(query.strip(), all_rows=all_rows)
@@ -1207,7 +1214,7 @@ class Roster:
             if not self.hidden(address) and self.session(address):
                 if all_rows:
                     raise ValueError("--all cannot be used with a Session id.")
-                return {"session": self.detail(address)}
+                return {"session": self._with_when(self.detail(address), address)}
             bot = next((b for b in self.bots.values() if b.handle == address), None)
             if bot is not None:
                 return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
@@ -1221,11 +1228,7 @@ class Roster:
                 except (LookupError, PermissionError):
                     raise WhoNotFound(session_id) from None
                 return {"session": dict(self.detail(session_id), partner=topic["partner"])}
-            detail = self.detail(session_id)
-            line = self.conn.exec_driver_sql('SELECT line FROM session_message_when WHERE session_id=?', (session_id,)).scalar()
-            if line:
-                detail['when'] = line
-            return {"session": detail}
+            return {"session": self._with_when(self.detail(session_id), session_id)}
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
             if not bot:

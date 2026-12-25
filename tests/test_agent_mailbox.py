@@ -743,7 +743,7 @@ def test_card_belongs_to_the_session_not_its_activity_line(db, clock, monkeypatc
         for bad in ('one\ntwo', 'x'*201, 'a\x00'):
             with pytest.raises(ValueError, match='invalid_when'):
                 message_when.set_when(conn, BOB, bad)
-        message_when.set_when(conn, BOB, 'x'*200)
+        message_when.set_when(conn, BOB, 'x'*200 + ' ')
     barrier = Barrier(2)
 
     def send(_):

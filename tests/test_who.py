@@ -221,7 +221,8 @@ def test_when_is_only_on_an_explicit_session_detail_and_independent_of_the_own_l
     set_line(db, 'worker', 'working', NOW)
     set_when(db, 'worker', 'keep it for later')
     roster = Roster(db, None, NOW)
-    assert roster.snapshot(session_id='worker')['session']['when'] == 'keep it for later'
+    for lookup in ({'session_id': 'worker'}, {'address': 'worker'}, {'address': 'worker/5'}):
+        assert roster.snapshot(**lookup)['session']['when'] == 'keep it for later'
     assert 'when' not in roster.detail('worker')
     set_line(db, 'worker', None, NOW)
     assert roster.snapshot(session_id='worker')['session']['when'] == 'keep it for later'
@@ -492,6 +493,12 @@ def test_bot_dispatch_includes_active_peers_after_they_answer_but_not_as_waits(d
     run(db, "new", "pending", "agent_run", "queued", bot.session_id)
     roster = Roster(db, None, NOW)
     roster.bots[bot.session_id] = bot
+    from storage.message_when import set_when
+
+    set_when(db, bot.session_id, 'later')
+    assert 'when' not in roster.bot(bot, detail=False, all_rows=False)
+    for lookup in ({'handle': 'product'}, {'address': 'product'}, {'address': 'product/5'}):
+        assert roster.snapshot(**lookup)['bot']['when'] == 'later'
     assert set(roster.detail(bot.session_id)["waits_detail"]["sessions"]) == {"open", "pending"}
     statements = []
     event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))

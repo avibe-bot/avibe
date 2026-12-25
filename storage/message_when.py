@@ -10,19 +10,20 @@ from storage.optional_step import StepFailed, optional_step
 
 
 def set_when(conn: Connection, sid: str, line: str) -> None:
-    if line.strip() and (len(line) > 200 or not line.isprintable()):
+    trimmed = line.strip()
+    if trimmed and (len(trimmed) > 200 or not line.isprintable()):
         raise ValueError('invalid_when')
     reserve_write_lock(conn)
     if not conn.exec_driver_sql("SELECT 1 FROM agent_sessions WHERE id=? AND status='active'", (sid,)).first():
         raise LookupError(sid)
-    if not line.strip():
+    if not trimmed:
         conn.exec_driver_sql('DELETE FROM session_message_when WHERE session_id=?', (sid,))
         return
     conn.exec_driver_sql('''
         INSERT INTO session_message_when(session_id,line,set_at) VALUES (?,?,?)
         ON CONFLICT(session_id) DO UPDATE SET line=excluded.line,set_at=excluded.set_at
         WHERE line<>excluded.line
-    ''', (sid, line.strip(), utc_now().isoformat()))
+    ''', (sid, trimmed, utc_now().isoformat()))
 
 
 def message_when(conn: Connection, number: int) -> str | None:
