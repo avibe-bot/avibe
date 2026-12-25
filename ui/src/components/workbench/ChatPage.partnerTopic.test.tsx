@@ -18,6 +18,7 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localS
 const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
+    forkSession: vi.fn(),
     removeQueuedMessage: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
     getCachedSessionDraft: vi.fn(),
