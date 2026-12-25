@@ -1,8 +1,11 @@
 """The owner reads what a friend and a partner wrote to each other. Read only, for him alone."""
+from datetime import timedelta
+
+import pytest
 from sqlalchemy import event
 
 from config.v2_config import V2Config
-from core import mail_names
+from core import mail, mail_names
 from core.mail import Address
 from core.mail_exchange import Outcome
 from storage import models
@@ -75,9 +78,42 @@ def test_the_state_of_an_own_letter_is_what_is_known_now(homes):
         with homes.use("Two").engine.begin() as conn:
             conn.execute(o.update().where(o.c.letter_id == sent.letter_id).values(**values))
         assert state() == expected
-    with homes.use("Two").engine.begin() as conn:
-        conn.execute(o.delete())
-    assert state() == ("unknown", None, False)
+
+
+def test_a_letter_that_avibe_bot_no_longer_keeps_is_not_waiting_there(homes):
+    _start(homes)
+    sent = _answer(homes, "hello")
+    o = models.mail_outbox
+    for age, expected in [(timedelta(days=13), ("accepted", None)), (timedelta(days=14, seconds=1), ("failed", "expired"))]:
+        with homes.use("Two").engine.begin() as conn:
+            conn.execute(o.update().where(o.c.letter_id == sent.letter_id).values(accepted_at=(mail._now() - age).isoformat()))
+        letter = _api(homes, "Two", "read", id="entry", bot="bob")
+        assert (letter["state"], letter["reason"]) == expected
+
+
+@pytest.mark.parametrize("kept", ["earlier pairing", "other server", "quiet"])
+def test_letters_from_before_this_pairing_and_quiet_ones_are_neither_counted_nor_shown(homes, kept):
+    book = _start(homes)
+    old = _letter(homes)
+    _answer(homes, "an old answer")
+    _next(homes, "One")
+    refs, o, c = models.mail_peer_refs, models.mail_outbox, models.mail_letters
+    with book.store.engine.begin() as conn:
+        if kept == "earlier pairing":  # What binding_reset leaves of a letter.
+            conn.execute(refs.delete())
+            conn.execute(o.update().values(backend_origin=None, local_instance_id=None))
+        elif kept == "other server":
+            for table in (refs, o):
+                conn.execute(table.update().values(backend_origin="https://other.test"))
+        else:
+            conn.execute(c.update().values(quiet="blocked"))
+    assert _api(homes, "Two")["friends"][0]["with"] == []
+    for at in ({}, dict(at=old.id)):
+        assert _api(homes, "Two", "read", 409, id="entry", bot="bob", **at) == {"error": "changed"}
+    new = _letter(homes)
+    letter = _api(homes, "Two", "read", id="entry", bot="bob")
+    assert (letter["id"], letter["older"], letter["more"]) == (new.id, None, 0)
+    assert [w["letters"] for w in _api(homes, "Two")["friends"][0]["with"]] == [1]
 
 
 def test_only_letters_of_this_friend_and_partner_open(homes):
