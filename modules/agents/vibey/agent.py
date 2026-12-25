@@ -150,6 +150,7 @@ from storage.agent_transcript import (
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_events, agent_runs, agent_sessions, agents, message_deliveries, messages, session_turns
 from storage.payload_blobs import hydrate_tool_result
+from storage.rooms import topic_of
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.i18n import t as i18n_t
 
@@ -3014,9 +3015,7 @@ class VibeyAgent(BaseAgent):
             # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
             provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
             origin = provenance["platform_specific"].get("im_origin") if provenance else None
-            if not origin:
-                return str(rows[0]["id"]), False
-            return str(rows[0]["id"]), True
+            return str(rows[0]["id"]), bool(origin) and not topic_of(rows[0])
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:

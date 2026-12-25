@@ -244,9 +244,12 @@ async def test_words_that_waited_in_a_topic_are_answered_there_with_topics_switc
     assert shown(owner, PERSON) == []
 
 
-def test_a_file_given_before_deliveries_named_their_topic_still_reaches_the_partner(talk):  # noqa: F811
+def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(talk):  # noqa: F811
+    """They came in a chat app's envelope that named another tool to answer with."""
     from core import topics
+    from core.session_turns import SessionTurnManager
     from core.workbench_media import resolve_delivery_attachments
+    from tests.test_vibey_agent import _context
     from tests.test_partner_topic_media import upload
 
     engine, owner, _ = talk
@@ -257,6 +260,14 @@ def test_a_file_given_before_deliveries_named_their_topic_still_reaches_the_part
         assert old['id'].startswith('topic:') and not old.get('room_id')
         spec, = resolve_delivery_attachments(conn, old, [card])
         assert spec['token'] == card['token'] and spec['topic_id'] == sid
+    start(engine, [old], 'turn_old')
+    with engine.connect() as conn:
+        row = store.get_delivery(conn, old['id'])
+    context = _context('avibe', PERSON, turn_id='turn_old', delivery_id=old['id'])
+    SessionTurnManager()._hydrate_delivery_batch_context(context, [row])
+    spec = context.platform_specific
+    assert spec['speaks_by_send'] and spec['room_input'].address == sid
+    assert not spec['bot_im_origins'] and row['dispatch_text'].endswith('See this')
 
 
 def test_send_now_leaves_a_topics_words_out_of_a_turn_that_ends_in_the_main_chat(talk):  # noqa: F811

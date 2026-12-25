@@ -538,9 +538,9 @@ def resolve_room_input(
     from storage import message_deliveries, room_numbers, rooms
 
     handle = bot_handle_for_session_id(session_id)
-    if not handle or first.get("source") != "user" or first.get("platform") != "avibe":
+    topic = rooms.topic_of(delivery)
+    if not handle or first.get("platform") != "avibe" or not (topic or first.get("source") == "user"):
         return None
-    topic = delivery.get("room_id")
     title = hint = None
     if topic:
         title = (conn.exec_driver_sql("SELECT title FROM agent_sessions WHERE id=?", (topic,)).scalar() or "").strip() or None
