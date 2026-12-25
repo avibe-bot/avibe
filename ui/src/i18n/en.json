@@ -5144,6 +5144,9 @@
     },
     "openControlPanel": "Open Control Panel",
     "projectsLabel": "Projects",
+    "unscopedSessions": {
+      "title": "Not in a Project"
+    },
     "addProject": "Open project",
     "addSession": "New session in this project",
     "projectActions": "Project actions",

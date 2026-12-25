@@ -81,6 +81,8 @@ export type WorkbenchSession = {
   agent_status: 'idle' | 'running' | 'failed';
   /** Present and true only when this Session's context has been rewritten. */
   context_edited?: boolean;
+  /** Unread agent reply count carried on ``GET /api/sessions?unscoped=1`` rows. */
+  unread?: number;
   workdir: string | null;
   native_session_id: string | null;
   created_at: string;

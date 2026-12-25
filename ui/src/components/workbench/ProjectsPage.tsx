@@ -1,4 +1,4 @@
-import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { isValidElement, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -19,6 +19,7 @@ import clsx from 'clsx';
 
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsActions, useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
+import { UNSCOPED_SESSIONS_KEY } from '../../lib/unscopedSessionsKey';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import type { ProjectSessionsState } from '../../context/WorkbenchProjectsContext';
 import type { WorkbenchProject, WorkbenchSession } from '../../context/ApiContext';
@@ -64,6 +65,14 @@ import { Presence } from '../ui/presence';
 import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import { TopicsWorkbenchPage } from './topics/TopicsHome';
 import { treeMotion } from './treeMotion';
+
+const EMPTY_UNSCOPED_STATE: ProjectSessionsState = {
+  sessions: null,
+  loading: false,
+  loadingMore: false,
+  cursor: null,
+  error: false,
+};
 
 // Same status → colour mapping the desktop sidebar draws, and the same pulse
 // while the agent is running; the two surfaces share the motion class so a
@@ -346,7 +355,7 @@ MobileProjectRow.displayName = 'MobileProjectRow';
 // same items the desktop sidebar and the chat header show — see sessionActions.tsx).
 // Rename is inline, keyboard-safe on iOS for the same reason as the project row.
 const MobileSessionRow: React.FC<{
-  projectId: string;
+  projectId: string | null;
   session: WorkbenchSession;
   unread: number;
   canChat: boolean;
@@ -501,12 +510,13 @@ const LegacyProjectsPage: React.FC = () => {
   } = useInstanceAuthorization();
   const canCreateProject = canCreateLocalProject(capabilities);
   // Per-session dots only; the feed list itself lives in the sidebar / Inbox.
-  const { unreadBySession } = useWorkbenchInbox({ feed: false });
+  const { unreadBySession, unreadLoaded } = useWorkbenchInbox({ feed: false });
   const {
     projects,
     projectsLoaded,
     projectsError,
     refreshProjects,
+    activateUnscoped,
     sessionsOf,
     isExpanded,
     toggleExpanded,
@@ -515,6 +525,24 @@ const LegacyProjectsPage: React.FC = () => {
     reorderProjects,
     isReorderingProjects,
   } = useWorkbenchProjectsTree();
+  const unscopedActive = capabilities.can_manage_instance;
+  useEffect(() => {
+    if (!unscopedActive || !activateUnscoped) return;
+    return activateUnscoped();
+  }, [unscopedActive, activateUnscoped]);
+  const unscopedState = sessionsOf(UNSCOPED_SESSIONS_KEY) ?? EMPTY_UNSCOPED_STATE;
+  const unscopedRows = unscopedState.sessions ?? null;
+  const showUnscopedGroup = projects !== null && Array.isArray(unscopedRows) && unscopedRows.length > 0;
+  const unscopedUnreadBySession = useMemo(() => {
+    if (unreadLoaded || !unscopedRows?.length) return unreadBySession;
+    const merged: Record<string, number> = { ...unreadBySession };
+    for (const row of unscopedRows) {
+      if (merged[row.id] === undefined && typeof row.unread === 'number' && row.unread > 0) {
+        merged[row.id] = row.unread;
+      }
+    }
+    return merged;
+  }, [unreadBySession, unreadLoaded, unscopedRows]);
   const [showNewProject, setShowNewProject] = useState(false);
   const [visibleSessionCounts, setVisibleSessionCounts] = useState<MobileProjectsVisibleCounts>(
     () => readMobileProjectsListSnapshot().visibleCounts,
@@ -663,7 +691,7 @@ const LegacyProjectsPage: React.FC = () => {
           {t('projects.loadFailed')}
         </button>
       )}
-      {projects !== null && list.length === 0 && !projectsError && (
+      {projects !== null && list.length === 0 && !showUnscopedGroup && !projectsError && (
         <div className="rounded-xl border border-edge bg-surface px-4 py-10 text-center text-sm text-muted shadow-elevation-0">
           {t('projects.empty')}
         </div>
@@ -742,6 +770,78 @@ const LegacyProjectsPage: React.FC = () => {
       }}
       </SortableProjectList>
       </FlipList>}
+
+      {showUnscopedGroup && (() => {
+        const open = isExpanded(UNSCOPED_SESSIONS_KEY);
+        const allSessionRows = unscopedRows;
+        const visibleSessionCount = visibleSessionCountFor(visibleSessionCounts, UNSCOPED_SESSIONS_KEY);
+        const sessionRows = allSessionRows.slice(0, visibleSessionCount);
+        const hasHiddenCachedSessions = allSessionRows.length > visibleSessionCount;
+        const hasMoreSessions = hasHiddenCachedSessions || !!unscopedState.cursor;
+        return (
+          <div
+            data-unscoped-sessions-group=""
+            data-flip-id={`project:${UNSCOPED_SESSIONS_KEY}`}
+            className={clsx('overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0', projectsHandover)}
+          >
+            <div className="flex items-center pr-1.5">
+              <button
+                type="button"
+                onClick={() => toggleProject(UNSCOPED_SESSIONS_KEY)}
+                aria-expanded={open}
+                className="flex min-w-0 flex-1 items-center gap-2.5 px-4 py-3.5 text-left"
+              >
+                <ChevronDown
+                  className={clsx(
+                    'size-4 shrink-0 text-muted transition-transform',
+                    !open && '-rotate-90',
+                  )}
+                />
+                <span className="min-w-0 flex-1 truncate text-sm font-semibold">
+                  {t('workbench.unscopedSessions.title')}
+                </span>
+                {!unscopedState.error && (
+                  <Badge variant="secondary" className="font-mono text-[10px] leading-[14px]">
+                    {allSessionRows.length}
+                    {unscopedState.cursor ? '+' : ''}
+                  </Badge>
+                )}
+              </button>
+            </div>
+
+            {open && (
+              <div className="flex flex-col gap-0.5 border-t border-border px-2 py-2">
+                <SkeletonHandoverRows skeleton={false} className="flex flex-col gap-0.5">
+                  {sessionRows.map((session) => (
+                    <MobileSessionRow
+                      key={session.id}
+                      projectId={null}
+                      session={session}
+                      unread={unscopedUnreadBySession[session.id] ?? 0}
+                      canChat={capabilities.can_chat}
+                      canManageMetadata={capabilities.can_manage_projects || capabilities.can_chat}
+                      onOpen={openSession}
+                      onLeaveToChat={captureListForChatReturn}
+                    />
+                  ))}
+                </SkeletonHandoverRows>
+                {hasMoreSessions && unscopedState.loadingMore && <MobileSessionRowsSkeleton rows={2} />}
+                {hasMoreSessions && !unscopedState.loadingMore && (
+                  <button
+                    type="button"
+                    data-flip-id={`more:${UNSCOPED_SESSIONS_KEY}`}
+                    onClick={() => revealMoreSessions(UNSCOPED_SESSIONS_KEY, unscopedState, visibleSessionCount, allSessionRows.length)}
+                    className="flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06]"
+                  >
+                    <ChevronDown className="size-3.5" />
+                    {t('projects.loadMore')}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {showNewProject && canCreateProject && (
         <NewProjectDialog

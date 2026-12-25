@@ -79,6 +79,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       limit?: number;
       beforeId?: string;
       q?: string;
+      unscoped?: boolean;
       cache?: boolean;
     }): Promise<{ sessions: WorkbenchSession[]; next_before_id: string | null }> => {
       const search = new URLSearchParams();
@@ -87,6 +88,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       if (params?.limit) search.set('limit', String(params.limit));
       if (params?.beforeId) search.set('before_id', params.beforeId);
       if (params?.q) search.set('q', params.q);
+      if (params?.unscoped) search.set('unscoped', '1');
       const qs = search.toString();
       const path = qs ? `/api/sessions?${qs}` : '/api/sessions';
       return params?.cache === false ? getJson(path) : getCachedJson(path);

@@ -5144,6 +5144,9 @@
     },
     "openControlPanel": "进入控制面板",
     "projectsLabel": "项目",
+    "unscopedSessions": {
+      "title": "不在项目里的会话"
+    },
     "addProject": "打开项目",
     "addSession": "在该项目新建会话",
     "projectActions": "项目操作",
