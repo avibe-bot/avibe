@@ -1,37 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { NavLink, useLocation } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Activity, Bot, KeyRound, WandSparkles } from 'lucide-react';
 import clsx from 'clsx';
+
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
+import { visibleAbilityEntries } from '../../lib/abilityEntries';
 
-const TABS = [
-  { to: '/agents', icon: Bot, key: 'workbench.modules.agents.title' },
-  { to: '/skills', icon: WandSparkles, key: 'workbench.modules.skills.title' },
-  { to: '/harness', icon: Activity, key: 'workbench.modules.harness.title' },
-  { to: '/vaults', icon: KeyRound, key: 'workbench.modules.vaults.title' },
-] as const;
-
-// Mobile-only capability sub-tab strip. On desktop these capabilities live in
-// the WorkbenchSidebar; on mobile the 能力 (Capabilities) bottom tab lands on
-// a capability page and this strip switches between Agents / Skills / Harness /
-// Vaults (ui/design: agents/agents-page/phone).
+// Mobile-only capability sub-tab strip. On desktop these four entries live in
+// WorkbenchSidebar; on mobile the 能力 (Capabilities) bottom tab lands on an
+// ability page and this strip switches between 智能 / 通讯录 / 技能 / 保险库.
 export const CapabilityTabs: React.FC = () => {
   const { t, i18n } = useTranslation();
   const { pathname } = useLocation();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<HTMLAnchorElement | null>(null);
   const [fade, setFade] = useState({ left: false, right: false });
-  const {
-    capabilities,
-  } = useInstanceAuthorization();
-  const tabs = TABS.filter(({ to }) => {
-    if (to === '/harness') return capabilities.can_chat;
-    if (to === '/agents') return capabilities.can_use_agents;
-    if (to === '/skills') return capabilities.can_use_skills;
-    if (to === '/vaults') return capabilities.can_use_vault_secrets;
-    return false;
-  });
+  const { capabilities } = useInstanceAuthorization();
+  const tabs = useMemo(() => visibleAbilityEntries(capabilities), [capabilities]);
 
   const updateFade = useCallback(() => {
     const el = scrollerRef.current;
@@ -65,6 +50,8 @@ export const CapabilityTabs: React.FC = () => {
     };
   }, [tabs.length, updateFade]);
 
+  if (tabs.length === 0) return null;
+
   const fadeClass = fade.left && fade.right
     ? 'capability-tabs-fade-both'
     : fade.right
@@ -82,21 +69,23 @@ export const CapabilityTabs: React.FC = () => {
         fadeClass,
       )}
     >
-      {tabs.map(({ to, icon: Icon, key }) => {
-        const active = pathname.startsWith(to);
+      {tabs.map((entry) => {
+        const Icon = entry.icon;
+        const active = entry.matchesPath(pathname);
         return (
-          <NavLink
-            key={to}
+          <Link
+            key={entry.id}
             ref={active ? activeTabRef : undefined}
-            to={to}
+            to={entry.to}
+            aria-current={active ? 'page' : undefined}
             className={clsx(
               'flex shrink-0 items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[12.5px] font-medium transition',
               active ? 'border-mint/40 bg-mint-soft text-mint-ink' : 'border-edge text-muted bg-field',
             )}
           >
             <Icon className="size-3.5" />
-            <span>{t(key)}</span>
-          </NavLink>
+            <span>{t(entry.labelKey)}</span>
+          </Link>
         );
       })}
     </div>

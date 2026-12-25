@@ -734,6 +734,12 @@
     "doctor": "Doctor",
     "inbox": "Inbox",
     "capabilities": "Capabilities",
+    "abilities": {
+      "intelligence": "Intelligence",
+      "contacts": "Contacts",
+      "skills": "Skills",
+      "vaults": "Vaults"
+    },
     "more": "More",
     "apps": "Apps",
     "workbench": "Workbench",
@@ -5207,11 +5213,7 @@
     },
     "nav": {
       "inbox": "Inbox",
-      "newChat": "New chat",
-      "agents": "Agents",
-      "skills": "Skills",
-      "harness": "Harness",
-      "vaults": "Vaults"
+      "newChat": "New chat"
     },
     "search": {
       "roleYou": "You",
@@ -6288,7 +6290,9 @@
         "withHistory": "With history",
         "project": "Project",
         "projectAll": "All",
-        "showBackground": "Show background sessions"
+        "showBackground": "Show background sessions",
+        "fromPartner": "Started by {{name}}",
+        "clearFrom": "Show all"
       },
       "window": {
         "1h": "Last 1h",

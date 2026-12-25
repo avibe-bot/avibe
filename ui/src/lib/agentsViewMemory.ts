@@ -1,65 +1,38 @@
-// Remembers which page tab (Definitions / Runs) the Agents surface was left on,
-// so re-entering it from the sidebar resumes where the user was instead of
-// always reopening Definitions. The run-graph 活跃/含历史 mode inside Runs is
-// deliberately not remembered: it opens on 活跃 every visit (AgentGraphTab).
-//
-// Storage conventions mirror chatViewMemory: versioned `avibe.*` key, injectable
-// storage for tests, best-effort try/catch so private mode / blocked storage
-// degrades to the defaults rather than throwing.
-import { getSafeLocalStorage } from './safeStorage';
+// Agents sub-tab parameter mapping (`?tab=definitions` for Agent 模板 and
+// `?tab=running` for 运行中). A bare `/agents` always opens 智能 (Intelligence):
+// the old remembered-tab storage (`avibe.agents.tab.v1`) no longer decides what
+// bare navigation opens.
 
 export type AgentsTabKey = 'definitions' | 'running';
 
 export const AGENTS_TAB_ORDER: AgentsTabKey[] = ['definitions', 'running'];
 export const DEFAULT_AGENTS_TAB: AgentsTabKey = 'definitions';
 
-const TAB_STORAGE_KEY = 'avibe.agents.tab.v1';
-
 type ViewStorage = Pick<Storage, 'getItem' | 'setItem'>;
 
-function read<T extends string>(key: string, allowed: readonly T[], fallback: T, storage?: ViewStorage): T {
-  try {
-    const raw = getSafeLocalStorage(storage)?.getItem(key);
-    // An unknown value (older build, hand-edited storage, removed tab) opens the
-    // default rather than selecting nothing.
-    return (allowed as readonly string[]).includes(raw ?? '') ? (raw as T) : fallback;
-  } catch {
-    return fallback;
-  }
+/**
+ * Legacy helper retained for callers that ask for the default Agents sub-tab.
+ * Remembered storage no longer overrides bare `/agents` navigation.
+ */
+export function readAgentsTab(_storage?: ViewStorage): AgentsTabKey {
+  return DEFAULT_AGENTS_TAB;
 }
 
-function write(key: string, value: string, storage?: ViewStorage): void {
-  try {
-    getSafeLocalStorage(storage)?.setItem(key, value);
-  } catch {
-    // View memory is best-effort in private browsing and restricted storage contexts.
-  }
-}
-
-export function readAgentsTab(storage?: ViewStorage): AgentsTabKey {
-  return read(TAB_STORAGE_KEY, AGENTS_TAB_ORDER, DEFAULT_AGENTS_TAB, storage);
-}
-
-// A contextual link that needs a specific tab says so with ``?tab=`` — e.g.
-// "New agent" / "Open in Agents" both need the Definitions controls, not the run
-// graph, whichever tab the user happens to have left the page on. Unlike
-// harnessTabFromParam this returns null rather than the default for an absent or
-// unknown value, because here "no explicit intent" means *resume the remembered
-// tab*, which only the caller can fall back to.
+/**
+ * Reads an explicit `?tab=` sub-tab destination (`definitions` or `running`).
+ * Returns `null` for an absent or unknown value so bare `/agents` opens 智能.
+ */
 export function agentsTabFromParam(param: string | null | undefined): AgentsTabKey | null {
   return (AGENTS_TAB_ORDER as string[]).includes(param ?? '') ? (param as AgentsTabKey) : null;
 }
 
-// Which tab the current URL should show: the ``?tab=`` destination while it is
-// there, the remembered tab otherwise. One function so the page resolves mount
-// and every later param change the same way — the param can disappear without a
-// remount (clicking the sidebar link from a pinned URL), and that is bare
-// navigation again, so it must go back to the remembered tab rather than keep
-// whatever the pinned one left on screen.
-export function resolveAgentsTab(param: string | null | undefined, storage?: ViewStorage): AgentsTabKey {
-  return agentsTabFromParam(param) ?? readAgentsTab(storage);
+/**
+ * Resolves the active sub-tab inside `AgentsPage`: an explicit `?tab=` wins;
+ * otherwise defaults to `definitions` without consulting remembered tab memory.
+ */
+export function resolveAgentsTab(param: string | null | undefined, _storage?: ViewStorage): AgentsTabKey {
+  return agentsTabFromParam(param) ?? DEFAULT_AGENTS_TAB;
 }
 
-export function writeAgentsTab(tab: AgentsTabKey, storage?: ViewStorage): void {
-  write(TAB_STORAGE_KEY, tab, storage);
-}
+/** No-op: bare `/agents` always opens 智能; tab clicks no longer persist tab memory. */
+export function writeAgentsTab(_tab: AgentsTabKey, _storage?: ViewStorage): void {}

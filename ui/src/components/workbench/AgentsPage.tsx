@@ -303,7 +303,12 @@ const errorCodeOf = (error: unknown): string | null => {
   return typeof code === 'string' ? code : null;
 };
 
-export const AgentsPage: React.FC = () => {
+export interface AgentsPageProps {
+  /** True under `/agents?tab=definitions` (Agent 模板): hides partners because they live on 智能. */
+  hidePartners?: boolean;
+}
+
+export const AgentsPage: React.FC<AgentsPageProps> = ({ hidePartners = false }) => {
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
@@ -326,25 +331,43 @@ export const AgentsPage: React.FC = () => {
   // needs a specific tab passes ``?tab=`` and wins over the memory — the tab it
   // asked for is a destination, not a choice the user made, so it is deliberately
   // NOT written back to the memory.
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
+  const fromParam = searchParams.get('from');
   // ``?agent=`` names the Agent a contextual caller wants open (Model Hub's
   // "Agent needs attention" list). Like ``?tab=`` it is a destination rather
   // than a remembered choice, so it wins over the default auto-selection.
   const agentParam = searchParams.get('agent');
   const [agentsTab, setAgentsTab] = useState<AgentsTabKey>(() => resolveAgentsTab(tabParam));
-  // One-way URL -> state, keyed on the param so a later user tab click isn't
-  // yanked back: both a contextual link arriving while this page is already
-  // mounted, and that param going away again (the sidebar link from a pinned URL
-  // changes the URL without remounting) are param changes, and the second one is
-  // bare navigation — back to the remembered tab.
   useEffect(() => {
     setAgentsTab(resolveAgentsTab(tabParam));
   }, [tabParam]);
-  const selectAgentsTab = useCallback((next: AgentsTabKey) => {
-    setAgentsTab(next);
-    writeAgentsTab(next);
-  }, []);
+  const selectAgentsTab = useCallback(
+    (next: AgentsTabKey) => {
+      setAgentsTab(next);
+      writeAgentsTab(next);
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          updated.set('tab', next);
+          if (next !== 'running') updated.delete('from');
+          return updated;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+  const clearFromFilter = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const updated = new URLSearchParams(prev);
+        updated.delete('from');
+        return updated;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
   const [runningActiveCount, setRunningActiveCount] = useState<number | null>(null);
   const [eventBridgeConnected, setEventBridgeConnected] = useState(false);
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
@@ -1671,7 +1694,11 @@ export const AgentsPage: React.FC = () => {
         activeTab={activeTab}
         runningCount={runningActiveCount}
         onSelectTab={selectAgentsTab}
-        running={capabilities.can_use_agents && activeTab === 'running' ? <AgentGraphTab /> : null}
+        running={
+          capabilities.can_use_agents && activeTab === 'running' ? (
+            <AgentGraphTab fromHandle={fromParam} onClearFrom={fromParam ? clearFromFilter : undefined} />
+          ) : null
+        }
         onboarding={
           canOnboardAgents && onboardingInventory ? (
             <OrganizationAgentOnboarding
@@ -1694,9 +1721,9 @@ export const AgentsPage: React.FC = () => {
         onSearchChange={setSearch}
         backendFilter={backendFilter}
         onBackendFilterChange={setBackendFilter}
-        bots={canManageBots ? filteredBots : null}
-        botCount={liveBots.length}
-        botLimit={canManageBots ? botLimit : null}
+        bots={!hidePartners && canManageBots ? filteredBots : null}
+        botCount={hidePartners ? 0 : liveBots.length}
+        botLimit={!hidePartners && canManageBots ? botLimit : null}
         mainBot={mainBot}
         agentCount={listedAgents.length}
         onAddBot={() => openBotProfile({ kind: 'create' })}
@@ -1735,6 +1762,249 @@ export const AgentsPage: React.FC = () => {
       )}
     </>
   );
+};
+
+export interface PartnerAgentDetailProps {
+  agentName: string;
+  /** True on a phone where the partner settings stand full-screen one level down. */
+  phone?: boolean;
+  onClose: () => void;
+  onRenamed?: (newName: string) => void;
+}
+
+/**
+ * Loads one partner's full Agent definition and mounts today's shipped
+ * `AgentDetailPanel` inside Intelligence's desktop right column (`detail` slot)
+ * or full-screen on a phone. Shares `partnerWriteQueues` with `AgentsPage` so
+ * accepted model/effort/speed edits survive navigating away.
+ */
+export const PartnerAgentDetail: React.FC<PartnerAgentDetailProps> = ({
+  agentName,
+  phone = false,
+  onClose,
+  onRenamed,
+}) => {
+  const { t } = useTranslation();
+  const api = useApi();
+  const { capabilities } = useInstanceAuthorization();
+  const routeSurfaceActive = useRouteSurfaceActive();
+  const canEditAgents = capabilities.can_manage_agents;
+  const canRunAgents = capabilities.can_chat && capabilities.can_use_agents;
+
+  const [agent, setAgent] = useState<VibeAgentFull | null>(null);
+  const [defaultName, setDefaultName] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const readSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const prevSurfaceActiveRef = useRef(routeSurfaceActive);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadAgent = useCallback(
+    async (name: string, quiet = false) => {
+      const seq = ++readSeqRef.current;
+      if (!quiet) {
+        setLoading(true);
+        setLoadError(null);
+      }
+      try {
+        const result = await api.getVibeAgent(name, { cache: false });
+        if (!mountedRef.current || seq !== readSeqRef.current) return;
+        if (result.ok && result.agent) {
+          setAgent(result.agent);
+          setDefaultName(result.default_agent_name ?? null);
+          setLoadError(null);
+        } else {
+          setAgent(null);
+          setLoadError(errorMessage(result) || t('errorBoundary.title'));
+        }
+      } catch (err) {
+        if (!mountedRef.current || seq !== readSeqRef.current) return;
+        setAgent(null);
+        setLoadError(errorMessage(err) || t('errorBoundary.title'));
+      } finally {
+        if (mountedRef.current && seq === readSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [api, t],
+  );
+
+  useEffect(() => {
+    void loadAgent(agentName, false);
+  }, [agentName, loadAgent]);
+
+  useEffect(() => {
+    const wasActive = prevSurfaceActiveRef.current;
+    prevSurfaceActiveRef.current = routeSurfaceActive;
+    if (!wasActive && routeSurfaceActive) {
+      void loadAgent(agentName, true);
+    }
+  }, [agentName, loadAgent, routeSurfaceActive]);
+
+  const onChange = useCallback(
+    async (patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
+      if (!agent) return undefined;
+      const name = agent.name;
+      if (isPartnerRoutePatch(agent, null, patch)) {
+        const queue: PartnerRouteQueue = partnerWriteQueues.get(name) ?? { inFlight: false, reconcileAfter: false };
+        partnerWriteQueues.set(name, queue);
+        const promise = new Promise<VibeAgentFull | undefined>((resolve, reject) => {
+          if (queue.pending) {
+            queue.pending.patch = { ...queue.pending.patch, ...patch };
+            queue.pending.waiters.push({ resolve, reject });
+          } else {
+            queue.pending = { patch: { ...patch }, waiters: [{ resolve, reject }] };
+          }
+        });
+        if (!queue.inFlight) {
+          queue.inFlight = true;
+          void (async () => {
+            try {
+              while (queue.pending) {
+                const { patch: currentPatch, waiters } = queue.pending;
+                queue.pending = undefined;
+                try {
+                  const result = await api.updateVibeAgent(name, currentPatch);
+                  if (!result.ok) throw result;
+                  let settledAgent: VibeAgentFull | undefined = result.agent;
+                  if (!settledAgent) {
+                    try {
+                      const fresh = await api.getVibeAgent(name, { cache: false });
+                      if (fresh.ok && fresh.agent?.name === name) settledAgent = fresh.agent;
+                    } catch {
+                      // PATCH already succeeded.
+                    }
+                  }
+                  if (settledAgent?.bot?.handle) {
+                    patchLocalStoreSessionRoute(`ses_${settledAgent.bot.handle}`, {
+                      agent_name: settledAgent.name,
+                      model: settledAgent.model,
+                      reasoning_effort: settledAgent.reasoning_effort,
+                      speed: settledAgent.speed ?? null,
+                    });
+                  }
+                  if (settledAgent && mountedRef.current) {
+                    setAgent((prev) => (prev && prev.name === name ? settledAgent! : prev));
+                  }
+                  for (const waiter of waiters) waiter.resolve(settledAgent);
+                } catch (err) {
+                  for (const waiter of waiters) waiter.reject(err);
+                  const nextPending = readPartnerPending(queue);
+                  if (nextPending && !overwritesRefusedFields(nextPending.patch, currentPatch)) {
+                    const dropped = nextPending.waiters;
+                    queue.pending = undefined;
+                    for (const waiter of dropped) waiter.reject(err);
+                  }
+                }
+              }
+            } finally {
+              queue.inFlight = false;
+              queue.reconcileAfter = false;
+              if (!readPartnerPending(queue)) partnerWriteQueues.delete(name);
+            }
+          })();
+        }
+        return promise;
+      }
+
+      const result = await api.updateVibeAgent(name, patch);
+      if (!result.ok) throw result;
+      const updated = result.agent ?? (await api.getVibeAgent(name, { cache: false })).agent;
+      if (updated && mountedRef.current) setAgent(updated);
+      return updated;
+    },
+    [agent, api],
+  );
+
+  const onSetDefault = useCallback(async () => {
+    if (!agent) return;
+    await api.setDefaultVibeAgent(agent.name);
+    if (mountedRef.current) setDefaultName(agent.name);
+  }, [agent, api]);
+
+  const onRename = useCallback(
+    async (newName: string) => {
+      if (!agent) return;
+      const result = await api.updateVibeAgent(agent.name, { name: newName });
+      if (!result.ok) throw result;
+      const updated = result.agent ?? (await api.getVibeAgent(newName, { cache: false })).agent;
+      if (updated && mountedRef.current) setAgent(updated);
+      onRenamed?.(newName);
+    },
+    [agent, api, onRenamed],
+  );
+
+  const onDelete = useCallback(async () => {
+    if (!agent || isSystemAgent(agent)) return;
+    const confirmed = window.confirm(
+      t('agents.deleteConfirm', { name: agentDisplayLabel(agent, t('common.removedAssistant')) }),
+    );
+    if (!confirmed) return;
+    const result = await api.removeVibeAgent(agent.name);
+    if (result.ok) {
+      onClose();
+    } else {
+      setLoadError(errorMessage(result) || t('errorBoundary.title'));
+    }
+  }, [agent, api, onClose, t]);
+
+  const card = (
+    <aside
+      data-partner-detail={agentName}
+      className="w-full rounded-2xl border border-edge bg-surface p-5 shadow-elevation-0"
+    >
+      {loading && !agent ? (
+        <div className="flex items-center justify-center py-12">
+          <Loader2 className="size-5 animate-spin text-muted" />
+        </div>
+      ) : agent ? (
+        <AgentDetailPanel
+          key={agent.id}
+          agent={agent}
+          isDefault={defaultName === agent.name}
+          canEdit={canEditAgents}
+          canRun={canRunAgents}
+          onChange={onChange}
+          onSetDefault={onSetDefault}
+          onRename={onRename}
+          onDelete={onDelete}
+          onClose={onClose}
+        />
+      ) : (
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-foreground">{agentName}</span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t('common.close')}
+              className="rounded-md p-1 text-muted hover:bg-wash hover:text-foreground"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
+          {loadError ? (
+            <div className="rounded-md border border-destructive/40 bg-destructive/6 px-3 py-2 text-xs text-destructive-ink">
+              {loadError}
+            </div>
+          ) : null}
+        </div>
+      )}
+    </aside>
+  );
+
+  if (phone) {
+    return <div className="mx-auto flex w-full max-w-xl flex-col gap-4 py-2">{card}</div>;
+  }
+  return card;
 };
 
 interface OrganizationAgentOnboardingProps {

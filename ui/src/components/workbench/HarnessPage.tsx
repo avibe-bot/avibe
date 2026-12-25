@@ -795,6 +795,17 @@ export const HarnessPage: React.FC = () => {
               onClick={() => {
                 setTab(key);
                 setSelection(null);
+                if (key !== 'runs' && searchParams.get('tab') === 'runs') {
+                  setSearchParams(
+                    (prev) => {
+                      const next = new URLSearchParams(prev);
+                      next.delete('tab');
+                      next.delete('run');
+                      return next;
+                    },
+                    { replace: false },
+                  );
+                }
               }}
               className={clsx(
                 'flex shrink-0 items-center gap-2 whitespace-nowrap px-4 py-3 text-[13px] transition',

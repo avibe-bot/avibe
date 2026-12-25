@@ -22,88 +22,31 @@ function memoryStorage(initial: Record<string, string> = {}) {
   };
 }
 
-describe('agents view memory', () => {
-  it('defaults to Definitions on a fresh browser', () => {
-    const memory = memoryStorage();
+describe('agents view memory (P5 turn-over: bare /agents opens Intelligence)', () => {
+  it('ignores legacy remembered tab storage so bare /agents never resumes an old tab', () => {
+    const legacy = memoryStorage({ 'avibe.agents.tab.v1': 'running' });
 
-    expect(readAgentsTab(memory.storage)).toBe(DEFAULT_AGENTS_TAB);
-    expect(readAgentsTab(memory.storage)).toBe('definitions');
+    expect(readAgentsTab(legacy.storage)).toBe(DEFAULT_AGENTS_TAB);
+    expect(resolveAgentsTab(null, legacy.storage)).toBe(DEFAULT_AGENTS_TAB);
+    expect(resolveAgentsTab(undefined, legacy.storage)).toBe(DEFAULT_AGENTS_TAB);
+    expect(resolveAgentsTab('', legacy.storage)).toBe(DEFAULT_AGENTS_TAB);
   });
 
-  it('resumes the remembered tab', () => {
+  it('does not write tab memory on tab clicks', () => {
     const memory = memoryStorage();
-
     writeAgentsTab('running', memory.storage);
-    expect(readAgentsTab(memory.storage)).toBe('running');
-
-    writeAgentsTab('definitions', memory.storage);
-    expect(readAgentsTab(memory.storage)).toBe('definitions');
+    expect(memory.storage.setItem).not.toHaveBeenCalled();
+    expect(readAgentsTab(memory.storage)).toBe(DEFAULT_AGENTS_TAB);
   });
 
-  it('every tab in the rendered order round-trips', () => {
-    const memory = memoryStorage();
-    for (const tab of AGENTS_TAB_ORDER) {
-      writeAgentsTab(tab, memory.storage);
-      expect(readAgentsTab(memory.storage)).toBe(tab);
-    }
-  });
-
-  it('opens the default when the stored value is not a tab', () => {
-    // A tab removed in a later build, or a hand-edited value, must not select
-    // nothing — it lands on the default.
-    const stale = memoryStorage({
-      'avibe.agents.tab.v1': 'webhooks',
-    });
-
-    expect(readAgentsTab(stale.storage)).toBe('definitions');
-  });
-
-  it('reads a contextual ?tab= intent for every tab and nothing else', () => {
+  it('reads an explicit ?tab= intent for every Agents sub-tab and returns null otherwise', () => {
     for (const tab of AGENTS_TAB_ORDER) {
       expect(agentsTabFromParam(tab)).toBe(tab);
+      expect(resolveAgentsTab(tab)).toBe(tab);
     }
-    // No intent ⇒ null, so the caller resumes the remembered tab instead of
-    // being forced onto a default.
     for (const absent of [null, undefined, '', 'webhooks', 'Definitions']) {
       expect(agentsTabFromParam(absent)).toBeNull();
+      expect(resolveAgentsTab(absent)).toBe(DEFAULT_AGENTS_TAB);
     }
-  });
-
-  it('a contextual ?tab= destination never rewrites the remembered tab', () => {
-    const memory = memoryStorage();
-    writeAgentsTab('running', memory.storage);
-
-    // Resolving an explicit destination is a pure read — only an actual tab
-    // click (writeAgentsTab) may change what the next bare visit opens.
-    expect(agentsTabFromParam('definitions')).toBe('definitions');
-    expect(resolveAgentsTab('definitions', memory.storage)).toBe('definitions');
-    expect(readAgentsTab(memory.storage)).toBe('running');
-  });
-
-  it('resolves ?tab= while present and the remembered tab the moment it is gone', () => {
-    const memory = memoryStorage();
-    writeAgentsTab('running', memory.storage);
-
-    // A pinned destination, then the same URL without it (the sidebar link from a
-    // pinned URL) — the second resolution is bare navigation again, so the
-    // remembered tab comes back instead of the destination sticking.
-    expect(resolveAgentsTab('definitions', memory.storage)).toBe('definitions');
-    expect(resolveAgentsTab(null, memory.storage)).toBe('running');
-    // An unknown value is no intent at all, so it resumes the memory too.
-    expect(resolveAgentsTab('webhooks', memory.storage)).toBe('running');
-  });
-
-  it('tolerates blocked storage', () => {
-    const blocked = {
-      getItem: () => {
-        throw new Error('blocked');
-      },
-      setItem: () => {
-        throw new Error('blocked');
-      },
-    };
-
-    expect(readAgentsTab(blocked)).toBe('definitions');
-    expect(() => writeAgentsTab('running', blocked)).not.toThrow();
   });
 });

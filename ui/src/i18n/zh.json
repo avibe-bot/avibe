@@ -734,6 +734,12 @@
     "doctor": "诊断",
     "inbox": "收件箱",
     "capabilities": "能力",
+    "abilities": {
+      "intelligence": "智能",
+      "contacts": "通讯录",
+      "skills": "技能",
+      "vaults": "保险库"
+    },
     "more": "更多",
     "apps": "Apps",
     "workbench": "工作台",
@@ -5207,11 +5213,7 @@
     },
     "nav": {
       "inbox": "收件箱",
-      "newChat": "新建会话",
-      "agents": "Agents",
-      "skills": "Skills",
-      "harness": "Harness",
-      "vaults": "Vaults"
+      "newChat": "新建会话"
     },
     "search": {
       "roleYou": "你",
@@ -6288,7 +6290,9 @@
         "withHistory": "含历史",
         "project": "项目",
         "projectAll": "全部",
-        "showBackground": "显示后台会话"
+        "showBackground": "显示后台会话",
+        "fromPartner": "由 {{name}} 发起",
+        "clearFrom": "显示全部"
       },
       "window": {
         "1h": "近 1 小时",
