@@ -747,13 +747,16 @@ def tool_reasoning_history(payload: Mapping[str, Any], *, other_account: bool) -
         if not isinstance(row, dict) or row.get("role") != "assistant":
             continue
         item = row
+        # A field that stood in the row is replaced, never taken away: a new gap could be refused.
+        replaced = other_account and bool(row.get("reasoning_content"))
         if other_account:
             item = dict(row)
             for key in ("reasoning_content", "reasoning", "reasoning_text", "reasoning_details"):
                 item.pop(key, None)
         calls = item.get("tool_calls")
         text = item.get("reasoning_content")
-        if active and isinstance(calls, list) and calls and not (isinstance(text, str) and text.strip()):
+        needed = replaced or (active and isinstance(calls, list) and bool(calls))
+        if needed and not (isinstance(text, str) and text.strip()):
             item = {**item, "reasoning_content": " "}
         if item is not row:
             if history is None:

@@ -24,11 +24,11 @@ from tests.test_model_hub_vibey_consumer import _body, _vibey_service
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("vendor", ["deepseek", "kimi"])
-@pytest.mark.parametrize("old", [
-    Origin("anthropic", "anthropic", "claude"), Origin("openai", "openai_responses", "gpt"),
-    Origin("gemini", "google", "gemini"), None,
+@pytest.mark.parametrize("old,effort", [
+    (Origin("anthropic", "anthropic", "claude"), "high"), (Origin("openai", "openai_responses", "gpt"), "high"),
+    (Origin("gemini", "google", "gemini"), "high"), (None, "high"), (None, None), (None, "none"),
 ])
-async def test_thinking_chat_tool_history_after_switch_or_failover(tmp_path, vendor, old):
+async def test_thinking_chat_tool_history_after_switch_or_failover(tmp_path, vendor, old, effort):
     target = _source("src_target0001", "Target", vendor=vendor, protocol="openai_chat")
     sources = [target]
     if old is None:
@@ -55,27 +55,31 @@ async def test_thinking_chat_tool_history_after_switch_or_failover(tmp_path, ven
         endpoint = selection_from_hop(hop).endpoint
         checkpoint = render_summary(checkpoint="Earlier work", files_read=(), files_read_omitted=False,
                                     files_modified=(), files_modified_omitted=False, shown=1, earlier_record=None)
+        previous = old or Origin(endpoint.provider, endpoint.protocol, endpoint.model_id)
+        identity = "old" if old else endpoint.source_identity
         messages = (
             UserMessage((TextBlock(checkpoint),)),
-            AssistantMessage((TextBlock("starting"),), Origin("other", "openai_chat", "old"), "stop"),
+            AssistantMessage((ThinkingBlock("private plain", signature="reasoning_content"), TextBlock("starting")),
+                             previous, "stop", source_identity=identity),
             UserMessage((TextBlock("continue"),)),
-            AssistantMessage((ThinkingBlock("private", signature="reasoning_content"), ToolCallBlock("call_1", "read")),
-                             old or Origin(endpoint.provider, endpoint.protocol, endpoint.model_id), "tool_use",
-                             source_identity="old" if old else endpoint.source_identity),
+            AssistantMessage((ThinkingBlock("private tool", signature="reasoning_content"), ToolCallBlock("call_1", "read")),
+                             previous, "tool_use", source_identity=identity),
             ToolResultMessage("call_1", "read", (TextBlock("done"),)),
         )
-        request = ModelRequest(endpoint, "system", messages, (ToolSpec("read", "Read", {"type": "object"}),), 128, "high")
+        request = ModelRequest(endpoint, "system", messages, (ToolSpec("read", "Read", {"type": "object"}),), 128, effort)
         async with httpx.AsyncClient(trust_env=False) as client:
             adapter = OpenAIChatAdapter(client, gateway=True)
             events = [event async for event in adapter.stream(request, CancelToken())]
         assert isinstance(events[-1], Done), events[-1]
         assert len(attempts) == (1 if old else 2)
         if not old:
-            assert attempts[0]["messages"][-2]["reasoning_content"] == "private"
+            assert [m["reasoning_content"] for m in attempts[0]["messages"] if m["role"] == "assistant"] == [
+                "private plain", "private tool",
+            ]
         sent = attempts[-1]["messages"]
         assert "private" not in json.dumps(sent)
         assert sent[1]["content"] == checkpoint
-        assert sent[2] == {"role": "assistant", "content": "starting"}
+        assert sent[2] == {"role": "assistant", "content": "starting", **({} if old else {"reasoning_content": " "})}
         assert sent[-2]["reasoning_content"] == " "
         assert sent[-2]["tool_calls"][0]["id"] == sent[-1]["tool_call_id"] == "call_1"
     finally:
