@@ -50,6 +50,28 @@ export interface FriendDealing {
   last: string | null;
 }
 
+/** One letter between a friend and a partner, as the owner reads it (`GET /api/mail/friends/read`). */
+export interface ExchangedLetter {
+  id: string;
+  /** Written by the partner here; otherwise by the friend. */
+  mine: boolean;
+  partner: { bot: string; name: string | null };
+  friend: { address: string; name: string | null };
+  /** The writer's address. */
+  address: string;
+  at: string;
+  subject: string;
+  text: string;
+  /** What is known about an own letter, or `null` for one from the friend. */
+  state: ExchangedLetterState | null;
+  older: string | null;
+  more: number;
+}
+
+export type ExchangedLetterState =
+  | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
+  | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
+
 export interface LetterFriend {
   id: string;
   avibe: string;
@@ -482,6 +504,56 @@ export function parseFriendsEditOutcome(raw: unknown): FriendsEditOutcome | null
   return null;
 }
 
+const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
+  no_mailbox: 'noMailbox',
+  mailbox_full: 'full',
+  refused: 'refused',
+  no_such_bot: 'refused',
+  unreadable: 'unreadable',
+  unverified_sender: 'unreadable',
+  key_replaced: 'keyReplaced',
+  key_changed: 'keyChanged',
+  blocked: 'keyChanged',
+  expired: 'expired',
+  given_up: 'notSent',
+  withdrawn: 'notSent',
+  taken_back: 'notSent',
+  no_exchange: 'notSent',
+  pairing_reset: 'notSent',
+  address_changed: 'notSent',
+};
+
+/** A state or reason of a version this one does not know is said to be unknown, never delivered. */
+export function exchangedLetterState(state: unknown, reason: unknown, uncertain: boolean): ExchangedLetterState {
+  if (state === 'accepted' || state === 'taken') return state;
+  if (state === 'waiting') return uncertain ? 'uncertain' : 'waiting';
+  if (state === 'held') return 'keyChanged';
+  return (state === 'failed' && typeof reason === 'string' && Object.hasOwn(LETTER_FAILURES, reason) && LETTER_FAILURES[reason]) || 'unknown';
+}
+
+export function parseExchangedLetter(raw: unknown): ExchangedLetter | null {
+  if (!isRecord(raw) || typeof raw.mine !== 'boolean' || !isRecord(raw.partner) || !isRecord(raw.friend)) return null;
+  const id = nonEmptyStr(raw.id);
+  const address = nonEmptyStr(raw.address);
+  const bot = nonEmptyStr(raw.partner.bot);
+  const friend = nonEmptyStr(raw.friend.address);
+  const more = wholeNonNegInt(raw.more);
+  if (!id || !address || !bot || !friend || more === null) return null;
+  return {
+    id,
+    mine: raw.mine,
+    partner: { bot, name: nullableStr(raw.partner.name) },
+    friend: { address: friend, name: nullableStr(raw.friend.name) },
+    address,
+    at: strOrEmpty(raw.at),
+    subject: strOrEmpty(raw.subject),
+    text: strOrEmpty(raw.text),
+    state: raw.mine ? exchangedLetterState(raw.state, raw.reason, raw.uncertain === true) : null,
+    older: nullableStr(raw.older),
+    more,
+  };
+}
+
 async function getParsed<T>(path: string, parse: (raw: unknown) => T | null, signal?: AbortSignal): Promise<T> {
   const { status, body } = await fetchLettersJson(path, signal ? { signal } : undefined, makeError, parseFriendsRefusal);
   const parsed = parse(body);
@@ -504,6 +576,9 @@ async function postParsed<T>(
 export function createFriendsClient() {
   return {
     getCount: (signal?: AbortSignal) => getParsed('/api/mail/friends/count', parseFriendsCountSnapshot, signal),
+    /** The newest letter between them, or the one `at` names. */
+    readLetter: ({ id, bot, at }: { id: string; bot: string; at?: string | null }, signal?: AbortSignal) =>
+      getParsed(`/api/mail/friends/read?${new URLSearchParams({ id, bot, ...(at ? { at } : {}) })}`, parseExchangedLetter, signal),
     getFriends: (signal?: AbortSignal) => getParsed('/api/mail/friends', parseFriendsSnapshot, signal),
     findFriend: ({ address }: { address: string }, signal?: AbortSignal) =>
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),

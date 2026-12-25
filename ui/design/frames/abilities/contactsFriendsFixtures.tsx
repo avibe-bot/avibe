@@ -247,7 +247,7 @@ export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
   const bots = buildPublicBots(en);
   const friends = buildFriends(en);
   const sent = buildSent(en);
-  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h);
+  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '');
   const botForHandle = (h: string) => bots.find((b) => b.handle === h);
 
   const partners = buildPartnerListRows(bots, t, NOW, { includeRole: true });
@@ -305,7 +305,7 @@ export function FriendsRequestsScene() {
   const en = i18n.language.startsWith('en');
   const bots = buildPublicBots(en);
   const { requests, proposals } = buildRequests(en);
-  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || h;
+  const resolveBotName = (h: string) => bots.find((b) => b.handle === h)?.display_name || '';
   return (
     <div className="px-4 py-3">
       <FriendRequestsView
@@ -332,7 +332,7 @@ export function FriendCardScene({ variant }: { variant: 'outside' | 'own' | 'sto
   const friend =
     variant === 'own' ? friends[1] : variant === 'stopped' ? friends[2] : friends[0];
   const resolveBotName = (h: string) =>
-    bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h);
+    bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '');
   return (
     <div className="px-4 py-3">
       <FriendCardView
@@ -359,7 +359,7 @@ export function SentRequestCardScene() {
       <SentRequestCardView
         sent={sent}
         now={NOW}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || h}
+        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || ''}
         onWithdraw={noopAsync}
         onSendAgain={noopAsync}
         onBack={() => {}}
@@ -397,7 +397,7 @@ export function QuietBoxScene() {
         senders={senders}
         loaded
         now={NOW}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h)}
+        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
         onSelectLetter={() => {}}
         onUnblockSender={noopAsync}
         onBack={() => {}}
@@ -419,7 +419,7 @@ export function QuietLetterScene({ withSubject = true }: { withSubject?: boolean
         now={NOW}
         botsListed
         isPartnerActive={(h) => bots.some((b) => b.handle === h)}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : h)}
+        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
         onHandOver={noopAsync}
         onOpenSender={() => {}}
         onOpenQuietBox={() => {}}

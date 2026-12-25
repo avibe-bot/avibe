@@ -240,11 +240,12 @@ export function resolvePartnerDisplayName(
   resolveBotName: (handle: string) => string,
 ): string {
   // The roster's name first: it is the one the list shows, also for the main
-  // partner, whose unnamed row the server can only call by its handle.
+  // partner, whose unnamed row the server can only call by its handle. Empty
+  // for a partner that is not in the list any more.
   const fromRoster = handle ? resolveBotName(handle) : '';
-  if (fromRoster && fromRoster !== handle) return fromRoster;
+  if (fromRoster) return fromRoster;
   const fromServer = serverName ? sanitizeDisplayText(serverName).trim() : '';
-  return fromServer || fromRoster;
+  return fromServer || handle || '';
 }
 
 export function resolveActorPartnerName(

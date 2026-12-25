@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import func, select, tuple_, union_all
 
 from core import mail, mail_friends as grants, mail_names, mail_pins, mail_quiet
 from core.mail import MailError
@@ -12,7 +12,7 @@ from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
 from core.mail_pins import Peer
 from core.vibe_agents import BOT_METADATA_KEY
-from storage.models import agents, mail_letters, mail_pins as pins
+from storage.models import agents, mail_letters, mail_outbox, mail_pins as pins
 
 
 def _address(text, local):
@@ -120,6 +120,45 @@ def _history(conn, names):
     return result
 
 
+def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
+    """One letter between a friend and a partner, the newest unless ``at`` names it, and what is older.
+
+    For the owner, read only: the partner's own read state never changes, and
+    the letters are the ones that ``_history`` counts on the friend's card.
+    """
+    c, o = mail_letters.c, mail_outbox.c
+    friend = conn.execute(select(friends).filter_by(**book.scope, entry_id=uid)).first()
+    if not friend or friend.blocked_at or friend.state not in ("friend", "stopped"):
+        raise MailError("changed")
+
+    def sides(*columns):
+        # One index per direction. A single OR over both would sort the whole box.
+        for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
+            yield select(*columns).where(side == bot, c.route == route, c.peer_instance_id == friend.instance_id)
+
+    def newest(*where):
+        rows = [conn.execute(query.where(*where).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
+                for query in sides(c.id, c.date)]
+        return max((r for r in rows if r), key=lambda r: (r.date, r.id), default=None)
+
+    row = newest(c.id == at) if at else newest()
+    if not row:
+        raise MailError("changed")
+    before = tuple_(c.date, c.id) < (row.date, row.id)
+    older = newest(before)
+    more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
+    full = conn.execute(select(c.from_addr, c.to_addr, c.route, c.subject, c.body, o.state, o.reason, o.attempted_at)
+                        .outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
+    mine = full.route == "outgoing"
+    return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot),
+                friend=dict(address=(full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX),
+                            name=friend.nickname or friend.display_name),
+                address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
+                state=(full.state or "unknown") if mine else None, reason=full.reason if mine else None,
+                uncertain=bool(mine and full.state == "waiting" and full.attempted_at),
+                older=older.id if older else None, more=more)
+
+
 def _entry(row, names, dates, history):
     kind = "them" if row.asked_us else "bot" if row.added_by else "owner"
     by = dict(kind=kind, **_bot(names, row.added_by))
@@ -202,12 +241,14 @@ class Target:
 
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
-            "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"}}.get(action, {"id"})
+            "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
+            "read": {"id", "bot", "at"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed"})
             or (action not in ("add", "find") and not data.get("id"))
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})
+            or (action == "read" and not data.get("bot"))
             or (action == "answer" and data.get("answer") not in ("agree", "dismiss", "decline", "block"))):
         raise MailError("invalid_request")
     _line(data.get("name", ""), 64)

@@ -210,6 +210,7 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mail/mailboxes/close"),
     ("GET", "/api/mail/friends"),
     ("GET", "/api/mail/friends/count"),
+    ("GET", "/api/mail/friends/read"),
     ("POST", "/api/mail/friends/add"),
     ("POST", "/api/mail/friends/answer"),
     ("POST", "/api/mail/friends/withdraw"),
