@@ -13,6 +13,7 @@ $report = [ordered]@{ mode = $data.mode; scenario = $scenario; verdict = 'NOT RU
         saw_failed_starts_1 = $false; observed_states = @(); snapshots = @() } }
 $helper = $null; $installer = $null; $requestDir = $null; $oldPid = $null; $rollbackHelper = $null; $rollbackRequestDir = $null; $targetPid = $null
 $sentinelPath = $null; $sentinelSha = $null; $appDataRoot = $null; $installParent = $null
+$blockedTargetPythons = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
 function Save-Journey {
     $next = Join-Path $work 'journey.next'
@@ -289,19 +290,57 @@ function Observe-RollbackHandoff([int] $FailedTargetPid, [string] $ExpectedPrevT
     }
     return $restoredCandidates
 }
+function Block-TargetRuntimeExecution {
+    # Runs only in rollback mode after NSIS `--prepare-runtime` renames the target's
+    # verified runtime slot into `$runtimeRoot\<target_runtime>\<slot>`.
+    # Denying only NTFS `ExecuteFile` (`0x20`) leaves Read/Hash (so `--prepare-runtime`
+    # and `installed_runtime` succeed) and Delete (so post-rollback pruning and profile
+    # cleanup succeed) intact while blocking `CreateProcess` on target's `python.exe`
+    # so normal startup fails with `RuntimeDiscoveryFailed` / `RuntimeSpawnFailed`.
+    $targetVersionDir = Join-Path $runtimeRoot $data.runtime
+    if (!(Test-Path -LiteralPath $targetVersionDir -PathType Container)) { return }
+    $sid = [Security.Principal.SecurityIdentifier]::new($data.sid)
+    $denyRule = [Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::ExecuteFile, 'Deny')
+    foreach ($slotDir in @(Get-ChildItem -LiteralPath $targetVersionDir -Directory -ErrorAction SilentlyContinue)) {
+        $py = Join-Path $slotDir.FullName 'python\python.exe'
+        if (!(Test-Path -LiteralPath $py -PathType Leaf)) { continue }
+        if ($blockedTargetPythons.Contains($py)) { continue }
+        try {
+            $acl = Get-Acl -LiteralPath $py
+            $acl.AddAccessRule($denyRule)
+            Set-Acl -LiteralPath $py -AclObject $acl
+            $null = $blockedTargetPythons.Add($py)
+            $report.observations.rollback_obstacle_applied = $true
+            $report.observations.rollback_blocked_python_count = $blockedTargetPythons.Count
+            Save-Journey
+        } catch { }
+    }
+    if ($blockedTargetPythons.Count -gt 0) {
+        $targetPrefix = $targetVersionDir + '\'
+        foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -OperationTimeoutSec 5 -ErrorAction SilentlyContinue)) {
+            if ($row.ExecutablePath -and $row.ExecutablePath.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $p = Pinned-Process $row
+                if ($p -and !$p.HasExited) {
+                    try { $p.Kill(); $null = $p.WaitForExit(5000) } catch { }
+                }
+            }
+        }
+    }
+}
 function Wait-RollbackArtifacts([bool] $ExpectRolledBack, [string] $PrevTarget, [string] $TargetVersion, [string] $RollbackReqDir) {
     $deadline = (Get-Date).AddSeconds(35)
     $lastSnap = $null
     do {
         $backupExists = Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-previous')
+        $backupStagingExists = Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-previous.staging')
         $displacedExists = Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-displaced')
-        $stageExists = Test-Path -LiteralPath (Join-Path $installParent '.avibe-rollback-stage')
+        $anyRollbackSibling = @(Get-ChildItem -LiteralPath $installParent -Force -Filter '.avibe-rollback-*' -ErrorAction SilentlyContinue).Count -gt 0
         $recordPath = Join-Path $appDataRoot 'update-rollback.json'
         $recordExists = Test-Path -LiteralPath $recordPath -PathType Leaf
         $rec = Read-RollbackRecord
         $skipped = Read-SkippedVersion
         $stagingExists = [bool]($RollbackReqDir -and (Test-Path -LiteralPath $RollbackReqDir))
-        $cleanDirs = (!$backupExists -and !$displacedExists -and !$stageExists -and !$stagingExists)
+        $cleanDirs = (!$backupExists -and !$backupStagingExists -and !$displacedExists -and !$anyRollbackSibling -and !$stagingExists)
         $recordOk = if ($ExpectRolledBack) {
             ($null -ne $rec -and $rec.ContainsKey('state') -and [string]$rec['state'] -ceq 'rolled_back' -and
                 $rec.ContainsKey('from_version') -and [string]$rec['from_version'] -ceq $PrevTarget -and
@@ -314,8 +353,9 @@ function Wait-RollbackArtifacts([bool] $ExpectRolledBack, [string] $PrevTarget, 
         $lastSnap = [ordered]@{
             expect_rolled_back = $ExpectRolledBack
             backup_exists = $backupExists
+            backup_staging_exists = $backupStagingExists
             displaced_exists = $displacedExists
-            stage_exists = $stageExists
+            any_rollback_sibling = $anyRollbackSibling
             staging_exists = $stagingExists
             record_exists = $recordExists
             record_state = if ($rec -and $rec.ContainsKey('state')) { [string]$rec['state'] } else { $null }
@@ -415,18 +455,6 @@ try {
         ConvertTo-Json | Set-Content -LiteralPath $sentinelPath -Encoding utf8
     $sentinelSha = (Get-FileHash -LiteralPath $sentinelPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $before = Open-Panel $old $prevRuntime $prevTarget $origin
-    if ($scenario -ceq 'rollback') {
-        Enter-Phase 'plant_rollback_obstacle'
-        # Deterministic external obstacle on the target's private Runtime version
-        # directory (regular file blocks `PrivateRuntimeBundle::prepare` with
-        # RuntimeInstallFailed without touching any signed executable).
-        $obstacle = Join-Path $runtimeRoot $data.runtime
-        if (Test-Path -LiteralPath $obstacle) { throw 'rollback_obstacle_already_exists' }
-        New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
-        [IO.File]::WriteAllBytes($obstacle, [byte[]]@())
-        $report.observations.rollback_obstacle_planted = $true
-        Save-Journey
-    }
     Enter-Phase 'live_offer_and_click'
     $expectedFreshPrereleases = ($prevMode -ceq 'rc')
     if ($before.prereleases -ne $expectedFreshPrereleases -or $before.auto_update -ne $false) { throw 'update_fresh_preferences_unproven' }
@@ -499,15 +527,17 @@ try {
     $deadline = (Get-Date).AddMinutes(5)
     $new = $null
     do {
+        if ($scenario -ceq 'rollback') { Block-TargetRuntimeExecution }
         $candidate = Observe-Handoff
         if ($report.handoff.helper_error -or $report.handoff.restore_error -or $report.handoff.dialog -or
             ($null -ne $report.handoff.installer_exit -and $report.handoff.installer_exit -ne 0)) { throw 'native_installer_or_rollback_failed' }
         if ($candidate -and $old.HasExited -and $report.handoff.installer_exit -eq 0 -and
             ([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -ceq $data.target) {
+            if ($scenario -ceq 'rollback') { Block-TargetRuntimeExecution }
             $new = Pinned-Process $candidate
             if ($new) { break }
         }
-        Start-Sleep -Milliseconds 250
+        Start-Sleep -Milliseconds $(if ($scenario -ceq 'rollback') { 100 } else { 250 })
     } while ((Get-Date) -lt $deadline)
     if (!$new) {
         if (([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -ceq $data.target) { throw 'target_installed_but_handoff_evidence_missing' }
@@ -540,6 +570,7 @@ try {
         $deadline = (Get-Date).AddMinutes(5)
         $restored = $null
         do {
+            Block-TargetRuntimeExecution
             $candidates = @(Observe-RollbackHandoff $new.Id $prevTarget)
             if ($report.rollback_handoff.helper_error -or $report.rollback_handoff.restore_error -or $report.rollback_handoff.dialog) {
                 throw 'native_rollback_helper_failed'
@@ -563,6 +594,9 @@ try {
             }
             Start-Sleep -Milliseconds 250
         } while ((Get-Date) -lt $deadline)
+        if (!$report.observations.ContainsKey('rollback_obstacle_applied') -or !$report.observations['rollback_obstacle_applied']) {
+            throw 'rollback_obstacle_never_applied'
+        }
         if (!$restored) { throw 'native_rollback_restored_not_running' }
         $restoredSha = (Get-FileHash -LiteralPath $shell -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($restoredSha -cne [string]$data['previous_shell_sha256']) { throw 'restored_previous_shell_bytes_mismatch' }
@@ -675,6 +709,19 @@ try {
         $report.verdict = 'NOT RUN'
     } else { $report.verdict = 'FAIL' }
 } finally {
+    if ($blockedTargetPythons.Count -gt 0) {
+        try {
+            $sid = [Security.Principal.SecurityIdentifier]::new($data.sid)
+            $denyRule = [Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::ExecuteFile, 'Deny')
+            foreach ($py in @($blockedTargetPythons)) {
+                if (Test-Path -LiteralPath $py -PathType Leaf) {
+                    $acl = Get-Acl -LiteralPath $py
+                    $null = $acl.RemoveAccessRule($denyRule)
+                    Set-Acl -LiteralPath $py -AclObject $acl
+                }
+            }
+        } catch { }
+    }
     foreach ($p in $processes) { $p.Dispose() }
     Save-Journey
 }

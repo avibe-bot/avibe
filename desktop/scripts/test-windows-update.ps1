@@ -606,6 +606,37 @@ try {
         }
     }
 
+    # Prove on real Windows NTFS that denying only ExecuteFile (`0x20`) on a binary leaves
+    # Read/Hash and Delete intact while blocking CreateProcess with Access Denied (5),
+    # matching the rollback live gate's post-prepare startup failure obstacle.
+    $aclDir = Join-Path $root 'acl-exec-deny'
+    New-Item -ItemType Directory -Path $aclDir -Force | Out-Null
+    $aclExe = Join-Path $aclDir 'probe.exe'
+    Copy-Item -LiteralPath $old -Destination $aclExe -Force
+    $meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $aclObj = Get-Acl -LiteralPath $aclExe
+    $aclObj.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($meSid, [Security.AccessControl.FileSystemRights]::ExecuteFile, 'Deny'))
+    Set-Acl -LiteralPath $aclExe -AclObject $aclObj
+    if ((Get-FileHash -LiteralPath $aclExe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash) {
+        throw 'ExecuteFile deny unexpectedly broke file Read/Hash'
+    }
+    $execDenied = $false
+    try {
+        $psi = [Diagnostics.ProcessStartInfo]::new($aclExe)
+        $psi.UseShellExecute = $false
+        $p = [Diagnostics.Process]::Start($psi)
+        if ($p) { try { $p.Kill() } catch { }; $p.Dispose() }
+    } catch [System.ComponentModel.Win32Exception] {
+        if ($_.Exception.NativeErrorCode -eq 5) { $execDenied = $true }
+    } catch {
+        if ($_.Exception.InnerException -is [System.ComponentModel.Win32Exception] -and $_.Exception.InnerException.NativeErrorCode -eq 5) {
+            $execDenied = $true
+        }
+    }
+    if (-not $execDenied) { throw 'ExecuteFile deny did not reject CreateProcess with Win32 ERROR_ACCESS_DENIED (5)' }
+    Remove-Item -LiteralPath $aclExe -Force
+    if (Test-Path -LiteralPath $aclExe) { throw 'ExecuteFile deny unexpectedly prevented deleting the file' }
+
     # Parse-check the live update/rollback gate PowerShell scripts so CI catches syntax errors before dispatch.
     foreach ($liveScript in @(
         (Join-Path $PSScriptRoot 'windows-live-update\run.ps1'),
